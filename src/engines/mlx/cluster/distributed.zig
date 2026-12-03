@@ -622,8 +622,8 @@ const OP_DSV41_TP_COMMIT: i32 = 16;
 const OP_PLUGIN_TP: i32 = 17;
 /// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
 const OP_DSV41_TP_PROMPT: i32 = 18;
-/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
-/// then its direction `[1, hidden]`.
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
+/// rows -1 = none.
 const OP_DSV41_TP_ARM: i32 = 19;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
@@ -2050,10 +2050,10 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
     const self = try tpPeer();
     const lo: i32 = @intCast(gen & 0x7fffffff);
     const hi: i32 = @intCast(gen >> 31);
-    const x = w orelse return self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 }, &.{}, LinkSend{ .link = &self.link });
+    const x = w orelse return self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 }, &.{}, LinkSend{ .link = &self.link });
     const key_lo: u32 = @truncate(x.key);
     const key_hi: u32 = @truncate(x.key >> 32);
-    try self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 }, &.{x.r}, LinkSend{ .link = &self.link });
+    try self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) }, &.{ x.r, x.q }, LinkSend{ .link = &self.link });
 }
 
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
@@ -2479,16 +2479,18 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
             },
             OP_DSV41_TP_ARM => {
                 const gen = joined(msg[1], msg[2]);
-                if (msg[3] == 0) {
+                if (msg[3] < 0) {
                     try dsv41_mod.tpWorkerArm(m, gen, null);
                     continue;
                 }
-                const shape = [_]c_int{ 1, @intCast(m.cfg.hidden_size) };
+                const shape = [_]c_int{ @max(msg[3], 1), @intCast(m.cfg.hidden_size) };
                 const r = try queuedRecv(link, &shape, .float32, 0);
                 defer _ = mlx.mlx_array_free(r);
-                const key_lo: u32 = @bitCast(msg[5]);
-                const key_hi: u32 = @bitCast(msg[6]);
-                const arm: dsv41_mod.AblationWire = .{ .r = r, .strength = @bitCast(msg[4]), .key = @as(u64, key_hi) << 32 | key_lo };
+                const q = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(q);
+                const key_lo: u32 = @bitCast(msg[6]);
+                const key_hi: u32 = @bitCast(msg[7]);
+                const arm: dsv41_mod.AblationWire = .{ .rows = @intCast(msg[3]), .sites = @intCast(msg[4]), .strength = @bitCast(msg[5]), .key = @as(u64, key_hi) << 32 | key_lo, .r = r, .q = q };
                 try dsv41_mod.tpWorkerArm(m, gen, &arm);
             },
             OP_DSV41_TP_SNAP => {
