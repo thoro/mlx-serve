@@ -932,6 +932,9 @@ fn schemaRequests(h: *Requests, m: *metrics_mod.Metrics, prompts: []const []cons
     defer tb.deinit();
     var schema = try std.json.parseFromSlice(std.json.Value, a, answer_schema, .{});
     defer schema.deinit();
+    // A reasoning-capable model with thinking off: the protocol starts in the JSON body, so the payload span is armed at
+    // token 0 and the response cuts the content by it (the server's `deferWithProtocol`).
+    const proto: @import("../../sdk/grammar/protocol.zig").Protocol = .{ .kind = .bare_think, .initial_phase = .json_body };
     var scs: [4]SchemaConstraint = undefined;
     var slots: [4]*RequestSlot = undefined;
     var made: usize = 0;
@@ -945,6 +948,7 @@ fn schemaRequests(h: *Requests, m: *metrics_mod.Metrics, prompts: []const []cons
         const end = if (together) prompts.len else start + 1;
         for (start..end) |i| {
             try scs[i].initFromValue(a, schema.value, &tb);
+            scs[i].deferWithProtocol(&proto);
             slots[i] = RequestSlot.init(a, h.sch.io, h.entry.config.?, .{
                 .model = h.entry,
                 .prompt_ids = prompts[i],
@@ -967,6 +971,9 @@ fn schemaRequests(h: *Requests, m: *metrics_mod.Metrics, prompts: []const []cons
         }
         for (slots[start..end], start..) |sl, i| {
             try testing.expect(sl.finished and sl.error_code == null);
+            // The payload starts at the first token: without it the response cuts the content to nothing.
+            const span = sl.constraintPayloadStart() orelse return error.TestExpectedPayloadStart;
+            try testing.expectEqual(@as(u32, 0), span.token_index);
             out[i] = try a.dupe(u32, sl.out_buf.items);
         }
         // Finished slots leave the decoding list before they are freed.
