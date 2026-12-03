@@ -120,6 +120,9 @@ pub const Generator = struct {
     // Async pipeline state: pre-computed forward pass logits for next decode step
     pending_logits: mlx.mlx_array = .{},
     has_pending_logits: bool = false,
+    /// A constrained row of a batched tick emitted `next_token_id` without forwarding it: the serial step forwards it
+    /// first (`forwardOwed`).
+    owes_forward: bool = false,
     // Deferred token: lazy array from async pipeline, eval'd at start of next iteration
     pending_token: mlx.mlx_array = .{},
     has_pending_token: bool = false,
@@ -1089,6 +1092,12 @@ pub const Generator = struct {
     pub const nextChoiceStep = @import("step.zig").nextChoiceStep;
     pub const nextConstrained = @import("step.zig").nextConstrained;
     pub const nextConstrainedToken = @import("step.zig").nextConstrainedToken;
+    pub const constrainedMask = @import("step.zig").constrainedMask;
+    pub const acceptConstrained = @import("step.zig").acceptConstrained;
+    pub const constrainedRowLogits = @import("step.zig").constrainedRowLogits;
+    pub const commitConstrainedRow = @import("step.zig").commitConstrainedRow;
+    pub const drainConstrainedForBatch = @import("step.zig").drainConstrainedForBatch;
+    pub const forwardOwed = @import("step.zig").forwardOwed;
     pub const checkStop = @import("step.zig").checkStop;
     pub const startAsyncForward = @import("step.zig").startAsyncForward;
 
