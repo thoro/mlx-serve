@@ -86,7 +86,25 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             slot.markError("no_generator");
             continue;
         };
-        if (gen.has_pending_logits or gen.has_pending_token) {
+        if (gen.sampling.constraint != null and gen.has_pending_logits) {
+            // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
+            const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            const tok = emitted orelse {
+                slot.completion_tokens = gen.completion_tokens;
+                finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            };
+            slot.pushToken(tok);
+            if (tok != 0) slot.was_pad_only = false;
+            slot.completion_tokens = gen.completion_tokens;
+            if (gen.done) {
+                finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            }
+        } else if (gen.has_pending_logits or gen.has_pending_token) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
                 continue;
@@ -133,6 +151,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const gen = &slot.legacy_gen.?;
         next_tokens[i] = gen.next_token_id;
         ctxs[i] = &gen.ctx;
+        // This forward is the one a constrained row owes for the token it emitted.
+        gen.owes_forward = false;
     }
 
     // Two batched kernels: the standard one, and the GatedDeltaNet twin for
@@ -203,9 +223,19 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
     std.debug.assert(live_n == logits_arr.len);
     std.debug.assert(live_n <= sample_params.len);
+    var masked: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+    var masked_n: usize = 0;
+    defer for (masked[0..masked_n]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     for (batch, 0..) |slot, i| {
-        sample_params[i] = slot.legacy_gen.?.sampling;
+        const gen = &slot.legacy_gen.?;
+        sample_params[i] = gen.sampling;
         sample_rows[i] = logits_arr[i];
+        if (gen.sampling.constraint == null) continue;
+        masked[masked_n] = try gen.constrainedRowLogits(allocator, logits_arr[i]);
+        sample_rows[i] = masked[masked_n];
+        masked_n += 1;
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -217,6 +247,26 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
+        if (gen.sampling.constraint != null) {
+            // A constrained row emits what it sampled at once, as its serial step does; this tick forwarded the token
+            // it emitted last.
+            const val = sampled orelse continue;
+            const committed = gen.commitConstrainedRow(slot.allocator, @intCast(val)) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            if (Planner.enabled()) plannerOutputClock(slot, gen);
+            const tok = committed orelse {
+                slot.completion_tokens = gen.completion_tokens;
+                finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            };
+            slot.pushToken(tok);
+            if (tok != 0) slot.was_pad_only = false;
+            slot.completion_tokens = gen.completion_tokens;
+            if (gen.done) finishSlot(sch, slot, gen.finish_reason) else if (slot.completion_tokens >= slot.max_tokens) finishSlot(sch, slot, "length");
+            continue;
+        }
 
         const emit = gen.next_token_id;
         gen.generated_ids.append(slot.allocator, emit) catch |err| {
