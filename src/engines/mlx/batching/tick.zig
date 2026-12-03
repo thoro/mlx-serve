@@ -12,6 +12,7 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
+const publishDecoded = @import("../decode.zig").publishDecoded;
 const finishSlot = @import("../finish.zig").finishSlot;
 const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -104,9 +105,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 finishSlot(sch, slot, gen.finish_reason);
                 continue;
             };
-            slot.pushToken(tok);
-            if (tok != 0) slot.was_pad_only = false;
-            slot.completion_tokens = gen.completion_tokens;
+            publishDecoded(slot, gen, tok, null);
             if (gen.done) {
                 finishSlot(sch, slot, gen.finish_reason);
                 continue;
@@ -291,9 +290,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 finishSlot(sch, slot, gen.finish_reason);
                 continue;
             };
-            slot.pushToken(tok);
-            if (tok != 0) slot.was_pad_only = false;
-            slot.completion_tokens = gen.completion_tokens;
+            publishDecoded(slot, gen, tok, null);
             if (gen.done) finishSlot(sch, slot, gen.finish_reason) else if (slot.completion_tokens >= slot.max_tokens) finishSlot(sch, slot, "length");
             continue;
         }
