@@ -23,6 +23,7 @@ const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const gemma3 = @import("plugin.zig");
 const tape_mod = @import("../../engines/mlx/plugin/tape.zig");
 const Tape = tape_mod.Tape;
+const parity = @import("../../sdk/testing/parity.zig");
 pub const Oracle = @import("../../engines/mlx/plugin/both.zig").Oracle;
 
 const testing = std.testing;
@@ -292,6 +293,64 @@ pub fn expectBatched(b: *Both) !void {
         }
         defer for (rows[0..xs.len]) |r| a.free(r);
         for (rows[xs.len - 1]) |got| try b.check(got, false);
+        for (&positions) |*p| p.* += 1;
+    }
+}
+
+/// `expectBatched` where no tape recorded batched rows: two slots step together while twins on the same prompts step
+/// alone, and each batched row is within 1e-3 of the top logit of its twin's (the conformance bar: a batched MoE takes
+/// the sorted gathers where one row takes the stock gather).
+pub fn expectBatchedAsSolo(b: *Both) !void {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const n = b.cfg.num_hidden_layers;
+    var slots: [2]Slot = undefined;
+    var twins: [2]Slot = undefined;
+    for (&slots, &twins) |*s, *t| {
+        try s.init(n);
+        try t.init(n);
+    }
+    defer for (&slots, &twins) |*s, *t| {
+        s.deinit();
+        t.deinit();
+    };
+    const prompts = [_][]const i32{ &.{ 4, 8, 15, 16, 23, 42, 9 }, &.{ 42, 101, 7 } };
+    var positions: [2]u32 = undefined;
+    for (prompts, &slots, &twins, 0..) |pr, *s, *t, i| {
+        var g = ops.Graph.init(a, b.xfm.s);
+        defer g.deinit();
+        _ = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, pr)));
+        _ = try g.adopt(try b.xfm.forwardWith(&t.ctx, try fixture.tokens(&g, pr)));
+        positions[i] = @intCast(pr.len);
+    }
+    const vocab: usize = @intCast(b.cfg.vocab_size);
+    const want = try a.alloc(f32, vocab);
+    defer a.free(want);
+    const got = try a.alloc(f32, vocab);
+    defer a.free(got);
+    for ([_][2]u32{ .{ 77, 3 }, .{ 190, 64 }, .{ 11, 12 }, .{ 13, 250 } }) |next| {
+        var g = ops.Graph.init(a, b.xfm.s);
+        defer g.deinit();
+        const ctxs = [_]*ForwardCtx{ &slots[0].ctx, &slots[1].ctx };
+        const rows = try b.xfm.forwardBatchedDecode(&next, &ctxs, &positions);
+        defer a.free(rows);
+        for (rows) |r| _ = try g.adopt(r);
+        for (rows, &twins, next) |r, *t, id| {
+            const one = [_]i32{@intCast(id)};
+            const alone = try g.adopt(try b.xfm.forwardWith(&t.ctx, try fixture.tokens(&g, &one)));
+            try parity.testReadF32(alone, want, b.xfm.s);
+            try parity.testReadF32(r, got, b.xfm.s);
+            var top: f32 = 0;
+            var diff: f32 = 0;
+            for (want, got) |w, x| {
+                top = @max(top, @abs(w));
+                diff = @max(diff, @abs(w - x));
+            }
+            if (!(diff <= 1e-3 * @max(1, top))) {
+                std.debug.print("batched row differs from its solo decode by {d} (largest logit {d})\n", .{ diff, top });
+                return error.TestBatchedRowDiffers;
+            }
+        }
         for (&positions) |*p| p.* += 1;
     }
 }
