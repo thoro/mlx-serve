@@ -286,6 +286,20 @@ test "gemma4 plugin: a 26B-A4B-shaped bf16 pack is bit-equal to the legacy forwa
     try b.expectDone();
 }
 
+test "gemma4 plugin: a 26B-A4B-shaped pack decodes batched rows as each row decodes alone" {
+    // 4-bit and bf16 experts: the batched rows take the sorted gathers, a solo row the stock gather.
+    for ([_]?Quant{ .{}, null }, [_]u64{ 0x9e4e, 0x9e4f }) |q, seed| {
+        var p = fixture.Pack.init(seed);
+        defer p.deinit();
+        try writeGemma4Moe(&p, q, "language_model.model", false);
+        const json = if (q == null) try std.mem.replaceOwned(u8, testing.allocator, a4b, ",\"quantization\":{\"group_size\":64,\"bits\":4}", "") else try testing.allocator.dupe(u8, a4b);
+        defer testing.allocator.free(json);
+        var b = try proof.Both.openAs(&gemma4.table, &p, json, .none);
+        defer b.close();
+        try proof.expectBatchedAsSolo(&b);
+    }
+}
+
 test "gemma4 plugin: the parse equals the legacy parse on the proof packs" {
     for ([_][]const u8{ e_series, dense31b, a4b }) |json|
         try proof.expectParseEqual(gemma4.config.Config, &gemma4.table, json, &proof.flip_waived);
