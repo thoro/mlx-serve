@@ -40,6 +40,9 @@ pub const LoraSet = struct {
                 stack.deinit();
                 return switch (e) {
                     error.BadLoraPath => Verdict.refuse(.unsupported, "'lora_path'/'lora_paths' must be absolute path(s) to .safetensors file(s)"),
+                    error.LokrUnsupported => Verdict.refuse(.unsupported, "LoKr adapters are served on FLUX.2 and Krea 2 only"),
+                    error.LokrFusedSource => Verdict.refuse(.unsupported, "a LoKr over a fused QKV linear is not supported (export it on split q/k/v)"),
+                    error.LokrTucker => Verdict.refuse(.unsupported, "a LoKr with a Tucker core (conv) is not supported"),
                     else => Verdict.refuse(.unsupported, "failed to load a LoRA file"),
                 };
             };
