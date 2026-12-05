@@ -5465,7 +5465,7 @@ fn armedOf(m: *const Dsv41Model, st: *const State) ?*Armed {
 }
 
 /// The Engram rows of `ids` (the chunk at `st.n`, whose hash is `rows`) as a prefetch: the one `st`'s previous chunk
-/// read ahead when its grid holds exactly `rows`, else a new one; either way the prompt's next chunk is read behind.
+/// read ahead when its grid serves `rows` (`Prefetch.matches`), else a new one; the prompt's next chunk is read behind.
 /// Only `st`'s own steps take or drop its read-ahead (`Armed.ahead`); the caller finishes a prefetch it does not keep.
 fn engramPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tables: []const *const engram.Table, ids: []const u32, rows: []const u32, span: usize, images: bool) !*engram.Prefetch {
     const hs = &m.hash.?;
@@ -6381,7 +6381,8 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     };
     if (m.prof) |p| try p.lapState(.compress, st, &.{});
     // The f16 core's picks come from one cast of the layer's compressed rows: every span reads a prefix of the buffer
-    // finished above (lazy, so unread where every span takes the gather).
+    // finished above (lazy, so unread where every span takes the gather). Sound only while no span compresses in the
+    // loop below (`compressed` skips it: `sh.compressed`, a replay's `floor`, no `ly.comp`).
     const clen = if (ly.ratio == 0) 0 else (sp.p0 + sp.L) / ly.ratio;
     const comp16 = if (m.attn_f16 and clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(&sc, m, st, li, clen), .float16) else none;
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
