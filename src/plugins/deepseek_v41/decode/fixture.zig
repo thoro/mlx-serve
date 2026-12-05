@@ -1050,8 +1050,8 @@ const Ops = struct {
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
-    fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void {
-        if (images != null) return error.TestUnexpectedResult;
+    fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?A) anyerror!void {
+        if (vision or images != null) return error.TestUnexpectedResult;
         const own = try std.testing.allocator.dupe(u32, ids);
         errdefer std.testing.allocator.free(own);
         try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .all = all, .verify = verify, .gen = gen } });
@@ -1151,7 +1151,7 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     var parked: dsv41.Parked = .init(gpa);
     defer dsv41.dropParked(&parked);
     for (Ops.list.items) |op| switch (op) {
-        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, null),
+        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, false, null),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
     };
 }

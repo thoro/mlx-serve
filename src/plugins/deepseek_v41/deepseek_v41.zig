@@ -1823,9 +1823,11 @@ const ClusterHooksState = struct {
     /// by distributed.zig on every rank.
     tp_gather: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel, rank 0: one step's ids at `p0` to the other ranks before its forward is built; `snap`: the
-    /// step ends at the armed snapshot; `all`: every row's logits; `images`: the rows its image positions take
-    /// (`chunkImageRows`, evaluated). Set by distributed.zig.
-    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void = null,
+    /// step ends at the armed snapshot; `all`: every row's logits; `vision`: the step runs beside its request's image
+    /// rows; `images`: the rows its image positions take (`chunkImageRows`, evaluated). Set by distributed.zig.
+    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?A) anyerror!void = null,
+    /// Tensor parallel, rank 0: the prompt it armed (`armPrompt`), whose chunks every rank reads ahead from.
+    tp_prompt: ?*const fn (ids: []const u32) anyerror!void = null,
     /// Tensor parallel, rank 0: true once the other ranks will run one more decode step on the state `gen` they last
     /// stepped, standing at `n`, its token rank 0's gathered on the GPU (`tpToken`); false when they cannot follow it
     /// and the step goes with its id (`tp_step`). Set by distributed.zig when every worker has a bell.
@@ -3562,7 +3564,7 @@ pub fn attnWide(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, keys_w: A, wp: 
     if (K > 0) {
         picks = try sc.astype(topk, .int32);
         const safe = try sc.op2(mlx.mlx_maximum, picks, try sc.i(0));
-        g = try sc.take(try sc.astype(comp_rows, h16), safe, 0); // [L, K, D]
+        g = try sc.astype(try sc.take(comp_rows, safe, 0), h16); // [L, K, D]
         lc = try sc.matmul(qh, try sc.transpose(g, &.{ 0, 2, 1 })); // [L, H, K]
     }
     const meta_v = [_]i32{ @intCast(wp), @intCast(m.cfg.sliding_window), @intCast(Wk), @intCast(K) };
@@ -5591,7 +5593,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         // An image's rows exist on this rank only: they ride with the step.
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
         try tpArm(m, st, m.state_gen);
-        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, if (img_rows.ctx != null) img_rows else null);
+        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null);
     };
 
     // Engram row ids for the whole chunk (host hash); the rows themselves are
@@ -6189,8 +6191,8 @@ pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 /// Tensor-parallel rank past 0: the step rank 0 handed over (`ClusterHooksState.tp_step`) on its state `gen`, on this
 /// rank's slices. The state follows rank 0's as a pair worker's does (`workerStep`): a step at 0 starts a new one, a
 /// step behind it rewinds to the snapshot, `snap` takes one after it, and a `verify` chunk rolls back to where the next
-/// step starts.
-pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, images: ?A) !void {
+/// step starts. `vision` (rank 0's step runs beside image rows) hashes Engram ids as rank 0 does, the next chunk's too.
+pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, vision: bool, images: ?A) !void {
     try tpActivate(m, parked, gen);
     try followVerify(m, p0);
     if (p0 == 0 or m.dec_state == null) {
@@ -6201,7 +6203,8 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
     const st = &m.dec_state.?;
     tpWorkerWear(m, st, gen);
     if (verify) try armVerify(st, m.n_layers);
-    const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (images) |r| .{ .rows = r, .offset = 0 } else null);
+    // A chunk with no image position reads no rows (`chunkImageRows`): rank 0 sends rows for every one that has one.
+    const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (vision) .{ .rows = images orelse none, .offset = 0 } else null);
     _ = mlx.mlx_array_free(out);
     if (snap) {
         st.snap_at = st.n;
@@ -7161,10 +7164,8 @@ pub fn resumePrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A) !usize
 
 /// Arms only this live State; candidate identity covers the boundary's ids and image rows.
 pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: bool) !void {
-    m.dropAhead();
-    m.gpa.free(m.prompt);
-    m.prompt = &.{};
-    m.prompt = try m.gpa.dupe(u32, prompt);
+    try holdPrompt(m, prompt);
+    if (m.tp) |t| if (t.rank == 0) if (clusterHooks().tp_prompt) |send| try send(prompt);
     const st = &m.dec_state.?;
     if (st.snap) |*sn| sn.deinit(st.gpa);
     st.snap = null;
@@ -7182,6 +7183,15 @@ pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: 
     // A restored prompt can stand at its boundary already: no step will carry the snapshot to the other ranks.
     // Its position rides along: the worker's last verify chunk may still be open, standing past this one.
     if (st.snap != null) tpSnap(m, .capture, m.state_gen, st.n);
+}
+
+/// The prompt whose chunks each read the next one's Engram rows ahead (`engramPrefetch`), a read-ahead of another
+/// prompt dropped. A tensor worker holds rank 0's (`ClusterHooksState.tp_prompt`), so its chunks read ahead as rank 0's.
+pub fn holdPrompt(m: *Dsv41Model, prompt: []const u32) !void {
+    m.dropAhead();
+    m.gpa.free(m.prompt);
+    m.prompt = &.{};
+    m.prompt = try m.gpa.dupe(u32, prompt);
 }
 
 pub fn prefixKey(m: *const Dsv41Model, ids: []const u32, rows: ?A) !u64 {
@@ -11270,6 +11280,40 @@ test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and
     const one = try hostF32(try abl.ablateWith(&sc, wst.ablation.?, .embed, y));
     defer gpa.free(one);
     try testing.expectEqualSlices(f32, &.{ 0.5, 2, 3, 4 }, one);
+}
+
+test "dsv41 tensor parallel: a worker holds the prompt rank 0 arms, its read-ahead of another prompt dropped, as rank 0's" {
+    const gpa = testing.allocator;
+    var host: Dsv41Model = undefined;
+    host.tp = .{ .rank = 0, .size = 2 };
+    host.gpa = gpa;
+    host.prompt = &.{};
+    host.ahead = null;
+    host.dec_state = .{ .gpa = gpa, .layers = &.{} };
+    defer gpa.free(host.prompt);
+    var worker: Dsv41Model = undefined;
+    worker.tp = .{ .rank = 1, .size = 2 };
+    worker.gpa = gpa;
+    worker.prompt = try gpa.dupe(u32, &.{ 9, 9, 9 });
+    // The earlier prompt's next chunk, still being read: the new prompt's chunk at 3 must not adopt it.
+    worker.ahead = try engram.Prefetch.start(gpa, &.{}, &.{.{ .at = 3, .len = 3, .ids = &.{} }}, 1, 4);
+    defer {
+        worker.dropAhead();
+        gpa.free(worker.prompt);
+    }
+    const Link = struct {
+        var w: *Dsv41Model = undefined;
+        fn prompt(ids: []const u32) anyerror!void {
+            try holdPrompt(w, ids);
+        }
+    };
+    Link.w = &worker;
+    clusterHooks().tp_prompt = &Link.prompt;
+    defer clusterHooks().tp_prompt = null;
+    const p = [_]u32{ 5, 6, 7, 8, 9, 10 };
+    try armPrompt(&host, &p, null, false);
+    try testing.expectEqualSlices(u32, &p, worker.prompt);
+    try testing.expect(worker.ahead == null);
 }
 
 test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at decode width wider" {
