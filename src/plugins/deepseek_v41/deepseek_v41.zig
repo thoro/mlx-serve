@@ -4559,28 +4559,71 @@ fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x
     return sc.astype(try sc.add(try sc.sum(try sc.astype(rows_k, .float32), 1, false), try sc.astype(sh, .float32)), dt);
 }
 
+/// A prompt's `L k` routed pairs sorted by expert, so each bank streams once: `x3` the rows `[L, 1, d]`, `rows` each
+/// pair's row, `sidx` its expert, `w_sorted` its weight, `inv` the router's order of the sorted pairs.
+const Sorted = struct { x3: A, rows: A, sidx: A, w_sorted: A, inv: A, k: usize };
+
+fn sortRoutes(sc: *Scope, x: A, idx: A, wts: A) !Sorted {
+    const L = dim(x, 0);
+    const k = dim(idx, 1);
+    const n = L * k;
+    const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(n)});
+    var oo = mlx.mlx_array_new();
+    const order = try sc.res(mlx.mlx_argsort_axis(&oo, flat, 0, sc.s), &oo);
+    var oi = mlx.mlx_array_new();
+    const inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi);
+    return .{
+        .x3 = try sc.reshape(x, &.{ ci(L), 1, ci(dim(x, 1)) }),
+        .rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k))),
+        .sidx = try sc.take(flat, order, 0),
+        .w_sorted = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0),
+        .inv = inv,
+        .k = k,
+    };
+}
+
 /// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
-/// where it does not serve (no fused bank, a limit that is not a whole number).
-fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
+/// where it does not serve (no fused bank, a limit that is not a whole number, a bank the kernel declines). An FP4
+/// bank (the Lossless pack) takes the f32 epilogue, whose values are `gateUpSplit`'s; an affine bank the chain's.
+fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) !?A {
     const gu = e.gu orelse return null;
     const lim = m.cfg.dsv4_swiglu_limit;
-    if (gu.qp.mode != .affine or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
+    if (gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
-    const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, false, true, sc.s)) orelse return null;
+    const fp4 = gu.qp.mode.isFp4();
+    const y = (try gather_nax.sortedGateUpFusedWeighted(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, sc.s)) orelse return null;
     return try sc.keep(y);
+}
+
+/// Gate and up as sorted gathers (`sortedBank`), then the clipped SwiGLU x weight kernel: `[n, 1, inter]`.
+fn gateUpSplit(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) !A {
+    const y = if (e.gu) |*gu| try sortedBank(sc, r.x3, r.rows, gu, r.sidx) else try sc.concat(&.{ try sortedBank(sc, r.x3, r.rows, &e.gate, r.sidx), try sortedBank(sc, r.x3, r.rows, &e.up, r.sidx) }, -1); // [n, 1, 2 inter]
+    const n = dim(r.sidx, 0);
+    const inter = dim(y, -1) / 2;
+    const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+    return flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), r.w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, mlx.mlx_array_dtype(r.x3), n * inter, &.{.{ .name = "N", .v = ci(inter) }});
+}
+
+/// The down gathers of the sorted activation `act`, then the unsort + k-sum + shared `sh` add: `[L, d]`.
+fn moeDown(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted, act: A, sh: A) !A {
+    const L = dim(r.x3, 0);
+    const d = dim(r.x3, 2);
+    const dt = mlx.mlx_array_dtype(r.x3);
+    const dn = try sortedBank(sc, act, null, &e.down, r.sidx); // [n, 1, d]
+    return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(L * r.k), ci(d) }), r.inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(r.k) } });
 }
 
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
 /// (affine 2..8-bit, bf16 rows), else MLX's; `row_map` reads `x`'s rows in place instead of a `take`.
 /// GGUF gate and up banks through one matrix-unit gather with the clipped SwiGLU and the routing weight fused:
 /// `[n, 1, inter]`, null where it does not serve them.
-fn ggufGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
+fn ggufGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) !?A {
     if (e.gate.qp.mode != .gguf or e.up.qp.mode != .gguf) return null;
     const gi = gguf_kernels.infoOf(e.gate.w, e.gate.s) orelse return null;
     const ui = gguf_kernels.infoOf(e.up.w, e.up.s) orelse return null;
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
-    const a = (try gguf_kernels.gatherNaxSwiGLU(gi, ui, try sc.take(x3, rows, 0), e.gate.w, e.up.w, sidx, w_sorted, lim, sc.s)) orelse return null;
-    return try sc.reshape(try sc.keep(a), &.{ ci(dim(sidx, 0)), 1, ci(dim(e.gate.w, 1)) });
+    const a = (try gguf_kernels.gatherNaxSwiGLU(gi, ui, try sc.take(r.x3, r.rows, 0), e.gate.w, e.up.w, r.sidx, r.w_sorted, lim, sc.s)) orelse return null;
+    return try sc.reshape(try sc.keep(a), &.{ ci(dim(r.sidx, 0)), 1, ci(dim(e.gate.w, 1)) });
 }
 
 fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
@@ -4619,30 +4662,10 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
 fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
-    const L = dim(x, 0);
-    const k = dim(idx, 1);
-    const d = dim(x, 1);
-    const n = L * k;
     const e = &ly.experts;
-    const dt = mlx.mlx_array_dtype(x);
-    const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(n)});
-    var oo = mlx.mlx_array_new();
-    const order = try sc.res(mlx.mlx_argsort_axis(&oo, flat, 0, sc.s), &oo);
-    var oi = mlx.mlx_array_new();
-    const inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi);
-    const rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k)));
-    const sidx = try sc.take(flat, order, 0);
-    const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
-    const w_sorted = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0);
-    const act = (try gateUpPaired(sc, m, e, x3, rows, sidx, w_sorted)) orelse blk: {
-        if (try ggufGateUp(sc, m, e, x3, rows, sidx, w_sorted)) |a| break :blk a;
-        const y = if (e.gu) |*gu| try sortedBank(sc, x3, rows, gu, sidx) else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
-        const inter = dim(y, -1) / 2;
-        const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
-        break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
-    };
-    const dn = try sortedBank(sc, act, null, &e.down, sidx); // [n, 1, d]
-    return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(n), ci(d) }), inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
+    const r = try sortRoutes(sc, x, idx, wts);
+    const act = (try gateUpPaired(sc, m, e, r)) orelse (try ggufGateUp(sc, m, e, r)) orelse try gateUpSplit(sc, m, e, r);
+    return moeDown(sc, m, e, r, act, sh);
 }
 
 pub const Routes = struct { idx: A, wts: A };
@@ -9017,6 +9040,11 @@ const FfnFixture = struct {
     dq: [4]A, // f32 dequantized: routed gate+up, routed down, shared gate+up, shared down
 
     fn init(gpa: std.mem.Allocator, E: c_int, d: c_int, inter: c_int, bits: u32, shared_mode: params.QuantMode) !*FfnFixture {
+        return initAs(gpa, E, d, inter, .affine, bits, shared_mode);
+    }
+
+    /// `init` with the routed banks in `routed` (an FP4 mode at its own group).
+    fn initAs(gpa: std.mem.Allocator, E: c_int, d: c_int, inter: c_int, routed_mode: params.QuantMode, bits: u32, shared_mode: params.QuantMode) !*FfnFixture {
         const f = try gpa.create(FfnFixture);
         errdefer gpa.destroy(f);
         f.sc = Scope.init(gpa, mlx.gpuStream());
@@ -9038,8 +9066,12 @@ const FfnFixture = struct {
         var q: [4]Lin = undefined;
         for (shapes, 0..) |sh, j| {
             const b: u32 = if (j < 2) bits else 8;
-            const mode: params.QuantMode = if (j < 2) .affine else shared_mode;
-            const gs: u32 = if (mode == .mxfp8) 32 else 64;
+            const mode: params.QuantMode = if (j < 2) routed_mode else shared_mode;
+            const gs: u32 = switch (mode) {
+                .mxfp8, .mxfp4 => 32,
+                .nvfp4 => 16,
+                else => 64,
+            };
             var w = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(w);
             try mlx.check(mlx.mlx_random_normal(&w, &sh, 3, .bfloat16, 0, 0.02, key, f.sc.s));
@@ -9350,6 +9382,141 @@ test "dsv41 ffn prefill: the sorted-gather MoE with its activation and combine k
         try testing.expect(@sqrt(ef / tt) < 1e-2);
         try testing.expect(@sqrt(ef) <= 1.25 * @sqrt(ec) + 1e-4 * @sqrt(tt));
     }
+}
+
+test "dsv41 ffn prefill: an mxfp4 gate/up bank takes the paired kernel with the split gathers' and activation's bits" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const L = 2048;
+    const k = 6;
+    const E = 16;
+    // K 512 runs the paired kernel's seg 96 plan, K 1024 the seg 128 plan a release-size prompt chunk takes.
+    for ([_]c_int{ 512, 1024 }) |d| {
+        const f = try FfnFixture.initAs(gpa, E, d, 256, .mxfp4, 4, .affine);
+        defer f.deinit(gpa);
+        const sc = &f.sc;
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 5));
+        var hx = mlx.mlx_array_new();
+        // Wide rows: a share of the gate and up sums pass the clip limit.
+        try mlx.check(mlx.mlx_random_normal(&hx, &[_]c_int{ L, d }, 2, .bfloat16, 0, 8, key, sc.s));
+        const h = try sc.keep(hx);
+        var rng = std.Random.DefaultPrng.init(@intCast(d));
+        var ids: [L * k]u32 = undefined;
+        var ws: [L * k]f32 = undefined;
+        for (0..L) |l| {
+            var used: [E]bool = @splat(false);
+            var j: usize = 0;
+            while (j < k) {
+                const e: usize = @min(E - 1, @as(usize, @intFromFloat(@sqrt(rng.random().float(f32)) * E)));
+                if (used[e]) continue;
+                used[e] = true;
+                ids[l * k + j] = @intCast(e);
+                ws[l * k + j] = 0.05 + rng.random().float(f32);
+                j += 1;
+            }
+        }
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ L, k }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ L, k }, 2, .float32));
+        const r = try sortRoutes(sc, h, idx, wts);
+        const got = (try gateUpPaired(sc, &f.m, &f.ly.experts, r)) orelse return error.PairedDeclined;
+        const want = try gateUpSplit(sc, &f.m, &f.ly.experts, r);
+        const a = try hostF32(got);
+        defer gpa.free(a);
+        const b = try hostF32(want);
+        defer gpa.free(b);
+        for (a, b) |u, v| try testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(u)));
+    }
+}
+
+/// One arm of the prefill MoE bench in a scope of its own: its wall time to the evaluated output, the output on the
+/// host when `out` is given (caller frees).
+fn benchMoeArm(gpa: std.mem.Allocator, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A, paired: bool, out: ?*[]f32) !f64 {
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const t0 = monoUs();
+    const y = if (paired) try moePrefill(&sc, m, ly, x, idx, wts, sh) else blk: {
+        const r = try sortRoutes(&sc, x, idx, wts);
+        break :blk try moeDown(&sc, m, &ly.experts, r, try gateUpSplit(&sc, m, &ly.experts, r), sh);
+    };
+    try evalAll(&.{y});
+    const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+    if (out) |o| o.* = try hostF32(y);
+    return ms;
+}
+
+test "dsv41 bench: a tensor rank's MXFP4 experts over an 8192-row prompt chunk, split gate/up vs the paired kernel (DSV41_BENCH_MOEP)" {
+    if (!env.on(.DSV41_BENCH_MOEP)) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths: 384 experts, each cut to 1152 of its 2304 rows.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 384, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const L = 8192;
+    const k = 6;
+    const E = 384;
+    const d: c_int = @intCast(fx.m.cfg.hidden_size);
+    // Each row's 6 distinct experts drawn by lognormal loads (sigma 0.6): a router's uneven histogram.
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    var cum: [E]f64 = undefined;
+    var tot: f64 = 0;
+    for (&cum) |*c| {
+        tot += @exp(0.6 * rnd.floatNorm(f64));
+        c.* = tot;
+    }
+    const ids = try gpa.alloc(u32, L * k);
+    defer gpa.free(ids);
+    const ws = try gpa.alloc(f32, L * k);
+    defer gpa.free(ws);
+    for (0..L) |l| {
+        var j: usize = 0;
+        pick: while (j < k) {
+            const t = rnd.float(f64) * tot;
+            var e: u32 = 0;
+            while (e + 1 < E and cum[e] < t) e += 1;
+            for (ids[l * k ..][0..j]) |p| if (p == e) continue :pick;
+            ids[l * k + j] = e;
+            ws[l * k + j] = 0.05 + rnd.float(f32);
+            j += 1;
+        }
+    }
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ L, d }, .bfloat16, 0, 1));
+    const idx = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ L, k }, 2, .uint32));
+    const wts = try sc.keep(mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ L, k }, 2, .float32));
+    const sh = try sc.zeros(&.{ L, d }, .bfloat16);
+    try evalAll(&.{ x, idx, wts, sh });
+    const ly = fx.layer(20);
+    // The path `moePrefill` takes first: the paired kernel on this rank's fused bank (null would fall to the split).
+    const r = try sortRoutes(&sc, x, idx, wts);
+    const gu = ly.experts.gu orelse return error.NoFusedBank;
+    _ = (try gateUpPaired(&sc, fx.m, &ly.experts, r)) orelse return error.PairedDeclined;
+    std.debug.print("[dsv41-moep] paired arm engaged: {s} bank, M={d} E={d} N={d} K={d}\n", .{ @tagName(gu.qp.mode), dim(r.sidx, 0), dim(gu.w, 0), dim(gu.w, 1) / 2, d });
+    var split_out: []f32 = &.{};
+    defer gpa.free(split_out);
+    var paired_out: []f32 = &.{};
+    defer gpa.free(paired_out);
+    _ = try benchMoeArm(gpa, fx.m, ly, x, idx, wts, sh, false, &split_out);
+    _ = try benchMoeArm(gpa, fx.m, ly, x, idx, wts, sh, true, &paired_out);
+    for (split_out, paired_out) |a, b| try testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    // ABBA a rep, on a GPU other work shares: each rep's paired-over-split ratio is its two runs side by side.
+    const reps = 15;
+    var t: [2][reps]f64 = undefined;
+    var ratio: [reps]f64 = undefined;
+    for (0..reps) |i| {
+        var lap: [2]f64 = .{ 0, 0 };
+        for ([_]bool{ false, true, true, false }) |paired| lap[@intFromBool(paired)] += try benchMoeArm(gpa, fx.m, ly, x, idx, wts, sh, paired, null) / 2;
+        t[0][i] = lap[0];
+        t[1][i] = lap[1];
+        ratio[i] = lap[1] / lap[0];
+    }
+    for (&t) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &ratio, {}, std.sort.asc(f64));
+    std.debug.print("[dsv41-moep] rank MoE, 8192 rows x 6 of 384 experts, inter 1152: split {d:.2} ms, paired {d:.2} ms (medians of {d}), paired/split ratio median {d:.3} [{d:.3}, {d:.3}]; outputs bit-equal\n", .{ t[0][reps / 2], t[1][reps / 2], reps, ratio[reps / 2], ratio[0], ratio[reps - 1] });
 }
 
 test "dsv41 ffn prefill, GGUF experts: the matrix units' fused gate+up and down stay within twice the per-pair gathers' distance from f32 truth" {
