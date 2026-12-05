@@ -386,7 +386,8 @@ extension MediaBundle {
     /// gated base repo); ready when the transformer file + three subdirs + config
     /// are present. Unlike FLUX the transformer is a top-level FILE, not a
     /// `transformer/` subdir — hence its own readyMarkers.
-    static func krea(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+    static func krea(repo: String, displayName: String, sizeGB: Double,
+                     transformer: String = "transformer_mixed_4_8.safetensors") -> MediaBundle {
         MediaBundle(
             id: "krea:\(repo)",
             displayName: displayName,
@@ -394,7 +395,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "transformer_mixed_4_8.safetensors", "vae", "text_encoder", "tokenizer"]
+                    readyMarkers: ["config.json", transformer, "vae", "text_encoder", "tokenizer"]
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -738,6 +739,9 @@ extension ImageModelPreset {
         switch variant {
         case .krea2Turbo:
             return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .krea2Raw:
+            // A Raw pack is Krea's bf16 DiT beside a Turbo pack's encoder, VAE and tokenizer.
+            return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB), transformer: "transformer_bf16.safetensors")
         case .mageFlowTurbo, .mageFlowEditTurbo:
             return .mageFlow(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
         case .qwenImage21, .qwenImage21Turbo:
