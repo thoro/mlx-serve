@@ -569,6 +569,8 @@ pub const Dsv41Model = struct {
     ds_prof: ?dsv4.DsparkProfile = null,
     ds_prof_head_ns: u64 = 0,
     ds_prof_comp_sync_ns: u64 = 0,
+    /// The prompt chunk whose encoder layers `DSV41_PREFILL_PROFILE` is timing (`profLap`); null otherwise.
+    prof: ?*PrefillProf = null,
     /// The last draft's time, host sync included (`DsparkProfile`).
     ds_draft_ns: u64 = 0,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
@@ -4715,6 +4717,7 @@ pub fn addShared(sc: *Scope, m: *const Dsv41Model, y: A, sy: A) !A {
 pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
     const ly = &m.layers[li];
     const r = try route(sc, m, ly, x, img);
+    try profLap(m, .route, &.{ r.idx, r.wts });
     // The DSpark stages' experts stay resident.
     if (li < m.n_layers) if (m.streamed) |src| {
         // A wide call's routed sum and the shared expert in one combine (the same f32 words).
@@ -4731,7 +4734,10 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
     };
     if (ly.experts.ext) |*e| return withShared(sc, m, ly, x, try routedOutside(sc, m, e, x, r.idx, r.wts));
     const y = try moePartial(sc, m, ly, x, r.idx, r.wts);
-    return if (li < m.n_layers or m.draft_shard) tpSum(sc, m, y) else sc.astype(y, m.act);
+    try profLap(m, .experts, &.{y});
+    const summed = if (li < m.n_layers or m.draft_shard) try tpSum(sc, m, y) else try sc.astype(y, m.act);
+    try profLap(m, .moe_sum, &.{summed});
+    return summed;
 }
 
 /// How a tensor group's sums carry their parts: `auto` keeps a pair's rule and sums past a pair in the activation dtype
@@ -5514,6 +5520,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         return error.Dsv41DecodeOnStaleState;
     }
     const p0 = st.n;
+    var prof: ?PrefillProf = if (given == .host and L > region_rows and want != .replay and env.on(.DSV41_PREFILL_PROFILE)) .{ .gpa = gpa, .t_chunk = monoUs() } else null;
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
     var rank0_tok: A = none;
@@ -5667,7 +5674,13 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         from = p.hi;
     }
     const enc_hi = if (tail != null or want == .encode) m.ced_split.? else m.n_layers;
-    try runLayers(m, gpa, st, &sp, held, from, enc_hi);
+    if (prof) |*p| try p.lapState(.setup, st, held);
+    {
+        m.prof = if (prof) |*p| p else null;
+        defer m.prof = null;
+        try runLayers(m, gpa, st, &sp, held, from, enc_hi);
+    }
+    if (prof) |*p| try p.lapState(.encoder, st, held);
     if (want == .encode) {
         try cedCompress(m, gpa, st, &sp, enc_hi);
         st.decoder_stale = true;
@@ -5679,6 +5692,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         defer ev.deinit(gpa);
         for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
         try asyncEvalAll(ev.items);
+        if (prof) |*p| {
+            try p.lapState(.ced_comp, st, held);
+            p.report(if (m.tp) |t| t.rank else 0, p0, L, if (prefetch) |pf| pf.waited_ms else null);
+        }
         return none;
     }
     if (tail) |tl| {
@@ -5686,11 +5703,13 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         tsp.whole = held[held.len - 2 ..][0..2];
         tsp.floor = tsp.p0;
         try cedReplayIn(m, gpa, st, &sp, &tsp, enc_hi);
+        if (prof) |*p| try p.lapState(.ced_comp, st, held);
         m.ced_stats.chunks += 1;
         m.ced_stats.skipped += L - tl;
         log.info("[dsv41] CED prefill: {d} rows encoder-only, replay {d} rows\n", .{ L - tl, tl });
         if (prefetch) |pf| log.debug("[dsv41] the chunk waited {d} ms on its Engram rows{s}\n", .{ pf.waited_ms, if (m.engrams[0].table.past_cache.load(.acquire)) ", codes past the page cache" else "" });
         try runLayers(m, gpa, st, &tsp, held, enc_hi, m.n_layers);
+        if (prof) |*p| try p.lapState(.replay, st, held);
         sp = tsp;
     }
     st.n = p0 + L;
@@ -5744,12 +5763,72 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
+    if (prof) |*p| {
+        try p.lap(.final, ev.items);
+        p.report(if (m.tp) |t| t.rank else 0, p0, L, if (prefetch) |pf| pf.waited_ms else null);
+    }
     return sc.out(logits);
 }
 
 fn monoUs() i64 {
     const io = std.Io.Threaded.global_single_threaded.io();
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), 1000));
+}
+
+/// `DSV41_PREFILL_PROFILE`: a prompt chunk's wall time by stage, each stage evaluated and waited for at its end. The
+/// stages lose their overlap (host with GPU, the CPU-stream sums with compute): the line gives shares of a slower chunk.
+const PrefillProf = struct {
+    /// The chunk's stages, then a wide layer's (summed over the encoder's wide layers, inside `encoder`).
+    const Stage = enum { setup, encoder, ced_comp, replay, final, engram, hc_qkv, compress, idx_topk, attn, wo_a, wo_b, span_sums, hc_ffn, route, experts, moe_sum, hc_expand };
+    gpa: std.mem.Allocator,
+    us: std.EnumArray(Stage, i64) = .initFill(0),
+    /// The end of the chunk's last stage, and of the wide layer's last stage (null outside a wide layer: a layer that
+    /// runs span by span is timed only whole, inside `encoder`).
+    t_chunk: i64,
+    t_layer: ?i64 = null,
+
+    /// `xs` evaluated (none skipped): the time since the last stage of its level is `stage`'s.
+    fn lap(p: *PrefillProf, stage: Stage, xs: []const A) !void {
+        const chunk = @intFromEnum(stage) < @intFromEnum(Stage.engram);
+        if (!chunk and p.t_layer == null) return;
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(p.gpa);
+        for (xs) |x| if (x.ctx != null) try ev.append(p.gpa, x);
+        try evalAll(ev.items);
+        const now = monoUs();
+        p.us.set(stage, p.us.get(stage) + now - (if (chunk) p.t_chunk else p.t_layer.?));
+        if (chunk) p.t_chunk = now else p.t_layer = now;
+    }
+
+    /// `lap` over `xs` and every layer's state.
+    fn lapState(p: *PrefillProf, stage: Stage, st: *const State, xs: []const A) !void {
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(p.gpa);
+        try ev.appendSlice(p.gpa, xs);
+        for (st.layers) |*ls| try appendLayerState(p.gpa, &ev, ls);
+        try p.lap(stage, ev.items);
+    }
+
+    /// One info line, every value in ms; `other` is the encoder's time outside its wide layers' stages, `engram_wait`
+    /// this process's own wait on its Engram reads (null: no Engram read).
+    fn report(p: *const PrefillProf, rank: u32, p0: usize, L: usize, engram_wait: ?i64) void {
+        var buf: [640]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var total: i64 = 0;
+        var other: i64 = 0;
+        for (std.enums.values(Stage)) |s| {
+            const v = p.us.get(s);
+            if (@intFromEnum(s) < @intFromEnum(Stage.engram)) total += v else other -= v;
+            w.print(" {s}={d:.1}", .{ @tagName(s), @as(f64, @floatFromInt(v)) / 1000.0 }) catch {};
+        }
+        other += p.us.get(.encoder);
+        log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait });
+    }
+};
+
+/// A wide layer's stage of a profiled chunk (`PrefillProf.lap`); nothing otherwise.
+fn profLap(m: *const Dsv41Model, stage: PrefillProf.Stage, xs: []const A) !void {
+    if (m.prof) |p| try p.lap(stage, xs);
 }
 
 /// Layers [lo, hi) over every span of `sp`, one layer at a time; `held` is every array crossing
@@ -6136,7 +6215,12 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     defer sc.deinit();
     const parts = try gpa.alloc(A, n_spans);
     defer gpa.free(parts);
+    if (m.prof) |p| p.t_layer = monoUs();
+    defer if (m.prof) |p| {
+        p.t_layer = null;
+    };
     for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
+    try profLap(m, .engram, parts);
     // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
     // Engram rows, and nothing replaced a span since): the same words, no copy.
     const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
@@ -6166,6 +6250,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // records).
     const q_tail = m.attn_gather != null and m.trace == null and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
     const pj = try qkvProjWith(&sc, m, ly, ropeFor(m, li).fwd, pa.h, pos, q_tail);
+    try profLap(m, .hc_qkv, &.{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb, pj.q, pj.kv, pj.qr, pj.qt });
     const heads = try gpa.alloc(A, n_spans);
     defer gpa.free(heads);
     var n_heads: usize = 0;
@@ -6198,6 +6283,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         defer csc.deinit();
         try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
     };
+    if (m.prof) |p| try p.lapState(.compress, st, &.{});
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
@@ -6219,9 +6305,11 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             sat.headsSpan(in_run == 0 and full and runGathers(&m.cfg, src_ratio, sp.p0 + sp.bounds(r0)[0], sp.span, run), in_run == 0, in_run * sp.span);
         }
         var o_k = try attention(&ssc, m, st, li, try ssc.slice(pa.h, 0, lo, hi), sp.p0 + lo, &sh, span_pj);
+        try profLap(m, .idx_topk, &.{ sh.topk, sh.cand });
         // Each span (or each run of spans) takes its own `wo_a`: the rows the chunk's `wo_b` reads, not the heads, are
         // joined. Heads the core handed back plain are roped and grouped here.
         if (!sh.grouped) o_k = try ssc.transpose(try ssc.reshape(try ropeTail(&ssc, m, o_k, ropeFor(m, li).inv, try ssc.i(ci(sp.p0 + lo)), 1.0), &.{ ci(hi - lo), og, -1 }), &.{ 1, 0, 2 });
+        try profLap(m, .attn, &.{o_k});
         if (run > 1) {
             if (run_scope == null) run_scope = Scope.init(gpa, m.s);
             run_heads[in_run] = try run_scope.?.keep(ssc.out(o_k));
@@ -6244,8 +6332,12 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         } else {
             if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) woa_dense = try ly.wo_a.dense(&sc, m.act);
             const oa = try attnOutA(&ssc, m, ly, o_k, if (woa_dense.ctx != null) woa_dense else null);
+            try profLap(m, .wo_a, &.{oa});
             // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
-            heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
+            const ob = if (m.tp != null) try ly.wo_b.apply(&ssc, oa) else oa;
+            try profLap(m, .wo_b, &.{ob});
+            heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, ob) else oa));
+            try profLap(m, .span_sums, &.{heads[n_heads]});
             n_heads += 1;
         }
         hold(&sp.topks[k], sh.topk);
@@ -6262,11 +6354,13 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         }
     }
     const y = try abl.ablate(&sc, m, .attn(li), if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
+    try profLap(m, .wo_b, &.{y});
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
     const x1_scratch = m.streamed != null and sp.L >= scratch_rows and mlx.streamIsGpu(m.s) and m.ablation == null;
     const pf = if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    try profLap(m, .hc_ffn, &.{ pf.x1, pf.h, pf.z, pf.sp.pre, pf.sp.post, pf.sp.comb });
     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
     const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
@@ -6295,6 +6389,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // streams are read after the call's last eval (the CED replay, the head, the next chunk).
         const into = pf.in_region and k0 == 0 and k1 == n_spans and next_wide and (m.n_mtp == 0 or m.dsparkTarget(li + 1) == null);
         const xg = if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, .ffn(li), x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, .ffn(li), try moe(&gsc, m, li, hg, img)), &sf);
+        try profLap(m, .hc_expand, &.{xg});
         // scratch_x1.zig: the region's next writer waits for this, its last reader.
         if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
         for (k0..k1) |k| {

@@ -2375,14 +2375,15 @@ pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
         const mean_us = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(iters)) / 1000.0;
         log.info("[dist-probe] round trip {d:>9} B: mean {d:>9.1} us, best {d:>9.1} us, {d:>6.2} GB/s each way\n", .{ n * 4, mean_us, @as(f64, @floatFromInt(best)) / 1000.0, 2.0 * bytes / (mean_us * 1000.0) });
     }
-    for ([_]c_int{ 10240, 262144 }) |n| {
+    // bf16 elements: 20 KB, 512 KB, a 256-row prompt span's sum (2.6 MB) and an 8192-row chunk's MoE sum (84 MB).
+    for ([_]c_int{ 10240, 262144, 256 * 5120, 8192 * 5120 }) |n| {
         const shape = [_]c_int{n};
         var x = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&x, &shape, 1, .bfloat16, s));
         defer _ = mlx.mlx_array_free(x);
         try evalOne(x);
         var total: u64 = 0;
-        const iters: u32 = 200;
+        const iters: u32 = if (n > 1_000_000) 20 else 200;
         var v: f32 = 0;
         for (0..iters + 5) |i| {
             var sw = io_util.Stopwatch.init(io);
