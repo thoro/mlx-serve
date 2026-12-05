@@ -1654,7 +1654,7 @@ fn noteTpStep(p0: usize, rows: usize) void {
 }
 
 /// Host, DeepSeek-V4.1 tensor: one step's ids to the worker, which runs the same forward on its halves.
-fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array) anyerror!void {
+fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, want: dsv41_mod.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
     const self = peer() orelse return error.DistWorkerNotJoined;
     if (!self.ready) try self.awaitReady();
     noteTpStep(p0, ids.len);
@@ -1662,14 +1662,14 @@ fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool,
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     self.exchanges += 1;
-    const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(all)) << 1 | @as(i32, @intFromBool(verify)) << 2 | @as(i32, @intFromBool(images != null)) << 3 | @as(i32, @intFromBool(vision)) << 4;
+    const flags = tpStepFlags(snap, want, verify, images != null, vision);
     // Sent now, on the CPU stream alone: `sendOrdered` chains its sends through the GPU stream, and a GPU wait on a send
     // that blocks until the worker's receive deadlocked MLX's fast fences. Each worker gets its whole step before the
     // next, and all of them before this rank builds the step's first sum: a worker blocks only in a sum, which needs
     // every rank, so no send waits on a rank that waits on another.
     for (1..self.link.size) |k| {
         const dst: u32 = @intCast(k);
-        try sendMsg(&self.link, tpHeader(ids, p0, flags, gen), dst);
+        try sendMsg(&self.link, tpHeader(ids, p0, flags, gen, next_rows), dst);
         if (ids.len > 1) try sendNow(&self.link, a, dst);
         if (images) |r| try sendNow(&self.link, r, dst);
     }
@@ -1833,9 +1833,27 @@ fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
-/// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
-fn tpHeader(ids: []const u32, p0: usize, flags: i32, gen: u64) Msg {
-    return .{ OP_DSV41_TP, @intCast(ids.len), @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, if (ids.len == 1) @intCast(ids[0]) else 0, @intCast(gen & 0x7fffffff), @intCast(gen >> 31) };
+/// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself, else
+/// the rows rank 0's read-ahead expects next (0: as many as this step's).
+fn tpHeader(ids: []const u32, p0: usize, flags: i32, gen: u64, next_rows: ?usize) Msg {
+    return .{ OP_DSV41_TP, @intCast(ids.len), @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, if (ids.len == 1) @intCast(ids[0]) else @intCast(next_rows orelse 0), @intCast(gen & 0x7fffffff), @intCast(gen >> 31) };
+}
+
+/// A tensor step's flags: bit 0 a snapshot at its end, 1 every row's logits, 2 a verify chunk, 3 its image rows follow,
+/// 4 its request has image rows, 5 encoder layers only (`Want.encode`).
+fn tpStepFlags(snap: bool, want: dsv41_mod.Want, verify: bool, images: bool, vision: bool) i32 {
+    return @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(want == .all)) << 1 | @as(i32, @intFromBool(verify)) << 2 |
+        @as(i32, @intFromBool(images)) << 3 | @as(i32, @intFromBool(vision)) << 4 | @as(i32, @intFromBool(want == .encode)) << 5;
+}
+
+/// The passes a tensor step's flags ask of a worker (`tpStepFlags`).
+fn tpStepWant(flags: i32) dsv41_mod.Want {
+    return if (flags & 2 != 0) .all else if (flags & 32 != 0) .encode else .last;
+}
+
+/// The rows rank 0's read-ahead expects after a tensor step (`tpHeader`), null when as many as the step's.
+fn tpNextRows(m: Msg) ?usize {
+    return if (m[1] > 1 and m[5] > 0) @intCast(m[5]) else null;
 }
 
 fn joined(lo: i32, hi: i32) u64 {
@@ -1873,12 +1891,25 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
 }
 
 test "tensor step header: one id and the state's gen ride in it" {
-    const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3);
+    const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3, null);
     try std.testing.expectEqual(@as(i32, 129279), m[5]);
     try std.testing.expectEqual(@as(i32, 4), m[4]);
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[2], m[3]));
     try std.testing.expectEqual(@as(u64, (1 << 40) + 3), joined(m[6], m[7]));
-    try std.testing.expectEqual(@as(i32, 0), tpHeader(&.{ 1, 2 }, 0, 0, 1)[5]);
+    try std.testing.expectEqual(@as(i32, 0), tpHeader(&.{ 1, 2 }, 0, 0, 1, null)[5]);
+}
+
+test "tensor step header: the passes a step runs and the rows its read-ahead expects next reach the worker" {
+    for ([_]dsv41_mod.Want{ .last, .all, .encode }) |want| for ([_]bool{ false, true }) |on| {
+        const flags = tpStepFlags(on, want, on, on, on);
+        try std.testing.expectEqual(want, tpStepWant(flags));
+        try std.testing.expectEqual(on, flags & 1 != 0 and flags & 4 != 0 and flags & 8 != 0 and flags & 16 != 0);
+    };
+    const ids = [_]u32{ 1, 2, 3 };
+    try std.testing.expectEqual(@as(?usize, 4096), tpNextRows(tpHeader(&ids, 0, 0, 1, 4096)));
+    try std.testing.expectEqual(@as(?usize, null), tpNextRows(tpHeader(&ids, 0, 0, 1, null)));
+    // One row carries its id there.
+    try std.testing.expectEqual(@as(?usize, null), tpNextRows(tpHeader(&.{7}, 0, 0, 1, 4096)));
 }
 
 test "tensor read-ahead prompt header: the state's gen and the id count ride in it" {
@@ -2033,7 +2064,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 if (msg[4] & 8 != 0) images = try queuedRecv(link, &.{ @intCast(m.imageRows(ids)), @intCast(m.cfg.hidden_size) }, m.act, 0);
                 noteTpStep(p0, L);
                 // Bit 4: rank 0's step runs beside its request's image rows.
-                try dsv41_mod.tpWorkerStep(m, allocator, &parked, joined(msg[6], msg[7]), ids, p0, msg[4] & 1 != 0, if (msg[4] & 2 != 0) .all else .last, msg[4] & 4 != 0, msg[4] & 16 != 0, if (images.ctx != null) images else null);
+                try dsv41_mod.tpWorkerStep(m, allocator, &parked, joined(msg[6], msg[7]), ids, p0, msg[4] & 1 != 0, tpStepWant(msg[4]), msg[4] & 4 != 0, msg[4] & 16 != 0, if (images.ctx != null) images else null, tpNextRows(msg));
                 steps += 1;
             },
             OP_DSV41_TP_PIPE => {

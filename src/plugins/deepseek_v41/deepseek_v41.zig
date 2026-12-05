@@ -1826,9 +1826,10 @@ const ClusterHooksState = struct {
     /// by distributed.zig on every rank.
     tp_gather: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel, rank 0: one step's ids at `p0` to the other ranks before its forward is built; `snap`: the
-    /// step ends at the armed snapshot; `all`: every row's logits; `vision`: the step runs beside its request's image
-    /// rows; `images`: the rows its image positions take (`chunkImageRows`, evaluated). Set by distributed.zig.
-    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?A) anyerror!void = null,
+    /// step ends at the armed snapshot; `want`: the passes it runs (`.encode`: no decoder replay); `vision`: the step
+    /// runs beside its request's image rows; `images`: the rows its image positions take (`chunkImageRows`,
+    /// evaluated); `next_rows`: the width its read-ahead expects next (`Dsv41Model.next_rows`). Set by distributed.zig.
+    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void = null,
     /// Tensor parallel, rank 0: the prompt it armed on the state `gen` (`tpPrompt`), whose chunks every rank reads ahead
     /// from. Set by distributed.zig.
     tp_prompt: ?*const fn (gen: u64, ids: []const u32) anyerror!void = null,
@@ -5538,7 +5539,7 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
-    if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
+    if (want == .encode and (m.ced_split == null or m.pair != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
@@ -5667,7 +5668,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
         try tpArm(m, st, m.state_gen);
         try tpPrompt(m, m.state_gen);
-        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null);
+        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null, m.next_rows);
     };
 
     // Engram row ids for the whole chunk (host hash); the rows themselves are
@@ -5768,6 +5769,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         try runLayers(m, gpa, st, &sp, held, from, enc_hi);
     }
     if (prof) |*p| try p.lapState(.encoder, st, held);
+    if (enc_hi < m.n_layers) if (prefetch) |pf| log.debug("[dsv41] the chunk waited {d} ms on its Engram rows{s}\n", .{ pf.waited_ms, if (m.engrams[0].table.past_cache.load(.acquire)) ", codes past the page cache" else "" });
     if (want == .encode) {
         try cedCompress(m, gpa, st, &sp, enc_hi);
         st.decoder_stale = true;
@@ -5794,7 +5796,6 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         m.ced_stats.chunks += 1;
         m.ced_stats.skipped += L - tl;
         log.info("[dsv41] CED prefill: {d} rows encoder-only, replay {d} rows\n", .{ L - tl, tl });
-        if (prefetch) |pf| log.debug("[dsv41] the chunk waited {d} ms on its Engram rows{s}\n", .{ pf.waited_ms, if (m.engrams[0].table.past_cache.load(.acquire)) ", codes past the page cache" else "" });
         try runLayers(m, gpa, st, &tsp, held, enc_hi, m.n_layers);
         if (prof) |*p| try p.lapState(.replay, st, held);
         sp = tsp;
@@ -6269,9 +6270,11 @@ pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 /// rank's slices. The state follows rank 0's as a pair worker's does (`workerStep`): a step at 0 starts a new one, a
 /// step behind it rewinds to the snapshot, `snap` takes one after it, and a `verify` chunk rolls back to where the next
 /// step starts. `vision` (rank 0's step runs beside image rows) hashes Engram ids as rank 0 does, the next chunk's too;
-/// image rows without it are a diverged peer's.
-pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, vision: bool, images: ?A) !void {
+/// image rows without it are a diverged peer's. `want` and `next_rows` are rank 0's, so both read and run alike.
+pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, vision: bool, images: ?A, next_rows: ?usize) !void {
     if (images != null and !vision) return error.DistPeerDiverged;
+    m.next_rows = next_rows;
+    defer m.next_rows = null;
     try tpActivate(m, parked, gen);
     try followVerify(m, p0);
     if (p0 == 0 or m.dec_state == null) {
@@ -7435,8 +7438,9 @@ pub fn snapshotStateAtChunk(m: *const Dsv41Model, st: *State, gen: u64) !void {
     try snapshotStateIfDue(st, gen);
 }
 
+/// Under `tp` rank 0 alone asks; its step header carries the answer (`Want.encode`).
 fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) bool {
-    if (m.ced_split == null or m.pair != null or m.tp != null) return false;
+    if (m.ced_split == null or m.pair != null) return false;
     if (st.verify != null or m.trace != null or vision != null or !cedEnabled()) return false;
     const min_chunk = m.cfg.sliding_window + m.ced_min_skip;
     if (ids.len < min_chunk) return false;
@@ -7473,7 +7477,7 @@ const LEAD_MIN: usize = 4096;
 /// `extendIds` of a prompt chunk for `want` (`.last` or `.encode`), its lead (`leadRows`) run first without the
 /// decoder's replay, which the rest of the chunk makes at its own end when `want == .last`.
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, vision: ?VisionRows) !A {
-    const whole = m.engrams.len == 0 or m.pair != null or m.tp != null or m.streamed != null or m.trace != null or
+    const whole = m.engrams.len == 0 or m.pair != null or m.streamed != null or m.trace != null or
         m.ced_split == null or st.verify != null or !cedEnabled();
     const ahead = if (armedOf(m, st)) |a| a.ahead else null;
     const lead = if (whole) 0 else leadRows(ids.len, if (ahead) |a| a.covers(st.n, ids.len) else false);
