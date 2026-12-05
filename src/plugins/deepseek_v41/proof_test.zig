@@ -718,10 +718,10 @@ const TpLink = struct {
         try dsv41.holdPrompt(w, gen, ids);
     }
 
-    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
+    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
         on_worker = true;
         defer on_worker = false;
-        try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, verify, vision, images, next_rows);
+        try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, replay, verify, vision, images, next_rows);
     }
 };
 
@@ -748,7 +748,7 @@ fn expectSameState(a: *const dsv41.State, b: *const dsv41.State) !void {
     }
 }
 
-test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its interior chunks encoder-only and end as replaying every chunk does" {
+test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its interior chunks encoder-only and end as replaying every chunk does, each replaying where rank 0 does" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -783,7 +783,8 @@ test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its inter
         const worker = (@as(*v41.Model, @ptrCast(@alignCast(rk[1].m)))).mdl;
         const w: usize = host.cfg.sliding_window;
         host.ced_min_skip = w;
-        worker.ced_min_skip = w;
+        // The worker's own setting would run arm 0's chunk 1 whole: it replays where rank 0 does.
+        worker.ced_min_skip = 2 * 4096;
         host.tp = .{ .rank = 0, .size = 2 };
         worker.tp = .{ .rank = 1, .size = 2 };
         var parked: dsv41.Parked = .init(testing.allocator);
@@ -1156,7 +1157,7 @@ test "deepseek_v41 read-ahead: a tensor worker reads an image chunk's rows ahead
     try dsv41.holdPrompt(mdl, gen, &p);
     var parked: dsv41.Parked = .init(testing.allocator);
     defer dsv41.dropParked(&parked);
-    try dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[0..32], 0, false, .last, false, true, null, null);
+    try dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[0..32], 0, false, .last, false, false, true, null, null);
     const ra = mdl.armed.get(gen).?.ahead orelse return error.TestExpectedReadAhead;
     var comp: [32]u32 = undefined;
     for (p[32..], &comp) |x, *o| o.* = if (x == image) engram.Hash.DEAD else x;
@@ -1169,7 +1170,7 @@ test "deepseek_v41 read-ahead: a tensor worker reads an image chunk's rows ahead
     // Image rows beside a step rank 0 runs without them are a diverged peer's.
     const rows = mlx.mlx_array_new_float(0);
     defer _ = mlx.mlx_array_free(rows);
-    try testing.expectError(error.DistPeerDiverged, dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[32..], 32, false, .last, false, false, rows, null));
+    try testing.expectError(error.DistPeerDiverged, dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[32..], 32, false, .last, false, false, false, rows, null));
 }
 
 test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen its steps carry, and the worker reads the same rows ahead" {
@@ -1208,10 +1209,10 @@ test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen 
             n += 1;
             try dsv41.holdPrompt(w, gen, ids);
         }
-        fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
+        fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
             sent[n] = .{ .prompt = false, .gen = gen };
             n += 1;
-            try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, verify, vision, images, next_rows);
+            try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, replay, verify, vision, images, next_rows);
         }
     };
     Link.w = worker;

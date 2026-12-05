@@ -78,8 +78,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).
 - Under `tp` rank 0 alone holds the vision tower: a chunk's image rows ride with its step (`tp_step` `images`), the
   worker splices them at offset 0, so a rank's splice must depend only on the chunk's own rows (`chunkImageRows`).
-- Under `tp` rank 0 alone decides a prompt chunk's passes (`canEncodeChunk`, `leadRows`): its step header carries
-  `Want.encode` and the width its read-ahead expects next, and the worker runs exactly those, or the ranks' sums part.
+- Under `tp` rank 0 alone decides a prompt chunk's passes (`canEncodeChunk`, `leadRows`, `cedTail`): its step header
+  carries `Want.encode`, whether the chunk replays its decoder tail (flag bit 6) and the width its read-ahead expects
+  next; the worker runs exactly those whatever its own CED settings, or the ranks' sums part.
 - A chunk reads the next one's Engram rows ahead from its state's armed prompt (`Armed`, by gen, freed in `tpFree`;
   no other state's step takes or drops it) and adopts a grid only if it holds the chunk's own ids (`Prefetch.matches`).
   Under `tp` rank 0 sends it with the gen before the state's step (`tpPrompt`); a worker hashes with rank 0's `vision`.

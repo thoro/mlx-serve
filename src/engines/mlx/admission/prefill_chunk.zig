@@ -48,9 +48,9 @@ const dsv4PrefillMemoryNeeded = @import("../../../plugins/deepseek_v4/bill.zig")
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_BYTES;
 
-/// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config.
-pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
-    return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
+/// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config, its state at `kv_per_token`.
+pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, kv_per_token: u64, seq: u64, chunk: u64) u64 {
+    return dsv41_mod.prefillBytes(config, kv_per_token, seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
 }
 const prefillStreamBytesPerToken = @import("bills.zig").prefillStreamBytesPerToken;
 const prefillDequantWeightBytes = @import("bills.zig").prefillDequantWeightBytes;
@@ -257,7 +257,7 @@ pub fn prefillNeededAtChunk(
     // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
     // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, config.kvBytesPerToken(), seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
@@ -1606,6 +1606,18 @@ test "chunk width: a DeepSeek-V4.1 widen is priced against the live headroom les
     try t.expect(adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, 0));
     // A writer staging what is left refuses it.
     try t.expect(!adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, room));
+}
+
+test "chunk width: a DeepSeek-V4.1 widen deep into a long prompt prices the state rows the chunk adds, not those already live" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    // The same pack with no state per token: the difference is all the widen prices of the state.
+    var flat = cfg;
+    flat.dsv41_kv_sources = 0;
+    try t.expectEqual(@as(u64, 0), flat.kvBytesPerToken());
+    const pos: u64 = 400_000;
+    try t.expectEqual(8192 * cfg.kvBytesPerToken(), prefillChunkCost(&cfg, 16, 8192, pos) - prefillChunkCost(&flat, 16, 8192, pos));
 }
 
 test "adaptivePrefillWidth: the widen prices the QSA sheet at the LIVE KV, not at one chunk" {
