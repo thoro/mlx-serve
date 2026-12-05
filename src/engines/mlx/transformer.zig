@@ -1050,4 +1050,5 @@ test {
     _ = @import("../../sdk/blocks/moe/verify_kernels.zig");
     _ = @import("modules/shell.zig");
     _ = @import("../../plugins/flint/fixtures.zig");
+    _ = @import("../../plugins/llama/ministral3_fixtures.zig");
 }
