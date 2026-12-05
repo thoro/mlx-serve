@@ -8,3 +8,4 @@ lib/mlx-src patches/mlx-metal-wide-reserve.patch
 lib/mlx-src patches/mlx-jaccl-wide-rdma.patch
 lib/mlx-src patches/mlx-jaccl-wire-min.patch
 lib/mlx-src patches/mlx-jaccl-dec-sums.patch
+lib/mlx-src patches/mlx-nax-g17d-long-k-tiles.patch
