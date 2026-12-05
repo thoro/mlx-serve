@@ -637,7 +637,7 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
     }
 }
 
-test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED never encode" {
+test "deepseek_v41 CED encode interior: all_rows, pair and disabled CED never encode" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -660,15 +660,12 @@ test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED neve
     try testing.expectEqual(@as(u64, 0), m.mdl.ced_stats.encode_chunks);
     v41.table.release_slot.?(t.m, 1);
 
-    // 2) `m.pair != null` and `m.tp != null` refuse `Want.encode`.
+    // 2) `m.pair != null` refuses `Want.encode` (a tensor split's: the next test).
     var st = try dsv41.initState(m.mdl, testing.allocator);
     defer st.deinit();
     m.mdl.pair = .{ .lo = 1, .hi = 2, .worker = false };
     try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
     m.mdl.pair = null;
-    m.mdl.tp = .{ .rank = 0, .size = 4 };
-    try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
-    m.mdl.tp = null;
 
     // 3) Disabled CED (`MLX_SERVE_DSV41_CED=0`) never encodes even on `.none` forwards.
     const prev_ced = env.get(.MLX_SERVE_DSV41_CED);
@@ -682,6 +679,151 @@ test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED neve
     try slotForwardNoLogits(t, .prefill, &.{2}, p[0..16], &.{0});
     try testing.expectEqual(@as(u64, 0), m.mdl.ced_stats.encode_chunks);
     try testing.expect(!m.mdl.dec_state.?.decoder_stale);
+}
+
+/// Rank 0 and a worker of a tensor pair in one process, each holding the whole model (a sum is its own part): rank 0's
+/// step runs on the worker as it arrives, and every sum each rank builds is logged by its size.
+const TpLink = struct {
+    var w: *dsv41.Dsv41Model = undefined;
+    var park: *dsv41.Parked = undefined;
+    var on_worker = false;
+    var sums: [2]std.ArrayList(usize) = .{ .empty, .empty };
+
+    fn join(worker: *dsv41.Dsv41Model, parked: *dsv41.Parked) void {
+        w = worker;
+        park = parked;
+        const hooks = dsv41.clusterHooks();
+        hooks.tp_sum = &sum;
+        hooks.tp_prompt = &prompt;
+        hooks.tp_step = &step;
+    }
+
+    fn leave() void {
+        const hooks = dsv41.clusterHooks();
+        hooks.tp_sum = null;
+        hooks.tp_prompt = null;
+        hooks.tp_step = null;
+        for (&sums) |*s| s.deinit(testing.allocator);
+        sums = .{ .empty, .empty };
+    }
+
+    fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+        try sums[@intFromBool(on_worker)].append(testing.allocator, mlx.mlx_array_size(x));
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&o, x));
+        return o;
+    }
+
+    fn prompt(gen: u64, ids: []const u32) anyerror!void {
+        try dsv41.holdPrompt(w, gen, ids);
+    }
+
+    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
+        on_worker = true;
+        defer on_worker = false;
+        try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, verify, vision, images, next_rows);
+    }
+};
+
+/// Every cache row of two states, bit for bit.
+fn expectSameState(a: *const dsv41.State, b: *const dsv41.State) !void {
+    try testing.expectEqual(a.n, b.n);
+    try testing.expectEqual(a.decoder_stale, b.decoder_stale);
+    for (a.layers, b.layers) |*x, *y| {
+        try expectRowsEqual(x.win.buf, y.win.buf, 0, x.win.cap, x.win.cap);
+        inline for (.{ "comp", "idx_k" }) |f| if (@field(x, f)) |rows| {
+            try testing.expectEqual(rows.used, @field(y, f).?.used);
+            try expectRowsEqual(rows.buf, @field(y, f).?.buf, 0, rows.used, rows.used);
+        };
+        inline for (.{ "pend_kv", "pend_gate" }) |f| {
+            try testing.expectEqual(@field(x, f).ctx == null, @field(y, f).ctx == null);
+            if (@field(x, f).ctx != null) {
+                const u = try hostRows(@field(x, f));
+                defer testing.allocator.free(u);
+                const v = try hostRows(@field(y, f));
+                defer testing.allocator.free(v);
+                try testing.expectEqualSlices(f32, u, v);
+            }
+        }
+    }
+}
+
+test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its interior chunks encoder-only and end as replaying every chunk does" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    var p: [8705]u32 = undefined; // a cold 4096-row chunk (its lead runs first), one read ahead, a replayed one, the last row
+    for (&p, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    const chunks = [_][2]usize{ .{ 0, 4096 }, .{ 4096, 8192 }, .{ 8192, 8704 } };
+
+    // Arm 0 asks each chunk's logits, so every chunk replays the decoder; arm 1 asks none, so rank 0 decides.
+    var twins: [2][2]*Twin = undefined;
+    var opened: usize = 0;
+    defer for (twins[0..opened]) |rk| for (rk) |t| t.close();
+    var logits: [2][]f32 = undefined;
+    var made: usize = 0;
+    defer for (logits[0..made]) |l| testing.allocator.free(l);
+    var sums: [2]usize = undefined;
+    for (&twins, &logits, &sums, 0..) |*rk, *out, *n_sums, arm| {
+        rk[0] = try engramTwin(files, dir);
+        rk[1] = engramTwin(files, dir) catch |e| {
+            rk[0].close();
+            return e;
+        };
+        opened += 1;
+        const host = (@as(*v41.Model, @ptrCast(@alignCast(rk[0].m)))).mdl;
+        const worker = (@as(*v41.Model, @ptrCast(@alignCast(rk[1].m)))).mdl;
+        const w: usize = host.cfg.sliding_window;
+        host.ced_min_skip = w;
+        worker.ced_min_skip = w;
+        host.tp = .{ .rank = 0, .size = 2 };
+        worker.tp = .{ .rank = 1, .size = 2 };
+        var parked: dsv41.Parked = .init(testing.allocator);
+        defer dsv41.dropParked(&parked);
+        TpLink.join(worker, &parked);
+        defer TpLink.leave();
+        defer {
+            host.tp = null;
+            worker.tp = null;
+        }
+        try testing.expect(aux.begin_prompt(rk[0].m, 1, .of(&p), .{}, 0, true).isOk());
+        for (chunks) |r| {
+            if (arm == 0) testing.allocator.free(try slotForward(rk[0], .prefill, &.{1}, p[r[0]..r[1]], &.{@intCast(r[0])})) else try slotForwardNoLogits(rk[0], .prefill, &.{1}, p[r[0]..r[1]], &.{@intCast(r[0])});
+            // The cold chunk's lead read its rest's rows ahead, the rest the next whole chunk's: on both ranks alike.
+            if (r[0] == 0) for ([_]*dsv41.Dsv41Model{ host, worker }) |m| try testing.expect(liveAhead(m).?.covers(4096, 4096));
+            try testing.expectEqual(host.dec_state.?.decoder_stale, worker.dec_state.?.decoder_stale);
+        }
+        out.* = try slotForward(rk[0], .prefill, &.{1}, p[8704..8705], &.{8704});
+        made += 1;
+        // Arm 0: only chunk 0's lead skips the decoder. Arm 1: chunk 1 does too; chunk 2 leaves too few rows after it.
+        try testing.expectEqual(@as(u64, if (arm == 0) 1 else 3), host.ced_stats.encode_chunks);
+        try testing.expectEqual(@as(u64, if (arm == 0) 3 else 1), host.ced_stats.chunks);
+        try testing.expectEqual(host.ced_stats, worker.ced_stats);
+        // The worker built the same sums in the same order and stands where rank 0 does, row for row.
+        try testing.expectEqualSlices(usize, TpLink.sums[0].items, TpLink.sums[1].items);
+        try expectSameState(&host.dec_state.?, &worker.dec_state.?);
+        n_sums.* = TpLink.sums[0].items.len;
+    }
+    try testing.expect(sums[1] < sums[0]);
+    try testing.expectEqualSlices(f32, logits[0], logits[1]);
+    const a = &(@as(*v41.Model, @ptrCast(@alignCast(twins[0][0].m)))).mdl.dec_state.?;
+    const b = &(@as(*v41.Model, @ptrCast(@alignCast(twins[1][0].m)))).mdl.dec_state.?;
+    const win: usize = (@as(*v41.Model, @ptrCast(@alignCast(twins[0][0].m)))).mdl.cfg.sliding_window;
+    for (a.layers, b.layers) |*x, *y| {
+        inline for (.{ "comp", "idx_k" }) |f| if (@field(x, f)) |rows| {
+            try testing.expectEqual(rows.used, @field(y, f).?.used);
+            try expectRowsEqual(@field(y, f).?.buf, rows.buf, 0, rows.used, rows.used);
+        };
+        try expectRowsEqual(y.win.buf, x.win.buf, p.len - win, p.len, x.win.cap);
+    }
 }
 
 fn isPrime(n: u64) bool {
@@ -1014,7 +1156,7 @@ test "deepseek_v41 read-ahead: a tensor worker reads an image chunk's rows ahead
     try dsv41.holdPrompt(mdl, gen, &p);
     var parked: dsv41.Parked = .init(testing.allocator);
     defer dsv41.dropParked(&parked);
-    try dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[0..32], 0, false, .last, false, true, null);
+    try dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[0..32], 0, false, .last, false, true, null, null);
     const ra = mdl.armed.get(gen).?.ahead orelse return error.TestExpectedReadAhead;
     var comp: [32]u32 = undefined;
     for (p[32..], &comp) |x, *o| o.* = if (x == image) engram.Hash.DEAD else x;
@@ -1027,7 +1169,7 @@ test "deepseek_v41 read-ahead: a tensor worker reads an image chunk's rows ahead
     // Image rows beside a step rank 0 runs without them are a diverged peer's.
     const rows = mlx.mlx_array_new_float(0);
     defer _ = mlx.mlx_array_free(rows);
-    try testing.expectError(error.DistPeerDiverged, dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[32..], 32, false, .last, false, false, rows));
+    try testing.expectError(error.DistPeerDiverged, dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[32..], 32, false, .last, false, false, rows, null));
 }
 
 test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen its steps carry, and the worker reads the same rows ahead" {
@@ -1066,10 +1208,10 @@ test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen 
             n += 1;
             try dsv41.holdPrompt(w, gen, ids);
         }
-        fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array) anyerror!void {
+        fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
             sent[n] = .{ .prompt = false, .gen = gen };
             n += 1;
-            try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, if (all) .all else .last, verify, vision, images);
+            try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, verify, vision, images, next_rows);
         }
     };
     Link.w = worker;
