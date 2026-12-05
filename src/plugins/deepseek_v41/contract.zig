@@ -3075,7 +3075,13 @@ const Gathered = struct {
     pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8 };
 
     fn ok(s: Shape) bool {
-        return s.rows > 0 and s.n == HEADS and s.k % 64 == 0 and WINDOW + s.k <= 1024;
+        return s.rows > 0 and (s.n == HEADS or s.n == HEADS / 2) and s.k % 64 == 0 and WINDOW + s.k <= 1024;
+    }
+
+    /// `attnGather`'s template arguments: 16 heads a simdgroup, `NP` simdgroups to a head group (64 / H).
+    fn heads(g: *metal.Geometry, s: Shape) void {
+        g.int("HS", 16);
+        g.int("NP", HEADS / s.n);
     }
 
     fn addKeys(k: anytype, rng: std.Random) !void {
@@ -3087,7 +3093,7 @@ const Gathered = struct {
         const meta = try k.add(.int32, &.{9});
         kit.uniform(rng, kw, -2, 2);
         kit.uniform(rng, comp, -2, 2);
-        @memcpy(meta, &[_]f64{ @floatFromInt(k.p.wp), WINDOW, @floatFromInt(k.p.wp + L), @floatFromInt(K), HEADS, HD, @floatFromInt(k.p.p0), @floatFromInt(L), @floatFromInt(k.p.og) });
+        @memcpy(meta, &[_]f64{ @floatFromInt(k.p.wp), WINDOW, @floatFromInt(k.p.wp + L), @floatFromInt(K), @floatFromInt(k.shape.n), HD, @floatFromInt(k.p.p0), @floatFromInt(L), @floatFromInt(k.p.og) });
         if (K > 0) {
             for (picks, 0..) |*v, i| v.* = if (i % 37 == 5) -1 else @floatFromInt((i * 13) % k.p.nc);
         } else @memcpy(picks, meta);
@@ -3115,7 +3121,7 @@ const AttnQk = struct {
         const NK = WINDOW + s.k;
         var g = metal.Geometry{ .grid = .{ ci(NK / 64 * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n), ci(NK) }, .float32);
-        g.int("HS", s.n / 4);
+        Gathered.heads(&g, s);
         g.dtype("T", act);
         return g;
     }
@@ -3290,7 +3296,7 @@ const AttnPv = struct {
         if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
         var g = metal.Geometry{ .grid = .{ HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
-        g.int("HS", s.n / 4);
+        Gathered.heads(&g, s);
         g.int("GROUPED", @intFromBool(p.grouped));
         g.int("RD", RD);
         g.dtype("T", act);
@@ -4127,6 +4133,8 @@ const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
 const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .{ .rows = 2, .n = HEADS, .k = 0 }, .{ .rows = 5, .n = HEADS, .k = 128 } };
+/// A tensor pair rank's heads, which `attnGather` serves too (its own registrations, so every gate runs at 32 heads).
+const gather_served_rank: []const Shape = &.{ .{ .rows = 3, .n = HEADS / 2, .k = 512 }, .{ .rows = 2, .n = HEADS / 2, .k = 0 }, .{ .rows = 5, .n = HEADS / 2, .k = 128 } };
 const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw", "comp", "picks", "meta", "qt" }, .outputs = &.{"s"}, .source = qtail.attn_qk_t_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
@@ -4386,41 +4394,44 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = 8, .k = 512 }, .{ .rows = 64, .n = 8, .k = 0 } },
         .sums = softmax_sums,
     });
-    try kit.add(set, AttnQk, &qk_l, .{}, .{
-        .name = "dsv41 attn_qk (prompt width, matrix units)",
-        .accum = .f32,
-        .depth = depthHd,
-        .out = .f32,
-        .nax = true,
-        .served = gather_served,
-    });
-    try kit.add(set, AttnSm, &sm_l, .{}, .{
-        .name = "dsv41 attn_sm (masked softmax, sink)",
-        .accum = .f32,
-        .depth = depthGather,
-        .ops = 8,
-        .out = .f16,
-        .served = gather_served,
-        .sums = softmax_sums,
-    });
-    try kit.add(set, AttnPv, &pv_l, .{}, .{
-        .name = "dsv41 attn_pv (prompt width, matrix units)",
-        .accum = .f32,
-        .depth = depthGather,
-        .out = .bf16,
-        .nax = true,
-        .served = gather_served,
-    });
-    try kit.add(set, AttnPv, &pv_l, .{ .grouped = true }, .{
-        .name = "dsv41 attn_pv grouped (inverse rope, wo_a layout)",
-        .accum = .f32,
-        .depth = depthGather,
-        .ops = 4,
-        .out = .bf16,
-        .nax = true,
-        .served = gather_served,
-        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
-    });
+    // The model's 64 heads in 8 output groups, and a tensor pair rank's 32 in 4.
+    inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }, .{ 8, 4 }) |served, at, og| {
+        try kit.add(set, AttnQk, &qk_l, .{}, .{
+            .name = "dsv41 attn_qk (prompt width, matrix units" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthHd,
+            .out = .f32,
+            .nax = true,
+            .served = served,
+        });
+        try kit.add(set, AttnSm, &sm_l, .{}, .{
+            .name = "dsv41 attn_sm (masked softmax, sink" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthGather,
+            .ops = 8,
+            .out = .f16,
+            .served = served,
+            .sums = softmax_sums,
+        });
+        try kit.add(set, AttnPv, &pv_l, .{}, .{
+            .name = "dsv41 attn_pv (prompt width, matrix units" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthGather,
+            .out = .bf16,
+            .nax = true,
+            .served = served,
+        });
+        try kit.add(set, AttnPv, &pv_l, .{ .grouped = true, .og = og }, .{
+            .name = "dsv41 attn_pv grouped (inverse rope, wo_a layout" ++ at ++ ")",
+            .accum = .f32,
+            .depth = depthGather,
+            .ops = 4,
+            .out = .bf16,
+            .nax = true,
+            .served = served,
+            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
+        });
+    }
     inline for (.{ 2, 3, 4 }) |bits| {
         try kit.add(set, MoeGu, &gu_l, .{ .bits = bits }, .{
             .name = std.fmt.comptimePrint("dsv41 moe_gu {d}-bit g64 + 8-bit shared", .{bits}),
@@ -4638,14 +4649,14 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
         .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
     });
-    try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
-        .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail)",
+    inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }) |served, at| try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
+        .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail" ++ at ++ ")",
         .accum = .f32,
         .depth = depthHd,
         .out = .f32,
         .nax = true,
         .replaces = "attn_qk over the whole roped heads",
-        .served = gather_served,
+        .served = served,
     });
     const expand_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC }, .{ .rows = 64, .n = DIM, .k = HC } };
     try kit.add(set, ExpandInto, &expand_into_l, .{}, .{
