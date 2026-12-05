@@ -10,6 +10,7 @@ const kit = @import("../deepseek_v4/contract_kit.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
 const qtail = @import("prompt/q_tail.zig");
+const acore = @import("prompt/attn_core.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
 const gtwin = @import("decode/gemv_twin.zig");
@@ -3072,7 +3073,8 @@ const AttnSoftmax = struct {
 /// [0, wp + L)) then its picks (absent below 0); window [wp + L, HD], compressed rows [nc, HD], picks [L, K]
 /// (a 9-int `meta` stands in at K = 0), meta (wp, W, wp + L, K, H, HD, p0, L, o_groups).
 const Gathered = struct {
-    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8 };
+    /// `pv64`: pv's served DT-64 text (attn_core.zig) on its 3D launch, else the stock text's 128 columns.
+    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8, pv64: bool = false };
 
     fn ok(s: Shape) bool {
         return s.rows > 0 and (s.n == HEADS or s.n == HEADS / 2) and s.k % 64 == 0 and WINDOW + s.k <= 1024;
@@ -3294,7 +3296,8 @@ const AttnPv = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
-        var g = metal.Geometry{ .grid = .{ HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        const ln = acore.launch(.{ ci(HD / @as(usize, if (p.pv64) 64 else 128) * 128), ci(s.rows) }, p.pv64);
+        var g = metal.Geometry{ .grid = ln.grid, .tg = ln.tg };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
         Gathered.heads(&g, s);
         g.int("GROUPED", @intFromBool(p.grouped));
@@ -4147,6 +4150,21 @@ const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
+/// pv as the model serves it: attn_core.zig's DT-64 rewrite of the stock text (`derivePv64`, at load), made here at
+/// compile time.
+const pv64_source: [:0]const u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var body: []const u8 = v41.ATTN_PV_SOURCE;
+    for (acore.pv64_subs) |sb| {
+        const at = std.mem.indexOf(u8, body, sb.old).?;
+        body = body[0..at] ++ sb.new ++ body[at + sb.old.len ..];
+    }
+    var out: [body.len:0]u8 = undefined;
+    @memcpy(out[0..body.len], body);
+    const final = out;
+    break :blk &final;
+};
+const pv64_l = metal.Launch{ .name = "dsv41_attn_pv64", .inputs = pv_l.inputs, .outputs = pv_l.outputs, .source = pv64_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 64 * 2, .offline = false, .min_gen = 17 };
 const gu_l = launch("dsv41_moe_gu", moe_gu_ins, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER, 0, 1024, false);
 
 /// The GGUF decode MoE kernels at a routed type, as `gguf.pluginKernel` builds them.
@@ -4413,24 +4431,27 @@ pub fn register(set: *kc.Set) !void {
             .served = served,
             .sums = softmax_sums,
         });
-        try kit.add(set, AttnPv, &pv_l, .{}, .{
-            .name = "dsv41 attn_pv (prompt width, matrix units" ++ at ++ ")",
-            .accum = .f32,
-            .depth = depthGather,
-            .out = .bf16,
-            .nax = true,
-            .served = served,
-        });
-        try kit.add(set, AttnPv, &pv_l, .{ .grouped = true, .og = og }, .{
-            .name = "dsv41 attn_pv grouped (inverse rope, wo_a layout" ++ at ++ ")",
-            .accum = .f32,
-            .depth = depthGather,
-            .ops = 4,
-            .out = .bf16,
-            .nax = true,
-            .served = served,
-            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
-        });
+        // pv's stock text, and the DT-64 text the model serves (attn_core.zig) on its 3D launch.
+        inline for (.{ &pv_l, &pv64_l }, .{ false, true }, .{ "attn_pv", "attn_pv64" }) |l, pv64, kn| {
+            try kit.add(set, AttnPv, l, .{ .pv64 = pv64 }, .{
+                .name = "dsv41 " ++ kn ++ " (prompt width, matrix units" ++ at ++ ")",
+                .accum = .f32,
+                .depth = depthGather,
+                .out = .bf16,
+                .nax = true,
+                .served = served,
+            });
+            try kit.add(set, AttnPv, l, .{ .grouped = true, .og = og, .pv64 = pv64 }, .{
+                .name = "dsv41 " ++ kn ++ " grouped (inverse rope, wo_a layout" ++ at ++ ")",
+                .accum = .f32,
+                .depth = depthGather,
+                .ops = 4,
+                .out = .bf16,
+                .nax = true,
+                .served = served,
+                .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
+            });
+        }
     }
     inline for (.{ 2, 3, 4 }) |bits| {
         try kit.add(set, MoeGu, &gu_l, .{ .bits = bits }, .{
@@ -4737,6 +4758,12 @@ fn held(x: A) A {
     var o = mlx.mlx_array_new();
     _ = mlx.mlx_array_set(&o, x);
     return o;
+}
+
+test "kernel contract dsv41: the pv text registered is the one the model builds at load" {
+    const served = try acore.derivePv64(std.testing.allocator, v41.ATTN_PV_SOURCE);
+    defer std.testing.allocator.free(served);
+    try std.testing.expectEqualStrings(served, pv64_l.source);
 }
 
 test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte for byte" {

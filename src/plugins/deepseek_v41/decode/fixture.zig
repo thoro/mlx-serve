@@ -1079,16 +1079,16 @@ pub const Group = struct {
 /// What rank 0 hands the other ranks in order (its `tp_step` and `tp_pipe` hooks), for them to replay, and the state
 /// they last stepped as distributed.zig keeps it (`TpLive`).
 const Ops = struct {
-    const Step = struct { ids: []u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, next_rows: ?usize };
+    const Step = struct { ids: []u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, next_rows: ?usize };
     const Op = union(enum) { step: Step, pipe };
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
-    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void {
+    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void {
         if (vision or images != null) return error.TestUnexpectedResult;
         const own = try std.testing.allocator.dupe(u32, ids);
         errdefer std.testing.allocator.free(own);
-        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .want = want, .verify = verify, .gen = gen, .next_rows = next_rows } });
+        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .want = want, .replay = replay, .verify = verify, .gen = gen, .next_rows = next_rows } });
         live = if (verify) null else .{ .gen = gen, .n = p0 + ids.len };
     }
 
@@ -1185,7 +1185,7 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     var parked: dsv41.Parked = .init(gpa);
     defer dsv41.dropParked(&parked);
     for (Ops.list.items) |op| switch (op) {
-        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, s.want, s.verify, false, null, s.next_rows),
+        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, s.want, s.replay, s.verify, false, null, s.next_rows),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
     };
 }

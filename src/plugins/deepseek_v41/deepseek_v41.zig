@@ -497,6 +497,9 @@ pub const Dsv41Model = struct {
     armed: std.AutoHashMapUnmanaged(u64, Armed) = .empty,
     /// The rows the next call brings when this module cut a chunk itself (`extendCold`): what the read-ahead reads.
     next_rows: ?usize = null,
+    /// A tensor worker's step: whether rank 0's chunk replays its decoder tail (`cedTail`), whatever this rank's own
+    /// settings say.
+    tp_replay: ?bool = null,
     rope_plain: Rope,
     rope_yarn: Rope,
     attn_dec_kernel: mlx.mlx_fast_metal_kernel,
@@ -986,11 +989,13 @@ pub fn resetCedEnvForTest() void {
 }
 
 /// The rows of a chunk the decoder runs over (its last `sliding_window`) when the chunk replays: last-row logits
-/// only, no verify block, no pair, and at least `ced_min_skip` rows to skip. A chunk that does not replay runs the
-/// full forward, its window continuing from the rows the last replay wrote.
+/// only, no verify block, no pair, and at least `ced_min_skip` rows to skip; a tensor worker replays where rank 0 did
+/// (`tp_replay`). A chunk that does not replay runs the full forward, its window continuing from the rows the last
+/// replay wrote.
 fn cedTail(m: *const Dsv41Model, st: *const State, L: usize, want: Want) ?usize {
     if (m.ced_split == null or want != .last or m.pair != null or st.verify != null) return null;
     const w: usize = m.cfg.sliding_window;
+    if (m.tp_replay) |r| return if (r) w else null;
     const min_rows = if (st.decoder_stale) w else w + m.ced_min_skip;
     if (L < min_rows or !cedEnabled()) return null;
     return w;
@@ -1826,10 +1831,11 @@ const ClusterHooksState = struct {
     /// by distributed.zig on every rank.
     tp_gather: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel, rank 0: one step's ids at `p0` to the other ranks before its forward is built; `snap`: the
-    /// step ends at the armed snapshot; `want`: the passes it runs (`.encode`: no decoder replay); `vision`: the step
-    /// runs beside its request's image rows; `images`: the rows its image positions take (`chunkImageRows`,
-    /// evaluated); `next_rows`: the width its read-ahead expects next (`Dsv41Model.next_rows`). Set by distributed.zig.
-    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void = null,
+    /// step ends at the armed snapshot; `want`: the passes it runs (`.encode`: no decoder replay); `replay`: it replays
+    /// its decoder tail (`cedTail`); `vision`: the step runs beside its request's image rows; `images`: the rows its
+    /// image positions take (`chunkImageRows`, evaluated); `next_rows`: the width its read-ahead expects next
+    /// (`Dsv41Model.next_rows`). Set by distributed.zig.
+    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, want: Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void = null,
     /// Tensor parallel, rank 0: the prompt it armed on the state `gen` (`tpPrompt`), whose chunks every rank reads ahead
     /// from. Set by distributed.zig.
     tp_prompt: ?*const fn (gen: u64, ids: []const u32) anyerror!void = null,
@@ -5609,7 +5615,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         .host => |h| h.len,
         .gpu => |t| mlx.mlx_array_size(t),
     };
-    if (st.decoder_stale and want != .encode and want != .replay and cedTail(m, st, L, want) == null) {
+    const tail = cedTail(m, st, L, want);
+    if (st.decoder_stale and want != .encode and want != .replay and tail == null) {
         return error.Dsv41DecodeOnStaleState;
     }
     const p0 = st.n;
@@ -5677,7 +5684,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
         try tpArm(m, st, m.state_gen);
         try tpPrompt(m, m.state_gen);
-        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null, m.next_rows);
+        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want, tail != null, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null, m.next_rows);
     };
 
     // Engram row ids for the whole chunk (host hash); the rows themselves are
@@ -5689,7 +5696,6 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     // layers hand down, and the DSpark main rows; then the same for the
     // replay tail's spans when the chunk has one.
     const n_spans = (L + span - 1) / span;
-    const tail = cedTail(m, st, L, want);
     const n_tail = if (tail) |t| (t + span - 1) / span else 0;
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // (+ 4: `Spans.whole`'s two slots for the chunk's spans and two for the tail's)
@@ -6279,11 +6285,14 @@ pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 /// rank's slices. The state follows rank 0's as a pair worker's does (`workerStep`): a step at 0 starts a new one, a
 /// step behind it rewinds to the snapshot, `snap` takes one after it, and a `verify` chunk rolls back to where the next
 /// step starts. `vision` (rank 0's step runs beside image rows) hashes Engram ids as rank 0 does, the next chunk's too;
-/// image rows without it are a diverged peer's. `want` and `next_rows` are rank 0's, so both read and run alike.
-pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, vision: bool, images: ?A, next_rows: ?usize) !void {
+/// image rows without it are a diverged peer's. `want`, `replay` and `next_rows` are rank 0's, so both read and run
+/// alike.
+pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, replay: bool, verify: bool, vision: bool, images: ?A, next_rows: ?usize) !void {
     if (images != null and !vision) return error.DistPeerDiverged;
     m.next_rows = next_rows;
     defer m.next_rows = null;
+    m.tp_replay = replay;
+    defer m.tp_replay = null;
     try tpActivate(m, parked, gen);
     try followVerify(m, p0);
     if (p0 == 0 or m.dec_state == null) {
@@ -10170,23 +10179,28 @@ test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 c
             try testing.expect(worst_err < @as(f64, if (wide_keys) 2e-2 else 1e-2));
         }
         // A tensor rank's 32 heads: each half of the 64 gets the 64-head launch's words for its heads, bit for bit, with
-        // the heads whole and with their roped tail apart.
+        // the heads whole and with their roped tail apart; grouped, its 4 groups are the 64-head launch's (8 a group).
         if (cs.H == 64 and gathered != null) {
             var r = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_random_normal(&r, &[_]c_int{ ci(cs.L), 64, 64 }, 3, .bfloat16, 0, 4, key, sc.s));
             const tail = try sc.keep(r);
-            for ([_]A{ none, tail }) |qt| {
-                const whole = (try attnGather(&sc, &m, sink, q, qt, keys_w, cs.wp, comp, topk, scale, null)) orelse return error.TestUnexpectedResult;
+            var per: [32]f32 = undefined;
+            for (&per, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
+            const periods = try sc.keep(mlx.mlx_array_new_data(&per, &[_]c_int{32}, 1, .float32));
+            for ([_]A{ none, tail }) |qt| for ([_]?Grouped{ null, .{ .periods = periods, .p0 = 1000 } }) |gr| {
+                m.cfg.dsv4_o_groups = 8;
+                const whole = (try attnGather(&sc, &m, sink, q, qt, keys_w, cs.wp, comp, topk, scale, gr)) orelse return error.TestUnexpectedResult;
+                m.cfg.dsv4_o_groups = 4;
                 for ([_]usize{ 0, 32 }) |lo| {
                     const rank_qt = if (qt.ctx != null) try sc.slice(qt, 1, lo, lo + 32) else none;
-                    const rank = (try attnGather(&sc, &m, try sc.slice(sink, 1, lo, lo + 32), try sc.slice(q, 1, lo, lo + 32), rank_qt, keys_w, cs.wp, comp, topk, scale, null)) orelse return error.TestUnexpectedResult;
-                    const want_h = try hostF32(try sc.slice(whole, 1, lo, lo + 32));
+                    const rank = (try attnGather(&sc, &m, try sc.slice(sink, 1, lo, lo + 32), try sc.slice(q, 1, lo, lo + 32), rank_qt, keys_w, cs.wp, comp, topk, scale, gr)) orelse return error.TestUnexpectedResult;
+                    const want_h = try hostF32(if (gr == null) try sc.slice(whole, 1, lo, lo + 32) else try sc.slice(whole, 0, lo / 8, lo / 8 + 4));
                     defer gpa.free(want_h);
                     const got_h = try hostF32(rank);
                     defer gpa.free(got_h);
                     try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want_h), std.mem.sliceAsBytes(got_h)));
                 }
-            }
+            };
         }
     }
 }
