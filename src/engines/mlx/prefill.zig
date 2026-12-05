@@ -572,6 +572,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .pin = req_prefill_chunk,
+        .seq = slot.full_prompt.len,
     };
 
     // Ownership of the restored spec caches transfers AT THE CALL:

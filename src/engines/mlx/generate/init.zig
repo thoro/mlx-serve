@@ -50,6 +50,7 @@ const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
 const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
+const promptChunk = @import("prefill_chunk.zig").promptChunk;
 const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
 const resolveMtpDepthCapForProfile = @import("../spec/mtp/ev_plan.zig").resolveMtpDepthCapForProfile;
@@ -247,15 +248,7 @@ pub fn initWithOptions(
     // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
     // request was admitted at (`ModelTable.passes`).
     const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
-        decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-            xfm.config.prefillScoreHeadDim(),
-            xfm.config.num_attention_heads,
-            total_ctx_for_chunk,
-            xfm.config.has_sliding_window,
-            xfm.config.isMoe(),
-            xfm.config.longCtxGated(),
-            options.pinned_prefill_chunk,
-        )), options.decode_share_width_cap);
+        decodeShareCapped(promptChunk(&xfm.config, total_ctx_for_chunk, options.pinned_prefill_chunk), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
