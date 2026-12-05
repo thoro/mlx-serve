@@ -1031,6 +1031,12 @@ pub const ModelConfig = struct {
         return if (max == 0) width else @min(width, max);
     }
 
+    /// Whether a prompt's width is re-asked at every chunk boundary from what admission billed, narrowed only while
+    /// another stream decodes (`prefill_interleave.companyWidth`). DeepSeek-V4.1: each chunk re-reads every expert bank.
+    pub fn prefillWidthFollowsCompany(self: *const ModelConfig) bool {
+        return self.isDsv41();
+    }
+
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
     /// (`slidingRing`): spec rollback plus the prefix-cache matches that land near an entry's end.
     pub const SLIDING_RING_SLACK: u32 = @import("sliding_ring.zig").slack;
