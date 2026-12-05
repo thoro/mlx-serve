@@ -512,6 +512,13 @@ pub const ChunkWidthCtx = struct {
     seq: usize = 0,
 };
 
+/// The prefill loop's width hook over `wc`. A width that follows the streams decoding is asked after the boundary's
+/// interleave tick, which admits and finishes them.
+pub fn chunkWidthHook(wc: *ChunkWidthCtx) generate_mod.Generator.ChunkWidthHook {
+    const follows = if (wc.cfg) |c| c.prefillWidthFollowsCompany() else false;
+    return .{ .ctx = wc, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb, .after_tick = follows };
+}
+
 /// All resident writers and unaccepted module files share the prefill's memory ceiling.
 fn chunkWidthStagedBytes(wc: *ChunkWidthCtx) u64 {
     return @import("cache/budget.zig").stagedHostBytes(wc.sch);
@@ -525,8 +532,6 @@ fn companyWidthNow(wc: *ChunkWidthCtx, cfg: *const model_mod.ModelConfig) u32 {
 pub fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return false;
-    // Admission billed this width; only a stream the tick set decoding withdraws it.
-    if (cfg.prefillWidthFollowsCompany()) return companyWidthNow(wc, cfg) >= want;
     const ok = scheduler_mod.prefill_chunk_widen_ok orelse return false;
     return ok(cfg, wc.kv_bits, pos, want, chunkWidthStagedBytes(wc));
 }
@@ -540,7 +545,11 @@ pub fn chunkWidthCb(
 ) u32 {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return cur;
-    if (cfg.prefillWidthFollowsCompany()) return companyWidthNow(wc, cfg);
+    if (cfg.prefillWidthFollowsCompany()) {
+        // Admission billed this width, but not what a writer, a media job or a load took since: a widen must still fit.
+        const w = companyWidthNow(wc, cfg);
+        return if (w > cur and !chunkWidenConfirmCb(wc, pos, w)) cur else w;
+    }
     const pick = scheduler_mod.prefill_chunk_adapt orelse return cur;
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
@@ -1097,9 +1106,12 @@ test "decode share: a live share caps the width only while someone decodes" {
     try testing.expectEqual(@as(u32, 512), decodeShareWidthCap(512, 1, 0.5));
 }
 
-/// A scheduler whose `decoding` list is `slots`, all that `liveDecodingCount` reads.
-fn decodingScheduler(sch: *Scheduler, slots: []*Slot) void {
+const ModelRegistry = @import("../../host/registry/registry.zig").ModelRegistry;
+
+/// A scheduler whose `decoding` list is `slots`, all that `liveDecodingCount` reads, beside `reg` (no writer stages).
+fn decodingScheduler(sch: *Scheduler, slots: []*Slot, reg: *ModelRegistry) void {
     sch.io = testing.io;
+    sch.registry = reg;
     sch.queue_mu = .init;
     sch.decoding = .empty;
     sch.decoding.items = slots;
@@ -1111,26 +1123,41 @@ fn decodingScheduler(sch: *Scheduler, slots: []*Slot) void {
     }
 }
 
+/// The live headroom check (`prefill_chunk_widen_ok`) as a test sets it: every widen fits, or none does.
+const TestHeadroom = struct {
+    var fits = true;
+    fn ok(_: *const model_mod.ModelConfig, _: u64, _: usize, _: u32, _: u64) bool {
+        return fits;
+    }
+};
+
 test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its billed width at the first boundary nobody decodes at" {
     const share_was = scheduler_mod.prefill_decode_share;
     defer scheduler_mod.prefill_decode_share = share_was;
     scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
+    const ok_was = scheduler_mod.prefill_chunk_widen_ok;
+    defer scheduler_mod.prefill_chunk_widen_ok = ok_was;
+    scheduler_mod.prefill_chunk_widen_ok = &TestHeadroom.ok;
+    TestHeadroom.fits = true;
     var decoder: Slot = undefined;
     var slots = [_]*Slot{&decoder};
     var sch: Scheduler = undefined;
-    decodingScheduler(&sch, &slots);
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    decodingScheduler(&sch, &slots, reg);
     var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
     var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 8192, .seq = 100_000 };
     var st: generate_mod.AdaptiveWidthState = .{};
     const narrow = DECODE_SHARE_PREFILL_CHUNK;
     try testing.expectEqual(narrow, companyWidth(&cfg, wc.seq, wc.pin, 1, DEFAULT_DECODE_SHARE));
-    // While the decoder runs the prompt keeps the decode share's width, and a widen is withdrawn.
+    // While the decoder runs the prompt keeps the decode share's width.
     try testing.expectEqual(narrow, chunkWidthCb(&wc, 1024, narrow, 16384, &st));
-    try testing.expect(!chunkWidenConfirmCb(&wc, 1024, 8192));
-    // Its decoder done, the next boundary asks the billed width back, and the tick after it confirms it.
+    // Its decoder done, the next boundary asks the billed width back, where the live headroom still fits it.
     decoder.finished = true;
     try testing.expectEqual(@as(u32, 8192), chunkWidthCb(&wc, 2048, narrow, 16384, &st));
-    try testing.expect(chunkWidenConfirmCb(&wc, 2048, 8192));
+    TestHeadroom.fits = false;
+    try testing.expectEqual(narrow, chunkWidthCb(&wc, 2048, narrow, 16384, &st));
+    TestHeadroom.fits = true;
     // A stream that starts decoding narrows it again.
     decoder.finished = false;
     try testing.expectEqual(narrow, chunkWidthCb(&wc, 10_240, 8192, 16384, &st));
@@ -1141,59 +1168,98 @@ test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its bille
     generate_mod.prefillCli().* = .{ .override = 16384, .explicit = true };
     try testing.expectEqual(@as(u32, 8192), companyWidth(&cfg, wc.seq, 8192, 0, DEFAULT_DECODE_SHARE));
     try testing.expectEqual(narrow, companyWidth(&cfg, wc.seq, 8192, 1, DEFAULT_DECODE_SHARE));
-    // Another model's width stands where no adaptive hook moves it.
+    // Another model's width stands where no adaptive hook moves it, asked before the tick.
     cfg.model_type = "qwen3_5";
     decoder.finished = true;
     try testing.expectEqual(narrow, chunkWidthCb(&wc, 2048, narrow, 16384, &st));
-    try testing.expect(!chunkWidenConfirmCb(&wc, 2048, 8192));
+    try testing.expect(!chunkWidthHook(&wc).after_tick);
 }
 
-test "chunk width: the prefill loop forwards a DeepSeek-V4.1 prompt at its billed width once nobody decodes" {
+/// The rows of each forward the prefill loop runs over a prompt, on the llama fixture (a width hook reads its own
+/// config).
+const LoopRows = struct {
     const abi = @import("../../abi/plugin.zig");
-    const proof = @import("plugin/proof.zig");
-    const T = struct {
-        var inner: *const abi.ModelTable = undefined;
-        var table: abi.ModelTable = undefined;
-        var rows: [8]u32 = undefined;
-        var n: usize = 0;
-        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
-            if (n < rows.len) rows[n] = f.rows;
-            n += 1;
-            return inner.forward(m, f, out);
-        }
-    };
-    const share_was = scheduler_mod.prefill_decode_share;
-    defer scheduler_mod.prefill_decode_share = share_was;
-    scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var b: proof.Served = undefined;
-    try b.open(.{}, 0x1a59);
-    defer b.close();
-    T.inner = b.xfm.plugin.?.table;
-    T.table = T.inner.*;
-    T.table.forward = &T.forward;
-    b.xfm.plugin.?.table = &T.table;
+    var inner: *const abi.ModelTable = undefined;
+    var table: abi.ModelTable = undefined;
+    var rows: [8]u32 = undefined;
+    var n: usize = 0;
+    fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        if (n < rows.len) rows[n] = f.rows;
+        n += 1;
+        return inner.forward(m, f, out);
+    }
+    fn run(prompt: []const u32, opts: generate_mod.Generator.InitOptions) ![]const u32 {
+        const share_was = scheduler_mod.prefill_decode_share;
+        defer scheduler_mod.prefill_decode_share = share_was;
+        scheduler_mod.prefill_decode_share = DEFAULT_DECODE_SHARE;
+        const ok_was = scheduler_mod.prefill_chunk_widen_ok;
+        defer scheduler_mod.prefill_chunk_widen_ok = ok_was;
+        scheduler_mod.prefill_chunk_widen_ok = &TestHeadroom.ok;
+        TestHeadroom.fits = true;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var b: @import("plugin/proof.zig").Served = undefined;
+        try b.open(.{}, 0x1a59);
+        defer b.close();
+        inner = b.xfm.plugin.?.table;
+        table = inner.*;
+        table.forward = &forward;
+        b.xfm.plugin.?.table = &table;
+        var tok: @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
+        try b.xfm.resetCache();
+        n = 0;
+        var gen = try generate_mod.Generator.initWithOptions(io, testing.allocator, &b.xfm, &tok, prompt, 2, .{ .temperature = 0.0 }, &.{}, opts);
+        defer gen.deinit(testing.allocator);
+        return rows[0..@min(n, rows.len)];
+    }
+};
+
+test "chunk width: the prefill loop forwards a DeepSeek-V4.1 prompt at its billed width once nobody decodes" {
     // Its decoder finished inside the first chunk: no stream decodes at the first boundary.
     var none = [_]*Slot{};
     var sch: Scheduler = undefined;
-    decodingScheduler(&sch, &none);
-    // The hook reads the request's config; the forward is the llama fixture's.
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    decodingScheduler(&sch, &none, reg);
     const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
     var prompt: [3073]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 60);
     var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 2048, .seq = prompt.len };
-    var tok: @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
-    try b.xfm.resetCache();
-    T.n = 0;
     // Started as `runPrefill` starts it beside one decoder: billed 2048, run at the decode share's 1024.
-    var gen = try generate_mod.Generator.initWithOptions(io, testing.allocator, &b.xfm, &tok, &prompt, 2, .{ .temperature = 0.0 }, &.{}, .{
+    const rows = try LoopRows.run(&prompt, .{
         .pinned_prefill_chunk = companyPrefillChunk(wc.pin, 1),
         .decode_share_width_cap = decodeShareAdmissionCap(1, DEFAULT_DECODE_SHARE),
-        .chunk_width_hook = .{ .ctx = &wc, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb },
+        .chunk_width_hook = chunkWidthHook(&wc),
     });
-    defer gen.deinit(testing.allocator);
-    try testing.expect(T.n >= 3);
-    try testing.expectEqualSlices(u32, &.{ 1024, 2048, 1 }, T.rows[0..3]);
+    try testing.expect(rows.len >= 3);
+    try testing.expectEqualSlices(u32, &.{ 1024, 2048, 1 }, rows[0..3]);
+}
+
+test "chunk width: a DeepSeek-V4.1 prompt's next chunk follows the streams its boundary's tick admits and finishes" {
+    var decoder: Slot = undefined;
+    var slots = [_]*Slot{&decoder};
+    var sch: Scheduler = undefined;
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    decodingScheduler(&sch, &slots, reg);
+    decoder.finished = true;
+    // The first boundary's tick admits a request that decodes on; the second's finishes it.
+    const Tick = struct {
+        fn call(ctx: *anyopaque) void {
+            const d: *Slot = @ptrCast(@alignCast(ctx));
+            d.finished = !d.finished;
+        }
+    };
+    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    var prompt: [5121]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 60);
+    var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 2048, .seq = prompt.len };
+    const rows = try LoopRows.run(&prompt, .{
+        .pinned_prefill_chunk = wc.pin,
+        .interleave_hook = .{ .ctx = &decoder, .call = Tick.call },
+        .chunk_width_hook = chunkWidthHook(&wc),
+    });
+    try testing.expect(rows.len >= 4);
+    try testing.expectEqualSlices(u32, &.{ 2048, 1024, 2048, 1 }, rows[0..4]);
 }
 
 test "decode share: parse clamps above 0.9 and rejects anything that is not a share" {

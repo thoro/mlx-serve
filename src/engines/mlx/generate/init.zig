@@ -613,7 +613,7 @@ pub fn initWithOptions(
             var widen_confirm: ?*const fn (*anyopaque, usize, u32) bool = null;
             var widen_ctx: ?*anyopaque = null;
             if (pos < loop_end) {
-                if (options.chunk_width_hook) |hk| {
+                if (options.chunk_width_hook) |hk| if (!hk.after_tick) {
                     const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
                     if (next_w != 0 and next_w != cur_chunk) {
                         if (next_w < cur_chunk) {
@@ -624,12 +624,17 @@ pub fn initWithOptions(
                             widen_ctx = hk.ctx;
                         }
                     }
-                }
+                };
             }
             // Yield to the scheduler between chunks — never after the
             // last (the post-prefill decode tick covers that boundary).
             if (pos < loop_end) {
                 if (options.interleave_hook) |hk| hk.call(hk.ctx);
+                // A width that follows who decodes is asked once the tick has admitted and finished streams.
+                if (options.chunk_width_hook) |hk| if (hk.after_tick) {
+                    const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
+                    if (next_w != 0 and next_w != cur_chunk) commitAdaptiveWidth(&cur_chunk, &adapt_state, next_w);
+                };
             }
             // The tick allocated for co-tenant slots; re-price the widen against what is left.
             if (pending_widen != 0) {

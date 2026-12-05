@@ -497,7 +497,7 @@ const OP_DSV41_TP_PIPE: i32 = 15;
 /// rows -1 = none.
 const OP_DSV41_TP_ARM: i32 = 16;
 /// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
-/// 17 is upstream's `OP_PLUGIN_TP`.
+/// 17 is reserved.
 const OP_DSV41_TP_PROMPT: i32 = 18;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
@@ -702,6 +702,9 @@ pub const Peer = struct {
     ready: bool = false,
     /// A worker refused or failed its load: it has left, and nothing waits on it again.
     failed: bool = false,
+    /// A DeepSeek-V4.1 tensor message failed part way (`tpSend`): a worker waits for its rest or ran it without this
+    /// rank, so every later tensor message refuses (`DistLinkBroken`) until the group forms again.
+    broken: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
@@ -771,6 +774,20 @@ pub const Peer = struct {
         const v = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{last}, 1);
         defer _ = mlx.mlx_vector_array_free(v);
         try mlx.check(mlx.mlx_async_eval(v));
+    }
+
+    /// A DeepSeek-V4.1 tensor message to every worker in rank order: `m`, then `parts`, through `sender` (`LinkSend`,
+    /// a test's fake). Any send that fails leaves the ranks out of step (a bell or a header without the rest), so it
+    /// breaks the group (`broken`).
+    fn tpSend(self: *Peer, m: Msg, parts: []const mlx.mlx_array, sender: anytype) !void {
+        errdefer {
+            self.broken = true;
+            log.err("[dist] a tensor message failed part way: the group is out of step; restart its servers\n", .{});
+        }
+        for (1..self.link.size) |k| {
+            try sender.msg(m, @intCast(k));
+            for (parts) |x| try sender.now(x, @intCast(k));
+        }
     }
 
     /// The worker holds its part of the copy the plan was made for: another folder of the same
@@ -1333,10 +1350,29 @@ fn noteTpStep(p0: usize, rows: usize) void {
     c.tp_last = .{ .p0 = p0, .rows = rows };
 }
 
+/// Rank 0's peer for a DeepSeek-V4.1 tensor message, every worker ready; refused by name once a message broke the
+/// group (`Peer.broken`).
+fn tpPeer() !*Peer {
+    const self = peer() orelse return error.DistWorkerNotJoined;
+    if (self.broken) return error.DistLinkBroken;
+    if (!self.ready) try self.awaitReady();
+    return self;
+}
+
+/// A tensor message's sends over the link (`Peer.tpSend`).
+const LinkSend = struct {
+    link: *const Link,
+    fn msg(s: LinkSend, m: Msg, dst: u32) !void {
+        return sendMsg(s.link, m, dst);
+    }
+    fn now(s: LinkSend, x: mlx.mlx_array, dst: u32) !void {
+        return sendNow(s.link, x, dst);
+    }
+};
+
 /// Host, DeepSeek-V4.1 tensor: one step's ids to the worker, which runs the same forward on its halves.
 fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, want: dsv41_mod.Want, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     noteTpStep(p0, ids.len);
     // Ids fit an int32 (the vocabulary is checked before any forward).
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
@@ -1347,12 +1383,17 @@ fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, want: dsv41_mod.Want, ve
     // that blocks until the worker's receive deadlocked MLX's fast fences. Each worker gets its whole step before the
     // next, and all of them before this rank builds the step's first sum: a worker blocks only in a sum, which needs
     // every rank, so no send waits on a rank that waits on another.
-    for (1..self.link.size) |k| {
-        const dst: u32 = @intCast(k);
-        try sendMsg(&self.link, tpHeader(ids, p0, flags, gen, next_rows), dst);
-        if (ids.len > 1) try sendNow(&self.link, a, dst);
-        if (images) |r| try sendNow(&self.link, r, dst);
+    var parts: [2]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    if (ids.len > 1) {
+        parts[n] = a;
+        n += 1;
     }
+    if (images) |r| {
+        parts[n] = r;
+        n += 1;
+    }
+    try self.tpSend(tpHeader(ids, p0, flags, gen, next_rows), parts[0..n], LinkSend{ .link = &self.link });
     cluster().tp_live = TpLive.after(gen, p0 + ids.len, verify);
 }
 
@@ -1394,8 +1435,7 @@ fn tpPipeWanted(link: *const Link) bool {
 
 /// Host: one batched step over the states `gens`, each at its position `p0s[k]` with its ids `chunks[k]`.
 fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     var rows: usize = 0;
     for (chunks) |ch| rows += ch.len;
     noteTpStep(p0s[0], rows);
@@ -1405,10 +1445,7 @@ fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u
     const a = mlx.mlx_array_new_data(body.ptr, &[_]c_int{@intCast(body.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     self.exchanges += 1;
-    for (1..self.link.size) |k| {
-        try sendMsg(&self.link, .{ OP_DSV41_TP_BATCH, @intCast(gens.len), @intCast(rows), @intFromBool(verify), 0, 0, 0, 0 }, @intCast(k));
-        try sendNow(&self.link, a, @intCast(k));
-    }
+    try self.tpSend(.{ OP_DSV41_TP_BATCH, @intCast(gens.len), @intCast(rows), @intFromBool(verify), 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
 }
 
 /// Whether rank 0's DSpark stages load and split across the group: the pack declares them, ships their weights and the
@@ -1422,8 +1459,7 @@ fn dsv41DraftShard(io: std.Io, config: *const model_mod.ModelConfig, model_dir: 
 /// Host: a sharded DSpark draft over the states `gens`, each at `p0s[k]` drafting from `t1s[k]` (a batch body with one
 /// id a state). Its sums are not a step's: the tally restarts with no rows, so the next step logs only its own.
 fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     noteTpStep(p0s[0], 0);
     var chunks: [dsv41_mod.region_rows][]const u32 = undefined;
     for (chunks[0..t1s.len], t1s) |*ch, *t| ch.* = t[0..1];
@@ -1432,22 +1468,15 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
     tpBatchPack(body[0..len], gens, p0s, chunks[0..gens.len]);
     const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    for (1..self.link.size) |k| {
-        try sendMsg(&self.link, .{ OP_DSV41_TP_DRAFT, @intCast(gens.len), 0, 0, 0, 0, 0, 0 }, @intCast(k));
-        try sendNow(&self.link, a, @intCast(k));
-    }
+    try self.tpSend(.{ OP_DSV41_TP_DRAFT, @intCast(gens.len), 0, 0, 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
 }
 
 /// Host: the prompt it armed on the state `gen`; every worker reads that state's chunks ahead from it too.
 fn dsv41TpPrompt(gen: u64, ids: []const u32) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    for (1..self.link.size) |k| {
-        try sendMsg(&self.link, tpPromptMsg(gen, ids.len), @intCast(k));
-        if (ids.len > 0) try sendNow(&self.link, a, @intCast(k));
-    }
+    try self.tpSend(tpPromptMsg(gen, ids.len), if (ids.len > 0) &.{a} else &.{}, LinkSend{ .link = &self.link });
 }
 
 /// The header of a prompt rank 0 armed on the state `gen`: its `n` ids follow it.
@@ -1458,27 +1487,19 @@ fn tpPromptMsg(gen: u64, n: usize) Msg {
 /// Host: the state `gen` is gone; the workers drop their copies.
 fn dsv41TpFree(gen: u64) void {
     const self = peer() orelse return;
-    if (!self.ready) return;
+    if (!self.ready or self.broken) return;
     sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
 }
 
 /// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
 fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     const lo: i32 = @intCast(gen & 0x7fffffff);
     const hi: i32 = @intCast(gen >> 31);
-    for (1..self.link.size) |k| {
-        const x = w orelse {
-            try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 }, @intCast(k));
-            continue;
-        };
-        const key_lo: u32 = @truncate(x.key);
-        const key_hi: u32 = @truncate(x.key >> 32);
-        try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) }, @intCast(k));
-        try sendNow(&self.link, x.r, @intCast(k));
-        try sendNow(&self.link, x.q, @intCast(k));
-    }
+    const x = w orelse return self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 }, &.{}, LinkSend{ .link = &self.link });
+    const key_lo: u32 = @truncate(x.key);
+    const key_hi: u32 = @truncate(x.key >> 32);
+    try self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) }, &.{ x.r, x.q }, LinkSend{ .link = &self.link });
 }
 
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
@@ -1489,27 +1510,25 @@ fn sendAll(link: *const Link, m: Msg) void {
 
 /// Host: the snapshot `id` it read from disk, as its ids and then `dsv41.tpLoadPlan`'s tensors in order.
 fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerror!void {
-    const self = peer() orelse return error.DistWorkerNotJoined;
-    if (!self.ready) try self.awaitReady();
+    const self = try tpPeer();
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
+    const parts = try std.heap.page_allocator.alloc(mlx.mlx_array, tensors.len + 1);
+    defer std.heap.page_allocator.free(parts);
+    parts[0] = a;
+    @memcpy(parts[1..], tensors);
     const t0 = io_util.nowUsMonotonic(cluster().group.?.io);
     var bytes: usize = 0;
     for (tensors) |t| bytes += mlx.mlx_array_size(t) * mlx.mlx_array_itemsize(t);
     // One worker after another, each its whole snapshot.
-    for (1..self.link.size) |k| {
-        const dst: u32 = @intCast(k);
-        try sendMsg(&self.link, .{ OP_DSV41_TP_LOAD, @intCast(id & 0x7fffffff), @intCast(id >> 31), @intCast(ids.len & 0x7fffffff), @intCast(ids.len >> 31), @intCast(tensors.len), 0, 0 }, dst);
-        try sendNow(&self.link, a, dst);
-        for (tensors) |t| try sendNow(&self.link, t, dst);
-    }
+    try self.tpSend(.{ OP_DSV41_TP_LOAD, @intCast(id & 0x7fffffff), @intCast(id >> 31), @intCast(ids.len & 0x7fffffff), @intCast(ids.len >> 31), @intCast(tensors.len), 0, 0 }, parts, LinkSend{ .link = &self.link });
     if (self.link.size > 2) log.info("[dist] snapshot {d}: {d} MiB to {d} workers in {d} ms\n", .{ id, bytes >> 20, self.link.size - 1, @divTrunc(io_util.nowUsMonotonic(cluster().group.?.io) - t0, 1000) });
 }
 
 /// Host: what it did with a snapshot (`dsv41.SnapOp`); the worker does the same with its copy.
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
-    if (!self.ready) return;
+    if (!self.ready or self.broken) return;
     sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
@@ -3109,4 +3128,33 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "dist tensor: a message whose payload fails to send breaks the group, and every later tensor message refuses by name" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest; // a cluster exists only on macOS
+    // A read-only bell fails to ring: a message that tried the link would fail on it, never reach the absent RDMA link.
+    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
+    defer _ = std.c.close(fd);
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/V41", .split = null, .planned = true, .ready = true };
+    cluster().peer_slot.?.link.bells[1] = .{ .fd = fd };
+    defer cluster().peer_slot = null;
+    // The header goes, its ids do not: the worker waits for them.
+    const Fake = struct {
+        headers: u32 = 0,
+        fn msg(f: *@This(), _: Msg, _: u32) !void {
+            f.headers += 1;
+        }
+        fn now(_: *@This(), _: mlx.mlx_array, _: u32) !void {
+            return error.MlxError;
+        }
+    };
+    var fake: Fake = .{};
+    const ids = mlx.mlx_array_new_float(0);
+    defer _ = mlx.mlx_array_free(ids);
+    try std.testing.expectError(error.MlxError, peer().?.tpSend(tpPromptMsg(3, 1), &.{ids}, &fake));
+    try std.testing.expectEqual(@as(u32, 1), fake.headers);
+    try std.testing.expectError(error.DistLinkBroken, tpPeer());
+    try std.testing.expectError(error.DistLinkBroken, dsv41TpPrompt(4, &.{ 1, 2 }));
+    try std.testing.expectError(error.DistLinkBroken, dsv41TpStep(&.{ 1, 2 }, 0, false, .last, false, 4, false, null, null));
+    try std.testing.expectError(error.DistLinkBroken, dsv41TpArm(4, null));
 }

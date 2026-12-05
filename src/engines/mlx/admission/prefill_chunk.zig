@@ -460,7 +460,8 @@ pub fn prefillHeadroomFrom(ceiling: u64, active: u64, staged_host: u64) u64 {
 }
 
 /// Does a widen the pre-tick probe chose still fit after the interleave tick allocated for
-/// co-tenant slots? Same 1.25 bar, same estimator, same live KV.
+/// co-tenant slots? Same 1.25 bar, same estimator, same live KV. Also asked of a width that
+/// follows the streams decoding (`prefillWidthFollowsCompany`) before it widens.
 pub fn adaptivePrefillWidenStillFits(
     config: *const model_mod.ModelConfig,
     kv_bits: u64,
@@ -468,7 +469,7 @@ pub fn adaptivePrefillWidenStillFits(
     want: u32,
     staged_host: u64,
 ) bool {
-    if (!adaptivePrefillChunkEnabled(config)) return false;
+    if (!adaptivePrefillChunkEnabled(config) and !config.prefillWidthFollowsCompany()) return false;
     const headroom = prefillHeadroomNow(config, staged_host);
     const asked: u64 = prefillChunkCost(config, kv_bits, want, pos) *| 5 / 4;
     if (asked <= headroom) return true;
@@ -1594,6 +1595,17 @@ test "prefillHeadroomNow subtracts the SSD writer's staged HOST bytes" {
     try t.expectEqual(89 * GiB, prefillHeadroomFrom(120 * GiB, 30 * GiB, GiB));
     // Saturating: a permit larger than the headroom refuses every widen.
     try t.expectEqual(@as(u64, 0), prefillHeadroomFrom(120 * GiB, 119 * GiB, 8 * GiB));
+}
+
+test "chunk width: a DeepSeek-V4.1 widen is priced against the live headroom less staged bytes" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    const asked = prefillChunkCost(&cfg, 16, 8192, 4096) *| 5 / 4;
+    const room = prefillHeadroomNow(&cfg, 0);
+    if (room < 2 * asked) return error.SkipZigTest;
+    try t.expect(adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, 0));
+    // A writer staging what is left refuses it.
+    try t.expect(!adaptivePrefillWidenStillFits(&cfg, 16, 4096, 8192, room));
 }
 
 test "adaptivePrefillWidth: the widen prices the QSA sheet at the LIVE KV, not at one chunk" {
