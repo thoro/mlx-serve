@@ -493,9 +493,8 @@ pub const Dsv41Model = struct {
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
     engrams: []EngramLayer = &.{},
-    /// The request's prompt, whose later chunks' Engram rows are read while an earlier one runs.
-    prompt: []u32 = &.{},
-    ahead: ?*engram.Prefetch = null,
+    /// Each state's armed prompt and its next chunk's Engram rows read ahead (`holdPrompt`), by state gen.
+    armed: std.AutoHashMapUnmanaged(u64, Armed) = .empty,
     /// The rows the next call brings when this module cut a chunk itself (`extendCold`): what the read-ahead reads.
     next_rows: ?usize = null,
     rope_plain: Rope,
@@ -593,9 +592,12 @@ pub const Dsv41Model = struct {
     /// Tensor worker: the ablation rank 0 armed each state gen with (`tpWorkerArm`); absent = none.
     tp_arms: std.AutoHashMapUnmanaged(u64, abl.Ablation) = .empty,
 
-    fn dropAhead(self: *Dsv41Model) void {
-        if (self.ahead) |a| a.finish();
-        self.ahead = null;
+    /// The state `gen` is gone or armed afresh: its prompt and read-ahead go.
+    fn dropArmed(self: *Dsv41Model, gen: u64) void {
+        if (self.armed.fetchRemove(gen)) |kv| {
+            var a = kv.value;
+            a.deinit(self.gpa);
+        }
     }
 
     pub fn deinit(self: *Dsv41Model) void {
@@ -606,8 +608,9 @@ pub const Dsv41Model = struct {
         var arms = self.tp_arms.valueIterator();
         while (arms.next()) |ab| ab.deinit();
         self.tp_arms.deinit(self.gpa);
-        self.dropAhead();
-        self.gpa.free(self.prompt);
+        var armed = self.armed.valueIterator();
+        while (armed.next()) |a| a.deinit(self.gpa);
+        self.armed.deinit(self.gpa);
         for (self.engrams) |*e| e.table.close();
         if (self.embed_tab) |*t| t.close();
         self.gpa.free(self.engrams);
@@ -1826,8 +1829,9 @@ const ClusterHooksState = struct {
     /// step ends at the armed snapshot; `all`: every row's logits; `vision`: the step runs beside its request's image
     /// rows; `images`: the rows its image positions take (`chunkImageRows`, evaluated). Set by distributed.zig.
     tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, vision: bool, images: ?A) anyerror!void = null,
-    /// Tensor parallel, rank 0: the prompt it armed (`armPrompt`), whose chunks every rank reads ahead from.
-    tp_prompt: ?*const fn (ids: []const u32) anyerror!void = null,
+    /// Tensor parallel, rank 0: the prompt it armed on the state `gen` (`tpPrompt`), whose chunks every rank reads ahead
+    /// from. Set by distributed.zig.
+    tp_prompt: ?*const fn (gen: u64, ids: []const u32) anyerror!void = null,
     /// Tensor parallel, rank 0: true once the other ranks will run one more decode step on the state `gen` they last
     /// stepped, standing at `n`, its token rank 0's gathered on the GPU (`tpToken`); false when they cannot follow it
     /// and the step goes with its id (`tp_step`). Set by distributed.zig when every worker has a bell.
@@ -3207,6 +3211,8 @@ pub const Shared = struct {
     /// A replaying chunk's last decoder layer on its last span: nothing but the chunk's logits reads its output rows,
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
+    /// `wideLayer`'s f16 cast of the layer's compressed rows, every span's prefix included (`attnWide` gathers from it).
+    comp16: A = none,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -3260,7 +3266,7 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         sh.grouped = want_grouped != null;
         break :blk g;
     } else if (f16_core)
-        try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act)
+        try attnWide(sc, m, ly.sink, q, keys_w, wp, if (comp_rows.ctx != null and sh.comp16.ctx != null) sh.comp16 else comp_rows, topk, scale, m.act)
     else
         try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act);
     if (m.trace) |t| {
@@ -3283,7 +3289,12 @@ fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0
     if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
     if (ly.idx) |*iw| sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
-    return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
+    return .{ try compRows(sc, m, st, li, clen), sh.topk };
+}
+
+/// The compressed rows [0, `clen`) layer `li` attends: its latest KV source's.
+fn compRows(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize, clen: usize) !A {
+    return sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
 }
 
 /// A batch's state at decode width: its rows' projections `pj` (made over the whole batch) at [p0, p0 + L), its heads
@@ -3544,7 +3555,8 @@ fn attnWideF32(sc: *Scope, sink: A, q: A, keys_w: A, band: A, comp_rows: A, topk
 
 /// `attnWideF32` with f16 GEMMs and one softmax kernel (`ATTN_SOFTMAX_SOURCE`) that finishes the scale in f32 and writes
 /// normalized f16 probabilities, so no sum leaves f16's range. Operands convert to f16 exactly (fp8/fp4 codes times
-/// power-of-two scales) and the keys are rms-normed, so nothing nears f16's maximum.
+/// power-of-two scales) and the keys are rms-normed, so nothing nears f16's maximum. `comp_rows` may be an f16 cast of
+/// more rows than the picks index (`Shared.comp16`).
 pub fn attnWide(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, keys_w: A, wp: usize, comp_rows: A, topk: A, scale: f32, out_dt: mlx.mlx_dtype) !A {
     const L = dim(q, 0);
     const H = dim(q, 1);
@@ -3564,7 +3576,13 @@ pub fn attnWide(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, keys_w: A, wp: 
     if (K > 0) {
         picks = try sc.astype(topk, .int32);
         const safe = try sc.op2(mlx.mlx_maximum, picks, try sc.i(0));
-        g = try sc.astype(try sc.take(comp_rows, safe, 0), h16); // [L, K, D]
+        // f16 rows gather as they are; others cast whole or as the picks, whichever is fewer rows (the same words).
+        g = if (mlx.mlx_array_dtype(comp_rows) == h16)
+            try sc.take(comp_rows, safe, 0)
+        else if (dim(comp_rows, 0) <= L * K)
+            try sc.take(try sc.astype(comp_rows, h16), safe, 0)
+        else
+            try sc.astype(try sc.take(comp_rows, safe, 0), h16); // [L, K, D]
         lc = try sc.matmul(qh, try sc.transpose(g, &.{ 0, 2, 1 })); // [L, H, K]
     }
     const meta_v = [_]i32{ @intCast(wp), @intCast(m.cfg.sliding_window), @intCast(Wk), @intCast(K) };
@@ -5397,39 +5415,68 @@ pub fn engramEarly(m: *const Dsv41Model, st: *const State, t1: u32) void {
     hs.rows(st.hist.items, &comp, out[0 .. hs.n_layers * nc]);
     for (m.engrams, 0..) |*e, k| e.table.readEarly(k, out[k * nc ..][0..nc]);
 }
-/// The Engram rows of `ids` (the chunk at `st.n - ids.len`, whose hash is `rows`) as a prefetch: the one the
-/// previous chunk started for it, or a new one; either way the prompt's next chunk is read behind. `m.ahead`
-/// keeps a prefetch that still has a chunk to hand over; the caller finishes the other.
+/// A state's armed prompt (`armPrompt`), whose later chunks' Engram rows are read while an earlier one runs, and the
+/// read of its next chunk.
+pub const Armed = struct {
+    prompt: []u32,
+    ahead: ?*engram.Prefetch = null,
+    /// Tensor rank 0: the other ranks hold the prompt too (`tpPrompt`).
+    sent: bool = false,
+
+    fn dropAhead(a: *Armed) void {
+        if (a.ahead) |p| p.finish();
+        a.ahead = null;
+    }
+
+    fn deinit(a: *Armed, gpa: std.mem.Allocator) void {
+        a.dropAhead();
+        gpa.free(a.prompt);
+    }
+};
+
+/// `st`'s armed prompt when it is the module's live state; another state's (a rewind's) has none.
+fn armedOf(m: *const Dsv41Model, st: *const State) ?*Armed {
+    if (m.dec_state == null or st != &m.dec_state.?) return null;
+    return m.armed.getPtr(m.state_gen);
+}
+
+/// The Engram rows of `ids` (the chunk at `st.n`, whose hash is `rows`) as a prefetch: the one `st`'s previous chunk
+/// read ahead when its grid holds exactly `rows`, else a new one; either way the prompt's next chunk is read behind.
+/// Only `st`'s own steps take or drop its read-ahead (`Armed.ahead`); the caller finishes a prefetch it does not keep.
 fn engramPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tables: []const *const engram.Table, ids: []const u32, rows: []const u32, span: usize, images: bool) !*engram.Prefetch {
     const hs = &m.hash.?;
     const p0 = st.n;
     const L = ids.len;
     const p1 = p0 + L;
-    const mine = p1 <= m.prompt.len and std.mem.eql(u32, ids, m.prompt[p0..p1]);
-    const adopted: ?*engram.Prefetch = if (m.ahead) |a| if (mine and a.covers(p0, L)) a else null else null;
+    const own = armedOf(m, st);
+    const prompt: []const u32 = if (own) |a| a.prompt else &.{};
+    const mine = p1 <= prompt.len and std.mem.eql(u32, ids, prompt[p0..p1]);
+    const adopted: ?*engram.Prefetch = if (own) |a| if (a.ahead) |ra| if (ra.matches(p0, rows, span)) ra else null else null else null;
     errdefer if (adopted) |a| a.finish();
-    if (m.ahead != null and adopted == null) m.dropAhead();
-    m.ahead = null;
+    if (own) |a| {
+        if (adopted == null) a.dropAhead();
+        a.ahead = null;
+    }
 
     // The next chunk is expected as wide as this one; hist already holds this chunk.
-    const w = if (mine) @min(m.prompt.len - p1, m.next_rows orelse L) else 0;
+    const w = if (mine) @min(prompt.len - p1, m.next_rows orelse L) else 0;
     const next = try gpa.alloc(u32, if (w > region_rows) w * hs.n_layers * hs.cols() else 0);
     defer gpa.free(next);
     if (next.len > 0) {
         const comp = try gpa.alloc(u32, w);
         defer gpa.free(comp);
-        for (m.prompt[p1..][0..w], comp) |t, *o| o.* = m.compressedId(t, images);
+        for (prompt[p1..][0..w], comp) |t, *o| o.* = m.compressedId(t, images);
         hs.rows(st.hist.items, comp, next);
     }
     const ahead_spec: engram.Prefetch.Spec = .{ .at = p1, .len = w, .ids = next };
     if (adopted) |a| {
-        if (next.len > 0) m.ahead = try engram.Prefetch.start(gpa, tables, &.{ahead_spec}, hs.cols(), span);
+        if (next.len > 0) own.?.ahead = try engram.Prefetch.start(gpa, tables, &.{ahead_spec}, hs.cols(), span);
         a.waited_ms = 0;
         return a;
     }
     const cur_spec: engram.Prefetch.Spec = .{ .at = p0, .len = L, .ids = rows };
     const pf = try engram.Prefetch.start(gpa, tables, if (next.len > 0) &.{ cur_spec, ahead_spec } else &.{cur_spec}, hs.cols(), span);
-    if (next.len > 0) m.ahead = pf;
+    if (next.len > 0) own.?.ahead = pf;
     return pf;
 }
 
@@ -5557,7 +5604,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     var eng_ids: []u32 = &.{};
     defer gpa.free(eng_ids);
     var prefetch: ?*engram.Prefetch = null;
-    defer if (prefetch) |pf| if (m.ahead != pf) pf.finish();
+    defer if (prefetch) |pf| {
+        const kept = if (armedOf(m, st)) |a| a.ahead == pf else false;
+        if (!kept) pf.finish();
+    };
     const eng_early = ids == .host and L > region_rows;
     if (eng_early) {
         // A prompt chunk: its codes go past the page cache while the cache has no room for them.
@@ -5593,6 +5643,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         // An image's rows exist on this rank only: they ride with the step.
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
         try tpArm(m, st, m.state_gen);
+        try tpPrompt(m, m.state_gen);
         try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, images, if (img_rows.ctx != null) img_rows else null);
     };
 
@@ -5982,8 +6033,10 @@ fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
     try finishVerify(m, st.gpa, st, p0 - v.n0);
 }
 
-/// Rank 0 tells the other ranks a state is gone (`ClusterHooksState.tp_free`).
+/// The state `gen` is gone: its armed prompt and read-ahead go with it, and rank 0 tells the other ranks
+/// (`ClusterHooksState.tp_free`).
 pub fn tpFree(m: *Dsv41Model, gen: u64) void {
+    m.dropArmed(gen);
     if (m.tp) |t| if (t.rank == 0) {
         _ = m.tp_sent.remove(gen);
         if (clusterHooks().tp_free) |free| free(gen);
@@ -6165,6 +6218,7 @@ pub fn tpActivate(m: *Dsv41Model, parked: *Parked, gen: u64) !void {
 /// Tensor-parallel rank past 0: rank 0 dropped the state `gen`.
 pub fn tpWorkerFree(m: *Dsv41Model, parked: *Parked, gen: u64) void {
     if (m.tp_arms.fetchRemove(gen)) |kv| kv.value.deinit();
+    m.dropArmed(gen);
     if (m.dec_state != null and m.state_gen == gen) {
         m.dec_state.?.deinit();
         m.dec_state = null;
@@ -6191,8 +6245,10 @@ pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 /// Tensor-parallel rank past 0: the step rank 0 handed over (`ClusterHooksState.tp_step`) on its state `gen`, on this
 /// rank's slices. The state follows rank 0's as a pair worker's does (`workerStep`): a step at 0 starts a new one, a
 /// step behind it rewinds to the snapshot, `snap` takes one after it, and a `verify` chunk rolls back to where the next
-/// step starts. `vision` (rank 0's step runs beside image rows) hashes Engram ids as rank 0 does, the next chunk's too.
+/// step starts. `vision` (rank 0's step runs beside image rows) hashes Engram ids as rank 0 does, the next chunk's too;
+/// image rows without it are a diverged peer's.
 pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen: u64, ids: []const u32, p0: usize, snap: bool, want: Want, verify: bool, vision: bool, images: ?A) !void {
+    if (images != null and !vision) return error.DistPeerDiverged;
     try tpActivate(m, parked, gen);
     try followVerify(m, p0);
     if (p0 == 0 or m.dec_state == null) {
@@ -6298,6 +6354,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
     };
     if (m.prof) |p| try p.lapState(.compress, st, &.{});
+    // The f16 core's picks come from one cast of the layer's compressed rows: every span reads a prefix of the buffer
+    // finished above (lazy, so unread where every span takes the gather).
+    const clen = if (ly.ratio == 0) 0 else (sp.p0 + sp.L) / ly.ratio;
+    const comp16 = if (m.attn_f16 and clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(&sc, m, st, li, clen), .float16) else none;
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
@@ -6308,7 +6368,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
-        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first };
+        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first, .comp16 = comp16 };
         var span_pj: Proj = .{ .q = try ssc.slice(pj.q, 0, lo, hi), .kv = try ssc.slice(pj.kv, 0, lo, hi), .qr = try ssc.slice(pj.qr, 0, lo, hi) };
         if (pj.qt.ctx != null) span_pj.qt = try ssc.slice(pj.qt, 0, lo, hi);
         // Whether this span's run takes a region (its `run` spans all of `sp.span` rows).
@@ -6761,6 +6821,8 @@ pub fn prefill(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision:
 /// A fresh request's empty state.
 pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
     var fresh = try initState(m, gpa);
+    // The armed prompt moves to the fresh state with its snapshot point (the request's first forward resets again).
+    const kept = if (m.dec_state != null) m.armed.fetchRemove(m.state_gen) else null;
     if (m.dec_state) |*st| {
         fresh.snap_at = st.snap_at;
         fresh.snap_ids = st.snap_ids;
@@ -6771,6 +6833,12 @@ pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
     }
     newGen(m);
     m.dec_state = fresh;
+    if (kept) |kv| {
+        var a = kv.value;
+        a.sent = false;
+        errdefer a.deinit(m.gpa);
+        try m.armed.put(m.gpa, m.state_gen, a);
+    }
 }
 
 fn newGen(m: *Dsv41Model) void {
@@ -7164,9 +7232,9 @@ pub fn resumePrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A) !usize
 
 /// Arms only this live State; candidate identity covers the boundary's ids and image rows.
 pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: bool) !void {
-    try holdPrompt(m, prompt);
-    if (m.tp) |t| if (t.rank == 0) if (clusterHooks().tp_prompt) |send| try send(prompt);
     const st = &m.dec_state.?;
+    // Only a prompt with more than a decode step left reads a chunk ahead (a finished request's re-arm has one token).
+    try holdPrompt(m, m.state_gen, if (prompt.len > st.n + region_rows) prompt else &.{});
     if (st.snap) |*sn| sn.deinit(st.gpa);
     st.snap = null;
     st.gpa.free(st.snap_ids);
@@ -7185,13 +7253,24 @@ pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: 
     if (st.snap != null) tpSnap(m, .capture, m.state_gen, st.n);
 }
 
-/// The prompt whose chunks each read the next one's Engram rows ahead (`engramPrefetch`), a read-ahead of another
-/// prompt dropped. A tensor worker holds rank 0's (`ClusterHooksState.tp_prompt`), so its chunks read ahead as rank 0's.
-pub fn holdPrompt(m: *Dsv41Model, prompt: []const u32) !void {
-    m.dropAhead();
-    m.gpa.free(m.prompt);
-    m.prompt = &.{};
-    m.prompt = try m.gpa.dupe(u32, prompt);
+/// The state `gen`'s prompt, whose chunks each read the next one's Engram rows ahead (`engramPrefetch`); the state's
+/// earlier prompt and read-ahead dropped, no other state's. Empty: none. A tensor worker holds rank 0's (`tpPrompt`).
+pub fn holdPrompt(m: *Dsv41Model, gen: u64, prompt: []const u32) !void {
+    m.dropArmed(gen);
+    if (prompt.len == 0) return;
+    const own = try m.gpa.dupe(u32, prompt);
+    errdefer m.gpa.free(own);
+    try m.armed.put(m.gpa, gen, .{ .prompt = own });
+}
+
+/// Rank 0, before a step on the state `gen`: the other ranks hold its armed prompt too, sent once, so their chunks read
+/// ahead as this rank's do.
+fn tpPrompt(m: *Dsv41Model, gen: u64) !void {
+    const a = m.armed.getPtr(gen) orelse return;
+    if (a.sent) return;
+    const send = clusterHooks().tp_prompt orelse return;
+    try send(gen, a.prompt);
+    a.sent = true;
 }
 
 pub fn prefixKey(m: *const Dsv41Model, ids: []const u32, rows: ?A) !u64 {
@@ -7339,8 +7418,9 @@ fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, visi
     const min_chunk = m.cfg.sliding_window + m.ced_min_skip;
     if (ids.len < min_chunk) return false;
     if (st.snap_at) |at| if (at < st.n + ids.len + min_chunk) return false;
-    if (m.prompt.len >= st.n + ids.len and std.mem.eql(u32, ids, m.prompt[st.n..][0..ids.len])) {
-        const rem = m.prompt.len - (st.n + ids.len);
+    const prompt: []const u32 = if (armedOf(m, st)) |a| a.prompt else &.{};
+    if (prompt.len >= st.n + ids.len and std.mem.eql(u32, ids, prompt[st.n..][0..ids.len])) {
+        const rem = prompt.len - (st.n + ids.len);
         return rem > min_chunk;
     }
     if (rem_hint) |rem| return rem >= min_chunk;
@@ -7372,7 +7452,8 @@ const LEAD_MIN: usize = 4096;
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, vision: ?VisionRows) !A {
     const whole = m.engrams.len == 0 or m.pair != null or m.tp != null or m.streamed != null or m.trace != null or
         m.ced_split == null or st.verify != null or !cedEnabled();
-    const lead = if (whole) 0 else leadRows(ids.len, if (m.ahead) |a| a.covers(st.n, ids.len) else false);
+    const ahead = if (armedOf(m, st)) |a| a.ahead else null;
+    const lead = if (whole) 0 else leadRows(ids.len, if (ahead) |a| a.covers(st.n, ids.len) else false);
     if (lead == 0) return extendIds(m, gpa, st, .{ .host = ids }, want, vision);
     defer m.next_rows = null;
     m.next_rows = ids.len - lead;
@@ -9836,6 +9917,15 @@ test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 c
         defer gpa.free(want);
         var peak: f64 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
+        if (cs.K > 0) {
+            // `wideLayer`'s one f16 cast of more compressed rows than the span's: the same heads, bit for bit.
+            const more = try sc.astype(try sc.concat(&.{ comp, comp }, 0), .float16);
+            const own = try hostF32(try attnWide(&sc, &m, sink, q, keys_w, cs.wp, comp, topk, scale, .float32));
+            defer gpa.free(own);
+            const cast = try hostF32(try attnWide(&sc, &m, sink, q, keys_w, cs.wp, more, topk, scale, .float32));
+            defer gpa.free(cast);
+            try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(own), std.mem.sliceAsBytes(cast)));
+        }
         const gathered = try attnGather(&sc, &m, sink, q, none, keys_w, cs.wp, comp, topk, scale, null);
         if (cs.H == 64 and m.attn_gather != null) try testing.expect(gathered != null);
         // Grouped: the f32 chain's heads through `rope_tail`'s inverse rope, laid out [og, L, H / og * D].
@@ -10256,12 +10346,9 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
     // As `armPrompt` does for a served prompt: Engram reads each next chunk behind the running one.
     // DSV41_PREFILL_SERVED runs the server's own path: the armed prompt with its captures, `extendResumable`.
     const served = std.c.getenv("DSV41_PREFILL_SERVED") != null;
-    if (served) {
-        try reset(m, gpa);
-        try armPrompt(m, prompt, null, true);
-    } else m.prompt = try m.gpa.dupe(u32, prompt);
-    var st = try initState(m, gpa);
-    defer st.deinit();
+    try reset(m, gpa);
+    if (served) try armPrompt(m, prompt, null, true) else try holdPrompt(m, m.state_gen, prompt);
+    const st = &m.dec_state.?;
     const t_all = monoUs();
     var window_us: i64 = 0;
     var n_window: usize = 0;
@@ -10273,7 +10360,7 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
         _ = mlx.mlx_get_active_memory(&base);
         _ = mlx.mlx_reset_peak_memory();
         const piece = prompt[at..@min(ctx, at + chunk)];
-        const l = if (served) try extendResumable(m, gpa, piece, null) else try extend(m, gpa, &st, piece, .last);
+        const l = if (served) try extendResumable(m, gpa, piece, null) else try extend(m, gpa, st, piece, .last);
         try mlx.check(mlx.mlx_array_eval(l));
         _ = mlx.mlx_array_free(l);
         var peak: usize = 0;
@@ -10922,18 +11009,17 @@ test "dsv41 engram: a chunk's rows are read behind the one before it and give th
     var logits: [2][]f32 = undefined;
     for (&logits, 0..) |*out, ahead| {
         _ = try resumePrompt(m, ids, null);
-        if (ahead == 0) { // the prompt is unknown: every chunk reads its own rows
-            m.gpa.free(m.prompt);
-            m.prompt = &.{};
-        }
+        // 0: the prompt is unknown, every chunk reads its own rows (the resume may have restored past its read-ahead).
+        try holdPrompt(m, m.state_gen, if (ahead == 1) ids else &.{});
         var lo: usize = 0;
         for (cuts, 0..) |hi, c| {
             const l = if (c == 0) try prefill(m, gpa, ids[lo..hi], null) else try extendResumable(m, gpa, ids[lo..hi], null);
             defer _ = mlx.mlx_array_free(l);
             if (c + 1 == cuts.len) out.* = try hostF32(l);
             // After a chunk, the next one's rows are coming; after the last, nothing.
-            try testing.expectEqual(ahead == 1 and c + 1 < cuts.len, m.ahead != null);
-            if (m.ahead) |a| try testing.expect(a.covers(hi, @min(cuts[c + 1] - hi, hi - lo)));
+            const pf = if (m.armed.get(m.state_gen)) |a| a.ahead else null;
+            try testing.expectEqual(ahead == 1 and c + 1 < cuts.len, pf != null);
+            if (pf) |a| try testing.expect(a.covers(hi, @min(cuts[c + 1] - hi, hi - lo)));
             lo = hi;
         }
     }
@@ -11216,6 +11302,7 @@ test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and
     var host: Dsv41Model = undefined;
     host.tp = .{ .rank = 0, .size = 2 };
     host.tp_sent = .empty;
+    host.armed = .empty;
     host.gpa = gpa;
     host.s = mlx.gpuStream();
     defer host.tp_sent.deinit(gpa);
@@ -11282,38 +11369,68 @@ test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and
     try testing.expectEqualSlices(f32, &.{ 0.5, 2, 3, 4 }, one);
 }
 
-test "dsv41 tensor parallel: a worker holds the prompt rank 0 arms, its read-ahead of another prompt dropped, as rank 0's" {
+test "dsv41 tensor parallel: read-ahead prompts are held per state gen; rank 0 sends one once before a step, a worker keys it by that gen" {
     const gpa = testing.allocator;
     var host: Dsv41Model = undefined;
     host.tp = .{ .rank = 0, .size = 2 };
     host.gpa = gpa;
-    host.prompt = &.{};
-    host.ahead = null;
+    host.armed = .empty;
+    host.tp_sent = .empty;
+    host.state_gen = 3;
     host.dec_state = .{ .gpa = gpa, .layers = &.{} };
-    defer gpa.free(host.prompt);
     var worker: Dsv41Model = undefined;
     worker.tp = .{ .rank = 1, .size = 2 };
     worker.gpa = gpa;
-    worker.prompt = try gpa.dupe(u32, &.{ 9, 9, 9 });
-    // The earlier prompt's next chunk, still being read: the new prompt's chunk at 3 must not adopt it.
-    worker.ahead = try engram.Prefetch.start(gpa, &.{}, &.{.{ .at = 3, .len = 3, .ids = &.{} }}, 1, 4);
+    worker.armed = .empty;
+    worker.tp_arms = .empty;
+    worker.dec_state = null;
     defer {
-        worker.dropAhead();
-        gpa.free(worker.prompt);
+        for ([_]*Dsv41Model{ &host, &worker }) |m| {
+            var it = m.armed.valueIterator();
+            while (it.next()) |a| a.deinit(gpa);
+            m.armed.deinit(gpa);
+        }
+        host.tp_sent.deinit(gpa);
     }
     const Link = struct {
         var w: *Dsv41Model = undefined;
-        fn prompt(ids: []const u32) anyerror!void {
-            try holdPrompt(w, ids);
+        var sent: u32 = 0;
+        fn prompt(gen: u64, ids: []const u32) anyerror!void {
+            sent += 1;
+            try holdPrompt(w, gen, ids);
         }
     };
     Link.w = &worker;
+    Link.sent = 0;
     clusterHooks().tp_prompt = &Link.prompt;
     defer clusterHooks().tp_prompt = null;
-    const p = [_]u32{ 5, 6, 7, 8, 9, 10 };
+    var p: [40]u32 = undefined;
+    for (&p, 0..) |*t, k| t.* = @intCast(5 + k);
     try armPrompt(&host, &p, null, false);
-    try testing.expectEqualSlices(u32, &p, worker.prompt);
-    try testing.expect(worker.ahead == null);
+    try testing.expectEqual(@as(u32, 0), Link.sent);
+    try tpPrompt(&host, 3);
+    try tpPrompt(&host, 3);
+    try testing.expectEqual(@as(u32, 1), Link.sent);
+    try testing.expectEqualSlices(u32, &p, worker.armed.get(3).?.prompt);
+    // The worker reads gen 3's next chunk ahead: another state's prompt (gen 4) neither drops nor replaces it.
+    const ra = try engram.Prefetch.start(gpa, &.{}, &.{.{ .at = 32, .len = 8, .ids = &.{} }}, 1, 4);
+    worker.armed.getPtr(3).?.ahead = ra;
+    try holdPrompt(&worker, 4, p[0..20]);
+    try testing.expect(worker.armed.get(3).?.ahead == ra);
+    // A finished request's re-arm (gen 5, one token left) holds and sends nothing and keeps gen 3's.
+    host.state_gen = 5;
+    host.dec_state.?.n = p.len - 1;
+    try armPrompt(&host, &p, null, false);
+    try tpPrompt(&host, 5);
+    try testing.expectEqual(@as(u32, 1), Link.sent);
+    try testing.expect(host.armed.get(5) == null and host.armed.get(3) != null);
+    // A freed gen takes its prompt and read-ahead along, on either rank.
+    var parked: Parked = .init(gpa);
+    defer dropParked(&parked);
+    tpWorkerFree(&worker, &parked, 3);
+    try testing.expect(worker.armed.get(3) == null and worker.armed.get(4) != null);
+    tpFree(&host, 3);
+    try testing.expect(host.armed.get(3) == null);
 }
 
 test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at decode width wider" {

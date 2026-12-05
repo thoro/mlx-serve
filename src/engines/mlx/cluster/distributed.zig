@@ -585,8 +585,9 @@ const OP_PLUGIN_TP: i32 = 17;
 /// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
 /// rows -1 = none.
 const OP_DSV41_TP_ARM: i32 = 16;
-/// Tensor parallel: the prompt rank 0 armed (`dsv41.holdPrompt`), its ids after the header.
-const OP_DSV41_TP_PROMPT: i32 = 17;
+/// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
+/// 17 is upstream's `OP_PLUGIN_TP`.
+const OP_DSV41_TP_PROMPT: i32 = 18;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
@@ -1757,16 +1758,21 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
     }
 }
 
-/// Host: the prompt it armed; every worker reads its chunks ahead from it too.
-fn dsv41TpPrompt(ids: []const u32) anyerror!void {
+/// Host: the prompt it armed on the state `gen`; every worker reads that state's chunks ahead from it too.
+fn dsv41TpPrompt(gen: u64, ids: []const u32) anyerror!void {
     const self = peer() orelse return error.DistWorkerNotJoined;
     if (!self.ready) try self.awaitReady();
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     for (1..self.link.size) |k| {
-        try sendMsg(&self.link, .{ OP_DSV41_TP_PROMPT, @intCast(ids.len & 0x7fffffff), @intCast(ids.len >> 31), 0, 0, 0, 0, 0 }, @intCast(k));
+        try sendMsg(&self.link, tpPromptMsg(gen, ids.len), @intCast(k));
         if (ids.len > 0) try sendNow(&self.link, a, @intCast(k));
     }
+}
+
+/// The header of a prompt rank 0 armed on the state `gen`: its `n` ids follow it.
+fn tpPromptMsg(gen: u64, n: usize) Msg {
+    return .{ OP_DSV41_TP_PROMPT, @intCast(n & 0x7fffffff), @intCast(n >> 31), @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0 };
 }
 
 /// Host: the state `gen` is gone; the workers drop their copies.
@@ -1873,6 +1879,13 @@ test "tensor step header: one id and the state's gen ride in it" {
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[2], m[3]));
     try std.testing.expectEqual(@as(u64, (1 << 40) + 3), joined(m[6], m[7]));
     try std.testing.expectEqual(@as(i32, 0), tpHeader(&.{ 1, 2 }, 0, 0, 1)[5]);
+}
+
+test "tensor read-ahead prompt header: the state's gen and the id count ride in it" {
+    const m = tpPromptMsg((1 << 40) + 3, (1 << 33) + 5);
+    try std.testing.expectEqual(OP_DSV41_TP_PROMPT, m[0]);
+    try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
+    try std.testing.expectEqual(@as(u64, (1 << 40) + 3), joined(m[3], m[4]));
 }
 
 test "dist N-rank: rank 0 pipes a decode step only on the state the workers last stepped, where they left it" {
@@ -2076,7 +2089,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 };
                 if (n > 0) sent = try queuedRecv(link, &.{@intCast(n)}, .int32, 0);
                 const ids: []const u32 = if (n == 0) &.{} else @as([*]const u32, @ptrCast(mlx.mlx_array_data_int32(sent) orelse return error.NoData))[0..n];
-                try dsv41_mod.holdPrompt(m, ids);
+                try dsv41_mod.holdPrompt(m, joined(msg[3], msg[4]), ids);
             },
             OP_DSV41_TP_ARM => {
                 const gen = joined(msg[1], msg[2]);
