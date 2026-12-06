@@ -22,6 +22,90 @@ const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
+/// Whether `slot` joins a batched tick. A slot arriving from the serial step has a lookahead in its cache and the
+/// logits after it. It emits that lookahead and samples its next token first. A slot that finishes doing so, or has no
+/// generator, does not join.
+pub fn joinRow(sch: *Scheduler, slot: *Slot) bool {
+    const gen = if (slot.legacy_gen) |*g| g else {
+        slot.markError("no_generator");
+        return false;
+    };
+    if (gen.sampling.constraint != null and gen.has_pending_logits) {
+        // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
+        const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
+            slot.markError(@errorName(err));
+            return false;
+        };
+        const tok = emitted orelse {
+            slot.completion_tokens = gen.completion_tokens;
+            finishSlot(sch, slot, gen.finish_reason);
+            return false;
+        };
+        publishDecoded(slot, gen, tok, null);
+        if (gen.done) {
+            finishSlot(sch, slot, gen.finish_reason);
+            return false;
+        }
+    } else if (gen.has_pending_logits or gen.has_pending_token) {
+        const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
+            slot.markError(@errorName(err));
+            return false;
+        };
+        if (emitted) |tok| {
+            slot.pushToken(tok);
+            if (Planner.enabled() and gen.mtp_planner_owned) {
+                gen.mtp_planner_plain_ticks += 1;
+                plannerOutputClock(slot, gen);
+            }
+            if (tok != 0) slot.was_pad_only = false;
+            slot.completion_tokens = gen.completion_tokens;
+            if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+                finishSlot(sch, slot, "stop");
+                return false;
+            }
+            if (slot.completion_tokens >= slot.max_tokens) {
+                finishSlot(sch, slot, "length");
+                return false;
+            }
+        } else {
+            // checkStop fired on the pipelined lookahead (EOS / pad-run
+            // / max_tokens / timeout); nothing to emit.
+            slot.completion_tokens = gen.completion_tokens;
+            finishSlot(sch, slot, gen.finish_reason);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The result of a tick for a plain row. Emits the token the tick forwarded, takes `sampled` as the next one, and
+/// returns why the row stops, or null while it goes on. A null `sampled` is a cancelled row, and nothing is published.
+pub fn commitPlainRow(slot: *Slot, sampled: ?i32) ?[]const u8 {
+    const gen = &slot.legacy_gen.?;
+    const emit = gen.next_token_id;
+    gen.generated_ids.append(slot.allocator, emit) catch |err| {
+        slot.markError(@errorName(err));
+        return null;
+    };
+    gen.advanceStep(1);
+    if (emit != 0) slot.was_pad_only = false;
+    const val = sampled orelse return null;
+    gen.next_token_id = @intCast(val);
+    if (Planner.enabled()) plannerOutputClock(slot, gen);
+    // An EOS `emit` is still published. The stop is the token sampled after it, checked below, as in the serial step.
+    slot.pushToken(emit);
+    slot.completion_tokens = gen.completion_tokens;
+    if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) return "stop";
+    if (gen.next_token_id == 0) {
+        gen.consecutive_pad += 1;
+        if (gen.consecutive_pad >= 3) return "stop";
+    } else {
+        gen.consecutive_pad = 0;
+    }
+    if (slot.completion_tokens >= slot.max_tokens) return "length";
+    return null;
+}
+
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
     runBatchedDecodeTickInner(sch, active) catch |e| {
@@ -85,55 +169,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     defer allocator.free(live);
     var live_n: usize = 0;
     for (active) |slot| {
-        const gen = if (slot.legacy_gen) |*g| g else {
-            slot.markError("no_generator");
-            continue;
-        };
-        if (gen.sampling.constraint != null and gen.has_pending_logits) {
-            // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
-            const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
-                slot.markError(@errorName(err));
-                continue;
-            };
-            const tok = emitted orelse {
-                slot.completion_tokens = gen.completion_tokens;
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            };
-            publishDecoded(slot, gen, tok, null);
-            if (gen.done) {
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            }
-        } else if (gen.has_pending_logits or gen.has_pending_token) {
-            const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
-                slot.markError(@errorName(err));
-                continue;
-            };
-            if (emitted) |tok| {
-                slot.pushToken(tok);
-                if (Planner.enabled() and gen.mtp_planner_owned) {
-                    gen.mtp_planner_plain_ticks += 1;
-                    plannerOutputClock(slot, gen);
-                }
-                if (tok != 0) slot.was_pad_only = false;
-                slot.completion_tokens = gen.completion_tokens;
-                if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-                    finishSlot(sch, slot, "stop");
-                    continue;
-                }
-                if (slot.completion_tokens >= slot.max_tokens) {
-                    finishSlot(sch, slot, "length");
-                    continue;
-                }
-            } else {
-                // checkStop fired on the pipelined lookahead (EOS / pad-run
-                // / max_tokens / timeout); nothing to emit.
-                slot.completion_tokens = gen.completion_tokens;
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            }
-        }
+        if (!joinRow(sch, slot)) continue;
         live[live_n] = slot;
         live_n += 1;
     }
@@ -267,50 +303,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             continue;
         }
 
-        const emit = gen.next_token_id;
-        gen.generated_ids.append(slot.allocator, emit) catch |err| {
-            slot.markError(@errorName(err));
-            continue;
-        };
-        gen.advanceStep(1);
-        if (emit != 0) slot.was_pad_only = false;
-        const val = sampled orelse continue;
-        gen.next_token_id = @intCast(val);
-        if (Planner.enabled()) plannerOutputClock(slot, gen);
-
-        // Stop checks (mirrors Generator.checkStop).
-        if (generate_mod.isEosId(emit, slot.eos_token_ids)) {
-            // Per existing contract, emit IS NOT yielded when it's EOS — the
-            // STOP token comes BEFORE the yield. But here the cache has
-            // already moved past it. The legacy path's checkStop runs on the
-            // NEXT token (it's checked before emit). To preserve that
-            // behavior we emit and then mark finished if `next_token_id` is
-            // EOS (i.e. STOP is the next sampled token, ignored).
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-            // not finished yet; next tick's checkStop on next_token_id ends it
-        } else {
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-        }
-
-        if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
-            continue;
-        }
-        if (gen.next_token_id == 0) {
-            gen.consecutive_pad += 1;
-            if (gen.consecutive_pad >= 3) {
-                finishSlot(sch, slot, "stop");
-                continue;
-            }
-        } else {
-            gen.consecutive_pad = 0;
-        }
-        if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
-            continue;
-        }
+        if (commitPlainRow(slot, sampled)) |reason| finishSlot(sch, slot, reason);
     }
     if (price_clean and live_n == N) {
         var gaps: [Planner.MAX_ROWS]f32 = undefined;

@@ -53,6 +53,22 @@ pub fn forwardBatchedDecode(
     return plugin_driver.forwardBatched(self, b, next_tokens, ctxs, rope_offsets, null);
 }
 
+/// `forwardBatchedDecode` over device ids `[N]`, a pipelined tick's lazy samples. Returns the logits `[N, vocab]`, owned
+/// by the caller.
+pub fn forwardBatchedDecodeIds(
+    self: *Transformer,
+    ids: mlx.mlx_array,
+    ctxs: []const *ForwardCtx,
+    rope_offsets: []const u32,
+) !mlx.mlx_array {
+    if (!std_batched_logged) {
+        std_batched_logged = true;
+        log.info("[batched] batched decode engaged (slots={d})\n", .{ctxs.len});
+    }
+    const b = self.plugin orelse return error.BatchedDecodeUnsupported;
+    return plugin_driver.forwardBatchedIds(self, b, ids, ctxs, rope_offsets);
+}
+
 /// Batched spec VERIFY: `[N, S]` rows (every slot's `[t1, drafts…]`, padded to the
 /// group's widest), per-position SSM capture ON so each slot rolls back on its own,
 /// post-norm hidden captured at the last row (`hidden_last` `[N,1,H]`) and at every

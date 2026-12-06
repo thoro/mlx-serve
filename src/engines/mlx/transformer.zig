@@ -174,6 +174,7 @@ pub const qsaTestAppendPool = @import("../../plugins/qwen4_exp/qsa/history.zig")
 pub const nextSsmMemberGen = @import("ssm/group.zig").nextSsmMemberGen;
 pub const PersistentSsmGroup = @import("ssm/group.zig").PersistentSsmGroup;
 const KvPool = @import("../../sdk/kv/pool.zig").KvPool;
+const BatchPipe = @import("batching/pipe.zig").Pipe;
 pub const ssmBumpMemberGen = @import("ssm/group.zig").ssmBumpMemberGen;
 pub const ssmBumpMemberGenEntries = @import("ssm/group.zig").ssmBumpMemberGenEntries;
 pub const ssmDetachFromGroup = @import("ssm/group.zig").ssmDetachFromGroup;
@@ -543,6 +544,8 @@ pub const Transformer = struct {
     ssm_group: PersistentSsmGroup = .{},
     /// The batched decode's pooled KV (`sdk/kv/pool.zig`). `driver.forwardBatched` binds it every tick.
     kv_pool: KvPool = .{},
+    /// The pipelined batched tick in flight (`batching/pipe.zig`). Null between pipelined runs.
+    batch_pipe: ?BatchPipe = null,
 
     // Per-weight quantization bit cache (see bitsFor). Populated lazily on first use.
     // Keyed by the scales array's ctx pointer (stable for the lifetime of a weight).
@@ -572,6 +575,7 @@ pub const Transformer = struct {
     pub const forwardMoeBatchedDecode = @import("batched/layered.zig").forwardMoeBatchedDecode;
     pub const forwardMoeBatchedVerify = @import("batched/layered.zig").forwardMoeBatchedVerify;
     pub const forwardBatchedDecode = @import("batched/layered.zig").forwardBatchedDecode;
+    pub const forwardBatchedDecodeIds = @import("batched/layered.zig").forwardBatchedDecodeIds;
     pub const sliceBatchRows = @import("batched/layered.zig").sliceBatchRows;
     pub const flushDeferredPle = @import("plugin/settle.zig").flush;
     pub const flushDeferredPleGroup = @import("plugin/settle.zig").flushGroup;
@@ -894,6 +898,7 @@ pub const Transformer = struct {
             self.allocator.free(entries);
         }
         self.ssm_group.deinit();
+        if (self.batch_pipe) |*p| p.deinit(self.allocator);
         self.kv_pool.deinit();
         if (self.moe_layers) |ml| self.allocator.free(ml);
         // self.s is the thread's default GPU stream (not owned by us) — don't free it.

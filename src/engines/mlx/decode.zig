@@ -12,6 +12,7 @@ const Generator = generate_mod.Generator;
 const testing = std.testing;
 
 const runBatchedDecodeTick = @import("batching/tick.zig").runBatchedDecodeTick;
+const pipe = @import("batching/pipe.zig");
 const MAX_BATCH_GROUP = @import("batching/verdict.zig").MAX_BATCH_GROUP;
 const noteSerial = @import("batching/verdict.zig").noteSerial;
 const groupKeepCount = @import("batching/verdict.zig").groupKeepCount;
@@ -67,6 +68,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     for (active) |s| {
         if (s.legacy_gen) |*g| g.spec_cost_solo = active.len == 1;
     }
+    // Publish a pipelined tick in flight first, unless every row it carries goes on in this tick's batch.
+    try pipe.beforeTick(sch, active);
 
     if (Planner.enabled()) {
         for (active) |slot| if (slot.legacy_gen) |*gen| {
@@ -245,8 +248,14 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         // test hook actually exercises forwardBatchedDecode at N=1.
         if (group.len >= 2 or (sch.force_batched and group.len == 1)) {
             if (sch.metrics) |m| m.batched_group_size.set(group.len);
-            try runBatchedDecodeTick(sch, group);
+            if (pipe.groupPipelines(group)) {
+                try pipe.runPipelinedTick(sch, group);
+            } else {
+                try pipe.flushIfTouches(sch, group);
+                try runBatchedDecodeTick(sch, group);
+            }
         } else if (group.len == 1) {
+            try pipe.flushIfTouches(sch, group);
             try runSingleDecodeTick(sch, group[0]);
         }
         start = end;
