@@ -64,6 +64,15 @@ pub fn appendSpans(c: *const Ctx, k: Array, v: Array, starts: []const u32, lens:
     return true;
 }
 
+/// The tick's pooled rows at `layer` after `appendRows`. Null when no pool serves the tick, and every row reads `view`.
+pub fn rowsView(c: *const Ctx, layer: u32) !?abi.RowsView {
+    const o = try c.cacheOps();
+    const f = o.rowsViewOp() orelse return null;
+    var out: abi.RowsView = .{};
+    try ok(f(c.caches.ptr, @intCast(c.caches.len), layer, .{ .ctx = c.stream().ctx }, &out));
+    return if (out.k.ctx == null) null else out;
+}
+
 pub fn release(c: *const Ctx, v: *abi.KvView) void {
     if (c.cache_ops) |o| o.release(v);
 }

@@ -162,7 +162,10 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// A batched decode reads `CacheOps.rows_view` on every layer it appends with `append_rows`. The engine may then
+    /// keep the batch's rows in one array per layer across ticks. Full attention only, with no shared KV.
+    pooled_rows: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -899,6 +902,29 @@ pub const KvView = extern struct {
     }
 };
 
+/// One layer of a batched tick's pooled KV (`CacheOps.rows_view`). Every pooled row's keys and values sit in one
+/// array, read with one masked SDPA. The engine owns every array until the tick ends.
+pub const RowsView = extern struct {
+    size: u32 = @sizeOf(RowsView),
+    /// `[R, kv_heads, T, head_dim]` after this tick's append. R is the pool's row count, T the longest pooled row.
+    k: Array = .{},
+    v: Array = .{},
+    /// Additive mask `[R, 1, 1, T]`. Pool row r sees only its own keys. A free row sees one stale key, and its output
+    /// is dropped.
+    mask: Array = .{},
+    /// int32 `[R]`. The batch row whose queries pool row r reads.
+    q_rows: Array = .{},
+    /// int32 `[N]`. Where batch row b's output sits in `concat(the SDPA's R rows, each loner's row in batch order)`.
+    out_rows: Array = .{},
+    /// Batch row b's pool row, or `loner` when the row reads its own `view`. `rows[0..n]`.
+    rows: ?[*]const u32 = null,
+    n: u32 = 0,
+    /// True when pool row b is batch row b for every b, with no loner and no free row. The gathers then change nothing.
+    identity: bool = false,
+
+    pub const loner = std.math.maxInt(u32);
+};
+
 /// A recurrent layer's states: the convolution window and the scan state, and what a verify forward leaves for the
 /// partial-accept rollback: the conv input behind the window (`conv_input` [B, K-1+S, C]) and the state after every
 /// row (`state_seq` [S, B, Hv, Dv, Dk]); a tree verify leaves the round's input state (`state_in`) and its rows'
@@ -952,12 +978,20 @@ pub const CacheOps = extern struct {
     /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at
     /// `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served.
     append_spans: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict = null,
+    /// The tick's pooled rows at `layer`, after `append_rows`. `out.k` is null when no pool serves this tick, and every
+    /// row then reads its own `view`. Null from a host that does not offer it.
+    rows_view: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, s: Stream, out: *RowsView) callconv(.c) Verdict = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
         return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
     }
 
     /// `checkpoint`, or null from a host whose table ends before it.
+    /// `rows_view`, or null from a host whose table ends before it.
+    pub fn rowsViewOp(self: *const CacheOps) @FieldType(CacheOps, "rows_view") {
+        return if (self.size >= @offsetOf(CacheOps, "rows_view") + @sizeOf(@FieldType(CacheOps, "rows_view"))) self.rows_view else null;
+    }
+
     pub fn checkpointOp(self: *const CacheOps) @FieldType(CacheOps, "checkpoint") {
         return if (self.size >= @offsetOf(CacheOps, "checkpoint") + @sizeOf(@FieldType(CacheOps, "checkpoint"))) self.checkpoint else null;
     }

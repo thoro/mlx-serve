@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
 const KVCache = @import("cache.zig").KVCache;
+const KvPool = @import("pool.zig").KvPool;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
 const MAX_BATCH_ROWS = @import("../bases/run.zig").MAX_BATCH_ROWS;
 const Prework = @import("../blocks/gdn/decode.zig").Prework;
@@ -45,6 +46,9 @@ pub fn For(comptime E: type) type {
             merged: []E = &.{},
             /// Set on a whole-prompt prefill's slot when the engine wants its checkpoints; null = refused.
             checkpoints: ?*const CheckpointSink = null,
+            /// Set on every slot of a batched tick the engine bound to its pool (`KvPool.bind`, same slot order).
+            /// `append_rows` writes the pooled rows there, and `rows_view` reads them.
+            pool: ?*KvPool = null,
 
             pub fn handle(self: *Slot) abi.Handle {
                 return @ptrCast(self);
@@ -65,6 +69,7 @@ pub fn For(comptime E: type) type {
             .sdk_slots = true,
             .checkpoint = checkpoint,
             .append_spans = appendSpans,
+            .rows_view = rowsView,
         };
 
         const Rows = @import("../util/state_rows.zig").Rows(state, setState);
@@ -150,6 +155,10 @@ pub fn For(comptime E: type) type {
             if (n > MAX_BATCH_ROWS) return abi.Verdict.refuse(.too_large, "more batched rows than MAX_BATCH_ROWS");
             var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
+            if (slotOf(caches[0]).pool) |p| {
+                p.append(kvs[0..n], layer, mx(k), mx(v), keep) catch |e| return failed(e);
+                return .ok;
+            }
             KVCache.appendFromStacked(mx(k), mx(v), kvs[0..n], layer, .{ .ctx = s.ctx }, keep, slotOf(caches[0]).batched_append) catch |e| return failed(e);
             return .ok;
         }
@@ -160,6 +169,15 @@ pub fn For(comptime E: type) type {
             var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
             KVCache.appendSpans(mx(k), mx(v), kvs[0..n], starts[0..n], lens[0..n], layer, window, ring, .{ .ctx = s.ctx }) catch |e| return failed(e);
+            return .ok;
+        }
+
+        fn rowsView(caches: [*]const abi.Handle, n: u32, layer: u32, s: abi.Stream, out: *abi.RowsView) callconv(.c) abi.Verdict {
+            _ = s;
+            out.* = .{};
+            if (n == 0) return .ok;
+            const p = slotOf(caches[0]).pool orelse return .ok;
+            p.view(layer, out) catch |e| return failed(e);
             return .ok;
         }
 

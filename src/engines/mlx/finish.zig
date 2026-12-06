@@ -181,6 +181,8 @@ fn recordSlotFinish(metrics: ?*metrics_mod.Metrics, inflight: *std.atomic.Value(
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
+    // Take a pooled slot's rows back before the commit reads its cache.
+    slot.cache.settle() catch |e| slot.markError(@errorName(e));
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.

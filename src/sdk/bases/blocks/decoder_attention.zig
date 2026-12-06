@@ -288,6 +288,24 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 const kvs = try ownKv(w, c, n, own_k, own_v, DynRoper{ .geo = geo, .offsets = offsets });
                 try kv.appendRows(c, kvs[0], kvs[1], windowOf(w));
             }
+            // A pooled tick reads the pool with one masked attention. Only its loners read their own views.
+            if (src == null and windowOf(w) == 0 and s == 1) pool: {
+                const pv = (try kv.rowsView(c, c.layer)) orelse break :pool;
+                var lone: [MAX_SLOTS]usize = undefined;
+                var lone_views: [MAX_SLOTS]abi.KvView = undefined;
+                var lone_dense: [MAX_SLOTS]DenseKVView = undefined;
+                var nl: usize = 0;
+                defer for (lone_views[0..nl]) |*lv| kv.release(c, lv);
+                for (pv.rows.?[0..pv.n], 0..) |r, b| {
+                    if (r != abi.RowsView.loner) continue;
+                    lone_views[nl] = try kv.view(c, c.caches[b], c.layer);
+                    lone_dense[nl] = kv.dense(lone_views[nl]);
+                    lone[nl] = b;
+                    nl += 1;
+                }
+                const attn = try slot_reads.pooled(g, q_rope, &pv, lone_dense[0..nl], lone[0..nl], geo.scale);
+                return w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(attn), .{}));
+            }
 
             var views: [MAX_SLOTS]abi.KvView = undefined;
             var dense: [MAX_SLOTS]DenseKVView = undefined;

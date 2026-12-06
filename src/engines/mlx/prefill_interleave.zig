@@ -596,7 +596,7 @@ pub fn invalidateDecodeClocks(slots: []const *Slot) void {
 /// prefilling slot is not in `decoding` yet, so the tick only advances OTHER
 /// requests' Generators — same-thread MLX, no reentrancy into this prefill.
 pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
-    var buf: [32]*Slot = undefined;
+    var buf: [@import("../../host/gpu_thread/scheduler.zig").MAX_BATCH_GROUP]*Slot = undefined;
     var n: usize = 0;
     sch.queue_mu.lockUncancelable(sch.io);
     for (sch.decoding.items) |s| {
