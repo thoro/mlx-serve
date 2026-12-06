@@ -3,6 +3,7 @@
 //! copied_from: sdk/blocks/attention/batched.zig (`perSlotBatchedAttn`, `stackedBatchedAttn`).
 
 const std = @import("std");
+const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const da = @import("decoder_attention.zig");
@@ -14,7 +15,7 @@ const Graph = ops.Graph;
 const sdpaRaw = da.sdpaRaw;
 
 /// Slots a batched forward takes (the engine's `MAX_BATCH_ROWS`).
-pub const MAX_SLOTS = 32;
+pub const MAX_SLOTS = 512;
 
 /// Each slot's query rows attend its own view: descriptor multi-slot dispatch where eligible, per-slot fallback elsewhere.
 pub fn perSlot(parent: *Graph, q: Array, views: []const DenseKVView, packed_reads: []const bool, seq: c_int, scale: f32) !Array {
@@ -39,6 +40,28 @@ pub fn stacked(parent: *Graph, q: Array, views: []const DenseKVView, seq: c_int,
     const v = try padStack(g, views, false, kv_max);
     const mask = try decodeMask(g, lens[0..views.len], kv_max, seq, ops.dtype(q));
     return parent.keep(try sdpaRaw(g, q, k, v, scale, "array", mask, false));
+}
+
+/// Reads the engine's pooled rows (`abi.RowsView`) with one masked SDPA over the pool, and each loner `views[j]` (batch
+/// row `lone[j]`) on its own view. The outputs come back in batch order.
+pub fn pooled(parent: *Graph, q: Array, pv: *const abi.RowsView, views: []const DenseKVView, lone: []const usize, scale: f32) !Array {
+    var t = parent.scope();
+    defer t.deinit();
+    const g = &t;
+    const k: Array = .{ .ctx = pv.k.ctx };
+    const v: Array = .{ .ctx = pv.v.ctx };
+    const q_in = if (pv.identity) q else try g.take(q, .{ .ctx = pv.q_rows.ctx }, 0);
+    const out = try sdpaRaw(g, q_in, k, v, scale, "array", .{ .ctx = pv.mask.ctx }, false);
+    if (pv.identity) return parent.keep(out);
+    if (lone.len == 0) return parent.keep(try g.take(out, .{ .ctx = pv.out_rows.ctx }, 0));
+    var parts: [MAX_SLOTS + 1]Array = undefined;
+    parts[0] = out;
+    for (views, lone, 0..) |*dv, b, j| {
+        const q_b = try g.adopt(try @import("../../../mlx/array.zig").axisView(g.s, q, 0, b));
+        parts[j + 1] = try sdpaRaw(g, q_b, dv.k, dv.v, scale, "", .{}, false);
+    }
+    const all = try g.concat(parts[0 .. lone.len + 1], 0);
+    return parent.keep(try g.take(all, .{ .ctx = pv.out_rows.ctx }, 0));
 }
 
 fn padStack(parent: *Graph, views: []const DenseKVView, keys: bool, kv_max: c_int) !Array {

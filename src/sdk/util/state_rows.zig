@@ -5,7 +5,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
 
 /// Caches one call takes (the engine's `MAX_BATCH_ROWS`).
-pub const MAX_ROWS = 32;
+pub const MAX_ROWS = 512;
 
 /// The batch axis of `slot`'s arrays: the per-row state sequence is `[S, B, ...]`.
 pub fn axis(slot: abi.StateSlot) c_int {

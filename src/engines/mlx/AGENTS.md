@@ -132,6 +132,9 @@ Attention + KV:
 - **A parity loop asserts FINITENESS before it diffs**; additive masks via `mlx_where`. Threadgroup memory is an OCCUPANCY decision (≤ ~10 KiB, `qkvDecBlockFor`).
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
+- **A model with `Caps.pooled_rows` (llama, dense qwen3) keeps a batch's KV in one array per layer** (`sdk/kv/pool.zig`).
+  A row too long for the waste cap reads its own view and stays in the batch. A lent cache takes its rows back first
+  (`KVCache.settle`) before anything else reads it. `MLX_SERVE_KV_POOL=0` turns it off.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
 - **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`

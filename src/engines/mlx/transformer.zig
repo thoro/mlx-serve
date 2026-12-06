@@ -173,6 +173,7 @@ pub const qsaTestAppendPool = @import("../../plugins/qwen4_exp/qsa/history.zig")
 // engines/mlx/ssm/group.zig
 pub const nextSsmMemberGen = @import("ssm/group.zig").nextSsmMemberGen;
 pub const PersistentSsmGroup = @import("ssm/group.zig").PersistentSsmGroup;
+const KvPool = @import("../../sdk/kv/pool.zig").KvPool;
 pub const ssmBumpMemberGen = @import("ssm/group.zig").ssmBumpMemberGen;
 pub const ssmBumpMemberGenEntries = @import("ssm/group.zig").ssmBumpMemberGenEntries;
 pub const ssmDetachFromGroup = @import("ssm/group.zig").ssmDetachFromGroup;
@@ -533,6 +534,8 @@ pub const Transformer = struct {
     /// Test seam only (no env): `false` runs the old per-slot KV update for byte comparisons.
     batched_kv_append_override: ?bool = null,
     ssm_group: PersistentSsmGroup = .{},
+    /// The batched decode's pooled KV (`sdk/kv/pool.zig`). `driver.forwardBatched` binds it every tick.
+    kv_pool: KvPool = .{},
 
     // Per-weight quantization bit cache (see bitsFor). Populated lazily on first use.
     // Keyed by the scales array's ctx pointer (stable for the lifetime of a weight).
@@ -884,6 +887,7 @@ pub const Transformer = struct {
             self.allocator.free(entries);
         }
         self.ssm_group.deinit();
+        self.kv_pool.deinit();
         if (self.moe_layers) |ml| self.allocator.free(ml);
         // self.s is the thread's default GPU stream (not owned by us) — don't free it.
         _ = mlx.mlx_stream_free(self.s);
