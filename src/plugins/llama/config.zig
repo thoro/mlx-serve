@@ -196,7 +196,7 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
         c.tie_word_embeddings = v.bool;
     };
 
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode and c.rope != .dynamic, .dflash_capture = true } };
+    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode and c.rope != .dynamic, .dflash_capture = true, .pooled_rows = true } };
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,

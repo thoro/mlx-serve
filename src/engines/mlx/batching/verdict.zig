@@ -106,7 +106,14 @@ pub fn groupCtxMax(caches: []const *const KVCache) u32 {
 /// slot at any length, so it has no padding to cap.
 pub fn groupPadsKv(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
-    return cfg.caps().batch_pads_kv;
+    return cfg.caps().batch_pads_kv and !groupPools(slot);
+}
+
+/// The batched group keeps its KV in the model's pool (`sdk/kv/pool.zig`), so no row is padded. The pool's own waste
+/// rule sends its longest rows to read their own views.
+pub fn groupPools(slot: *const Slot) bool {
+    const cfg = slot.model.config orelse return false;
+    return cfg.caps().pooled_rows and @import("../../../env.zig").notOff(.MLX_SERVE_KV_POOL);
 }
 
 /// The per-slot attention arm serves every batched trunk but qwen4's QSA reads.

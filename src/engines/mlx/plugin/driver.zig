@@ -1899,6 +1899,7 @@ fn settleNativeRound(xfm: *Transformer, ctx: *ForwardCtx, p0: u64, committed: u6
         log.err("[plugin] {s}: draft round reported position {d}, not {d} + {d} committed\n", .{ name, position, p0, committed });
         return error.PluginForwardFailed;
     }
+    try ctx.cache.settle();
     var over = false;
     for (ctx.cache.entries) |*e| {
         if (!e.initialized or e.offset < p0) continue;
@@ -2351,6 +2352,8 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
     return a;
 }
 
+var kv_pool_logged: bool = false; // one-shot log guard
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2375,6 +2378,20 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     if (mg) |m| for (slots[0..n]) |*sl| {
         sl.merged = m.merged;
     };
+    // A pooled model's batch appends and reads every slot's KV in one array per layer (`sdk/kv/pool.zig`).
+    const pooled = mg == null and n >= 2 and xfm.config.caps().pooled_rows and @import("../../../env.zig").notOff(.MLX_SERVE_KV_POOL);
+    if (pooled) {
+        var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
+        for (slots[0..n], 0..) |sl, i| kvs[i] = sl.kv;
+        try xfm.kv_pool.bind(kvs[0..n], xfm.s);
+        for (slots[0..n]) |*sl| sl.pool = &xfm.kv_pool;
+        // Tests look for this line. The output is the same with or without the pool, so only the log tells them apart.
+        if (!kv_pool_logged and xfm.kv_pool.tick.m > 0) {
+            kv_pool_logged = true;
+            log.info("[batched] kv pool engaged (slots={d}, pooled={d})\n", .{ n, xfm.kv_pool.tick.m });
+        }
+    }
+    defer if (pooled) xfm.kv_pool.endTick();
     const f: abi.Forward = .{
         .mode = .batched_rows,
         .want_hidden = hidden_rows != null,

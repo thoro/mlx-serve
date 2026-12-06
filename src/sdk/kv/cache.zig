@@ -8,6 +8,7 @@ const kv_quant = @import("../blocks/attention/kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../util/log.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
+const KvPool = @import("pool.zig").KvPool;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
 
 pub fn arrayBytes(arr: mlx.mlx_array) u64 {
@@ -110,6 +111,10 @@ pub const KVCache = struct {
     /// The most tokens a grow allocates for: the context plus the widest verify (0: no limit). The proportional
     /// policy's slack past it would never be written.
     grow_limit: usize = 0,
+    /// Set while a batched decode's pool holds this cache's rows (`pool.zig`). The entries' buffers are then empty, but
+    /// their offsets stay current. `settle` takes the rows back before anything reads or writes them.
+    lent: ?*KvPool = null,
+    lent_row: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -125,6 +130,7 @@ pub const KVCache = struct {
     }
 
     pub fn deinit(self: *KVCache) void {
+        if (self.lent) |p| p.forget(self);
         for (self.entries) |*e| {
             freeKVEntry(e);
         }
@@ -148,6 +154,7 @@ pub const KVCache = struct {
     /// GPU bytes of the buffers this cache owns. A restored share is billed to
     /// the hot-cache entry that owns its buffer.
     pub fn residentBytes(self: *const KVCache) u64 {
+        if (self.lent) |p| return p.lentBytes(self);
         var total: u64 = 0;
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
@@ -164,6 +171,7 @@ pub const KVCache = struct {
     /// `*_view` fields are excluded because `update()` recreates them every
     /// call.
     pub fn snapshot(self: *const KVCache) !KVCacheSnapshot {
+        try self.settle();
         const out = try self.allocator.alloc(KVCacheEntry, self.entries.len);
         var built: usize = 0;
         errdefer {
@@ -197,6 +205,7 @@ pub const KVCache = struct {
     /// `update()` will recreate `*_view` fields from the restored buffers.
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == snap.entries.len);
+        if (self.lent) |p| p.forget(self);
         for (self.entries, snap.entries) |*dst, src| {
             freeKVEntry(dst);
             dst.* = newEmptyKVEntry();
@@ -226,6 +235,7 @@ pub const KVCache = struct {
     /// ring past its prompt, so a later turn that leaves the answer early restores here (`restoreRingTail`). Null when
     /// no ring holds those rows.
     pub fn ringTail(self: *const KVCache, at: ?usize, s: mlx.mlx_stream) !?KVCacheSnapshot {
+        try self.settle();
         const out = try self.allocator.alloc(KVCacheEntry, self.entries.len);
         for (out) |*e| e.* = newEmptyKVEntry();
         var snap: KVCacheSnapshot = .{ .entries = out, .step = 0, .allocator = self.allocator, .config = self.config };
@@ -276,6 +286,7 @@ pub const KVCache = struct {
     /// tail's position, sharing its rows (a write grows into a fresh buffer). Every other layer is untouched.
     pub fn restoreRingTail(self: *KVCache, tail: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == tail.entries.len);
+        try self.settle();
         for (self.entries, tail.entries) |*dst, src| {
             if (!src.initialized) continue;
             freeKVEntry(dst);
@@ -379,7 +390,14 @@ pub const KVCache = struct {
         return @min(want, (limit + chunk_step - 1) / chunk_step * chunk_step);
     }
 
+    /// Takes back the rows a batched decode's pool holds. Does nothing unless `lent`. Every call that reads or writes
+    /// rows runs it first.
+    pub fn settle(self: *const KVCache) !void {
+        if (self.lent) |p| try p.reclaim(@constCast(self));
+    }
+
     pub fn update(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
+        try self.settle();
         switch (self.config.scheme) {
             .off => return self.updateDense(layer, new_k, new_v, s, max_seq),
             .affine => return self.updateAffine(layer, new_k, new_v, s, max_seq),
@@ -395,6 +413,7 @@ pub const KVCache = struct {
         max_seq: u32,
         scheme: KVQuantConfig,
     ) !void {
+        for (caches) |c| try c.settle();
         if (scheme.scheme == .affine and scheme.bits == 8) {
             const Once = struct {
                 var logged: bool = false;
@@ -418,6 +437,7 @@ pub const KVCache = struct {
         max_seq: u32,
         use_batched: bool,
     ) !void {
+        for (caches) |c| try c.settle();
         if (use_batched and caches.len > 0) {
             try appendBatched(stacked_k, stacked_v, caches, layer, s, max_seq, caches[0].config);
             return;
@@ -481,6 +501,7 @@ pub const KVCache = struct {
         s: mlx.mlx_stream,
     ) !void {
         if (caches.len == 0) return;
+        for (caches) |c| try c.settle();
         const first = caches[0].config;
         var all_affine = first.scheme == .affine and (first.bits == 4 or first.bits == 8);
         if (all_affine) {
@@ -727,6 +748,7 @@ pub const KVCache = struct {
     /// chunk however long the sequence runs. Positions stay absolute (`offset`, `step`).
     pub fn updateSliding(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32, window: u32, keep: u32) !DenseKVView {
         std.debug.assert(keep >= window and max_seq <= keep + @as(u32, @intCast(mlx.getShape(new_k)[2])));
+        try self.settle();
         const e = &self.entries[layer];
         e.keep = keep;
         e.window = window;
@@ -861,6 +883,7 @@ pub const KVCache = struct {
     /// triples (the returned arrays are owned and freed by `deinit`).
     /// SDPA call sites use this so they don't have to know the scheme.
     pub fn denseView(self: *KVCache, layer: u32, s: mlx.mlx_stream) !DenseKVView {
+        try self.settle();
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
@@ -1005,6 +1028,8 @@ pub const KVCache = struct {
     }
 
     pub fn appendEvalArrays(self: *const KVCache, vec: mlx.mlx_vector_array) void {
+        // A lent cache holds no buffers. Its pool's tick evaluates its rows.
+        if (self.lent != null) return;
         const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
@@ -1049,6 +1074,7 @@ pub const KVCache = struct {
     /// move to base + 1, base + 2, ... in order; the caller truncates after.
     pub fn compactRows(self: *KVCache, base: usize, rows: []const u32, s: mlx.mlx_stream) !void {
         if (rows.len == 0) return;
+        try self.settle();
         var idx_buf: [64]i32 = undefined;
         if (rows.len > idx_buf.len) return error.SpecTreeUnsupported;
         for (self.entries) |*entry| {
@@ -1077,6 +1103,7 @@ pub const KVCache = struct {
     }
 
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
+        try self.settle();
         // A sliding ring cannot rewind past the rows it dropped: refuse before touching any entry.
         for (self.entries) |*entry| {
             if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
