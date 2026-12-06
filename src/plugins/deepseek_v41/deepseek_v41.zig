@@ -672,6 +672,8 @@ pub const Dsv41Model = struct {
     /// The adaptive verify policy reads each draft's confidence; otherwise only a finite `ds_conf_thr` does.
     ds_want_conf: bool = false,
     ds_prof: ?dsv4.DsparkProfile = null,
+    /// `DSV41_DECODE_PROFILE` on rank 0: the batched decode calls' stages (`DecodeProf`).
+    dprof: ?DecodeProf = null,
     ds_prof_head_ns: u64 = 0,
     ds_prof_comp_sync_ns: u64 = 0,
     /// The prompt chunk whose encoder layers `DSV41_PREFILL_PROFILE` is timing (`profLap`); null otherwise.
@@ -2307,6 +2309,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         u.* = .{ .pre = try ownConst(m, &.{ r, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ r, 1 }, .float32, 1), .comb = try ownConst(m, &.{ r, 1, 1 }, .float32, 0) };
     };
     try compileRegions(m);
+    if (env.on(.DSV41_DECODE_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.dprof = .{ .gpa = gpa };
     m.exact = exactWanted();
     if (m.exact.on) {
         // Proven (decode/exact_test.zig, the live corpus) only where every verify row takes the fused decode kernels'
@@ -6346,8 +6349,13 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
+    const lapped = if (m.dprof) |*d| d.in_ffn else false;
+    if (lapped) try dlap(m, .ffn_pre, &p);
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
-    return hcExpand(sc, p[0], try tpSum(sc, m, part), &.{ .pre = p[1], .post = p[2], .comb = p[3] });
+    if (lapped) try dlap(m, .experts, &.{part});
+    const sum = try tpSum(sc, m, part);
+    if (lapped) try dlap(m, .moe_sum, &.{sum});
+    return hcExpand(sc, p[0], sum, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
 /// A block's FFN stretch at decode width from the attention's output `ao` and mix `sa`: the new stream, `pre` set to the
@@ -7517,6 +7525,126 @@ pub fn digestSpans(gpa: std.mem.Allocator, m: *const Dsv41Model, sp: *const Span
 fn digestLog(m: *const Dsv41Model, entries: []const dgst.Entry) void {
     const rank = if (m.tp) |t| t.rank else 0;
     for (entries) |e| log.info("[dsv41-digest] rank={d} {f}\n", .{ rank, e });
+}
+
+/// `DSV41_DECODE_PROFILE`: a batched decode call's wall time by stage, each stage evaluated and waited for at its end,
+/// summed over the calls of one shape (states, rows) and logged as ms a call. The stages lose their overlap (the host
+/// building the next layer under the GPU's work): the line gives shares of a slower call. `between` is the host's time
+/// from one call's end to the next one's start (sampling, the scheduler, a DSpark draft); a gap over a second is idle.
+pub const DecodeProf = struct {
+    /// The call's stages, then a layer's (summed over the layers). `solo`: a layer run state by state. `in_proj` and
+    /// `wq_b`: the fused decode kernels' projections over the batch, where `attn_in` and `q_rows` are the compiled
+    /// stretches'. Then what each state runs for itself, every state's at once: `state_graph` the host's time building
+    /// those graphs, `win` the window rows roped and written, `compress` the compressors' rows and index keys, `index`
+    /// the picks, `attn` the attention. `ffn`: one Mac's whole FFN stretch.
+    pub const Stage = enum { between, setup, head, span_in, solo, in_proj, wq_b, attn_in, q_rows, state_graph, win, compress, index, attn, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, ffn };
+    const EVERY = 32;
+    gpa: std.mem.Allocator,
+    us: std.EnumArray(Stage, i64) = .initFill(0),
+    /// The shape being summed and its calls so far.
+    states: usize = 0,
+    rows: usize = 0,
+    calls: u32 = 0,
+    /// The end of the last stage; the end of the last call (null before the first).
+    t: i64 = 0,
+    t_end: ?i64 = null,
+    /// Inside a call (laps count) and inside its tensor-split FFN stretch (`tpFfn`'s laps count).
+    on: bool = false,
+    in_ffn: bool = false,
+
+    /// A call of `states` states and `rows` rows starts: a new shape logs the last one's sums first.
+    fn begin(p: *DecodeProf, states: usize, rows: usize) void {
+        if (p.calls > 0 and (states != p.states or rows != p.rows)) p.report();
+        p.states = states;
+        p.rows = rows;
+        const now = monoUs();
+        if (p.t_end) |e| if (now - e < 1_000_000) p.us.set(.between, p.us.get(.between) + now - e);
+        p.t = now;
+        p.on = true;
+    }
+
+    /// `xs` evaluated (none skipped): the time since the last stage is `stage`'s. With nothing to evaluate that is
+    /// the host's time alone.
+    fn lap(p: *DecodeProf, stage: Stage, xs: []const A) !void {
+        if (!p.on) return;
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(p.gpa);
+        for (xs) |x| if (x.ctx != null) try ev.append(p.gpa, x);
+        if (ev.items.len != 0) try evalAll(ev.items);
+        const now = monoUs();
+        p.us.set(stage, p.us.get(stage) + now - p.t);
+        p.t = now;
+    }
+
+    /// `lap` over `xs` and layer `li` of every state.
+    fn lapStates(p: *DecodeProf, stage: Stage, states: []const *State, li: usize, xs: []const A) !void {
+        if (!p.on) return;
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(p.gpa);
+        try ev.appendSlice(p.gpa, xs);
+        for (states) |st| try appendLayerState(p.gpa, &ev, &st.layers[li]);
+        try p.lap(stage, ev.items);
+    }
+
+    /// Layer `li`'s stages that every state runs for itself, once their graphs are built: the time since the last
+    /// stage is the host's (`state_graph`), then each stage is evaluated over every state at once, in the order they
+    /// depend on each other. A stage's launches so run together, as the unprofiled call's do, and a lap a state
+    /// would time the waits instead. `topks` and `cands` are the states' picks, `heads` their attention's heads.
+    fn lapPerState(p: *DecodeProf, states: []const *State, li: usize, topks: []const A, cands: []const A, heads: []const A) !void {
+        if (!p.on) return;
+        try p.lap(.state_graph, &.{});
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(p.gpa);
+        for (states) |st| try ev.append(p.gpa, st.layers[li].win.buf);
+        try p.lap(.win, ev.items);
+        ev.clearRetainingCapacity();
+        for (states) |st| {
+            const ls = &st.layers[li];
+            if (ls.comp) |r| try ev.append(p.gpa, r.buf);
+            if (ls.idx_k) |r| try ev.append(p.gpa, r.buf);
+            try ev.appendSlice(p.gpa, &.{ ls.pend_kv, ls.pend_gate });
+        }
+        try p.lap(.compress, ev.items);
+        ev.clearRetainingCapacity();
+        try ev.appendSlice(p.gpa, topks);
+        try ev.appendSlice(p.gpa, cands);
+        try p.lap(.index, ev.items);
+        try p.lap(.attn, heads);
+    }
+
+    /// The call is done (its last stage lapped).
+    fn end(p: *DecodeProf) void {
+        p.on = false;
+        p.t_end = p.t;
+        p.calls += 1;
+        if (p.calls == EVERY) p.report();
+    }
+
+    /// One info line, ms a call; `total` is every stage but `between`.
+    fn report(p: *DecodeProf) void {
+        var buf: [768]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const n: f64 = @floatFromInt(p.calls);
+        var total: i64 = 0;
+        for (std.enums.values(Stage)) |s| {
+            const v = p.us.get(s);
+            if (s != .between) total += v;
+            if (v != 0) w.print(" {s}={d:.2}", .{ @tagName(s), @as(f64, @floatFromInt(v)) / 1000.0 / n }) catch {};
+        }
+        log.info("[dsv41-dprof] states={d} rows={d} calls={d} total={d:.2}{s}\n", .{ p.states, p.rows, p.calls, @as(f64, @floatFromInt(total)) / 1000.0 / n, w.buffered() });
+        p.us = .initFill(0);
+        p.calls = 0;
+    }
+};
+
+/// A stage of a profiled batched decode call (`DecodeProf.lap`); nothing otherwise.
+fn dlap(m: *Dsv41Model, stage: DecodeProf.Stage, xs: []const A) !void {
+    if (m.dprof) |*p| try p.lap(stage, xs);
+}
+
+/// `dlap` over `xs` and layer `li` of every state.
+fn dlapStates(m: *Dsv41Model, stage: DecodeProf.Stage, states: []const *State, li: usize, xs: []const A) !void {
+    if (m.dprof) |*p| try p.lapStates(stage, states, li, xs);
 }
 
 /// Layers [lo, hi) over every span of `sp`, one layer at a time; `held` is every array crossing
@@ -10130,6 +10258,10 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    if (m.dprof) |*p| p.begin(N, R);
+    defer if (m.dprof) |*p| {
+        p.on = false;
+    };
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
     for (states, gens) |st, g| {
         if (st.verify != null) return error.Dsv41BatchUnsupported;
@@ -10202,6 +10334,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
         }
     }
+    try dlap(m, .setup, held);
     for (0..m.n_layers) |li| {
         try batchedLayer(m, gpa, states, &sp, li);
         if (li + 1 == m.n_layers) break;
@@ -10235,6 +10368,10 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
+    if (m.dprof) |*p| if (p.on) {
+        try p.lap(.head, ev.items);
+        p.end();
+    };
     if (!verify) for (states, gens) |st, g| try snapshotStateIfDue(st, g);
     return sc.out(logits);
 }
@@ -10247,6 +10384,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
     for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
+    try dlap(m, .span_in, parts);
     if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) return;
     if (li >= m.regions.len or !compiledAt(m, sp.L)) {
         // No compiled stretch at this width: each state's block alone.
@@ -10259,15 +10397,17 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
         }
-        return;
+        return dlapStates(m, .solo, states, li, sp.xs);
     }
     const x = try sc.concat(parts, 0);
     var a: [4]A = undefined; // the attention's pre, post, comb; its input
     try runRegion(&sc, m, li, .attn_in, &.{ x, try sc.concat(sp.pres, 0) }, &a);
+    try dlap(m, .attn_in, &a);
     // The projections read their weights once for every state's rows; the rope, the state and the attention are each
     // state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+    try dlap(m, .q_rows, &q);
     const heads = try gpa.alloc(A, N);
     defer gpa.free(heads);
     for (heads, states, 0..) |*o, st, k| {
@@ -10281,12 +10421,24 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
     }
+    if (m.dprof) |*p| try p.lapPerState(states, li, sp.topks, sp.cands, heads);
     var ao: [1]A = undefined;
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
+    try dlap(m, .attn_out, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
-    } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        const s = try tpSum(&sc, m, ao[0]);
+        try dlap(m, .attn_sum, &.{s});
+        if (m.dprof) |*p| p.in_ffn = true;
+        defer if (m.dprof) |*p| {
+            p.in_ffn = false;
+        };
+        o[0] = try tpFfn(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        try dlap(m, .hc_expand, &o);
+    } else {
+        o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        try dlap(m, .ffn, &o);
+    }
     for (0..N) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(o[0], 0, lo, hi));
@@ -10310,6 +10462,9 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         for (pos[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
     }
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0..sp.L], &.{ci(sp.L)})) orelse return false;
+    // Timed once both launches serve the batch: a layer they decline is the compiled stretches'.
+    try dlap(m, .in_proj, &.{ a.h, a.qa, a.kv, a.z, a.iw orelse none, a.comp orelse none });
+    try dlap(m, .wq_b, &.{ w.q, w.kv_row, w.q_idx orelse none, w.sa.pre, w.sa.post, w.sa.comb });
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var heads: [dkern.max_rows]A = undefined;
@@ -10333,10 +10488,19 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
     }
+    if (m.dprof) |*p| try p.lapPerState(states, li, sp.topks, sp.cands, heads[0..states.len]);
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
+    try dlap(m, .attn_out, &ao);
+    const s = try tpSum(sc, m, ao[0]);
+    try dlap(m, .attn_sum, &.{s});
+    if (m.dprof) |*p| p.in_ffn = true;
+    defer if (m.dprof) |*p| {
+        p.in_ffn = false;
+    };
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &w.sa, &pre);
+    const y = try tpFfn(sc, m, li, x, s, &w.sa, &pre);
+    try dlap(m, .hc_expand, &.{ y, pre });
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(y, 0, lo, hi));

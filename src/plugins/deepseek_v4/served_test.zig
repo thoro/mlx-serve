@@ -1278,6 +1278,44 @@ test "deepseek_v41 served: a batched verify gives each state its solo verify's r
     }
 }
 
+test "deepseek_v41 served: the decode profile times a batched call's stages and leaves its logits as they were" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-decode-profile");
+    defer diag.restore();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const a = testing.allocator;
+    const m = intree.dsv41(&p.xfm).?;
+    const prompts = [_][]const u32{ &.{ 3, 17, 42, 9, 7 }, &.{ 5, 8, 13, 21 }, &.{ 70, 71, 72, 2, 3, 4 } };
+    var timed: [3]dsv41.State = undefined;
+    var plain: [3]dsv41.State = undefined;
+    for (0..3) |k| {
+        timed[k] = try dsv41.initState(m, a);
+        plain[k] = try dsv41.initState(m, a);
+        for ([_]*dsv41.State{ &timed[k], &plain[k] }) |st| _ = try g.adopt(try dsv41.extend(m, a, st, prompts[k], .last));
+    }
+    defer for (&timed, &plain) |*x, *y| {
+        x.deinit();
+        y.deinit();
+    };
+    const gens: [3]u64 = @splat(0);
+    const step = [3][]const u32{ &.{1}, &.{2}, &.{3} };
+    const got = try g.adopt(try dsv41.extendBatched(m, a, &.{ &timed[0], &timed[1], &timed[2] }, &gens, &step, false));
+    // One call counted, every stage of one Mac's stretch timed.
+    const d = m.dprof.?;
+    try testing.expectEqual(@as(u32, 1), d.calls);
+    for ([_]dsv41.DecodeProf.Stage{ .setup, .attn_in, .q_rows, .state_graph, .win, .attn, .attn_out, .ffn, .head }) |s| try testing.expect(d.us.get(s) > 0);
+    m.dprof = null;
+    const want = try g.adopt(try dsv41.extendBatched(m, a, &.{ &plain[0], &plain[1], &plain[2] }, &gens, &step, false));
+    try testing.expectEqual(@as(f32, 0), try relGap(&g, got, want));
+}
+
 /// Greedy DSpark group rounds for `prompts` on `machine`, one slot each on one model, until each slot has `out[k].len`
 /// tokens. Returns the rounds that verified drafts.
 fn groupRounds(machine: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32, out: [][24]u32) !u64 {
