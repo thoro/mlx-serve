@@ -307,7 +307,41 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
     }
     const stacked = try concatLogitRows(row_logits, s);
     defer _ = mlx.mlx_array_free(stacked);
-    var current = try logitsAsNV(stacked, n, s);
+    return sampleNV(try logitsAsNV(stacked, n, s), params, s);
+}
+
+/// `sampleRows`' draw over stacked `[N, vocab]` logits, done lazily, with every row's `draw` advanced. Homogeneous
+/// unseeded rows take one graph (one argmax or one categorical draw), other rows the per-row arm. No row's logits are
+/// copied.
+pub fn sampleStackedLazy(logits: mlx.mlx_array, params: []SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    defer for (params) |*p| {
+        p.draw +%= 1;
+    };
+    const n = params.len;
+    if (n == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params)) {
+        var rows: [scheduler_mod.MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+        if (n > rows.len) return error.BatchTooWide;
+        var made: usize = 0;
+        defer for (rows[0..made]) |r| {
+            _ = mlx.mlx_array_free(r);
+        };
+        const v = mlx.getShape(logits)[1];
+        for (0..n) |i| {
+            const ic: c_int = @intCast(i);
+            rows[i] = mlx.mlx_array_new();
+            made += 1;
+            try mlx.check(mlx.mlx_slice(&rows[i], logits, &[_]c_int{ ic, 0 }, 2, &[_]c_int{ ic + 1, v }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        }
+        return sampleRowsLazyConcat(rows[0..n], params, s);
+    }
+    var own = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&own, logits));
+    return sampleNV(own, params, s);
+}
+
+/// The homogeneous draw over `current` `[N, vocab]`. Owns and consumes `current`.
+fn sampleNV(current_in: mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    var current = current_in;
     var owned = true;
     errdefer if (owned) {
         _ = mlx.mlx_array_free(current);
