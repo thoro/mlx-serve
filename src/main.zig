@@ -2192,6 +2192,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.ane_resolvers = true;
     p.ds4_mtp = ds4_mtp;
     p.ds4_dspark = ds4_dspark;
+    p.llama = server_mod.llama_settings;
     p.metrics = server_mod.g_metrics;
     return p;
 }
