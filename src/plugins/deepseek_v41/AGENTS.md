@@ -52,7 +52,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 ## Facts the table declares
 - `owns_decode_state`, `slot_state` + `batches_decode` (streamed: single-flight): active state in `dec_state`, other
   live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (rows a state, projections shared,
-  attention per state) and `dsparkDraftBatched`. Each State owns its pending capture.
+  attention per state; up to `batch_rows`, the stretch compiled to `region_rows` and eager past it) and
+  `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
   attention, FFN/MoE, Engram value and rewind replays ablate, DSpark rounds included. Pair/tensor splits refuse it;
   a snapshot keeps its ablation and key and resumes that variant; an unkeyed ablation never continues rows.
@@ -117,7 +118,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   resume names its slot, so it never touches another live slot's state.
 - A row in a batch depends on its own state only, but two rows take the MoE's gather kernels where one row takes
   the one-expert kernels: batched logits match a solo step to kernel numerics, not bits. Past one row they match bit
-  for bit on the fixture, so a slot's greedy group rounds never depend on who shares them.
+  for bit on the fixture up to `region_rows`; a wider batch runs the prompt-width kernels, so a slot's greedy group
+  rounds then depend on who shares them, to kernel numerics.
 - The V4.1 template, like V4's, is byte-pinned (`tests/dsv41_template_ab.py`).
 - A pack an outside quant plugin claims (`sdk/quant/outside.zig`, exllamav3's EXL3 trunk) loads its weights through it:
   `Lin.ext` and `Experts.ext` hold no MLX arrays, so a path that reads a linear's `w`/`s` checks `ext` first; the

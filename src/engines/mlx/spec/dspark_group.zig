@@ -29,8 +29,12 @@ const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
-/// Slots one group round carries.
-pub const MAX_SLOTS: usize = dflash_policy.MAX_GROUP_ROWS;
+/// Slots one group round carries: the states one batched call takes.
+pub const MAX_SLOTS: usize = dsv41_mod.region_rows;
+
+comptime {
+    std.debug.assert(dflash_policy.MAX_GROUP_ROWS == dsv41_mod.batch_rows);
+}
 
 /// Whether `xfm` runs DSpark group rounds: a DeepSeek-V4.1 module with its stages that batches its states (resident,
 /// unpaired). Its DSpark slots keep drafting beside company instead of yielding to the plain batch.
@@ -286,7 +290,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             gens[k].sampling.draw = sp.draw;
         }
     }
-    cost.sample(n, rows, msOf(verify_watch.read()));
+    const verify_ms = msOf(verify_watch.read());
+    cost.sample(n, rows, verify_ms);
+    var kept: usize = n;
+    for (accepted[0..n]) |a| kept += a;
+    log.debug("[dspark-group] slots={d} rows={d} kept={d} verify={d:.1}ms draft={d:.1}ms\n", .{ n, rows, kept, verify_ms, draft_ms });
 
     // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
     // its rows) against what its accepted drafts saved (the group's plain step a token).

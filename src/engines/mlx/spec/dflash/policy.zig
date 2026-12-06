@@ -134,8 +134,8 @@ pub const Drafting = struct {
     }
 };
 
-/// Rows one DSpark group round verifies in all: the module batches its compiled stretches up to this many.
-pub const MAX_GROUP_ROWS: u32 = 16;
+/// Rows one DSpark group round verifies in all: every slot's whole block (the module's `batch_rows`).
+pub const MAX_GROUP_ROWS: u32 = 256;
 
 pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 
@@ -499,6 +499,20 @@ test "chooseGroupRows: rows go to the likeliest drafts across slots, none when t
     for (d4) |d| total += d;
     try testing.expect(total <= MAX_GROUP_ROWS);
     try testing.expect(@max(d4[0], d4[3]) - @min(d4[0], d4[3]) <= 1);
+}
+
+test "chooseGroupRows: a crowd of sure slots verifies drafts past one compiled stretch's 16 rows" {
+    var cost: GroupCost = .{};
+    const c16 = cost.costs(16);
+    var drafts: [16]u32 = undefined;
+    const sure: [5]f32 = @splat(0.97);
+    var p: [16][]const f32 = undefined;
+    for (&p) |*x| x.* = &sure;
+    _ = chooseGroupRows(&p, &c16, &drafts);
+    var total: u32 = 16;
+    for (drafts) |d| total += d;
+    try testing.expect(total > 16);
+    try testing.expect(total <= MAX_GROUP_ROWS);
 }
 
 test "chooseGroupRows: a poisoned probability is no acceptance, and the cut stays a prefix of each slot's drafts" {

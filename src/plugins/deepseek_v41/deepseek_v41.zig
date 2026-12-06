@@ -9539,6 +9539,15 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
     return rows <= region_rows and m.regions.len > 0 and m.trace == null;
 }
 
+/// The widest batched call: every state's DSpark verify block, `region_rows` states.
+pub const batch_rows = region_rows * (VERIFY_MAX_DRAFTS + 1);
+
+/// Whether `batchedLayer` runs `rows` rows as one stretch (shared projections and FFN, attention per state): compiled
+/// up to `region_rows`, eager past it, where the stretch's bodies take their prompt-width paths.
+fn stretchAt(m: *const Dsv41Model, rows: usize) bool {
+    return rows <= batch_rows and m.regions.len > 0 and m.trace == null;
+}
+
 fn compileRegions(m: *Dsv41Model) !void {
     m.regions = try m.gpa.alloc(LayerRegions, m.n_layers);
     for (m.regions, 0..) |*r, li| r.* = .{ .m = m, .li = li };
@@ -9566,8 +9575,9 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
     };
     const r = &m.regions[li];
     const f = r.fns[@backingInt(kind)];
-    // A stretch left uncompiled (`compileRegions`): its body, eager, sets `res` to its outputs.
-    if (f.ctx == null) {
+    // A stretch left uncompiled (`compileRegions`), or one past `region_rows` (`stretchAt`): its body, eager, sets
+    // `res` to its outputs.
+    if (f.ctx == null or dim(args[0], 0) > region_rows) {
         _ = mlx.mlx_vector_array_free(res);
         res = .{ .ctx = null };
         try RegionBody(kind).run(r.m, li, &res, in);
@@ -9625,7 +9635,9 @@ fn RegionBody(comptime kind: Region) type {
                     const pf = try hcExpandPreNorm(&sc, m, a[0], a[1], &sa, a[2], &ly.hc_ffn, ly.ffn_norm);
                     const x1 = pf.x1;
                     const r = try route(&sc, m, ly, pf.h, none);
-                    const y = try ffnDecode(&sc, m, ly, pf.h, r.idx, r.wts, x1, &pf.sp) orelse try hcExpand(&sc, x1, try withShared(&sc, m, ly, pf.h, try routed(&sc, m, ly, pf.h, r.idx, r.wts)), &pf.sp);
+                    // Past `region_rows` the experts go sorted, each read once a row tile (`moePrefill`).
+                    const wide = dim(pf.h, 0) > region_rows and ly.experts.ext == null;
+                    const y = try ffnDecode(&sc, m, ly, pf.h, r.idx, r.wts, x1, &pf.sp) orelse try hcExpand(&sc, x1, if (wide) try moePartial(&sc, m, ly, pf.h, r.idx, r.wts) else try withShared(&sc, m, ly, pf.h, try routed(&sc, m, ly, pf.h, r.idx, r.wts)), &pf.sp);
                     res.* = mlx.mlx_vector_array_new_data(&.{ y, pf.sp.pre }, 2);
                 },
                 // `ffn` up to the router: the new stream, the FFN's mix, its normed input and its routes
@@ -10607,8 +10619,8 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         for (sp.whole) |*w| hold(w, none);
         return;
     }
-    if (li >= m.regions.len or !compiledAt(m, sp.L)) {
-        // No compiled stretch at this width: each state's block alone.
+    if (li >= m.regions.len or !stretchAt(m, sp.L)) {
+        // No stretch at this width: each state's block alone.
         for (parts, states, 0..) |x, st, k| {
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
             var pre = sp.pres[k];
@@ -10630,7 +10642,9 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
     try dlap(m, .q_rows, &q);
-    const all_heads = if (m.dec_batch) |*b| try batchedHeads(&sc, m, gpa, b, states, sp, li, a[3], q) else blk: {
+    // `dec_batch`'s launches take a decode batch's rows, `region_rows` at most; a wider verify attends state by state.
+    const batch = if (sp.L <= region_rows) if (m.dec_batch) |*b| b else null else null;
+    const all_heads = if (batch) |b| try batchedHeads(&sc, m, gpa, b, states, sp, li, a[3], q) else blk: {
         const heads = try gpa.alloc(A, N);
         defer gpa.free(heads);
         for (heads, states, 0..) |*o, st, k| {

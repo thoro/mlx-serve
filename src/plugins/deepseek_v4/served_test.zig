@@ -1199,6 +1199,13 @@ test "deepseek_v41 served: a pack that quantized its DSpark heads drafts from th
     for (d.ids) |id| try testing.expect(id < 96);
 }
 
+/// Each row's argmax of `[rows, V]` logits; the slice lives as long as `g`.
+fn greedyRows(g: *ops.Graph, logits: Array) ![]const i32 {
+    const am = try g.contiguous(try g.astype(try g.argmax(logits, -1, false), .int32));
+    try ops.eval(am);
+    return mlx.mlx_array_data_int32(am).?[0..mlx.mlx_array_size(am)];
+}
+
 /// The largest gap between two `[rows, V]` logit sets, against the reference's largest magnitude.
 fn relGap(g: *ops.Graph, got: Array, want: Array) !f32 {
     const x = try g.contiguous(try g.astype(got, .float32));
@@ -1314,6 +1321,78 @@ test "deepseek_v41 served: the decode profile times a batched call's stages and 
     m.dprof = null;
     const want = try g.adopt(try dsv41.extendBatched(m, a, &.{ &plain[0], &plain[1], &plain[2] }, &gens, &step, false));
     try testing.expectEqual(@as(f32, 0), try relGap(&g, got, want));
+}
+
+test "deepseek_v41 served: a batched verify past one compiled stretch gives each state its rows whatever the order, its solo verify's tokens and its kept prefix" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41DsparkFiles(arena.allocator(), 7), "");
+    defer p.close();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const a = testing.allocator;
+    const m = intree.dsv41(&p.xfm).?;
+    const prompts = [_][]const u32{ &.{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 90 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6, 10, 12 }, &.{ 70, 71, 72, 2, 3 }, &.{ 30, 31, 33, 37, 41, 43, 47, 53 } };
+    const N = prompts.len;
+    // The same states batched in order and reversed, and alone.
+    var fwd: [N]dsv41.State = undefined;
+    var rev: [N]dsv41.State = undefined;
+    var solo: [N]dsv41.State = undefined;
+    for (0..N) |k| {
+        fwd[k] = try dsv41.initState(m, a);
+        rev[k] = try dsv41.initState(m, a);
+        solo[k] = try dsv41.initState(m, a);
+        for ([_]*dsv41.State{ &fwd[k], &rev[k], &solo[k] }) |st| _ = try g.adopt(try dsv41.extend(m, a, st, prompts[k], .last));
+    }
+    defer for (&fwd, &rev, &solo) |*x, *y, *z| {
+        x.deinit();
+        y.deinit();
+        z.deinit();
+    };
+    const chunks = [N][]const u32{ &.{ 44, 9, 31, 8, 2 }, &.{ 7, 70, 3, 3, 12 }, &.{ 50, 51, 52, 53, 54 }, &.{ 60, 61, 62, 63, 64 } };
+    const keep = [N]usize{ 2, 5, 1, 3 };
+    var total: usize = 0;
+    for (chunks) |ch| total += ch.len;
+    try testing.expect(total > dsv41.region_rows);
+    const gens: [N]u64 = @splat(0);
+    var fp: [N]*dsv41.State = undefined;
+    var rp: [N]*dsv41.State = undefined;
+    var rc: [N][]const u32 = undefined;
+    for (0..N) |k| {
+        fp[k] = &fwd[k];
+        rp[k] = &rev[N - 1 - k];
+        rc[k] = chunks[N - 1 - k];
+    }
+    const rows_f = try g.adopt(try dsv41.extendBatched(m, a, &fp, &gens, &chunks, true));
+    const rows_r = try g.adopt(try dsv41.extendBatched(m, a, &rp, &gens, &rc, true));
+    var off: usize = 0;
+    for (0..N) |k| {
+        const len = chunks[k].len;
+        var roff: usize = 0;
+        for (0..N - 1 - k) |j| roff += rc[j].len;
+        const mine = try g.sliceAxis(rows_f, 0, @intCast(off), @intCast(off + len));
+        // A row of the wide stretch depends on its own state only: the order of the batch moves no bit.
+        try testing.expectEqual(@as(f32, 0), try relGap(&g, try g.sliceAxis(rows_r, 0, @intCast(roff), @intCast(roff + len)), mine));
+        // Against the solo verify's decode-width kernels, kernel numerics: the logits part, the greedy tokens do not.
+        var d: dsv41.DsparkDraft = .{ .ids = try a.dupe(u32, chunks[k]), .len = len - 1, .logits = &.{}, .confidence = &.{} };
+        defer d.deinit(a);
+        var pending = try dsv41.dsparkBeginWith(m, a, &solo[k], chunks[k][0], &d);
+        defer pending.deinit();
+        try testing.expectEqualSlices(i32, try greedyRows(&g, pending.vl_g), try greedyRows(&g, mine));
+        var r = try dsv41.dsparkFinish(m, a, &solo[k], &pending, keep[k] - 1, 0);
+        r.deinit(a);
+        for ([_]*dsv41.State{ &fwd[k], &rev[k] }) |st| {
+            try dsv41.finishVerify(m, a, st, keep[k]);
+            try testing.expectEqual(solo[k].n, st.n);
+            try testing.expectEqualSlices(u32, solo[k].hist.items, st.hist.items);
+        }
+        off += len;
+    }
 }
 
 /// Greedy DSpark group rounds for `prompts` on `machine`, one slot each on one model, until each slot has `out[k].len`
