@@ -2312,7 +2312,29 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
 var kv_pool_logged: bool = false; // one-shot log guard
 
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
-    const n = next_tokens.len;
+    const out = try forwardRows(xfm, b, next_tokens, .{}, ctxs, rope_offsets, hidden_rows != null);
+    defer if (out.hidden.ctx != null) {
+        _ = mlx.mlx_array_free(out.hidden);
+    };
+    defer _ = mlx.mlx_array_free(out.logits);
+    if (hidden_rows) |dst| dst.* = try perSlot(xfm, out.hidden, ctxs.len);
+    return perSlot(xfm, out.logits, ctxs.len);
+}
+
+/// `forwardBatched` over the device ids `[N]`, so a lazy sampled token stays lazy. Returns the logits `[N, vocab]`,
+/// owned by the caller.
+pub fn forwardBatchedIds(xfm: *Transformer, b: *Bound, ids: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32) !Array {
+    const out = try forwardRows(xfm, b, &.{}, ids, ctxs, rope_offsets, false);
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(out.hidden);
+    defer _ = mlx.mlx_array_free(out.logits);
+    var flat = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&flat, out.logits, &[_]c_int{ @intCast(ctxs.len), -1 }, 2, xfm.s));
+    return flat;
+}
+
+/// One batched decode forward with one row per slot at its own position. The tokens come from the host or from `ids`.
+fn forwardRows(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ids: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, want_hidden: bool) !struct { logits: Array, hidden: Array } {
+    const n = ctxs.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
     var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
     var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
@@ -2351,10 +2373,11 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     defer if (pooled) xfm.kv_pool.endTick();
     const f: abi.Forward = .{
         .mode = .batched_rows,
-        .want_hidden = hidden_rows != null,
+        .want_hidden = want_hidden,
         .row_exact = xfm.config.dflash_bound,
         .rows = 1,
         .tokens = .of(next_tokens),
+        .ids = .{ .ctx = ids.ctx },
         .slots = .of(slot_ids[0..n]),
         .positions = .of(positions[0..n]),
         .defer_host = settle.defersHost(xfm),
@@ -2381,14 +2404,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         freeOut(&out, &.{});
         return e;
     };
-    const hidden: Array = .{ .ctx = out.hidden.ctx };
-    defer if (hidden.ctx != null) {
-        _ = mlx.mlx_array_free(hidden);
-    };
-    const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
-    if (hidden_rows) |dst| dst.* = try perSlot(xfm, hidden, n);
-    return perSlot(xfm, logits, n);
+    return .{ .logits = .{ .ctx = out.logits.ctx }, .hidden = .{ .ctx = out.hidden.ctx } };
 }
 
 /// `forwardMoeBatchedVerify` for a served model: every slot's `[t1, drafts…]` row of `token_arr` `[N, S]` at its own
