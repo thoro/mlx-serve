@@ -326,11 +326,15 @@ pub fn sampleStackedLazy(logits: mlx.mlx_array, params: []SamplingParams, s: mlx
             _ = mlx.mlx_array_free(r);
         };
         const v = mlx.getShape(logits)[1];
+        // sampleTokenLazy reads a `[1, seq, vocab]` row.
+        var rows3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rows3);
+        try mlx.check(mlx.mlx_reshape(&rows3, logits, &[_]c_int{ @intCast(n), 1, v }, 3, s));
         for (0..n) |i| {
             const ic: c_int = @intCast(i);
             rows[i] = mlx.mlx_array_new();
             made += 1;
-            try mlx.check(mlx.mlx_slice(&rows[i], logits, &[_]c_int{ ic, 0 }, 2, &[_]c_int{ ic + 1, v }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try mlx.check(mlx.mlx_slice(&rows[i], rows3, &[_]c_int{ ic, 0, 0 }, 3, &[_]c_int{ ic + 1, 1, v }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
         }
         return sampleRowsLazyConcat(rows[0..n], params, s);
     }
@@ -587,6 +591,40 @@ test "batched seeded draws keep per-row keys" {
     try testing.expectEqual(@as(i32, @intCast(solo1)), ids[1]);
     try testing.expectEqual(p0.draw +% 1, params[0].draw);
     try testing.expectEqual(p1.draw +% 1, params[1].draw);
+}
+
+test "stacked logits sample a seeded row and rows with different settings like solo draws" {
+    const s = mlx.gpuStream();
+    const data = [_]f32{
+        0.0, 0.0, 0.0, 0.0,
+        0.4, 0.5, 0.6, 9.0,
+    };
+    const stacked = mlx.mlx_array_new_data(&data, &[_]c_int{ 2, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(stacked);
+    const row_shape = [_]c_int{ 1, 1, 4 };
+    const r0 = mlx.mlx_array_new_data(&data[0], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(r0);
+    const r1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(r1);
+
+    const cases = [_][2]SamplingParams{
+        .{ .{ .temperature = 1.0, .seed = 7, .draw = 2 }, .{ .temperature = 0.0 } },
+        .{ .{ .temperature = 0.0 }, .{ .temperature = 0.7, .top_k = 1 } },
+    };
+    for (cases) |c| {
+        const solo0 = try evalLazyToken(sampleTokenLazy(r0, c[0], s));
+        const solo1 = try evalLazyToken(sampleTokenLazy(r1, c[1], s));
+        var params = c;
+        const out = try sampleStackedLazy(stacked, &params, s);
+        defer _ = mlx.mlx_array_free(out);
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_astype(&ids, out, .int32, s));
+        try mlx.check(mlx.mlx_array_eval(ids));
+        const got = mlx.mlx_array_data_int32(ids) orelse return error.MlxError;
+        try testing.expectEqual(@as(i32, @intCast(solo0)), got[0]);
+        try testing.expectEqual(@as(i32, @intCast(solo1)), got[1]);
+    }
 }
 
 test "a seeded correction draw replays: same seed and position, same token; positions differ" {
