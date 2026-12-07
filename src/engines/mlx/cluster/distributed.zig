@@ -1830,6 +1830,12 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
     try self.tpSend(.{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) }, &.{ x.r, x.q }, LinkSend{ .link = &self.link });
 }
 
+/// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
+/// and the bell's watcher ends the group.
+fn sendAll(link: *const Link, m: Msg) void {
+    for (1..link.size) |k| sendMsg(link, m, @intCast(k)) catch |err| log.warn("[dist] op {d} did not reach worker rank {d} ({s})\n", .{ m[0], k, @errorName(err) });
+}
+
 /// Host: the snapshot `id` it read from disk, as its ids and then `dsv41.tpLoadPlan`'s tensors in order.
 fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerror!void {
     const self = try tpPeer();
