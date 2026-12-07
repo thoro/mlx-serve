@@ -2520,8 +2520,8 @@ const GqmmNax = struct {
                 u = clampNaN(u, -lim, lim);
             }
             if (self.f32_act) {
-                const e = 1 / (1 + @exp(@abs(g)));
-                const silu = g * (if (g < 0) e else 1 - e) * u;
+                const sig = 1 / (1 + @exp(@abs(g)));
+                const silu = g * (if (g < 0) sig else 1 - sig) * u;
                 y.* = if (self.weighted) silu * self.row_wt[i / self.shape.n] else silu;
                 continue;
             }
@@ -2701,7 +2701,7 @@ fn registerNax(set: *kc.Set) !void {
     f4.limit = 10;
     f4.weighted = true;
     f4.f32_act = true;
-    try set.add(GqmmNax, f4, .{ .name = "gather_qmm_nax paired weighted bf16 (MXFP4, limit 10, f32 activation)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = f32_chain, .served = paired, .known = limit_drops_nan }, null);
+    try set.add(GqmmNax, f4, .{ .name = "gather_qmm_nax paired weighted bf16 (MXFP4, limit 10, f32 activation)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = f32_chain, .served = paired }, null);
 }
 
 // ── the stream-read microbenchmark ──
