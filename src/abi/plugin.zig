@@ -166,7 +166,12 @@ pub const Caps = packed struct(u64) {
     /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
-    _: u27 = 0,
+    /// On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`).
+    /// Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones.
+    prefill_width_follows_company: bool = false,
+    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them.
+    prefill_keep_pool: bool = false,
+    _: u25 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1509,14 +1514,22 @@ test "abi plugin: caps fit one word with the generic defaults" {
 }
 
 // Bar: `folds_prompt_tail` follows `lora` and `batches_prefill` follows it, so a caps word from a plugin built before
-// either reads them unset (the engine then runs its chunks and the tail span, and prefills one slot at a time), and no
-// bit after them is a cap.
+// either reads them unset (the engine then runs its chunks and the tail span, and prefills one slot at a time).
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "prefill_width_follows_company"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill);
+}
+
+// Bar: `prefill_width_follows_company` and `prefill_keep_pool` follow `batches_prefill`, so a caps word from a plugin
+// built before either reads both unset, and no bit after them is a cap.
+test "abi plugin: an older plugin's caps word ends at batches_prefill, and reads the prefill width and pool caps unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_width_follows_company") + 1, @bitOffsetOf(Caps, "prefill_keep_pool"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_keep_pool") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prefill_width_follows_company")) - 1);
+    try testing.expect(older.batches_prefill and !older.prefill_width_follows_company and !older.prefill_keep_pool);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
