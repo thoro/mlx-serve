@@ -4,6 +4,7 @@
 //! keeps its accepted prefix. A slot alone ticks its solo round (`nextDspark`).
 
 const std = @import("std");
+const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
@@ -169,13 +170,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     defer for (drafts[0..made]) |*d| d.deinit(gpa);
     var staged: [MAX_SLOTS]usize = undefined;
     var n_stage: usize = 0;
+    const force = forcedDepth();
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
-        const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
-        const stage = copy == 0 and if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
+        const copy = if (force == 0) 0 else dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
+        const stage = copy == 0 and if (force) |f| f > 0 else if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
         kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
         if (stage) {
             staged[n_stage] = k;
@@ -224,9 +226,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
-    const costs = cost.costs(n);
     var rows_k: [MAX_SLOTS]u32 = undefined;
-    _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+    if (force) |f| {
+        _ = dflash_policy.forcedGroupRows(p[0..n], f, rows_k[0..n]);
+    } else {
+        const costs = cost.costs(n);
+        _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+    }
     var chunks: [MAX_SLOTS][]const u32 = undefined;
     var rows: usize = 0;
     for (drafts[0..n], rows_k[0..n], chunks[0..n]) |*d, b, *ch| {
@@ -327,6 +333,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
         pol.drafting.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
     };
+}
+
+/// The `dspark-force-depth=K` diag, for measuring wide verifies: every slot of a group round drafts and verifies
+/// min(K, drafted) drafts, past the row chooser and the drafting backoff; K = 0 is the group's plain step, no copies.
+fn forcedDepth() ?u32 {
+    const k = env.int(.DSPARK_FORCE_DEPTH, i32, -1);
+    return if (k < 0) null else @intCast(k);
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).

@@ -182,6 +182,17 @@ pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts:
     return tokens[chosen];
 }
 
+/// A forced draft depth's verify plan (the `dspark-force-depth` diag, in place of `chooseGroupRows`): slot k verifies
+/// min(`depth`, its `p[k].len` drafts) drafts. Returns the rows in all, the slots' `t1` rows included.
+pub fn forcedGroupRows(p: []const []const f32, depth: u32, drafts: []u32) usize {
+    var rows: usize = 0;
+    for (p, drafts) |pk, *d| {
+        d.* = @min(depth, @as(u32, @intCast(pk.len)));
+        rows += d.* + 1;
+    }
+    return rows;
+}
+
 /// What a DSpark group round's verify costs: `base + per_state * states + per_row * (rows - states)` ms, one row a slot
 /// being the group's plain step. Fitted on an M5 Ultra (`DSV41_GROUP`), scaled by what this machine's rounds took: slowly,
 /// and by at most a quarter per sample (`PlainCost`'s rule).
@@ -513,6 +524,25 @@ test "chooseGroupRows: a crowd of sure slots verifies drafts past one compiled s
     for (drafts) |d| total += d;
     try testing.expect(total > 16);
     try testing.expect(total <= MAX_GROUP_ROWS);
+}
+
+test "forcedGroupRows: 16 slots at depth K verify 16 (1 + K) rows, and a slot with fewer drafts verifies them all" {
+    const five: [5]f32 = @splat(0.5);
+    var p: [16][]const f32 = undefined;
+    for (&p) |*x| x.* = &five;
+    var drafts: [16]u32 = undefined;
+    for ([_]u32{ 0, 1, 2, 3 }) |k| {
+        try testing.expectEqual(@as(usize, 16 * (1 + k)), forcedGroupRows(&p, k, &drafts));
+        for (drafts) |d| try testing.expectEqual(k, d);
+    }
+    try testing.expect(forcedGroupRows(&p, 3, &drafts) <= MAX_GROUP_ROWS);
+    // A short draft (or none: a plain slot, a spent token budget) clamps the depth.
+    p[0] = five[0..2];
+    p[1] = &.{};
+    try testing.expectEqual(@as(usize, 14 * 4 + 3 + 1), forcedGroupRows(&p, 3, &drafts));
+    try testing.expectEqual(@as(u32, 2), drafts[0]);
+    try testing.expectEqual(@as(u32, 0), drafts[1]);
+    try testing.expectEqual(@as(usize, 16 + 5 * 14 + 2), forcedGroupRows(&p, 7, &drafts));
 }
 
 test "chooseGroupRows: a poisoned probability is no acceptance, and the cut stays a prefix of each slot's drafts" {
