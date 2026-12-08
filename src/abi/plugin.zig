@@ -162,7 +162,12 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`).
+    /// Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones.
+    prefill_width_follows_company: bool = false,
+    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them.
+    prefill_keep_pool: bool = false,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
