@@ -64,6 +64,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_EXACT", .same },
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },
     .{ "MLX_SERVE_DSV41_DEC_BATCH", .same },
+    .{ "MLX_SERVE_DSV41_DEC_ENGRAM", .same },
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_NATIVE_GROUPS", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },

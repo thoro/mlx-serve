@@ -579,6 +579,13 @@ pub const Table = struct {
         if (dst.b.len > 0) @memcpy(dst.b[to * self.slen ..][0..self.slen], src.b[from * self.slen ..][0..self.slen]);
     }
 
+    /// `raws`, `n` rows each, end to end as one `Raw` (caller frees): one `dequant` then serves them all.
+    pub fn join(self: *const Table, gpa: std.mem.Allocator, raws: []const Raw, n: usize) !Raw {
+        const out = try self.allocRaw(gpa, raws.len * n);
+        for (raws, 0..) |raw, i| for (0..n) |r| self.copyRow(out, i * n + r, raw, r);
+        return out;
+    }
+
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
         return self.readCounted(gpa, ids, null);
     }
@@ -1898,6 +1905,33 @@ test "dsv41 engram: a read split over threads lands every row where one thread p
     }
     ids[100] = 7;
     try testing.expectError(error.EngramRead, t.read(testing.allocator, &ids));
+}
+
+test "dsv41 engram: reads joined end to end are each read's rows in order, an affine table's biases with them" {
+    const a = testing.allocator;
+    for ([_]QuantMode{ .mxfp8, .affine }) |mode| {
+        const t: Table = .{ .fd = -1, .rows = 8, .head_dim = 32, .mode = mode, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 32, .wlen = 32, .s_off = 0, .s_stride = 2, .slen = 2 };
+        var raws: [3]Table.Raw = undefined;
+        var made: usize = 0;
+        defer for (raws[0..made]) |r| r.deinit(a);
+        for (&raws, 0..) |*r, i| {
+            r.* = try t.allocRaw(a, 2);
+            made += 1;
+            for (r.w, 0..) |*b, j| b.* = @intCast((i * 64 + j) % 251);
+            for (r.s, 0..) |*b, j| b.* = @intCast(100 + i * 4 + j);
+            for (r.b, 0..) |*b, j| b.* = @intCast(200 + i * 4 + j);
+        }
+        const all = try t.join(a, &raws, 2);
+        defer all.deinit(a);
+        try testing.expectEqual(3 * 2 * t.wlen, all.w.len);
+        try testing.expectEqual(3 * 2 * t.slen, all.s.len);
+        try testing.expectEqual(if (mode == .affine) 3 * 2 * t.slen else 0, all.b.len);
+        for (raws, 0..) |r, i| {
+            try testing.expectEqualSlices(u8, r.w, all.w[i * r.w.len ..][0..r.w.len]);
+            try testing.expectEqualSlices(u8, r.s, all.s[i * r.s.len ..][0..r.s.len]);
+            try testing.expectEqualSlices(u8, r.b, all.b[i * r.b.len ..][0..r.b.len]);
+        }
+    }
 }
 
 test "dsv41 engram: a prefetch hands each span's rows as a gather of the same ids would" {
