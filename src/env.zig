@@ -88,6 +88,14 @@ pub fn notOffValue(raw: ?[*:0]const u8) bool {
     return v[0] != '0';
 }
 
+/// A kill switch whose default the caller decides (a DeepSeek-V4.1 tensor pair's decode levers are on there and off
+/// elsewhere): unset is `default`, `FOO=0` is off, any other value on.
+pub fn onOr(comptime name: @EnumLiteral(), default: bool) bool {
+    comptime expectType(name, .flag);
+    const v = get(name) orelse return default;
+    return v[0] != '0';
+}
+
 /// Set at all, `FOO=0` included.
 pub fn present(comptime name: @EnumLiteral()) bool {
     return get(name) != null;
@@ -348,8 +356,8 @@ pub const vars = struct {
     pub const MLX_SERVE_DSV41_HEAD8: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.10.3", .doc = "DeepSeek-V4.1 dense LM head requantized to 8-bit (=0: as shipped)" };
     pub const MLX_SERVE_DSV41_EXACT: Var = .{ .kind = .kill, .type = .text, .default = "off", .owner = "plugins/deepseek_v41", .since = "26.11.3", .doc = "DeepSeek-V4.1 exact DSpark. 1: verify rows run plain decode's kernels, so a greedy drafted request's output equals plain decode bit for bit, one request at a time (copy verifies cut to 5 drafts). solo: that, and every request on the model decodes alone (no batched decode, DSpark never yields to company), so each request's tokens are its solo plain decode's at any load" };
     pub const MLX_SERVE_DSV41_FLASH_ATTN: Var = .{ .kind = .kill, .type = .text, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.11.1", .doc = "DeepSeek-V4.1 wide prompt layers' attention spans on a streamed EXL3 bank: unset, empty or 1, each span as one flash kernel (keys in blocks of 128, an online softmax, the scores and probabilities never in memory), its heads into the run region; NOT exact (the probabilities round to f16 before the division); =1 refuses a wide span the kernel cannot take; 0: the exact gather" };
-    pub const MLX_SERVE_DSV41_DEC_BATCH: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 batched decode: what each state took a launch for runs over the batch. The rows are roped in one launch a kernel at each row's own position, the states' attention is one launch a run of up to 8 states that carry the same number of picks, and a layer reads the stream the layer before wrote where no state changed its rows. The same words: every kernel works a row at a time. Each rank reads its own" };
-    pub const MLX_SERVE_DSV41_DEC_ENGRAM: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 batched decode: at an Engram layer the states that carry one row take one dequantize, one projection and one gate launch together, where each took its own. An mxfp8 projection runs MLX's one-row statements over the rows with the weight read once (else MLX's one-row kernel over a grid of the rows), so each row keeps its own call's words. A state with verify rows keeps its own launch. Each rank reads its own" };
+    pub const MLX_SERVE_DSV41_DEC_BATCH: Var = .{ .kind = .kill, .type = .flag, .default = "on on a DeepSeek-V4.1 tensor pair, else off", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 batched decode: what each state took a launch for runs over the batch. The rows are roped in one launch a kernel at each row's own position, the states' attention is one launch a run of up to 8 states that carry the same number of picks, and a layer reads the stream the layer before wrote where no state changed its rows. The same words: every kernel works a row at a time. Each rank reads its own" };
+    pub const MLX_SERVE_DSV41_DEC_ENGRAM: Var = .{ .kind = .kill, .type = .flag, .default = "on on a DeepSeek-V4.1 tensor pair, else off", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 batched decode: at an Engram layer the states that carry one row take one dequantize, one projection and one gate launch together, where each took its own. An mxfp8 projection runs MLX's one-row statements over the rows with the weight read once (else MLX's one-row kernel over a grid of the rows), so each row keeps its own call's words. A state with verify rows keeps its own launch. Each rank reads its own" };
     pub const MLX_SERVE_F16_PREFILL: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "sdk/blocks", .since = "26.10.4", .doc = "bf16 prefill dequant+GEMM and sorted affine gather_qmm in fp16 (GPUs without fast bf16 math, e.g. M1)" };
     pub const MLX_SERVE_GDN_STATE_F32: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx", .since = "26.10.2", .doc = "f32 GDN recurrent state (=0: bf16)" };
     pub const MLX_SERVE_H3_RESIDENT: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.2", .doc = "H3 DiT resident between requests" };

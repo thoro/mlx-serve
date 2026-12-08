@@ -660,11 +660,12 @@ pub const Dsv41Model = struct {
     /// The rows are roped in one launch a kernel at each row's own position, the states' attention is one launch a
     /// run of states (`dkern.attn.usersPartials`), and a layer reads the stream the layer before wrote where no state
     /// changed its rows, not the states' rows joined again. Every kernel works a row at a time, so the words are
-    /// today's. No collective changes: each rank reads its own environment. Null: off.
+    /// today's. On by default on a tensor pair; no collective changes, so each rank reads its own environment.
     dec_batch: ?DecBatch = null,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
-    /// runs MLX's one-row statements a row. No collective changes, so each rank reads its own environment.
+    /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
+    /// its own environment.
     dec_engram: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
@@ -2173,9 +2174,9 @@ pub const InitOpts = struct {
     pack_dir: ?[]const u8 = null,
     /// The outside quant plugin that reads the weights the pack stores in its format (`outside.Format.open`).
     quant: ?*const outside.Format = null,
-    /// `Dsv41Model.dec_batch`; null: the environment's (`MLX_SERVE_DSV41_DEC_BATCH`). A test fixture names it.
+    /// `Dsv41Model.dec_batch`; null: the environment's (`MLX_SERVE_DSV41_DEC_BATCH`, on a tensor pair by default).
     dec_batch: ?bool = null,
-    /// `Dsv41Model.dec_engram`; null: the environment's (`MLX_SERVE_DSV41_DEC_ENGRAM`). A test fixture names it.
+    /// `Dsv41Model.dec_engram`; null: the environment's (`MLX_SERVE_DSV41_DEC_ENGRAM`, on a tensor pair by default).
     dec_engram: ?bool = null,
     /// A tensor pair's load: the pair's prompt paths that each rank decides for itself, as rank 0's plan does the rest
     /// (`TpPlan.forLeader`). A test fixture sets the model's fields itself.
@@ -2279,11 +2280,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
     m.combine_epi = line and mlx.streamIsGpu(s) and device.naxAvailable();
-    if ((opts.dec_batch orelse env.on(.MLX_SERVE_DSV41_DEC_BATCH)) and mlx.streamIsGpu(s)) {
+    if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
     }
-    m.dec_engram = (opts.dec_engram orelse env.on(.MLX_SERVE_DSV41_DEC_ENGRAM)) and mlx.streamIsGpu(s);
+    m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's one-row states take one projection and one gate launch an Engram layer\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
