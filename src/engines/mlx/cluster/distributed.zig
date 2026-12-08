@@ -566,7 +566,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 7;
+const VERSION: i32 = 8;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -713,6 +713,8 @@ const Plan = struct {
     head8: bool = false,
     /// DeepSeek-V4.1 tensor: every rank holds its slice of the DSpark stages and drafts (`Shard.stages`).
     stages: bool = false,
+    /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
+    moe_rows: u8 = 0,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -726,14 +728,17 @@ const Plan = struct {
     }
     /// The plan's last message: the copy's `modelIdentity` and DeepSeek-V4.1's tensor settings.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), @intFromBool(p.head8), 0, 0 };
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), @intFromBool(p.head8), p.moe_rows, 0 };
     }
-    /// `idMsg` as a worker reads it: the settings into `p`, the identity back.
+    /// `idMsg` as a worker reads it: the settings into `p`, the identity back. A cap past this build's fused MoE is
+    /// refused.
     fn takeId(p: *Plan, m: Msg) !u64 {
         if (m[0] != MAGIC) return error.DistProtocolMismatch;
+        if (m[6] < 0 or m[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
         p.stages = m[3] != 0;
         p.tensor = try dsv41_mod.TpPlan.parse(m[4]);
         p.head8 = m[5] != 0;
+        p.moe_rows = @intCast(m[6]);
         return @as(u64, @as(u32, @bitCast(m[1]))) | @as(u64, @as(u32, @bitCast(m[2]))) << 32;
     }
     fn sendOne(p: Plan, link: *const Link, dst: u32, name: []const u8, id: u64) !void {
@@ -1628,6 +1633,13 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     self.planned = true;
 }
 
+/// DeepSeek-V4.1 tensor: what rank 0 tells every worker of a group of `size`, its choices for the group as its own load
+/// makes them.
+fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool, size: usize) !Plan {
+    const n = config.num_hidden_layers;
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap };
+}
+
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
 /// no layer reads another Mac's state (`deepseek_v41.pairRange`); the stream and mix cross twice.
 fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
@@ -1638,7 +1650,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             const stages = dsv41DraftShard(cluster().group.?.io, config, model_dir);
             self.shard = .{ .rank = 0, .size = self.link.size, .stages = stages };
             log.info("[dist] tensor: every expert and attention head of {s} split across {d} Macs; DSpark {s}\n", .{ std.fs.path.basename(self.model), self.link.size, if (stages) "drafts on every rank" else "is off (turned off, or the pack ships no stages)" });
-            const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(self.link.size == 2), .head8 = dsv41_mod.head8Wanted() };
+            const pl = try dsv41TensorPlan(config, stages, self.link.size);
             self.plan_id = try pl.send(&self.link, model_dir);
             self.planned = true;
             cluster().tp_link = &self.link;
@@ -2073,6 +2085,12 @@ fn noteRoundTrip(us: i64) void {
     cluster().timing = .{};
 }
 
+/// What a worker of a group of `size` loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group
+/// from its plan.
+fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8, size: usize) dsv41_mod.InitOpts {
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
+}
+
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
 /// every expert and attention head and one step per OP_DSV41_TP, until rank 0 stops it.
 fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
@@ -2091,7 +2109,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
     };
     defer w.deinit();
     const binding = config.plugin orelse return error.NotPluginServed;
-    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and link.size == 2 }) catch |err| {
+    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), dsv41WorkerOpts(config, pl, dir, link.size)) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
         return err;
@@ -4080,6 +4098,41 @@ test "dist N-rank: a plan kept past a failed load refuses a load that wants othe
     try samePlannedStages(off, false);
     try std.testing.expectError(error.DistPlanStale, samePlannedStages(off, true));
     try std.testing.expectError(error.DistPlanStale, samePlannedStages(on, false));
+}
+
+test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own load runs, and a worker loads with it" {
+    const t = std.testing;
+    const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    const pl = try dsv41TensorPlan(&c, true, 2);
+    // A whole decode batch, whatever the GPU.
+    try t.expectEqual(@as(u8, dsv41_mod.region_rows), pl.moe_rows);
+    try t.expectEqual((dsv41_mod.InitOpts{}).tp_moe_rows, pl.moe_rows);
+    const id: u64 = 0x1234_5678_9abc_def0;
+    var got = try Plan.parse(pl.msg(4));
+    try t.expectEqual(id, try got.takeId(pl.idMsg(id)));
+    try t.expect(got.moe_rows == pl.moe_rows and got.stages and got.head8 == pl.head8);
+    try t.expectEqual(pl.tensor, got.tensor);
+    try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41", 2).tp_moe_rows);
+}
+
+test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its launches and an older peer are refused" {
+    const t = std.testing;
+    const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    var pl = try dsv41TensorPlan(&c, false, 2);
+    pl.moe_rows = 8;
+    var got = try Plan.parse(pl.msg(4));
+    _ = try got.takeId(pl.idMsg(1));
+    try t.expectEqual(@as(usize, 8), dsv41WorkerOpts(&c, got, "/m/V41", 2).tp_moe_rows);
+    var past = pl.idMsg(1);
+    for ([_]i32{ dsv41_mod.tp_moe_cap + 1, -1 }) |rows| {
+        past[6] = rows;
+        try t.expectError(error.DistBadMessage, got.takeId(past));
+    }
+    try t.expectEqual(@as(u8, 8), got.moe_rows);
+    // A peer of an older version took its cap from its build.
+    var old = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    old[1] = VERSION - 1;
+    try t.expectError(error.DistProtocolMismatch, Hello.parse(old));
 }
 
 test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, and only one its heads divide" {
