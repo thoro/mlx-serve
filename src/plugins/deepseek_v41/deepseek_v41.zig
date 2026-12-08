@@ -696,6 +696,8 @@ pub const Dsv41Model = struct {
     prof: ?*PrefillProf = null,
     /// The last draft's time, host sync included (`DsparkProfile`).
     ds_draft_ns: u64 = 0,
+    /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
+    route_dump: ?RouteDump = null,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
     exact: Exact = .{},
     /// Exact verify blocks that fell to the batched kernels (`exactMiss`).
@@ -740,6 +742,7 @@ pub const Dsv41Model = struct {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
         if (self.dec_state) |*st| st.deinit();
+        if (self.route_dump) |*rd| rd.drop();
         var armed = self.armed.valueIterator();
         while (armed.next()) |a| a.deinit(self.gpa);
         self.armed.deinit(self.gpa);
@@ -2396,6 +2399,14 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         u.* = .{ .pre = try ownConst(m, &.{ r, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ r, 1 }, .float32, 1), .comb = try ownConst(m, &.{ r, 1, 1 }, .float32, 0) };
     };
     try compileRegions(m);
+    if (env.on(.DSV41_ROUTE_DUMP)) {
+        // The routes are read where the tensor split's FFN hands them out of its region (`tpFfn`).
+        if (m.tp == null) log.warn("deepseek_v41: dsv41-route-dump reads a tensor split's routes; none logged\n", .{});
+        if (m.tp) |t| if (t.rank == 0) {
+            m.route_dump = .{};
+            log.info("deepseek_v41: route dump on: layers 0, 20, 39, one batched round in {d}\n", .{RouteDump.every});
+        };
+    }
     if (env.on(.DSV41_DECODE_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.dprof = .{ .gpa = gpa };
     m.exact = exactWanted();
     if (m.exact.on) {
@@ -6491,6 +6502,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
+    if (m.route_dump) |*rd| rd.keep(li, p[5]);
     const lapped = if (m.dprof) |*d| d.in_ffn else false;
     if (lapped) try dlap(m, .ffn_pre, &p);
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
@@ -10426,6 +10438,103 @@ pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32,
     return out;
 }
 
+/// The `dsv41-route-dump` diag on rank 0 of a tensor split: the routes `tpFfn` computed for `layers` in one batched round
+/// of `every` are kept and logged at the start of the next batched round. That round's tokens were read on the host,
+/// so the routes are finished arrays: the read waits on nothing, and a route not yet finished waits another round.
+pub const RouteDump = struct {
+    pub const layers = [_]usize{ 0, 20, 39 };
+    pub const every: u64 = 64;
+
+    /// Batched rounds begun.
+    rounds: u64 = 0,
+    /// Whether the round being built keeps its routes.
+    armed: bool = false,
+    /// The kept round's number and each layer's routes `[rows, top_k]` u32 (none: not kept).
+    round: u64 = 0,
+    held: [layers.len]A = @splat(none),
+
+    pub fn dumps(round: u64) bool {
+        return round % every == 0;
+    }
+
+    /// A batched round begins: the kept round's lines, then whether this round keeps its routes.
+    fn begin(self: *RouteDump, gpa: std.mem.Allocator, experts: usize) void {
+        self.flush(gpa, experts);
+        self.armed = dumps(self.rounds) and for (self.held) |h| {
+            if (h.ctx != null) break false;
+        } else true;
+        if (self.armed) self.round = self.rounds;
+        self.rounds += 1;
+    }
+
+    /// The round is built: later passes keep nothing.
+    fn end(self: *RouteDump) void {
+        self.armed = false;
+    }
+
+    /// Layer `li`'s routes in the round being built.
+    fn keep(self: *RouteDump, li: usize, idx: A) void {
+        if (!self.armed) return;
+        const at = std.mem.indexOfScalar(usize, &layers, li) orelse return;
+        if (self.held[at].ctx == null) hold(&self.held[at], idx);
+    }
+
+    fn flush(self: *RouteDump, gpa: std.mem.Allocator, experts: usize) void {
+        for (&self.held, layers) |*h, li| {
+            if (h.ctx == null or !mlx.arrayIsAvailable(h.*)) continue;
+            logRoutes(gpa, self.round, li, h.*, experts) catch |e| log.warn("deepseek_v41: route dump of layer {d} not logged ({s})\n", .{ li, @errorName(e) });
+            hold(h, none);
+        }
+    }
+
+    /// A round that failed leaves no routes to read.
+    fn drop(self: *RouteDump) void {
+        self.armed = false;
+        for (&self.held) |*h| hold(h, none);
+    }
+};
+
+/// One `[route-dump]` line for layer `li`'s finished routes `idx` `[rows, top_k]` u32 in round `round`.
+fn logRoutes(gpa: std.mem.Allocator, round: u64, li: usize, idx: A, experts: usize) !void {
+    const sh = mlx.getShape(idx);
+    const st = mlx.arrayStridesIfAvailable(idx) orelse return error.Dsv41RouteDumpPending;
+    if (sh.len != 2 or mlx.mlx_array_dtype(idx) != .uint32 or st[1] != 1 or st[0] != @as(usize, @intCast(sh[1]))) return error.Dsv41RouteDumpLayout;
+    const ids = (mlx.mlx_array_data_uint32(idx) orelse return error.NoData)[0..mlx.mlx_array_size(idx)];
+    const counts = try gpa.alloc(u32, experts);
+    defer gpa.free(counts);
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRoutes(&w, ids, dim(idx, 0), counts);
+    log.info("[route-dump] round={d} layer={d} {s}\n", .{ round, li, w.buffered() });
+}
+
+/// `rows=R experts=E experts_by_rows=1:40,2:12,...` for `rows` rows routed to `ids` (top-k distinct experts a row,
+/// flat): the distinct experts the rows reach, and how many of them took each number of rows. `counts` is scratch, one
+/// entry an expert.
+pub fn writeRoutes(w: *std.Io.Writer, ids: []const u32, rows: usize, counts: []u32) !void {
+    @memset(counts, 0);
+    for (ids) |e| {
+        if (e >= counts.len) return error.Dsv41RouteDumpExpert;
+        counts[e] += 1;
+    }
+    var distinct: usize = 0;
+    var widest: u32 = 0;
+    for (counts) |c| {
+        distinct += @intFromBool(c > 0);
+        widest = @max(widest, c);
+    }
+    try w.print("rows={d} experts={d} experts_by_rows=", .{ rows, distinct });
+    var first = true;
+    for (1..@as(usize, widest) + 1) |r| {
+        var n: usize = 0;
+        for (counts) |c| n += @intFromBool(c == r);
+        if (n == 0) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.print("{d}:{d}", .{ r, n });
+    }
+}
+
 /// Each of `states` (identities `gens`, for their snapshots) advanced by its own rows `chunks[k]` as one batch: the
 /// hyper-connection mixes, norms and FFN run over every row, attention per state at its own position. A plain batch
 /// is one decode token a state; with `verify` each chunk is a DSpark verify `[t1, drafts…]` (`dsparkBeginWith`'s
@@ -10491,6 +10600,9 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         return e;
     };
     errdefer if (verify) for (states) |st| st.dropVerify();
+    if (m.route_dump) |*rd| rd.begin(gpa, m.cfg.num_experts);
+    defer if (m.route_dump) |*rd| rd.end();
+    errdefer if (m.route_dump) |*rd| rd.drop();
     if (m.tp) |t| if (t.rank == 0) {
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
@@ -15829,6 +15941,20 @@ test "dsv41 tp sum: unset is auto, a known mode passes, an unknown one refuses t
     try testing.expectEqual(TpSumMode.f32, try tpSumFrom("f32"));
     try testing.expectError(error.DsvTpSumUnknown, tpSumFrom("off"));
     try testing.expectError(error.DsvTpSumUnknown, tpSumFrom("fp32"));
+}
+
+test "dsv41 route dump: a line holds the rows, the distinct experts and how many experts took each number of rows" {
+    // Three rows of top-2: expert 5 takes every row, experts 1, 7 and 2 one each.
+    var counts: [8]u32 = undefined;
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRoutes(&w, &.{ 5, 1, 5, 7, 5, 2 }, 3, &counts);
+    try testing.expectEqualStrings("rows=3 experts=4 experts_by_rows=1:3,3:1", w.buffered());
+    w = .fixed(&buf);
+    try testing.expectError(error.Dsv41RouteDumpExpert, writeRoutes(&w, &.{9}, 1, &counts));
+    // Round 0 and every 64th after it are dumped.
+    try testing.expect(RouteDump.dumps(0) and RouteDump.dumps(128));
+    try testing.expect(!RouteDump.dumps(1) and !RouteDump.dumps(63));
 }
 
 test "dsv41 seq split: latent and window words match before the first attention span" {
