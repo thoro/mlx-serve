@@ -221,9 +221,15 @@ pub const Fixture = struct {
     /// summing nothing), one encoder layer deep (a KV and index source, as layer 2) and `dec` decoder layers past the
     /// CED split (the first a KV, index and candidate source, as layer 20), over a small vocabulary.
     pub fn initCedRank(gpa: std.mem.Allocator, dec: usize) !*Fixture {
+        return initCedRankOf(gpa, dec, null);
+    }
+
+    /// `initCedRank` with `experts` experts a layer (null: the release's count).
+    pub fn initCedRankOf(gpa: std.mem.Allocator, dec: usize, experts: ?u32) !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
         var cfg = try releaseConfig();
+        if (experts) |e| cfg.num_experts = e;
         const n = 1 + dec;
         cfg.num_hidden_layers = @intCast(n);
         cfg.vocab_size = 1024;
@@ -1463,6 +1469,99 @@ test "dsv41 idx split: tensor ranks that score an index span in parts and gather
         defer gpa.free(got);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     };
+}
+
+test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the logits of a launch a state, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // One rank's widths: an encoder layer that pools pairs and indexes them, then two decoder layers at ratio 1, the
+    // first a KV, index and candidate source. Eight experts keep the weights small.
+    const fx = try Fixture.initCedRankOf(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    var batch = try dsv41.DecBatch.build();
+    defer batch.deinit();
+    defer m.dec_batch = null;
+    // Each state's prompt length. Some end inside the 128-row window and some past it. One is too short for a
+    // compressed row, some have fewer than 512 of them, and some have 512 picks at both ratios.
+    const lens = [16]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 };
+    var today: [16]dsv41.State = undefined;
+    var batched: [16]dsv41.State = undefined;
+    var made: usize = 0;
+    defer for (today[0..made], batched[0..made]) |*x, *y| {
+        x.deinit();
+        y.deinit();
+    };
+    for (lens, 0..) |len, k| {
+        const prompt = try gpa.alloc(u32, len);
+        defer gpa.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = @intCast((i * 7919 + 13 + k * 104729) % 1000);
+        today[k] = try dsv41.initState(m, gpa);
+        batched[k] = dsv41.initState(m, gpa) catch |e| {
+            today[k].deinit();
+            return e;
+        };
+        made += 1;
+        for ([_]*dsv41.State{ &today[k], &batched[k] }) |st| _ = mlx.mlx_array_free(try dsv41.extend(m, gpa, st, prompt, .last));
+    }
+    var want_of: [16]*dsv41.State = undefined;
+    var got_of: [16]*dsv41.State = undefined;
+    for (&today, &batched, &want_of, &got_of) |*x, *y, *px, *py| {
+        px.* = x;
+        py.* = y;
+    }
+    const gens: [16]u64 = @splat(0);
+    // Plain steps, one token a state. Each call leaves its states one position on, so the next call reads the rows
+    // this one wrote: a state that moved apart would show in a later call's logits.
+    for ([_]usize{ 16, 5, 2, 1, 16 }, 0..) |n, step| {
+        var ids: [16][1]u32 = undefined;
+        var chunks: [16][]const u32 = undefined;
+        for (ids[0..n], chunks[0..n], 0..) |*id, *ch, k| {
+            id[0] = @intCast((step * 31 + k * 17 + 3) % 1000);
+            ch.* = id;
+        }
+        m.dec_batch = null;
+        const want = try dsv41.extendBatched(m, gpa, want_of[0..n], gens[0..n], chunks[0..n], false);
+        defer _ = mlx.mlx_array_free(want);
+        m.dec_batch = batch;
+        const got = try dsv41.extendBatched(m, gpa, got_of[0..n], gens[0..n], chunks[0..n], false);
+        defer _ = mlx.mlx_array_free(got);
+        m.dec_batch = null;
+        try std.testing.expect(try sameWords(want, got));
+    }
+    // A verify block of three rows a state for four states, two rows of each kept, then a plain step over every state.
+    const blocks = [4][3]u32{ .{ 44, 9, 31 }, .{ 7, 70, 3 }, .{ 50, 51, 52 }, .{ 53, 54, 55 } };
+    var vchunks: [4][]const u32 = undefined;
+    for (&vchunks, &blocks) |*ch, *b| ch.* = b;
+    {
+        m.dec_batch = null;
+        const want = try dsv41.extendBatched(m, gpa, want_of[0..4], gens[0..4], &vchunks, true);
+        defer _ = mlx.mlx_array_free(want);
+        m.dec_batch = batch;
+        const got = try dsv41.extendBatched(m, gpa, got_of[0..4], gens[0..4], &vchunks, true);
+        defer _ = mlx.mlx_array_free(got);
+        m.dec_batch = null;
+        try std.testing.expect(try sameWords(want, got));
+        for (want_of[0..4], got_of[0..4]) |x, y| {
+            try dsv41.finishVerify(m, gpa, x, 2);
+            try dsv41.finishVerify(m, gpa, y, 2);
+            try std.testing.expectEqual(x.n, y.n);
+        }
+    }
+    var ids: [16][1]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    for (&ids, &chunks, 0..) |*id, *ch, k| {
+        id[0] = @intCast((k * 29 + 5) % 1000);
+        ch.* = id;
+    }
+    m.dec_batch = null;
+    const want = try dsv41.extendBatched(m, gpa, &want_of, &gens, &chunks, false);
+    defer _ = mlx.mlx_array_free(want);
+    m.dec_batch = batch;
+    const got = try dsv41.extendBatched(m, gpa, &got_of, &gens, &chunks, false);
+    defer _ = mlx.mlx_array_free(got);
+    m.dec_batch = null;
+    try std.testing.expect(try sameWords(want, got));
 }
 
 test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no further from an f32 model than one model's chain" {
