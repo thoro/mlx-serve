@@ -6483,7 +6483,8 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
     return sc.concat(ys[0..L], 0);
 }
 
-/// A tensor split's FFN at decode width, from the summed attention output `ao`: this rank's experts over the routes,
+/// A tensor split's FFN over a stretch of rows (a decode batch, or a batched verify of up to `batch_rows`), from the
+/// summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
     const ly = &m.layers[li];
@@ -6499,7 +6500,8 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     return hcExpand(sc, p[0], sum, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
-/// A block's FFN stretch at decode width from the attention's output `ao` and mix `sa`: the new stream, `pre` set to the
+/// A block's FFN stretch (a decode batch, or a batched verify of up to `batch_rows`) from the attention's output `ao`
+/// and mix `sa`: the new stream, `pre` set to the
 /// FFN's mix. Under an ablation it runs cut at the router (`ffn_pre`) so the FFN output is ablated before its hc
 /// expand: a compiled stretch keeps the arrays it was traced with, so none holds an ablation.
 fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
@@ -10594,7 +10596,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     return sc.out(logits);
 }
 
-/// Layer `li` of `extendBatched`: the compiled stretches over every state's rows, attention per state.
+/// Layer `li` of `extendBatched`: one stretch over every state's rows (`stretchAt`), attention per state.
 fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize) !void {
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);

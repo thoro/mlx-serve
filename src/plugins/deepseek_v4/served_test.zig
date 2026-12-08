@@ -1360,6 +1360,7 @@ test "deepseek_v41 served: a batched verify past one compiled stretch gives each
     for (chunks) |ch| total += ch.len;
     try testing.expect(total > dsv41.region_rows);
     const gens: [N]u64 = @splat(0);
+    var moved = false;
     var fp: [N]*dsv41.State = undefined;
     var rp: [N]*dsv41.State = undefined;
     var rc: [N][]const u32 = undefined;
@@ -1384,6 +1385,7 @@ test "deepseek_v41 served: a batched verify past one compiled stretch gives each
         var pending = try dsv41.dsparkBeginWith(m, a, &solo[k], chunks[k][0], &d);
         defer pending.deinit();
         try testing.expectEqualSlices(i32, try greedyRows(&g, pending.vl_g), try greedyRows(&g, mine));
+        if (try relGap(&g, mine, pending.vl_g) > 0) moved = true;
         var r = try dsv41.dsparkFinish(m, a, &solo[k], &pending, keep[k] - 1, 0);
         r.deinit(a);
         for ([_]*dsv41.State{ &fwd[k], &rev[k] }) |st| {
@@ -1391,8 +1393,15 @@ test "deepseek_v41 served: a batched verify past one compiled stretch gives each
             try testing.expectEqual(solo[k].n, st.n);
             try testing.expectEqualSlices(u32, solo[k].hist.items, st.hist.items);
         }
+        // The kept prefix's cache reads the solo round's next token.
+        const probe = [_]u32{chunks[k][0]};
+        const next = try greedyRows(&g, try g.adopt(try dsv41.extend(m, a, &solo[k], &probe, .last)));
+        for ([_]*dsv41.State{ &fwd[k], &rev[k] }) |st|
+            try testing.expectEqualSlices(i32, next, try greedyRows(&g, try g.adopt(try dsv41.extend(m, a, st, &probe, .last))));
         off += len;
     }
+    // Each state's blocks alone would give the solo verify's rows bit for bit: a gap shows the wide stretch ran.
+    try testing.expect(moved);
 }
 
 /// Greedy DSpark group rounds for `prompts` on `machine`, one slot each on one model, until each slot has `out[k].len`
