@@ -18,6 +18,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const dsv41 = @import("../deepseek_v41.zig");
 const fixture = @import("fixture.zig");
 const device = @import("../../../mlx/device.zig");
+const qtwin = @import("qmv_twin.zig");
 
 const A = mlx.mlx_array;
 
@@ -313,6 +314,111 @@ test "dsv41 exact: the one-row kernel over R rows gives each row's one-row quant
             }
             if (diff > 0) bad += 1;
             std.debug.print("[exact-gate] row_qmv {s} R={d}: {d} elements differ from the one-row calls\n", .{ cs.label, R, diff });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+fn nowUs() i64 {
+    return @import("../../../sdk/util/io_util.zig").nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
+}
+
+test "dsv41 dec engram: the mxfp8 twin over 1, 2, 5, 8 and 16 rows gives each row's one-row quantized_matmul bits" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else 0;
+    // The served variants must launch. The others are tried for the bench: a pipeline may compile under a threadgroup's 64 threads.
+    const variants = qtwin.served_variants ++ [_]qtwin.Variant{ .{ .nr = 8, .rps = 2 }, .{ .nr = 16, .rps = 4 }, .{ .nr = 16, .rps = 1 } };
+    var kerns: [variants.len]qtwin.Kernel = undefined;
+    var built: usize = 0;
+    defer for (kerns[0..built]) |*k| k.deinit();
+    for (variants) |v| {
+        kerns[built] = try qtwin.Kernel.build(v);
+        built += 1;
+    }
+    // Engram's wkv, and a weight of a few output tiles and two 256-column steps.
+    const Case = struct { n: c_int, k: c_int, label: []const u8 };
+    const cases = [_]Case{ .{ .n = 25600, .k = 6144, .label = "engram wkv" }, .{ .n = 40, .k = 512, .label = "a small weight" } };
+    const some = mlx.mlx_optional_int.some;
+    var bad: usize = 0;
+    for (cases, 0..) |cs, ci| {
+        const wf = try randBf16(&.{ cs.n, cs.k }, 0.02, 300 + ci);
+        defer _ = mlx.mlx_array_free(wf);
+        const q = try fixture.quantize(wf, 32, 8, "mxfp8");
+        defer freeAll(&q);
+        const lin: dsv41.Lin = .{ .w = q[0], .s = q[1], .b = q[2], .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
+        var live: [variants.len]bool = @splat(true);
+        for ([_]usize{ 1, 2, 5, 8, 16 }) |R| {
+            const x = try randBf16(&.{ @intCast(R), cs.k }, 1.0, 2000 + ci * 31 + R);
+            defer _ = mlx.mlx_array_free(x);
+            // Each row alone, and MLX's own call of it.
+            var row: [qtwin.max_rows]A = @splat(.{ .ctx = null });
+            var want: [qtwin.max_rows]A = @splat(.{ .ctx = null });
+            defer freeAll(&row);
+            defer freeAll(&want);
+            for (0..R) |r| {
+                row[r] = try sliceAxis(x, 0, r, r + 1);
+                want[r] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_quantized_matmul(&want[r], row[r], q[0], q[1], q[2], true, some(32), some(8), "mxfp8", s));
+            }
+            try dsv41.evalAll(row[0..R]);
+            try dsv41.evalAll(want[0..R]);
+            for (kerns[0..built], 0..) |*k, vi| {
+                if (!live[vi]) continue;
+                const got = (try k.linear(s, x, q[0], q[1])) orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(got);
+                const had = mlx.errorPending();
+                mlx.check(mlx.mlx_array_eval(got)) catch |e| {
+                    if (vi < qtwin.served_variants.len) return e;
+                    mlx.dropLatchedErrorUnless(had);
+                    live[vi] = false;
+                    std.debug.print("[dec-engram] twin r{d} t{d}: the GPU refuses the launch\n", .{ k.v.nr, k.v.rps });
+                    continue;
+                };
+                var diff: usize = 0;
+                for (0..R) |r| {
+                    const gr = try sliceAxis(got, 0, r, r + 1);
+                    defer _ = mlx.mlx_array_free(gr);
+                    diff += try differing(gr, want[r]);
+                }
+                if (diff == 0) continue;
+                bad += 1;
+                std.debug.print("[dec-engram] twin r{d} t{d}, {s}, {d} rows: {d} elements differ from the one-row calls\n", .{ k.v.nr, k.v.rps, cs.label, R, diff });
+            }
+            if (reps == 0 or ci != 0) continue;
+            // Arm 0 MLX's call a row, arm 1 its one-row kernel over the rows, then each variant of the twin.
+            for (0..2 + built) |arm| {
+                if (arm >= 2 and !live[arm - 2]) continue;
+                var ms: [32]f64 = undefined;
+                for (0..reps + 1) |rep| {
+                    var sc = dsv41.Scope.init(std.testing.allocator, s);
+                    defer sc.deinit();
+                    var outs: [qtwin.max_rows]A = undefined;
+                    var n_outs: usize = 1;
+                    const t0 = nowUs();
+                    switch (arm) {
+                        0 => {
+                            n_outs = R;
+                            for (0..R) |r| {
+                                var o = mlx.mlx_array_new();
+                                outs[r] = try sc.res(mlx.mlx_quantized_matmul(&o, row[r], q[0], q[1], q[2], true, some(32), some(8), "mxfp8", s), &o);
+                            }
+                        },
+                        1 => outs[0] = (try dsv41.rowQmv(&sc, &lin, x)) orelse return error.Declined,
+                        else => outs[0] = try sc.keep((try kerns[arm - 2].linear(s, x, q[0], q[1])) orelse return error.Declined),
+                    }
+                    try dsv41.evalAll(outs[0..n_outs]);
+                    if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(nowUs() - t0)) / 1000;
+                }
+                std.mem.sort(f64, ms[0..reps], {}, std.sort.asc(f64));
+                var nb: [40]u8 = undefined;
+                const name = switch (arm) {
+                    0 => "MLX's call a row",
+                    1 => "the one-row kernel over the rows",
+                    else => try std.fmt.bufPrint(&nb, "twin r{d} t{d}", .{ kerns[arm - 2].v.nr, kerns[arm - 2].v.rps }),
+                };
+                std.debug.print("[dec-engram] wkv {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ R, name, ms[reps / 2], ms[0], ms[reps - 1], reps });
+            }
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);

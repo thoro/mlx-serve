@@ -82,6 +82,8 @@ const edec = @import("decode/engram_decode.zig");
 /// the indexer's plain linears and the Engram layers' wkv on the
 /// batched gemv twin (every row MLX's M=1 words at any decode width, the weight read once a launch).
 const gtwin = @import("decode/gemv_twin.zig");
+/// The batched twin of MLX's one-row mxfp8 quantized matmul (`Dsv41Model.qmv_twin`).
+const qtwin = @import("decode/qmv_twin.zig");
 /// the attn_core.zig: the wide gather's pv at 64 output columns a threadgroup (its text derived at
 /// load) and its tensor-op launches three-dimensional, the same words.
 const acore = @import("prompt/attn_core.zig");
@@ -661,9 +663,12 @@ pub const Dsv41Model = struct {
     /// today's. No collective changes: each rank reads its own environment. Null: off.
     dec_batch: ?DecBatch = null,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
-    /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection is
-    /// MLX's one-row kernel over a grid of rows. No collective changes, so each rank reads its own environment.
+    /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
+    /// runs MLX's one-row statements a row. No collective changes, so each rank reads its own environment.
     dec_engram: bool = false,
+    /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
+    /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
+    qmv_twin: ?qtwin.Twin = null,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: ?HeadPart = null,
@@ -772,6 +777,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         if (self.dec_batch) |*b| b.deinit();
+        if (self.qmv_twin) |*t| t.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
@@ -2444,6 +2450,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // the gemv twin's launches for each Engram layer's plain wkv compiled now, not in a request's first
     // verify.
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
+    if (m.dec_engram) try warmQmvTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
@@ -2468,6 +2475,32 @@ fn warmTwin(m: *Dsv41Model) !void {
 /// launch shape compiled once (the layers share one shape).
 fn warmEngramTwin(m: *Dsv41Model) !void {
     for (m.engrams) |*e| if (e.wkv.ext == null and e.wkv.s.ctx == null) try gtwin.warm(m.s, e.wkv.w);
+}
+/// `Dsv41Model.qmv_twin` built and compiled against every Engram layer's wkv. Left null where a layer's weight is
+/// not the twin's or the GPU refuses a launch: `engramOnes` then takes `rowQmv`.
+fn warmQmvTwin(m: *Dsv41Model) !void {
+    if (m.engrams.len == 0) return;
+    var t = try qtwin.Twin.build();
+    const had = mlx.errorPending();
+    for (m.engrams) |*e| {
+        if (mxfp8Lin(&e.wkv) and (t.warm(m.s, e.wkv.w, e.wkv.s) catch false)) continue;
+        mlx.dropLatchedErrorUnless(had);
+        t.deinit();
+        log.info("deepseek_v41: decode Engram: the mxfp8 twin does not take this pack's wkv on this GPU; the rows run on MLX's one-row kernel\n", .{});
+        return;
+    }
+    m.qmv_twin = t;
+}
+/// Whether `l` is an mxfp8 weight as MLX packs it: 8-bit codes, an e8m0 scale per 32 columns, no biases.
+fn mxfp8Lin(l: *const Lin) bool {
+    return l.ext == null and l.s.ctx != null and l.b.ctx == null and l.qp.mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32;
+}
+/// `l` over decode rows `x` on `Dsv41Model.qmv_twin`: each row its own one-row call's words, the weight read once.
+/// Null where no twin serves the weight or the rows.
+fn qmvRows(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
+    const t = &(m.qmv_twin orelse return null);
+    if (!mxfp8Lin(l)) return null;
+    return if (try t.linear(sc.s, x, l.w, l.s)) |y| try sc.keep(y) else null;
 }
 /// Every array the model reads, evaluated one layer at a time. A compiled region captures its layer's weights,
 /// and a lazy load in its trace would read the weight from disk into a fresh buffer on every call.
@@ -9445,8 +9478,8 @@ fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const 
 }
 
 /// Engram layer `ek`'s write over the one-row states `ones` at once, each state's rows into its slot of `parts`:
-/// one dequantize of their table rows end to end, one projection on MLX's one-row kernel over the rows (`rowQmv`)
-/// and one gate. Returns their rows as one array; none where `rowQmv` declines and each state runs its own launch.
+/// one dequantize of their table rows end to end, one projection of one-row words (`qmvRows`, else `rowQmv`) and
+/// one gate. Returns their rows as one array; none where neither projection serves and each state runs its own.
 fn engramOnes(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, pf: *engram.Prefetch, ek: usize, ones: []const usize, parts: []A) !A {
     const e = &m.engrams[ek];
     const n = ones.len;
@@ -9460,7 +9493,7 @@ fn engramOnes(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, pf: *engram.Pr
     const all = try e.table.join(pf.gpa, raws[0..n], sp.ncols);
     defer all.deinit(pf.gpa);
     const rows = try sc.astype(try sc.reshape(try sc.keep(try e.table.dequant(all, n * sp.ncols, sc.s)), &.{ ci(n), -1 }), m.act);
-    const kv = (try rowQmv(sc, &e.wkv, rows)) orelse {
+    const kv = (try qmvRows(sc, m, &e.wkv, rows)) orelse (try rowQmv(sc, &e.wkv, rows)) orelse {
         for (ones, 0..) |k, i| parts[k] = try engramApply(sc, m, e, sp.xs[k], try sc.slice(rows, 0, i, i + 1));
         return none;
     };
@@ -17239,6 +17272,11 @@ test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and o
     defer m.engrams = &.{};
     const was = m.dec_engram;
     defer m.dec_engram = was;
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    try testing.expect(try twin.warm(m.s, layers[0].wkv.w, layers[0].wkv.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
     const nc = 6144 / 64;
     const targets: usize = if (m.n_mtp > 0) m.cfg.dsv4_n_dspark_target_layers else 0;
     // Batches of one-row states, then a verify batch, whose states with drafts keep their own launch.
@@ -17269,10 +17307,12 @@ test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and o
         defer if (want.ctx != null) {
             _ = mlx.mlx_array_free(want);
         };
-        var times: [3][32]f64 = undefined;
-        for (0..reps + 1) |rep| for (0..3) |i| {
-            // Arm 0 a launch a state, arm 1 the switch, arm 2 the switch on the stream the layer before held whole.
-            const arm = (rep + i) % 3;
+        const arms = [_][]const u8{ "a launch a state", "the one-row kernel over the rows", "the twin", "the twin on the held stream" };
+        var times: [arms.len][32]f64 = undefined;
+        for (0..reps + 1) |rep| for (0..arms.len) |i| {
+            // Arm 0 a launch a state. The switch: arm 1 without the twin, arm 2 with it, arm 3 with it on the stream
+            // the layer before held whole.
+            const arm = (rep + i) % arms.len;
             const pf = try engram.Prefetch.startBatch(gpa, &.{&layers[0].table}, specs[0..N], nc, widest);
             defer pf.finish();
             // Exclude the fixture's disk reads: the timed stage starts with every state's rows on the host.
@@ -17292,11 +17332,12 @@ test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and o
             var arm_sc = Scope.init(gpa, m.s);
             defer arm_sc.deinit();
             for (0..N) |k| hold(&sp.xs[k], try arm_sc.slice(stream, 0, offs[k], offs[k + 1]));
-            if (arm == 2) {
+            if (arm == 3) {
                 sp.whole = held[held.len - 2 ..];
                 hold(&sp.whole[0], stream);
             }
             m.dec_engram = arm > 0;
+            m.qmv_twin = if (arm > 1) twin else null;
             var parts: [region_rows]A = undefined;
             const t0 = monoUs();
             var x: A = undefined;
@@ -17327,9 +17368,9 @@ test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and o
                 try testing.expect(try fixture.sameWords(want, try arm_sc.concat(parts[0..N], 0)));
             }
         };
-        if (reps > 0) {
-            for (&times) |*t| std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
-            std.debug.print("[dec-engram] {d} states, {d} rows: a launch a state {d:.3} ms, one launch {d:.3} ms, one launch on the held stream {d:.3} ms (medians of {d})\n", .{ N, R, times[0][reps / 2], times[1][reps / 2], times[2][reps / 2], reps });
-        }
+        if (reps > 0) for (&times, arms) |*t, name| {
+            std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
+            std.debug.print("[dec-engram] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ N, R, name, t[reps / 2], t[0], t[reps - 1], reps });
+        };
     }
 }
