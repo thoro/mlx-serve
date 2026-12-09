@@ -588,6 +588,15 @@ pub const Table = struct {
         return .{ .w = w, .s = s, .b = b };
     }
 
+    /// Rows [from, from + n) of `src` in a Raw of their own (caller frees).
+    fn rowsOf(self: *const Table, gpa: std.mem.Allocator, src: Raw, from: usize, n: usize) !Raw {
+        const raw = try self.allocRaw(gpa, n);
+        @memcpy(raw.w, src.w[from * self.wlen ..][0..raw.w.len]);
+        @memcpy(raw.s, src.s[from * self.slen ..][0..raw.s.len]);
+        if (raw.b.len > 0) @memcpy(raw.b, src.b[from * self.slen ..][0..raw.b.len]);
+        return raw;
+    }
+
     fn copyRow(self: *const Table, dst: Raw, to: usize, src: Raw, from: usize) void {
         @memcpy(dst.w[to * self.wlen ..][0..self.wlen], src.w[from * self.wlen ..][0..self.wlen]);
         @memcpy(dst.s[to * self.slen ..][0..self.slen], src.s[from * self.slen ..][0..self.slen]);
@@ -1017,6 +1026,8 @@ pub const Prefetch = struct {
     /// The takes that waited, and their wait in µs.
     waits: u32 = 0,
     waited_us: i64 = 0,
+    /// A batch's table reads made for every grid in one call (`readJoined`).
+    joined: u32 = 0,
     /// When the reader thread began and ended (`crt.monotonicMs`; 0: not yet), for the chunk's wait line.
     read_t0_ms: std.atomic.Value(i64) = .init(0),
     read_t1_ms: std.atomic.Value(i64) = .init(0),
@@ -1119,9 +1130,53 @@ pub const Prefetch = struct {
 
     fn readGrids(self: *Prefetch) bool {
         if (self.across) {
-            for (0..self.tables.len) |layer| for (self.grids) |*g| if (!self.readGrid(g, layer)) return false;
+            const joined = self.joins();
+            for (0..self.tables.len) |layer| {
+                if (joined) {
+                    if (!self.readJoined(layer)) return false;
+                } else for (self.grids) |*g| if (!self.readGrid(g, layer)) return false;
+            }
         } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return false;
         return true;
+    }
+
+    /// Whether a batch's reads of a table go out as one call (`readJoined`): two or more decode grids of one span each.
+    fn joins(self: *const Prefetch) bool {
+        if (self.grids.len < 2) return false;
+        for (self.grids) |*g| if (g.prompt_rank != null or g.len == 0 or g.len >= grid_rows or g.items.len != self.tables.len) return false;
+        return true;
+    }
+
+    /// Table `layer`'s rows of every grid read in one call, the drive taking every state's reads at once rather than a
+    /// state's at a time; each grid's span then gets its own rows, the bytes a read of its ids alone returns.
+    fn readJoined(self: *Prefetch, layer: usize) bool {
+        if (self.stop.load(.acquire)) return false;
+        const table = self.tables[layer];
+        const all: ?Table.Raw = self.readJoinedRows(table, layer) catch null;
+        defer if (all) |r| r.deinit(self.gpa);
+        var row: usize = 0;
+        for (self.grids) |*g| {
+            const item = &g.items[layer];
+            const n = g.len * self.nc;
+            item.raw = if (all) |r| table.rowsOf(self.gpa, r, row, n) catch null else null;
+            item.state.store(if (item.raw != null) done else failed, .release);
+            row += n;
+        }
+        self.joined += 1;
+        return true;
+    }
+
+    fn readJoinedRows(self: *Prefetch, table: *const Table, layer: usize) !Table.Raw {
+        var total: usize = 0;
+        for (self.grids) |*g| total += g.len;
+        const ids = try self.gpa.alloc(u32, total * self.nc);
+        defer self.gpa.free(ids);
+        var at: usize = 0;
+        for (self.grids) |*g| for (0..g.len) |t| {
+            @memcpy(ids[at..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
+            at += self.nc;
+        };
+        return table.readCounted(self.gpa, ids, null);
     }
 
     /// Touches the first table's code pages of the first grid's rows through the kept mapping, behind the descriptor's
@@ -2018,6 +2073,59 @@ test "dsv41 engram: a prefetch hands each span's rows as a gather of the same id
     try mlx.check(mlx.mlx_array_eval(want));
     try mlx.check(mlx.mlx_array_eval(got));
     try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0 .. 4 * 64], mlx.mlx_array_data_float32(got).?[0 .. 4 * 64]);
+}
+
+test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call, each state's the file's rows of its own ids" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 97;
+    const wlen = 32;
+    var disk: [rows * (wlen + 1)]u8 = undefined;
+    for (&disk, 0..) |*b, i| b.* = @truncate(i * 19 + i / 13);
+    try td.dir.writeFile(io, .{ .sub_path = "split", .data = &disk });
+    const f = try td.dir.openFile(io, "split", .{});
+    defer f.close(io);
+    const mb = edec.ps().lru_mb;
+    edec.ps().lru_mb = 1;
+    defer edec.ps().lru_mb = mb;
+    defer edec.forget(f.handle);
+    const t: Table = .{ .fd = f.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = wlen, .wlen = wlen, .s_off = rows * wlen, .s_stride = 1, .slen = 1 };
+    const ts = [_]*const Table{ &t, &t };
+    const lens = [_]usize{ 1, 3, 1, 2, 4, 1, 1, 2, 1, 3, 1, 4, 2, 1, 1, 3 };
+    // 5 states at 2 columns; 16 at the release's 24, past `GCD_ROWS` ids, where the read takes each distinct row once.
+    for ([_][2]usize{ .{ 5, 2 }, .{ 16, 24 } }) |shape| {
+        const n = shape[0];
+        const nc = shape[1];
+        var store: [16][4 * 2 * 24]u32 = undefined;
+        var specs: [16]Prefetch.Spec = undefined;
+        var widest: usize = 0;
+        for (0..n) |k| {
+            const ids = store[k][0 .. lens[k] * ts.len * nc];
+            for (ids, 0..) |*id, i| id.* = @intCast((i * 7 + k * 13 + 1) % rows);
+            specs[k] = .{ .at = k, .len = lens[k], .ids = ids };
+            widest = @max(widest, lens[k]);
+        }
+        edec.forget(f.handle);
+        const pf = try Prefetch.startBatch(a, &ts, specs[0..n], nc, widest);
+        defer pf.finish();
+        for (0..ts.len) |layer| for (0..n) |k| {
+            const raw = try pf.take(k, layer, 0);
+            defer raw.deinit(a);
+            try testing.expectEqual(lens[k] * nc * wlen, raw.w.len);
+            for (0..lens[k]) |tok| for (0..nc) |c| {
+                const id: usize = store[k][(tok * ts.len + layer) * nc + c];
+                const at = tok * nc + c;
+                try testing.expectEqualSlices(u8, disk[id * wlen ..][0..wlen], raw.w[at * wlen ..][0..wlen]);
+                try testing.expectEqual(disk[rows * wlen + id], raw.s[at]);
+            };
+        };
+        pf.thread.?.join();
+        pf.thread = null;
+        try testing.expectEqual(@as(u32, ts.len), pf.joined);
+    }
 }
 
 test "dsv41 engram: codes read past the page cache are the rows read through it" {
