@@ -579,10 +579,16 @@ pub const Table = struct {
         if (dst.b.len > 0) @memcpy(dst.b[to * self.slen ..][0..self.slen], src.b[from * self.slen ..][0..self.slen]);
     }
 
-    /// `raws`, `n` rows each, end to end as one `Raw` (caller frees): one `dequant` then serves them all.
-    pub fn join(self: *const Table, gpa: std.mem.Allocator, raws: []const Raw, n: usize) !Raw {
-        const out = try self.allocRaw(gpa, raws.len * n);
-        for (raws, 0..) |raw, i| for (0..n) |r| self.copyRow(out, i * n + r, raw, r);
+    /// `raws`, `counts[i]` rows of raw i, end to end as one `Raw` (caller frees): one `dequant` then serves them all.
+    pub fn join(self: *const Table, gpa: std.mem.Allocator, raws: []const Raw, counts: []const usize) !Raw {
+        var total: usize = 0;
+        for (counts) |n| total += n;
+        const out = try self.allocRaw(gpa, total);
+        var at: usize = 0;
+        for (raws, counts) |raw, n| for (0..n) |r| {
+            self.copyRow(out, at, raw, r);
+            at += 1;
+        };
         return out;
     }
 
@@ -1907,29 +1913,34 @@ test "dsv41 engram: a read split over threads lands every row where one thread p
     try testing.expectError(error.EngramRead, t.read(testing.allocator, &ids));
 }
 
-test "dsv41 engram: reads joined end to end are each read's rows in order, an affine table's biases with them" {
+test "dsv41 engram: reads of 1, 2 and 3 rows joined end to end are each read's rows in order, an affine table's biases with them" {
     const a = testing.allocator;
+    const counts = [3]usize{ 1, 2, 3 };
     for ([_]QuantMode{ .mxfp8, .affine }) |mode| {
         const t: Table = .{ .fd = -1, .rows = 8, .head_dim = 32, .mode = mode, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 32, .wlen = 32, .s_off = 0, .s_stride = 2, .slen = 2 };
         var raws: [3]Table.Raw = undefined;
         var made: usize = 0;
         defer for (raws[0..made]) |r| r.deinit(a);
-        for (&raws, 0..) |*r, i| {
-            r.* = try t.allocRaw(a, 2);
+        for (&raws, counts, 0..) |*r, n, i| {
+            r.* = try t.allocRaw(a, n);
             made += 1;
             for (r.w, 0..) |*b, j| b.* = @intCast((i * 64 + j) % 251);
-            for (r.s, 0..) |*b, j| b.* = @intCast(100 + i * 4 + j);
-            for (r.b, 0..) |*b, j| b.* = @intCast(200 + i * 4 + j);
+            for (r.s, 0..) |*b, j| b.* = @intCast(100 + i * 8 + j);
+            for (r.b, 0..) |*b, j| b.* = @intCast(200 + i * 8 + j);
         }
-        const all = try t.join(a, &raws, 2);
+        const all = try t.join(a, &raws, &counts);
         defer all.deinit(a);
-        try testing.expectEqual(3 * 2 * t.wlen, all.w.len);
-        try testing.expectEqual(3 * 2 * t.slen, all.s.len);
-        try testing.expectEqual(if (mode == .affine) 3 * 2 * t.slen else 0, all.b.len);
-        for (raws, 0..) |r, i| {
-            try testing.expectEqualSlices(u8, r.w, all.w[i * r.w.len ..][0..r.w.len]);
-            try testing.expectEqualSlices(u8, r.s, all.s[i * r.s.len ..][0..r.s.len]);
-            try testing.expectEqualSlices(u8, r.b, all.b[i * r.b.len ..][0..r.b.len]);
+        try testing.expectEqual(6 * t.wlen, all.w.len);
+        try testing.expectEqual(6 * t.slen, all.s.len);
+        try testing.expectEqual(if (mode == .affine) 6 * t.slen else 0, all.b.len);
+        var w: usize = 0;
+        var sb: usize = 0;
+        for (raws) |r| {
+            try testing.expectEqualSlices(u8, r.w, all.w[w..][0..r.w.len]);
+            try testing.expectEqualSlices(u8, r.s, all.s[sb..][0..r.s.len]);
+            try testing.expectEqualSlices(u8, r.b, all.b[if (mode == .affine) sb else 0..][0..r.b.len]);
+            w += r.w.len;
+            sb += r.s.len;
         }
     }
 }

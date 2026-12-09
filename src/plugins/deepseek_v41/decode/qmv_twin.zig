@@ -20,8 +20,8 @@ const mlx = @import("../../../mlx/ffi.zig");
 
 const A = mlx.mlx_array;
 
-/// The most rows a call takes.
-pub const max_rows: usize = 16;
+/// The most rows a call takes: a batched decode call's widest (`dsv41.dec_rows`), past 16 rows in chunks of 16.
+pub const max_rows: usize = 64;
 
 /// A launch's free axes: `nr` rows of x a threadgroup (a call's rows past them take another chunk, which reads the
 /// weight again) and `rps` output rows a simdgroup (MLX's own is 4).
@@ -32,7 +32,7 @@ pub fn valid(v: Variant) bool {
 }
 
 /// The variants `Twin` holds, and the one it serves at `rows` rows: the fewest rows a threadgroup that take the call
-/// in one chunk, a thread's accumulators (`nr * rps`) at most 32.
+/// in one chunk, a thread's accumulators (`nr * rps`) at most 32; past 16 rows the widest, in chunks of 16 rows.
 pub const served_variants = [_]Variant{ .{ .nr = 4, .rps = 4 }, .{ .nr = 8, .rps = 4 }, .{ .nr = 16, .rps = 2 } };
 
 pub fn served(rows: usize) usize {
@@ -178,14 +178,15 @@ test "qmv_twin: the variant and the element type are the kernel's constants, ahe
     try t.expectEqual(@as(u8, 0), buf[h.len]);
 }
 
-test "qmv_twin: a call is served in one chunk by a kernel of at most 32 accumulators a thread" {
+test "qmv_twin: a call of up to 16 rows is served in one chunk, a wider one in chunks of 16, by a kernel of at most 32 accumulators a thread" {
     const t = std.testing;
     for (1..max_rows + 1) |rows| {
         const v = served_variants[served(rows)];
         try t.expect(valid(v));
-        try t.expect(v.nr >= rows and v.nr * v.rps <= 32);
-        // The fewest rows a threadgroup that hold the call.
-        for (served_variants) |o| try t.expect(o.nr < rows or o.nr >= v.nr);
+        try t.expect(v.nr * v.rps <= 32);
+        // The fewest rows a threadgroup that hold the call, else the most.
+        if (rows <= 16) try t.expect(v.nr >= rows) else try t.expectEqual(@as(u32, 16), v.nr);
+        for (served_variants) |o| try t.expect(o.nr < @min(rows, 16) or o.nr >= v.nr);
     }
     try t.expect(!valid(.{ .nr = 5, .rps = 4 }));
     try t.expect(!valid(.{ .nr = 8, .rps = 3 }));

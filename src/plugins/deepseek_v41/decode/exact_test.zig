@@ -323,7 +323,7 @@ fn nowUs() i64 {
     return @import("../../../sdk/util/io_util.zig").nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
 }
 
-test "dsv41 dec engram: the mxfp8 twin over 1, 2, 5, 8 and 16 rows gives each row's one-row quantized_matmul bits" {
+test "dsv41 dec engram: the mxfp8 twin over 1, 2, 5, 8, 16, 33 and 64 rows gives each row's one-row quantized_matmul bits" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else 0;
@@ -348,7 +348,7 @@ test "dsv41 dec engram: the mxfp8 twin over 1, 2, 5, 8 and 16 rows gives each ro
         defer freeAll(&q);
         const lin: dsv41.Lin = .{ .w = q[0], .s = q[1], .b = q[2], .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
         var live: [variants.len]bool = @splat(true);
-        for ([_]usize{ 1, 2, 5, 8, 16 }) |R| {
+        for ([_]usize{ 1, 2, 5, 8, 16, 33, 64 }) |R| {
             const x = try randBf16(&.{ @intCast(R), cs.k }, 1.0, 2000 + ci * 31 + R);
             defer _ = mlx.mlx_array_free(x);
             // Each row alone, and MLX's own call of it.
@@ -404,7 +404,7 @@ test "dsv41 dec engram: the mxfp8 twin over 1, 2, 5, 8 and 16 rows gives each ro
                                 outs[r] = try sc.res(mlx.mlx_quantized_matmul(&o, row[r], q[0], q[1], q[2], true, some(32), some(8), "mxfp8", s), &o);
                             }
                         },
-                        1 => outs[0] = (try dsv41.rowQmv(&sc, &lin, x)) orelse return error.Declined,
+                        1 => outs[0] = (try dsv41.rowQmvRows(&sc, &lin, x)) orelse return error.Declined,
                         else => outs[0] = try sc.keep((try kerns[arm - 2].linear(s, x, q[0], q[1])) orelse return error.Declined),
                     }
                     try dsv41.evalAll(outs[0..n_outs]);

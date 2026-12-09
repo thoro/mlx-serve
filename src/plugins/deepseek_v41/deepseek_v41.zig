@@ -2318,7 +2318,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
-    if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's one-row states take one projection and one gate launch an Engram layer\n", .{});
+    if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -2542,9 +2542,24 @@ fn mxfp8Lin(l: *const Lin) bool {
 /// `l` over decode rows `x` on `Dsv41Model.qmv_twin`: each row its own one-row call's words, the weight read once.
 /// Null where no twin serves the weight or the rows.
 fn qmvRows(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
+    comptime std.debug.assert(dec_rows <= qtwin.max_rows);
     const t = &(m.qmv_twin orelse return null);
     if (!mxfp8Lin(l)) return null;
     return if (try t.linear(sc.s, x, l.w, l.s)) |y| try sc.keep(y) else null;
+}
+/// `rowQmv` over up to `dec_rows` rows `x` `[R, K]`, in calls of the 16 rows the one-row kernel's shim takes.
+pub fn rowQmvRows(sc: *Scope, l: *const Lin, x: A) !?A {
+    const R = dim(x, 0);
+    if (R > dec_rows) return null;
+    var ys: [dec_rows / 16]A = undefined;
+    var n: usize = 0;
+    var lo: usize = 0;
+    while (lo < R) : (n += 1) {
+        const hi = @min(R, lo + 16);
+        ys[n] = (try rowQmv(sc, l, try sc.slice(x, 0, lo, hi))) orelse return null;
+        lo = hi;
+    }
+    return try sc.concat(ys[0..n], 0);
 }
 /// Every array the model reads, evaluated one layer at a time. A compiled region captures its layer's weights,
 /// and a lazy load in its trace would read the weight from disk into a fresh buffer on every call.
@@ -9512,11 +9527,11 @@ fn holdMain(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, li: usize, k: us
     };
 }
 
-/// `batchedLayer`'s Engram write under `Dsv41Model.dec_engram`: the one-row states take `engramOnes`, every other
-/// state `spanIn` (MLX picks its projection kernel by its row count). Fills `parts` and returns the batch's stream
-/// where every state has one row, else none. Null where it does not serve, with no row taken off the prefetch.
+/// `batchedLayer`'s Engram write under `Dsv41Model.dec_engram`: every state's rows at once (`engramBatch`), a verify
+/// state's included, each row the words a one-row state of its own gets. Fills `parts` and returns the batch's stream
+/// (none where each state ran its own launch). Null where it does not serve, with no row taken off the prefetch.
 fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A) !?A {
-    if (!m.dec_engram or m.ablation != null or m.trace != null or sp.img.ctx != null or sp.offs.len == 0 or parts.len > region_rows) return null;
+    if (!m.dec_engram or m.ablation != null or m.trace != null or sp.img.ctx != null or sp.offs.len == 0 or sp.L < 2 or sp.L > dec_rows) return null;
     const pf = sp.prefetch orelse return null;
     var layer: ?usize = null;
     for (m.engrams, 0..) |e, ek| if (e.layer == li) {
@@ -9524,49 +9539,45 @@ fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const 
         layer = ek;
     };
     const ek = layer orelse return null;
-    var ones: [region_rows]usize = undefined;
-    var n: usize = 0;
-    for (0..parts.len) |k| {
-        const lo, const hi = sp.bounds(k);
-        if (hi - lo != 1) continue;
-        ones[n] = k;
-        n += 1;
-    }
-    if (n < 2) return null;
-    const y = try engramOnes(sc, m, sp, pf, ek, ones[0..n], parts);
-    for (0..parts.len) |k| {
-        const lo, const hi = sp.bounds(k);
-        if (hi - lo == 1) try holdMain(sc, m, sp, li, k, parts[k]) else parts[k] = try spanIn(sc, m, gpa, sp, li, k);
-    }
-    return if (n == parts.len) y else none;
+    const y = try engramBatch(sc, m, gpa, sp, pf, ek, parts);
+    for (parts, 0..) |p, k| try holdMain(sc, m, sp, li, k, p);
+    return y;
 }
 
-/// Engram layer `ek`'s write over the one-row states `ones` at once, each state's rows into its slot of `parts`:
-/// one dequantize of their table rows end to end, one projection of one-row words (`qmvRows`, else `rowQmv`) and
-/// one gate. Returns their rows as one array; none where neither projection serves and each state runs its own.
-fn engramOnes(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, pf: *engram.Prefetch, ek: usize, ones: []const usize, parts: []A) !A {
+/// Engram layer `ek`'s write over every state of a batch at once, each state's rows into its slot of `parts`: one
+/// dequantize of their table rows end to end, one projection of one-row words over every row (`qmvRows`, else
+/// `rowQmvRows`) and one gate. Returns the rows as one array; none where neither projection serves and each state
+/// runs its own.
+fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, pf: *engram.Prefetch, ek: usize, parts: []A) !A {
     const e = &m.engrams[ek];
-    const n = ones.len;
+    const n = parts.len;
     var raws: [region_rows]engram.Table.Raw = undefined;
+    var counts: [region_rows]usize = undefined;
     var taken: usize = 0;
     defer for (raws[0..taken]) |r| r.deinit(pf.gpa);
-    for (ones) |k| {
+    for (0..n) |k| {
+        const lo, const hi = sp.bounds(k);
         raws[taken] = try sp.takeEngram(pf, ek, k);
+        counts[taken] = (hi - lo) * sp.ncols;
         taken += 1;
     }
-    const all = try e.table.join(pf.gpa, raws[0..n], sp.ncols);
-    defer all.deinit(pf.gpa);
-    const rows = try sc.astype(try sc.reshape(try sc.keep(try e.table.dequant(all, n * sp.ncols, sc.s)), &.{ ci(n), -1 }), m.act);
-    const kv = (try qmvRows(sc, m, &e.wkv, rows)) orelse (try rowQmv(sc, &e.wkv, rows)) orelse {
-        for (ones, 0..) |k, i| parts[k] = try engramApply(sc, m, e, sp.xs[k], try sc.slice(rows, 0, i, i + 1));
+    const all = try e.table.join(gpa, raws[0..n], counts[0..n]);
+    defer all.deinit(gpa);
+    const rows = try sc.astype(try sc.reshape(try sc.keep(try e.table.dequant(all, sp.L * sp.ncols, sc.s)), &.{ ci(sp.L), -1 }), m.act);
+    const kv = (try qmvRows(sc, m, &e.wkv, rows)) orelse (try rowQmvRows(sc, &e.wkv, rows)) orelse {
+        for (parts, 0..) |*p, k| {
+            const lo, const hi = sp.bounds(k);
+            p.* = try engramApply(sc, m, e, sp.xs[k], try sc.slice(rows, 0, lo, hi));
+        }
         return none;
     };
-    // The states' stream: the array the layer before wrote where they are the whole batch, else their rows joined.
-    var xs: [region_rows]A = undefined;
-    for (ones, 0..) |k, i| xs[i] = sp.xs[k];
-    const x = if (n == sp.xs.len and sp.whole.len == 2 and sp.whole[0].ctx != null) sp.whole[0] else try sc.concat(xs[0..n], 0);
+    // The batch's stream: the array the layer before wrote, else the states' rows joined.
+    const x = if (sp.whole.len == 2 and sp.whole[0].ctx != null) sp.whole[0] else try sc.concat(sp.xs, 0);
     const y = try engramGate(sc, m, e.qk, x, kv);
-    for (ones, 0..) |k, i| parts[k] = try sc.slice(y, 0, i, i + 1);
+    for (parts, 0..) |*p, k| {
+        const lo, const hi = sp.bounds(k);
+        p.* = try sc.slice(y, 0, lo, hi);
+    }
     return y;
 }
 
@@ -17930,7 +17941,69 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
     }
 }
 
-test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and one gate launch get the stream of a launch a state, bit for bit" {
+/// What `engramArm` ran: the batch's rows after the write, whether `batchedEngram` joined them, and the ms from
+/// building the write to its evaluated rows.
+const EngramArm = struct { x: A, joined: bool, ms: f64 };
+
+/// The dec engram test's write of layer 1 over `stream`'s rows as states of `widths` rows (`ids`: `nc` table rows a
+/// row): with `batched` on `batchedEngram` (`held`: over the stream the layer before held whole), else a launch a
+/// state (`spanIn`). The rows are evaluated and handed to `out`.
+fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const engram.Table, stream: A, ids: []const u32, nc: usize, widths: []const usize, batched: bool, held_stream: bool) !EngramArm {
+    const N = widths.len;
+    const offs = try gpa.alloc(usize, N + 1);
+    defer gpa.free(offs);
+    const specs = try gpa.alloc(engram.Prefetch.Spec, N);
+    defer gpa.free(specs);
+    offs[0] = 0;
+    var widest: usize = 0;
+    for (widths, 0..) |w, k| {
+        offs[k + 1] = offs[k] + w;
+        specs[k] = .{ .at = k, .len = w, .ids = ids[offs[k] * nc ..][0 .. w * nc] };
+        widest = @max(widest, w);
+    }
+    const pf = try engram.Prefetch.startBatch(gpa, &.{table}, specs, nc, widest);
+    defer pf.finish();
+    // Exclude the fixture's disk reads: the timed write starts with every state's rows on the host.
+    while (pf.read_t1_ms.load(.acquire) == 0) std.Thread.yield() catch {};
+    const targets: usize = if (m.n_mtp > 0) m.cfg.dsv4_n_dspark_target_layers else 0;
+    const held = try gpa.alloc(A, N * (4 + targets) + 2);
+    defer {
+        for (held) |h| if (h.ctx != null) {
+            _ = mlx.mlx_array_free(h);
+        };
+        gpa.free(held);
+    }
+    @memset(held, none);
+    var sp = spansOf(held, N, targets, 1, offs[N], 0);
+    sp.offs = offs;
+    sp.ncols = nc;
+    sp.prefetch = pf;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    for (0..N) |k| hold(&sp.xs[k], try sc.slice(stream, 0, offs[k], offs[k + 1]));
+    if (held_stream) {
+        sp.whole = held[held.len - 2 ..];
+        hold(&sp.whole[0], stream);
+    }
+    const parts = try gpa.alloc(A, N);
+    defer gpa.free(parts);
+    m.dec_engram = batched;
+    const t0 = monoUs();
+    var joined = false;
+    const x = if (try batchedEngram(&sc, m, gpa, &sp, 1, parts)) |y| blk: {
+        joined = y.ctx != null;
+        break :blk if (joined) y else try sc.concat(parts, 0);
+    } else blk: {
+        for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, &sp, 1, k);
+        break :blk try sc.concat(parts, 0);
+    };
+    try evalAll(&.{x});
+    const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+    if (joined) try testing.expect(try @import("decode/fixture.zig").sameWords(x, try sc.concat(parts, 0)));
+    return .{ .x = try out.keep(sc.out(x)), .joined = joined, .ms = ms };
+}
+
+test "dsv41 dec engram: one-row and verify states up to 64 rows in one projection and one gate launch get each row's one-row stream, bit for bit" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -17957,94 +18030,50 @@ test "dsv41 dec engram: 1, 2, 5, 8 and 16 one-row states in one projection and o
     const was_twin = m.qmv_twin;
     defer m.qmv_twin = was_twin;
     const nc = 6144 / 64;
-    const targets: usize = if (m.n_mtp > 0) m.cfg.dsv4_n_dspark_target_layers else 0;
-    // Batches of one-row states, then a verify batch, whose states with drafts keep their own launch.
-    const one: [region_rows]usize = @splat(1);
-    const batches = [_][]const usize{ one[0..1], one[0..2], one[0..5], one[0..8], &one, &.{ 1, 3, 1, 2, 1 } };
+    // Batches of one-row states, then verify states: mixed, one alone, 16 of 2, 3 and 4 rows, 16 of 1 to 4.
+    const one: [dec_rows]usize = @splat(1);
+    const two: [region_rows]usize = @splat(2);
+    const three: [region_rows]usize = @splat(3);
+    const four: [region_rows]usize = @splat(4);
+    var mixed: [region_rows]usize = undefined;
+    for (&mixed, 0..) |*w, k| w.* = 1 + k % 4;
+    const batches = [_][]const usize{ one[0..1], one[0..2], one[0..5], one[0..8], one[0..16], &.{ 1, 3, 1, 2, 1 }, &.{4}, &two, &three, &four, &mixed };
+    const arms = [_][]const u8{ "a launch a state", "the one-row kernel over the rows", "the twin", "the twin on the held stream" };
     for (batches, 0..) |widths, bi| {
         const N = widths.len;
-        var offs: [region_rows + 1]usize = undefined;
-        offs[0] = 0;
-        var ones: usize = 0;
-        var widest: usize = 0;
-        for (widths, 0..) |w, k| {
-            offs[k + 1] = offs[k] + w;
-            ones += @intFromBool(w == 1);
-            widest = @max(widest, w);
-        }
-        const R = offs[N];
+        var R: usize = 0;
+        for (widths) |w| R += w;
         const ids = try gpa.alloc(u32, R * nc);
         defer gpa.free(ids);
         var rng = std.Random.DefaultPrng.init(77 + bi);
         for (ids) |*id| id.* = rng.random().uintLessThan(u32, 4);
-        var specs: [region_rows]engram.Prefetch.Spec = undefined;
-        for (widths, 0..) |w, k| specs[k] = .{ .at = k, .len = w, .ids = ids[offs[k] * nc ..][0 .. w * nc] };
         var outer = Scope.init(gpa, m.s);
         defer outer.deinit();
         const stream = try outer.keep(try fx.stream(R));
-        var want = none;
-        defer if (want.ctx != null) {
-            _ = mlx.mlx_array_free(want);
-        };
-        const arms = [_][]const u8{ "a launch a state", "the one-row kernel over the rows", "the twin", "the twin on the held stream" };
+        // Each row as its own one-row state: plain decode's words for the row.
+        m.qmv_twin = null;
+        const want = (try engramArm(&outer, m, gpa, &layers[0].table, stream, ids, nc, one[0..R], false, false)).x;
+        try testing.expect(!(try fixture.sameWords(stream, want)));
         var times: [arms.len][32]f64 = undefined;
         for (0..reps + 1) |rep| for (0..arms.len) |i| {
-            // Arm 0 a launch a state. The switch: arm 1 without the twin, arm 2 with it, arm 3 with it on the stream
-            // the layer before held whole.
+            // Arm 0 today's launch a state. The switch: arm 1 without the twin, arm 2 with it, arm 3 with it on the
+            // stream the layer before held whole.
             const arm = (rep + i) % arms.len;
-            const pf = try engram.Prefetch.startBatch(gpa, &.{&layers[0].table}, specs[0..N], nc, widest);
-            defer pf.finish();
-            // Exclude the fixture's disk reads: the timed stage starts with every state's rows on the host.
-            while (pf.read_t1_ms.load(.acquire) == 0) std.Thread.yield() catch {};
-            const held = try gpa.alloc(A, N * (4 + targets) + 2);
-            defer {
-                for (held) |h| if (h.ctx != null) {
-                    _ = mlx.mlx_array_free(h);
-                };
-                gpa.free(held);
-            }
-            @memset(held, none);
-            var sp = spansOf(held, N, targets, 1, R, 0);
-            sp.offs = offs[0 .. N + 1];
-            sp.ncols = nc;
-            sp.prefetch = pf;
+            m.qmv_twin = if (arm > 1) twin else null;
             var arm_sc = Scope.init(gpa, m.s);
             defer arm_sc.deinit();
-            for (0..N) |k| hold(&sp.xs[k], try arm_sc.slice(stream, 0, offs[k], offs[k + 1]));
-            if (arm == 3) {
-                sp.whole = held[held.len - 2 ..];
-                hold(&sp.whole[0], stream);
-            }
-            m.dec_engram = arm > 0;
-            m.qmv_twin = if (arm > 1) twin else null;
-            var parts: [region_rows]A = undefined;
-            const t0 = monoUs();
-            var x: A = undefined;
-            if (try batchedEngram(&arm_sc, m, gpa, &sp, 1, parts[0..N])) |joined| {
-                try testing.expect(arm > 0 and ones >= 2);
-                // Every state one row: the write is the batch's stream as one array.
-                try testing.expectEqual(ones == N, joined.ctx != null);
-                x = if (joined.ctx != null) joined else try arm_sc.concat(parts[0..N], 0);
-            } else if (arm > 0) {
-                // One state is left to its own launch. The batched write of it alone is still that launch's words.
-                try testing.expectEqual(1, N);
-                x = try engramOnes(&arm_sc, m, &sp, pf, 0, &.{0}, parts[0..N]);
-                try testing.expect(x.ctx != null);
-            } else {
-                for (parts[0..N], 0..) |*p, k| p.* = try spanIn(&arm_sc, m, gpa, &sp, 1, k);
-                x = try arm_sc.concat(parts[0..N], 0);
-            }
-            try evalAll(&.{x});
+            const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, widths, arm > 0, arm == 3);
             if (rep > 0) {
-                times[arm][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+                times[arm][rep - 1] = got.ms;
                 continue;
             }
             if (arm == 0) {
-                want = arm_sc.out(x);
-                try testing.expect(!(try fixture.sameWords(stream, x)));
+                // Planted control: a state of two or more rows in a launch of its own takes MLX's multi-row kernel,
+                // whose words are not the one-row call's.
+                try testing.expectEqual(R == N, try fixture.sameWords(want, got.x));
             } else {
-                try testing.expect(try fixture.sameWords(want, x));
-                try testing.expect(try fixture.sameWords(want, try arm_sc.concat(parts[0..N], 0)));
+                try testing.expectEqual(R >= 2, got.joined);
+                try testing.expect(try fixture.sameWords(want, got.x));
             }
         };
         if (reps > 0) for (&times, arms) |*t, name| {
