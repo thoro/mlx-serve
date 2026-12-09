@@ -12020,15 +12020,17 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
         p.on = false;
     };
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
-    // A lone round's verify rows: its first as the draft starts, the drafted ones once read back (each rank its own).
+    // A lone round's verify rows: its first as the draft starts, the drafted ones once read back (each rank its own). A
+    // group asks for its first rows once the draft is on the GPU: the ask's host time then runs beside the draft.
     const lone = states.len == 1;
-    if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states, t1s);
+    if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try asyncEvalAll(&ev);
+    if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     try evalAll(&ev);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
@@ -12062,11 +12064,12 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     const block_was = m.ds_block;
     defer m.ds_block = block_was;
     if (!lone and m.ds_group_block != 0) m.ds_block = m.ds_group_block;
-    if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states[0..gens.len], t1s);
+    if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
     try asyncEvalAll(&.{g.ids});
+    if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
     try evalAll(&.{g.ids});
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
