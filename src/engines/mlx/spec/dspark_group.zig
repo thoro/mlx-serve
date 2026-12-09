@@ -172,6 +172,12 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const n = gens.len;
     const xfm = gens[0].xfm;
     const mdl = intree.dsv41(xfm).?;
+    mdl.host_timer.begin(n);
+    defer {
+        mdl.host_timer.mark(.end);
+        mdl.host_timer.finish(log.info);
+    }
+    errdefer mdl.host_timer.active = false;
     const gpa = allocs[0];
     var ctxs: [MAX_SLOTS]*ForwardCtx = undefined;
     for (gens, ctxs[0..n]) |g, *c| c.* = &g.ctx;
@@ -235,6 +241,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         staged[n_stage] = k;
         n_stage += 1;
     };
+    if (n_stage < 2) mdl.host_timer.active = false;
     var draft_ms: f32 = 0;
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
@@ -352,6 +359,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             gens[k].sampling.draw = sp.draw;
         }
     }
+    mdl.host_timer.mark(.verdict);
     const verify_ms = msOf(verify_watch.read());
     cost.sample(n, rows, verify_ms);
     if (bucketed) {
