@@ -5213,7 +5213,7 @@ fn registerBatch(set: *kc.Set) !void {
         .out = .bf16,
         .replaces = "rope_tail on each row alone at its position",
         .nan = quant_nan,
-        .served = &.{ .{ .rows = 2, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } },
+        .served = &.{ .{ .rows = 2, .n = 8, .k = HD }, .{ .rows = v41.dec_rows, .n = 8, .k = HD } },
     });
     try kit.add(set, KvRow, &kv_rows_l, .{ .rows = true }, .{
         .name = "dsv41 kv_rows (a position a row)",
@@ -5223,7 +5223,7 @@ fn registerBatch(set: *kc.Set) !void {
         .replaces = "kv_row on each row alone at its position",
         .nan = quant_nan,
         .known = nan_code,
-        .served = &.{ .{ .rows = 2, .n = 1, .k = HD }, .{ .rows = REGION, .n = 1, .k = HD } },
+        .served = &.{ .{ .rows = 2, .n = 1, .k = HD }, .{ .rows = v41.dec_rows, .n = 1, .k = HD } },
         .sums = squares,
     });
     try kit.add(set, AttnMerge, &merge_rows_l, .{ .rd = RD, .s = 8, .rows = true }, .{
@@ -5233,7 +5233,7 @@ fn registerBatch(set: *kc.Set) !void {
         .out = .bf16,
         .replaces = "attn_merge on each query alone at its position",
         .nan = .{ .stated = "classes as float64 gives them; outputs within the intervals of the online softmax's roundings" },
-        .served = &.{ .{ .rows = 2, .n = HEADS, .k = 512 }, .{ .rows = REGION, .n = HEADS, .k = 512 } },
+        .served = &.{ .{ .rows = 2, .n = HEADS, .k = 512 }, .{ .rows = v41.dec_rows, .n = HEADS, .k = 512 } },
     });
     // The twin's kernels at the rows each serves (`qmv_twin.served`), on Engram's wkv by its class: whole output
     // tiles, six 256-column steps.

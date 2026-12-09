@@ -297,7 +297,7 @@ const DecAttnUsers = struct {
 
     pub fn geometry(p: Params, s: kit.Shape) ?kit.metal.Geometry {
         // 1 to 7 picks would bind a state's pick table as a constant pointer (`usersPartials`).
-        if (s.rows > 2 * USERS or (s.k > 0 and s.k < 8)) return null;
+        if (s.rows > USERS * decode.max_rows or (s.k > 0 and s.k < 8)) return null;
         return DecAttn.geometry(p, s);
     }
 
@@ -463,7 +463,7 @@ pub fn register(set: *kc.Set) !void {
         .replaces = each,
         .nan = nan,
         .nax = true,
-        .served = &.{ .{ .rows = 2, .n = 16, .k = 512 }, .{ .rows = 16, .n = 32, .k = 512 }, .{ .rows = 5, .n = 16, .k = 100 } },
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 512 }, .{ .rows = 16, .n = 32, .k = 512 }, .{ .rows = 32, .n = 32, .k = 512 }, .{ .rows = 5, .n = 16, .k = 100 } },
     });
     try kit.add(set, DecAttnUsers, &users_decl, .{ .s = 4 }, .{
         .name = "dsv41 dec attn users S=4, window only (a batch of states)",
@@ -473,7 +473,7 @@ pub fn register(set: *kc.Set) !void {
         .replaces = each,
         .nan = nan,
         .nax = true,
-        .served = &.{ .{ .rows = 2, .n = 16, .k = 0 }, .{ .rows = 16, .n = 16, .k = 0 } },
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 0 }, .{ .rows = 16, .n = 16, .k = 0 }, .{ .rows = 32, .n = 16, .k = 0 } },
     });
 }
 
@@ -748,7 +748,7 @@ test "dsv41 dec attn: rows 1, 2, 4, 6 on the fixture equal today's split and mer
     }
 }
 
-test "dsv41 dec attn: 1, 2, 5 and 16 states in launches of states get the heads of a launch a state, bit for bit" {
+test "dsv41 dec attn: 1, 2, 5 and 16 states, and 16 verify states of 2 to 4 rows, in launches of states get the heads of a launch a state, bit for bit" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -788,27 +788,41 @@ test "dsv41 dec attn: 1, 2, 5 and 16 states in launches of states get the heads 
     var periods_v: [32]f32 = undefined;
     for (&periods_v, 0..) |*p, i| p.* = std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(i)) / 32.0);
     const periods = try sc.keep(mlx.mlx_array_new_data(&periods_v, &[_]c_int{32}, 1, .float32));
-    for ([_]usize{ 1, 2, 5, 16 }) |n| {
-        var users: [16]User = undefined;
-        var qs: [16]A = undefined;
-        for (rigs[0..n], users[0..n], qs[0..n]) |r, *u, *q| {
-            u.* = .{ .win = r.win(), .comp = r.comps[0], .topk = r.picks[0], .p0 = r.p0, .rows = r.rows };
-            q.* = r.q;
+    const Check = struct {
+        fn usersOwn(c: *Scope, md: *const dsv41.Dsv41Model, b: *const dsv41.DecBatch, l: *const dsv41.Layer, rs: []const *Rig, per: A) !void {
+            var users: [16]User = undefined;
+            var qs: [16]A = undefined;
+            for (rs, users[0..rs.len], qs[0..rs.len]) |r, *u, *q| {
+                u.* = .{ .win = r.win(), .comp = r.comps[0], .topk = r.picks[0], .p0 = r.p0, .rows = r.rows };
+                q.* = r.q;
+            }
+            const all = if (rs.len == 1) qs[0] else try c.concat(qs[0..rs.len], 0);
+            const got = try dsv41.hostF32((try dsv41.attnUsers(c, md, b, l, all, users[0..rs.len], SCALE, per)) orelse return error.Declined);
+            defer testing.allocator.free(got);
+            var at: usize = 0;
+            for (rs, 0..) |r, i| {
+                const want = try dsv41.hostF32(try dsv41.attnDecode(c, md, l, r.q, r.win(), r.comps[0], r.picks[0], r.p0, SCALE, per));
+                defer testing.allocator.free(want);
+                testing.expectEqualSlices(f32, want, got[at..][0..want.len]) catch |e| {
+                    std.debug.print("[dec] attn users: state {d} of {d} ({d} rows) differs from its own launch\n", .{ i, rs.len, r.rows });
+                    return e;
+                };
+                at += want.len;
+            }
+            try testing.expectEqual(got.len, at);
         }
-        const all = if (n == 1) qs[0] else try sc.concat(qs[0..n], 0);
-        const got = try dsv41.hostF32((try dsv41.attnUsers(&sc, &m, &batch, &ly, all, users[0..n], SCALE, periods)) orelse return error.Declined);
-        defer gpa.free(got);
-        var at: usize = 0;
-        for (rigs[0..n], 0..) |r, i| {
-            const want = try dsv41.hostF32(try dsv41.attnDecode(&sc, &m, &ly, r.q, r.win(), r.comps[0], r.picks[0], r.p0, SCALE, periods));
-            defer gpa.free(want);
-            testing.expectEqualSlices(f32, want, got[at..][0..want.len]) catch |e| {
-                std.debug.print("[dec] attn users: state {d} of {d} differs from its own launch\n", .{ i, n });
-                return e;
-            };
-            at += want.len;
+    };
+    for ([_]usize{ 1, 2, 5, 16 }) |n| try Check.usersOwn(&sc, &m, &batch, &ly, rigs[0..n], periods);
+    // A wide verify: every state 2, 3 or 4 rows (32, 48, 64 in all), then 1 to 4 rows a state.
+    for ([_]usize{ 2, 3, 4, 0 }) |rows| {
+        var verify: [16]*Rig = undefined;
+        var vmade: usize = 0;
+        defer for (verify[0..vmade]) |r| r.deinit();
+        for (shapes, 0..) |sh, i| {
+            verify[i] = try Rig.init(&sc, if (rows > 0) rows else 1 + i % 4, sh.nc, sh.k, 1, 1, sh.p0, 400 + 10 * i + rows);
+            vmade += 1;
         }
-        try testing.expectEqual(got.len, at);
+        try Check.usersOwn(&sc, &m, &batch, &ly, &verify, periods);
     }
 }
 
@@ -846,7 +860,7 @@ test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
     // The batch of states' launch through `usersPartials`.
     const users_kern = try buildUsers();
     defer _ = mlx.mlx_fast_metal_kernel_free(users_kern);
-    inline for (.{ .{ 8, 5, 16, 512 }, .{ 4, 16, 16, 0 } }) |c| {
+    inline for (.{ .{ 8, 5, 16, 512 }, .{ 4, 16, 16, 0 }, .{ 8, 32, 16, 512 } }) |c| {
         const cs = try a.create(kit.Case(DecAttnUsers));
         defer {
             cs.deinit();

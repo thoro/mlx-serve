@@ -1970,6 +1970,10 @@ pub fn patched(comptime text: [:0]const u8, comptime old: []const u8, comptime n
 /// The ints a row of `DecBatch`'s `meta` holds (`dec_attn_users.metal`): the row's position first.
 pub const dec_batch_meta: usize = 8;
 
+/// The most rows a batched decode call runs on `Dsv41Model.dec_batch` and `dec_engram`: `region_rows` states, each a
+/// verify of up to three drafts. A wider call takes each state's own launches.
+pub const dec_rows = 4 * region_rows;
+
 /// `ROPE_TAIL_SOURCE` with a position a row (`off` `[L]` int32), where it ropes consecutive rows from one.
 pub const ROPE_ROWS_SOURCE = patched(ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
 /// `KV_ROW_SOURCE` with a position a row.
@@ -10869,8 +10873,8 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
     try dlap(m, .q_rows, &q);
-    // `dec_batch`'s launches take a decode batch's rows, `region_rows` at most; a wider verify attends state by state.
-    const batch = if (sp.L <= region_rows) if (m.dec_batch) |*b| b else null else null;
+    // `dec_batch`'s launches take a decode batch's rows, `dec_rows` at most; a wider verify attends state by state.
+    const batch = if (sp.L <= dec_rows) if (m.dec_batch) |*b| b else null else null;
     const all_heads = if (batch) |b| try batchedHeads(&sc, m, gpa, b, states, sp, li, a[3], q) else blk: {
         const heads = try gpa.alloc(A, N);
         defer gpa.free(heads);
@@ -10920,7 +10924,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
 fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, h: A, q: [3]A) !A {
     const ly = &m.layers[li];
     const N = states.len;
-    var pos_v: [region_rows]i32 = undefined;
+    var pos_v: [dec_rows]i32 = undefined;
     for (states, 0..) |st, k| {
         const lo, const hi = sp.bounds(k);
         for (pos_v[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
