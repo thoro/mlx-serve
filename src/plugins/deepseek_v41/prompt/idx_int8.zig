@@ -127,6 +127,19 @@ pub fn blockOrder(coded: []const bool, order: []u8) void {
     }
 }
 
+// ── Vectors for the kernels' contract (idx_int8_contract.zig) ──────────────────────────────────────────────
+
+/// A vector the coder takes: every channel a nonzero whole number of 2^`e`, at most 100 of them. With `refuse` one
+/// channel is 1000 units, past what a code holds. Every value is exact in bf16.
+pub fn drawVector(rnd: std.Random, v: []f64, e: i32, refuse: bool) void {
+    const unit = std.math.ldexp(@as(f64, 1), e);
+    for (v) |*x| {
+        const n: f64 = @floatFromInt(rnd.intRangeAtMost(i32, 1, 100));
+        x.* = (if (rnd.boolean()) n else -n) * unit;
+    }
+    if (refuse) v[rnd.uintLessThan(usize, v.len)] = 1000 * unit;
+}
+
 // ── FP4 values, as kernels/rope_tail.metal (QK == 2) and kernels/fp8_header.metal make them ────────────────
 
 /// The least power of two at or above `a`.
@@ -634,6 +647,27 @@ test "dsv41 idx int8 proof: the same dots give the same score word through relu,
     const d: [heads]f32 = @splat(-3);
     const w: [heads]f32 = @splat(-0.25);
     try testing.expectEqual(@as(u32, 0x8000_0000), bits(scoreWide(&d, &w, true)));
+}
+
+test "dsv41 idx int8 proof: the contract's drawn vectors are taken, and refused where asked" {
+    var prng = std.Random.DefaultPrng.init(0xc0de);
+    const rnd = prng.random();
+    for (0..2000) |n| {
+        var wide: [channels]f64 = undefined;
+        const e = rnd.intRangeAtMost(i32, -exp_max, exp_max);
+        const refuse = n % 3 == 0;
+        drawVector(rnd, &wide, e, refuse);
+        var v: [channels]f32 = undefined;
+        for (&v, wide) |*d, x| {
+            d.* = @floatCast(x);
+            // Exact in bf16: the low 16 bits of the f32 are zero.
+            try testing.expectEqual(@as(u32, 0), bits(d.*) & 0xffff);
+        }
+        const c = encode(&v);
+        try testing.expectEqual(!refuse, c.taken());
+        if (refuse) try testing.expectEqual(Why.range, c.why);
+        if (!refuse) for (c.c, v) |code, x| try testing.expectEqual(x, @as(f32, @floatFromInt(code)) * pow2(c.e));
+    }
 }
 
 test "dsv41 idx int8 proof: the scorer's row order takes every row once, a block's refused rows first" {

@@ -73,6 +73,7 @@ const ggemm = @import("prompt/gate_gemm.zig");
 /// the indexer span groups (idx_group.zig): a wide index layer's spans evaluated a group at a time past
 /// the bound, and the rows of a span each tensor rank scores.
 const igroup = @import("prompt/idx_group.zig");
+const idx8 = @import("prompt/idx_int8.zig");
 /// digest.zig: hashes of what a prompt chunk leaves behind, to find where two runs of one prompt part.
 const dgst = @import("prompt/digest.zig");
 /// the fused Markov chain (markov.zig): the draft's chain in B + 1 launches.
@@ -594,6 +595,12 @@ pub const Dsv41Model = struct {
     idx_nax_wide_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
     idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// The wide NAX scorer with coded rows and key tiles on the int8 matrix unit (`IDX_NAX_WIDE_I8_SOURCE`) and the
+    /// coders (`IDX_I8_CODE_SOURCE`): a load on the pair's line (`Line.pair`, `InitOpts.pair_line`), null elsewhere.
+    /// The same score words.
+    idx_nax_wide_i8_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    idx_i8_code_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    idx_i8_code_q_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -752,6 +759,8 @@ pub const Dsv41Model = struct {
     ds_prof_comp_sync_ns: u64 = 0,
     /// The prompt chunk whose encoder layers `DSV41_PREFILL_PROFILE` is timing (`profLap`); null otherwise.
     prof: ?*PrefillProf = null,
+    /// The profiled chunk whose index keys and queries `DSV41_IDX8_STATS` is counting; null otherwise.
+    idx8_stats: ?*Idx8Stats = null,
     /// The last draft's time, host sync included (`DsparkProfile`).
     ds_draft_ns: u64 = 0,
     /// A lone DSpark round's waits cut (`SoloWait`), and its counts.
@@ -830,6 +839,9 @@ pub const Dsv41Model = struct {
         if (self.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
         if (self.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
@@ -1981,6 +1993,17 @@ pub const IDX_NAX_WIDE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_n
 /// zero threadgroup memory, scoring only each query's `blocks` (`KB * BS` keys) via `matmul2d(16, 32, 32)`.
 pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_gather.metal");
 
+/// `IDX_NAX_WIDE_SOURCE` taking a query row and a 32-key tile on the int8 matrix unit when every head of the row and
+/// every key of the tile is coded (prompt/idx_int8.zig), on the bf16 unit otherwise: the same score words. Its rows
+/// are taken in an order it makes itself, refused rows first within every 144.
+pub const IDX_NAX_WIDE_I8_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_i8.metal");
+
+/// A simdgroup a 128-channel vector: its int8 codes and unit exponent as `idx8.encode` makes them, -128 where refused.
+pub const IDX_I8_CODE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_i8_code.metal");
+/// `IDX_I8_CODE_SOURCE` that also writes the vectors as bf16: a launch's query rows, coded where the wide scorer
+/// casts them.
+pub const IDX_I8_CODE_Q_SOURCE = IDX_I8_CODE_SOURCE ++ kernelSource("plugins/deepseek_v41/kernels/idx_i8_code_xb.metal");
+
 /// Router logits `[L, E]` in f32 from bf16 rows: one simdgroup an expert,
 /// 8 inputs a lane per step.
 pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
@@ -2174,6 +2197,8 @@ pub fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []cons
 
 pub const IDX_INS = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
 pub const IDX_GATHER_INS = IDX_INS ++ [_][*:0]const u8{"blocks"};
+/// `after` is not read: the scores of the launch before, which make this launch wait for that one (`Shared.idx_chain`).
+pub const IDX_I8_INS = IDX_INS ++ [_][*:0]const u8{ "q8", "qe", "k8", "ke", "after" };
 
 pub fn buildIdxScoreKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_scores", &IDX_INS, &.{"scores"}, IDX_SCORE_SOURCE, "");
@@ -2189,6 +2214,18 @@ pub fn buildIdxNaxWideKernel() !mlx.mlx_fast_metal_kernel {
 
 pub fn buildIdxNaxWideGatherKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_gather", &IDX_GATHER_INS, &.{"scores"}, IDX_NAX_WIDE_GATHER_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxNaxWideI8Kernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxI8CodeKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_i8_code", &.{"x"}, &.{ "codes", "exps" }, IDX_I8_CODE_SOURCE, "");
+}
+
+pub fn buildIdxI8CodeQKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_i8_code_q", &.{"x"}, &.{ "codes", "exps", "xb" }, IDX_I8_CODE_Q_SOURCE, "");
 }
 
 pub const ATTN_INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "sink", "meta", "scal" };
@@ -2529,6 +2566,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
         if (m.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
@@ -2553,6 +2593,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
+        if (opts.pair_line) {
+            m.idx_nax_wide_i8_kernel = try buildIdxNaxWideI8Kernel();
+            m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
+            m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
+        }
     }
     if (worker) {
         m.embed = .{ .w = none };
@@ -2697,6 +2742,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
+    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded\n", .{});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
@@ -3218,6 +3264,8 @@ pub const LState = struct {
     /// Ratio > 1 compressors: the open group's kv and gate rows, f32.
     pend_kv: A = none,
     pend_gate: A = none,
+    /// An index layer's int8 scoring from one prompt chunk to the next (`idxPlan`); never part of a snapshot.
+    idx8: IdxShare = .{},
 
     fn deinit(self: *LState) void {
         self.win.deinit();
@@ -3225,6 +3273,42 @@ pub const LState = struct {
         if (self.idx_k) |*r| r.deinit();
         if (self.pend_kv.ctx != null) _ = mlx.mlx_array_free(self.pend_kv);
         if (self.pend_gate.ctx != null) _ = mlx.mlx_array_free(self.pend_gate);
+        self.idx8.deinit();
+    }
+};
+
+/// What the int8 index scorer met in a layer's prompt chunks. A chunk keeps the exponents of its keys and of one
+/// launch in eight's query rows; the next chunk counts the coded rows and tiles in them on the host and picks its
+/// scorer (`idx8.worth`). The launches that read them evaluate them, so the tally adds no step to a launch, and the
+/// choice moves no word: both scorers give the same scores.
+pub const IdxShare = struct {
+    /// The kept launches' query exponents `[L, 32]` int8.
+    qe: [32]A = @splat(none),
+    n_qe: usize = 0,
+    /// The layer's key exponents and the keys they cover.
+    ke: A = none,
+    keys: usize = 0,
+    /// Where the chunk that kept them ended: only the chunk that starts there reads them.
+    end: usize = 0,
+    /// The chunk being scored (its first position) and whether its launches take the int8 scorer.
+    chunk: ?usize = null,
+    use8: bool = false,
+
+    fn deinit(self: *IdxShare) void {
+        for (&self.qe) |*e| holdOwned(e, none);
+        holdOwned(&self.ke, none);
+        self.n_qe = 0;
+    }
+
+    /// `[rows, rows coded, tiles, tiles coded]` of what was kept.
+    fn counts(self: *const IdxShare) ![4]u64 {
+        var c: [4]u64 = .{ 0, 0, self.keys / 32, try codedGroups(self.ke, self.keys / 32) };
+        for (self.qe[0..self.n_qe]) |e| {
+            const rows = mlx.mlx_array_size(e) / 32;
+            c[0] += rows;
+            c[1] += try codedGroups(e, rows);
+        }
+        return c;
     }
 };
 
@@ -3986,6 +4070,12 @@ pub const Shared = struct {
     comp16: A = none,
     /// Sequence-parallel head weights for this span, projected before gathering.
     idx_weights: A = none,
+    /// `wideLayer`'s int8 scoring of the layer's spans in this chunk (`idxPlan`); null: none.
+    idx8: ?*IdxPlan = null,
+    /// An index group's chain (`idxSplitGroup`): the scores of the group's launch before this one (none at its first),
+    /// and this launch's once made. A chained scorer waits for the one before, so a group's launches run one after
+    /// another. Null: the launch stands alone.
+    idx_chain: ?*A = null,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -4446,8 +4536,15 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
 /// a wide block takes the release wide NAX scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresCoded(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio);
+}
+
+/// `indexScores` given the keys' int8 codes (`indexCodes`; null: none) and, where the caller made them, the queries'
+/// (`queryCodes`), and the scores `after` which the launch is to run (null: no order).
+/// The wide NAX scorer then runs its coded rows and key tiles on the int8 matrix unit: the same words.
+pub fn indexScoresCoded(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     if (useIndexNaxWide(m, sc.s, q, keys))
-        return indexScoresWideNax(sc, m, q, keys, weights, wscale, p0, ratio);
+        return indexScoresWide(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio);
     if (useIndexNax(m, sc.s, q, keys))
         return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
@@ -4473,6 +4570,13 @@ pub fn idxNaxWideGeom(L: usize, nb: usize) struct { it: usize, gx: usize, gy: us
 }
 
 pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWide(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio);
+}
+
+/// The wide NAX scorer; with the keys' codes `kc` and the int8 kernel built, `IDX_NAX_WIDE_I8_SOURCE` over them and
+/// the queries' codes (`qc`, made here when null). The int8 scorer binds `after`, another launch's scores, without
+/// reading it: MLX then runs it after that launch, where two int8 launches side by side slow each other.
+pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     const geom = idxNaxWideGeom(L, nb);
@@ -4482,15 +4586,147 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const q_in = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
-    const inputs = [_]A{ q_in, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)) };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    var q_in = q;
+    var inputs = [_]A{ none, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)), none, none, none, none, none };
+    var n_in: usize = IDX_INS.len;
+    var kernel = m.idx_nax_wide_kernel.?;
+    if (kc) |k| if (m.idx_nax_wide_i8_kernel) |k8| {
+        // The codes are of the bf16 rows the kernel's other arm reads: the query coder makes both, in the cast's place.
+        const qk = qc orelse try queryCodes(sc, m, q);
+        if (qk.x.ctx != null) q_in = qk.x;
+        // A group's first launch waits for nothing: eight f32 stand in, so the kernel is the same one.
+        const head: [8]f32 = @splat(0);
+        inputs[n_in..][0..5].* = .{ qk.c, qk.e, k.c, k.e, after orelse try sc.keep(mlx.mlx_array_new_data(&head, &[_]c_int{8}, 1, .float32)) };
+        n_in = IDX_I8_INS.len;
+        kernel = k8;
+    };
+    inputs[0] = if (mlx.mlx_array_dtype(q_in) == .bfloat16) q_in else try sc.astype(q_in, .bfloat16);
+    const iv = mlx.mlx_vector_array_new_data(&inputs, n_in);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// Int8 codes of 128-channel vectors (`c`, shaped like the vectors) and each vector's unit exponent (`e`), -128 where
+/// the integer route leaves the vector to the bf16 scorer (prompt/idx_int8.zig `encode`). `n`: the leading vectors
+/// the codes stand for. `x`: the vectors as bf16, where `queryCodes` made them.
+pub const IdxCodes = struct { c: A, e: A, n: usize, x: A = none };
+
+/// `x`'s vectors coded on the GPU (`IDX_I8_CODE_SOURCE`); `x` is `[.., 128]`.
+pub fn indexCodes(sc: *Scope, m: *const Dsv41Model, x: A) !IdxCodes {
+    return codeVectors(sc, m.idx_i8_code_kernel.?, x, false);
+}
+
+/// A launch's query rows `q` `[L, 32, 128]` coded, with the rows as bf16 (`IDX_I8_CODE_Q_SOURCE`): one kernel where the
+/// wide scorer casts them, so the int8 scorer's launch has no step the wide scorer's lacks.
+pub fn queryCodes(sc: *Scope, m: *const Dsv41Model, q: A) !IdxCodes {
+    return codeVectors(sc, m.idx_i8_code_q_kernel.?, q, true);
+}
+
+fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool) !IdxCodes {
+    const sh = mlx.getShape(x);
+    const n = mlx.mlx_array_size(x) / idx8.channels;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len - 1, .int8));
+    if (cast) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(n * 32, 256)), 1, 1));
+    inline for (.{ .{ "NZ", idx8.min_nonzero }, .{ "SPAN", idx8.span_max }, .{ "EMAX", idx8.exp_max } }) |kv| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    }
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
+    var c = mlx.mlx_array_new();
+    const codes = try sc.res(mlx.mlx_vector_array_get(&c, ov, 0), &c);
+    var e = mlx.mlx_array_new();
+    var codes_of: IdxCodes = .{ .c = codes, .e = try sc.res(mlx.mlx_vector_array_get(&e, ov, 1), &e), .n = n };
+    if (cast) {
+        var xb = mlx.mlx_array_new();
+        codes_of.x = try sc.res(mlx.mlx_vector_array_get(&xb, ov, 2), &xb);
+    }
+    return codes_of;
+}
+
+/// The codes of the index keys layer `li` reads, made once for a chunk's spans; null with the int8 scorer off. The
+/// whole key buffer is coded, rows past the used ones too, so a prompt's chunks ask the pool for one size.
+fn keyCodes(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize) !?IdxCodes {
+    if (m.idx_nax_wide_i8_kernel == null or !mlx.streamIsGpu(sc.s)) return null;
+    const rows = &st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?;
+    if (rows.used == 0 or rows.width != idx8.channels or rows.dtype != .bfloat16) return null;
+    var codes = try indexCodes(sc, m, rows.buf);
+    codes.n = rows.used;
+    return codes;
+}
+
+/// How many of the leading `groups` groups of 32 vectors (a query row's heads, a key tile) have every exponent coded,
+/// read on the host from exponents their own launch evaluated.
+fn codedGroups(exps: A, groups: usize) !u64 {
+    try mlx.check(mlx.mlx_array_eval(exps));
+    if (groups * 32 > mlx.mlx_array_size(exps)) return error.NoData;
+    const e = (mlx.mlx_array_data_uint8(exps) orelse return error.NoData)[0 .. groups * 32];
+    const refused: u8 = @bitCast(idx8.refused);
+    var coded: u64 = 0;
+    var g: usize = 0;
+    while (g < e.len) : (g += 32) coded += @intFromBool(std.mem.indexOfScalar(u8, e[g..][0..32], refused) == null);
+    return coded;
+}
+
+/// Every `idx_tally_every`-th launch of a wide layer's spans keeps its query exponents for the next chunk's choice.
+const idx_tally_every = 8;
+
+/// A wide encoder index layer's int8 scoring for one call over a chunk's spans: the keys' codes, the layer's share
+/// (the chunk's choice and tally), and the launches made so far.
+const IdxPlan = struct {
+    keys: IdxCodes,
+    share: *IdxShare,
+    launches: usize = 0,
+
+    /// A launch's query exponents are kept for the next chunk's count, while there is room.
+    fn tally(plan: *IdxPlan, qc: IdxCodes) void {
+        const share = plan.share;
+        if (share.n_qe == share.qe.len) return;
+        hold(&share.qe[share.n_qe], qc.e);
+        share.n_qe += 1;
+    }
+
+    /// The chunk's key exponents are kept beside its launches': the chunk that starts at `end` reads them.
+    fn finish(plan: *IdxPlan, end: usize) void {
+        hold(&plan.share.ke, plan.keys.e);
+        plan.share.keys = plan.keys.n;
+        plan.share.end = end;
+    }
+};
+
+/// The plan for layer `li` over `sp`, or null: the int8 scorer is off, or the layer does not score every key (a
+/// replay, the candidate source and the layers after it). A chunk decides once, at its first call: its halves share
+/// the choice, and it reads only counts an earlier chunk's evaluation made.
+fn idxPlan(sc: *Scope, m: *const Dsv41Model, st: *State, li: usize, sp: *const Spans) !?IdxPlan {
+    const src = m.cfg.dsv41_candidate_source;
+    if (m.idx_nax_wide_i8_kernel == null or sp.floor != null or m.layers[li].idx == null or m.ratio(li) == 0) return null;
+    if (src >= 0 and li >= @as(usize, @intCast(src))) return null;
+    const keys = (try keyCodes(sc, m, st, li)) orelse return null;
+    const share = &st.layers[li].idx8;
+    if (share.chunk == null or share.chunk.? != st.n) {
+        var use8 = false;
+        // The last chunk's rows counted and coded, tiles and coded; zeros where no chunk ended here.
+        var c: [4]u64 = @splat(0);
+        if (share.ke.ctx != null and share.end == st.n) {
+            c = try share.counts();
+            use8 = idx8.worth(c[0], c[1], c[2], c[3]);
+        }
+        share.deinit();
+        share.* = .{ .chunk = st.n, .use8 = use8 };
+        if (env.one(.PREFILL_TRACE)) log.info("[dsv41] index layer {d} at {d}: {s} scorer, last chunk {d} of {d} rows and {d} of {d} tiles coded\n", .{ li, st.n, if (use8) "int8" else "wide", c[1], c[0], c[3], c[2] });
+    }
+    return .{ .keys = keys, .share = share };
 }
 
 /// Dispatch geometry for `IDX_NAX_WIDE_GATHER_SOURCE` (`8` rows/TG, `KN = 32` candidate keys/tile).
@@ -5234,8 +5470,25 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
     }
 
     // A query sees the groups that end at or before it.
-    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, width]
+    var kc: ?IdxCodes = null;
+    var qc: ?IdxCodes = null;
+    var q_in = q;
+    // Codes made before a later append do not cover its keys.
+    if (sh.idx8) |plan| if (plan.keys.n >= width and useIndexNaxWide(m, sc.s, q, keys)) {
+        const counted = plan.launches % idx_tally_every == 0;
+        plan.launches += 1;
+        if (plan.share.use8 or counted) {
+            qc = try queryCodes(sc, m, q);
+            q_in = qc.?.x;
+        }
+        if (counted) plan.tally(qc.?);
+        if (plan.share.use8) kc = .{ .c = try sc.slice(plan.keys.c, 0, 0, width), .e = try sc.slice(plan.keys.e, 0, 0, width), .n = width };
+    };
+    const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
+    var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
+    if (sh.idx_chain) |last| last.* = scores;
     try profScores(m, L, nb, scores);
+    if (m.idx8_stats) |stats| try Idx8Stats.add(&stats.heads[li], q, sc.s);
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
         // Every block is kept; the ones it would mask are all -inf in the later sources too (same ratio).
         sh.cand = none;
@@ -5321,7 +5574,7 @@ fn idxWidth(m: *const Dsv41Model, st: *const State, li: usize, nb: usize) usize 
 /// Project the span at its original width, then score this rank's rows so the query GEMM keeps its K reduction.
 /// One gather restores every span's picks in row order. Candidate blocks stay local for the same rows at later layers.
 /// Returns this rank's picks before the gather (caller frees; none where no span is scored in parts).
-fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, k0: usize, k1: usize, h: A, qr: A, weights: A, done: []bool) !A {
+fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, k0: usize, k1: usize, h: A, qr: A, weights: A, plan: ?*IdxPlan, done: []bool) !A {
     const t = m.tp.?;
     const iw = &m.layers[li].idx.?;
     const r = m.ratio(li);
@@ -5333,6 +5586,8 @@ fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     defer gpa.free(parts);
     var n: usize = 0;
     var total: usize = 0;
+    // The scores of the group's last launch, kept in `sc` (`Shared.idx_chain`).
+    var chain: A = none;
     for (k0..k1, parts) |j, *part| {
         const lo, const hi = sp.bounds(j);
         const nb = (sp.p0 + hi) / r;
@@ -5343,7 +5598,7 @@ fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         const b = a + part.*;
         const q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, lo, hi), p0);
         const w = if (weights.ctx != null) try sc.slice(weights, 0, lo, hi) else try rowLinear(&sc, &iw.weights_proj, try sc.slice(h, 0, lo, hi));
-        var sh: Shared = .{ .cand = sp.cands[j] };
+        var sh: Shared = .{ .cand = sp.cands[j], .idx8 = plan, .idx_chain = &chain };
         mine[n] = try indexerRows(&sc, m, st, li, try sc.slice(w, 0, a, b), try sc.slice(q, 0, a, b), p0 + a, nb, idxWidth(m, st, li, nb), &sh);
         hold(&sp.cands[j], sh.cand);
         n += 1;
@@ -7996,6 +8251,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     }
     const p0 = st.n;
     var prof: ?PrefillProf = if (given == .host and L > region_rows and want != .replay and env.on(.DSV41_PREFILL_PROFILE)) .{ .gpa = gpa, .t_chunk = monoUs() } else null;
+    var idx8_stats: ?Idx8Stats = if (prof != null and env.on(.DSV41_IDX8_STATS)) try Idx8Stats.init(gpa, m.n_layers) else null;
+    defer if (idx8_stats) |*stats| stats.deinit();
     // digest.zig: the chunk's lines, logged at its exit.
     const digest = given == .host and L > region_rows and env.on(.DSV41_DIGEST);
     var dg: std.ArrayList(dgst.Entry) = .empty;
@@ -8178,8 +8435,11 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     {
         m.prof = if (prof) |*p| p else null;
         defer m.prof = null;
+        m.idx8_stats = if (idx8_stats) |*stats| stats else null;
+        defer m.idx8_stats = null;
         try runLayers(m, gpa, st, &sp, held, from, enc_hi);
     }
+    if (idx8_stats) |*stats| stats.print(if (m.tp) |t| t.rank else 0, p0);
     if (prof) |*p| try p.lapState(.encoder, st, held);
     if (enc_hi < m.n_layers) if (prefetch) |pf| chunkWaitLog(m, pf, p0, L);
     if (want == .encode) {
@@ -8345,6 +8605,59 @@ const PrefillProf = struct {
         }
         other += p.us.get(.encoder);
         log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d} idx_cells={d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait, p.idx_cells });
+    }
+};
+
+/// `DSV41_IDX8_STATS`: for each index layer of a profiled prompt chunk, how many of the chunk's new keys and of its
+/// queries' heads the int8 scorer takes (prompt/idx_int8.zig), counted on the host from arrays the profile waited for.
+const Idx8Stats = struct {
+    gpa: std.mem.Allocator,
+    keys: []idx8.Stats,
+    heads: []idx8.Stats,
+
+    fn init(gpa: std.mem.Allocator, n_layers: usize) !Idx8Stats {
+        const keys = try gpa.alloc(idx8.Stats, n_layers);
+        errdefer gpa.free(keys);
+        const heads = try gpa.alloc(idx8.Stats, n_layers);
+        @memset(keys, .{});
+        @memset(heads, .{});
+        return .{ .gpa = gpa, .keys = keys, .heads = heads };
+    }
+
+    fn deinit(d: *Idx8Stats) void {
+        d.gpa.free(d.keys);
+        d.gpa.free(d.heads);
+    }
+
+    /// `x`'s 128-channel vectors counted into `into`, in groups of 32: a query row's heads, a key tile.
+    fn add(into: *idx8.Stats, x: A, s: S) !void {
+        var c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, c, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        const p = mlx.mlx_array_data_float32(f) orelse return error.NoData;
+        into.add(p[0..mlx.mlx_array_size(f)], 32);
+    }
+
+    /// Owner layer `li`'s keys from `first` on (the chunk's own), from the tile `first` lies in.
+    fn addKeys(d: *Idx8Stats, sc: *Scope, st: *const State, li: usize, first: usize) !void {
+        const rows = &st.layers[li].idx_k.?;
+        const lo = @min(rows.used, first) / 32 * 32;
+        if (lo == rows.used or rows.width != idx8.channels) return;
+        try add(&d.keys[li], try sc.slice(try sc.keep(try rows.view(rows.used, sc.s)), 0, lo, rows.used), sc.s);
+    }
+
+    /// One line a layer for its keys and one for its queries' heads; `groups` are key tiles and query rows.
+    fn print(d: *const Idx8Stats, rank: usize, p0: usize) void {
+        for (d.keys, d.heads, 0..) |*k, *h, li| for ([_]*const idx8.Stats{ k, h }, [_][]const u8{ "keys", "heads" }) |st, what| {
+            if (st.vectors == 0) continue;
+            var mean: [st.block_exp.len]f64 = undefined;
+            for (&mean, st.block_exp, st.block_n) |*x, sum, n| x.* = if (n == 0) 0 else @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(n));
+            log.info("[dsv41-idx8] rank={d} pos={d} layer={d} {s} n={d} taken={d} groups={d} groups_taken={d} share={d:.5} group_share={d:.5} refused not_finite={d} sparse={d} range={d} exponent={d} spread={any} block_exp={any}\n", .{ rank, p0, li, what, st.vectors, st.why[0], st.groups, st.groups_taken, st.takenShare(), st.groupShare(), st.why[1], st.why[2], st.why[3], st.why[4], st.spread, mean });
+        };
     }
 };
 
@@ -9360,6 +9673,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         break :blk try seqSpanProjection(sc, m, li, sp, seq.?, pa.h, .index_weights);
     } else none;
     if (m.prof) |p| try p.lapState(.compress, st, &.{});
+    if (m.idx8_stats) |stats| if (m.isOwner(li)) try stats.addKeys(sc, st, li, sp.p0 / ly.ratio);
+    // The layer's int8 scoring, where its spans are scored in split groups, whose launches wait for one another: its
+    // keys coded once for all its spans, and the scorer its last chunk's counts chose.
+    var idx_plan = if (ig_parts) try idxPlan(sc, m, st, li, sp) else null;
+    const plan: ?*IdxPlan = if (idx_plan) |*p| p else null;
     // The f16 core's picks come from one cast of the layer's compressed rows: every span reads a prefix of the buffer
     // finished above (lazy, so unread where every span takes the gather). Sound only while no span compresses in the
     // loop below (`compressed` skips it: `sh.compressed`, a replay's `floor`, no `ly.comp`).
@@ -9388,7 +9706,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         if (ig_parts and k == ig_start) {
             // The group's picks and their gather are the indexer's stage, as a span's own indexer is (`compressed`).
             // Hidden, a later group's picks went out while the group before it was built.
-            if (!hide or k == 0) holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, k, @min(n_spans, k + ig_g), attn_h, pj.qr, idx_weights, ig_split));
+            if (!hide or k == 0) holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, k, @min(n_spans, k + ig_g), attn_h, pj.qr, idx_weights, plan, ig_split));
             if (hide) {
                 if (k == 0) if (under) |u| try u.run();
                 const next = k + ig_g;
@@ -9399,7 +9717,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                     if (ig_local.ctx != null) try spent.append(gpa, ig_local);
                     for (sp.cands[k..next]) |c| if (c.ctx != null) try spent.append(gpa, c);
                     try evalAll(spent.items);
-                    holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, next, @min(n_spans, next + ig_g), attn_h, pj.qr, idx_weights, ig_split));
+                    holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, next, @min(n_spans, next + ig_g), attn_h, pj.qr, idx_weights, plan, ig_split));
                 }
             }
         }
@@ -9475,6 +9793,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             }
         }
     }
+    if (plan) |p| p.finish(sp.p0 + sp.L);
     // The split's pieces hold these rows summed already: nothing joins them here.
     const y = if (pieces != null) none else try abl.ablate(sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(sc, try sc.concat(heads[0..n_heads], 0)));
     try profLap(m, .wo_b, &.{y});
@@ -10784,6 +11103,8 @@ fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LS
     try ev.append(gpa, ls.win.buf);
     if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
     if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    // A chunk on the wide scorer has no launch that reads its key exponents, so they are made here.
+    if (ls.idx8.ke.ctx != null) try ev.append(gpa, ls.idx8.ke);
     if (ls.pend_kv.ctx != null) try ev.append(gpa, ls.pend_kv);
     if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
@@ -15531,7 +15852,7 @@ test "dsv41 idx split: two ranks' parts of every index group, gathered, are the 
                 var done: [n_spans]bool = @splat(false);
                 var k0: usize = 0;
                 while (k0 < n_spans) : (k0 += g) {
-                    const local = try idxSplitGroup(m, gpa, st, &sp, li, k0, @min(n_spans, k0 + g), h, qr, none, &done);
+                    const local = try idxSplitGroup(m, gpa, st, &sp, li, k0, @min(n_spans, k0 + g), h, qr, none, null, &done);
                     if (local.ctx != null) _ = mlx.mlx_array_free(local);
                 }
                 // The whole spans are made in parts; the short one is left to `indexer`.
@@ -15598,7 +15919,7 @@ test "dsv41 idx pad: an encoder index layer's split spans scored over padded key
             for (&held[rank]) |*slot| hold(slot, none);
             const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
             var done: [n_spans]bool = @splat(false);
-            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &done);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, null, &done);
             if (local.ctx != null) _ = mlx.mlx_array_free(local);
             try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
             if (pass == 1) for (0..n_spans - 1) |j| {
@@ -15675,7 +15996,7 @@ test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the
             for (&held[rank]) |*slot| hold(slot, none);
             const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
             var done: [n_spans]bool = @splat(false);
-            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &done);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, null, &done);
             if (local.ctx != null) _ = mlx.mlx_array_free(local);
             try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
             if (pass == 1) for (0..n_spans - 1) |j| {
@@ -15688,8 +16009,100 @@ test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the
     }
 }
 
+test "dsv41 idx int8 picks: an encoder index layer's split spans scored with coded keys give the indexer's own picks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 as the pad test takes it: an encoder index source, its spans padded under a pair's load.
+    const ctx = 20416;
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = ctx });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    const p0 = ctx - L;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    // Today's picks: each span whole through `indexer`, which hands the scorer no codes.
+    var want: [n_spans][]i32 = @splat(&.{});
+    defer for (want) |w| gpa.free(w);
+    for (0..n_spans) |j| {
+        const lo = j * SPAN;
+        const hi = @min(L, lo + SPAN);
+        var sh: Shared = .{};
+        want[j] = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+    }
+    // The model's `deinit` frees the two kernels.
+    if (m.idx_nax_wide_i8_kernel == null) {
+        m.idx_nax_wide_i8_kernel = try buildIdxNaxWideI8Kernel();
+        m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
+        m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
+    }
+    const codes = (try keyCodes(&sc, m, st, li)).?;
+    const key_exps = try hostI32(try sc.astype(codes.e, .int32));
+    defer gpa.free(key_exps);
+    var tiles_coded: u64 = 0;
+    for (0..ctx / 2 / 32) |t| tiles_coded += @intFromBool(std.mem.indexOfScalar(i32, key_exps[t * 32 ..][0..32], idx8.refused) == null);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    // The int8 scorer on every launch, then the wide scorer with the tally alone: the same picks.
+    for ([_]bool{ true, false }) |use8| for ([_]bool{ false, true }) |line| {
+        m.pair_line = line;
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var share: IdxShare = .{ .chunk = p0, .use8 = use8 };
+            defer share.deinit();
+            var plan: IdxPlan = .{ .keys = codes, .share = &share };
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &plan, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+            // The first launch's rows are counted, every key tile is, and the fixture's own vectors are mostly coded.
+            plan.finish(p0 + L);
+            const counts = try share.counts();
+            try testing.expectEqual(@as(u64, SPAN / 2), counts[0]);
+            try testing.expect(counts[1] > SPAN / 4 and counts[1] <= counts[0]);
+            try testing.expectEqualSlices(u64, &.{ ctx / 2 / 32, tiles_coded }, counts[2..4]);
+            try testing.expect(2 * tiles_coded > ctx / 2 / 32);
+        };
+        try fixture.Group.expectSettled();
+    };
+}
+
 test "dsv41 idx pad bench: a rank's index stage with a score size a span against padded sizes, under named pool caps (DSV41_BENCH_IDX_PAD)" {
     try @import("prompt/idx_pad_bench.zig").run();
+}
+
+test "dsv41 idx int8 exactness: today's scorers keep a taken pair's sum exact, and a cancelled zero is +0" {
+    try @import("prompt/idx_int8_bench.zig").exactness();
+}
+
+test "dsv41 idx int8 parity: the int8 scorer's words and picks are the wide NAX scorer's, and the coder's bytes the host's" {
+    try @import("prompt/idx_int8_bench.zig").parity();
+}
+
+test "dsv41 idx int8 bench: a rank's rows of a span scored by the wide NAX scorer and the int8 one (DSV41_BENCH_IDX_INT8)" {
+    try @import("prompt/idx_int8_bench.zig").bench();
 }
 
 test "dsv41 idx split ubench: a chunk's index spans scored whole and as one rank's half of every span (DSV41_DEC_UBENCH)" {
@@ -16907,6 +17320,8 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
     // (default 8192), the buffer cache released after each as the engine's prefill does; DSV41_PREFILL_MOE_ROWS the
     // rows one MoE call takes (default `MOE_ROWS`).
     const dir = std.mem.span(std.c.getenv("DSV41_PREFILL") orelse return error.SkipZigTest);
+    // A profiled run's stage lines and index counts are its output.
+    if (env.on(.DSV41_PREFILL_PROFILE)) log.enableStderr();
     const ctx = if (std.c.getenv("DSV41_PREFILL_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 131072;
     const chunk = if (std.c.getenv("DSV41_PREFILL_CHUNK")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8192;
     const gpa = testing.allocator;

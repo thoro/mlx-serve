@@ -984,7 +984,7 @@ fn idxFillWide(k: anytype, f: Fill, rng: std.Random, it: usize) !void {
     }
 }
 
-const IdxNaxWide = struct {
+pub const IdxNaxWide = struct {
     pub const Params = struct { ih: usize = IH };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
@@ -4898,7 +4898,7 @@ const MoeDnGguf = struct {
 fn depthHc(_: Shape) usize {
     return HC;
 }
-fn depthIdx(s: Shape) usize {
+pub fn depthIdx(s: Shape) usize {
     return s.k + IH;
 }
 fn depthSoftmax(s: Shape) usize {
@@ -4940,7 +4940,7 @@ const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "
 const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * IH * IHD, 416, false);
 const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_TILE_SOURCE, "", 2 * IdxTile.KT * IHD + 4 * IH + 4 * 4 * 64, 1024, false);
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
-const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
+pub const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
@@ -5068,6 +5068,7 @@ test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" 
 
 pub fn register(set: *kc.Set) !void {
     try @import("prompt/moe_csort_contract.zig").register(set);
+    try @import("prompt/idx_int8_contract.zig").register(set);
     try @import("decode/decode.zig").register(set);
     try registerStreamed(set);
     try registerBatch(set);

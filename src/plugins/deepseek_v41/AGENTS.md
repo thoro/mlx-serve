@@ -24,7 +24,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   `decode/fixture.zig` builds release-shape layers on random weights for their tests and the `DSV41_DEC_UBENCH` meters.
 - `prompt/`: the wide prompt layers' exact rewrites (each file's header names its change and gain): the gather's
   kernels (`attn_core`, `q_tail`, `scratch_attn` regions and ring), the hc and router fusions (`hc_fuse`, `gate_gemm`),
-  span grouping (`idx_group`), a chunk's lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
+  span grouping (`idx_group`), a NAX pair's int8 index scorer (`idx_int8`), a chunk's
+  lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
   `scratch_x1` on `scratch`), Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own
   pieces (`wide_early`, `woa_rows`, `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/stage_attn.zig` a batched draft's stage
