@@ -2278,6 +2278,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
     edec.ps().pair_line = opts.pair_line;
+    // `dsv41-engram-readers`: the decode reads' pool threads, taken when the pool starts (its first read).
+    if (env.get(.DSV41_ENGRAM_READERS) != null) {
+        edec.ps().readers = std.math.clamp(env.int(.DSV41_ENGRAM_READERS, usize, edec.pool_threads), 1, edec.max_readers);
+        const running = edec.poolWidth();
+        if (running != 0) log.info("deepseek_v41: dsv41-engram-readers={d}: the Engram decode reads' pool already runs with {d} threads and keeps them\n", .{ edec.ps().readers, running }) else log.info("deepseek_v41: dsv41-engram-readers: the Engram decode reads' pool takes {d} threads\n", .{edec.ps().readers});
+    }
     // A pair's 32768-row prompt chunks reuse more buffers than the RAM-proportional pool cap keeps.
     const pool_cap_was = if (opts.pair_line and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
     errdefer if (pool_cap_was) |c| mlx_state.restoreMlxCacheLimit(c);
@@ -6852,6 +6858,10 @@ pub const GroupWait = struct {
     waited: u64 = 0,
     wait_us: u64 = 0,
     joined: u64 = 0,
+    /// Ids the group's early reads claimed: each state's first verify row as the draft starts, its first drafted row at
+    /// the draft's readback.
+    ahead_t1: u64 = 0,
+    ahead_d1: u64 = 0,
     /// Verify commits written with other states' (`finishVerifyBatch`) and alone.
     commits_joined: u64 = 0,
     commits_alone: u64 = 0,
@@ -6876,10 +6886,10 @@ pub const GroupWait = struct {
         const c = now.since(w.last);
         var held: usize = 0;
         for (m.engrams) |*e| held += e.table.scales.len;
-        const line = std.fmt.bufPrint(&w.line, "[dsv41-group-wait] rank={d} calls={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} resident_scale_bytes={d} commits_joined={d} commits_alone={d} early={s} commit_rows={s}\n", .{
+        const line = std.fmt.bufPrint(&w.line, "[dsv41-group-wait] rank={d} calls={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} resident_scale_bytes={d} ahead_t1={d} ahead_d1={d} commits_joined={d} commits_alone={d} early={s} commit_rows={s}\n", .{
             if (m.tp) |t| t.rank else 0, w.calls, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, w.joined,
             c.early_asked, c.early_rows, c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read,
-            held, w.commits_joined, w.commits_alone, if (m.solo.engram) "on" else "off", if (m.commit_rows) "on" else "off",
+            held, w.ahead_t1, w.ahead_d1, w.commits_joined, w.commits_alone, if (m.solo.engram) "on" else "off", if (m.commit_rows) "on" else "off",
         }) catch return null;
         w.last = now;
         w.calls = 0;
@@ -6887,6 +6897,8 @@ pub const GroupWait = struct {
         w.waited = 0;
         w.wait_us = 0;
         w.joined = 0;
+        w.ahead_t1 = 0;
+        w.ahead_d1 = 0;
         w.commits_joined = 0;
         w.commits_alone = 0;
         return line;
@@ -6918,7 +6930,28 @@ fn engramAheadGroup(m: *Dsv41Model, states: []const *State, t1s: []const u32) vo
         hs.rows(st.hist.items, &comp, out[0 .. hs.n_layers * nc]);
         for (0..nl) |l| @memcpy(ids[l][k * nc ..][0..nc], out[l * nc ..][0..nc]);
     }
-    for (m.engrams[0..nl], 0..) |*e, l| _ = e.table.readEarly(l, ids[l][0 .. states.len * nc]);
+    for (m.engrams[0..nl], 0..) |*e, l| m.group_wait.ahead_t1 += e.table.readEarly(l, ids[l][0 .. states.len * nc]);
+}
+
+/// `engramAheadGroup` of each state's first drafted row once the draft's ids are read back (`ids` int32 `[N, B]`,
+/// evaluated): a staged state's verify takes it at any depth it keeps, so the read is never wasted there.
+fn engramAheadGroupDrafted(m: *Dsv41Model, states: []const *State, t1s: []const u32, ids: A) void {
+    if (!m.solo.engram or m.pair != null or m.engrams.len == 0 or states.len < 2) return;
+    const hs = &(m.hash orelse return);
+    const data = mlx.mlx_array_data_int32(ids) orelse return;
+    const B = m.ds_block;
+    const nc = hs.cols();
+    const nl = @min(hs.n_layers, m.engrams.len);
+    if (B == 0 or states.len * nc > edec.max_early or hs.n_layers > engram.MAX_LAYERS) return;
+    var out: [2 * engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
+    var rows: [engram.MAX_LAYERS][edec.max_early]u32 = undefined;
+    for (states, t1s, 0..) |st, t1, k| {
+        const comp = [_]u32{ m.compressedId(t1, false), m.compressedId(@intCast(data[k * B]), false) };
+        hs.rows(st.hist.items, &comp, out[0 .. 2 * hs.n_layers * nc]);
+        // The second token's rows: `out` is [token][layer][column].
+        for (0..nl) |l| @memcpy(rows[l][k * nc ..][0..nc], out[(hs.n_layers + l) * nc ..][0..nc]);
+    }
+    for (m.engrams[0..nl], 0..) |*e, l| m.group_wait.ahead_d1 += e.table.readEarly(l, rows[l][0 .. states.len * nc]);
 }
 
 /// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
@@ -11982,7 +12015,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     try asyncEvalAll(&ev);
     m.solo.lateFree();
     try evalAll(&ev);
-    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
+    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
     if (lone) m.solo.keepLate(m.gpa, &sc);
     if (m.draft_prof) |*p| if (p.on) {
@@ -12016,7 +12049,7 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     try asyncEvalAll(&.{g.ids});
     m.solo.lateFree();
     try evalAll(&.{g.ids});
-    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
+    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
     if (lone) m.solo.keepLate(m.gpa, &sc);
 }
 
@@ -12877,7 +12910,7 @@ test "dsv41 group wait line: the batched calls' counts since the last line, then
     }
     const lines = metersLine(&m);
     try testing.expect(std.mem.startsWith(u8, lines, "[dsv41-group-wait] rank=0 calls=3 engram_ready=2 engram_waited=1 engram_wait_ms=2.50 joined_reads=6 "));
-    try testing.expect(std.mem.indexOf(u8, lines, " resident_scale_bytes=0 early=on\n") != null);
+    try testing.expect(std.mem.indexOf(u8, lines, " resident_scale_bytes=0 ahead_t1=0 ahead_d1=0 commits_joined=0 commits_alone=0 early=on commit_rows=off\n") != null);
     try testing.expect(m.group_wait.take(&m) == null);
 }
 
@@ -13068,7 +13101,9 @@ test "dsv41 group wait: a group round's first rows read while its draft runs, a 
     };
     var got: [2]edec.Counts = undefined;
     var joined: [2]u64 = undefined;
-    // arm 0 reads each verify's rows at its forward, arm 1 the first rows while the draft runs; each from an empty LRU
+    var ahead: [2][2]u64 = undefined;
+    // arm 0 reads each verify's rows at its forward, arm 1 the first rows while the draft runs and the first drafted
+    // rows at its readback; each from an empty LRU
     for (0..2) |arm| {
         m.solo.engram = arm == 1;
         edec.forget(m.engrams[0].table.fd);
@@ -13076,10 +13111,11 @@ test "dsv41 group wait: a group round's first rows read while its draft runs, a 
         m.group_wait = .{};
         try groupRoundsForTest(m, &prompts, rounds, &toks[arm], &logits[arm], null);
         joined[arm] = m.group_wait.joined;
+        ahead[arm] = .{ m.group_wait.ahead_t1, m.group_wait.ahead_d1 };
         // the request's line counts every batched call, with the arm's early reads
         const line = m.group_wait.take(m) orelse return error.NoGroupWaitLine;
         try testing.expect(std.mem.indexOf(u8, line, " calls=6 ") != null);
-        try testing.expect(std.mem.endsWith(u8, line, if (arm == 1) " early=on\n" else " early=off\n"));
+        try testing.expect(std.mem.indexOf(u8, line, if (arm == 1) " early=on " else " early=off ") != null);
         edec.forget(m.engrams[0].table.fd);
         got[arm] = edec.counts().since(before);
     }
@@ -13093,6 +13129,7 @@ test "dsv41 group wait: a group round's first rows read while its draft runs, a 
     try testing.expect(got[1].early_rows > 0);
     try testing.expect(got[1].held > got[0].held);
     try testing.expect(joined[0] > 0 and joined[1] == joined[0]);
+    try testing.expect(ahead[0][0] == 0 and ahead[0][1] == 0 and ahead[1][0] > 0 and ahead[1][1] > 0);
     // control: state 0's table-0 rows put in the LRU with flipped codes before its verify change the logits, so the
     // comparison above reads the rows the LRU hands over
     edec.forget(m.engrams[0].table.fd);
@@ -18679,6 +18716,39 @@ test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plu
 
 fn testConfig(io: std.Io, dir: []const u8) !Config {
     return @import("../../sdk/testing/pack_config.zig").packConfig(@import("config.zig"), io, dir);
+}
+
+test "dsv41 engram readers ubench: a decode read of cold rows of a pack's first table at 8 to 256 reads in flight (DSV41_ENGRAM_BENCH)" {
+    // DSV41_ENGRAM_BENCH = a pack dir. The table's scales kept in RAM as a pair keeps them, so a row is one read of its
+    // codes; random ids, so the rows are cold. Each count's median of 5; the pool started at its widest.
+    const dir = std.mem.span(std.c.getenv("DSV41_ENGRAM_BENCH") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cfg = try testConfig(io, dir);
+    if (cfg.dsv41_n_engram_layers == 0) return error.SkipZigTest;
+    var t = try engram.Table.open(gpa, dir, 0, cfg.dsv41_engram_layers[0], cfg.dsv41_engram_rows[0], cfg.dsv41_engram_head_dim);
+    defer t.close();
+    const in_ram = if (t.keepScales()) |_| true else |_| false;
+    defer edec.forget(t.fd);
+    if (edec.poolWidth() == 0) edec.ps().readers = edec.max_readers;
+    defer edec.ps().job_limit = 0;
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    // A forced-2 group verify's drafted rows of a table (16 states x 2 rows x 24 columns), and all 48 rows' ids.
+    for ([_]usize{ 768, 2304 }) |n| for ([_]usize{ 8, 16, 32, 48, 64, 96, 128, 192, 256 }) |width| {
+        edec.ps().job_limit = width;
+        const ids = try gpa.alloc(u32, n);
+        defer gpa.free(ids);
+        var ms: [5]f64 = undefined;
+        for (&ms) |*v| {
+            for (ids) |*id| id.* = rng.random().uintLessThan(u32, @intCast(@min(t.rows, std.math.maxInt(u32))));
+            const t0 = monoUs();
+            const raw = try t.read(gpa, ids);
+            v.* = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+            raw.deinit(gpa);
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        std.debug.print("[engram-readers] rows={d} readers={d} (pool {d}, scales {s}): {d:.2} ms ({d:.2}-{d:.2}), {d:.0} rows/ms\n", .{ n, width, edec.poolWidth(), if (in_ram) "in RAM" else "read", ms[2], ms[0], ms[4], @as(f64, @floatFromInt(n)) / ms[2] });
+    };
 }
 
 test "dsv41 prefill quality: the prompt pass's next-token distributions against an f32-attention reference (DSV41_KLD)" {

@@ -30,6 +30,10 @@ const State = struct {
     lru: Lru = .{},
     mutex: Lock = .{},
     pool: Pool = .{},
+    /// The pool's threads when it starts (`dsv41-engram-readers`, set at load), and the most a job takes (0: all; a
+    /// ubench's sweep).
+    readers: usize = pool_threads,
+    job_limit: usize = 0,
     /// Two early reads a table: a round's `t1` and its drafted rows can both be in flight.
     early_jobs: [max_tables][early_per_table]Early = @splat(@splat(.{})),
     /// The serial queue the early reads run on, made at the first one.
@@ -43,8 +47,10 @@ pub inline fn ps() *State {
 }
 pub const default_mb: u32 = 256;
 pub const max_mb: u32 = 16384;
-/// The decode reads' pool (the caller reads beside it).
+/// The decode reads' pool (the caller reads beside it): its threads by default, and the most `dsv41-engram-readers`
+/// may ask for.
 pub const pool_threads = 64;
+pub const max_readers = 256;
 /// The most ids one early read takes (a group round's first rows, 16 states at 24 columns; a lone verify's 6 rows),
 /// and the tables it may serve.
 pub const max_early = 16 * 24;
@@ -346,11 +352,18 @@ fn startPool() void {
     ps().pool.started = true;
     if (comptime !builtin.os.tag.isDarwin()) return;
     ps().pool.wake = dispatch_semaphore_create(0) orelse return;
-    for (0..pool_threads) |_| {
+    for (0..@min(ps().readers, max_readers)) |_| {
         const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, worker, .{}) catch break;
         t.detach();
         ps().pool.width += 1;
     }
+}
+
+/// The pool's threads (0 before its first job, or where none started).
+pub fn poolWidth() usize {
+    ps().pool.gate.lock();
+    defer ps().pool.gate.unlock();
+    return ps().pool.width;
 }
 
 /// `f(ctx, i)` for every `i` below `n`, on the pool's threads and the caller's; returns when all are done. One job at a
@@ -361,7 +374,8 @@ pub fn parallel(ctx: *const anyopaque, n: usize, f: *const fn (ctx: *const anyop
     defer ps().pool.gate.unlock();
     if (!ps().pool.started) startPool();
     var job: Job = .{ .ctx = ctx, .f = f, .n = n };
-    const k = if (comptime builtin.os.tag.isDarwin()) @min(n - 1, ps().pool.width) else 0;
+    const lim = if (ps().job_limit == 0) ps().pool.width else @min(ps().job_limit, ps().pool.width);
+    const k = if (comptime builtin.os.tag.isDarwin()) @min(n - 1, lim) else 0;
     if (k > 0) {
         ps().pool.current.store(&job, .seq_cst);
         for (0..k) |_| _ = dispatch_semaphore_signal(ps().pool.wake);
