@@ -1,9 +1,10 @@
     // A full piece's grouped wo_a (prompt/woa_piece.zig) as one launch of MLX's fused NAX GEMM body
     // (gate_gemm_nt.metal's statements at transpose_a false, transpose_b true, M, N and K aligned to the tile):
     // part p's grouped heads x_p [G, RS, K] by group g's weight w [G, N, K], stored at y [P RS, G N], row p RS + r,
-    // columns g N + j: the rows regroupRows joins from the per-span matmuls. Threadgroup z is the group. P (template)
-    // parts of the eight inputs are read; the launch binds the rest to the last part.
+    // columns g N + j: the rows regroupRows joins from the per-span matmuls. Threadgroup z is the group. P (meta[0])
+    // of the eight inputs are read; the launch binds the rest to the last part.
     const device T* parts[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
+    const int P = int(meta[0]);
     const int G_ = int(w_shape[0]);
     const int N = int(w_shape[1]);
     const int K = int(w_shape[2]);

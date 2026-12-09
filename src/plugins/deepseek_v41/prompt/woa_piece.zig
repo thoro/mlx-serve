@@ -43,9 +43,11 @@ comptime {
     for (sweep) |t| if (!exact(t)) @compileError("invalid wo_a piece tile");
 }
 
-/// The kernel text, its eight part inputs and the weight (woa_piece.metal's `parts`).
+/// The kernel text, its eight part inputs, the weight and `meta` (`[1]` uint32: the parts read). The count is an
+/// input, never a template constant: a piece of two spans (a ragged half) and one of four share one pipeline, so a
+/// prompt's first ragged tail compiles nothing.
 pub const body: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/woa_piece.metal") ++ "\n#undef kernel\n");
-pub const inputs = [_][*:0]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "w" };
+pub const inputs = [_][*:0]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "w", "meta" };
 pub const header = ggemm.dense_header;
 
 var cached: ?mlx.mlx_fast_metal_kernel = null;
@@ -106,12 +108,15 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g[0], g[1], g[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "P", @intCast(parts.len) }, .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz } };
+    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz } };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
     // The inputs past the piece's parts are bound to its last one and never read.
-    var ins: [max_parts + 1]A = undefined;
+    const meta = mlx.mlx_array_new_data(&[_]u32{@intCast(parts.len)}, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(meta);
+    var ins: [max_parts + 2]A = undefined;
     for (ins[0..max_parts], 0..) |*x, i| x.* = parts[@min(i, parts.len - 1)];
     ins[max_parts] = w;
+    ins[max_parts + 1] = meta;
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

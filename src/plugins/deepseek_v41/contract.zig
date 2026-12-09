@@ -2265,7 +2265,6 @@ const WoaPiece = struct {
         var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
         g.out(&.{ ci(s.rows * p.rs), ci(p.groups * s.n) }, act);
         g.dtype("T", act);
-        g.int("P", s.rows);
         g.int("BM", t.bm);
         g.int("BN", t.bn);
         g.int("BK", t.bk);
@@ -2283,9 +2282,11 @@ const WoaPiece = struct {
         const K = k.shape.k;
         var xs: [wpiece.max_parts][]f64 = undefined;
         for (xs[0..P]) |*x| x.* = try k.add(act, &.{ G, RS, K });
-        // The inputs past the parts, never read (the launch binds them to the last part).
-        for (P..wpiece.max_parts) |_| _ = try k.add(act, &.{1});
+        // The inputs past the parts, never read (the launch binds them to the last part). Eight elements: MLX passes
+        // a smaller input in the constant address space, which the kernel's device pointers cannot take.
+        for (P..wpiece.max_parts) |_| _ = try k.add(act, &.{8});
         const w = try k.add(act, &.{ G, N, K });
+        (try k.add(.uint32, &.{1}))[0] = @floatFromInt(P);
         for (xs[0..P]) |x| kit.uniform(rng, x, -2, 2);
         kit.uniform(rng, w, -2, 2);
         switch (f) {
