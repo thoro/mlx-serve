@@ -625,3 +625,74 @@ test "dsv41 draft ubench: one draft of the release's DSpark stages whole, and as
         };
     }
 }
+
+/// `Alone` for a rank of two.
+const AlonePair = struct {
+    fn gather(x: A) anyerror!A {
+        const xs: [2]A = @splat(x);
+        const v = mlx.mlx_vector_array_new_data(&xs, xs.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, mlx.gpuStream()));
+        return o;
+    }
+};
+
+/// Median ms of `states`' batched draft, and its profiled stage attention (`ds_attn`) ms a draft.
+fn draftAttnMs(fx: *fixture.Fixture, states: []const *dsv41.State) ![2]f64 {
+    const gpa = fx.gpa;
+    var gens: [dsv41.region_rows]u64 = undefined;
+    var t1s: [dsv41.region_rows]u32 = undefined;
+    for (gens[0..states.len], t1s[0..states.len], 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast(k + 42);
+    }
+    var out: [dsv41.region_rows]dsv41.DsparkDraft = undefined;
+    const reps = 20;
+    var t: [reps]f64 = undefined;
+    for (0..reps + 3) |i| {
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(fx.m, gpa, states, gens[0..states.len], t1s[0..states.len], false, out[0..states.len]);
+        if (i >= 3) t[i - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, out[0..states.len]);
+    }
+    fx.m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
+    defer fx.m.draft_prof = null;
+    const profiled = 8;
+    for (0..profiled) |_| {
+        try dsv41.dsparkDraftBatched(fx.m, gpa, states, gens[0..states.len], t1s[0..states.len], false, out[0..states.len]);
+        freeDrafts(gpa, out[0..states.len]);
+    }
+    return .{ median(&t) / 1e3, @as(f64, @floatFromInt(fx.m.draft_prof.?.us.get(.ds_attn))) / 1e3 / profiled };
+}
+
+test "dsv41 draft attn ubench: 2, 8 and 16 states' draft with the batched stage attention and state by state, whole and as a pair rank (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const N = 16;
+    for ([_]?u32{ null, 0 }) |rank| {
+        const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = if (rank) |r| .{ .rank = r, .size = 2 } else null });
+        defer fx.deinit();
+        var at: [N]usize = undefined;
+        for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const made = try statesAt(fx, &buf, &ptrs, &at);
+        defer for (buf[0..made]) |*st| st.deinit();
+        const kernels = fx.m.stage_attn;
+        defer fx.m.stage_attn = kernels;
+        for ([_]usize{ 2, 8, 16 }) |n| for ([_]bool{ false, true }) |batched| {
+            fx.m.stage_attn = if (batched) kernels else null;
+            const ms = try draftAttnMs(fx, ptrs[0..n]);
+            std.debug.print("[draft-attn-ubench] {s} states={d} attn={s} ms_per_draft={d:.3} ds_attn_profiled_ms={d:.3}\n", .{ if (rank != null) "pair-rank0" else "whole", n, if (batched) "batched" else "per-state", ms[0], ms[1] });
+        };
+    }
+}
