@@ -1105,16 +1105,36 @@ fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize, copy: bool) !A {
 }
 
 /// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
-/// rank's part gathered with every other rank's. A rank that holds no head has `h` stand in.
-fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
-    const eps = m.cfg.rms_norm_eps;
+/// rank's part gathered with every other rank's. A rank that holds no head has `h` stand in. `sliced` (a batched
+/// round): past `region_rows` the norm and head run in `rowSlices`, each row with a 16-row call's words.
+fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A, sliced: bool) !A {
     if (m.head_part) |*p| {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-        const part = try vocabPart(sc, p, try sc.rms(h, m.norm, eps));
+        const part = try headSliced(sc, m, h, sliced);
         return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), p.size, m.vocab), .float32);
     }
     if (!m.hasHead()) return sc.astype(h, .float32);
-    return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
+    return sc.astype(try headSliced(sc, m, h, sliced), .float32);
+}
+
+/// `headOf` over `h`, with `sliced` in `rowSlices` joined along the rows.
+fn headSliced(sc: *Scope, m: *const Dsv41Model, h: A, sliced: bool) !A {
+    const R = dim(h, 0);
+    const n = if (sliced) rowSlices(R) else 1;
+    if (n <= 1) return headOf(sc, m, h);
+    if (n > max_row_slices) return error.Dsv41BatchUnsupported;
+    var parts: [max_row_slices]A = undefined;
+    for (parts[0..n], 0..) |*o, k| {
+        const lo, const hi = rowSlice(R, k);
+        o.* = try headOf(sc, m, try sc.slice(h, 0, lo, hi));
+    }
+    return sc.concat(parts[0..n], 0);
+}
+
+/// The final norm and this rank's head rows (`vocabPart`), or the whole head, over the collapsed rows `h`.
+fn headOf(sc: *Scope, m: *const Dsv41Model, h: A) !A {
+    const xn = try sc.rms(h, m.norm, m.cfg.rms_norm_eps);
+    return if (m.head_part) |*p| vocabPart(sc, p, xn) else m.head.apply(sc, xn);
 }
 
 var ced_env: ?bool = null;
@@ -5558,14 +5578,20 @@ pub const Routes = struct { idx: A, wts: A };
 /// (normalized, times the routed scale) weigh them.
 /// f32 router logits `x @ gate_w^T`: the GEMV kernel at decode width, one f32 matmul once the rows are many.
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
-    const L = dim(x, 0);
-    const E = dim(ly.gate_w, 0);
-    if (L > region_rows) {
+    if (dim(x, 0) > region_rows) {
         // the chain as one launch where MLX runs its regular NAX kernel (the same words).
         if (try ggemm.router(sc.s, x, ly.gate_w, device.naxAvailable())) |y| return sc.keep(y);
         const w = try sc.astype(ly.gate_w, .float32);
         return try sc.matmul(try sc.astype(x, .float32), try sc.transpose(w, &.{ 1, 0 }));
     }
+    return gateRows(sc, m, ly, x);
+}
+
+/// `gateLogits`' decode GEMV at any width: a simdgroup a row and expert, so a row's logits do not depend on the
+/// rows beside it. A decode stretch past `region_rows` routes on it and keeps a 16-row call's weights.
+fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
+    const L = dim(x, 0);
+    const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
     var lo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(lo);
@@ -7560,7 +7586,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h);
+    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h, false);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -9575,8 +9601,24 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
 /// The widest batched call: every state's DSpark verify block, `region_rows` states.
 pub const batch_rows = region_rows * (VERIFY_MAX_DRAFTS + 1);
 
+/// The most `rowSlices` a batched call runs as.
+const max_row_slices = batch_rows / region_rows;
+
+/// How many calls a batched stretch's projection over `rows` rows runs as (`runRegion`, `headLogits`): MLX's
+/// quantized matmul leaves its few-row kernels (`qmv_nax`, `qmv_mma`: 6 to 16 rows) past `region_rows`, so a row keeps
+/// a 16-row call's words only in a call of at most that many.
+pub fn rowSlices(rows: usize) usize {
+    return (rows + region_rows - 1) / region_rows;
+}
+
+/// Rows `[lo, hi)` of slice `k` of a call of `rows` rows: near-equal slices, past `region_rows` each of 8 to 16 rows.
+pub fn rowSlice(rows: usize, k: usize) [2]usize {
+    const n = rowSlices(rows);
+    return .{ k * rows / n, (k + 1) * rows / n };
+}
+
 /// Whether `batchedLayer` runs `rows` rows as one stretch (shared projections and FFN, attention per state): compiled
-/// up to `region_rows`, eager past it, where the stretch's bodies take their prompt-width paths.
+/// up to `region_rows`; past it `q_rows` and `attn_out` run compiled `rowSlices` and the rest eager.
 fn stretchAt(m: *const Dsv41Model, rows: usize) bool {
     return rows <= batch_rows and m.regions.len > 0 and m.trace == null;
 }
@@ -9600,6 +9642,30 @@ fn freeRegions(m: *Dsv41Model) void {
 }
 
 pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !void {
+    // Past `region_rows` the projections of these two leave MLX's few-row kernels (`rowSlices`): each slice runs as a
+    // call of its own, so every row keeps a 16-row call's words.
+    if ((kind == .q_rows or kind == .attn_out) and dim(args[0], 0) > region_rows) return runSlices(sc, m, li, kind, args, out);
+    return runWhole(sc, m, li, kind, args, out);
+}
+
+/// `runRegion` over `rowSlices` of every input's rows, the outputs joined along the rows.
+fn runSlices(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !void {
+    const R = dim(args[0], 0);
+    const n = rowSlices(R);
+    if (n > max_row_slices or args.len > 8 or out.len > 8) return error.Dsv41BatchUnsupported;
+    var parts: [8][max_row_slices]A = undefined;
+    for (0..n) |k| {
+        const lo, const hi = rowSlice(R, k);
+        var a: [8]A = undefined;
+        for (args, a[0..args.len]) |x, *o| o.* = try sc.slice(x, 0, lo, hi);
+        var o: [8]A = undefined;
+        try runWhole(sc, m, li, kind, a[0..args.len], o[0..out.len]);
+        for (o[0..out.len], 0..) |y, j| parts[j][k] = y;
+    }
+    for (out, 0..) |*o, j| o.* = try sc.concat(parts[j][0..n], 0);
+}
+
+fn runWhole(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !void {
     const in = mlx.mlx_vector_array_new_data(args.ptr, args.len);
     defer _ = mlx.mlx_vector_array_free(in);
     var res = mlx.mlx_vector_array_new();
@@ -9608,9 +9674,11 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
     };
     const r = &m.regions[li];
     const f = r.fns[@backingInt(kind)];
-    // A stretch left uncompiled (`compileRegions`), or one past `region_rows` (`stretchAt`): its body, eager, sets
-    // `res` to its outputs.
-    if (f.ctx == null or dim(args[0], 0) > region_rows) {
+    // A stretch left uncompiled (`compileRegions`), or one past the rows its compiled graph serves: its body, eager,
+    // sets `res` to its outputs. Compiled, `attn_in` and `ffn_pre` give a row its 16-row call's words at a batched
+    // width too (`dsv41 region rows`; a trace a width); the other bodies take their prompt-width paths there.
+    const compiled_rows = if (kind == .attn_in or kind == .ffn_pre) batch_rows else region_rows;
+    if (f.ctx == null or dim(args[0], 0) > compiled_rows) {
         _ = mlx.mlx_vector_array_free(res);
         res = .{ .ctx = null };
         try RegionBody(kind).run(r.m, li, &res, in);
@@ -9667,7 +9735,7 @@ fn RegionBody(comptime kind: Region) type {
                     const sa: Split = .{ .pre = a[2], .post = a[3], .comb = a[4] };
                     const pf = try hcExpandPreNorm(&sc, m, a[0], a[1], &sa, a[2], &ly.hc_ffn, ly.ffn_norm);
                     const x1 = pf.x1;
-                    const r = try route(&sc, m, ly, pf.h, none);
+                    const r = try routeFrom(&sc, m, ly, try gateRows(&sc, m, ly, pf.h), none);
                     // Past `region_rows` the experts go sorted, each read once a row tile (`moePrefill`).
                     const wide = dim(pf.h, 0) > region_rows and ly.experts.ext == null;
                     const y = try ffnDecode(&sc, m, ly, pf.h, r.idx, r.wts, x1, &pf.sp) orelse try hcExpand(&sc, x1, if (wide) try moePartial(&sc, m, ly, pf.h, r.idx, r.wts) else try withShared(&sc, m, ly, pf.h, try routed(&sc, m, ly, pf.h, r.idx, r.wts)), &pf.sp);
@@ -9677,7 +9745,7 @@ fn RegionBody(comptime kind: Region) type {
                 .ffn_pre => {
                     const sa: Split = .{ .pre = a[2], .post = a[3], .comb = a[4] };
                     const pf = try hcExpandPreNorm(&sc, m, a[0], a[1], &sa, a[2], &ly.hc_ffn, ly.ffn_norm);
-                    const r = try route(&sc, m, ly, pf.h, none);
+                    const r = try routeFrom(&sc, m, ly, try gateRows(&sc, m, ly, pf.h), none);
                     res.* = mlx.mlx_vector_array_new_data(&.{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts }, 7);
                 },
                 // `routed`'s gate and up rows and the weights -> the weighted activation
@@ -10734,7 +10802,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
-    const logits = try headLogits(&sc, m, try sc.concat(rows, 0));
+    const logits = try headLogits(&sc, m, try sc.concat(rows, 0), true);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -16109,8 +16177,8 @@ fn rowsDiff(sc: *Scope, want: A, got: A) !RowsDiff {
 }
 
 test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, at its front and at its back, bit for bit (DSV41_REGION_ROWS)" {
-    // A measurement: it prints what differs, layer by layer and stretch by stretch, and fails only when a 16-row call
-    // does not repeat its own bits.
+    // Compiled buckets are measured (printed, layer by layer and stretch by stretch); the bar is a batched round's
+    // path, `runRegion`, giving every row past 16 rows its 16-row call's bits.
     if (env.get(.DSV41_REGION_ROWS) == null) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
@@ -16130,6 +16198,8 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
     var cells: usize = 0;
     var differ: usize = 0;
     var failed: usize = 0;
+    var path_cells: usize = 0;
+    var path_differ: usize = 0;
     for (20..22) |li| {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
@@ -16205,10 +16275,218 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 if (!same) differ += 1;
                 std.debug.print("[region-rows] layer={d} region={s} width={d} at={s}:{s}\n", .{ li, @tagName(kind), width, if (at_back) "back" else "front", w.buffered() });
             };
+            // A batched round's path (`runRegion`): every row of a call of `width` rows against the 16-row call over
+            // its block of 16 rows.
+            var blocks: [W / 16][outs.len]A = undefined;
+            blocks[0] = want;
+            for (blocks[1..], 1..) |*blk, bi| {
+                var args_b: [5]A = undefined;
+                for (base, args_b[0..base.len]) |inp, *o| o.* = try sc.slice(inp, 0, bi * 16, bi * 16 + 16);
+                try compiledRegion(&sc, m, li, region, args_b[0..base.len], blk);
+            }
+            for (path_widths) |width| {
+                var args: [5]A = undefined;
+                for (base, args[0..base.len]) |inp, *o| o.* = try sc.slice(inp, 0, 0, width);
+                var got: [outs.len]A = undefined;
+                var line: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&line);
+                path_cells += 1;
+                try runRegion(&sc, m, li, region, args[0..base.len], &got);
+                var same = true;
+                for (outs, got, 0..) |name, g, j| {
+                    var d: RowsDiff = .{ .words = 0, .rows = 0, .gap = 0 };
+                    var lo: usize = 0;
+                    while (lo < width) : (lo += 16) {
+                        const hi = @min(lo + 16, width);
+                        const e = try rowsDiff(&sc, try sc.slice(blocks[lo / 16][j], 0, 0, hi - lo), try sc.slice(g, 0, lo, hi));
+                        d = .{ .words = d.words + e.words, .rows = d.rows + e.rows, .gap = @max(d.gap, e.gap) };
+                    }
+                    if (d.words == 0) {
+                        try w.print(" {s}=same", .{name});
+                    } else {
+                        same = false;
+                        try w.print(" {s}={d}words,{d}/{d}rows,gap={e:.2}", .{ name, d.words, d.rows, width, d.gap });
+                    }
+                }
+                if (!same) path_differ += 1;
+                const calls = if (kind == .q_rows or kind == .attn_out) rowSlices(width) else 1;
+                std.debug.print("[region-rows] layer={d} region={s} path width={d} calls={d}:{s}\n", .{ li, @tagName(kind), width, calls, w.buffered() });
+            }
         }
     }
     std.debug.print("[region-rows] verdict: {d} of {d} calls past 16 rows give the 16 rows other bits ({s})\n", .{ differ, cells, if (differ == 0) "compiled buckets keep a row's words" else "buckets change words where listed" });
+    std.debug.print("[region-rows] path verdict: {d} of {d} runRegion calls past 16 rows give a row other bits than its 16-row call\n", .{ path_differ, path_cells });
     try testing.expectEqual(@as(usize, 0), failed);
+    try testing.expectEqual(@as(usize, 0), path_differ);
+}
+
+/// One tensor rank's rows of the release head (`vocabRange`), 8-bit as a pair's load serves it (`head_8bit`), on random
+/// weights in a model that holds only the head and final norm; `h` random collapsed rows `[64, dim]`.
+fn rankHeadForTest(sc: *Scope, m: *Dsv41Model, h: *A) !void {
+    const c = try @import("decode/fixture.zig").releaseConfig();
+    const V: c_int = ci(vocabRange(c.vocab_size, 0, 2).rows);
+    const D: c_int = ci(c.hidden_size);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 41));
+    var wr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&wr, &[_]c_int{ V, D }, 2, .bfloat16, 0, 0.02, key, sc.s));
+    const q = try @import("decode/fixture.zig").quantize(try sc.keep(wr), 64, 8, "affine");
+    for (q) |a| _ = try sc.keep(a);
+    var hr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&hr, &[_]c_int{ 64, D }, 2, .bfloat16, 0, 1, key, sc.s));
+    h.* = try sc.keep(hr);
+    var nr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&nr, &[_]c_int{D}, 1, .bfloat16, 1, 0.1, key, sc.s));
+    m.cfg = c;
+    m.head_part = null;
+    m.head = .{ .w = q[0], .s = q[1], .b = q[2], .qp = .{ .bits = 8, .group_size = 64 } };
+    m.norm = try sc.keep(nr);
+    try evalAll(&.{ q[0], h.*, m.norm });
+}
+
+test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-row call its 16-row call's logits, bit for bit (DSV41_REGION_ROWS)" {
+    if (env.get(.DSV41_REGION_ROWS) == null) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    var h: A = undefined;
+    try rankHeadForTest(&sc, &m, &h);
+    var blocks: [4]A = undefined;
+    for (&blocks, 0..) |*o, b| o.* = try headLogits(&sc, &m, try sc.slice(h, 0, b * 16, b * 16 + 16), false);
+    var differ: usize = 0;
+    for (path_widths) |width| for ([_]bool{ true, false }) |sliced| {
+        const got = try headLogits(&sc, &m, try sc.slice(h, 0, 0, width), sliced);
+        var d: RowsDiff = .{ .words = 0, .rows = 0, .gap = 0 };
+        var lo: usize = 0;
+        while (lo < width) : (lo += 16) {
+            const hi = @min(lo + 16, width);
+            const e = try rowsDiff(&sc, try sc.slice(blocks[lo / 16], 0, 0, hi - lo), try sc.slice(got, 0, lo, hi));
+            d = .{ .words = d.words + e.words, .rows = d.rows + e.rows, .gap = @max(d.gap, e.gap) };
+        }
+        if (sliced and d.words > 0) differ += 1;
+        std.debug.print("[region-rows] head [{d}, {d}] 8-bit width={d} {s}: {d} words, {d}/{d} rows differ, gap={e:.2}\n", .{ dim(m.head.w, 0), dim(h, 1), width, if (sliced) "in slices" else "whole", d.words, d.rows, width, d.gap });
+    };
+    std.debug.print("[region-rows] head verdict: {d} of {d} sliced calls give a row other logits than its 16-row call\n", .{ differ, path_widths.len });
+    try testing.expectEqual(@as(usize, 0), differ);
+}
+
+/// A chain of a batched layer's projections for `dkern.chainUs`: step i runs `q_rows` then `attn_out` on layer 20 + i % 2
+/// (two layers' weights, as a round reads every layer's once), in `rowSlices` or whole (today's eager stretch),
+/// each step fed by the last one's output.
+const ProjChain = struct {
+    sc: *Scope,
+    m: *const Dsv41Model,
+    prev: A,
+    sliced: bool,
+
+    pub fn step(c: *ProjChain, i: usize) !A {
+        const li = 20 + i % 2;
+        var q: [3]A = undefined;
+        var ao: [1]A = undefined;
+        if (c.sliced) {
+            try runRegion(c.sc, c.m, li, .q_rows, &.{c.prev}, &q);
+            try runRegion(c.sc, c.m, li, .attn_out, &.{q[0]}, &ao);
+        } else {
+            try runWhole(c.sc, c.m, li, .q_rows, &.{c.prev}, &q);
+            try runWhole(c.sc, c.m, li, .attn_out, &.{q[0]}, &ao);
+        }
+        c.prev = ao[0];
+        return c.prev;
+    }
+};
+
+/// `ProjChain` for the router's logits: `gateRows` (a batched round's) or `gateLogits` (today's, its wide matmul past
+/// `region_rows`), each step fed by the last one's first column.
+const GateChain = struct {
+    sc: *Scope,
+    m: *const Dsv41Model,
+    x: A,
+    prev: A,
+    rows_kernel: bool,
+
+    pub fn step(c: *GateChain, i: usize) !A {
+        const ly = &c.m.layers[20 + i % 2];
+        const x = if (c.prev.ctx == null) c.x else try c.sc.add(c.x, try c.sc.astype(try c.sc.slice(c.prev, 1, 0, 1), c.m.act));
+        c.prev = if (c.rows_kernel) try gateRows(c.sc, c.m, ly, x) else try gateLogits(c.sc, c.m, ly, x);
+        return c.prev;
+    }
+};
+
+/// `ProjChain` for the head: each step's logits over `h`'s rows, fed by the last one's first `dim` columns.
+const HeadChain = struct {
+    sc: *Scope,
+    m: *const Dsv41Model,
+    prev: A,
+    sliced: bool,
+
+    pub fn step(c: *HeadChain, i: usize) !A {
+        _ = i;
+        const lg = try headLogits(c.sc, c.m, c.prev, c.sliced);
+        c.prev = try c.sc.astype(try c.sc.slice(lg, 1, 0, dim(c.prev, 1)), .bfloat16);
+        return c.prev;
+    }
+};
+
+test "dsv41 region rows: ubench, a batched round's projections, router and head over 16 to 64 rows, in 16-row slices and whole (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var hm: Dsv41Model = undefined;
+    var hh: A = undefined;
+    try rankHeadForTest(&sc, &hm, &hh);
+    const x = try sc.keep(try fx.normal(&.{ 64, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const steps = 20;
+    const layers: f64 = 40;
+    for ([_]usize{ 16, 32, 48, 64 }) |width| {
+        var ssc = Scope.init(gpa, m.s);
+        defer ssc.deinit();
+        const xw = try ssc.slice(x, 0, 0, width);
+        var us: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
+        var gate_us: [2]f64 = us;
+        var head_us: [2]f64 = us;
+        // The arms in turn, so a slow minute of the machine lands on both.
+        for (0..3) |_| for (0..2) |arm| {
+            var p: ProjChain = .{ .sc = &ssc, .m = m, .prev = xw, .sliced = arm == 1 };
+            us[arm] = @min(us[arm], try dkern.chainUs(&p, steps));
+            var g: GateChain = .{ .sc = &ssc, .m = m, .x = xw, .prev = none, .rows_kernel = arm == 1 };
+            gate_us[arm] = @min(gate_us[arm], try dkern.chainUs(&g, steps));
+            var hc: HeadChain = .{ .sc = &ssc, .m = &hm, .prev = try ssc.slice(hh, 0, 0, width), .sliced = arm == 1 };
+            head_us[arm] = @min(head_us[arm], try dkern.chainUs(&hc, 4));
+        };
+        const round_ms = (layers * (us[1] - us[0] + gate_us[1] - gate_us[0]) + head_us[1] - head_us[0]) / 1e3;
+        std.debug.print("[region-ubench] width={d} calls={d}: q_rows+attn_out {d:.1} us a layer whole, {d:.1} in slices; router {d:.1} / {d:.1}; head {d:.1} / {d:.1}; slices cost {d:.2} ms a 40-layer round\n", .{ width, rowSlices(width), us[0], us[1], gate_us[0], gate_us[1], head_us[0], head_us[1], round_ms });
+    }
+}
+
+/// Widths of a batched round past 16 rows the region-rows tests run: 16 states at one depth (32, 48, 64) and mixed
+/// depths, down to 17 rows (two calls of 8 and 9).
+const path_widths = [_]usize{ 17, 24, 32, 33, 40, 48, 64 };
+
+test "dsv41 row slices: a batched call past 16 rows runs as calls of 8 to 16 rows over its rows in order" {
+    for (1..batch_rows + 1) |rows| {
+        const n = rowSlices(rows);
+        try testing.expect(n >= 1 and n <= max_row_slices);
+        var at: usize = 0;
+        for (0..n) |k| {
+            const lo, const hi = rowSlice(rows, k);
+            try testing.expectEqual(at, lo);
+            try testing.expect(hi - lo <= region_rows and (rows <= region_rows or hi - lo >= region_rows / 2));
+            at = hi;
+        }
+        try testing.expectEqual(rows, at);
+    }
+    // 16 states verifying at one depth: whole 16-row calls.
+    for ([_]usize{ 32, 48, 64 }) |rows| for (0..rowSlices(rows)) |k| {
+        const lo, const hi = rowSlice(rows, k);
+        try testing.expectEqual(@as(usize, region_rows), hi - lo);
+    };
 }
 
 test "dsv41 seq split: latent and window words match before the first attention span" {
@@ -17216,7 +17494,7 @@ test "dsv41 vocab head: every rank's rows of the head, gathered, give the whole 
             Gather.n = n;
             for ([_]usize{ 1, 6 }) |L| {
                 const h = try sc.slice(hs, 0, 0, L);
-                const want = try hostF32(try headLogits(&sc, &whole.m, h));
+                const want = try hostF32(try headLogits(&sc, &whole.m, h, false));
                 defer gpa.free(want);
                 try testing.expectEqual(L * V, want.len);
                 for (ranks[0..n], 0..) |*r, i| {
@@ -17226,7 +17504,7 @@ test "dsv41 vocab head: every rank's rows of the head, gathered, give the whole 
                 }
                 for (ranks[0..n], 0..) |*r, i| {
                     Gather.rank = i;
-                    const got = try hostF32(try headLogits(&sc, &r.m, h));
+                    const got = try hostF32(try headLogits(&sc, &r.m, h, false));
                     defer gpa.free(got);
                     try testing.expectEqualSlices(f32, want, got);
                 }
