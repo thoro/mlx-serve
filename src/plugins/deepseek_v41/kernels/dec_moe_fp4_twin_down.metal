@@ -4,17 +4,28 @@
 const uint lane = thread_index_in_simdgroup;
 const uint R = x_shape[0];
 const uint U = plan[0];
-const device uint32_t* slots = plan + (E + 2);
 constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (U + 1) * CB; item += sgs) {
   const uint u = item / CB;
   const uint d0 = (item % CB) * uint(NC * DC);
+  uint xr[RG];
   if (u == 0) {
-    for (uint r0 = 0; r0 < R; r0 += RG) dec_twin_down_m<RG, DC, K, N, NC, TOPK, T>(true, sw, sscales, 0, d0, x, plan, r0, parts, lane, min(R - r0, uint(RG)));
+    for (uint r0 = 0; r0 < R; r0 += RG) {
+      const uint m = min(R - r0, uint(RG));
+      for (uint i = 0; i < uint(RG); ++i) xr[i] = (r0 + min(i, m - 1)) * (TOPK + 1) + TOPK;
+      dec_twin_down_m<RG, DC, K, N, NC, T>(true, sw, sscales, 0, d0, x, xr, parts, lane, m);
+    }
     continue;
   }
   const uint s0 = plan[u], s1 = plan[u + 1];
-  const size_t row0 = size_t(inds[slots[s0]]) * N + d0;
-  for (uint s = s0; s < s1; s += RG) dec_twin_down_m<RG, DC, K, N, NC, TOPK, T>(false, w, scales, row0, d0, x, slots + s, 0, parts, lane, min(s1 - s, uint(RG)));
+  const size_t row0 = size_t(inds[plan[E + 2 + s0]]) * N + d0;
+  for (uint s = s0; s < s1; s += RG) {
+    const uint m = min(s1 - s, uint(RG));
+    for (uint i = 0; i < uint(RG); ++i) {
+      const uint sl = plan[E + 2 + s + min(i, m - 1)];
+      xr[i] = sl / TOPK * (TOPK + 1) + sl % TOPK;
+    }
+    dec_twin_down_m<RG, DC, K, N, NC, T>(false, w, scales, row0, d0, x, xr, parts, lane, m);
+  }
 }

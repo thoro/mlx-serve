@@ -1,6 +1,8 @@
 // dec_moe_fp4_twin: the decode MoE's two launches traversed expert-major, so a call of up to 64 rows reads each routed
 // expert of its union once. A pass decodes an expert's codes once for up to RG of its rows and runs, for each row, the
 // statements `dec_moe_fp4_up` / `dec_moe_fp4_down` run for it: the same products, summed in the same order.
+// The helpers take only the banks, x and the outputs as device pointers; a pass's slots and weights come in thread
+// arrays, since MLX binds an input of fewer than 8 elements (one row's routes) in `constant`.
 
 // The eight e2m1 codes of word `a` (code i in bits 4i..4i+3) as `dec_fp4_pair` decodes them, codes i and i + 4 a shift.
 inline void dec_fp4_word(uint a, thread float (&v)[8]) {
@@ -64,9 +66,10 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
   }
 }
 
-// Output column n of the M routed slots at `slots` (slot s = row s / TOPK, pick s % TOPK) through `row`'s expert.
+// Output column n of the M routed slots `slots` (slot s = row s / TOPK, pick s % TOPK, weight `wt`) through `row`'s
+// expert.
 template <int M, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, const device uint32_t* slots, const device float* wts, float lim, uint n, device T* out, uint lane) {
+inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n, device T* out, uint lane) {
   uint xr[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) xr[m] = slots[m] / TOPK;
@@ -74,10 +77,7 @@ inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc
   dec_twin_up_routed<M, K, N, T>(w, sc, row, x, xr, lane, acc);
   if (lane == 0) {
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-      const uint s = slots[m];
-      out[(xr[m] * (TOPK + 1) + s % TOPK) * N + n] = dec_up_act<T>(acc[m][0], acc[m][1], lim, wts[s]);
-    }
+    for (int m = 0; m < M; ++m) out[(xr[m] * (TOPK + 1) + slots[m] % TOPK) * N + n] = dec_up_act<T>(acc[m][0], acc[m][1], lim, wt[m]);
   }
 }
 
@@ -94,11 +94,11 @@ inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* 
 
 // The two up passes for a runtime count m (1..M): one instantiation a count, so a pass computes no row it drops.
 template <int M, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, const device uint32_t* slots, const device float* wts, float lim, uint n, device T* out, uint lane, uint m) {
+inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n, device T* out, uint lane, uint m) {
   if (m == uint(M)) {
-    dec_twin_up_slots<M, K, N, TOPK, T>(w, sc, row, x, slots, wts, lim, n, out, lane);
+    dec_twin_up_slots<M, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n, out, lane);
   } else if constexpr (M > 1) {
-    dec_twin_up_slots_m<M - 1, K, N, TOPK, T>(w, sc, row, x, slots, wts, lim, n, out, lane, m);
+    dec_twin_up_slots_m<M - 1, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n, out, lane, m);
   }
 }
 
@@ -264,15 +264,12 @@ inline void dec_twin_down_pass(bool shared, const device uint32_t* w, const devi
   }
 }
 
-// The down pass for a runtime count m (1..M) of slots: routed `slots` (row0 the expert's), or rows r0.. (shared).
-template <int M, int DC, int K, int N, int NC, int TOPK, typename T>
-inline void dec_twin_down_m(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, const device uint32_t* slots, uint r0, device float* parts, uint lane, uint m) {
+// The down pass for a runtime count m (1..M) of the part rows `xr`: the shared expert's, or the routed one's at row0.
+template <int M, int DC, int K, int N, int NC, typename T>
+inline void dec_twin_down_m(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane, uint m) {
   if (m == uint(M)) {
-    uint xr[M];
-#pragma unroll
-    for (int i = 0; i < M; ++i) xr[i] = shared ? (r0 + i) * (TOPK + 1) + TOPK : slots[i] / TOPK * (TOPK + 1) + slots[i] % TOPK;
     dec_twin_down_pass<M, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane);
   } else if constexpr (M > 1) {
-    dec_twin_down_m<M - 1, DC, K, N, NC, TOPK, T>(shared, w, sc, row0, d0, x, slots, r0, parts, lane, m);
+    dec_twin_down_m<M - 1, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane, m);
   }
 }
