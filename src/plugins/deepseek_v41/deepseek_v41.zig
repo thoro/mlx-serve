@@ -720,8 +720,8 @@ pub const Dsv41Model = struct {
     ds_draft_ns: u64 = 0,
     /// A lone DSpark round's waits cut (`SoloWait`), and its counts.
     solo: SoloWait = .{},
-    /// A batched decode call's Engram takes, counted (`noteGroupCall`).
-    group_wait: WaitCount = .{},
+    /// A batched decode call's Engram takes, counted (`GroupWait`).
+    group_wait: GroupWait = .{},
     /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
     route_dump: ?RouteDump = null,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
@@ -6837,11 +6837,11 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
 
 /// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
 /// for a measurement), and the counts its `[dsv41-solo-wait]` line reports every 64 verifies.
-/// Verifies' or batched calls' Engram takes, counted for a debug line every 64 (`SoloWait`, `Dsv41Model.group_wait`):
-/// those whose takes found every row read, those that waited and the µs they waited, and the reads joined across a
-/// batch's states.
-const WaitCount = struct {
-    verifies: u64 = 0,
+/// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted for a
+/// `[dsv41-group-wait]` debug line every 64 calls on each rank: those whose takes found every row read, those that
+/// waited and the µs they waited, and the table reads joined across the batch's states (`Prefetch.readJoined`).
+pub const GroupWait = struct {
+    calls: u64 = 0,
     ready: u64 = 0,
     waited: u64 = 0,
     wait_us: u64 = 0,
@@ -6849,43 +6849,27 @@ const WaitCount = struct {
     /// The LRU's counts at the last line.
     last: edec.Counts = .{},
 
-    /// `pf`'s takes counted; at every 64th verify, the LRU's counts since the last line (the caller logs, then `clear`s).
-    fn note(w: *WaitCount, pf: *const engram.Prefetch) ?edec.Counts {
-        w.verifies += 1;
+    fn note(w: *GroupWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
+        w.calls += 1;
         w.joined += pf.joined.load(.acquire);
         if (pf.waits == 0) w.ready += 1 else {
             w.waited += 1;
             w.wait_us += @intCast(@max(pf.waited_us, 0));
         }
-        if (w.verifies % 64 != 0) return null;
+        if (w.calls % 64 != 0) return;
         const now = edec.counts();
-        defer w.last = now;
-        return now.since(w.last);
-    }
-
-    fn waitMs(w: *const WaitCount) f64 {
-        return @as(f64, @floatFromInt(w.wait_us)) / 1000;
-    }
-
-    fn clear(w: *WaitCount) void {
+        const c = now.since(w.last);
+        log.debug("[dsv41-group-wait] rank={d} calls=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
+            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, w.joined, c.early_asked, c.early_rows,
+            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (m.solo.engram) "on" else "off",
+        });
+        w.last = now;
         w.ready = 0;
         w.waited = 0;
         w.wait_us = 0;
         w.joined = 0;
     }
 };
-
-/// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted; every 64th logs the
-/// 64 since the last line on each rank.
-fn noteGroupCall(m: *Dsv41Model, pf: *const engram.Prefetch) void {
-    const k = &m.group_wait;
-    const c = k.note(pf) orelse return;
-    log.debug("[dsv41-group-wait] rank={d} calls=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
-        if (m.tp) |t| t.rank else 0, k.ready, k.waited, k.waitMs(), k.joined, c.early_asked, c.early_rows, c.early_waits,
-        @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (m.solo.engram) "on" else "off",
-    });
-    k.clear();
-}
 
 /// `engramAhead` of a group round's states: each state's first verify row (`t1s[k]`, known before its draft), read into
 /// the LRU as one early read a table while the draft runs. Its drafted rows are the verify's own prefetch's: which of
@@ -6923,7 +6907,13 @@ pub const SoloWait = struct {
     late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
-    count: WaitCount = .{},
+    verifies: u64 = 0,
+    /// Verifies whose Engram takes found every span read, those that waited, and the µs they waited.
+    ready: u64 = 0,
+    waited: u64 = 0,
+    wait_us: u64 = 0,
+    /// The LRU's counts at the last line.
+    last: edec.Counts = .{},
 
     /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` turns the early reads off, `host` the early commit and
     /// the late frees, `all` (or the bare token) both.
@@ -6936,14 +6926,23 @@ pub const SoloWait = struct {
 
     /// A verify chunk's Engram takes (`pf`), counted; every 64th verify logs the 64 since the last line.
     fn noteVerify(w: *SoloWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
-        const k = &w.count;
-        const c = k.note(pf) orelse return;
+        w.verifies += 1;
+        if (pf.waits == 0) w.ready += 1 else {
+            w.waited += 1;
+            w.wait_us += @intCast(@max(pf.waited_us, 0));
+        }
+        if (w.verifies % 64 != 0) return;
+        const now = edec.counts();
+        const c = now.since(w.last);
         log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early_commits={d} early={s} host={s}\n", .{
-            if (m.tp) |t| t.rank else 0, k.ready, k.waited, k.waitMs(), c.early_asked, c.early_rows,
+            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, c.early_asked, c.early_rows,
             c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, w.commits, if (w.engram) "on" else "off",
             if (w.late_free) "on" else "off",
         });
-        k.clear();
+        w.last = now;
+        w.ready = 0;
+        w.waited = 0;
+        w.wait_us = 0;
         w.commits = 0;
     }
 
@@ -11205,7 +11204,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     var prefetch: ?*engram.Prefetch = null;
     defer if (prefetch) |pf| pf.finish();
     // Runs before the finish above: a batched call's Engram takes, counted.
-    defer if (N > 1) if (prefetch) |pf| noteGroupCall(m, pf);
+    defer if (N > 1) if (prefetch) |pf| m.group_wait.note(m, pf);
     if (m.engrams.len > 0 and m.hash != null) {
         const per_row = m.engrams.len * ncols;
         var specs: [region_rows]engram.Prefetch.Spec = undefined;
