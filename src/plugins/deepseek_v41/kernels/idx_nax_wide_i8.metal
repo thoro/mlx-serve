@@ -163,6 +163,15 @@ int ek[2][8];
 bool t8[2] = {false, false};
 auto tile_units = [&](int n0, int buf, thread uint& coded) {
   coded = 1u;
+  // A tile inside the keys needs no bound a key.
+  if (n0 + KN <= nb) {
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+      ek[buf][i] = int(ke[n0 + (i >> 2) * 16 + int(fn) + (i & 3)]);
+      coded &= uint(ek[buf][i] != -128);
+    }
+    return;
+  }
   #pragma clang loop unroll(full)
   for (int i = 0; i < 8; ++i) {
     const int n = n0 + (i >> 2) * 16 + int(fn) + (i & 3);
@@ -208,9 +217,10 @@ for (int it = 0; it < it_n; ++it) {
     if (next16) load_raw(n0 + KN, nv0, nv1);
   }
   const bool tile8 = t8[buf];
+  // Read only by the int8 arm, which runs only where every key of the tile is coded.
   float sk[8];
   #pragma clang loop unroll(full)
-  for (int i = 0; i < 8; ++i) sk[i] = tile8 ? pow2(ek[buf][i]) : 0.0f;
+  for (int i = 0; i < 8; ++i) sk[i] = pow2(ek[buf][i]);
   tensor<threadgroup bfloat, ext_t, metal::tensor_inline> kt_t(kt[buf], ext_t(128, 32), str_t{1, KSTR});
   auto k0 = kt_t.template slice<128, 32>(0, 0);
   tensor<threadgroup int8_t, ext_t, metal::tensor_inline> kt8_t(kt8[buf], ext_t(128, 32), str_t{1, KSTR});
