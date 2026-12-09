@@ -5506,7 +5506,8 @@ fn registerStreamed(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 6, .n = DIM, .k = 256 }, .{ .rows = 16, .n = DIM, .k = 256 } },
     });
     // The twin's served launches (`gemv_twin.choices`) on the indexer's weights_proj (32 x 5120) and wk (128 x 512),
-    // a batch's ratio-1 compressor wkv (512 x 5120, `gemv_twin.served`'s default: up to 8 rows a threadgroup);
+    // a batch's ratio-1 compressor wkv (512 x 5120, `gemv_twin.served`'s default: up to 8 rows a threadgroup) and a plain
+    // DSpark main_proj (5120 x 15360) by its class at 4096 x 1024 (bm 8, bn 1, tm 4);
     // Engram's wkv (25600 x 6144) by its plan's class at 4096 x 1024 (the same MLX tiling: bm 8, bn 1).
     const twins = .{
         .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } }, 1024 },
@@ -5518,6 +5519,13 @@ fn registerStreamed(set: *kc.Set) !void {
         .{ 512, 5120, gtwin.Variant{ .nr = 6, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 512, .k = 5120 }}, 1024 },
         .{ 512, 5120, gtwin.Variant{ .nr = 7, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 7, .n = 512, .k = 5120 }}, 1024 },
         .{ 512, 5120, gtwin.Variant{ .nr = 8, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 8, .n = 512, .k = 5120 }, .{ .rows = 16, .n = 512, .k = 5120 } }, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 3, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 4, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 4, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 5, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 5, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 6, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 6, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 7, .tm = 4, .bm = 8 }, &[_]Shape{.{ .rows = 7, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 8, .tm = 4, .bm = 8 }, &[_]Shape{ .{ .rows = 8, .n = 4096, .k = 1024 }, .{ .rows = 16, .n = 4096, .k = 1024 } }, 1024 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 2, .n = 128, .k = 512 }, .{ .rows = 5, .n = 128, .k = 512 } }, 928 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }}, 1024 },
         .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }}, 1024 },

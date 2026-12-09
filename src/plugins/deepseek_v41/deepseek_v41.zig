@@ -2572,6 +2572,11 @@ fn warmTwin(m: *Dsv41Model) !void {
         // `batchProj`'s ratio-1 compressor rows.
         if (m.dec_batch != null and ly.ratio == 1) if (ly.comp) |*cw| if (cw.wkv.ext == null and cw.wkv.s.ctx == null) try gtwin.warm(m.s, cw.wkv.w);
     }
+    // `commitMainBatch`'s plain projections.
+    if (m.dec_batch != null) if (m.dspark) |*ds| {
+        if (ds.main_proj.ext == null and ds.main_proj.s.ctx == null) try gtwin.warm(m.s, ds.main_proj.w);
+        for (m.layers[m.n_layers..][0..m.n_mtp]) |*ly| if (ly.wkv.ext == null and ly.wkv.s.ctx == null and ly.wkv.w.ctx != null) try gtwin.warm(m.s, ly.wkv.w);
+    };
 }
 /// the gemv twin's served launches for each Engram layer's plain wkv (`engramWkv`'s), each
 /// launch shape compiled once (the layers share one shape).
@@ -11071,10 +11076,14 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    if (m.n_mtp > 0) for (states, 0..) |st, k| {
-        const mh = try sc.concat(sp.mh[k * targets ..][0..targets], -1);
-        if (verify) st.verify.?.mh = sc.out(mh) else try commitMain(&sc, m, st, mh, st.n);
-    };
+    if (m.n_mtp > 0) {
+        const mhs = try gpa.alloc(A, N);
+        defer gpa.free(mhs);
+        for (mhs, 0..) |*mh, k| mh.* = try sc.concat(sp.mh[k * targets ..][0..targets], -1);
+        if (verify) {
+            for (states, mhs) |st, mh| st.verify.?.mh = sc.out(mh);
+        } else if (!try commitMainBatch(&sc, m, states, mhs)) for (states, mhs) |st, mh| try commitMain(&sc, m, st, mh, st.n);
+    }
     for (states, chunks) |st, ch| st.n += ch.len;
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
@@ -11420,6 +11429,36 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
 }
 
 // ── DSpark ──────────────────────────────────────────────────────────────
+
+/// `commitMain` of a batched plain step's states (`mhs` their one main row each) at once under `dec_batch`: `main_proj`,
+/// its norm and each stage's kv projection over every state's row with the words of its own one-row call
+/// (`oneRowWords`), the rows roped at their own positions (`kvRows`), then each state's window row. False (nothing
+/// moved) where `main_proj`'s twin declines.
+fn commitMainBatch(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []const A) !bool {
+    const ds = &(m.dspark orelse return false);
+    const b = &(m.dec_batch orelse return false);
+    if (!m.dec_proj or states.len < 2) return false;
+    for (mhs) |mh| if (dim(mh, 0) != 1) return false;
+    const mh = try sc.concat(mhs, 0);
+    const main_x = try sc.rms((try oneRowWords(sc, m, &ds.main_proj, mh)) orelse return false, ds.main_norm, m.cfg.rms_norm_eps);
+    var pos_v: [region_rows]i32 = undefined;
+    for (states, pos_v[0..states.len]) |st, *v| v.* = @intCast(st.n);
+    const pos = try sc.ints(pos_v[0..states.len], &.{ci(states.len)});
+    for (states, mhs) |st, row| {
+        if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
+        st.mh = sc.out(row);
+    }
+    for (0..m.n_mtp) |si| {
+        const st_ly = &m.layers[m.n_layers + si];
+        // A stage whose kv projection the twins decline: each state's own, on its row of the norm (row-local).
+        const kv = if (try oneRowWords(sc, m, &st_ly.wkv, main_x)) |y| try kvRows(sc, m, b, st_ly, m.rope_plain.fwd, y, pos) else none;
+        for (states, 0..) |st, k| {
+            const row = if (kv.ctx != null) try sc.slice(kv, 0, k, k + 1) else try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, try sc.slice(main_x, 0, k, k + 1)), try sc.i(ci(st.n)));
+            try st.ds[si].write(row, st.n, sc.s);
+        }
+    }
+    return true;
+}
 
 /// Each stage's window rows for committed positions [p0, p0 + n): the main
 /// stream `main_norm(main_proj(hidden))` through the stage's own kv path.
@@ -18692,4 +18731,66 @@ test "dsv41 dec proj: 1, 2, 7 and 16 states take the batch's compressor projecti
         const want_q = try indexHeads(&sc, m, &m.layers[1].idx.?, try sc.slice(qr, 0, k, k + 1), starts[k]);
         try testing.expectEqual(k != 4, try fixture.sameWords(want_q, try sc.slice(p.iq, 0, k, k + 1)));
     }
+}
+
+test "dsv41 dec proj: 2, 7 and 16 states' DSpark windows and main rows from one batched commit are each state's own commit's, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.dec_batch = try DecBatch.build();
+    defer {
+        m.dec_batch.?.deinit();
+        m.dec_batch = null;
+    }
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    const targets = m.cfg.dsv4_n_dspark_target_layers;
+    // Positions inside the first window, at its edge, past it and far on; each step writes its state's next ring row.
+    const at = [region_rows]usize{ 3, 127, 128, 129, 1024, 1025, 60, 2000, 5, 255, 256, 7000, 1, 0, 300, 4097 };
+    for ([_]usize{ 1, 2, 7, 16 }) |N| for (0..2) |plant| {
+        var want: [region_rows]State = undefined;
+        var got: [region_rows]State = undefined;
+        var made: usize = 0;
+        defer for (want[0..made], got[0..made]) |*x, *y| {
+            x.deinit();
+            y.deinit();
+        };
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var mhs: [region_rows]A = undefined;
+        var ptrs: [region_rows]*State = undefined;
+        for (0..N) |k| {
+            want[k] = try initState(m, gpa);
+            got[k] = initState(m, gpa) catch |e| {
+                want[k].deinit();
+                return e;
+            };
+            made += 1;
+            try fx.fillWindows(&want[k], at[k]);
+            got[k].n = at[k];
+            for (got[k].ds, want[k].ds) |*g, w| {
+                _ = mlx.mlx_array_free(g.buf);
+                g.buf = sc.out(try sc.op1(mlx.mlx_copy, w.buf));
+            }
+            mhs[k] = try sc.keep(try fx.normal(&.{ 1, ci(targets * m.cfg.hidden_size) }, m.act, 0, 1));
+            ptrs[k] = &got[k];
+        }
+        for (want[0..N], mhs[0..N]) |*st, mh| try commitMain(&sc, m, st, mh, st.n);
+        // Planted control: state 1 commits state 0's main row; its windows alone must differ.
+        var got_mhs = mhs;
+        if (plant == 1) got_mhs[1] = mhs[0];
+        try testing.expectEqual(N > 1, try commitMainBatch(&sc, m, ptrs[0..N], got_mhs[0..N]));
+        if (N == 1) continue;
+        for (want[0..N], got[0..N], 0..) |*x, *y, k| {
+            const planted = plant == 1 and k == 1;
+            try testing.expectEqual(!planted, try fixture.sameWords(x.mh, y.mh));
+            for (x.ds, y.ds) |r, s| try testing.expectEqual(!planted, try fixture.sameWords(r.buf, s.buf));
+        }
+    };
 }
