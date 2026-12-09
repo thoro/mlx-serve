@@ -4104,8 +4104,9 @@ test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own
     const t = std.testing;
     const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
     const pl = try dsv41TensorPlan(&c, true, 2);
-    // A whole decode batch, whatever the GPU.
-    try t.expectEqual(@as(u8, dsv41_mod.region_rows), pl.moe_rows);
+    // A wide verify (16 users, a draft block of 3), whatever the GPU.
+    try t.expectEqual(@as(u8, 64), pl.moe_rows);
+    try t.expectEqual(@as(usize, pl.moe_rows), dsv41_mod.tp_moe_cap);
     try t.expectEqual((dsv41_mod.InitOpts{}).tp_moe_rows, pl.moe_rows);
     const id: u64 = 0x1234_5678_9abc_def0;
     var got = try Plan.parse(pl.msg(4));

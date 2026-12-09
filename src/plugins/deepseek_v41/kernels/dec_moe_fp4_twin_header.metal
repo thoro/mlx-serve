@@ -1,0 +1,278 @@
+// dec_moe_fp4_twin: the decode MoE's two launches traversed expert-major, so a call of up to 64 rows reads each routed
+// expert of its union once. A pass decodes an expert's codes once for up to RG of its rows and runs, for each row, the
+// statements `dec_moe_fp4_up` / `dec_moe_fp4_down` run for it: the same products, summed in the same order.
+
+// The eight e2m1 codes of word `a` (code i in bits 4i..4i+3) as `dec_fp4_pair` decodes them, codes i and i + 4 a shift.
+inline void dec_fp4_word(uint a, thread float (&v)[8]) {
+  const float2 p0 = float2(as_type<half2>(((a << 9) & 0x0E000E00u) | ((a << 12) & 0x80008000u)));
+  const float2 p1 = float2(as_type<half2>(((a << 5) & 0x0E000E00u) | ((a << 8) & 0x80008000u)));
+  const float2 p2 = float2(as_type<half2>(((a << 1) & 0x0E000E00u) | ((a << 4) & 0x80008000u)));
+  const float2 p3 = float2(as_type<half2>(((a >> 3) & 0x0E000E00u) | (a & 0x80008000u)));
+  v[0] = p0.x;
+  v[1] = p1.x;
+  v[2] = p2.x;
+  v[3] = p3.x;
+  v[4] = p0.y;
+  v[5] = p1.y;
+  v[6] = p2.y;
+  v[7] = p3.y;
+}
+
+// `dec_fp4_up_routed` for the M rows `xr` of x: expert row `row` (gate, acc[m][0]) and `row + N` (up, acc[m][1]).
+template <int M, int K, int N, typename T>
+inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[2]) {
+  constexpr uint KW = K / 8, KG = K / 32, UPL = K / 1024;
+  const device uint4* w0 = (const device uint4*)(w + row * KW) + lane;
+  const device uint4* w1 = (const device uint4*)(w + (row + N) * KW) + lane;
+  const device uint8_t* s0 = sc + row * KG + lane;
+  const device uint8_t* s1 = sc + (row + N) * KG + lane;
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m][0] = acc[m][1] = 0.0f;
+#pragma unroll
+  for (uint k = 0; k < UPL; ++k) {
+    const uint4 q0 = w0[32 * k], q1 = w1[32 * k];
+    const float f0 = dec_fp4_scale(uint(s0[32 * k])), f1 = dec_fp4_scale(uint(s1[32 * k]));
+    float d[M][2];
+#pragma unroll
+    for (int m = 0; m < M; ++m) d[m][0] = d[m][1] = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      float g[8], u[8];
+      dec_fp4_word(q0[c], g);
+      dec_fp4_word(q1[c], u);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[(32 * k + lane) * 4 + c];
+        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          d[m][0] = fma(xf[i], g[i], d[m][0]);
+          d[m][1] = fma(xf[i], u[i], d[m][1]);
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      acc[m][0] = fma(f0, d[m][0], acc[m][0]);
+      acc[m][1] = fma(f1, d[m][1], acc[m][1]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    acc[m][0] = simd_sum(acc[m][0]);
+    acc[m][1] = simd_sum(acc[m][1]);
+  }
+}
+
+// Output column n of the M routed slots at `slots` (slot s = row s / TOPK, pick s % TOPK) through `row`'s expert.
+template <int M, int K, int N, int TOPK, typename T>
+inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, const device uint32_t* slots, const device float* wts, float lim, uint n, device T* out, uint lane) {
+  uint xr[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) xr[m] = slots[m] / TOPK;
+  float acc[M][2];
+  dec_twin_up_routed<M, K, N, T>(w, sc, row, x, xr, lane, acc);
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint s = slots[m];
+      out[(xr[m] * (TOPK + 1) + s % TOPK) * N + n] = dec_up_act<T>(acc[m][0], acc[m][1], lim, wts[s]);
+    }
+  }
+}
+
+// Output column n of the shared expert's slot of rows r0 .. r0 + M - 1.
+template <int M, int K, int N, int TOPK, typename T>
+inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* ss, uint n, const device T* x, uint r0, float lim, device T* out, uint lane) {
+  float acc[M][2];
+  dec_up_shared<M, K, N, T>(sw, ss, n, x + size_t(r0) * K, lane, acc);
+  if (lane == 0) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) out[((r0 + m) * (TOPK + 1) + TOPK) * N + n] = dec_up_act<T>(acc[m][0], acc[m][1], lim, 1.0f);
+  }
+}
+
+// The two up passes for a runtime count m (1..M): one instantiation a count, so a pass computes no row it drops.
+template <int M, int K, int N, int TOPK, typename T>
+inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, const device uint32_t* slots, const device float* wts, float lim, uint n, device T* out, uint lane, uint m) {
+  if (m == uint(M)) {
+    dec_twin_up_slots<M, K, N, TOPK, T>(w, sc, row, x, slots, wts, lim, n, out, lane);
+  } else if constexpr (M > 1) {
+    dec_twin_up_slots_m<M - 1, K, N, TOPK, T>(w, sc, row, x, slots, wts, lim, n, out, lane, m);
+  }
+}
+
+template <int M, int K, int N, int TOPK, typename T>
+inline void dec_twin_up_shared_m(const device uint32_t* sw, const device uint8_t* ss, uint n, const device T* x, uint r0, float lim, device T* out, uint lane, uint m) {
+  if (m == uint(M)) {
+    dec_twin_up_shared<M, K, N, TOPK, T>(sw, ss, n, x, r0, lim, out, lane);
+  } else if constexpr (M > 1) {
+    dec_twin_up_shared_m<M - 1, K, N, TOPK, T>(sw, ss, n, x, r0, lim, out, lane, m);
+  }
+}
+
+// `dec_fp4_down_routed` for the M slots `xr` of x and the DC bank rows row0 + c + NC q (q < DC) a lane sums, then the
+// launch's lane sums (`dec_moe_fp4_down`): lanes below NC hold column c + NC q of each slot.
+template <int M, int DC, int K, int NC, typename T>
+inline void dec_twin_down_routed(const device uint32_t* w, const device uint8_t* sc, size_t row0, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[DC]) {
+  constexpr uint NU = K / 32, STEP = 32 / NC;
+  const uint c = lane % NC;
+  const device uint4* wp[DC];
+  const device uint8_t* sp[DC];
+#pragma unroll
+  for (int q = 0; q < DC; ++q) {
+    const size_t row = row0 + c + NC * q;
+    wp[q] = (const device uint4*)(w + row * (K / 8));
+    sp[q] = sc + row * (K / 32);
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q) acc[m][q] = 0.0f;
+  for (uint u = lane / NC; u < NU; u += STEP) {
+    uint4 qv[DC];
+    float f[DC];
+#pragma unroll
+    for (int q = 0; q < DC; ++q) {
+      qv[q] = wp[q][u];
+      f[q] = dec_fp4_scale(uint(sp[q][u]));
+    }
+    float d[M][DC];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int q = 0; q < DC; ++q) d[m][q] = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+      float wv[DC][8];
+#pragma unroll
+      for (int q = 0; q < DC; ++q) dec_fp4_word(qv[q][cc], wv[q]);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
+        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+#pragma unroll
+        for (int q = 0; q < DC; ++q)
+#pragma unroll
+          for (int i = 0; i < 8; ++i) d[m][q] = fma(xf[i], wv[q][i], d[m][q]);
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int q = 0; q < DC; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q)
+#pragma unroll
+      for (uint o = 16; o >= uint(NC); o >>= 1) acc[m][q] += simd_shuffle_xor(acc[m][q], o);
+}
+
+// `dec_fp4_down_shared` likewise: the shared expert's down rows d0 + c + NC q (mxfp8) against the M slots `xr`.
+template <int M, int DC, int K, int NC, typename T>
+inline void dec_twin_down_shared(const device uint32_t* sw, const device uint8_t* ss, uint d0, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[DC]) {
+  constexpr uint NU = K / 32, STEP = 32 / NC;
+  const uint c = lane % NC;
+  const device uint4* wp[DC];
+  const device uint8_t* sp[DC];
+#pragma unroll
+  for (int q = 0; q < DC; ++q) {
+    const size_t row = d0 + c + NC * q;
+    wp[q] = (const device uint4*)(sw + row * (K / 4));
+    sp[q] = ss + row * (K / 32);
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q) acc[m][q] = 0.0f;
+  for (uint u = lane / NC; u < NU; u += STEP) {
+    uint qs[DC][8];
+    float f[DC];
+#pragma unroll
+    for (int q = 0; q < DC; ++q) {
+      const uint4 q0 = wp[q][2 * u], q1 = wp[q][2 * u + 1];
+      qs[q][0] = q0.x;
+      qs[q][1] = q0.y;
+      qs[q][2] = q0.z;
+      qs[q][3] = q0.w;
+      qs[q][4] = q1.x;
+      qs[q][5] = q1.y;
+      qs[q][6] = q1.z;
+      qs[q][7] = q1.w;
+      const uint e = uint(sp[q][u]);
+      f[q] = as_type<float>(e == 0u ? 0x400000u : (e << 23)) * 256.0f;
+    }
+    float d[M][DC];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int q = 0; q < DC; ++q) d[m][q] = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+      float4 a[DC], b[DC];
+#pragma unroll
+      for (int q = 0; q < DC; ++q) {
+        a[q] = dec_up_e4m3x4(qs[q][2 * cc]);
+        b[q] = dec_up_e4m3x4(qs[q][2 * cc + 1]);
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
+        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+#pragma unroll
+        for (int q = 0; q < DC; ++q) {
+          float dd = d[m][q];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            dd = fma(xf[i], a[q][i], dd);
+            dd = fma(xf[4 + i], b[q][i], dd);
+          }
+          d[m][q] = dd;
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int q = 0; q < DC; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q)
+#pragma unroll
+      for (uint o = 16; o >= uint(NC); o >>= 1) acc[m][q] += simd_shuffle_xor(acc[m][q], o);
+}
+
+// The down passes over M part rows `xr` (each an x row: slot r (TOPK + 1) + j), shared or through the expert at row0,
+// each slot's DC x NC columns from d0 written by the lanes below NC.
+template <int M, int DC, int K, int N, int NC, typename T>
+inline void dec_twin_down_pass(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane) {
+  float acc[M][DC];
+  if (shared) {
+    dec_twin_down_shared<M, DC, K, NC, T>(w, sc, d0, x, xr, lane, acc);
+  } else {
+    dec_twin_down_routed<M, DC, K, NC, T>(w, sc, row0, x, xr, lane, acc);
+  }
+  if (lane < uint(NC)) {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int q = 0; q < DC; ++q) parts[size_t(xr[m]) * N + d0 + lane + NC * q] = acc[m][q];
+  }
+}
+
+// The down pass for a runtime count m (1..M) of slots: routed `slots` (row0 the expert's), or rows r0.. (shared).
+template <int M, int DC, int K, int N, int NC, int TOPK, typename T>
+inline void dec_twin_down_m(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, const device uint32_t* slots, uint r0, device float* parts, uint lane, uint m) {
+  if (m == uint(M)) {
+    uint xr[M];
+#pragma unroll
+    for (int i = 0; i < M; ++i) xr[i] = shared ? (r0 + i) * (TOPK + 1) + TOPK : slots[i] / TOPK * (TOPK + 1) + slots[i] % TOPK;
+    dec_twin_down_pass<M, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane);
+  } else if constexpr (M > 1) {
+    dec_twin_down_m<M - 1, DC, K, N, NC, TOPK, T>(shared, w, sc, row0, d0, x, slots, r0, parts, lane, m);
+  }
+}

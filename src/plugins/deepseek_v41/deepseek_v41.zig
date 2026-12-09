@@ -679,8 +679,8 @@ pub const Dsv41Model = struct {
     /// Tensor parallel: every rank holds its slice of the DSpark stages and its rows of the Markov head, and drafts with
     /// rank 0 (`InitOpts.draft_shard`).
     draft_shard: bool = false,
-    /// `moeFused`'s unit expand at rows 1..`dkern.moe_fp4.max_rows` (`.pre` the zero stream), made once at load.
-    tp_units: [dkern.moe_fp4.max_rows]Split = undefined,
+    /// `moeFused`'s unit expand at rows 1..`tp_moe_cap` (`.pre` the zero stream): views of one, made once at load.
+    tp_units: [tp_moe_cap]Split = undefined,
     /// The most rows `moeFused` takes (`InitOpts.tp_moe_rows`): rank 0's cap, the same on every rank.
     tp_moe_rows: usize = tp_moe_cap,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
@@ -864,7 +864,7 @@ pub const Dsv41Model = struct {
 /// CED (the tech report's causal encoder-decoder): the decoder's first layer, when the layout has one. Every layer from
 /// the last KV source on reads ratio-1 rows, so a prefill chunk runs them over its last `sliding_window` rows only.
 /// Engram layers must sit in the encoder and the DSpark targets in the decoder, where the rows they read exist.
-/// The fused decode kernels a layer's rows (up to `dkern.max_rows`; the mxfp4 MoE on a tensor rank up to `region_rows`)
+/// The fused decode kernels a layer's rows (up to `dkern.max_rows`; the mxfp4 MoE on a tensor rank up to `tp_moe_cap`)
 /// take where they serve the shapes and formats; a null kernel keeps today's chain for its stretch.
 pub const Dec = struct {
     in_proj: ?dkern.in_proj.Kernels = null,
@@ -1309,6 +1309,21 @@ fn ownConst(m: *Dsv41Model, shape: []const c_int, dt: mlx.mlx_dtype, v: f32) !A 
     defer _ = mlx.mlx_array_free(one);
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_full(&o, shape.ptr, shape.len, one, dt, m.s));
+    _ = try m.own(o);
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+/// The first `rows` rows of `x` (any rank; evaluated, owned by the model): a view, no copy.
+fn ownLead(m: *Dsv41Model, x: A, rows: usize) !A {
+    const sh = mlx.getShape(x);
+    var start: [4]c_int = @splat(0);
+    var stop: [4]c_int = undefined;
+    @memcpy(stop[0..sh.len], sh);
+    stop[0] = ci(rows);
+    const step: [4]c_int = @splat(1);
+    var o = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&o, x, &start, sh.len, &stop, sh.len, &step, sh.len, m.s));
     _ = try m.own(o);
     try mlx.check(mlx.mlx_array_eval(o));
     return o;
@@ -2424,10 +2439,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     try probeTopkThreads(gpa, m);
     if (mlx.streamIsGpu(s)) m.dec = try Dec.init(gpa, cfg);
-    if (opts.tp != null and m.dec.moe_fp4 != null) for (&m.tp_units, 1..) |*u, R| {
-        const r = ci(R);
-        u.* = .{ .pre = try ownConst(m, &.{ r, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ r, 1 }, .float32, 1), .comb = try ownConst(m, &.{ r, 1, 1 }, .float32, 0) };
-    };
+    if (opts.tp != null and m.dec.moe_fp4 != null) {
+        const n = ci(tp_moe_cap);
+        const all: Split = .{ .pre = try ownConst(m, &.{ n, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ n, 1 }, .float32, 1), .comb = try ownConst(m, &.{ n, 1, 1 }, .float32, 0) };
+        for (&m.tp_units, 1..) |*u, R| u.* = .{ .pre = try ownLead(m, all.pre, R), .post = try ownLead(m, all.post, R), .comb = try ownLead(m, all.comb, R) };
+    }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
         // The routes are read where the tensor split's FFN hands them out of its region (`tpFfn`).
@@ -5724,9 +5740,10 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// (JACCL accumulates in f32 and rounds once); `bf16` does so at any size; `f32` sums a wider part wider past a pair.
 pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 
-/// Rank 0's cap on the rows a tensor rank's fused mxfp4 MoE takes (`moeFused`): a whole decode batch, on any GPU. Its
-/// plan carries the cap, so every rank takes the launches (bf16 parts) or the chain (f32 parts) at the same rows.
-pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
+/// Rank 0's cap on the rows a tensor rank's fused mxfp4 MoE takes (`moeFused`): a wide verify, on any GPU. Its plan
+/// carries the cap, so every rank takes the launches or their twin (bf16 parts) or the chain (f32 parts) at the same
+/// rows.
+pub const tp_moe_cap: usize = dkern.moe_fp4.twin_rows;
 
 /// What rank 0 decides for every rank of a tensor group, read from its own environment (`forLeader`) and carried to
 /// the workers as one word: each choice sets which collectives a rank issues or their shapes, or the words it computes.
@@ -6585,17 +6602,13 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
-/// The routed and shared rows this rank holds on the fused mxfp4 launches (`[R, dim]`), or null where they decline or R
-/// passes the group's cap (`tp_moe_rows`): the down launch's hc expand over one copy with no residual and a unit post
-/// is the MoE output itself.
+/// The routed and shared rows this rank holds on the fused mxfp4 launches or, from `twin_from` rows, their twin (the
+/// same words a row), as `[R, dim]`; null where they decline or R passes the group's cap (`tp_moe_rows`).
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
-    if (dim(h, 0) > m.tp_moe_rows) return null;
-    const act = try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts) orelse return null;
     const R = dim(h, 0);
-    const one = &m.tp_units[R - 1];
-    const y = try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, one.pre, one) orelse return null;
-    return try sc.reshape(y, &.{ ci(R), ci(dim(h, 1)) });
+    if (R > m.tp_moe_rows) return null;
+    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], R >= dkern.moe_fp4.twin_from);
 }
 
 /// wo_b through the routes on the fused `ffn_in` launches: the new stream, the FFN's normed input, split and routes.
