@@ -16499,8 +16499,9 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
             // q_rows and attn_out on the rows twin where this GPU builds it, then in `rowSlices`.
             const sliced = kind == .q_rows or kind == .attn_out;
             const built = m.rows_twin;
+            // attn_in and ffn_pre have no twin projection: one arm, the twin off (their path stays whole).
             const arms = [_]bool{ true, false };
-            for (arms[0..if (sliced) 2 else 1]) |twin_arm| for (path_widths) |width| {
+            for (arms[if (sliced) 0 else 1..]) |twin_arm| for (path_widths) |width| {
                 if (sliced and twin_arm and built == null) {
                     if (width == path_widths[0]) std.debug.print("[region-rows] layer={d} region={s}: no rows twin on this GPU\n", .{ li, @tagName(kind) });
                     continue;
