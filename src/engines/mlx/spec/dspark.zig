@@ -771,11 +771,7 @@ fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Cali
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
     const r = rate orelse return dflash_policy.chooseRows(p[0..n], costs);
-    if (acc) |a| {
-        var measured: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        dflash_policy.measuredPlaces(a, measured[0..n]);
-        for (p[0..n], measured[0..n]) |*x, m| x.* = @max(x.*, m);
-    }
+    if (acc) |a| dflash_policy.floorMeasured(a, p[0..n]);
     return dflash_policy.chooseRowsAt(p[0..n], costs, r);
 }
 

@@ -420,6 +420,9 @@ pub const Transformer = struct {
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
     /// The same on a tensor pair's table, by verify bucket (`MLX_SERVE_DSV41_GROUP_BUCKETS`). Inference thread only.
     dspark_bucket_cost: @import("spec/dflash/policy.zig").BucketCost = .{},
+    /// The same measured on this process's group rounds, with the group's rate and backoff (`dsv41-group-costs`).
+    /// Inference thread only.
+    dspark_group_measured: @import("spec/dflash/policy.zig").GroupMeasured = .{},
     /// What a lone request's DSpark round costs, by verify rows (`MLX_SERVE_DSV41_SOLO_COSTS`). Inference thread only.
     dspark_solo_cost: @import("spec/dflash/policy.zig").SoloCost = .{},
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.

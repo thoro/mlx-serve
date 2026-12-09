@@ -152,6 +152,7 @@ const Kind = enum { plain, copy, stage };
 /// verify rows the group's pricing buys, one batched verify, its accept under its own sampling, its kept prefix.
 /// `out[k]` is `gens[k]`'s committed block, its tokens owned through `allocs[k]`.
 pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult) !void {
+    const round_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const n = gens.len;
     const xfm = gens[0].xfm;
     const mdl = intree.dsv41(xfm).?;
@@ -175,13 +176,19 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const force = dspark.forcedDepth();
     // `MLX_SERVE_DSV41_GROUP_BUCKETS`: the verify's rows in all and the slots that draft, from each slot's own counts.
     const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
+    // `dsv41-group-costs`: the rows priced on the round costs this process measures, at the group's own rate.
+    const measured = force == null and !bucketed and env.on(.DSV41_GROUP_COSTS);
+    const gm = &xfm.dspark_group_measured;
+    const block = dsv41_mod.groupBlock(mdl);
+    // Measured: a slot's own backoff decides whether it would draft, the group's whether any slot does this round.
+    const group_drafts = !measured or gm.mayDraft();
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
         const copy = if (force == 0) 0 else dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
-        const stage = copy == 0 and if (gen.dspark_pol) |*pol| pol.drafting.groupStages(force, bucketed) else force != 0;
+        const stage = copy == 0 and (if (gen.dspark_pol) |*pol| pol.drafting.groupStages(force, bucketed) else force != 0) and group_drafts;
         kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
         const ids_k = try gpa.alloc(u32, copy + 1);
         ids_k[0] = t1;
@@ -202,7 +209,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             log.info("[dspark-group] bucketed verify engaged: rows 16/24/32/48/64 at 16 slots seeded {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms and draft {d:.1} ms for 16 slots, then measured; up to {d} drafts a slot; a round drafts only to beat the plain step by {d:.0}%\n", .{ t[0], t[1], t[2], t[3], t[4], bcost.draftMs(16), dflash_policy.BUCKET_DEPTH, 100 * dflash_policy.WIDE_MARGIN });
             buckets_logged = true;
         }
-        expect = planGroupBuckets(gens, kinds[0..n], drafts[0..n], caps[0..n], suffix[0..n], dsv41_mod.groupBlock(mdl), bcost, depth[0..n]);
+        expect = planGroupBuckets(gens, kinds[0..n], drafts[0..n], caps[0..n], suffix[0..n], block, bcost, depth[0..n]);
         // A slot the plan gives no draft runs its one row.
         for (kinds[0..n], depth[0..n]) |*kind, d| if (kind.* == .stage and d == 0) {
             kind.* = .plain;
@@ -245,6 +252,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             .copy => if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1,
             .plain => unreachable,
         };
+        // Measured: a drafted slot's draft is priced at no less than its own measured acceptance at its place.
+        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
@@ -253,6 +262,10 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         _ = dflash_policy.forcedGroupRows(p[0..n], f, rows_k[0..n]);
     } else if (bucketed) {
         for (rows_k[0..n], depth[0..n], p[0..n]) |*r, d, pk| r.* = @min(d, @as(u32, @intCast(pk.len)));
+    } else if (measured) {
+        var extra: [dflash_policy.GroupMeasured.EXTRA + 1]f32 = undefined;
+        gm.extraCosts(&extra);
+        expect = dflash_policy.chooseGroupRowsAt(p[0..n], &extra, gm.rateAt(n), rows_k[0..n]);
     } else {
         const costs = cost.costs(n);
         expect = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
@@ -355,6 +368,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 };
                 gen.dspark_stats.record(@intCast(d.len), accepted[k]);
                 if (bucketed) if (gen.dspark_pol) |*pol| bcost.learn(&pol.acc, @intCast(d.len), accepted[k]);
+                if (measured) if (gen.dspark_pol) |*pol| pol.acc.observe(@intCast(d.len), accepted[k]);
             },
             .copy => {
                 gen.dspark_copies += 1;
@@ -371,6 +385,20 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
     if (bucketed) {
         if (n_stage == 0) bcost.quiet();
+        return;
+    }
+    if (measured) {
+        // The table, the rate and the group's backoff learn the round; each staged slot's backoff is charged its drafts.
+        var r: dflash_policy.GroupMeasured.Round = .{ .slots = n, .staged = n_stage, .block = block, .rows = rows, .kept = kept, .held = !group_drafts, .verify_ms = verify_ms, .draft_ms = draft_ms, .round_ms = msOf(round_watch.read()) };
+        for (kinds[0..n], rows_k[0..n], accepted[0..n]) |kind, b, a| if (kind == .stage) {
+            r.drafted += b;
+            r.gained += a;
+        };
+        if (gm.learn(r)) |w| {
+            const per: f32 = @floatFromInt(w.rounds);
+            log.info("[dspark-group] measured costs: plain {d:.1} ms at 16 slots, draft rows add {d:.1} ms for the first and {d:.2} ms a row after, draft {d:.1} ms at 16 staged (block {d}); last {d} rounds a round: {d:.1} slots, {d:.1} rows, {d:.1} kept, {d:.1} staged, {d} held plain by the group; {d:.0} tok/s\n", .{ gm.plainMs(16), gm.extraMs(1), gm.rowSlope(32), gm.draftMs(16, block), block, w.rounds, w.slots / per, w.rows / per, w.kept / per, w.staged / per, w.held, 1000 * gm.rateAt(n) });
+        }
+        for (gens, kinds[0..n], p[0..n], rows_k[0..n]) |gen, kind, pk, b| if (kind == .stage) if (gen.dspark_pol) |*pol| gm.chargeSlot(&pol.drafting, pk[0..b], r);
         return;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));

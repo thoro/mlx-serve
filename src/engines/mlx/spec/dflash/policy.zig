@@ -124,13 +124,17 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
-        const wall = @min(took, STALL * if (self.wall > 0) self.wall else gain);
+        self.charge(gain, @min(took, STALL * if (self.wall > 0) self.wall else gain));
+    }
+
+    /// A drafted round priced from a cost table (`dsv41-group-costs`): `gain` and `cost` in ms, no stall to cap.
+    pub fn charge(self: *Drafting, gain: f32, cost: f32) void {
         if (self.wall <= 0) {
             self.gain = gain;
-            self.wall = wall;
+            self.wall = cost;
         } else {
             self.gain += ALPHA * (gain - self.gain);
-            self.wall += ALPHA * (wall - self.wall);
+            self.wall += ALPHA * (cost - self.wall);
         }
         if (self.gain >= self.wall) {
             self.owed = 0;
@@ -147,25 +151,20 @@ pub const MAX_GROUP_ROWS: u32 = 256;
 
 pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 
-/// Verify rows for slots sharing one batched verify. `p[k]` is slot k's per-draft acceptance as `chooseRows` reads it,
-/// `costs[r]` the verify's ms at `r` rows in all, the slots' `t1` rows included. The most tokens any `r` rows buy are the
-/// `r` likeliest drafts (a slot's in order), so the choice is the `r` with the best expected tokens per ms, the fewer
-/// rows on a near tie. Writes slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
-pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts: []u32) f32 {
-    const n = p.len;
-    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS);
+/// The likeliest drafts across slots, one at a time (a slot's own in order): `picks[i]` is the slot of the i-th, and
+/// `tokens[i + 1]` the expected tokens over the slots' `t1` rows and the first i + 1 picks (`tokens[0]` = the slots).
+/// Returns the picks made. `p[k]` is slot k's per-draft acceptance as `chooseRows` reads it.
+fn groupPicks(p: []const []const f32, picks: []u8, tokens: []f32) usize {
     var alive: [MAX_GROUP_ROWS]f32 = @splat(1);
     var next: [MAX_GROUP_ROWS]u32 = @splat(0);
-    var picks: [MAX_GROUP_ROWS]u8 = undefined;
-    var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
-    tokens[n] = @floatFromInt(n);
-    var r = n;
-    while (r < MAX_GROUP_ROWS) {
+    tokens[0] = @floatFromInt(p.len);
+    var m: usize = 0;
+    while (m < picks.len) {
         var pick: ?usize = null;
         var gain: f32 = 0;
         for (p, 0..) |pk, k| {
             if (next[k] >= pk.len) continue;
-            const g = alive[k] * (if (pk[next[k]] >= 0) @min(pk[next[k]], 1) else 0); // a NaN is no acceptance
+            const g = alive[k] * acceptance(pk[next[k]]);
             if (g > gain) {
                 pick = k;
                 gain = g;
@@ -174,19 +173,67 @@ pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts:
         const k = pick orelse break;
         alive[k] = gain;
         next[k] += 1;
-        picks[r - n] = @intCast(k);
-        r += 1;
-        tokens[r] = tokens[r - 1] + gain;
+        picks[m] = @intCast(k);
+        m += 1;
+        tokens[m] = tokens[m - 1] + gain;
     }
+    return m;
+}
+
+/// An acceptance in [0, 1]; a NaN is none.
+fn acceptance(p: f32) f32 {
+    return if (p >= 0) @min(p, 1) else 0;
+}
+
+/// The tokens drafts verified in order are expected to add: `p[k]` = P(draft k kept | the drafts before it were).
+pub fn expectedTokens(p: []const f32) f32 {
+    var alive: f32 = 1;
+    var sum: f32 = 0;
+    for (p) |x| {
+        alive *= acceptance(x);
+        sum += alive;
+    }
+    return sum;
+}
+
+/// Verify rows for slots sharing one batched verify. `p[k]` is slot k's per-draft acceptance as `chooseRows` reads it,
+/// `costs[r]` the verify's ms at `r` rows in all, the slots' `t1` rows included. The most tokens any `r` rows buy are the
+/// `r` likeliest drafts (a slot's in order), so the choice is the `r` with the best expected tokens per ms, the fewer
+/// rows on a near tie. Writes slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
+pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts: []u32) f32 {
+    const n = p.len;
+    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS);
+    var picks: [MAX_GROUP_ROWS]u8 = undefined;
+    var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
+    const m = groupPicks(p, picks[0 .. MAX_GROUP_ROWS - n], &tokens);
     var best: f32 = 0;
-    for (n..r + 1) |rr| best = @max(best, tokens[rr] / costs[rr]);
-    var chosen = n;
-    for (n..r + 1) |rr| if (tokens[rr] / costs[rr] >= best * (1 - spec_rounds.ROW_TIE)) {
-        chosen = rr;
+    for (0..m + 1) |x| best = @max(best, tokens[x] / costs[n + x]);
+    var chosen: usize = 0;
+    for (0..m + 1) |x| if (tokens[x] / costs[n + x] >= best * (1 - spec_rounds.ROW_TIE)) {
+        chosen = x;
         break;
     };
     @memset(drafts[0..n], 0);
-    for (picks[0 .. chosen - n]) |k| drafts[k] += 1;
+    for (picks[0..chosen]) |k| drafts[k] += 1;
+    return tokens[chosen];
+}
+
+/// Verify rows for slots sharing one batched verify, priced at the group's own `rate` (tokens a ms): the drafts that earn
+/// the most expected tokens less `rate` x what they add to the verify, `extra[x]` the ms that x drafts in all add (the
+/// draft is spent before this choice). The likeliest drafts first, as `chooseGroupRows`; the fewer on a tie. Writes
+/// slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
+pub fn chooseGroupRowsAt(p: []const []const f32, extra: []const f32, rate: f32, drafts: []u32) f32 {
+    const n = p.len;
+    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS and extra.len >= 1);
+    var picks: [MAX_GROUP_ROWS]u8 = undefined;
+    var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
+    const m = groupPicks(p, picks[0..@min(MAX_GROUP_ROWS - n, extra.len - 1)], &tokens);
+    var chosen: usize = 0;
+    for (1..m + 1) |x| {
+        if (tokens[x] - rate * extra[x] > tokens[chosen] - rate * extra[chosen]) chosen = x;
+    }
+    @memset(drafts[0..n], 0);
+    for (picks[0..chosen]) |k| drafts[k] += 1;
     return tokens[chosen];
 }
 
@@ -381,57 +428,17 @@ fn rowGap(rows: []const u32, a: usize, b: usize) u32 {
 /// row more, draft 3.4 ms). A row count is priced at its own rounds' mean, shrunk toward a line through every row
 /// count's mean, so a row count with few rounds (a deep one, a long copy) is priced from the ones measured.
 pub const SoloCost = struct {
-    const SEED_ONE: f32 = 13.0;
-    const SEED_ROW: f32 = 2.45;
     const SEED_DRAFT: f32 = 3.4;
-    /// Rounds the seed line is worth at rows 1 and 6, and the line is worth to a row count's own mean.
-    const SEED_WEIGHT: f32 = 2;
-    const LINE_WEIGHT: f32 = 8;
-    /// Rounds a mean averages before it moves a tenth a round.
-    const MEAN_ROUNDS: u8 = 10;
 
-    /// Each row count's (index = rows - 1) mean verify ms and its rounds (the first one not taken), and the draft's.
-    mean: [MAX_ROWS]f32 = @splat(0),
-    rounds: [MAX_ROWS]u8 = @splat(0),
+    /// The verify by rows (index = rows - 1), the seed held at rows 1 and 6.
+    verify: MeasuredLine(MAX_ROWS) = .{ .a = 13.0, .b = 2.45, .seed_at = .{ 0, 5 } },
+    /// The draft's mean ms and its rounds (the first one not taken).
     draft: f32 = SEED_DRAFT,
     draft_rounds: u8 = 0,
 
-    /// A mean's weight: its taken rounds, up to `MEAN_ROUNDS`.
-    fn weight(rounds: u8) f32 {
-        return @floatFromInt(@min(rounds -| 1, MEAN_ROUNDS));
-    }
-
-    /// The line `a + b (rows - 1)` through each row count's mean by its weight and the seed line at rows 1 and 6;
-    /// never falling with rows.
-    fn line(self: *const SoloCost) struct { a: f32, b: f32 } {
-        var sw: f32 = 2 * SEED_WEIGHT;
-        var sx: f32 = SEED_WEIGHT * 5;
-        var sy: f32 = SEED_WEIGHT * (2 * SEED_ONE + 5 * SEED_ROW);
-        var sxx: f32 = SEED_WEIGHT * 25;
-        var sxy: f32 = SEED_WEIGHT * 5 * (SEED_ONE + 5 * SEED_ROW);
-        for (self.mean, self.rounds, 0..) |m, n, i| {
-            const w = weight(n);
-            const x: f32 = @floatFromInt(i);
-            sw += w;
-            sx += w * x;
-            sy += w * m;
-            sxx += w * x * x;
-            sxy += w * x * m;
-        }
-        const b = @max((sw * sxy - sx * sy) / (sw * sxx - sx * sx), 0);
-        return .{ .a = (sy - b * sx) / sw, .b = b };
-    }
-
     /// A verify of `rows` rows (1..`MAX_ROWS`), its accept included.
     pub fn verifyMs(self: *const SoloCost, rows: usize) f32 {
-        return self.priced(self.line(), rows);
-    }
-
-    fn priced(self: *const SoloCost, l: anytype, rows: usize) f32 {
-        const i = rows - 1;
-        const w = weight(self.rounds[i]);
-        const at = l.a + l.b * @as(f32, @floatFromInt(i));
-        return (w * self.mean[i] + LINE_WEIGHT * at) / (w + LINE_WEIGHT);
+        return self.verify.at(rows - 1);
     }
 
     /// The round's draft.
@@ -441,20 +448,16 @@ pub const SoloCost = struct {
 
     /// The verify by rows, for the row choice (the draft is spent before it chooses).
     pub fn costs(self: *const SoloCost) Costs {
-        const l = self.line();
         var out: Costs = undefined;
         out[0] = 0;
-        for (1..MAX_ROWS + 1) |r| out[r] = self.priced(l, r);
+        self.verify.all(out[1..]);
         return out;
     }
 
     /// A verify of `rows` rows took `took` ms.
     pub fn sample(self: *SoloCost, rows: usize, took: f32) void {
-        if (rows < 1 or rows > MAX_ROWS or !std.math.isFinite(took) or took <= 0) return;
-        const i = rows - 1;
-        const now = self.verifyMs(rows);
-        self.rounds[i] +|= 1;
-        takeMean(&self.mean[i], self.rounds[i], now, took);
+        if (rows < 1) return;
+        self.verify.sample(rows - 1, took);
     }
 
     /// The round's draft took `took` ms.
@@ -464,16 +467,94 @@ pub const SoloCost = struct {
         const was = self.draft;
         takeMean(&self.draft, self.draft_rounds, was, took);
     }
-
-    /// One more round of a mean priced `now`: the first round is not taken (it may carry a kernel's first compile at
-    /// that row count); then each round bounded to [0.8, 1.25] of `now`, a running mean, past `MEAN_ROUNDS` a tenth.
-    fn takeMean(mean: *f32, rounds: u8, now: f32, took: f32) void {
-        if (rounds < 2) return;
-        const x = std.math.clamp(took, 0.8 * now, 1.25 * now);
-        const n: f32 = @floatFromInt(@min(rounds - 1, MEAN_ROUNDS));
-        mean.* = if (rounds == 2) x else mean.* + (x - mean.*) / n;
-    }
 };
+
+/// Rounds a mean averages before it moves a tenth a round.
+const MEAN_ROUNDS: u8 = 10;
+
+/// One more round of a mean priced `now`: the first round is not taken (it may carry a kernel's first compile at that
+/// shape); then each round bounded to [0.8, 1.25] of `now`, a running mean, past `MEAN_ROUNDS` a tenth.
+fn takeMean(mean: *f32, rounds: u8, now: f32, took: f32) void {
+    if (rounds < 2) return;
+    const x = std.math.clamp(took, 0.8 * now, 1.25 * now);
+    const n: f32 = @floatFromInt(@min(rounds - 1, MEAN_ROUNDS));
+    mean.* = if (rounds == 2) x else mean.* + (x - mean.*) / n;
+}
+
+/// A cost in ms by an index (rows, slots): each index's own rounds' mean (`takeMean`), shrunk toward a line through
+/// every index's mean by its rounds and the seed line `a + b i` held at the two indices `seed_at`, so an index with
+/// few rounds is priced from the measured ones. The line never falls with the index.
+pub fn MeasuredLine(comptime N: usize) type {
+    return struct {
+        const Self = @This();
+        /// Rounds the seed line is worth at each of its two indices, and the line is worth to an index's own mean.
+        const SEED_WEIGHT: f32 = 2;
+        const LINE_WEIGHT: f32 = 8;
+
+        a: f32,
+        b: f32,
+        seed_at: [2]f32,
+        mean: [N]f32 = @splat(0),
+        rounds: [N]u8 = @splat(0),
+
+        /// A mean's weight: its taken rounds, up to `MEAN_ROUNDS`.
+        fn weight(rounds: u8) f32 {
+            return @floatFromInt(@min(rounds -| 1, MEAN_ROUNDS));
+        }
+
+        fn line(self: *const Self) struct { a: f32, b: f32 } {
+            var sw: f32 = 0;
+            var sx: f32 = 0;
+            var sy: f32 = 0;
+            var sxx: f32 = 0;
+            var sxy: f32 = 0;
+            for (self.seed_at) |x| {
+                const y = self.a + self.b * x;
+                sw += SEED_WEIGHT;
+                sx += SEED_WEIGHT * x;
+                sy += SEED_WEIGHT * y;
+                sxx += SEED_WEIGHT * x * x;
+                sxy += SEED_WEIGHT * x * y;
+            }
+            for (self.mean, self.rounds, 0..) |m, n, i| {
+                const w = weight(n);
+                const x: f32 = @floatFromInt(i);
+                sw += w;
+                sx += w * x;
+                sy += w * m;
+                sxx += w * x * x;
+                sxy += w * x * m;
+            }
+            const b = @max((sw * sxy - sx * sy) / (sw * sxx - sx * sx), 0);
+            return .{ .a = (sy - b * sx) / sw, .b = b };
+        }
+
+        fn priced(self: *const Self, l: anytype, i: usize) f32 {
+            const w = weight(self.rounds[i]);
+            const at_line = l.a + l.b * @as(f32, @floatFromInt(i));
+            return (w * self.mean[i] + LINE_WEIGHT * at_line) / (w + LINE_WEIGHT);
+        }
+
+        /// The cost at index `i` (< N).
+        pub fn at(self: *const Self, i: usize) f32 {
+            return self.priced(self.line(), i);
+        }
+
+        /// The costs at indices 0..`out.len`, one line fit for all.
+        pub fn all(self: *const Self, out: []f32) void {
+            const l = self.line();
+            for (out, 0..) |*o, i| o.* = self.priced(l, i);
+        }
+
+        /// A round at index `i` took `took` ms; an index past the table or a bad time is not taken.
+        pub fn sample(self: *Self, i: usize, took: f32) void {
+            if (i >= N or !std.math.isFinite(took) or took <= 0) return;
+            const now = self.at(i);
+            self.rounds[i] +|= 1;
+            takeMean(&self.mean[i], self.rounds[i], now, took);
+        }
+    };
+}
 
 /// What a request's drafted rounds have earned: tokens a ms, draft and verify included, over its last ~20 rounds;
 /// the plain step's rate before any.
@@ -493,6 +574,158 @@ pub const RoundRate = struct {
     }
 };
 
+/// Slots one measured group table prices (a DeepSeek-V4.1 group round's states).
+pub const GROUP_SLOTS = 16;
+
+/// What a DeepSeek-V4.1 DSpark group round costs on a tensor pair (`dsv41-group-costs`), in ms: its plain step by the
+/// slots it holds, what the draft rows it verifies past one a slot add, and the draft by the slots it stages and its
+/// block. Seeded from the pair's 16-user rounds, then run on this process's rounds (`MeasuredLine`). It also holds
+/// the group's rate (its rows are priced at it) and the group's own backoff: whether the group drafts at all.
+pub const GroupMeasured = struct {
+    /// Draft rows a round can add past one a slot.
+    pub const EXTRA = MAX_GROUP_ROWS - GROUP_SLOTS;
+    /// Rounds between two info lines.
+    pub const LOG_ROUNDS: u32 = 64;
+
+    /// The plain step by slots (index = slots - 1): 12.0 ms and 2.35 ms a slot, held at 2 and 16 slots.
+    plain: MeasuredLine(GROUP_SLOTS) = .{ .a = 12.0 + 2.35, .b = 2.35, .seed_at = .{ 1, 15 } },
+    /// What x draft rows add (index = x - 1): 3.6 ms for the first, 1.35 ms each after, held at 1 and 32 rows.
+    extra: MeasuredLine(EXTRA) = .{ .a = 3.6, .b = 1.35, .seed_at = .{ 0, 31 } },
+    /// The draft by staged slots (index = staged - 1), for the block it was seeded for (`draftSeed`).
+    draft: MeasuredLine(GROUP_SLOTS) = draftSeed(5),
+    draft_block: usize = 5,
+    rate: RoundRate = .{},
+    /// Whether the group drafts at all: charged what its drafted rounds kept against their whole draft and rows.
+    gate: Drafting = .{},
+    window: Window = .{},
+
+    /// The rounds since the last info line: their count, those the group's backoff kept plain, and sums.
+    pub const Window = struct {
+        rounds: u32 = 0,
+        held: u32 = 0,
+        slots: f32 = 0,
+        rows: f32 = 0,
+        kept: f32 = 0,
+        staged: f32 = 0,
+    };
+
+    /// A group round: its slots, the slots it staged and their block, its rows in all and those of the staged slots'
+    /// drafts, the tokens it kept and those of the staged slots' drafts, whether the group's backoff held it plain,
+    /// and its times (`round_ms` the whole round's).
+    pub const Round = struct {
+        slots: usize,
+        staged: usize = 0,
+        block: usize,
+        rows: usize,
+        drafted: usize = 0,
+        kept: usize,
+        gained: usize = 0,
+        held: bool = false,
+        verify_ms: f32,
+        draft_ms: f32 = 0,
+        round_ms: f32,
+    };
+
+    /// A block's draft seed: 3.3 ms and (0.06 x block + 0.2) ms a staged slot, held at 1 and 16 slots.
+    fn draftSeed(block: usize) MeasuredLine(GROUP_SLOTS) {
+        const b = 0.06 * @as(f32, @floatFromInt(block)) + 0.2;
+        return .{ .a = 3.3 + b, .b = b, .seed_at = .{ 0, 15 } };
+    }
+
+    pub fn plainMs(self: *const GroupMeasured, slots: usize) f32 {
+        return self.plain.at(@min(@max(slots, 1), GROUP_SLOTS) - 1);
+    }
+
+    /// `out[x]`: what x draft rows add to the verify (`out[0]` = 0).
+    pub fn extraCosts(self: *const GroupMeasured, out: []f32) void {
+        out[0] = 0;
+        self.extra.all(out[1..@min(out.len, EXTRA + 1)]);
+    }
+
+    pub fn extraMs(self: *const GroupMeasured, x: usize) f32 {
+        return if (x == 0) 0 else self.extra.at(@min(x, EXTRA) - 1);
+    }
+
+    /// A draft row's cost past the first's, over `x` rows.
+    pub fn rowSlope(self: *const GroupMeasured, x: usize) f32 {
+        const top = @max(x, 2);
+        return (self.extraMs(top) - self.extraMs(1)) / @as(f32, @floatFromInt(top - 1));
+    }
+
+    /// The draft of `staged` slots at `block` drafts a slot (none: 0).
+    pub fn draftMs(self: *const GroupMeasured, staged: usize, block: usize) f32 {
+        if (staged == 0) return 0;
+        const line = if (block == self.draft_block) self.draft else draftSeed(block);
+        return line.at(@min(staged, GROUP_SLOTS) - 1);
+    }
+
+    /// A staged slot's cost to the draft past the first's, over `staged` slots.
+    fn draftSlope(self: *const GroupMeasured, staged: usize, block: usize) f32 {
+        const top = @max(staged, 2);
+        return (self.draftMs(top, block) - self.draftMs(1, block)) / @as(f32, @floatFromInt(top - 1));
+    }
+
+    /// The group's tokens a ms, its plain step's at `slots` before any round.
+    pub fn rateAt(self: *const GroupMeasured, slots: usize) f32 {
+        return self.rate.rate(self.plainMs(slots) / @as(f32, @floatFromInt(@max(slots, 1))));
+    }
+
+    /// Whether this round's slots may draft: the group's backoff, asked once a round.
+    pub fn mayDraft(self: *GroupMeasured) bool {
+        return self.gate.shouldDraft();
+    }
+
+    /// A verify of `slots` slots and `rows` rows in all took `took` ms.
+    pub fn sample(self: *GroupMeasured, slots: usize, rows: usize, took: f32) void {
+        if (slots == 0 or slots > GROUP_SLOTS or rows < slots or !std.math.isFinite(took) or took <= 0) return;
+        if (rows == slots) return self.plain.sample(slots - 1, took);
+        self.extra.sample(rows - slots - 1, took - self.plainMs(slots));
+    }
+
+    /// A draft of `staged` slots at `block` drafts a slot took `took` ms: another block starts the line over.
+    pub fn sampleDraft(self: *GroupMeasured, staged: usize, block: usize, took: f32) void {
+        if (staged == 0 or staged > GROUP_SLOTS) return;
+        if (block != self.draft_block) {
+            self.draft = draftSeed(block);
+            self.draft_block = block;
+        }
+        self.draft.sample(staged - 1, took);
+    }
+
+    /// A round ended: its verify and draft teach the table, its tokens over the whole round the rate, and a drafted
+    /// round the group's backoff (the staged slots' kept drafts at the rate against the draft and the rows they added).
+    /// Each `LOG_ROUNDS`-th round returns the window's sums and starts another.
+    pub fn learn(self: *GroupMeasured, r: Round) ?Window {
+        self.sample(r.slots, r.rows, r.verify_ms);
+        self.sampleDraft(r.staged, r.block, r.draft_ms);
+        self.rate.add(@floatFromInt(r.kept), r.round_ms);
+        if (r.staged > 0 and r.rows >= r.slots + r.drafted) {
+            const x = r.rows - r.slots;
+            const cost = self.draftMs(r.staged, r.block) + self.extraMs(x) - self.extraMs(x - r.drafted);
+            self.gate.charge(@as(f32, @floatFromInt(r.gained)) / self.rateAt(r.slots), cost);
+        }
+        const w = &self.window;
+        w.rounds += 1;
+        w.held += @intFromBool(r.held);
+        w.slots += @floatFromInt(r.slots);
+        w.rows += @floatFromInt(r.rows);
+        w.kept += @floatFromInt(r.kept);
+        w.staged += @floatFromInt(r.staged);
+        if (w.rounds < LOG_ROUNDS) return null;
+        defer w.* = .{};
+        return w.*;
+    }
+
+    /// After `learn`, a slot round `r` staged, with `chosen` its verified drafts' acceptances: its backoff is charged
+    /// what it adds to a drafting group, its expected tokens at the group's rate against a staged slot's cost to the
+    /// draft and its rows' to the verify, each past the first (the group's backoff pays those).
+    pub fn chargeSlot(self: *const GroupMeasured, backoff: *Drafting, chosen: []const f32, r: Round) void {
+        if (r.slots == 0 or r.rows < r.slots) return;
+        const cost = self.draftSlope(r.staged, r.block) + @as(f32, @floatFromInt(chosen.len)) * self.rowSlope(r.rows - r.slots);
+        backoff.charge(expectedTokens(chosen) / self.rateAt(r.slots), cost);
+    }
+};
+
 /// Places a request must have tested before its measured acceptance there floors its drafts' confidence.
 pub const MEASURED_TRIES: f32 = 4;
 
@@ -504,6 +737,14 @@ pub fn measuredPlaces(acc: *const spec_rounds.Acceptance, out: []f32) void {
     for (out, acc.hit[0..out.len], acc.tries[0..out.len]) |*o, h, t| o.* = if (t >= MEASURED_TRIES) h / t else 0;
 }
 
+/// Each draft's acceptance `p[k]` floored at the request's measured acceptance at its place (`measuredPlaces`).
+pub fn floorMeasured(acc: *const spec_rounds.Acceptance, p: []f32) void {
+    var m: [MAX_DRAFTS]f32 = undefined;
+    const n = @min(p.len, MAX_DRAFTS);
+    measuredPlaces(acc, m[0..n]);
+    for (p[0..n], m[0..n]) |*x, f| x.* = @max(x.*, f);
+}
+
 /// The rows that earn the most over a round: expected tokens less what their verify time earns at the request's own
 /// `rate` (tokens a ms). The draft is spent before this choice, so a round's own tokens a ms (`chooseRows`) undervalues
 /// the rows its good rounds add. `p[k]`: P(draft k kept | drafts 0..k - 1 were); the fewer rows on a tie.
@@ -513,7 +754,7 @@ pub fn chooseRowsAt(p: []const f32, costs: *const Costs, rate: f32) Choice {
     var tokens: f32 = 1;
     var alive: f32 = 1;
     for (p[0..n], 0..) |pk, k| {
-        alive *= if (pk >= 0) @min(pk, 1) else 0; // a NaN is no acceptance
+        alive *= acceptance(pk);
         tokens += alive;
         const r = k + 2;
         if (tokens - rate * costs[r] > best.tokens - rate * best.ms) best = .{ .rows = @intCast(r), .tokens = tokens, .ms = costs[r] };
@@ -1462,4 +1703,337 @@ test "planBuckets: few slots take rows one at a time within 16, a poisoned survi
     const q = planBuckets(&none, &.{ true, true }, &c, &depth);
     try testing.expectEqual(@as(u32, 2), q.rows);
     try testing.expectEqual(@as(u32, 0), q.staged);
+}
+
+test "MeasuredLine: an index's own mean leads once measured, the rest priced from the line through the measured ones" {
+    var l: MeasuredLine(8) = .{ .a = 10, .b = 1, .seed_at = .{ 0, 7 } };
+    try approx(l.at(0), 10);
+    try approx(l.at(7), 17);
+    // A first round is not taken: it may carry a kernel's first compile.
+    l.sample(3, 500);
+    try approx(l.at(3), 13);
+    for (0..40) |_| {
+        l.sample(3, 20);
+        l.sample(6, 26);
+    }
+    // Each near its own mean (from 13 and 16 seeded), the line through both and the seeds pulling it under 1 ms.
+    try testing.expect(@abs(l.at(3) - 20) < 1 and @abs(l.at(6) - 26) < 1);
+    // Unmeasured indices follow the line through the measured ones, never falling.
+    try testing.expect(l.at(4) > l.at(3) and l.at(5) < l.at(6));
+    var out: [8]f32 = undefined;
+    l.all(&out);
+    for (out[1..], out[0..7]) |hi, lo| try testing.expect(hi >= lo);
+    try approx(out[3], l.at(3));
+    // Past the table or a bad time is not taken.
+    l.sample(8, 1);
+    l.sample(2, std.math.nan(f32));
+    l.sample(2, -1);
+    try approx(out[2], l.at(2));
+}
+
+test "GroupMeasured: seeded at the pair's 16-user rounds" {
+    const gm: GroupMeasured = .{};
+    try testing.expect(@abs(gm.plainMs(16) - 49.5) < 0.5);
+    try approx(gm.extraMs(0), 0);
+    try testing.expect(@abs(gm.extraMs(1) - 3.6) < 0.05);
+    try testing.expect(@abs(gm.extraMs(32) - 45.4) < 0.3);
+    try testing.expect(@abs(gm.rowSlope(32) - 1.35) < 0.02);
+    try testing.expect(@abs(gm.draftMs(16, 3) - 9.2) < 0.3);
+    try testing.expect(@abs(gm.draftMs(16, 5) - 11.2) < 0.3);
+    try testing.expect(@abs(gm.draftMs(1, 5) - 3.6) < 0.3);
+    try approx(gm.draftMs(0, 3), 0);
+    try testing.expect(@abs(gm.rateAt(16) - 16 / gm.plainMs(16)) < 1e-4);
+}
+
+test "GroupMeasured: the table converges on another machine's round times, a stall and a first round not taken" {
+    // Truth: a plain step 20 + 2 ms a slot, draft rows 6 ms for the first and 0.9 ms each after, a block-3 draft 2 + 0.6
+    // ms a staged slot; each time within 5%.
+    var gm: GroupMeasured = .{};
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const Shape = struct { slots: usize, x: usize };
+    const shapes = [_]Shape{ .{ .slots = 16, .x = 0 }, .{ .slots = 16, .x = 32 }, .{ .slots = 16, .x = 8 }, .{ .slots = 12, .x = 0 }, .{ .slots = 16, .x = 32 } };
+    // A kernel's first compile at 48 rows.
+    _ = gm.learn(.{ .slots = 16, .staged = 16, .block = 3, .rows = 48, .drafted = 32, .kept = 40, .gained = 24, .verify_ms = 500, .draft_ms = 80, .round_ms = 600 });
+    for (0..400) |i| {
+        const s = shapes[i % shapes.len];
+        const noise = 1 + 0.1 * (rnd.float(f32) - 0.5);
+        const plain = 20 + 2 * @as(f32, @floatFromInt(s.slots));
+        const extra: f32 = if (s.x == 0) 0 else 6 + 0.9 * @as(f32, @floatFromInt(s.x - 1));
+        const staged: usize = if (s.x == 0) 0 else 16;
+        const draft: f32 = if (staged == 0) 0 else (2 + 0.6 * 16) * noise;
+        const verify = (plain + extra) * noise;
+        _ = gm.learn(.{ .slots = s.slots, .staged = staged, .block = 3, .rows = s.slots + s.x, .drafted = s.x, .kept = s.slots + s.x / 2, .gained = s.x / 2, .verify_ms = verify, .draft_ms = draft, .round_ms = verify + draft });
+    }
+    const near = struct {
+        fn f(got: f32, want: f32, tol: f32) !void {
+            try testing.expect(@abs(got - want) <= tol * want);
+        }
+    }.f;
+    try near(gm.plainMs(16), 52, 0.03);
+    try near(gm.plainMs(12), 44, 0.04);
+    try near(gm.extraMs(32), 33.9, 0.04);
+    try near(gm.extraMs(8), 12.3, 0.06);
+    try near(gm.draftMs(16, 3), 11.6, 0.04);
+    // An unmeasured count of rows is priced from the line through the measured ones.
+    try near(gm.extraMs(20), 23.1, 0.1);
+    try testing.expect(gm.rowSlope(32) < 1.2);
+    // Another block starts its draft line over from its seed.
+    gm.sampleDraft(16, 5, 11.2);
+    try testing.expect(@abs(gm.draftMs(16, 5) - 11.2) < 0.3);
+}
+
+test "GroupMeasured.learn: the window's sums every LOG_ROUNDS rounds, then another" {
+    var gm: GroupMeasured = .{};
+    const r: GroupMeasured.Round = .{ .slots = 16, .staged = 0, .block = 3, .rows = 16, .kept = 16, .held = true, .verify_ms = 49.5, .round_ms = 50 };
+    for (0..GroupMeasured.LOG_ROUNDS - 1) |_| try testing.expect(gm.learn(r) == null);
+    const w = gm.learn(r).?;
+    try testing.expectEqual(GroupMeasured.LOG_ROUNDS, w.rounds);
+    try testing.expectEqual(GroupMeasured.LOG_ROUNDS, w.held);
+    try approx(w.rows / @as(f32, @floatFromInt(w.rounds)), 16);
+    try testing.expect(gm.learn(r) == null);
+}
+
+/// 16 slots whose drafts all read `p` at place 0 and `then` past it.
+fn crowd(p: f32, then: f32) [16][3]f32 {
+    return @splat(.{ p, then, then });
+}
+
+fn slices(c: *const [16][3]f32) [16][]const f32 {
+    var out: [16][]const f32 = undefined;
+    for (&out, c) |*o, *x| o.* = x;
+    return out;
+}
+
+fn draftsOf(d: []const u32) u32 {
+    var sum: u32 = 0;
+    for (d) |x| sum += x;
+    return sum;
+}
+
+test "GroupCost: fitted on the pair's plain 16-user rounds a row costs ~2.5 ms, drafts at 78% are never verified and at 86% one, the 2% tie taking the rest; the measured table verifies all 16 at 78%" {
+    var cost: GroupCost = .{};
+    for (0..100) |_| cost.sample(16, 16, 49.5);
+    try testing.expect(@abs(cost.rowMs() - 2.54) < 0.05);
+    var drafts: [16]u32 = undefined;
+    const costs = cost.costs(16);
+    const weak = crowd(0.78, 0.5);
+    _ = chooseGroupRows(&slices(&weak), &costs, &drafts);
+    try testing.expectEqual(@as(u32, 0), draftsOf(&drafts));
+    // Each row at 86% lifts the round's tokens a ms by a fraction of a percent: the tie to fewer rows stops at one.
+    const sure = crowd(0.86, 0.5);
+    _ = chooseGroupRows(&slices(&sure), &costs, &drafts);
+    try testing.expectEqual(@as(u32, 1), draftsOf(&drafts));
+    const surer = crowd(0.95, 0.5);
+    _ = chooseGroupRows(&slices(&surer), &costs, &drafts);
+    try testing.expect(draftsOf(&drafts) < 16);
+    // The measured table: 3.6 ms for the first row, 1.35 ms each after, at the plain step's rate.
+    const gm: GroupMeasured = .{};
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    _ = chooseGroupRowsAt(&slices(&weak), &extra, gm.rateAt(16), &drafts);
+    try testing.expectEqual(@as(u32, 16), draftsOf(&drafts));
+}
+
+test "chooseGroupRowsAt: code drafts go wide, prose stays plain, a mixed crowd drafts its code slots, a lone draft never pays the first row" {
+    const gm: GroupMeasured = .{};
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    const rate = gm.rateAt(16);
+    var drafts: [16]u32 = undefined;
+    const code: [16][3]f32 = @splat(.{ CODE_PLACES[0], CODE_PLACES[1], CODE_PLACES[2] });
+    _ = chooseGroupRowsAt(&slices(&code), &extra, rate, &drafts);
+    try testing.expect(draftsOf(&drafts) >= 40);
+    const prose: [16][3]f32 = @splat(.{ 0.4, 0.3, 0.2 });
+    const tokens = chooseGroupRowsAt(&slices(&prose), &extra, rate, &drafts);
+    try testing.expectEqual(@as(u32, 0), draftsOf(&drafts));
+    try approx(tokens, 16);
+    var mixed = code;
+    for (mixed[8..]) |*m| m.* = .{ 0.4, 0.3, 0.2 };
+    _ = chooseGroupRowsAt(&slices(&mixed), &extra, rate, &drafts);
+    try testing.expect(draftsOf(drafts[0..8]) >= 16);
+    try testing.expectEqual(@as(u32, 0), draftsOf(drafts[8..]));
+    // One sure slot among plain ones: its first row's 3.6 ms is more than a token at the group's rate.
+    var lone = prose;
+    lone[0] = .{ 0.97, 0.3, 0.2 };
+    _ = chooseGroupRowsAt(&slices(&lone), &extra, rate, &drafts);
+    try testing.expectEqual(@as(u32, 0), draftsOf(&drafts));
+    // A poisoned acceptance is none, and a group that earns more asks more of a row.
+    const nan: [16][3]f32 = @splat(.{ std.math.nan(f32), 0.9, 0.9 });
+    _ = chooseGroupRowsAt(&slices(&nan), &extra, rate, &drafts);
+    try testing.expectEqual(@as(u32, 0), draftsOf(&drafts));
+    _ = chooseGroupRowsAt(&slices(&code), &extra, 2 * rate, &drafts);
+    try testing.expect(draftsOf(&drafts) < 40);
+}
+
+test "expectedTokens: each draft counts as far as the ones before it survive; a poisoned acceptance is none, one past certainty one" {
+    try approx(expectedTokens(&.{ 0.5, 0.5 }), 0.75);
+    try approx(expectedTokens(&.{}), 0);
+    try approx(expectedTokens(&.{ std.math.nan(f32), 0.9 }), 0);
+    try approx(expectedTokens(&.{ 3, 3 }), 2);
+    try approx(expectedTokens(&.{ -1, 0.9 }), 0);
+}
+
+test "Drafting.charge: a first drafted round that earned nothing is a loss, where record's stall cap counts it a win" {
+    var charged: Drafting = .{};
+    charged.charge(0, 0.6);
+    try testing.expect(!charged.shouldDraft());
+    var recorded: Drafting = .{};
+    recorded.record(0, 0.6);
+    try testing.expect(recorded.shouldDraft());
+}
+
+test "GroupMeasured: a slot is charged what it adds to a drafting group, the group what drafting at all cost" {
+    var gm: GroupMeasured = .{};
+    const r: GroupMeasured.Round = .{ .slots = 16, .staged = 16, .block = 3, .rows = 48, .drafted = 32, .kept = 40, .gained = 24, .verify_ms = 95, .draft_ms = 9.2, .round_ms = 106 };
+    _ = gm.learn(r);
+    // 24 tokens at the plain rate pay the draft and 32 rows: the group drafts on.
+    try testing.expect(gm.mayDraft());
+    // A slot's two drafts at 85% / 75% pay its share past the first slot and two rows past the first.
+    var slot: Drafting = .{};
+    gm.chargeSlot(&slot, &.{ 0.85, 0.75 }, r);
+    try testing.expect(slot.shouldDraft());
+    // A draft at 35% earns less at the group's rate than its slot and row cost: a loss.
+    var weak: Drafting = .{};
+    gm.chargeSlot(&weak, &.{0.35}, r);
+    try testing.expect(!weak.shouldDraft());
+    // A staged slot given no rows is a loss.
+    var idle: Drafting = .{};
+    gm.chargeSlot(&idle, &.{}, r);
+    try testing.expect(!idle.shouldDraft());
+    // A drafted round that kept nothing: the group holds its next round plain.
+    var lost: GroupMeasured = .{};
+    _ = lost.learn(.{ .slots = 16, .staged = 16, .block = 3, .rows = 32, .drafted = 16, .kept = 16, .verify_ms = 72, .draft_ms = 9.2, .round_ms = 82 });
+    try testing.expect(!lost.mayDraft());
+    try testing.expect(lost.mayDraft());
+}
+
+/// A 16-slot group on the pair's 16-user costs (window xv: plain verify 49.5 ms, draft rows 3.6 ms for the first and
+/// 1.35 ms each after, the block-3 draft 3.68 + 0.38 ms a staged slot, 1 ms of host a round): slot k's draft j is kept at
+/// q, drawn each round from Beta(mean conc, (1 - mean) conc); the chooser reads q * bias, with `floor` at least the slot's
+/// measured acceptance by place. `measured`: the measured
+/// policy as `dsv41-group-costs` runs it; else the served one (`GroupCost`, `chooseGroupRows`, the slot backoff on kept
+/// tokens at the plain step a token, no floor).
+const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true };
+
+/// What a group policy keeps across rounds.
+const GroupRun = struct {
+    gm: GroupMeasured = .{},
+    cost: GroupCost = .{},
+    back: [16]Drafting = @splat(.{}),
+    acc: [16]spec_rounds.Acceptance = @splat(.{ .prior = 0 }),
+};
+
+/// `rounds` rounds of `g` on `run`: tokens a ms, and the mean drafts verified a round.
+fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct { rate: f32, drafts: f32 } {
+    var ms: f32 = 0;
+    var tokens: f32 = 0;
+    var verified: f32 = 0;
+    for (0..rounds) |_| {
+        const group_drafts = !g.measured or run.gm.mayDraft();
+        var q: [16][3]f32 = undefined;
+        var p: [16][3]f32 = @splat(@splat(0));
+        var ps: [16][]const f32 = undefined;
+        var stage: [16]bool = undefined;
+        var staged: usize = 0;
+        for (0..16) |k| {
+            stage[k] = run.back[k].shouldDraft() and group_drafts;
+            for (&q[k], g.means[k]) |*x, m| x.* = betaDraw(rnd, m * g.conc, (1 - m) * g.conc);
+            ps[k] = p[k][0..0];
+            if (!stage[k]) continue;
+            staged += 1;
+            for (&p[k], q[k]) |*y, x| y.* = x * g.bias;
+            if (g.measured and g.floor) floorMeasured(&run.acc[k], &p[k]);
+            ps[k] = &p[k];
+        }
+        var b: [16]u32 = undefined;
+        if (g.measured) {
+            var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+            run.gm.extraCosts(&extra);
+            _ = chooseGroupRowsAt(&ps, &extra, run.gm.rateAt(16), &b);
+        } else _ = chooseGroupRows(&ps, &run.cost.costs(16), &b);
+        var a: [16]u32 = @splat(0);
+        var x: usize = 0;
+        var gained: usize = 0;
+        for (0..16) |k| {
+            while (a[k] < b[k] and rnd.float(f32) < q[k][a[k]]) a[k] += 1;
+            x += b[k];
+            gained += a[k];
+            if (stage[k]) run.acc[k].observe(b[k], a[k]);
+        }
+        const extra_ms: f32 = if (x == 0) 0 else 3.6 + 1.35 * @as(f32, @floatFromInt(x - 1));
+        const verify = 49.5 + extra_ms;
+        const draft: f32 = if (staged == 0) 0 else 3.3 + 0.38 * @as(f32, @floatFromInt(staged));
+        const round_ms = verify + draft + 1;
+        ms += round_ms;
+        tokens += @floatFromInt(16 + gained);
+        verified += @floatFromInt(x);
+        if (g.measured) {
+            const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
+            _ = run.gm.learn(r);
+            for (0..16) |k| if (stage[k]) run.gm.chargeSlot(&run.back[k], p[k][0..b[k]], r);
+        } else {
+            run.cost.sample(16, 16 + x, verify);
+            const token_ms = run.cost.ms(16, 16) / 16;
+            for (0..16) |k| if (stage[k]) run.back[k].record(@as(f32, @floatFromInt(a[k])) * token_ms, draft / @as(f32, @floatFromInt(staged)) + @as(f32, @floatFromInt(b[k])) * run.cost.rowMs());
+        }
+    }
+    const n: f32 = @floatFromInt(rounds);
+    return .{ .rate = tokens / ms, .drafts = verified / n };
+}
+
+/// `g`'s tokens a ms over its last 300 of 400 rounds, the mean of four seeds; `before` runs first on the same slots.
+fn groupMean(g: Group, before: ?Group) f32 {
+    var sum: f32 = 0;
+    for (0..4) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var run: GroupRun = .{};
+        if (before) |b| _ = groupTicks(b, &run, 300, prng.random());
+        _ = groupTicks(g, &run, 100, prng.random());
+        sum += groupTicks(g, &run, 300, prng.random()).rate;
+    }
+    return sum / 4;
+}
+
+const GROUP_PLAIN: f32 = 16.0 / 50.5;
+const CODE3 = [3]f32{ CODE_PLACES[0], CODE_PLACES[1], CODE_PLACES[2] };
+const PROSE3 = [3]f32{ PROSE_PLACES[0], PROSE_PLACES[1], PROSE_PLACES[2] };
+
+test "GroupMeasured: 16 users at the pair's costs: code drafts wide, prose stays near the plain step, mixed drafts its code, all past the served policy" {
+    const code: Group = .{ .means = @splat(CODE3) };
+    const prose: Group = .{ .means = @splat(PROSE3) };
+    var mixed: Group = code;
+    for (mixed.means[8..]) |*m| m.* = PROSE3;
+    const c = groupMean(code, null);
+    const served_code = groupMean(.{ .means = code.means, .measured = false }, null);
+    try testing.expect(c > 1.15 * GROUP_PLAIN and c > 1.1 * served_code);
+    const pr = groupMean(prose, null);
+    try testing.expect(pr > 0.97 * GROUP_PLAIN);
+    try testing.expect(pr > groupMean(.{ .means = prose.means, .measured = false }, null));
+    const m = groupMean(mixed, null);
+    try testing.expect(m > 1.05 * GROUP_PLAIN);
+    try testing.expect(m > groupMean(.{ .means = mixed.means, .measured = false }, null));
+}
+
+test "GroupMeasured: code after a prose stretch drafts again, and a head reading code at 80% or 65% drafts it on the slots' measured acceptance" {
+    const code: Group = .{ .means = @splat(CODE3) };
+    const prose: Group = .{ .means = @splat(PROSE3) };
+    try testing.expect(groupMean(code, prose) > 1.15 * GROUP_PLAIN);
+    const under = groupMean(.{ .means = code.means, .bias = 0.8 }, null);
+    try testing.expect(under > 1.15 * GROUP_PLAIN);
+    try testing.expect(under > 1.05 * groupMean(.{ .means = code.means, .bias = 0.8, .floor = false }, null));
+    try testing.expect(groupMean(.{ .means = code.means, .bias = 0.65 }, null) > 1.15 * GROUP_PLAIN);
+}
+
+test "floorMeasured: a draft is priced at no less than its slot's measured acceptance at its place, once measured" {
+    var acc: spec_rounds.Acceptance = .{ .prior = 0 };
+    var p = [3]f32{ 0.3, 0.3, 0.3 };
+    floorMeasured(&acc, &p);
+    try testing.expectEqual([3]f32{ 0.3, 0.3, 0.3 }, p);
+    // Place 0 always kept, place 1 always refused, place 2 never reached.
+    for (0..10) |_| acc.observe(3, 1);
+    floorMeasured(&acc, &p);
+    try approx(p[0], 1);
+    try approx(p[1], 0.3);
+    try approx(p[2], 0.3);
 }

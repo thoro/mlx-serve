@@ -2555,6 +2555,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             m.ds_group_block = @min(opts.tensor.group_block, m.ds_block);
             log.info("deepseek_v41: dspark-group-block: a group round drafts {d} of the block's {d} tokens (rank 0's plan)\n", .{ m.ds_group_block, m.ds_block });
         }
+        if (!worker and env.on(.DSV41_GROUP_COSTS)) log.info("deepseek_v41: dsv41-group-costs: group DSpark rounds price their rows on the round costs this process measures (seeded from the pair's 16-user rounds) at the group's rate, unless a forced depth or MLX_SERVE_DSV41_GROUP_BUCKETS decides; a [dspark-group] measured costs line every 64 rounds\n", .{});
     }
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     {
