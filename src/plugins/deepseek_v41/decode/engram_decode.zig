@@ -45,8 +45,9 @@ pub const default_mb: u32 = 256;
 pub const max_mb: u32 = 16384;
 /// The decode reads' pool (the caller reads beside it).
 pub const pool_threads = 64;
-/// The most ids one early read takes (a verify's 6 rows at up to 18 columns), and the tables it may serve.
-pub const max_early = 112;
+/// The most ids one early read takes (a group round's first rows, 16 states at 24 columns; a lone verify's 6 rows),
+/// and the tables it may serve.
+pub const max_early = 16 * 24;
 pub const max_tables = 4;
 pub const early_per_table = 2;
 /// The longest row part (codes, scales or biases) an early read holds.

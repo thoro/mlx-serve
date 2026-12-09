@@ -1026,8 +1026,8 @@ pub const Prefetch = struct {
     /// The takes that waited, and their wait in µs.
     waits: u32 = 0,
     waited_us: i64 = 0,
-    /// A batch's table reads made for every grid in one call (`readJoined`).
-    joined: u32 = 0,
+    /// A batch's table reads made for every grid in one call (`readJoined`); the reader thread's count.
+    joined: std.atomic.Value(u32) = .init(0),
     /// When the reader thread began and ended (`crt.monotonicMs`; 0: not yet), for the chunk's wait line.
     read_t0_ms: std.atomic.Value(i64) = .init(0),
     read_t1_ms: std.atomic.Value(i64) = .init(0),
@@ -1162,7 +1162,7 @@ pub const Prefetch = struct {
             item.state.store(if (item.raw != null) done else failed, .release);
             row += n;
         }
-        self.joined += 1;
+        _ = self.joined.fetchAdd(1, .release);
         return true;
     }
 
@@ -2124,7 +2124,7 @@ test "dsv41 engram: a batch's prefetch reads a table's rows of every state in on
         };
         pf.thread.?.join();
         pf.thread = null;
-        try testing.expectEqual(@as(u32, ts.len), pf.joined);
+        try testing.expectEqual(@as(u32, ts.len), pf.joined.load(.acquire));
     }
 }
 

@@ -720,6 +720,8 @@ pub const Dsv41Model = struct {
     ds_draft_ns: u64 = 0,
     /// A lone DSpark round's waits cut (`SoloWait`), and its counts.
     solo: SoloWait = .{},
+    /// A batched decode call's Engram takes, counted (`noteGroupCall`).
+    group_wait: WaitCount = .{},
     /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
     route_dump: ?RouteDump = null,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
@@ -2369,7 +2371,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
     m.solo = SoloWait.fromEnv();
-    if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a lone round's verify reads its Engram rows at its forward\n", .{});
+    if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -6835,6 +6837,75 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
 
 /// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
 /// for a measurement), and the counts its `[dsv41-solo-wait]` line reports every 64 verifies.
+/// Verifies' or batched calls' Engram takes, counted for a debug line every 64 (`SoloWait`, `Dsv41Model.group_wait`):
+/// those whose takes found every row read, those that waited and the µs they waited, and the reads joined across a
+/// batch's states.
+const WaitCount = struct {
+    verifies: u64 = 0,
+    ready: u64 = 0,
+    waited: u64 = 0,
+    wait_us: u64 = 0,
+    joined: u64 = 0,
+    /// The LRU's counts at the last line.
+    last: edec.Counts = .{},
+
+    /// `pf`'s takes counted; at every 64th verify, the LRU's counts since the last line (the caller logs, then `clear`s).
+    fn note(w: *WaitCount, pf: *const engram.Prefetch) ?edec.Counts {
+        w.verifies += 1;
+        w.joined += pf.joined.load(.acquire);
+        if (pf.waits == 0) w.ready += 1 else {
+            w.waited += 1;
+            w.wait_us += @intCast(@max(pf.waited_us, 0));
+        }
+        if (w.verifies % 64 != 0) return null;
+        const now = edec.counts();
+        defer w.last = now;
+        return now.since(w.last);
+    }
+
+    fn waitMs(w: *const WaitCount) f64 {
+        return @as(f64, @floatFromInt(w.wait_us)) / 1000;
+    }
+
+    fn clear(w: *WaitCount) void {
+        w.ready = 0;
+        w.waited = 0;
+        w.wait_us = 0;
+        w.joined = 0;
+    }
+};
+
+/// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted; every 64th logs the
+/// 64 since the last line on each rank.
+fn noteGroupCall(m: *Dsv41Model, pf: *const engram.Prefetch) void {
+    const k = &m.group_wait;
+    const c = k.note(pf) orelse return;
+    log.debug("[dsv41-group-wait] rank={d} calls=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
+        if (m.tp) |t| t.rank else 0, k.ready, k.waited, k.waitMs(), k.joined, c.early_asked, c.early_rows, c.early_waits,
+        @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (m.solo.engram) "on" else "off",
+    });
+    k.clear();
+}
+
+/// `engramAhead` of a group round's states: each state's first verify row (`t1s[k]`, known before its draft), read into
+/// the LRU as one early read a table while the draft runs. Its drafted rows are the verify's own prefetch's: which of
+/// them a verify keeps is chosen after the draft.
+fn engramAheadGroup(m: *Dsv41Model, states: []const *State, t1s: []const u32) void {
+    if (!m.solo.engram or m.pair != null or m.engrams.len == 0 or states.len < 2) return;
+    const hs = &(m.hash orelse return);
+    const nc = hs.cols();
+    const nl = @min(hs.n_layers, m.engrams.len);
+    if (states.len * nc > edec.max_early or hs.n_layers > engram.MAX_LAYERS) return;
+    var out: [engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
+    var ids: [engram.MAX_LAYERS][edec.max_early]u32 = undefined;
+    for (states, t1s, 0..) |st, t1, k| {
+        const comp = [_]u32{m.compressedId(t1, false)};
+        hs.rows(st.hist.items, &comp, out[0 .. hs.n_layers * nc]);
+        for (0..nl) |l| @memcpy(ids[l][k * nc ..][0..nc], out[l * nc ..][0..nc]);
+    }
+    for (m.engrams[0..nl], 0..) |*e, l| _ = e.table.readEarly(l, ids[l][0 .. states.len * nc]);
+}
+
 pub const SoloWait = struct {
     /// The verify's Engram rows read into the LRU while its draft runs (`engramAhead`).
     engram: bool = true,
@@ -6852,13 +6923,7 @@ pub const SoloWait = struct {
     late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
-    verifies: u64 = 0,
-    /// Verifies whose Engram takes found every span read, those that waited, and the µs they waited.
-    ready: u64 = 0,
-    waited: u64 = 0,
-    wait_us: u64 = 0,
-    /// The LRU's counts at the last line.
-    last: edec.Counts = .{},
+    count: WaitCount = .{},
 
     /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` turns the early reads off, `host` the early commit and
     /// the late frees, `all` (or the bare token) both.
@@ -6871,23 +6936,14 @@ pub const SoloWait = struct {
 
     /// A verify chunk's Engram takes (`pf`), counted; every 64th verify logs the 64 since the last line.
     fn noteVerify(w: *SoloWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
-        w.verifies += 1;
-        if (pf.waits == 0) w.ready += 1 else {
-            w.waited += 1;
-            w.wait_us += @intCast(@max(pf.waited_us, 0));
-        }
-        if (w.verifies % 64 != 0) return;
-        const now = edec.counts();
-        const c = now.since(w.last);
+        const k = &w.count;
+        const c = k.note(pf) orelse return;
         log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early_commits={d} early={s} host={s}\n", .{
-            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, c.early_asked, c.early_rows,
+            if (m.tp) |t| t.rank else 0, k.ready, k.waited, k.waitMs(), c.early_asked, c.early_rows,
             c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, w.commits, if (w.engram) "on" else "off",
             if (w.late_free) "on" else "off",
         });
-        w.last = now;
-        w.ready = 0;
-        w.waited = 0;
-        w.wait_us = 0;
+        k.clear();
         w.commits = 0;
     }
 
@@ -11148,6 +11204,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     // Every state's Engram rows come off the SSD on a thread while the layers before them run: grid k is state k's.
     var prefetch: ?*engram.Prefetch = null;
     defer if (prefetch) |pf| pf.finish();
+    // Runs before the finish above: a batched call's Engram takes, counted.
+    defer if (N > 1) if (prefetch) |pf| noteGroupCall(m, pf);
     if (m.engrams.len > 0 and m.hash != null) {
         const per_row = m.engrams.len * ncols;
         var specs: [region_rows]engram.Prefetch.Spec = undefined;
@@ -11831,7 +11889,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     // A lone round's verify rows: its first as the draft starts, the drafted ones once read back (each rank its own).
     const lone = states.len == 1;
-    if (lone) engramAhead(m, states[0], t1s);
+    if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states, t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
@@ -11870,7 +11928,7 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
         o.* = st;
     }
     const lone = gens.len == 1;
-    if (lone) engramAhead(m, states[0], t1s);
+    if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states[0..gens.len], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
@@ -12774,6 +12832,103 @@ test "dsv41 solo wait: the lone round's wait cuts give its rounds the same token
     // control: a verify whose LRU rows are wrong gives other logits, so the comparison above reads the LRU's rows
     edec.forget(m.engrams[0].table.fd);
     try soloRoundsForTest(m, prompt, 1, &toks[2], &logits[2], plantBadEngramRows);
+    edec.forget(m.engrams[0].table.fd);
+    const n0 = logits[2].items.len;
+    try testing.expect(!std.mem.eql(u32, @ptrCast(logits[0].items[0..n0]), @ptrCast(logits[2].items)));
+}
+
+/// `n` greedy group rounds over a state a prompt through a group round's calls (`dsparkDraftBatched`, `extendBatched`
+/// verifying each state's first row and up to 2 drafts, `finishVerify`): each round's verify logits (f32, its rows end
+/// to end) and each state's kept tokens appended. `plant`, when set, runs on state 0 between the first draft and verify.
+fn groupRoundsForTest(m: *Dsv41Model, prompts: []const []const u32, n: usize, toks: *std.ArrayList(u32), logits: *std.ArrayList(f32), plant: ?*const fn (m: *Dsv41Model, st: *const State, chunk: []const u32) anyerror!void) !void {
+    const gpa = testing.allocator;
+    const N = prompts.len;
+    var sts: [4]State = undefined;
+    var made: usize = 0;
+    defer for (sts[0..made]) |*st| st.deinit();
+    var ptrs: [4]*State = undefined;
+    var t1s: [4]u32 = undefined;
+    const gens: [4]u64 = @splat(0);
+    for (prompts, 0..) |prompt, k| {
+        sts[k] = try initState(m, gpa);
+        made += 1;
+        ptrs[k] = &sts[k];
+        const first = try logitsHost(m, &sts[k], prompt, .last);
+        defer gpa.free(first);
+        t1s[k] = argmaxRow(first);
+    }
+    for (0..n) |round| {
+        var drafts: [4]DsparkDraft = undefined;
+        try dsparkDraftBatched(m, gpa, ptrs[0..N], gens[0..N], t1s[0..N], false, drafts[0..N]);
+        defer for (drafts[0..N]) |*d| d.deinit(gpa);
+        var chunks: [4][]const u32 = undefined;
+        for (chunks[0..N], drafts[0..N]) |*ch, d| ch.* = d.ids[0 .. @min(d.len, 2) + 1];
+        if (round == 0) if (plant) |f| try f(m, ptrs[0], chunks[0]);
+        const l = try extendBatched(m, gpa, ptrs[0..N], gens[0..N], chunks[0..N], true);
+        defer _ = mlx.mlx_array_free(l);
+        const vl = try hostF32(l);
+        defer gpa.free(vl);
+        try logits.appendSlice(gpa, vl);
+        var rows: usize = 0;
+        for (chunks[0..N]) |ch| rows += ch.len;
+        const V = vl.len / rows;
+        var at: usize = 0;
+        for (ptrs[0..N], chunks[0..N], t1s[0..N]) |st, ch, *t| {
+            var accepted: usize = 0;
+            while (accepted + 1 < ch.len and argmaxRow(vl[(at + accepted) * V ..][0..V]) == ch[accepted + 1]) accepted += 1;
+            try finishVerify(m, gpa, st, accepted + 1);
+            try toks.appendSlice(gpa, ch[0 .. accepted + 1]);
+            t.* = argmaxRow(vl[(at + accepted) * V ..][0..V]);
+            at += ch.len;
+        }
+    }
+}
+
+test "dsv41 group wait: a group round's first rows read while its draft runs, a table's rows read in one call, give the rounds the same tokens and logits (DSV41_TINY)" {
+    const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var t = try Tiny.open(root, "repack", "fixture.safetensors");
+    defer t.deinit();
+    const m = t.m;
+    try testing.expect(m.n_mtp > 0 and m.engrams.len > 0);
+    const ids = try t.ids();
+    defer gpa.free(ids);
+    try testing.expect(ids.len >= 32);
+    const prompts = [_][]const u32{ ids[0..24], ids[4..28], ids[8..32] };
+    const rounds = 6;
+    var toks: [3]std.ArrayList(u32) = @splat(.empty);
+    var logits: [3]std.ArrayList(f32) = @splat(.empty);
+    defer for (&toks, &logits) |*a, *b| {
+        a.deinit(gpa);
+        b.deinit(gpa);
+    };
+    var got: [2]edec.Counts = undefined;
+    var joined: [2]u64 = undefined;
+    // arm 0 reads each verify's rows at its forward, arm 1 the first rows while the draft runs; each from an empty LRU
+    for (0..2) |arm| {
+        m.solo.engram = arm == 1;
+        edec.forget(m.engrams[0].table.fd);
+        const before = edec.counts();
+        m.group_wait = .{};
+        try groupRoundsForTest(m, &prompts, rounds, &toks[arm], &logits[arm], null);
+        joined[arm] = m.group_wait.joined;
+        edec.forget(m.engrams[0].table.fd);
+        got[arm] = edec.counts().since(before);
+    }
+    m.solo.engram = true;
+    try testing.expectEqualSlices(u32, toks[0].items, toks[1].items);
+    try testing.expectEqual(logits[0].items.len, logits[1].items.len);
+    for (logits[0].items, logits[1].items) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    // engaged: arm 1 read rows early and its verifies took rows from the LRU, arm 0 asked for none; every batched call
+    // read each table's rows of its states in one call
+    try testing.expectEqual(@as(u64, 0), got[0].early_asked);
+    try testing.expect(got[1].early_rows > 0);
+    try testing.expect(got[1].held > got[0].held);
+    try testing.expect(joined[0] > 0 and joined[1] == joined[0]);
+    // control: state 0's table-0 rows put in the LRU with flipped codes before its verify change the logits, so the
+    // comparison above reads the rows the LRU hands over
+    edec.forget(m.engrams[0].table.fd);
+    try groupRoundsForTest(m, &prompts, 1, &toks[2], &logits[2], plantBadEngramRows);
     edec.forget(m.engrams[0].table.fd);
     const n0 = logits[2].items.len;
     try testing.expect(!std.mem.eql(u32, @ptrCast(logits[0].items[0..n0]), @ptrCast(logits[2].items)));
