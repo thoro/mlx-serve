@@ -2226,6 +2226,12 @@ pub fn buildIdxNaxWideI8Kernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, dkern.attn.HEADER);
 }
 
+pub const IDX_UNIT_HEADER = dkern.attn.HEADER ++ std.fmt.comptimePrint("\n#define IDX_UNIT_WEIGHT_EXP {d}\n", .{idx8.unit_weight_exp});
+
+pub fn buildIdxUnitKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8_unit", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER);
+}
+
 pub fn buildIdxI8CodeKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_i8_code", &.{"x"}, &.{ "codes", "exps" }, IDX_I8_CODE_SOURCE, "");
 }
@@ -2601,7 +2607,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
         if (opts.pair_line) {
-            m.idx_nax_wide_i8_kernel = try buildIdxNaxWideI8Kernel();
+            m.idx_nax_wide_i8_kernel = if (env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
             m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
             m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
         }
@@ -2749,7 +2755,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded\n", .{});
+    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
@@ -16133,6 +16139,10 @@ test "dsv41 idx int8 picks: an encoder index layer's split spans scored with cod
         };
         try fixture.Group.expectSettled();
     };
+}
+
+test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
+    try @import("prompt/idx_int8_bench.zig").unitParity();
 }
 
 test "dsv41 idx pad bench: a rank's index stage with a score size a span against padded sizes, under named pool caps (DSV41_BENCH_IDX_PAD)" {

@@ -345,6 +345,61 @@ pub fn groupsTaken(sc: *Scope, exps: A) !struct { taken: usize, of: usize } {
     return .{ .taken = taken, .of = of };
 }
 
+pub fn unitParity() !void {
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var bed = try Bed.init();
+    defer bed.deinit();
+    const m = &bed.m;
+    const plain = m.idx_nax_wide_i8_kernel;
+    defer m.idx_nax_wide_i8_kernel = plain;
+    const unit = try dz.buildIdxUnitKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(unit);
+    const topk = @import("../decode/topk.zig");
+    var picks = try topk.Kernels.build();
+    defer picks.deinit();
+    try topk.probe(gpa, &picks, bed.sc.s);
+
+    for ([_]usize{ 520 * 1024, 928 * 1024 }, [_]usize{ 25, 128 }) |p0, rows| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const nb = (p0 + rows) / 2 + 35;
+        const in = try inputs(&bed, &sc, .mixed, rows, nb, &rare);
+        const kc = try dz.indexCodes(&sc, m, in.keys);
+        m.idx_nax_wide_i8_kernel = plain;
+        const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, p0, 2);
+        m.idx_nax_wide_i8_kernel = unit;
+        const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, want, in.w, ws, p0, 2);
+        try std.testing.expectEqual(@as(usize, 0), try wordsDiffer(&sc, want, got));
+        const wp = (try topk.selectWideG(&sc, .{}, &picks, want, p0, 2)) orelse return error.Declined;
+        const gp = (try topk.selectWideG(&sc, .{}, &picks, got, p0, 2)) orelse return error.Declined;
+        try std.testing.expectEqual(@as(usize, 0), try elemsDiffer(&sc, wp, gp));
+        // Change just one visible coded key's unit. A scorer always falling back to bf16 misses the plant.
+        const exps = try dz.hostI32(try sc.astype(kc.e, .int32));
+        defer gpa.free(exps);
+        exps[40] += 1;
+        const bad = try sc.astype(try sc.ints(exps, &.{ci(nb)}), .int8);
+        const moved = try dz.indexScoresWide(&sc, m, in.q, in.keys, .{ .c = kc.c, .e = bad, .n = nb }, null, null, in.w, ws, p0, 2);
+        try std.testing.expect(try wordsDiffer(&sc, want, moved) > 0);
+    }
+    // With either bound removed the folded weight overflows or vanishes although the original score is finite.
+    for ([_]i32{ -48, 48 }, [_]i32{ -120, 100 }) |eq, ew| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const q = try sc.broadcast(try sc.f(idx8.pow2(eq)), &.{ 25, heads, ch });
+        const keys = try sc.broadcast(try sc.astype(try sc.f(idx8.pow2(-eq)), .bfloat16), &.{ 513, ch });
+        const w = try sc.broadcast(try sc.astype(try sc.f(idx8.pow2(ew)), .bfloat16), &.{ 25, heads });
+        const kc = try dz.indexCodes(&sc, m, keys);
+        m.idx_nax_wide_i8_kernel = plain;
+        const want = try dz.indexScoresWide(&sc, m, q, keys, kc, null, null, w, 1, 950272, 2);
+        m.idx_nax_wide_i8_kernel = unit;
+        const got = try dz.indexScoresWide(&sc, m, q, keys, kc, null, null, w, 1, 950272, 2);
+        const expected = try sc.broadcast(try sc.f(idx8.pow2(ew + 12)), &.{ 25, 513 });
+        try std.testing.expectEqual(@as(usize, 0), try wordsDiffer(&sc, want, expected));
+        try std.testing.expectEqual(@as(usize, 0), try wordsDiffer(&sc, want, got));
+    }
+}
+
 pub fn parity() !void {
     if (skip()) return error.SkipZigTest;
     mlx.installErrorHandler();

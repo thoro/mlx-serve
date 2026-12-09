@@ -170,11 +170,12 @@ const Score = struct {
         encodeInto(keys, k8, ke);
     }
 
-    /// The wide NAX scorer's registered launch on the same rows, keys and weights.
+    /// Compare each pipeline with the scorer it replaces on the same inputs.
     pub fn replaced(k: anytype) ![]const u8 {
         var wide = kit.metal.Rig.init(k.scratch());
         defer wide.deinit();
-        try wide.launch(&base.idx_nax_wide_l, geometry(.{}, k.shape).?, k.args[0..dz.IDX_INS.len]);
+        const previous = if (k.launch == &unit_l) &score_l else &base.idx_nax_wide_l;
+        try wide.launch(previous, geometry(.{}, k.shape).?, k.args[0..previous.inputs.len]);
         return k.arena.allocator().dupe(u8, wide.outputBytes());
     }
 };
@@ -192,6 +193,13 @@ const code_l = kit.metal.Launch{ .name = "dsv41_index_i8_code", .inputs = &.{"x"
 const code_q_l = kit.metal.Launch{ .name = "dsv41_index_i8_code_q", .inputs = &.{"x"}, .outputs = &.{ "codes", "exps", "xb" }, .source = dz.IDX_I8_CODE_Q_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 /// Threadgroup arrays: two key tiles as bf16 and as int8, the rows' kinds (8 words), the block's order, its counts.
 const score_l = kit.metal.Launch{ .name = "dsv41_index_nax_wide_i8", .inputs = &dz.IDX_I8_INS, .outputs = &.{"scores"}, .source = dz.IDX_NAX_WIDE_I8_SOURCE, .header = @import("../decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * ch * (2 + 1) + 4 * 8 + idx8.block_rows + 4 * 16, .offline = false, .min_gen = 17 };
+
+const unit_l = unit: {
+    var l = score_l;
+    l.name = "dsv41_index_nax_wide_i8_unit";
+    l.header = dz.IDX_UNIT_HEADER;
+    break :unit l;
+};
 
 const refused_rule: kit.spec.Nan = .{ .stated = "a vector holding a NaN or an infinity is refused (exponent -128, codes 0); its bf16 copy keeps the value" };
 
@@ -217,12 +225,12 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 128, .n = heads, .k = ch }, .{ .rows = 17, .n = heads, .k = ch }, .{ .rows = 1, .n = heads, .k = ch } },
         .nax = true,
     });
-    try kit.add(set, Score, &score_l, .{}, .{
-        .name = "dsv41 idx_nax_wide_i8 (wide indexer, int8 where coded)",
+    for ([_]*const kit.metal.Launch{ &score_l, &unit_l }) |launch| try kit.add(set, Score, launch, .{}, .{
+        .name = if (launch == &score_l) "dsv41 idx_nax_wide_i8 (wide indexer, int8 where coded)" else "dsv41 idx unit scale (wide indexer, bounded head sum)",
         .accum = .f32,
         .depth = base.depthIdx,
         .out = .f32,
-        .replaces = "dsv41 idx_nax_wide (wide indexer, NAX 32x32x128)",
+        .replaces = if (launch == &score_l) "dsv41 idx_nax_wide (wide indexer, NAX 32x32x128)" else "dsv41 idx_nax_wide_i8 (wide indexer, int8 where coded)",
         .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{} },
         // The wide scorer's shapes, a launch's 128 rows, then rows at and past an order block of 144.
         .served = &.{ .{ .rows = 17, .n = 300, .k = ch }, .{ .rows = 24, .n = 256, .k = ch }, .{ .rows = 25, .n = 33, .k = ch }, .{ .rows = 48, .n = 200, .k = ch }, .{ .rows = 128, .n = 200, .k = ch }, .{ .rows = 144, .n = 40, .k = ch }, .{ .rows = 145, .n = 96, .k = ch }, .{ .rows = 290, .n = 70, .k = ch } },
@@ -325,6 +333,15 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
         const q8: dz.IdxCodes = .{ .c = c.args[5], .e = c.args[6], .n = shape.rows * heads, .x = c.args[0] };
         const theirs = try dz.indexScoresWide(&sc, &m, c.args[0], c.args[1], keys8, q8, null, c.args[2], @floatCast(c.in(4)[0]), @intFromFloat(c.in(3)[0]), @intFromFloat(c.in(3)[1]));
         try std.testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{theirs}), mine);
+        const unit = try dz.buildIdxUnitKernel();
+        defer _ = mlx.mlx_fast_metal_kernel_free(unit);
+        const plain = m.idx_nax_wide_i8_kernel;
+        m.idx_nax_wide_i8_kernel = unit;
+        defer m.idx_nax_wide_i8_kernel = plain;
+        const factored = try dz.indexScoresWide(&sc, &m, c.args[0], c.args[1], keys8, q8, null, c.args[2], @floatCast(c.in(4)[0]), @intFromFloat(c.in(3)[0]), @intFromFloat(c.in(3)[1]));
+        try c.rig.launch(&unit_l, Score.geometry(.{}, shape).?, c.args[0..c.n_in]);
+        try std.testing.expectEqualSlices(u8, mine, c.rig.outputBytes());
+        try std.testing.expectEqualSlices(u8, mine, try c.rig.bytesOf(&.{factored}));
         // A planted fault: key 40's unit doubled. Row 0 is coded and sees the key, whose tile is coded, so the int8
         // unit reads the unit and the scores change; a scorer that left the cell to bf16 would not.
         try std.testing.expectEqual(@as(usize, 1), codedGroups(c.in(6)[0..heads], heads));
