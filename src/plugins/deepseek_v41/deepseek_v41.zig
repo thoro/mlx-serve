@@ -16646,6 +16646,66 @@ const ProjChain = struct {
     }
 };
 
+/// A projection of `ProjChain` that `OneProj` times alone.
+const Projection = enum { q_kv, wq_b, wo_a, wo_b };
+
+fn projLin(ly: *const Layer, which: Projection) *const Lin {
+    return switch (which) {
+        .q_kv => &ly.q_kv.?,
+        .wq_b => &ly.wq_b,
+        .wo_a => &ly.wo_a,
+        .wo_b => &ly.wo_b,
+    };
+}
+
+/// `which` over `x` as a region body runs it (`Lin.apply`, `attnOutA`), or on the model's rows twin.
+fn projRun(sc: *Scope, m: *Dsv41Model, ly: *const Layer, which: Projection, x: A, twin: bool) !A {
+    if (which == .wo_a) {
+        if (twin) return sc.keep(try m.rows_twin.?.k.grouped(sc.s, x, ly.wo_a.w, ly.wo_a.s) orelse return error.RowsTwinDeclined);
+        const og = dim(ly.wo_a.w, 0);
+        return attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(x, &.{ ci(dim(x, 0)), ci(og), -1 }), &.{ 1, 0, 2 }), null);
+    }
+    const l = projLin(ly, which);
+    return if (twin) try rowsLinear(sc, m, l, x) orelse error.RowsTwinDeclined else l.apply(sc, x);
+}
+
+/// `ProjChain` for one projection over `x` `[W, in]` on layer 20 + i % 2: whole, in `rowSlices` or on the rows twin,
+/// each step fed `x` plus the last output's first column (one add a step, in every arm).
+const OneProj = struct {
+    sc: *Scope,
+    m: *Dsv41Model,
+    x: A,
+    prev: A = none,
+    which: Projection,
+    arm: enum { whole, slices, twin },
+
+    pub fn step(c: *OneProj, i: usize) !A {
+        const ly = &c.m.layers[20 + i % 2];
+        const x = if (c.prev.ctx == null) c.x else try c.sc.add(c.x, try c.sc.astype(try c.sc.slice(c.prev, 1, 0, 1), c.m.act));
+        const W = dim(x, 0);
+        if (c.arm != .slices or W <= region_rows) {
+            c.prev = try projRun(c.sc, c.m, ly, c.which, x, c.arm == .twin);
+            return c.prev;
+        }
+        var parts: [max_row_slices]A = undefined;
+        for (parts[0..rowSlices(W)], 0..) |*o, k| {
+            const lo, const hi = rowSlice(W, k);
+            o.* = try projRun(c.sc, c.m, ly, c.which, try c.sc.slice(x, 0, lo, hi), false);
+        }
+        c.prev = try c.sc.concat(parts[0..rowSlices(W)], 0);
+        return c.prev;
+    }
+};
+
+/// The bytes a linear's weights take: what one call reads at least.
+fn linBytes(l: *const Lin) f64 {
+    var n: usize = 0;
+    for ([_]A{ l.w, l.s, l.b }) |a| if (a.ctx != null) {
+        n += mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
+    };
+    return @floatFromInt(n);
+}
+
 /// `ProjChain` for the router's logits: `gateRows` (a batched round's) or `gateLogits` (today's, its wide matmul past
 /// `region_rows`), each step fed by the last one's first column.
 const GateChain = struct {
@@ -16703,12 +16763,20 @@ test "dsv41 region rows: ubench, a batched round's projections, router and head 
     defer m.rows_twin = built;
     const steps = 20;
     const layers: f64 = 40;
+    // Each projection's input, `[64, in]`.
+    var px: [4]A = undefined;
+    for (&px, std.enums.values(Projection)) |*o, which| {
+        const l = projLin(&m.layers[20], which);
+        const k = 32 * dim(l.w, -1) / l.qp.bits;
+        o.* = try sc.keep(try fx.normal(&.{ 64, ci(if (which == .wo_a) dim(l.w, 0) * k else k) }, m.act, 0, 1));
+    }
     for ([_]usize{ 16, 32, 48, 64 }) |width| {
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
         const xw = try ssc.slice(x, 0, 0, width);
         var us: [2 + rtwin.tunes.len]f64 = @splat(std.math.inf(f64));
         var head_us = us;
+        var proj_us: [2 + rtwin.tunes.len][4]f64 = @splat(@splat(std.math.inf(f64)));
         var gate_us: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
         // The arms in turn, so a slow minute of the machine lands on each.
         for (0..3) |_| for (0..2 + made) |arm| {
@@ -16719,25 +16787,37 @@ test "dsv41 region rows: ubench, a batched round's projections, router and head 
             us[arm] = @min(us[arm], try dkern.chainUs(&p, steps));
             var hc: HeadChain = .{ .sc = &ssc, .m = &hm, .prev = try ssc.slice(hh, 0, 0, width), .sliced = arm != 0 };
             head_us[arm] = @min(head_us[arm], try dkern.chainUs(&hc, 4));
+            for (&proj_us[arm], std.enums.values(Projection), px) |*o, which, pin| {
+                var op: OneProj = .{ .sc = &ssc, .m = m, .x = try ssc.slice(pin, 0, 0, width), .which = which, .arm = if (arm == 0) .whole else if (arm == 1) .slices else .twin };
+                o.* = @min(o.*, try dkern.chainUs(&op, steps));
+            }
             if (arm < 2) {
                 var g: GateChain = .{ .sc = &ssc, .m = m, .x = xw, .prev = none, .rows_kernel = arm == 1 };
                 gate_us[arm] = @min(gate_us[arm], try dkern.chainUs(&g, steps));
             }
         };
-        var line: [1024]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&line);
+        // Floors: each projection's weights at the meter's bandwidth, and its multiply-adds at this width.
+        var fl: [256]u8 = undefined;
+        var fw: std.Io.Writer = .fixed(&fl);
+        for (std.enums.values(Projection)) |which| {
+            const l = projLin(&m.layers[20], which);
+            const macs = @as(f64, @floatFromInt(width * mlx.mlx_array_size(l.w) * 32 / l.qp.bits));
+            try fw.print(" {s} {d:.1} us {d:.2} GMAC,", .{ @tagName(which), linBytes(l) / dkern.stream_bytes_per_us, macs / 1e9 });
+        }
+        std.debug.print("[region-ubench] width={d} floors (weights at {d:.0} GB/s, MACs):{s} head {d:.1} us | router {d:.1} us whole, {d:.1} rows kernel\n", .{ width, dkern.stream_bytes_per_us / 1e3, fw.buffered(), linBytes(&hm.head) / dkern.stream_bytes_per_us, gate_us[0], gate_us[1] });
         for (0..2 + made) |arm| {
             // What the arm adds to a 40-layer round over the whole call: projections and router a layer, the head once.
             const gate = if (arm == 0) 0 else gate_us[1] - gate_us[0];
             const round_ms = (layers * (us[arm] - us[0] + gate) + head_us[arm] - head_us[0]) / 1e3;
-            if (arm < 2) {
-                try w.print(" | {s}: {d:.1} us, head {d:.1}, {d:.2} ms a round", .{ if (arm == 0) "whole" else "slices", us[arm], head_us[arm], round_ms });
-            } else {
-                const t = rtwin.tunes[arm - 2];
-                try w.print(" | twin t{d} nv{d} rb{d}: {d:.1} us, head {d:.1}, {d:.2} ms a round", .{ t.tiles, t.nv, t.rb, us[arm], head_us[arm], round_ms });
-            }
+            var nb: [32]u8 = undefined;
+            const name = if (arm == 0) "whole" else if (arm == 1) "slices" else blk: {
+                var tb: [32]u8 = undefined;
+                break :blk std.fmt.bufPrint(&nb, "twin {s}", .{rtwin.tunes[arm - 2].name(&tb)}) catch unreachable;
+            };
+            const pu = proj_us[arm];
+            // rest: the chain less its four projections timed alone (norms, reshapes and launches between them).
+            std.debug.print("[region-ubench] width={d} {s}: q_rows+attn_out {d:.1} us = q_kv {d:.1} + wq_b {d:.1} + wo_a {d:.1} + wo_b {d:.1} + rest {d:.1} | head {d:.1} us | {d:.2} ms a round\n", .{ width, name, us[arm], pu[0], pu[1], pu[2], pu[3], us[arm] - pu[0] - pu[1] - pu[2] - pu[3], head_us[arm], round_ms });
         }
-        std.debug.print("[region-ubench] width={d}: q_rows+attn_out a layer{s} | router {d:.1} whole, {d:.1} rows kernel\n", .{ width, w.buffered(), gate_us[0], gate_us[1] });
     }
 }
 

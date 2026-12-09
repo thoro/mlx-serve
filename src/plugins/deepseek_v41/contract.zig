@@ -1865,7 +1865,7 @@ const RowsFp8 = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or !rtwin.fp8Serves(true, s.k, s.n)) return null;
         var g = rowsNaxGeometry(p.tune, s);
-        g.int("TILES", p.tune.tiles);
+        g.int("TILES", p.tune.tilesFor(s.rows, s.n));
         return g;
     }
 
@@ -1891,7 +1891,7 @@ const RowsAffine = struct {
         var g = rowsNaxGeometry(p.tune, s);
         g.int("GS", p.gs);
         g.int("BITS", p.bits);
-        g.int("TILES", p.tune.tiles);
+        g.int("TILES", p.tune.tilesFor(s.rows, s.n));
         return g;
     }
 
@@ -1961,6 +1961,7 @@ const RowsGrouped = struct {
         g.dtype("T", act);
         g.int("NV", p.tune.nv);
         g.int("RB", p.tune.rb);
+        g.int("WH", @intFromBool(p.tune.wh));
         return g;
     }
 

@@ -43,15 +43,34 @@ pub fn say(comptime fmt: []const u8, args: anytype) void {
 /// A launch's free axes. No word depends on them: a 16-row tile runs the kernel's statements whichever threadgroup runs
 /// it, and a vector whatever vectors share its threadgroup.
 pub const Tune = struct {
-    /// 16-row tiles a NAX threadgroup: 4 reads each weight tile once for 64 rows.
+    /// 16-row tiles a NAX threadgroup: 4 reads each weight tile once for 64 rows; 0 picks them a call (`tilesFor`).
     tiles: u32 = 4,
     /// Vectors a grouped threadgroup, and its blocks of 4 output rows.
     nv: u32 = 16,
     rb: u32 = 1,
+    /// The grouped kernel holds a block's dequantized weights in half: exact for every e4m3 value, half the registers.
+    wh: bool = false,
+
+    /// `tiles`, or where it is 0 the most of 4 and 2 whose grid still holds `auto_groups` threadgroups, else 1: a
+    /// narrow projection (q_kv's 56 column tiles) gets threadgroups for the GPU's cores and reads its weights again.
+    pub fn tilesFor(t: Tune, m: usize, n: usize) u32 {
+        if (t.tiles != 0) return t.tiles;
+        for ([_]u32{ 4, 2 }) |c| if (n / 32 * ((m + 16 * c - 1) / (16 * c)) >= auto_groups) return c;
+        return 1;
+    }
+
+    /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
+    pub fn name(t: Tune, buf: *[32]u8) []const u8 {
+        const wh = if (t.wh) " wh" else "";
+        return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}{s}", .{ t.nv, t.rb, wh }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}{s}", .{ t.tiles, t.nv, t.rb, wh })) catch unreachable;
+    }
 };
 
+/// Threadgroups `Tune.tilesFor` keeps a call above: about three a core on the pair's 80-core GPUs.
+const auto_groups = 256;
+
 pub fn valid(t: Tune) bool {
-    return (t.tiles == 1 or t.tiles == 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2);
+    return (t.tiles <= 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2 or t.rb == 4);
 }
 
 /// The deals the twin's tests and bench run: the default first.
@@ -62,6 +81,10 @@ pub const tunes = [_]Tune{
     .{ .nv = 64 },
     .{ .nv = 16, .rb = 2 },
     .{ .nv = 32, .rb = 2 },
+    .{ .tiles = 0 },
+    .{ .nv = 16, .rb = 2, .wh = true },
+    .{ .nv = 8, .rb = 4, .wh = true },
+    .{ .nv = 16, .rb = 4, .wh = true },
 };
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
@@ -153,7 +176,8 @@ pub const Geometry = struct {
 /// The NAX twins' geometry for `m` rows and `n` outputs: a threadgroup of 8 simdgroups a 32-column tile and `tiles`
 /// 16-row tiles.
 pub fn naxGeometry(t: Tune, m: usize, n: usize) Geometry {
-    const groups = (m + 16 * t.tiles - 1) / (16 * t.tiles);
+    const tiles = t.tilesFor(m, n);
+    const groups = (m + 16 * tiles - 1) / (16 * tiles);
     return .{ .grid = .{ ci(32 * (n / 32)), ci(8 * groups), 1 }, .tg = .{ 32, 8, 1 } };
 }
 
@@ -220,7 +244,7 @@ pub const Rows = struct {
         const n: usize = @intCast(ws[0]);
         if (k % 128 != 0 or n % 32 != 0) return declined("fp8: K is not a multiple of 128 or N of 32");
         if (ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return declined("fp8: w, scales and x do not agree on N and K");
-        return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tiles) }});
+        return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tilesFor(m, n)) }});
     }
 
     /// x `[M, K]` bf16 times an affine weight of `bits` over groups of `gs` (w uint32 `[N, K bits / 32]`, scales and
@@ -238,7 +262,7 @@ pub const Rows = struct {
         if (k % 128 != 0 or n % 32 != 0) return declined("affine: K is not a multiple of 128 or N of 32");
         if (@as(usize, @intCast(ws[1])) * 32 != k * bits or !std.mem.eql(c_int, mlx.getShape(scales), &.{ ws[0], ci(k / gs) }) or !std.mem.eql(c_int, mlx.getShape(biases), &.{ ws[0], ci(k / gs) })) return declined("affine: w, scales, biases and x do not agree on N and K");
         const m: usize = @intCast(xs[0]);
-        return try launch(r.affine_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) }, .{ "TILES", ci(r.tune.tiles) } });
+        return try launch(r.affine_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) }, .{ "TILES", ci(r.tune.tilesFor(m, n)) } });
     }
 
     /// x `[M, B K]` bf16 (row v's group b at v B K + b K) times a grouped mxfp8 weight (w uint32 `[B, N, K / 4]`, scales
@@ -257,7 +281,7 @@ pub const Rows = struct {
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
-        return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
+        return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) }, .{ "WH", @intFromBool(r.tune.wh) } });
     }
 };
 
@@ -289,7 +313,8 @@ test "rows twin: the release's projections are the kernels' shapes, and a deal's
             const g = naxGeometry(tune, m, 1792);
             try t.expectEqual(@as(c_int, 32 * 56), g.grid[0]);
             const groups: usize = @intCast(@divExact(g.grid[1], 8));
-            try t.expect(groups * 16 * tune.tiles >= m and (groups - 1) * 16 * tune.tiles < m);
+            const tiles = tune.tilesFor(m, 1792);
+            try t.expect(groups * 16 * tiles >= m and (groups - 1) * 16 * tiles < m);
             const wg = wideGeometry(tune, m, 1024, 4);
             const vecs: usize = @intCast(@divExact(wg.grid[0], 32));
             const blocks: usize = @intCast(@divExact(wg.grid[1], 2));
@@ -297,7 +322,10 @@ test "rows twin: the release's projections are the kernels' shapes, and a deal's
             try t.expect(blocks * 4 * tune.rb >= 1024 and wg.grid[2] == 4);
         }
     }
-    try t.expect(!valid(.{ .tiles = 3 }) and !valid(.{ .nv = 12 }) and !valid(.{ .rb = 4 }));
+    try t.expect(!valid(.{ .tiles = 3 }) and !valid(.{ .nv = 12 }) and !valid(.{ .rb = 3 }));
+    // Tiles by the call: q_kv's 56 column tiles take 1 at 64 rows, wo_b's 160 take 2, wq_b's 512 take 4.
+    const by_call: Tune = .{ .tiles = 0 };
+    try t.expect(by_call.tilesFor(64, 1792) == 1 and by_call.tilesFor(64, 5120) == 2 and by_call.tilesFor(64, 16384) == 4);
 }
 
 /// The arrays a test makes, freed together.
@@ -477,7 +505,8 @@ test "dsv41 rows twin: each row of a call of 16 to 64 rows has its 16-row quanti
         for (&blocks, 0..) |*o, bi| o.* = try c.mlxCall(&b, try b.rows(x, 16 * bi, 16 * bi + 16), q);
         for (rows_k[0..made]) |*r| for ([_]usize{ 16, 24, 32, 48, 64 }) |width| {
             const off = try rowsOff(&b, &blocks, try c.twin(r, &b, try b.rows(x, 0, width), q), c.groups * c.n);
-            if (off > 0) std.debug.print("[rows-twin] {s} k={d} n={d} groups={d} deal tiles={d} nv={d} rb={d} width={d}: {d} rows differ\n", .{ @tagName(c.kind), c.k, c.n, c.groups, r.tune.tiles, r.tune.nv, r.tune.rb, width, off });
+            var nb: [32]u8 = undefined;
+            if (off > 0) std.debug.print("[rows-twin] {s} k={d} n={d} groups={d} deal {s} width={d}: {d} rows differ\n", .{ @tagName(c.kind), c.k, c.n, c.groups, r.tune.name(&nb), width, off });
             bad += off;
         };
     }
