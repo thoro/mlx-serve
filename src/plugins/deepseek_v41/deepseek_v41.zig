@@ -2468,7 +2468,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const deal = dkern.moe_fp4.dealNamed(name);
         if (deal) |t| m.twin_tune = t else log.warn("deepseek_v41: dsv41-twin-tune={s} names no deal; the default runs\n", .{name});
         const t = m.twin_tune;
-        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, {d} threadgroups, {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, if (t.split) "split passes" else "whole experts" });
+        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts" });
     }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {

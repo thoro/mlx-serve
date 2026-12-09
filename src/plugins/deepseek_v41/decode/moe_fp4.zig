@@ -42,12 +42,13 @@ const up_threads = 64;
 pub const twin_rows = 64;
 /// The fewest rows `fused` runs on the twin; fewer take the launches, whose words it repeats.
 pub const twin_from = 8;
-/// The twin's threadgroups: eight simdgroups.
+/// The twin's threadgroups unless a deal says otherwise: eight simdgroups.
 const twin_threads = 256;
 /// The plan's threadgroup: one, of `twin_threads`.
 const plan_threads = twin_threads;
 
-/// How the twin deals its work; every choice gives each row the same words (`deals` names them).
+/// How the twin deals its work; every choice gives each row the same words (`deals` names them). The field defaults
+/// are the plain deal (`base`); `twin_tune` is the one that runs.
 pub const Tune = struct {
     /// Slots a pass decodes an expert's codes for.
     rg: u8 = 4,
@@ -59,26 +60,29 @@ pub const Tune = struct {
     groups: u16 = 1024,
     /// Each pass its own item: a many-slot expert's slots, and the shared expert's rows, spread over simdgroups.
     split: bool = false,
+    /// Threads a threadgroup of the gate/up and down passes.
+    tg: u16 = twin_threads,
 };
-pub const twin_tune: Tune = .{};
+pub const twin_tune: Tune = .{ .cs = 2, .split = true, .groups = 4096 };
 
-/// The deals by name (`dsv41-twin-tune=<name>`, the routes bench's lines), `twin_tune` first: passes as their own
-/// items (`split`), two gate/up columns a simdgroup (`cs2`) and four down columns a lane (`dc4`), more threadgroups.
+/// The deals by name (`dsv41-twin-tune=<name>`, the routes bench's lines), `twin_tune` first. A grid as large as a
+/// call's items (`gmax`) leaves the balance to the GPU's own dispatch: each simdgroup gets about one item.
 pub const deals = [_]struct { name: []const u8, t: Tune }{
-    .{ .name = "default", .t = twin_tune },
-    .{ .name = "split", .t = .{ .split = true } },
-    .{ .name = "cs2-split", .t = .{ .cs = 2, .split = true } },
-    .{ .name = "g2048", .t = .{ .groups = 2048 } },
-    .{ .name = "split-g2048", .t = .{ .split = true, .groups = 2048 } },
-    .{ .name = "cs2-split-g2048", .t = .{ .cs = 2, .split = true, .groups = 2048 } },
-    .{ .name = "cs2-dc4-split-g2048", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 2048 } },
-    .{ .name = "g4096", .t = .{ .groups = 4096 } },
-    .{ .name = "split-g4096", .t = .{ .split = true, .groups = 4096 } },
-    .{ .name = "cs2-split-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096 } },
+    .{ .name = "cs2-split-g4096", .t = twin_tune },
+    .{ .name = "base", .t = .{} },
+    .{ .name = "split-g8192", .t = .{ .split = true, .groups = 8192 } },
+    .{ .name = "cs2-split-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192 } },
+    .{ .name = "cs2-dc4-split-g8192", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 8192 } },
+    .{ .name = "cs2-split-g16384", .t = .{ .cs = 2, .split = true, .groups = 16384 } },
+    .{ .name = "cs2-split-gmax", .t = .{ .cs = 2, .split = true, .groups = 65535 } },
+    .{ .name = "cs2-dc4-split-gmax", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 65535 } },
+    .{ .name = "cs2-split-gmax-t128", .t = .{ .cs = 2, .split = true, .groups = 65535, .tg = 128 } },
+    .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
 };
 
-/// The deal `name` names, or null.
+/// The deal `name` names (`default`: `twin_tune`), or null.
 pub fn dealNamed(name: []const u8) ?Tune {
+    if (std.mem.eql(u8, name, "default")) return twin_tune;
     for (deals) |d| if (std.mem.eql(u8, d.name, name)) return d.t;
     return null;
 }
@@ -292,7 +296,7 @@ pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels,
 /// one a pass) and the shared expert's items, eight simdgroups a threadgroup, up to `t.groups`; the simdgroups take
 /// the items in turn.
 pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune) usize {
-    const sgs = twin_threads / 32;
+    const sgs: usize = t.tg / 32;
     const slots = rows * topk;
     const entries = if (t.split) @min(slots, experts + slots / t.rg) else @min(experts, slots);
     const shared = if (t.split) (rows + t.rg - 1) / t.rg else 1;
@@ -345,7 +349,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -353,7 +357,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * twin_threads, 1 }, twin_threads, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -869,7 +873,7 @@ const TwinUpK = struct {
         if (s.rows == 0 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const t = twin_tune;
         const cs = twinCols(s.n, 1, t.cs);
-        var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / cs, t) * twin_threads), 1, 1 }, .tg = .{ twin_threads, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / cs, t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
         g.int("K", s.k);
         g.int("N", s.n);
@@ -917,7 +921,7 @@ const TwinDownK = struct {
         const nc = downCols(s.k, s.n, HC) orelse return null;
         const t = twin_tune;
         const dc = twinCols(s.n, nc, t.dc);
-        var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * twin_threads), 1, 1 }, .tg = .{ twin_threads, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
         g.int("K", s.k);
         g.int("N", s.n);
@@ -1496,16 +1500,17 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
 
 test "dsv41 dec moe_fp4 twin: deals by name, the default first, an unknown name none" {
     try testing.expectEqual(twin_tune, deals[0].t);
+    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true, .groups = 4096 }), dealNamed("default"));
     for (deals, 0..) |a, i| for (deals[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
-    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true }), dealNamed("cs2-split"));
-    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .dc = 4, .split = true, .groups = 2048 }), dealNamed("cs2-dc4-split-g2048"));
+    try testing.expectEqual(@as(?Tune, .{}), dealNamed("base"));
+    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true, .groups = 65535, .tg = 128 }), dealNamed("cs2-split-gmax-t128"));
     try testing.expectEqual(@as(?Tune, null), dealNamed("1"));
 }
 
 test "dsv41 dec moe_fp4 twin: a tensor rank's load takes the deal dsv41-twin-tune names, the default for an unknown one" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
-    for ([_]struct { [*:0]const u8, Tune }{ .{ "dsv41-twin-tune=cs2-split-g2048", .{ .cs = 2, .split = true, .groups = 2048 } }, .{ "dsv41-twin-tune=nope", twin_tune } }) |c| {
+    for ([_]struct { [*:0]const u8, Tune }{ .{ "dsv41-twin-tune=base", .{} }, .{ "dsv41-twin-tune=cs2-split-g8192", .{ .cs = 2, .split = true, .groups = 8192 } }, .{ "dsv41-twin-tune=nope", twin_tune } }) |c| {
         const diag = env.override(.MLX_SERVE_DIAG, c[0]);
         defer diag.restore();
         const fx = try rankFixture(gpa);
