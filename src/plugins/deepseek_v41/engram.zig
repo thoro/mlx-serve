@@ -767,14 +767,25 @@ pub const Table = struct {
         return raw;
     }
 
-    /// `job`'s rows (at most `GCD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
+    /// A decode batch's joined read (`Prefetch.readJoined`) through the LRU (`readHeld`): the rows the draft's early
+    /// reads put there are taken, not read again. Past `HELD_ROWS` ids, `read`.
+    fn readDecode(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+        if (ids.len > HELD_ROWS) return self.readCounted(gpa, ids, null);
+        const raw = try self.allocRaw(gpa, ids.len);
+        errdefer raw.deinit(gpa);
+        var job: Job = .{ .t = self, .ids = ids, .w = raw.w, .s = raw.s, .b = raw.b };
+        try self.readHeld(&job, null);
+        return raw;
+    }
+
+    /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
     /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
     fn readHeld(self: *const Table, job: *Job, hits: ?*usize) !void {
         const n = job.ids.len;
         const bl: usize = if (self.mode == .affine) self.slen else 0;
         const parts = self.rowReads();
-        var held: [GCD_ROWS]bool = undefined;
-        var pos: [GCD_ROWS]u32 = undefined;
+        var held: [HELD_ROWS]bool = undefined;
+        var pos: [HELD_ROWS]u32 = undefined;
         var np: usize = 0;
         // A DSpark verify's rows read while its draft ran (`edec.early`) are taken once in the LRU, not read again.
         _ = edec.awaitEarly(self.fd, job.ids);
@@ -1176,7 +1187,7 @@ pub const Prefetch = struct {
             @memcpy(ids[at..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
             at += self.nc;
         };
-        return table.readCounted(self.gpa, ids, null);
+        return table.readDecode(self.gpa, ids);
     }
 
     /// Touches the first table's code pages of the first grid's rows through the kept mapping, behind the descriptor's
@@ -1516,6 +1527,12 @@ pub const Prefetch = struct {
 
 /// The most rows read a row a GCD work item (`Table.read`).
 const GCD_ROWS = 512;
+/// The most ids a decode read takes through the LRU (`Table.readHeld`): a decode batch's joined read, 64 rows
+/// (`dec_rows`) at up to 32 columns (the release: 24).
+const HELD_ROWS = 64 * 32;
+comptime {
+    if (HELD_ROWS < GCD_ROWS) @compileError("HELD_ROWS below GCD_ROWS");
+}
 
 /// Below this length the 2048-bucket histogram passes cost more than `std.mem.sort`.
 const RADIX_MIN_LEN: usize = 512;
@@ -2075,7 +2092,7 @@ test "dsv41 engram: a prefetch hands each span's rows as a gather of the same id
     try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0 .. 4 * 64], mlx.mlx_array_data_float32(got).?[0 .. 4 * 64]);
 }
 
-test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call, each state's the file's rows of its own ids" {
+test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call through the LRU, each state's the file's rows of its own ids" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
@@ -2095,10 +2112,13 @@ test "dsv41 engram: a batch's prefetch reads a table's rows of every state in on
     const t: Table = .{ .fd = f.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = wlen, .wlen = wlen, .s_off = rows * wlen, .s_stride = 1, .slen = 1 };
     const ts = [_]*const Table{ &t, &t };
     const lens = [_]usize{ 1, 3, 1, 2, 4, 1, 1, 2, 1, 3, 1, 4, 2, 1, 1, 3 };
-    // 5 states at 2 columns; 16 at the release's 24, past `GCD_ROWS` ids, where the read takes each distinct row once.
-    for ([_][2]usize{ .{ 5, 2 }, .{ 16, 24 } }) |shape| {
+    // 5 states at 2 columns; 16 at the release's 24, past `GCD_ROWS` ids. Control: one id's row put in the LRU with
+    // flipped codes comes back flipped at every place it is asked, so the joined read takes the LRU's rows (those the
+    // draft's early reads put there) and reads them again from no file.
+    for ([_][3]usize{ .{ 5, 2, 0 }, .{ 16, 24, 0 }, .{ 16, 24, 1 } }) |shape| {
         const n = shape[0];
         const nc = shape[1];
+        const plant = shape[2] == 1;
         var store: [16][4 * 2 * 24]u32 = undefined;
         var specs: [16]Prefetch.Spec = undefined;
         var widest: usize = 0;
@@ -2109,8 +2129,14 @@ test "dsv41 engram: a batch's prefetch reads a table's rows of every state in on
             widest = @max(widest, lens[k]);
         }
         edec.forget(f.handle);
+        const planted: u32 = store[0][0];
+        var flipped: [wlen]u8 = undefined;
+        for (&flipped, disk[planted * wlen ..][0..wlen]) |*o, v| o.* = ~v;
+        if (plant) edec.keep(f.handle, wlen, 1, 0, &.{planted}, &flipped, &.{disk[rows * wlen + planted]}, &.{});
+        const held_was = edec.counts().held;
         const pf = try Prefetch.startBatch(a, &ts, specs[0..n], nc, widest);
         defer pf.finish();
+        var hits: usize = 0;
         for (0..ts.len) |layer| for (0..n) |k| {
             const raw = try pf.take(k, layer, 0);
             defer raw.deinit(a);
@@ -2118,13 +2144,16 @@ test "dsv41 engram: a batch's prefetch reads a table's rows of every state in on
             for (0..lens[k]) |tok| for (0..nc) |c| {
                 const id: usize = store[k][(tok * ts.len + layer) * nc + c];
                 const at = tok * nc + c;
-                try testing.expectEqualSlices(u8, disk[id * wlen ..][0..wlen], raw.w[at * wlen ..][0..wlen]);
+                const want = if (plant and id == planted) &flipped else disk[id * wlen ..][0..wlen];
+                hits += @intFromBool(plant and id == planted);
+                try testing.expectEqualSlices(u8, want, raw.w[at * wlen ..][0..wlen]);
                 try testing.expectEqual(disk[rows * wlen + id], raw.s[at]);
             };
         };
         pf.thread.?.join();
         pf.thread = null;
         try testing.expectEqual(@as(u32, ts.len), pf.joined.load(.acquire));
+        if (plant) try testing.expect(hits > 0 and edec.counts().held - held_was >= hits);
     }
 }
 

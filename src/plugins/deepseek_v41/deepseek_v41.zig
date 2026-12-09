@@ -6946,24 +6946,24 @@ fn engramAheadGroup(m: *Dsv41Model, states: []const *State, t1s: []const u32) vo
 }
 
 /// `engramAheadGroup` of each state's first drafted row once the draft's ids are read back (`ids` int32 `[N, B]`,
-/// evaluated): a staged state's verify takes it at any depth it keeps, so the read is never wasted there.
+/// evaluated), first table only: the verify waits on that table, and an early read of a later one would hold the pool
+/// while the verify reads the first table's other rows. The later tables' reads hide behind the layers before them.
 fn engramAheadGroupDrafted(m: *Dsv41Model, states: []const *State, t1s: []const u32, ids: A) void {
     if (!m.solo.engram or m.pair != null or m.engrams.len == 0 or states.len < 2) return;
     const hs = &(m.hash orelse return);
     const data = mlx.mlx_array_data_int32(ids) orelse return;
     const B = m.ds_block;
     const nc = hs.cols();
-    const nl = @min(hs.n_layers, m.engrams.len);
     if (B == 0 or states.len * nc > edec.max_early or hs.n_layers > engram.MAX_LAYERS) return;
     var out: [2 * engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
-    var rows: [engram.MAX_LAYERS][edec.max_early]u32 = undefined;
+    var rows: [edec.max_early]u32 = undefined;
     for (states, t1s, 0..) |st, t1, k| {
         const comp = [_]u32{ m.compressedId(t1, false), m.compressedId(@intCast(data[k * B]), false) };
         hs.rows(st.hist.items, &comp, out[0 .. 2 * hs.n_layers * nc]);
-        // The second token's rows: `out` is [token][layer][column].
-        for (0..nl) |l| @memcpy(rows[l][k * nc ..][0..nc], out[(hs.n_layers + l) * nc ..][0..nc]);
+        // The second token's first-table rows: `out` is [token][layer][column].
+        @memcpy(rows[k * nc ..][0..nc], out[hs.n_layers * nc ..][0..nc]);
     }
-    for (m.engrams[0..nl], 0..) |*e, l| m.group_wait.ahead_d1 += e.table.readEarly(l, rows[l][0 .. states.len * nc]);
+    m.group_wait.ahead_d1 += m.engrams[0].table.readEarly(0, rows[0 .. states.len * nc]);
 }
 
 /// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
