@@ -348,3 +348,44 @@ pub fn run() !void {
     // Padding must not move a pick; every line is printed first.
     try std.testing.expect(!differ);
 }
+
+/// Alternate the two scorer builds on the same chunk. Only the three index layers contribute to the time.
+pub fn unitBench() !void {
+    const raw = env.span(.DSV41_BENCH_IDX_UNIT) orelse return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const reps = std.math.clamp(try std.fmt.parseInt(usize, raw, 10), 1, 15);
+    const cap_was = setCap(@as(usize, 16) << 30);
+    defer {
+        _ = setCap(cap_was);
+        _ = mlx.mlx_clear_cache();
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const unit = try dz.buildIdxUnitKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(unit);
+    for ([_]usize{ 520 * 1024, 928 * 1024 }) |p0| {
+        const end = (p0 + chunk) / 2;
+        var bed = try Bed.init(end);
+        defer bed.deinit();
+        const plain = bed.m.idx_nax_wide_i8_kernel.?;
+        defer bed.m.idx_nax_wide_i8_kernel = plain;
+        var times: [2][15]f64 = undefined;
+        for (0..reps + 1) |rep| {
+            for (0..2) |order| {
+                const arm = (rep + order) % 2;
+                bed.m.idx_nax_wide_i8_kernel = if (arm == 0) plain else unit;
+                var elapsed: f64 = 0;
+                for (0..layers) |_| {
+                    try bed.others();
+                    const t0 = std.Io.Timestamp.now(io, .awake);
+                    try bed.layer(end, .int8, spans, false);
+                    elapsed += msSince(io, t0);
+                }
+                if (rep != 0) times[arm][rep - 1] = elapsed;
+            }
+        }
+        const baseline = median(times[0][0..reps]);
+        const factored = median(times[1][0..reps]);
+        std.debug.print("[idx-unit] pos={d} rows={d} end_keys={d} reps={d} plain_ms={d:.1} factored_ms={d:.1} saved_ms={d:.1}\n", .{ p0, chunk, end, reps, baseline, factored, baseline - factored });
+    }
+}

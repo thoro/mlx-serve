@@ -16145,6 +16145,10 @@ test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
     try @import("prompt/idx_int8_bench.zig").unitParity();
 }
 
+test "dsv41 idx unit bench: one tensor rank at 520 and 928 Ki tokens" {
+    try @import("prompt/idx_pad_bench.zig").unitBench();
+}
+
 test "dsv41 idx pad bench: a rank's index stage with a score size a span against padded sizes, under named pool caps (DSV41_BENCH_IDX_PAD)" {
     try @import("prompt/idx_pad_bench.zig").run();
 }
