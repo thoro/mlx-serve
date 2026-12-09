@@ -75,7 +75,8 @@ pub const Generator = struct {
     next_token_id: u32,
     step: u32,
     /// `step` at the last `mlx_clear_cache()`. Advanced only by `advanceStep`,
-    /// which is the ONE place `step` may move.
+    /// which is the ONE place `step` may move; a DSpark group round restarts it
+    /// when another slot's clear returned the pool (`shareAllocatorClear`).
     last_cache_clear_step: u32 = 0,
     max_tokens: u32,
     sampling: SamplingParams,

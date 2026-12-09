@@ -460,6 +460,14 @@ pub fn shouldClearAllocatorCache(step: u32, last_clear: u32, interval: u32) bool
     return step -| last_clear >= interval;
 }
 
+/// After slot `k` of a batched round advanced its clock (`advanceStep`): MLX's pool is the process's, so a clear by it
+/// (its `last_cache_clear_step == step`) returned every slot's transients, and every slot's clock restarts. A group
+/// then clears once per `CACHE_CLEAR_INTERVAL` tokens of its fastest slot, at most once a round, not once per slot.
+pub fn shareAllocatorClear(slots: anytype, k: usize) void {
+    if (slots[k].last_cache_clear_step != slots[k].step) return;
+    for (slots) |s| s.last_cache_clear_step = s.step;
+}
+
 /// PURE: does this request return MLX's allocator pool once, between its last
 /// prefill chunk and its first decode tick?
 ///
@@ -1140,6 +1148,50 @@ test "clear cadence survives variable spec strides" {
         // A stride can overshoot the interval by at most stride-1 tokens.
         try testing.expect(max_gap <= CACHE_CLEAR_INTERVAL + stride);
     }
+}
+
+test "clear cadence: a group's slots share one clock, so it clears at most once a round and once per interval of its fastest slot, and no slot goes past interval + stride tokens" {
+    // 16 slots at 1 to 4 tokens a round (a DSpark group round keeps 1 + accepted a slot), against one clock a slot.
+    const Slot = struct { step: u32 = 0, last_cache_clear_step: u32 = 0, own_last: u32 = 0 };
+    const n = 16;
+    var slots: [n]Slot = @splat(.{});
+    var ptrs: [n]*Slot = undefined;
+    for (&ptrs, &slots) |*p, *s| p.* = s;
+    var shared: usize = 0;
+    var own: usize = 0;
+    var max_gap: u32 = 0;
+    var round: u32 = 0;
+    while (round < 4096) : (round += 1) {
+        var this_round: usize = 0;
+        for (ptrs, 0..) |s, k| {
+            // A test slot's clock, not a decode path's (those move through `advanceStep`).
+            const stride: u32 = 1 + @as(u32, @intCast((k + round) % 4));
+            s.step += stride;
+            max_gap = @max(max_gap, s.step - s.last_cache_clear_step);
+            if (shouldClearAllocatorCache(s.step, s.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
+                s.last_cache_clear_step = s.step;
+                this_round += 1;
+            }
+            shareAllocatorClear(&ptrs, k);
+            if (shouldClearAllocatorCache(s.step, s.own_last, CACHE_CLEAR_INTERVAL)) {
+                s.own_last = s.step;
+                own += 1;
+            }
+        }
+        try testing.expect(this_round <= 1);
+        shared += this_round;
+    }
+    // At 1 to 4 tokens a round the fastest slot crosses the interval every 64 to 256 rounds.
+    try testing.expect(shared >= 4096 / 256 and shared <= 4096 / 64);
+    try testing.expect(own > 10 * shared);
+    // Every slot's tokens since the process's last clear stay within one interval and one round's stride.
+    try testing.expect(max_gap <= CACHE_CLEAR_INTERVAL + 3);
+    // A slot that did not clear leaves every clock alone.
+    var a: Slot = .{ .step = 10, .last_cache_clear_step = 5 };
+    var b: Slot = .{ .step = 20, .last_cache_clear_step = 15 };
+    const two = [_]*Slot{ &a, &b };
+    shareAllocatorClear(&two, 0);
+    try testing.expect(a.last_cache_clear_step == 5 and b.last_cache_clear_step == 15);
 }
 
 test "the allocator pool is returned at the prefill/decode handover, long-context gate only" {

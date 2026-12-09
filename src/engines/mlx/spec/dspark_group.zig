@@ -26,6 +26,7 @@ const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const slotSpecMode = @import("wiring.zig").slotSpecMode;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
+const shareAllocatorClear = @import("../generate/prefill_chunk.zig").shareAllocatorClear;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
@@ -344,6 +345,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);
         out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
         done += 1;
+        // Its clear, if it made one, returned the process's pool for every slot: they all restart their clocks.
+        shareAllocatorClear(gens, k);
         switch (kind) {
             .stage => {
                 if (gen.dspark_pol) |*pol| for (d.confidence[0..d.len], 0..) |c, j| {
