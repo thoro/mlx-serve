@@ -2697,7 +2697,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (m.idx_split) "in parts, one gather an index group" else "whole on every rank" });
+    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
 
@@ -5155,7 +5155,8 @@ pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx
 fn indexerWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
     const q = try indexHeads(sc, m, iw, qr, p0);
     const w = if (sh.idx_weights.ctx != null) sh.idx_weights else try rowLinear(sc, &iw.weights_proj, x);
-    return indexerRows(sc, m, st, li, w, q, p0, nb_override orelse (p0 + dim(q, 0)) / m.ratio(li), sh);
+    const nb = nb_override orelse (p0 + dim(q, 0)) / m.ratio(li);
+    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
 }
 
 fn indexHeads(sc: *Scope, m: *Dsv41Model, iw: *const Idx, qr: A, p0: usize) !A {
@@ -5179,20 +5180,22 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
 
 /// `indexer` from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads].
 fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared) !A {
-    return indexerRows(sc, m, st, li, w, q, p0, (p0 + dim(q, 0)) / m.ratio(li), sh);
+    const nb = (p0 + dim(q, 0)) / m.ratio(li);
+    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
 }
 
 /// `indexerQ` over a run of a span's rows at [p0, p0 + L): `nb` is the groups the span's last row sees, so the rows
 /// score the span's keys and keep the span's picks a row. Every step is row by row, so a part of a span gets the picks
-/// its rows get in the whole span's call (`idxSplitGroup`); `sh.cand` is then those rows'.
-fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, nb: usize, sh: *Shared) !A {
+/// its rows get in the whole span's call (`idxSplitGroup`); `sh.cand` is then those rows'. `width` keys are scored
+/// (`idxWidth`): no row sees one past `nb`, so those score -inf and no pick moves.
+fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, nb: usize, width: usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(q, 0);
     const r: usize = m.ratio(li);
     const ih = c.dsv4_index_n_heads;
     const ihd = c.dsv4_index_head_dim;
     const owner = m.latest(li, Dsv41Model.isOwner);
-    const keys = try sc.keep(try st.layers[owner].idx_k.?.view(nb, sc.s));
+    const keys = try sc.keep(try st.layers[owner].idx_k.?.view(width, sc.s));
     if (try indexerFused(sc, m, li, w, q, keys, p0, r, sh)) |picks| return picks;
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     const lens_h = try sc.a.alloc(i32, L);
@@ -5213,6 +5216,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const ckb = dim(sh.cand, 1);
         if (!useIndexNaxWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
         const g_scores = try indexScoresWideGatherNax(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
+        try profScores(m, L, dim(g_scores, 1), g_scores);
         const local_idx = try topkRows(sc, m, g_scores, @min(k, dim(g_scores, 1)));
         const bs_i = try sc.i(ci(bs));
         const blk_slot = try sc.op2(mlx.mlx_floor_divide, local_idx, bs_i);
@@ -5221,6 +5225,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const raw = try sc.add(try sc.mul(blk, bs_i), off);
         const valid = try sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_greater_equal, blk, try sc.i(0)), try sc.op2(mlx.mlx_less, raw, lens_i));
         const picked = try sc.where(valid, raw, try sc.i(-1));
+        try profLap(m, .idx_topk, &.{picked});
         if (m.trace) |t| {
             var o = mlx.mlx_array_new();
             try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
@@ -5229,7 +5234,8 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
     }
 
     // A query sees the groups that end at or before it.
-    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, nb]
+    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, width]
+    try profScores(m, L, nb, scores);
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
         // Every block is kept; the ones it would mask are all -inf in the later sources too (same ratio).
         sh.cand = none;
@@ -5258,6 +5264,8 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
     const idx = try topkRows(sc, m, scores, k);
     // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
     const picked = if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
+    // A profiled chunk picks before the next rows are scored, so the two stages do not run under each other.
+    try profLap(m, .idx_topk, &.{ picked, sh.cand });
     if (m.trace) |t| {
         var o = mlx.mlx_array_new();
         try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
@@ -5280,6 +5288,15 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
         return if (cand.ctx != null) error.Dsv41CandidateIds else null;
     if (made) sh.cand = out.cand;
     return out.picks;
+}
+
+/// The keys a split span's scores are made over: on a tensor pair its padded count (`igroup.padKeys`) within the keys
+/// layer `li`'s key cache holds, so a chunk's spans reuse the pool's score buffers; else `nb`. A layer that makes or
+/// reads candidate blocks cuts its scores by `nb`, so it keeps `nb`.
+fn idxWidth(m: *const Dsv41Model, st: *const State, li: usize, nb: usize) usize {
+    const src = m.cfg.dsv41_candidate_source;
+    if (!m.pair_line or (src >= 0 and li >= @as(usize, @intCast(src)))) return nb;
+    return igroup.padKeys(nb, st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?.used);
 }
 
 /// Project the span at its original width, then score this rank's rows so the query GEMM keeps its K reduction.
@@ -5308,7 +5325,7 @@ fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         const q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, lo, hi), p0);
         const w = if (weights.ctx != null) try sc.slice(weights, 0, lo, hi) else try rowLinear(&sc, &iw.weights_proj, try sc.slice(h, 0, lo, hi));
         var sh: Shared = .{ .cand = sp.cands[j] };
-        mine[n] = try indexerRows(&sc, m, st, li, try sc.slice(w, 0, a, b), try sc.slice(q, 0, a, b), p0 + a, nb, &sh);
+        mine[n] = try indexerRows(&sc, m, st, li, try sc.slice(w, 0, a, b), try sc.slice(q, 0, a, b), p0 + a, nb, idxWidth(m, st, li, nb), &sh);
         hold(&sp.cands[j], sh.cand);
         n += 1;
         total += part.*;
@@ -8261,10 +8278,13 @@ fn monoUs() i64 {
 const PrefillProf = struct {
     /// The chunk's stages, then a wide layer's (summed over the encoder's wide layers, inside `encoder`).
     const Stage = enum {
-        setup, encoder, ced_comp, replay, final, engram, hc_qkv, compress, idx_topk, attn, wo_a, wo_b, span_sums, hc_ffn, route, experts, moe_sum, hc_expand,
+        setup, encoder, ced_comp, replay, final, engram, hc_qkv, compress, idx_score, idx_topk, attn, wo_a, wo_b, span_sums, hc_ffn, route, experts, moe_sum, hc_expand,
     };
     gpa: std.mem.Allocator,
     us: std.EnumArray(Stage, i64) = .initFill(0),
+    /// The scores the wide layers' index scans made (`indexerRows`): rows times keys, summed over calls. `idx_score`
+    /// is the time to make them and `idx_topk` the time to pick from them, so the two rates can be read apart.
+    idx_cells: u64 = 0,
     /// The end of the chunk's last stage, and of the wide layer's last stage (null outside a wide layer: a layer that
     /// runs span by span is timed only whole, inside `encoder`).
     t_chunk: i64,
@@ -8305,13 +8325,22 @@ const PrefillProf = struct {
             w.print(" {s}={d:.1}", .{ @tagName(s), @as(f64, @floatFromInt(v)) / 1000.0 }) catch {};
         }
         other += p.us.get(.encoder);
-        log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait });
+        log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d} idx_cells={d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait, p.idx_cells });
     }
 };
 
 /// A wide layer's stage of a profiled chunk (`PrefillProf.lap`); nothing otherwise.
 fn profLap(m: *const Dsv41Model, stage: PrefillProf.Stage, xs: []const A) !void {
     if (m.prof) |p| try p.lap(stage, xs);
+}
+
+/// A profiled chunk's index scan of `rows` rows over `keys` keys, with its scores evaluated (`PrefillProf.idx_cells`,
+/// the `idx_score` stage); nothing otherwise, and nothing outside a wide layer.
+fn profScores(m: *const Dsv41Model, rows: usize, keys: usize, scores: A) !void {
+    const p = m.prof orelse return;
+    if (p.t_layer == null) return;
+    p.idx_cells += @as(u64, rows) * keys;
+    try p.lap(.idx_score, &.{scores});
 }
 
 /// digest.zig: the hash of `x`'s bytes in row order. `x` is waited for, never built: the chunk has issued it.
@@ -15499,6 +15528,74 @@ test "dsv41 idx split: two ranks' parts of every index group, gathered, are the 
     }
 }
 
+test "dsv41 idx pad: an encoder index layer's split spans scored over padded key counts give the indexer's own picks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 is an encoder index source (ratio 2, no candidate blocks). 10208 keys: past the least count that pads,
+    // and an odd count of key tiles, so the span that ends 20 keys short of them pads too.
+    const ctx = 20416;
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = ctx });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    try testing.expect(m.layers[li].idx != null and m.ratio(li) == 2 and m.cfg.dsv41_candidate_source > li);
+    // Three whole spans and a short one, ending where the keys end.
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    const p0 = ctx - L;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    // Today's picks: each span whole through `indexer`.
+    var want: [n_spans][]i32 = @splat(&.{});
+    defer for (want) |w| gpa.free(w);
+    for (0..n_spans) |j| {
+        const lo = j * SPAN;
+        const hi = @min(L, lo + SPAN);
+        var sh: Shared = .{};
+        want[j] = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+    }
+    // Every whole span pads: its own keys are fewer than the keys present, and its class holds more.
+    for (0..n_spans - 1) |j| try testing.expect(igroup.padKeys((p0 + (j + 1) * SPAN) / 2, ctx / 2) > (p0 + (j + 1) * SPAN) / 2);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    for ([_]bool{ false, true }) |line| {
+        m.pair_line = line;
+        try testing.expectEqual(line, idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+        };
+        try fixture.Group.expectSettled();
+    }
+}
+
+test "dsv41 idx pad bench: a rank's index stage with a score size a span against padded sizes, under named pool caps (DSV41_BENCH_IDX_PAD)" {
+    try @import("prompt/idx_pad_bench.zig").run();
+}
+
 test "dsv41 idx split ubench: a chunk's index spans scored whole and as one rank's half of every span (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -19978,6 +20075,37 @@ test "dsv41 engram run only joins full spans already on the unsplit mxfp8 matrix
     try testing.expect(engramRunShape(SPAN, 8192, 25600, 6144));
     for ([_][4]usize{ .{ SPAN, SPAN, 25600, 6144 }, .{ SPAN, 2047, 25600, 6144 }, .{ 16, 2048, 25600, 6144 }, .{ SPAN, 2048, 2048, 6144 }, .{ SPAN, 2048, 25601, 6144 }, .{ SPAN, 2048, 25600, 6145 } }) |v|
         try testing.expect(!engramRunShape(v[0], v[1], v[2], v[3]));
+}
+
+test "dsv41 prof: a profiled chunk times its index scan's scores and picks apart and counts the scores" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Layer 2 is an index source at ratio 2, and layer 3 reads its picks: one scan a span.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    const rows = 4 * SPAN + 100;
+    const x = try fx.stream(rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(rows);
+    defer _ = mlx.mlx_array_free(pre);
+    var prof: PrefillProf = .{ .gpa = gpa, .t_chunk = monoUs() };
+    m.prof = &prof;
+    defer m.prof = null;
+    const out = try workerStep(m, gpa, x, pre, 0, false, false);
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    // A span's rows score the keys its last row sees, half its end.
+    var cells: u64 = 0;
+    var lo: usize = 0;
+    while (lo < rows) : (lo += SPAN) {
+        const hi = @min(rows, lo + SPAN);
+        cells += @as(u64, hi - lo) * (hi / 2);
+    }
+    try testing.expectEqual(cells, prof.idx_cells);
+    try testing.expect(prof.us.get(.idx_score) > 0 and prof.us.get(.idx_topk) > 0);
 }
 
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {
