@@ -49,12 +49,13 @@ pub const table = abi.ModelTable{
     .meters = &meters,
 };
 
-/// A finished request's summary line: the lone DSpark round's wait cuts since the request before
-/// (`dsv41.SoloWait.take`); none where it built no verify.
+/// A finished request's summary lines: the lone DSpark round's wait cuts and the batched calls' Engram waits since the
+/// request before (`dsv41.metersLine`); none where neither ran.
 fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
     _ = slot;
     const m: *Model = @ptrCast(@alignCast(mp));
-    out.* = if (m.mdl.solo.take(m.mdl)) |line| abi.Str.of(line) else .{};
+    const lines = dsv41.metersLine(m.mdl);
+    out.* = if (lines.len > 0) abi.Str.of(lines) else .{};
 }
 
 const Verdict = abi.Verdict;

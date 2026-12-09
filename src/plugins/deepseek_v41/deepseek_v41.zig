@@ -722,6 +722,8 @@ pub const Dsv41Model = struct {
     solo: SoloWait = .{},
     /// A batched decode call's Engram takes, counted (`GroupWait`).
     group_wait: GroupWait = .{},
+    /// `metersLine`'s lines.
+    meters_buf: [1024]u8 = undefined,
     /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
     route_dump: ?RouteDump = null,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
@@ -6835,39 +6837,60 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
     return out;
 }
 
-/// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted for a
-/// `[dsv41-group-wait]` debug line every 64 calls on each rank: those whose takes found every row read, those that
-/// waited and the µs they waited, and the table reads joined across the batch's states (`Prefetch.readJoined`).
+/// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted for the
+/// `[dsv41-group-wait]` info line `take` hands out (rank 0's at the end of each request beside the lone round's, every
+/// rank's at its next prompt chunk): the calls whose takes found every row read, those that waited and the µs they
+/// waited, and the table reads joined across the batch's states (`Prefetch.readJoined`).
 pub const GroupWait = struct {
     calls: u64 = 0,
     ready: u64 = 0,
     waited: u64 = 0,
     wait_us: u64 = 0,
     joined: u64 = 0,
-    /// The LRU's counts at the last line.
+    /// The LRU's counts at the last line, and the line `take` hands out.
     last: edec.Counts = .{},
+    line: [512]u8 = undefined,
 
-    fn note(w: *GroupWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
+    fn note(w: *GroupWait, pf: *const engram.Prefetch) void {
         w.calls += 1;
         w.joined += pf.joined.load(.acquire);
         if (pf.waits == 0) w.ready += 1 else {
             w.waited += 1;
             w.wait_us += @intCast(@max(pf.waited_us, 0));
         }
-        if (w.calls % 64 != 0) return;
+    }
+
+    /// The counts since the last line as one `[dsv41-group-wait]` line (`w.line`), and the counts reset; null where no
+    /// batched call ran since. `resident_scale_bytes` is the Engram scales the tables keep in RAM (0: read from the file).
+    pub fn take(w: *GroupWait, m: *const Dsv41Model) ?[]const u8 {
+        if (w.calls == 0) return null;
         const now = edec.counts();
         const c = now.since(w.last);
-        log.debug("[dsv41-group-wait] rank={d} calls=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
-            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, w.joined, c.early_asked, c.early_rows,
-            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (m.solo.engram) "on" else "off",
-        });
+        var held: usize = 0;
+        for (m.engrams) |*e| held += e.table.scales.len;
+        const line = std.fmt.bufPrint(&w.line, "[dsv41-group-wait] rank={d} calls={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} resident_scale_bytes={d} early={s}\n", .{
+            if (m.tp) |t| t.rank else 0, w.calls, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, w.joined,
+            c.early_asked, c.early_rows, c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read,
+            held, if (m.solo.engram) "on" else "off",
+        }) catch return null;
         w.last = now;
+        w.calls = 0;
         w.ready = 0;
         w.waited = 0;
         w.wait_us = 0;
         w.joined = 0;
+        return line;
     }
 };
+
+/// A finished request's wait lines (rank 0, the plugin's `meters`): the lone round's and the batched calls' since the
+/// last ones, joined in `meters_buf`; empty where neither ran.
+pub fn metersLine(m: *Dsv41Model) []const u8 {
+    var w: std.Io.Writer = .fixed(&m.meters_buf);
+    if (m.solo.take(m)) |l| w.writeAll(l) catch {};
+    if (m.group_wait.take(m)) |l| w.writeAll(l) catch {};
+    return w.buffered();
+}
 
 /// `engramAhead` of a group round's states: each state's first verify row (`t1s[k]`, known before its draft), read into
 /// the LRU as one early read a table while the draft runs. Its drafted rows are the verify's own prefetch's: which of
@@ -7686,6 +7709,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     const verify_chunk = st.verify != null and L <= region_rows;
     if (verify_chunk) m.solo.chunks += 1;
     if (L > region_rows and st.verify == null) if (m.solo.take(m)) |line| log.info("{s}", .{line});
+    if (L > region_rows and st.verify == null) if (m.group_wait.take(m)) |line| log.info("{s}", .{line});
     defer if (verify_chunk) if (prefetch) |pf| m.solo.noteVerify(pf);
     const eng_early = ids == .host and L > region_rows;
     if (eng_early) {
@@ -11220,7 +11244,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     var prefetch: ?*engram.Prefetch = null;
     defer if (prefetch) |pf| pf.finish();
     // Runs before the finish above: a batched call's Engram takes, counted.
-    defer if (N > 1) if (prefetch) |pf| m.group_wait.note(m, pf);
+    defer if (N > 1) if (prefetch) |pf| m.group_wait.note(pf);
     if (m.engrams.len > 0 and m.hash != null) {
         const per_row = m.engrams.len * ncols;
         var specs: [region_rows]engram.Prefetch.Spec = undefined;
@@ -12763,6 +12787,27 @@ test "dsv41 solo wait line: the counts since the last line, then reset; none wit
     try testing.expect(m.solo.take(&m) == null);
 }
 
+test "dsv41 group wait line: the batched calls' counts since the last line, then reset; none without a call" {
+    var m: Dsv41Model = undefined;
+    m.tp = null;
+    m.solo = .{};
+    m.group_wait = .{};
+    m.engrams = &.{};
+    try testing.expect(m.group_wait.take(&m) == null);
+    try testing.expectEqualStrings("", metersLine(&m));
+    var pf: engram.Prefetch = undefined;
+    for ([_]i64{ 0, 2500, 0 }) |us| {
+        pf.waits = if (us > 0) 1 else 0;
+        pf.waited_us = us;
+        pf.joined = .init(2);
+        m.group_wait.note(&pf);
+    }
+    const lines = metersLine(&m);
+    try testing.expect(std.mem.startsWith(u8, lines, "[dsv41-group-wait] rank=0 calls=3 engram_ready=2 engram_waited=1 engram_wait_ms=2.50 joined_reads=6 "));
+    try testing.expect(std.mem.indexOf(u8, lines, " resident_scale_bytes=0 early=on\n") != null);
+    try testing.expect(m.group_wait.take(&m) == null);
+}
+
 /// `n` lone DSpark rounds after `prompt` on a fresh state through the solo round's calls (`dsparkDraft`,
 /// `dsparkBeginWith`, `dsparkFinish`, greedy): each round's verify logits (f32, its rows end to end) and emitted tokens
 /// appended. `plant`, when set, runs between the first round's draft and its verify.
@@ -12958,6 +13003,10 @@ test "dsv41 group wait: a group round's first rows read while its draft runs, a 
         m.group_wait = .{};
         try groupRoundsForTest(m, &prompts, rounds, &toks[arm], &logits[arm], null);
         joined[arm] = m.group_wait.joined;
+        // the request's line counts every batched call, with the arm's early reads
+        const line = m.group_wait.take(m) orelse return error.NoGroupWaitLine;
+        try testing.expect(std.mem.indexOf(u8, line, " calls=6 ") != null);
+        try testing.expect(std.mem.endsWith(u8, line, if (arm == 1) " early=on\n" else " early=off\n"));
         edec.forget(m.engrams[0].table.fd);
         got[arm] = edec.counts().since(before);
     }
