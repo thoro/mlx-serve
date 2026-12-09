@@ -46,7 +46,16 @@ pub const table = abi.ModelTable{
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
+    .meters = &meters,
 };
+
+/// A finished request's summary line: the lone DSpark round's wait cuts since the request before
+/// (`dsv41.SoloWait.take`); none where it built no verify.
+fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
+    _ = slot;
+    const m: *Model = @ptrCast(@alignCast(mp));
+    out.* = if (m.mdl.solo.take(m.mdl)) |line| abi.Str.of(line) else .{};
+}
 
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;

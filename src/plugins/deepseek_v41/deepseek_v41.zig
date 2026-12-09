@@ -6835,8 +6835,6 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
     return out;
 }
 
-/// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
-/// for a measurement), and the counts its `[dsv41-solo-wait]` line reports every 64 verifies.
 /// A batched decode call's Engram takes (`extendBatched`, plain steps and group verifies), counted for a
 /// `[dsv41-group-wait]` debug line every 64 calls on each rank: those whose takes found every row read, those that
 /// waited and the µs they waited, and the table reads joined across the batch's states (`Prefetch.readJoined`).
@@ -6890,6 +6888,9 @@ fn engramAheadGroup(m: *Dsv41Model, states: []const *State, t1s: []const u32) vo
     for (m.engrams[0..nl], 0..) |*e, l| _ = e.table.readEarly(l, ids[l][0 .. states.len * nc]);
 }
 
+/// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
+/// for a measurement), and the counts its `[dsv41-solo-wait]` info line reports (`take`): rank 0's at the end of each
+/// request (the plugin's `meters`), every rank's at the next prompt chunk.
 pub const SoloWait = struct {
     /// The verify's Engram rows read into the LRU while its draft runs (`engramAhead`).
     engram: bool = true,
@@ -6907,13 +6908,16 @@ pub const SoloWait = struct {
     late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
+    /// Decode verify chunks built, and those of them that read Engram rows (`noteVerify`).
+    chunks: u64 = 0,
     verifies: u64 = 0,
     /// Verifies whose Engram takes found every span read, those that waited, and the µs they waited.
     ready: u64 = 0,
     waited: u64 = 0,
     wait_us: u64 = 0,
-    /// The LRU's counts at the last line.
+    /// The LRU's counts at the last line, and the line `take` hands out.
     last: edec.Counts = .{},
+    line: [512]u8 = undefined,
 
     /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` turns the early reads off, `host` the early commit and
     /// the late frees, `all` (or the bare token) both.
@@ -6924,26 +6928,35 @@ pub const SoloWait = struct {
         return .{ .engram = !(all or std.mem.eql(u8, v, "engram")), .commit = if (host) .none else .proj, .late_free = !host };
     }
 
-    /// A verify chunk's Engram takes (`pf`), counted; every 64th verify logs the 64 since the last line.
-    fn noteVerify(w: *SoloWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
+    /// A verify chunk's Engram takes (`pf`), counted.
+    fn noteVerify(w: *SoloWait, pf: *const engram.Prefetch) void {
         w.verifies += 1;
         if (pf.waits == 0) w.ready += 1 else {
             w.waited += 1;
             w.wait_us += @intCast(@max(pf.waited_us, 0));
         }
-        if (w.verifies % 64 != 0) return;
+    }
+
+    /// The counts since the last line as one `[dsv41-solo-wait]` line (`w.line`), and the counts reset; null where no
+    /// verify chunk was built since.
+    pub fn take(w: *SoloWait, m: *const Dsv41Model) ?[]const u8 {
+        if (w.chunks == 0) return null;
         const now = edec.counts();
         const c = now.since(w.last);
-        log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early_commits={d} early={s} host={s}\n", .{
-            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, c.early_asked, c.early_rows,
-            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, w.commits, if (w.engram) "on" else "off",
-            if (w.late_free) "on" else "off",
-        });
+        const line = std.fmt.bufPrint(&w.line, "[dsv41-solo-wait] rank={d} verify_chunks={d} engram_verifies={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early_commits={d} late_freed={d} early={s} host={s}\n", .{
+            if (m.tp) |t| t.rank else 0, w.chunks, w.verifies, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000,
+            c.early_asked, c.early_rows, c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read,
+            w.commits, w.late_freed, if (w.engram) "on" else "off", if (w.late_free) "on" else "off",
+        }) catch return null;
         w.last = now;
+        w.chunks = 0;
+        w.verifies = 0;
         w.ready = 0;
         w.waited = 0;
         w.wait_us = 0;
         w.commits = 0;
+        w.late_freed = 0;
+        return line;
     }
 
     /// `rows` committed now, in the layer `commit_li` names, where `commit` is `at`.
@@ -7668,9 +7681,12 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (!kept) pf.finish();
         if (!kept) warmAfter(m, st);
     };
-    // Runs before the finish above: a verify chunk's Engram takes, counted (`SoloWait`).
+    // Runs before the finish above: a verify chunk's Engram takes, counted (`SoloWait`). A prompt chunk logs the counts
+    // of the verifies before it (a worker's only line a request; rank 0's request summary took its own).
     const verify_chunk = st.verify != null and L <= region_rows;
-    defer if (verify_chunk) if (prefetch) |pf| m.solo.noteVerify(m, pf);
+    if (verify_chunk) m.solo.chunks += 1;
+    if (L > region_rows and st.verify == null) if (m.solo.take(m)) |line| log.info("{s}", .{line});
+    defer if (verify_chunk) if (prefetch) |pf| m.solo.noteVerify(pf);
     const eng_early = ids == .host and L > region_rows;
     if (eng_early) {
         // A prompt chunk: its codes go past the page cache while the cache has no room for them.
@@ -12727,6 +12743,26 @@ test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept 
     try expectRowsClose("draft after full accept", dd2.logits, dc.logits, m.vocab);
 }
 
+test "dsv41 solo wait line: the counts since the last line, then reset; none without a verify chunk" {
+    var m: Dsv41Model = undefined;
+    m.tp = null;
+    m.solo = .{};
+    try testing.expect(m.solo.take(&m) == null);
+    var pf: engram.Prefetch = undefined;
+    for ([_]i64{ 0, 1500, 0 }) |us| {
+        m.solo.chunks += 1;
+        pf.waits = if (us > 0) 1 else 0;
+        pf.waited_us = us;
+        m.solo.noteVerify(&pf);
+    }
+    m.solo.chunks += 1;
+    m.solo.commits = 2;
+    const line = m.solo.take(&m).?;
+    try testing.expect(std.mem.startsWith(u8, line, "[dsv41-solo-wait] rank=0 verify_chunks=4 engram_verifies=3 engram_ready=2 engram_waited=1 engram_wait_ms=1.50 "));
+    try testing.expect(std.mem.indexOf(u8, line, " early_commits=2 late_freed=0 early=on host=on\n") != null);
+    try testing.expect(m.solo.take(&m) == null);
+}
+
 /// `n` lone DSpark rounds after `prompt` on a fresh state through the solo round's calls (`dsparkDraft`,
 /// `dsparkBeginWith`, `dsparkFinish`, greedy): each round's verify logits (f32, its rows end to end) and emitted tokens
 /// appended. `plant`, when set, runs between the first round's draft and its verify.
@@ -12802,6 +12838,8 @@ test "dsv41 solo wait: the lone round's wait cuts give its rounds the same token
     };
     var got: [2]edec.Counts = undefined;
     var freed: [2]u64 = undefined;
+    var lines: [2][512]u8 = undefined;
+    var line_len: [2]usize = @splat(0);
     // arm 0 with every cut off (`DSV41_SOLO_WAIT_OFF=all`), arm 1 as served; each from an empty LRU
     for (0..2) |arm| {
         const on = arm == 1;
@@ -12809,12 +12847,15 @@ test "dsv41 solo wait: the lone round's wait cuts give its rounds the same token
         m.solo.commit = if (on) .proj else .none;
         m.solo.late_free = on;
         edec.forget(m.engrams[0].table.fd);
+        _ = m.solo.take(m);
         const before = edec.counts();
-        const freed0 = m.solo.late_freed;
         try soloRoundsForTest(m, prompt, rounds, &toks[arm], &logits[arm], null);
         edec.forget(m.engrams[0].table.fd);
         got[arm] = edec.counts().since(before);
-        freed[arm] = m.solo.late_freed - freed0;
+        freed[arm] = m.solo.late_freed;
+        const line = m.solo.take(m) orelse return error.NoSoloWaitLine;
+        @memcpy(lines[arm][0..line.len], line);
+        line_len[arm] = line.len;
     }
     m.solo.engram = true;
     m.solo.commit = .proj;
@@ -12828,6 +12869,12 @@ test "dsv41 solo wait: the lone round's wait cuts give its rounds the same token
     try testing.expect(got[1].held > got[0].held);
     try testing.expectEqual(@as(u64, 0), freed[0]);
     try testing.expect(freed[1] > 0);
+    // the request's line counts every verify chunk, each read its Engram rows
+    for (lines, line_len) |l, n| {
+        try testing.expect(std.mem.indexOf(u8, l[0..n], " verify_chunks=8 engram_verifies=8 ") != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, lines[0][0..line_len[0]], " early=off host=off") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[1][0..line_len[1]], " early=on host=on") != null);
     // control: a verify whose LRU rows are wrong gives other logits, so the comparison above reads the LRU's rows
     edec.forget(m.engrams[0].table.fd);
     try soloRoundsForTest(m, prompt, 1, &toks[2], &logits[2], plantBadEngramRows);
