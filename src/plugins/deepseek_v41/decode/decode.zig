@@ -17,6 +17,7 @@ pub const ffn_in = @import("ffn_in.zig");
 pub const moe_up = @import("moe_up.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
 pub const moe_down = @import("moe_down.zig");
+pub const stage_attn = @import("stage_attn.zig");
 
 const dsv41 = @import("../deepseek_v41.zig");
 
@@ -31,6 +32,7 @@ pub const stream_bytes_per_us: f64 = 1.065e6;
 
 pub fn register(set: *kc.Set) !void {
     inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_fp4, moe_down }) |k| try k.register(set);
+    try stage_attn.register(set);
 }
 
 /// Root-mean-square of `got - want` over that of `want`.

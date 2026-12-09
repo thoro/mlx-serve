@@ -662,6 +662,9 @@ pub const Dsv41Model = struct {
     /// changed its rows, not the states' rows joined again. Every kernel works a row at a time, so the words are
     /// today's. On by default on a tensor pair; no collective changes, so each rank reads its own environment.
     dec_batch: ?DecBatch = null,
+    /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
+    /// stream; null: each state's own `dsparkHeads`.
+    stage_attn: ?dkern.stage_attn.Kernels = null,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -783,6 +786,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         if (self.dec_batch) |*b| b.deinit();
+        if (self.stage_attn) |*k| k.deinit();
         if (self.qmv_twin) |*t| t.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
@@ -2444,6 +2448,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             .conf = try ownDense(m, w, cfg.hidden_size + rank, "mtp.{d}.confidence_head.proj", .{last}, .float32),
         };
         m.n_mtp = n_stages;
+        if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
@@ -7696,7 +7701,7 @@ pub const DecodeProf = struct {
     /// those graphs, `win` the window rows roped and written, `compress` the compressors' rows and index keys, `index`
     /// the picks, `attn` the attention. `ffn`: one Mac's whole FFN stretch.
     /// `ds_`: a batched DSpark draft's (`Dsv41Model.draft_prof`), the stages' summed over the stages: `ds_in` the mix,
-    /// norm and projections, `ds_attn_graph` the host building each state's attention, `ds_attn` it, `ds_out` the
+    /// norm and projections, `ds_attn_graph` the host building the states' attention, `ds_attn` it, `ds_out` the
     /// output projection and its sum, `ds_moe` the router, experts and sum; then the head, the Markov chain with its
     /// argmax gathers, and `ds_read` the drafts copied to the host before the verify is built.
     pub const Stage = enum { between, setup, head, span_in, solo, in_proj, wq_b, attn_in, q_rows, state_graph, win, compress, index, attn, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, ffn, ds_embed, ds_in, ds_attn_graph, ds_attn, ds_out, ds_ffn_in, ds_moe, ds_expand, ds_head, ds_markov, ds_read };
@@ -11376,6 +11381,46 @@ pub fn vocabArgmax(sc: *Scope, m: *const Dsv41Model, row: A) !A {
     return sc.astype(try sc.reshape(ids, &.{ci(N)}), .int32);
 }
 
+/// Stage `si`'s heads (`ly`) for every state's `B` draft rows from their projections `rows`, in state order: a run of
+/// states with one window length takes one batched call (`dkern.stage_attn.heads`), the words of each state's own
+/// `dsparkHeads`; a state alone, or a run the call declines, takes its own.
+pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, states: []const *State, rows: Proj, B: usize) !A {
+    if (states.len == 1) return stateHeads(sc, m, ly, si, states[0], rows);
+    const parts = try m.gpa.alloc(A, states.len);
+    defer m.gpa.free(parts);
+    var n: usize = 0;
+    var lo: usize = 0;
+    while (lo < states.len) {
+        const w = dkern.stage_attn.window(m, states[lo]);
+        var hi = lo + 1;
+        while (hi < states.len and hi - lo < dkern.stage_attn.MAX_STATES and dkern.stage_attn.window(m, states[hi]) == w) hi += 1;
+        if (m.stage_attn) |*k| if (try dkern.stage_attn.heads(sc, m, k, ly, si, states[lo..hi], try projRows(sc, rows, lo * B, hi * B), B)) |h| {
+            parts[n] = h;
+            n += 1;
+            lo = hi;
+            continue;
+        };
+        for (lo..hi) |s| {
+            parts[n] = try stateHeads(sc, m, ly, si, states[s], try projRows(sc, rows, s * B, (s + 1) * B));
+            n += 1;
+        }
+        lo = hi;
+    }
+    return sc.concat(parts[0..n], 0);
+}
+
+/// One state's `dsparkHeads` against stage `si`'s window of its committed main rows.
+pub fn stateHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, st: *const State, rows: Proj) !A {
+    const keys = try st.ds[si].read(sc, st.n - dkern.stage_attn.window(m, st), st.n);
+    return dsparkHeads(sc, m, ly, rows, keys, st.n);
+}
+
+/// The query and window rows [lo, hi) of `rows` (the whole of them as they are).
+fn projRows(sc: *Scope, rows: Proj, lo: usize, hi: usize) !Proj {
+    if (lo == 0 and hi == dim(rows.q, 0)) return rows;
+    return .{ .q = try sc.slice(rows.q, 0, lo, hi), .kv = try sc.slice(rows.kv, 0, lo, hi), .qr = rows.qr };
+}
+
 /// A DSpark stage over `B` draft rows a state: the mixes, norms and FFN over every row, each state's attention
 /// against its own window of committed main rows. A sharded draft sums the attention's and the MoE's output.
 fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: *A, B: usize) !A {
@@ -11385,17 +11430,10 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
     try draftLap(m, .ds_in, &.{ rows.q, rows.kv, rows.qr });
-    const heads = try m.gpa.alloc(A, states.len);
-    defer m.gpa.free(heads);
-    for (states, heads, 0..) |st, *o, k| {
-        const window = @min(m.cfg.sliding_window, st.n);
-        const keys = try st.ds[si].read(sc, st.n - window, st.n);
-        const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
-        o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
-    }
+    const heads = try stageHeads(sc, m, ly, si, states, rows, B);
     try draftLap(m, .ds_attn_graph, &.{});
-    try draftLap(m, .ds_attn, heads);
-    const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
+    try draftLap(m, .ds_attn, &.{heads});
+    const ao = try attnOutRoped(sc, m, ly, heads);
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     try draftLap(m, .ds_out, &.{h});
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);

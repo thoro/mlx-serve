@@ -27,8 +27,10 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   span grouping (`idx_group`), a chunk's lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
   `scratch_x1` on `scratch`), Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own
   pieces (`wide_early`, `woa_rows`, `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
-- `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/engram_decode.zig` the Engram LRU,
-  `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words, `decode/qmv_twin.zig` its mxfp8 one.
+- `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/stage_attn.zig` a batched draft's stage
+  attention over a run of states with equal windows (each state's products its own call, so its own words);
+  `decode/engram_decode.zig` the Engram LRU, `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words,
+  `decode/qmv_twin.zig` its mxfp8 one.
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, and on a
   tensor rank up to the cap rank 0's plan carries (`tp_moe_cap`, a whole decode batch: a per-rank choice would sum two
   dtypes); `moe_up` / `moe_down` (NAX only) serve the affine 2/3-bit packs at group 64 or 128 (the expert-pruned packs
