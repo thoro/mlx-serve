@@ -334,8 +334,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     // plain step a token).
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
+    // Every slot's kept prefix at once: their DSpark windows' rows in one batch.
+    if (drafted) {
+        var keeps: [MAX_SLOTS]usize = undefined;
+        for (keeps[0..n], accepted[0..n]) |*kp, a| kp.* = a + 1;
+        try dsv41_mod.finishVerifyBatch(mdl, gpa, states[0..n], keeps[0..n]);
+    }
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
-        if (drafted) try dsv41_mod.finishVerify(mdl, gpa, st, accepted[k] + 1);
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);
         out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
         done += 1;

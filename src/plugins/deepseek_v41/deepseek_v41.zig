@@ -677,6 +677,10 @@ pub const Dsv41Model = struct {
     dec_proj_verify: bool = false,
     /// `batchProj`'s engagement line is logged.
     dec_proj_said: bool = false,
+    /// `dsv41-verify-commit-rows`: a verify state that kept 2 or more rows writes its DSpark windows with the other
+    /// states' (`finishVerifyBatch`) on one-row words, not MLX's few-row call's. The drafts' context only: the verified
+    /// words never read it. Each rank reads its own: set it on both.
+    commit_rows: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -2368,6 +2372,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.dec_batch = try DecBatch.build();
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
+        m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
@@ -6847,6 +6852,9 @@ pub const GroupWait = struct {
     waited: u64 = 0,
     wait_us: u64 = 0,
     joined: u64 = 0,
+    /// Verify commits written with other states' (`finishVerifyBatch`) and alone.
+    commits_joined: u64 = 0,
+    commits_alone: u64 = 0,
     /// The LRU's counts at the last line, and the line `take` hands out.
     last: edec.Counts = .{},
     line: [512]u8 = undefined,
@@ -6868,10 +6876,10 @@ pub const GroupWait = struct {
         const c = now.since(w.last);
         var held: usize = 0;
         for (m.engrams) |*e| held += e.table.scales.len;
-        const line = std.fmt.bufPrint(&w.line, "[dsv41-group-wait] rank={d} calls={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} resident_scale_bytes={d} early={s}\n", .{
+        const line = std.fmt.bufPrint(&w.line, "[dsv41-group-wait] rank={d} calls={d} engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} joined_reads={d} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} resident_scale_bytes={d} commits_joined={d} commits_alone={d} early={s} commit_rows={s}\n", .{
             if (m.tp) |t| t.rank else 0, w.calls, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, w.joined,
             c.early_asked, c.early_rows, c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read,
-            held, if (m.solo.engram) "on" else "off",
+            held, w.commits_joined, w.commits_alone, if (m.solo.engram) "on" else "off", if (m.commit_rows) "on" else "off",
         }) catch return null;
         w.last = now;
         w.calls = 0;
@@ -6879,6 +6887,8 @@ pub const GroupWait = struct {
         w.waited = 0;
         w.wait_us = 0;
         w.joined = 0;
+        w.commits_joined = 0;
+        w.commits_alone = 0;
         return line;
     }
 };
@@ -8438,6 +8448,24 @@ fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
     try finishVerify(m, st.gpa, st, p0 - v.n0);
 }
 
+/// `followVerifyOf` of several states, each brought to `p0s[k]`, their kept rows committed at once (`finishVerifyBatch`).
+fn followVerifyBatch(m: *Dsv41Model, states: []const *State, p0s: []const usize) !void {
+    var open: [region_rows]*State = undefined;
+    var keeps: [region_rows]usize = undefined;
+    var n: usize = 0;
+    for (states, p0s) |st, p0| {
+        const v = st.verify orelse continue;
+        if (p0 < v.n0 or p0 > st.n) {
+            st.dropVerify();
+            continue;
+        }
+        open[n] = st;
+        keeps[n] = p0 - v.n0;
+        n += 1;
+    }
+    if (n > 0) try finishVerifyBatch(m, open[0].gpa, open[0..n], keeps[0..n]);
+}
+
 /// The state `gen` is gone: its armed prompt and read-ahead go with it, and rank 0 tells the other ranks
 /// (`ClusterHooksState.tp_free`).
 pub fn tpFree(m: *Dsv41Model, gen: u64) void {
@@ -8596,12 +8624,11 @@ pub fn tpWorkerFree(m: *Dsv41Model, parked: *Parked, gen: u64) void {
 /// `gens`, each first rolled back to where an open verify kept it.
 pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) !void {
     var states: [region_rows]*State = undefined;
-    for (gens, p0s, states[0..gens.len]) |g, p0, *o| {
-        const st = if (m.dec_state != null and m.state_gen == g) &m.dec_state.? else parked.getPtr(g) orelse return error.DistPeerDiverged;
-        try followVerifyOf(m, st, p0);
-        if (st.n != p0) return error.DistPeerDiverged;
-        o.* = st;
+    for (gens, states[0..gens.len]) |g, *o| {
+        o.* = if (m.dec_state != null and m.state_gen == g) &m.dec_state.? else parked.getPtr(g) orelse return error.DistPeerDiverged;
     }
+    try followVerifyBatch(m, states[0..gens.len], p0s);
+    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
     _ = mlx.mlx_array_free(try extendBatched(m, gpa, states[0..gens.len], gens, chunks, verify));
 }
 
@@ -11311,7 +11338,11 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         for (mhs, 0..) |*mh, k| mh.* = try sc.concat(sp.mh[k * targets ..][0..targets], -1);
         if (verify) {
             for (states, mhs) |st, mh| st.verify.?.mh = sc.out(mh);
-        } else if (!try commitMainBatch(&sc, m, states, mhs)) for (states, mhs) |st, mh| try commitMain(&sc, m, st, mh, st.n);
+        } else {
+            var p0s: [region_rows]usize = undefined;
+            for (states, p0s[0..N]) |st, *p| p.* = st.n;
+            if (!try commitMainBatch(&sc, m, states, mhs, p0s[0..N])) for (states, mhs) |st, mh| try commitMain(&sc, m, st, mh, st.n);
+        }
     }
     for (states, chunks) |st, ch| st.n += ch.len;
     const rows = try gpa.alloc(A, N);
@@ -11659,31 +11690,42 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
 
 // ── DSpark ──────────────────────────────────────────────────────────────
 
-/// `commitMain` of a batched plain step's states (`mhs` their one main row each) at once under `dec_batch`: `main_proj`,
-/// its norm and each stage's kv projection over every state's row with the words of its own one-row call
-/// (`oneRowWords`), the rows roped at their own positions (`kvRows`), then each state's window row. False (nothing
-/// moved) where `main_proj`'s twin declines.
-fn commitMainBatch(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []const A) !bool {
+/// `commitMain` of several states at once under `dec_batch` (`mhs[k]` state k's main rows, committed from `p0s[k]`):
+/// `main_proj`, its norm and each stage's kv projection over every row with the words of its own one-row call
+/// (`oneRowWords`), each row roped at its own position (`kvRows`), then each state's window rows. A state of one row
+/// gets `commitMain`'s words; of several, one-row words where `commitMain` takes MLX's few-row call (the drafts' context
+/// only). False (nothing moved) where `main_proj`'s twin declines or the call is one row.
+fn commitMainBatch(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []const A, p0s: []const usize) !bool {
     const ds = &(m.dspark orelse return false);
     const b = &(m.dec_batch orelse return false);
-    if (!m.dec_proj or states.len < 2) return false;
-    for (mhs) |mh| if (dim(mh, 0) != 1) return false;
+    var R: usize = 0;
+    for (mhs) |mh| R += dim(mh, 0);
+    if (!m.dec_proj or R < 2 or R > dec_rows) return false;
     const mh = try sc.concat(mhs, 0);
     const main_x = try sc.rms((try oneRowWords(sc, m, &ds.main_proj, mh)) orelse return false, ds.main_norm, m.cfg.rms_norm_eps);
-    var pos_v: [region_rows]i32 = undefined;
-    for (states, pos_v[0..states.len]) |st, *v| v.* = @intCast(st.n);
-    const pos = try sc.ints(pos_v[0..states.len], &.{ci(states.len)});
-    for (states, mhs) |st, row| {
+    var pos_v: [dec_rows]i32 = undefined;
+    var offs: [region_rows + 1]usize = undefined;
+    offs[0] = 0;
+    for (mhs, p0s, 0..) |rows, p0, k| {
+        const n = dim(rows, 0);
+        for (pos_v[offs[k]..][0..n], 0..) |*v, j| v.* = @intCast(p0 + j);
+        offs[k + 1] = offs[k] + n;
+    }
+    const pos = try sc.ints(pos_v[0..R], &.{ci(R)});
+    for (states, mhs) |st, rows| {
+        const n = dim(rows, 0);
         if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
-        st.mh = sc.out(row);
+        st.mh = sc.out(try sc.slice(rows, 0, n - 1, n));
     }
     for (0..m.n_mtp) |si| {
         const st_ly = &m.layers[m.n_layers + si];
-        // A stage whose kv projection the twins decline: each state's own, on its row of the norm (row-local).
+        // A stage whose kv projection the twins decline: each state's own, on its rows of the norm (row-local).
         const kv = if (try oneRowWords(sc, m, &st_ly.wkv, main_x)) |y| try kvRows(sc, m, b, st_ly, m.rope_plain.fwd, y, pos) else none;
-        for (states, 0..) |st, k| {
-            const row = if (kv.ctx != null) try sc.slice(kv, 0, k, k + 1) else try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, try sc.slice(main_x, 0, k, k + 1)), try sc.i(ci(st.n)));
-            try st.ds[si].write(row, st.n, sc.s);
+        for (states, p0s, 0..) |st, p0, k| {
+            const lo = offs[k];
+            const hi = offs[k + 1];
+            const rows = if (kv.ctx != null) try sc.slice(kv, 0, lo, hi) else try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, try sc.slice(main_x, 0, lo, hi)), try sc.i(ci(p0)));
+            try st.ds[si].write(rows, p0, sc.s);
         }
     }
     return true;
@@ -11963,12 +12005,9 @@ fn tpDraft(m: *const Dsv41Model, states: []const *State, gens: []const u64, t1s:
 pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, t1s: []const u32) !void {
     if (!m.draft_shard or gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
     var states: [region_rows]*State = undefined;
-    for (gens, p0s, states[0..gens.len]) |g, p0, *o| {
-        const st = try tpStateOf(m, parked, g);
-        try followVerifyOf(m, st, p0);
-        if (st.n != p0) return error.DistPeerDiverged;
-        o.* = st;
-    }
+    for (gens, states[0..gens.len]) |g, *o| o.* = try tpStateOf(m, parked, g);
+    try followVerifyBatch(m, states[0..gens.len], p0s);
+    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
     const lone = gens.len == 1;
     if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states[0..gens.len], t1s);
     var sc = Scope.init(gpa, m.s);
@@ -12323,12 +12362,43 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 /// Keep the first `keep_n` positions of `st`'s open verify chunk (`extendBatched` with `verify`, or
 /// `dsparkBeginWith`): the rest rolls back and the kept positions' main rows go to the DSpark windows.
 pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize) !void {
+    return finishVerifyBatch(m, gpa, &.{st}, &.{keep_n});
+}
+
+/// `finishVerify` of a group round's states (state k kept `keeps[k]` positions of its verify): each rolls back on its
+/// own, then the kept rows' DSpark windows are written for every state at once (`commitMainBatch`). A state that kept
+/// one row joins with its own commit's words; one that kept more joins only under `Dsv41Model.commit_rows` (one-row
+/// words: the drafts' context, never the verified words), else commits alone (`commitMain`).
+pub fn finishVerifyBatch(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, keeps: []const usize) !void {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    defer st.dropVerifyLate(&m.solo, m.gpa);
-    const v = &st.verify.?;
-    if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
-    if (v.mh.ctx != null and keep_n > 0) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
+    defer for (states) |st| if (st.verify != null) st.dropVerifyLate(&m.solo, m.gpa);
+    var joined: [region_rows]*State = undefined;
+    var rows: [region_rows]A = undefined;
+    var p0s: [region_rows]usize = undefined;
+    var n: usize = 0;
+    for (states, keeps) |st, keep_n| {
+        const v = &st.verify.?;
+        if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
+        if (v.mh.ctx == null or keep_n == 0) continue;
+        const kept = try sc.slice(v.mh, 0, 0, keep_n);
+        if (keep_n == 1 or m.commit_rows) {
+            joined[n] = st;
+            rows[n] = kept;
+            p0s[n] = v.n0;
+            n += 1;
+        } else {
+            try commitMain(&sc, m, st, kept, v.n0);
+            m.group_wait.commits_alone += 1;
+        }
+    }
+    if (n == 0) return;
+    if (try commitMainBatch(&sc, m, joined[0..n], rows[0..n], p0s[0..n])) {
+        m.group_wait.commits_joined += n;
+    } else for (joined[0..n], rows[0..n], p0s[0..n]) |st, r, p0| {
+        try commitMain(&sc, m, st, r, p0);
+        m.group_wait.commits_alone += 1;
+    }
 }
 
 pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
@@ -19298,12 +19368,105 @@ test "dsv41 dec proj: 2, 7 and 16 states' DSpark windows and main rows from one 
         // Planted control: state 1 commits state 0's main row; its windows alone must differ.
         var got_mhs = mhs;
         if (plant == 1) got_mhs[1] = mhs[0];
-        try testing.expectEqual(N > 1, try commitMainBatch(&sc, m, ptrs[0..N], got_mhs[0..N]));
+        var p0s: [region_rows]usize = undefined;
+        for (p0s[0..N], ptrs[0..N]) |*p, st| p.* = st.n;
+        try testing.expectEqual(N > 1, try commitMainBatch(&sc, m, ptrs[0..N], got_mhs[0..N], p0s[0..N]));
         if (N == 1) continue;
         for (want[0..N], got[0..N], 0..) |*x, *y, k| {
             const planted = plant == 1 and k == 1;
             try testing.expectEqual(!planted, try fixture.sameWords(x.mh, y.mh));
             for (x.ds, y.ds) |r, s| try testing.expectEqual(!planted, try fixture.sameWords(r.buf, s.buf));
+        }
+    };
+}
+
+test "dsv41 dec proj: 1, 2, 7 and 16 states' verify keeps commit their DSpark windows at once with each state's own commit's words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.dec_batch = try DecBatch.build();
+    defer {
+        m.dec_batch.?.deinit();
+        m.dec_batch = null;
+    }
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    defer m.commit_rows = false;
+    const targets = m.cfg.dsv4_n_dspark_target_layers;
+    const at = [region_rows]usize{ 3, 127, 128, 129, 1024, 1025, 60, 2000, 5, 255, 256, 7000, 1, 0, 300, 4097 };
+    // Kept rows a state: one-row keeps beside two to four.
+    const keeps = [region_rows]usize{ 1, 3, 1, 2, 4, 1, 1, 2, 3, 1, 4, 1, 2, 1, 1, 3 };
+    // Arms: rows off (the one-row keeps batched, the rest alone: today's words everywhere), rows on (every keep
+    // batched, each row the words of a one-row commit at its position), then rows on with a planted main row.
+    for ([_]usize{ 1, 2, 7, 16 }) |N| for (0..3) |arm| {
+        m.commit_rows = arm > 0;
+        var want: [region_rows]State = undefined;
+        var got: [region_rows]State = undefined;
+        var made: usize = 0;
+        defer for (want[0..made], got[0..made]) |*x, *y| {
+            x.deinit();
+            y.deinit();
+        };
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var ptrs: [region_rows]*State = undefined;
+        for (0..N) |k| {
+            want[k] = try initState(m, gpa);
+            got[k] = initState(m, gpa) catch |e| {
+                want[k].deinit();
+                return e;
+            };
+            made += 1;
+            try fx.fillWindows(&want[k], at[k]);
+            got[k].n = at[k];
+            for (got[k].ds, want[k].ds) |*g, w| {
+                _ = mlx.mlx_array_free(g.buf);
+                g.buf = sc.out(try sc.op1(mlx.mlx_copy, w.buf));
+            }
+            const mh = try sc.keep(try fx.normal(&.{ ci(keeps[k]), ci(targets * m.cfg.hidden_size) }, m.act, 0, 1));
+            for ([_]*State{ &want[k], &got[k] }, 0..) |st, side| {
+                try armVerify(st, m.n_layers);
+                st.n += keeps[k];
+                // The plant: state 0's batched arm commits another first row.
+                const planted = arm == 2 and side == 1 and k == 0;
+                st.verify.?.mh = sc.out(if (planted) try sc.keep(try fx.normal(&.{ ci(keeps[k]), ci(targets * m.cfg.hidden_size) }, m.act, 0, 1)) else mh);
+            }
+            ptrs[k] = &got[k];
+        }
+        // Today's commits: a state at a time; with rows on, each kept row on its own (a one-row commit at its position).
+        for (want[0..N], keeps[0..N]) |*st, keep_n| {
+            if (!m.commit_rows or keep_n == 1) {
+                try finishVerify(m, gpa, st, keep_n);
+                continue;
+            }
+            const v = st.verify.?;
+            for (0..keep_n) |j| try commitMain(&sc, m, st, try sc.slice(v.mh, 0, j, j + 1), v.n0 + j);
+            st.dropVerify();
+        }
+        m.group_wait = .{};
+        try finishVerifyBatch(m, gpa, ptrs[0..N], keeps[0..N]);
+        var ones: usize = 0;
+        var rows: usize = 0;
+        for (keeps[0..N]) |kp| {
+            ones += @intFromBool(kp == 1);
+            rows += kp;
+        }
+        // The batch: the one-row keeps, or every keep with rows on; a batch of one row commits alone.
+        const in_batch = if (m.commit_rows) N else ones;
+        const in_rows = if (m.commit_rows) rows else ones;
+        try testing.expectEqual(if (in_rows >= 2) in_batch else 0, m.group_wait.commits_joined);
+        for (want[0..N], got[0..N], 0..) |*x, *y, k| {
+            const planted = arm == 2 and k == 0;
+            try testing.expectEqual(x.n, y.n);
+            try testing.expect(y.verify == null);
+            try testing.expectEqual(!planted, try fixture.sameWords(x.mh, y.mh));
+            for (x.ds, y.ds) |r, q| try testing.expectEqual(!planted, try fixture.sameWords(r.buf, q.buf));
         }
     };
 }
@@ -19347,7 +19510,9 @@ test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batc
         var rsc = Scope.init(gpa, m.s);
         defer rsc.deinit();
         const t0 = monoUs();
-        if (arm == 1) try testing.expect(try commitMainBatch(&rsc, m, &ptrs, &mhs)) else for (&states, mhs) |*st, mh| try commitMain(&rsc, m, st, mh, st.n);
+        var p0s: [N]usize = undefined;
+        for (&p0s, &states) |*p, *st| p.* = st.n;
+        if (arm == 1) try testing.expect(try commitMainBatch(&rsc, m, &ptrs, &mhs, &p0s)) else for (&states, mhs) |*st, mh| try commitMain(&rsc, m, st, mh, st.n);
         var ev: [N * 3]A = undefined;
         var n: usize = 0;
         for (&states) |*st| for (st.ds) |r| {
