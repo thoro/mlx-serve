@@ -334,6 +334,21 @@ pub const Table = struct {
         self.scales = buf;
     }
 
+    /// A decode read's work items a row (`readHeld`): one where the row is one read (a repacked table's record, or its
+    /// codes beside scales held in RAM), else its codes, its scales and an affine table's biases apart.
+    fn rowReads(self: *const Table) usize {
+        if (self.records() or self.scales.len > 0) return 1;
+        return if (self.mode == .affine) 3 else 2;
+    }
+
+    /// Row `row`'s scales from the copy `keepScales` holds; false past its end.
+    fn heldScales(self: *const Table, dst: []u8, row: u64) bool {
+        const off = row * self.s_stride;
+        if (off + dst.len > self.scales.len) return false;
+        @memcpy(dst, self.scales[@intCast(off)..][0..dst.len]);
+        return true;
+    }
+
     fn readScales(self: *const Table, block: *edir.Block, dst: []u8, row: u64) bool {
         const off = row * self.s_stride;
         if (self.scales.len == 0) return block.read(self.fd, dst, self.s_off + off);
@@ -748,7 +763,7 @@ pub const Table = struct {
     fn readHeld(self: *const Table, job: *Job, hits: ?*usize) !void {
         const n = job.ids.len;
         const bl: usize = if (self.mode == .affine) self.slen else 0;
-        const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
+        const parts = self.rowReads();
         var held: [GCD_ROWS]bool = undefined;
         var pos: [GCD_ROWS]u32 = undefined;
         var np: usize = 0;
@@ -780,7 +795,7 @@ pub const Table = struct {
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = s, .b = b };
         var pos: [edec.max_early]u32 = undefined;
         for (pos[0..ids.len], 0..) |*p, i| p.* = @intCast(i);
-        const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
+        const parts = self.rowReads();
         const rest: Job.Parts = .{ .job = &job, .pos = pos[0..ids.len], .parts = parts };
         edec.parallel(&rest, ids.len * parts, Job.Parts.one);
         return !job.bad.load(.acquire);
@@ -912,11 +927,13 @@ pub const Table = struct {
                 if (!(r < t.rows and readPart(t, j, k, r, part))) j.bad.store(true, .release);
             }
             /// Row `r`'s read `part` into the job's row `k`: a repacked table's record (`records`), its codes then its
-            /// scales, in one read; else its codes, scales or biases.
+            /// scales, in one read; else its codes (and its scales from the copy in RAM, `keepScales`), scales or
+            /// biases.
             fn readPart(t: *const Table, j: *const Job, k: usize, r: u64, part: usize) bool {
                 if (t.records()) return edir.readRecord(t.fd, j.w[k * t.wlen ..][0..t.wlen], j.s[k * t.slen ..][0..t.slen], t.w_off + r * t.w_stride);
                 return switch (part) {
-                    0 => edir.readRow(t.wfd(), j.w[k * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride),
+                    0 => edir.readRow(t.wfd(), j.w[k * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride) and
+                        (t.scales.len == 0 or t.heldScales(j.s[k * t.slen ..][0..t.slen], r)),
                     1 => edir.readRow(t.fd, j.s[k * t.slen ..][0..t.slen], t.s_off + r * t.s_stride),
                     else => edir.readRow(t.fd, j.b[k * t.slen ..][0..t.slen], t.b_off + r * t.s_stride),
                 };
@@ -2327,6 +2344,51 @@ test "dsv41 engram resident scales give both prompt tables the file reader's byt
         try testing.expectEqualSlices(u8, want.w, got.w);
         try testing.expectEqualSlices(u8, want.s, got.s);
     };
+}
+
+test "dsv41 engram resident scales: a decode read takes them from RAM, one read a row, the file's bytes" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 71;
+    const wlen = 64;
+    const slen = 2;
+    var tables: [2]Table = undefined;
+    var opened: usize = 0;
+    defer for (tables[0..opened]) |*t| t.close();
+    for (&tables, [_][]const u8{ "kept", "control" }) |*t, name| {
+        var data: [1 + rows * (wlen + slen)]u8 = undefined;
+        for (&data, 0..) |*b, i| b.* = @truncate(i * 19 + 7);
+        try td.dir.writeFile(io, .{ .sub_path = name, .data = &data });
+        const f = try td.dir.openFile(io, name, .{ .mode = .read_write });
+        t.* = .{
+            .fd = f.handle, .rows = rows, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32,
+            .w_off = 1, .w_stride = wlen, .wlen = wlen, .s_off = 1 + rows * wlen, .s_stride = slen, .slen = slen,
+        };
+        opened += 1;
+    }
+    // a verify's 6 rows of 4 ids
+    var ids: [24]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 29 + 3) % rows);
+    const want = try tables[0].read(a, &ids);
+    defer want.deinit(a);
+    try tables[0].keepScales();
+    try testing.expectEqual(@as(usize, 1), tables[0].rowReads());
+    try testing.expectEqual(@as(usize, 2), tables[1].rowReads());
+    // the files lose their scales, and the LRU the rows read above
+    for (&tables) |*t| {
+        const f: std.Io.File = .{ .handle = t.fd, .flags = .{ .nonblocking = false } };
+        try f.setLength(io, t.s_off);
+        edec.forget(t.fd);
+    }
+    const got = try tables[0].read(a, &ids);
+    defer got.deinit(a);
+    try testing.expectEqualSlices(u8, want.w, got.w);
+    try testing.expectEqualSlices(u8, want.s, got.s);
+    // control: without the copy in RAM the same read needs the file's scales
+    try testing.expectError(error.EngramRead, tables[1].read(a, &ids));
 }
 
 test "dsv41 engram resident scales install only a complete split tensor" {
