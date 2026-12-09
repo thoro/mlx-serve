@@ -1852,7 +1852,7 @@ fn rowsReplaced(k: anytype, xi: usize, biases: A, gs: c_int, bits: c_int, mode: 
 
 /// The NAX twins' geometry: `rtwin.naxGeometry` and the wrapper's template arguments after T.
 fn rowsNaxGeometry(t: rtwin.Tune, s: Shape) metal.Geometry {
-    const geo = rtwin.naxGeometry(t, s.rows, s.n);
+    const geo = rtwin.naxGeometry(t, s.rows, s.n, s.k);
     var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
     g.out(&.{ ci(s.rows), ci(s.n) }, act);
     g.dtype("T", act);
@@ -1866,7 +1866,7 @@ const RowsFp8 = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or !rtwin.fp8Serves(true, s.k, s.n)) return null;
         var g = rowsNaxGeometry(p.tune, s);
-        g.int("TILES", p.tune.tilesFor(s.rows, s.n));
+        g.int("TILES", p.tune.tilesFor(s.rows, s.n, s.k));
         return g;
     }
 
@@ -1892,7 +1892,7 @@ const RowsAffine = struct {
         var g = rowsNaxGeometry(p.tune, s);
         g.int("GS", p.gs);
         g.int("BITS", p.bits);
-        g.int("TILES", p.tune.tilesFor(s.rows, s.n));
+        g.int("TILES", p.tune.tilesFor(s.rows, s.n, s.k));
         return g;
     }
 
@@ -1962,7 +1962,6 @@ const RowsGrouped = struct {
         g.dtype("T", act);
         g.int("NV", p.tune.nv);
         g.int("RB", p.tune.rb);
-        g.int("WH", @intFromBool(p.tune.wh));
         return g;
     }
 
@@ -5438,30 +5437,32 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = rows[0], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1280 } },
         });
     }
-    // The rows twin at the deal it serves (`rtwin.Tune`'s defaults), past 16 rows; widths of the release's class kept
-    // small enough for the float64 reference.
+    // The rows twin past 16 rows at each tile count a call can take (`rtwin.Tune.tilesFor`) and its grouped kernel at
+    // the default deal; widths of the release's class kept small enough for the float64 reference.
+    inline for (.{ 1, 2, 4 }) |tiles| {
+        const rows_tile: spec.Tile = .{ .size = 16 * tiles, .min = 17 };
+        try kit.add(set, RowsFp8, &rows_fp8_l, .{ .tune = .{ .tiles = tiles } }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8 t{d} (fp_qmv_nax over 16-row tiles)", .{tiles}),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's mxfp8 quantized matmul over the call's 16-row slices",
+            .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
+        });
+        try kit.add(set, RowsAffine, &rows_affine_l, .{ .tune = .{ .tiles = tiles } }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_affine t{d} (affine_qmv_nax over 16-row tiles, 8 bits, groups of 64)", .{tiles}),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
+            .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
+        });
+    }
     const tune: rtwin.Tune = .{};
-    const rows_tile: spec.Tile = .{ .size = 16 * tune.tiles, .min = 17 };
-    try kit.add(set, RowsFp8, &rows_fp8_l, .{}, .{
-        .name = "dsv41 rows_fp8 (fp_qmv_nax over 16-row tiles)",
-        .nax = true,
-        .accum = .f32,
-        .depth = depthK,
-        .out = .bf16,
-        .replaces = "MLX's mxfp8 quantized matmul over the call's 16-row slices",
-        .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
-        .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
-    });
-    try kit.add(set, RowsAffine, &rows_affine_l, .{}, .{
-        .name = "dsv41 rows_affine (affine_qmv_nax over 16-row tiles, 8 bits, groups of 64)",
-        .nax = true,
-        .accum = .f32,
-        .depth = depthK,
-        .out = .bf16,
-        .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
-        .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
-        .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
-    });
     try kit.add(set, RowsGrouped, &rows_wide_l, .{}, .{
         .name = "dsv41 rows_wide (batched fp_qmv_wide over a call's rows, 4 groups)",
         .nax = true,

@@ -10048,12 +10048,15 @@ fn rowsTwinOff(e: anyerror) []const u8 {
     };
 }
 
-/// One evaluated launch of each twin kernel on zeros of `region_rows + 1` rows against layer `ly`'s weights and the
-/// head's.
+/// One evaluated launch of each twin kernel on zeros of `region_rows + 1` and `4 region_rows` rows (each tile count a call
+/// takes, `rtwin.Tune.tilesFor`) against layer `ly`'s weights and the head's.
 fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
+    for ([_]usize{ region_rows + 1, 4 * region_rows }) |r| try warmRowsTwinAt(m, ly, hl, ci(r));
+}
+
+fn warmRowsTwinAt(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin, rows: c_int) !void {
     var sc = Scope.init(m.gpa, m.s);
     defer sc.deinit();
-    const rows = ci(region_rows + 1);
     var ev: [5]A = undefined;
     var n: usize = 0;
     for ([_]*const Lin{ &ly.q_kv.?, &ly.wq_b, &ly.wo_b }) |l| {

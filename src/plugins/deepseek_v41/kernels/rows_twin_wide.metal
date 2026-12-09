@@ -3,8 +3,7 @@
 // vectors a threadgroup and RB blocks of its 4 output rows. x is `[M, B * K]` (group b of row v at v * B * K + b * K)
 // and y `[M, B * N]`, the layout the groups' outputs are joined in. A lane dequantizes a group of each block's rows
 // once and runs, for every vector, the kernel's statements for that row: its dot order over the group, its scale
-// product, its shuffle ladder over the K lanes. WH holds the dequantized group in half: every e4m3 value is exact in
-// half, so each dot reads the floats the kernel's float4 holds, in half the registers (for RB 4).
+// product, its shuffle ladder over the K lanes.
 constexpr int group_size = 32;
 constexpr int k_lanes = 16;
 constexpr int num_simdgroups = 2;
@@ -12,7 +11,6 @@ constexpr int results_per_simdgroup = 32 / k_lanes;
 constexpr int pack_factor = 4;
 constexpr int bytes_per_pack = 4;
 constexpr int nf4 = group_size / 4;
-using WS = metal::conditional_t<WH != 0, half, float>;
 
 const int B = int(w_shape[0]);
 const int out_vec_size = int(w_shape[1]);
@@ -62,14 +60,14 @@ for (int rb = 0; rb < RB; rb++) {
 for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
   const int k0 = g * group_size;
   float s[RB];
-  vec<WS, 4> w4[RB][nf4];
+  float4 w4[RB][nf4];
   _Pragma("clang loop unroll(full)")
   for (int rb = 0; rb < RB; rb++) {
     s[rb] = dsv41_qmv_e8m0(srow[rb][g]);
     const device uint8_t* wg = wrow[rb] + k0 * bytes_per_pack / pack_factor;
     _Pragma("clang loop unroll(full)")
     for (int i = 0; i < nf4; i++) {
-      w4[rb][i] = vec<WS, 4>(WS(dsv41_qmv_e4m3(wg[4 * i])), WS(dsv41_qmv_e4m3(wg[4 * i + 1])), WS(dsv41_qmv_e4m3(wg[4 * i + 2])), WS(dsv41_qmv_e4m3(wg[4 * i + 3])));
+      w4[rb][i] = float4(dsv41_qmv_e4m3(wg[4 * i]), dsv41_qmv_e4m3(wg[4 * i + 1]), dsv41_qmv_e4m3(wg[4 * i + 2]), dsv41_qmv_e4m3(wg[4 * i + 3]));
     }
   }
   _Pragma("clang loop unroll(full)")
@@ -85,7 +83,7 @@ for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
       const float4 xj = float4(xv4[j]);
       _Pragma("clang loop unroll(full)")
       for (int rb = 0; rb < RB; rb++) {
-        acc[rb] += dot(float4(w4[rb][j]), xj);
+        acc[rb] += dot(w4[rb][j], xj);
       }
     }
     _Pragma("clang loop unroll(full)")
