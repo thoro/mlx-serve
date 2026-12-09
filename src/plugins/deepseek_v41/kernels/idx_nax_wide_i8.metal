@@ -65,6 +65,10 @@ threadgroup uint tg_kind[8][2];
 const ushort qid = lane >> 2;
 const short fm = short((qid & 4u) | ((lane >> 1) & 3u));
 const short fn = short(((qid & 2u) | (lane & 1u)) * 4u);
+// After the head sum's halvings (lane bit 1, then 2, then 4) a lane holds one key of the tile: u = bit 1,
+// j = 2 * bit 2 + bit 4.
+const bool hb1 = (lane & 2u) != 0u, hb2 = (lane & 4u) != 0u, hb4 = (lane & 16u) != 0u;
+const int key_lane = (hb1 ? 16 : 0) + int(fn) + (hb2 ? 2 : 0) + (hb4 ? 1 : 0);
 const float sc = wsc[0];
 auto pow2 = [](int e) { return as_type<float>(uint(e + 127) << 23); };
 int lr[R_PER_SG], seen[R_PER_SG];
@@ -240,38 +244,39 @@ for (int it = 0; it < it_n; ++it) {
           #pragma clang loop unroll(full)
           for (int i = 0; i < 32; ++i) d[i] = c[i];
         }
+        // The lane's eight products (the wide scorer's relu, weight and in-lane sum), then the sum over its fm group by
+        // halves: each step adds the two values the wide scorer's butterfly adds (lane bit 1, then 2, then 4), keeping
+        // the keys whose bit is the lane's. The same additions in the same tree, so the same word; a lane stores one.
+        float a[2][4];
         #pragma clang loop unroll(full)
         for (int u = 0; u < 2; ++u) {
-          float4 sv;
           #pragma clang loop unroll(full)
           for (int j = 0; j < 4; ++j) {
             const float d0 = d[u * 8 + j];
             const float d1 = d[u * 8 + 4 + j];
             const float d2 = d[16 + u * 8 + j];
             const float d3 = d[16 + u * 8 + 4 + j];
-            float acc = ((d0 < 0.0f) ? 0.0f : d0) * w0[rr]
-                      + ((d1 < 0.0f) ? 0.0f : d1) * w1[rr]
-                      + ((d2 < 0.0f) ? 0.0f : d2) * w2[rr]
-                      + ((d3 < 0.0f) ? 0.0f : d3) * w3[rr];
-            acc += metal::simd_shuffle_xor(acc, ushort(2));
-            acc += metal::simd_shuffle_xor(acc, ushort(4));
-            acc += metal::simd_shuffle_xor(acc, ushort(16));
-            sv[j] = acc;
-          }
-          if (fm == 0) {
-            const int base_n = n0 + u * 16 + int(fn);
-            const size_t out_off = size_t(l) * nb + base_n;
-            if (base_n + 4 <= seen[rr] && base_n + 4 <= nb && (out_off & 3u) == 0u) {
-              *(device float4*)(scores + out_off) = sv;
-            } else {
-              #pragma clang loop unroll(full)
-              for (int j = 0; j < 4; ++j) {
-                const int n = base_n + j;
-                if (n < nb) scores[size_t(l) * nb + n] = n < seen[rr] ? sv[j] : -INFINITY;
-              }
-            }
+            a[u][j] = ((d0 < 0.0f) ? 0.0f : d0) * w0[rr]
+                    + ((d1 < 0.0f) ? 0.0f : d1) * w1[rr]
+                    + ((d2 < 0.0f) ? 0.0f : d2) * w2[rr]
+                    + ((d3 < 0.0f) ? 0.0f : d3) * w3[rr];
           }
         }
+        float s1[4], s2[2];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+          const float keep = hb1 ? a[1][j] : a[0][j], give = hb1 ? a[0][j] : a[1][j];
+          s1[j] = keep + metal::simd_shuffle_xor(give, ushort(2));
+        }
+        #pragma clang loop unroll(full)
+        for (int t = 0; t < 2; ++t) {
+          const float keep = hb2 ? s1[2 + t] : s1[t], give = hb2 ? s1[t] : s1[2 + t];
+          s2[t] = keep + metal::simd_shuffle_xor(give, ushort(4));
+        }
+        const float keep = hb4 ? s2[1] : s2[0], give = hb4 ? s2[0] : s2[1];
+        const float sv = keep + metal::simd_shuffle_xor(give, ushort(16));
+        const int n = n0 + key_lane;
+        if (n < nb) scores[size_t(l) * nb + n] = n < seen[rr] ? sv : -INFINITY;
       }
     }
   }

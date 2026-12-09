@@ -2000,7 +2000,8 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernel
 
 /// `IDX_NAX_WIDE_SOURCE` taking a query row and a 32-key tile on the int8 matrix unit when every head of the row and
 /// every key of the tile is coded (prompt/idx_int8.zig), on the bf16 unit otherwise: the same score words. Its rows
-/// are taken in an order it makes itself, refused rows first within every 144.
+/// are taken in an order it makes itself, refused rows first within every 144. Its head sum runs by halves over the
+/// lanes, the wide scorer's additions in fewer instructions, and a lane stores one score.
 pub const IDX_NAX_WIDE_I8_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_i8.metal");
 
 /// A simdgroup a 128-channel vector: its int8 codes and unit exponent as `idx8.encode` makes them, -128 where refused.

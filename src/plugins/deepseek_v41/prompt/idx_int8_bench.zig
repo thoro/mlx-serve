@@ -6,8 +6,9 @@
 //! integer route's value where both vectors are taken, and with the correctly rounded sum elsewhere. A zero dot's
 //! sign is read from rows whose 32 heads are one vector.
 //!
-//! `parity`: the int8 scorer's words and picks against the wide NAX scorer's, on inputs it takes, refuses and mixes,
-//! and the GPU coder's bytes against `idx_int8.encode`.
+//! `parity`: the int8 scorer's words and picks against the wide NAX scorer's (whose head sum is the butterfly the
+//! int8 scorer's halving replaces), on inputs it takes, refuses and mixes, at small shapes and a launch's 128 rows deep
+//! in a prompt, and the GPU coder's bytes against `idx_int8.encode`.
 //!
 //! `bench` (`DSV41_BENCH_IDX_INT8` = reps, then the pool cap in GiB, default 16): a tensor rank's 128 rows of a span
 //! scored over 65k, 262k and 520k keys by both scorers, ps a cell, with the words and picks that differ counted. Its
@@ -360,6 +361,9 @@ pub fn parity() !void {
         .{ .L = 70, .nb = 130, .p0 = 37, .ratio = 2 },
         .{ .L = 128, .nb = 4131, .p0 = 8192, .ratio = 2 },
         .{ .L = 256, .nb = 4099, .p0 = 2000, .ratio = 2 },
+        // A tensor rank's rows of a span at padded widths: every row seeing every key, and the reach inside the launch.
+        .{ .L = 128, .nb = 16416, .p0 = 2 * 16416, .ratio = 2 },
+        .{ .L = 128, .nb = 65568, .p0 = 2 * 65536 - 128, .ratio = 2 },
     };
     {
         // The largest sums the route takes: every code 127 or -127, units at both ends of the window.
@@ -415,6 +419,16 @@ pub fn parity() !void {
         const pg = try dz.hostI32(try dz.topkRows(&sc, m, got, k));
         defer gpa.free(pg);
         try std.testing.expectEqualSlices(i32, pw, pg);
+        if (kind == .coded and cs.nb == 65568) {
+            // A planted control: key 40's unit one binade up. Every row and tile is coded, so the int8 unit reads it
+            // and the scores move; a scorer that left the cells to the bf16 arm would not.
+            const e = try dz.hostI32(try sc.astype(kc.e, .int32));
+            defer gpa.free(e);
+            e[40] += 1;
+            const e8 = try sc.astype(try sc.keep(mlx.mlx_array_new_data(e.ptr, &[_]c_int{ci(cs.nb)}, 1, .int32)), .int8);
+            const moved = try dz.indexScoresWide(&sc, m, in.q, in.keys, .{ .c = kc.c, .e = e8, .n = kc.n }, null, null, in.w, ws, cs.p0, cs.ratio);
+            try std.testing.expect(try wordsDiffer(&sc, want, moved) > 0);
+        }
 
         // The GPU coder's bytes are the host's, for the keys and for the queries as the scorer reads them.
         const qb = try sc.astype(in.q, .bfloat16);
