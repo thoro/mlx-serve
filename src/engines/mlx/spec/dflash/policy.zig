@@ -299,32 +299,8 @@ pub const BucketCost = struct {
         return SEED[i] * self.scaleOf(i);
     }
 
-    /// Knot `i`'s ratio to its seed: its own once its rounds taught it, else the nearest taught knot's (a new build or
-    /// MoE deal moves neighbouring row counts alike), else 1.
     fn scaleOf(self: *const BucketCost, i: usize) f32 {
-        var near: ?usize = null;
-        for (self.rounds, 0..) |n, j| if (taught(n)) {
-            if (near == null or rowGap(j, i) < rowGap(near.?, i)) near = j;
-        };
-        return if (near) |j| self.scale[j] else 1;
-    }
-
-    fn rowGap(a: usize, b: usize) u32 {
-        return @max(ROWS[a], ROWS[b]) - @min(ROWS[a], ROWS[b]);
-    }
-
-    fn taught(rounds: u8) bool {
-        return rounds >= 2;
-    }
-
-    /// One more round at `ratio` to a cost's estimate, its scale now `from`: bounded to [0.8, 1.25] so a stall moves it
-    /// little. Its first round is not taken (it may carry a kernel's first compile at that row count); then a running
-    /// mean with the seed worth one round, and past ten rounds a tenth a round.
-    fn fit(scale: *f32, rounds: *u8, from: f32, ratio: f32) void {
-        rounds.* +|= 1;
-        if (!taught(rounds.*)) return;
-        const rate = @max(1 / @as(f32, @floatFromInt(rounds.*)), 0.1);
-        scale.* = from * (1 + rate * (std.math.clamp(ratio, 0.8, 1.25) - 1));
+        return knotScale(&self.scale, &self.rounds, &ROWS, i, 1);
     }
 
     /// The knot whose stretch of rows holds `rows`: up to 16, then each knot the rows above the one before.
@@ -368,6 +344,94 @@ pub const BucketCost = struct {
     pub fn sampleDraft(self: *BucketCost, staged: usize, took: f32) void {
         if (staged == 0 or !std.math.isFinite(took) or took <= 0) return;
         fit(&self.draft_scale, &self.draft_rounds, self.draft_scale, took / self.draftMs(staged));
+    }
+};
+
+/// Whether a cost's rounds have taught it (`fit`): its first round is not taken.
+fn taught(rounds: u8) bool {
+    return rounds >= 2;
+}
+
+/// One more round at `ratio` to a cost's estimate, its scale now `from`: bounded to [0.8, 1.25] so a stall moves it
+/// little. Its first round is not taken (it may carry a kernel's first compile at that row count); then a running
+/// mean with the seed worth one round, and past ten rounds a tenth a round.
+fn fit(scale: *f32, rounds: *u8, from: f32, ratio: f32) void {
+    rounds.* +|= 1;
+    if (!taught(rounds.*)) return;
+    const rate = @max(1 / @as(f32, @floatFromInt(rounds.*)), 0.1);
+    scale.* = from * (1 + rate * (std.math.clamp(ratio, 0.8, 1.25) - 1));
+}
+
+/// Knot `i`'s ratio to its seed, among knots at `rows`: its own once its rounds taught it, else the nearest taught
+/// knot's (a new build or MoE deal moves neighbouring row counts alike), else `untaught`.
+fn knotScale(scale: []const f32, rounds: []const u8, rows: []const u32, i: usize, untaught: f32) f32 {
+    var near: ?usize = null;
+    for (rounds, 0..) |n, j| if (taught(n)) {
+        if (near == null or rowGap(rows, j, i) < rowGap(rows, near.?, i)) near = j;
+    };
+    return if (near) |j| scale[j] else untaught;
+}
+
+fn rowGap(rows: []const u32, a: usize, b: usize) u32 {
+    return @max(rows[a], rows[b]) - @min(rows[a], rows[b]);
+}
+
+/// What a lone request's DeepSeek-V4.1 DSpark round costs on a tensor pair (`MLX_SERVE_DSV41_SOLO_COSTS`): the verify by
+/// its rows, the draft apart. Seeded from the pair's single-user rounds (15.6 ms at one row, draft included, and
+/// 2.68 ms a row more, beside a 12.9 ms plain step), the seeds moving with this model's plain step until a round is
+/// measured; then each row count and the draft run on their own rounds (`fit`), an untaught row count on the nearest.
+pub const SoloCost = struct {
+    const SEED_PLAIN: f32 = 12.9;
+    const SEED_ROW: f32 = 2.68;
+    const SEED_DRAFT: f32 = 15.6 - SEED_PLAIN;
+    /// The row counts a verify can take, one knot each.
+    const ROW_COUNTS = blk: {
+        var r: [MAX_ROWS]u32 = undefined;
+        for (&r, 1..) |*x, n| x.* = n;
+        break :blk r;
+    };
+
+    /// Each row count's (index = rows - 1) and the draft's ratio to their seed, and the rounds that taught it.
+    scale: [MAX_ROWS]f32 = @splat(1),
+    rounds: [MAX_ROWS]u8 = @splat(0),
+    draft_scale: f32 = 1,
+    draft_rounds: u8 = 0,
+
+    fn seed(rows: usize) f32 {
+        return SEED_PLAIN + SEED_ROW * @as(f32, @floatFromInt(rows - 1));
+    }
+
+    /// A verify of `rows` rows (1..`MAX_ROWS`), its accept included; `plain_ms` this model's plain step.
+    pub fn verifyMs(self: *const SoloCost, rows: usize, plain_ms: f32) f32 {
+        return seed(rows) * knotScale(&self.scale, &self.rounds, &ROW_COUNTS, rows - 1, plain_ms / SEED_PLAIN);
+    }
+
+    /// The round's draft.
+    pub fn draftMs(self: *const SoloCost, plain_ms: f32) f32 {
+        return SEED_DRAFT * (if (taught(self.draft_rounds)) self.draft_scale else plain_ms / SEED_PLAIN);
+    }
+
+    /// The verify by rows, for `chooseRows` (the draft is spent before it chooses).
+    pub fn costs(self: *const SoloCost, plain_ms: f32) Costs {
+        var out: Costs = undefined;
+        out[0] = 0;
+        for (1..MAX_ROWS + 1) |r| out[r] = self.verifyMs(r, plain_ms);
+        return out;
+    }
+
+    /// A verify of `rows` rows took `took` ms.
+    pub fn sample(self: *SoloCost, rows: usize, took: f32, plain_ms: f32) void {
+        if (rows < 1 or rows > MAX_ROWS or !std.math.isFinite(took) or took <= 0) return;
+        const i = rows - 1;
+        const from = knotScale(&self.scale, &self.rounds, &ROW_COUNTS, i, plain_ms / SEED_PLAIN);
+        fit(&self.scale[i], &self.rounds[i], from, took / self.verifyMs(rows, plain_ms));
+    }
+
+    /// The round's draft took `took` ms.
+    pub fn sampleDraft(self: *SoloCost, took: f32, plain_ms: f32) void {
+        if (!std.math.isFinite(took) or took <= 0) return;
+        const from = if (taught(self.draft_rounds)) self.draft_scale else plain_ms / SEED_PLAIN;
+        fit(&self.draft_scale, &self.draft_rounds, from, took / self.draftMs(plain_ms));
     }
 };
 
@@ -1036,6 +1100,112 @@ test "BucketCost: over a group's rounds a prose crowd stays plain after its firs
     const least_code = std.mem.min(u32, mixed.verified[0..8]);
     const most_prose = std.mem.max(u32, mixed.verified[8..]);
     try testing.expect(most_prose > 0 and least_code > 2 * most_prose);
+}
+
+test "SoloCost: the pair's seeds at its plain step, moving with this model's plain step until a round is measured" {
+    const c: SoloCost = .{};
+    try approx(c.verifyMs(1, 12.9), 12.9);
+    try approx(c.verifyMs(6, 12.9), 12.9 + 5 * 2.68);
+    try approx(c.draftMs(12.9), 2.7);
+    try approx(c.verifyMs(6, 25.8), 2 * (12.9 + 5 * 2.68));
+    try approx(c.draftMs(25.8), 5.4);
+    const k = c.costs(12.9);
+    for (1..MAX_ROWS) |r| try testing.expect(k[r + 1] > k[r]);
+}
+
+test "SoloCost: a row count runs on its own rounds, its first not taken, untaught ones follow the nearest; the draft too" {
+    var c: SoloCost = .{};
+    c.sample(4, 1e6, 12.9);
+    try approx(c.verifyMs(4, 12.9), 12.9 + 3 * 2.68);
+    for (0..60) |_| c.sample(4, 20, 12.9);
+    try testing.expectApproxEqAbs(@as(f32, 20), c.verifyMs(4, 12.9), 0.2);
+    // Untaught row counts follow row 4's ratio to its seed, whatever the plain step reads now.
+    const ratio: f32 = 20.0 / (12.9 + 3 * 2.68);
+    try testing.expectApproxEqAbs((12.9 + 4 * 2.68) * ratio, c.verifyMs(5, 30), 0.2);
+    try testing.expectApproxEqAbs(12.9 * ratio, c.verifyMs(1, 30), 0.2);
+    c.sample(4, std.math.nan(f32), 12.9);
+    c.sample(MAX_ROWS + 1, 5, 12.9);
+    try testing.expectApproxEqAbs(@as(f32, 20), c.verifyMs(4, 12.9), 0.2);
+    c.sampleDraft(1e6, 12.9);
+    try approx(c.draftMs(12.9), 2.7);
+    for (0..60) |_| c.sampleDraft(3.5, 12.9);
+    try testing.expectApproxEqAbs(@as(f32, 3.5), c.draftMs(30), 0.05);
+}
+
+test "chooseRows on the pair's solo costs verifies a first draft kept above ~21%, where the GLM ladder asks 44%" {
+    const c: SoloCost = .{};
+    const solo = c.costs(12.9);
+    const glm = priorCosts(12.9);
+    try testing.expectEqual(@as(u32, 2), chooseRows(&.{0.3}, &solo).rows);
+    try testing.expectEqual(@as(u32, 1), chooseRows(&.{0.3}, &glm).rows);
+    try testing.expectEqual(@as(u32, 1), chooseRows(&.{0.15}, &solo).rows);
+    try testing.expectEqual(@as(u32, 2), chooseRows(&.{0.5}, &glm).rows);
+}
+
+/// A lone request's ticks on a tensor pair, `ticks` of them: true costs on the pair's fit (12.9 ms plain step, verify
+/// 12.9 + 2.68 ms a row more, draft 2.7 ms). Each draft's confidence is drawn from [`lo`, `hi`] and the draft is kept at
+/// that rate. Rows are chosen on `solo` costs or the GLM ladder. The backoff reads the rows' expected tokens against the
+/// table's cost (`solo`), or the round's kept tokens against its true time. Returns tokens a ms; writes the skipped ticks.
+fn loneTicks(lo: f32, hi: f32, solo: bool, ticks: usize, skipped: *u64) f32 {
+    const plain: f32 = 12.9;
+    var cost: SoloCost = .{};
+    var calib: Calibration = .{ .head = true };
+    var back: Drafting = .{};
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    var ms: f32 = 0;
+    var tokens: f32 = 0;
+    for (0..ticks) |_| {
+        if (!back.shouldDraft()) {
+            ms += plain;
+            tokens += 1;
+            continue;
+        }
+        var conf: [5]f32 = undefined;
+        var p: [5]f32 = undefined;
+        for (&conf, &p) |*c, *x| {
+            c.* = lo + (hi - lo) * rnd.float(f32);
+            x.* = calib.probability(c.*);
+        }
+        const costs = if (solo) cost.costs(plain) else priorCosts(plain);
+        const choice = chooseRows(&p, &costs);
+        const rows = choice.rows;
+        var kept: u32 = 0;
+        while (kept + 1 < rows and rnd.float(f32) < conf[kept]) kept += 1;
+        for (conf[0 .. rows - 1], 0..) |c, k| {
+            if (k > kept) break;
+            calib.observe(c, k < kept);
+        }
+        const took = 2.7 + plain + 2.68 * @as(f32, @floatFromInt(rows - 1));
+        cost.sample(rows, took - 2.7, plain);
+        cost.sampleDraft(2.7, plain);
+        ms += took;
+        tokens += @floatFromInt(kept + 1);
+        if (solo) back.record(choice.tokens * plain, cost.draftMs(plain) + cost.verifyMs(rows, plain)) else back.record(@as(f32, @floatFromInt(kept + 1)) * plain, took);
+    }
+    skipped.* = back.skipped;
+    return tokens / ms;
+}
+
+test "SoloCost: a prose-like lone request drafts on and beats its plain step on the measured costs, where the GLM ladder's empty rounds pull it plain" {
+    const plain: f32 = 1.0 / 12.9;
+    // Prose-like: the first draft kept 60% of the time.
+    var skip_solo: u64 = 0;
+    var skip_glm: u64 = 0;
+    const solo = loneTicks(0.3, 0.9, true, 1000, &skip_solo);
+    const glm = loneTicks(0.3, 0.9, false, 1000, &skip_glm);
+    try testing.expect(solo > 1.15 * plain and solo > glm);
+    try testing.expect(skip_solo < 50 and skip_glm > 300);
+    // Drafts the head is sure of: both draft every round.
+    var s1: u64 = 0;
+    var s2: u64 = 0;
+    const code_solo = loneTicks(0.75, 1.0, true, 500, &s1);
+    const code_glm = loneTicks(0.75, 1.0, false, 500, &s2);
+    try testing.expect(code_solo >= code_glm and code_glm > 1.8 * plain);
+    // Drafts that are mostly wrong: the measured costs send it plain, as they should.
+    var s3: u64 = 0;
+    const bad = loneTicks(0.0, 0.25, true, 1000, &s3);
+    try testing.expect(s3 > 900 and bad > 0.95 * plain);
 }
 
 test "Drafting.groupStages: a forced depth decides over the buckets and the backoff, and buckets never ask the backoff" {

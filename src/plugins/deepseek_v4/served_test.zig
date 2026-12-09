@@ -1576,6 +1576,36 @@ test "deepseek_v41 served: a forced draft depth makes a lone request's rounds ve
     }
 }
 
+test "deepseek_v41 served: with measured solo costs a lone request's stage rounds each teach the model's solo table" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const on = env.override(.MLX_SERVE_DSV41_SOLO_COSTS, "1");
+    defer on.restore();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 };
+    var tok: Tokenizer = undefined;
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+    defer p.close();
+    var s: Slot = undefined;
+    try s.init();
+    defer s.kv.deinit();
+    var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, &prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = &prompt });
+    defer gen.deinit(a);
+    for (0..6) |_| {
+        const r = (try gen.nextDspark(a)) orelse return error.RoundsEnded;
+        a.free(r.tokens);
+    }
+    var stage_rounds: u64 = 0;
+    for (gen.dspark_stats.rows) |n| stage_rounds += n;
+    try testing.expect(stage_rounds > 0);
+    try testing.expectEqual(stage_rounds, p.xfm.dspark_solo_cost.draft_rounds);
+}
+
 test "deepseek_v41 served: bucketed group rounds of 16 slots price their verify on the table, teach each slot's counts and keep each slot's cache" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
