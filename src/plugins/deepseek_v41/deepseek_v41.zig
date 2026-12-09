@@ -516,6 +516,8 @@ pub const DsparkW = struct {
 /// for the inverse rotation.
 pub const Rope = struct { fwd: A, inv: A };
 
+const RoundCuts = packed struct(u3) { draft: bool = false, verify: bool = false, free: bool = false };
+
 pub const Dsv41Model = struct {
     gpa: std.mem.Allocator,
     s: S,
@@ -535,6 +537,7 @@ pub const Dsv41Model = struct {
     /// A group draft's block (`dspark-group-block`, rank 0's plan `TpPlan.group_block`; 0: `ds_block`): a measurement of
     /// shorter group drafts. Draft-only: the verified words never read a draft's length.
     ds_group_block: usize = 0,
+    round_cuts: RoundCuts = .{},
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -2466,6 +2469,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
     m.tp_sum = opts.tensor.sum;
     m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
+    const cuts = opts.tensor.round_cuts;
+    m.round_cuts = cuts;
+    if (opts.tp) |tp| if (cuts.draft or cuts.verify or cuts.free) {
+        log.info("[dsv41-host-plan] rank={d} draft_early={} verify_early={} draft_free={}\n", .{ tp.rank, cuts.draft, cuts.verify, cuts.free });
+    };
     m.idx_split = opts.tp != null and opts.tensor.idx_split;
     m.seq_split = if (opts.tp) |tp| tp.size == 2 and opts.tensor.seq_split else false;
     m.engram_run = m.seq_split and mlx.streamIsGpu(s) and device.naxAvailable();
@@ -2516,7 +2524,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
     }
     m.solo = SoloWait.fromEnv();
-    if (opts.tp == null or opts.tp.?.rank == 0) m.host_timer.every = env.int(.DSV41_HOST_TIMER, u32, 0);
+    if (opts.tp) |tp| if (tp.rank == 0 and tp.size == 2) {
+        m.host_timer.every = env.int(.DSV41_HOST_TIMER, u32, 0);
+    };
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
@@ -6163,6 +6173,7 @@ pub const TpPlan = struct {
     /// `Dsv41Model.ds_group_block` (`dspark-group-block`, 0: the model's block): a group draft's Markov steps, so its
     /// gathers, are as many as its block, so every rank takes rank 0's.
     group_block: u8 = 0,
+    round_cuts: RoundCuts = .{},
 
     head_argmax: bool = false,
     dec_sum_split: bool = false,
@@ -6170,7 +6181,7 @@ pub const TpPlan = struct {
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, round_cuts: RoundCuts = .{}, _high: u1 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
@@ -6191,6 +6202,7 @@ pub const TpPlan = struct {
             .tail_ride = pair,
             .seq_pack = pair,
             .seq_sum_run = if (pair) 2 else 0,
+            .round_cuts = if (pair) .{ .draft = env.on(.DSV41_DRAFT_EARLY), .verify = env.on(.DSV41_VERIFY_EARLY), .free = env.on(.DSV41_DRAFT_FREE) } else .{},
             .group_block = @intCast(@min(env.int(.DSPARK_GROUP_BLOCK, u32, 0), std.math.maxInt(u3))),
         };
     }
@@ -6212,6 +6224,7 @@ pub const TpPlan = struct {
             .picks_hide = p.picks_hide,
             .tail_ride = p.tail_ride,
             .seq_sum_run = @intCast(@min(p.seq_sum_run, max_seq_sum_run)),
+            .round_cuts = p.round_cuts,
             .group_block = @intCast(@min(p.group_block, std.math.maxInt(u3))),
         });
     }
@@ -6220,7 +6233,7 @@ pub const TpPlan = struct {
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
         if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
+        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block, .round_cuts = w.round_cuts };
     }
 };
 
@@ -11807,8 +11820,9 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
     defer for (&next_attn) |*v| hold(v, none);
     if (verify) m.host_timer.mark(.layer_start);
+    const submit_early = verify and N > 1 and R > dkern.max_rows and m.round_cuts.verify;
     for (0..m.n_layers) |li| {
-        try batchedLayer(m, gpa, states, &sp, li, ahead);
+        try batchedLayer(m, gpa, states, &sp, li, ahead, li == 0 and submit_early);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
         // whole hands those, not each state's views of them: a view is evaluated only where a later stage reads it.
@@ -11864,7 +11878,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
 }
 
 /// Layer `li` of `extendBatched`: one stretch over every state's rows (`stretchAt`), attention per state.
-fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, ahead: ?*[4]A) !void {
+fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, ahead: ?*[4]A, early: bool) !void {
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -11912,6 +11926,11 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     // state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+    // The rank's first sum takes the attention output, built after this submission.
+    if (early) {
+        try asyncEvalAll(&q);
+        m.host_timer.mark(.verify_early);
+    }
     try dlap(m, .q_rows, &q);
     // `dec_batch`'s launches take a decode batch's rows, `dec_rows` at most; a wider verify attends state by state.
     const batch = if (sp.L <= dec_rows) if (m.dec_batch) |*b| b else null else null;
@@ -12480,10 +12499,11 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const lone = states.len == 1;
     if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
+    const free_early = !lone and m.round_cuts.free;
     defer {
-        m.host_timer.mark(.free_start);
+        if (!free_early) m.host_timer.mark(.free_start);
         sc.deinit();
-        m.host_timer.mark(.free_end);
+        if (!free_early) m.host_timer.mark(.free_end);
     }
     m.host_timer.mark(.draft_build);
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
@@ -12495,6 +12515,11 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     if (!lone) engramAheadGroup(m, states, t1s);
     m.host_timer.mark(.t1_asked);
     m.solo.lateFree();
+    if (free_early) {
+        m.host_timer.mark(.free_start);
+        g.releaseTemps(&sc);
+        m.host_timer.mark(.free_end);
+    }
     try evalAll(&ev);
     m.host_timer.mark(.draft_read);
     if (lone) gapStart(m);
@@ -12537,6 +12562,7 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     gapStop(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
+    if (!lone and m.round_cuts.free) g.releaseTemps(&sc);
     try evalAll(&.{g.ids});
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
@@ -12544,7 +12570,23 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 }
 
 /// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
-pub const BatchGraph = struct { ids: A, conf: A, logits: A };
+pub const BatchGraph = struct {
+    ids: A,
+    conf: A,
+    logits: A,
+
+    /// The outputs can share a handle. Keep their original scope entries until readback.
+    fn releaseTemps(g: BatchGraph, sc: *Scope) void {
+        var kept: usize = 0;
+        for (sc.items.items) |x| {
+            if (x.ctx == g.ids.ctx or x.ctx == g.conf.ctx or x.ctx == g.logits.ctx) {
+                sc.items.items[kept] = x;
+                kept += 1;
+            } else _ = mlx.mlx_array_free(x);
+        }
+        sc.items.shrinkRetainingCapacity(kept);
+    }
+};
 
 fn wantsConfidence(m: *const Dsv41Model) bool {
     return m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
@@ -12726,6 +12768,10 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
+    if (si == 0 and states.len > 1 and m.round_cuts.draft) {
+        try asyncEvalAll(&.{ rows.q, rows.kv });
+        m.host_timer.mark(.draft_early);
+    }
     try draftLap(m, .ds_in, &.{ rows.q, rows.kv, rows.qr });
     const heads = try stageHeads(sc, m, ly, si, states, rows, B);
     try draftLap(m, .ds_attn_graph, &.{});
@@ -13572,17 +13618,17 @@ test "dsv41 solo wait: the lone round's wait cuts give its rounds the same token
 }
 
 /// `n` greedy group rounds over a state a prompt through a group round's calls (`dsparkDraftBatched`, `extendBatched`
-/// verifying each state's first row and up to 2 drafts, `finishVerify`): each round's verify logits (f32, its rows end
+/// verifying each state's first row and up to 2 drafts, `finishVerifyBatch`): each round's verify logits (f32, its rows end
 /// to end) and each state's kept tokens appended. `plant`, when set, runs on state 0 between the first draft and verify.
 fn groupRoundsForTest(m: *Dsv41Model, prompts: []const []const u32, n: usize, toks: *std.ArrayList(u32), logits: *std.ArrayList(f32), plant: ?*const fn (m: *Dsv41Model, st: *const State, chunk: []const u32) anyerror!void) !void {
     const gpa = testing.allocator;
     const N = prompts.len;
-    var sts: [4]State = undefined;
+    var sts: [region_rows]State = undefined;
     var made: usize = 0;
     defer for (sts[0..made]) |*st| st.deinit();
-    var ptrs: [4]*State = undefined;
-    var t1s: [4]u32 = undefined;
-    const gens: [4]u64 = @splat(0);
+    var ptrs: [region_rows]*State = undefined;
+    var t1s: [region_rows]u32 = undefined;
+    const gens: [region_rows]u64 = @splat(0);
     for (prompts, 0..) |prompt, k| {
         sts[k] = try initState(m, gpa);
         made += 1;
@@ -13592,10 +13638,10 @@ fn groupRoundsForTest(m: *Dsv41Model, prompts: []const []const u32, n: usize, to
         t1s[k] = argmaxRow(first);
     }
     for (0..n) |round| {
-        var drafts: [4]DsparkDraft = undefined;
+        var drafts: [region_rows]DsparkDraft = undefined;
         try dsparkDraftBatched(m, gpa, ptrs[0..N], gens[0..N], t1s[0..N], false, drafts[0..N]);
         defer for (drafts[0..N]) |*d| d.deinit(gpa);
-        var chunks: [4][]const u32 = undefined;
+        var chunks: [region_rows][]const u32 = undefined;
         for (chunks[0..N], drafts[0..N]) |*ch, d| ch.* = d.ids[0 .. @min(d.len, 2) + 1];
         if (round == 0) if (plant) |f| try f(m, ptrs[0], chunks[0]);
         const l = try extendBatched(m, gpa, ptrs[0..N], gens[0..N], chunks[0..N], true);
@@ -13607,14 +13653,54 @@ fn groupRoundsForTest(m: *Dsv41Model, prompts: []const []const u32, n: usize, to
         for (chunks[0..N]) |ch| rows += ch.len;
         const V = vl.len / rows;
         var at: usize = 0;
-        for (ptrs[0..N], chunks[0..N], t1s[0..N]) |st, ch, *t| {
+        var keeps: [region_rows]usize = undefined;
+        for (keeps[0..N], chunks[0..N], t1s[0..N]) |*keep, ch, *t| {
             var accepted: usize = 0;
             while (accepted + 1 < ch.len and argmaxRow(vl[(at + accepted) * V ..][0..V]) == ch[accepted + 1]) accepted += 1;
-            try finishVerify(m, gpa, st, accepted + 1);
+            keep.* = accepted + 1;
             try toks.appendSlice(gpa, ch[0 .. accepted + 1]);
             t.* = argmaxRow(vl[(at + accepted) * V ..][0..V]);
             at += ch.len;
         }
+        try finishVerifyBatch(m, gpa, ptrs[0..N], keeps[0..N]);
+    }
+}
+
+test "dsv41 host round: each submission cut and the three together preserve 16 states' verify logits and greedy tokens (DSV41_TINY)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const root = env.span(.DSV41_TINY) orelse return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t = try Tiny.open(root, "repack", "fixture.safetensors");
+    defer t.deinit();
+    const m = t.m;
+    const ids = try t.ids();
+    defer gpa.free(ids);
+    try testing.expect(ids.len >= 32 and m.ds_block >= 3);
+    m.ds_group_block = 3;
+    var prompts: [16][]const u32 = undefined;
+    const gens: [16]u64 = @splat(0);
+    for (&prompts, 0..) |*p, k| p.* = ids[k..][0 .. 13 + k % 5];
+    var want_ids: std.ArrayList(u32) = .empty;
+    var want_logits: std.ArrayList(f32) = .empty;
+    defer want_ids.deinit(gpa);
+    defer want_logits.deinit(gpa);
+    try groupRoundsForTest(m, &prompts, 2, &want_ids, &want_logits, null);
+    try testing.expect(want_logits.items.len > 0);
+    for ([_]RoundCuts{ .{ .draft = true }, .{ .verify = true }, .{ .free = true }, .{ .draft = true, .verify = true, .free = true } }) |cuts| {
+        m.round_cuts = cuts;
+        m.host_timer.every = 1;
+        m.host_timer.begin(&gens);
+        var got_ids: std.ArrayList(u32) = .empty;
+        var got_logits: std.ArrayList(f32) = .empty;
+        defer got_ids.deinit(gpa);
+        defer got_logits.deinit(gpa);
+        try groupRoundsForTest(m, &prompts, 2, &got_ids, &got_logits, null);
+        const at = m.host_timer.at;
+        try testing.expectEqual(cuts.draft, at.draft_early != 0);
+        try testing.expectEqual(cuts.verify, at.verify_early != 0);
+        try testing.expectEqual(cuts.free, at.free_start < at.draft_read);
+        try testing.expectEqualSlices(u32, want_ids.items, got_ids.items);
+        try testing.expectEqualSlices(u32, @ptrCast(want_logits.items), @ptrCast(got_logits.items));
     }
 }
 
@@ -19425,7 +19511,7 @@ test "dsv41 tensor plan: the word carries every sum mode and split; a sum mode a
     try testing.expectEqual(TpPlan.max_seq_sum_run, (try TpPlan.parse((TpPlan{ .seq_split = true, .seq_sum_run = 1000 }).word())).seq_sum_run);
     // Mode 3, halves without the split, hiding, the CED rows, the tail rows or wide halves without the halves, an
     // unused bit, an unnamed high bit, the sign.
-    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 11, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 28, 1 << 30, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
+    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 11, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 23, 1 << 24, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
 }
 
 test "dsv41 tensor plan: hiding the waits uses bit seven and needs the halves" {
@@ -19524,6 +19610,21 @@ test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair the sequen
     try testing.expectEqual(line, try TpPlan.parse(line.word()));
     // Elsewhere a group scores split index spans and runs none of the pair's paths.
     try testing.expectEqual(TpPlan{ .sum = .f32, .idx_split = true }, try TpPlan.forLeader(false));
+}
+
+test "dsv41 host round plan carries each scheduling switch independently to the worker" {
+    const cases = [_][:0]const u8{ "", "dsv41-draft-early", "dsv41-verify-early", "dsv41-draft-free", "dsv41-draft-early,dsv41-verify-early,dsv41-draft-free,dspark-group-block=3" };
+    for (cases, [_]u3{ 0, 1, 2, 4, 7 }) |diag, bits| {
+        const d = env.override(.MLX_SERVE_DIAG, diag);
+        defer d.restore();
+        const plan = try TpPlan.forLeader(true);
+        try testing.expectEqual(bits, @as(u3, @bitCast(plan.round_cuts)));
+        try testing.expectEqual(bits, @as(u3, @bitCast((try TpPlan.parse(plan.word())).round_cuts)));
+        try testing.expectEqual(@as(u3, 0), @as(u3, @bitCast((try TpPlan.forLeader(false)).round_cuts)));
+        var base = plan;
+        base.round_cuts = .{};
+        try testing.expectEqual(base.word() | (@as(i32, bits) << 28), plan.word());
+    }
 }
 
 test "dsv41 tensor plan: rank 0's group draft block rides the word apart from the other bits, 0 when unset" {
