@@ -17,6 +17,7 @@ const hc_tiles = @import("prompt/hc_tiles.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
+const rtwin = @import("decode/rows_twin.zig");
 const ggemm = @import("prompt/gate_gemm.zig");
 const markov = @import("spec/markov.zig");
 const mplan = @import("spec/markov_plan.zig");
@@ -1724,12 +1725,18 @@ const QmvTwin = struct {
 
     /// w `[N, K / 4]` uint32 (four e4m3 codes a word, the first lowest), scales `[N, K / 32]` e8m0, x `[L, K]`.
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        return fillGroups(k, f, rng, 1);
+    }
+
+    /// `fill` for `groups` groups of N rows (w `[groups, N, K / 4]`, scales `[groups, N, K / 32]`) against x
+    /// `[L, groups K]`, row v's group b at v groups K + b K; one group: QmvTwin's 2-D inputs.
+    pub fn fillGroups(k: anytype, f: Fill, rng: std.Random, groups: usize) !void {
         const L = k.shape.rows;
         const K = k.shape.k;
-        const N = k.shape.n;
-        const w = try k.add(.uint32, &.{ N, K / 4 });
-        const scales = try k.add(.uint8, &.{ N, K / 32 });
-        const x = try k.add(act, &.{ L, K });
+        const N = groups * k.shape.n;
+        const w = try k.add(.uint32, if (groups == 1) &.{ N, K / 4 } else &.{ groups, k.shape.n, K / 4 });
+        const scales = try k.add(.uint8, if (groups == 1) &.{ N, K / 32 } else &.{ groups, k.shape.n, K / 32 });
+        const x = try k.add(act, &.{ L, groups * K });
         const codes = try k.scratch().alloc(u8, N * K);
         defer k.scratch().free(codes);
         if (f == .stress) {
@@ -1758,7 +1765,7 @@ const QmvTwin = struct {
             kit.uniform(rng, x, -2, 2);
             for (codes) |*c| c.* = kc.host.e4m3Code(rng, -4, 2, true);
             for (scales) |*v| v.* = @floatFromInt(124 + rng.uintLessThan(u32, 7));
-            if (f == .nonfinite) kit.plantRows(x, L, K);
+            if (f == .nonfinite) kit.plantRows(x, L, groups * K);
         }
         for (w, 0..) |*v, i| v.* = @floatFromInt(std.mem.readInt(u32, codes[4 * i ..][0..4], .little));
     }
@@ -1768,8 +1775,13 @@ const QmvTwin = struct {
     }
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        return computeGroups(k, out, mag, sum, 1);
+    }
+
+    /// `compute` over `fillGroups`' inputs: output `[L, groups N]`, row v's group b against group b's weights.
+    pub fn computeGroups(k: anytype, out: []f64, mag: []f64, sum: Sum, groups: usize) !void {
         const K = k.shape.k;
-        const N = k.shape.n;
+        const N = groups * k.shape.n;
         const t = try k.scratch().alloc(f64, 2 * K);
         defer k.scratch().free(t);
         const wr = t[K..];
@@ -1779,10 +1791,11 @@ const QmvTwin = struct {
                 const code: u8 = @truncate(word >> @intCast(8 * (i % 4)));
                 v.* = kc.host.e4m3(code) * kc.host.e8m0(@intFromFloat(k.in(1)[j * (K / 32) + i / 32]));
             }
+            const b = j / k.shape.n;
             for (0..k.shape.rows) |r| {
                 var m: f64 = 0;
-                for (t[0..K], k.in(2)[r * K ..][0..K], wr) |*v, a, b| {
-                    v.* = a * b;
+                for (t[0..K], k.in(2)[(r * groups + b) * K ..][0..K], wr) |*v, a, w| {
+                    v.* = a * w;
                     m += @abs(v.*);
                 }
                 out[r * N + j] = sum.of(t[0..K]);
@@ -1802,6 +1815,168 @@ const QmvTwin = struct {
             y.* = try sc.res(mlx.mlx_quantized_matmul(&o, try sc.slice(k.args[2], 0, r, r + 1), k.args[0], k.args[1], none, true, some(32), some(8), "mxfp8", sc.s), &o);
         }
         return k.rig.bytesOf(&.{try sc.concat(rows[0..k.shape.rows], 0)});
+    }
+};
+
+// ── decode/rows_twin.zig: MLX's few-row kernels over a batched call's rows, each row its 16-row call's words ──
+
+/// The NAX twins' threadgroup partials: 7 simdgroups' 16 x 32 f32 tiles (`dsv41_rows_store`).
+const rows_ps_bytes = 7 * 16 * 32 * 4;
+const rows_fp8_l = metal.Launch{ .name = "dsv41_rows_fp8", .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.fp8_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
+const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
+const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0 };
+
+/// MLX's quantized matmul of x (input `xi` of `k`) over the call's `rowSlices`, each slice one call, the slices
+/// stacked: what the twin replaces. `grouped`: x's rows hold `groups` groups that run batched against w's, their outputs
+/// joined along each row (`attnOutGrouped`, `regroupRows`).
+fn rowsReplaced(k: anytype, xi: usize, biases: A, gs: c_int, bits: c_int, mode: [*:0]const u8, groups: usize) ![]const u8 {
+    var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+    defer sc.deinit();
+    const some = mlx.mlx_optional_int.some;
+    const R = k.shape.rows;
+    const n = v41.rowSlices(R);
+    var parts: [16]A = undefined;
+    if (n > parts.len) return error.NoBaseline;
+    for (parts[0..n], 0..) |*y, i| {
+        const lo, const hi = v41.rowSlice(R, i);
+        var x = try sc.slice(k.args[xi], 0, lo, hi);
+        if (groups > 1) x = try sc.transpose(try sc.reshape(x, &.{ ci(hi - lo), ci(groups), ci(k.shape.k) }), &.{ 1, 0, 2 });
+        var o = mlx.mlx_array_new();
+        y.* = try sc.res(mlx.mlx_quantized_matmul(&o, x, k.args[0], k.args[1], biases, true, some(gs), some(bits), mode, sc.s), &o);
+        if (groups > 1) y.* = try sc.reshape(try sc.transpose(y.*, &.{ 1, 0, 2 }), &.{ ci(hi - lo), -1 });
+    }
+    return k.rig.bytesOf(&.{try sc.concat(parts[0..n], 0)});
+}
+
+/// The NAX twins' geometry: `rtwin.naxGeometry` and the wrapper's template arguments after T.
+fn rowsNaxGeometry(t: rtwin.Tune, s: Shape) metal.Geometry {
+    const geo = rtwin.naxGeometry(t, s.rows, s.n);
+    var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+    g.out(&.{ ci(s.rows), ci(s.n) }, act);
+    g.dtype("T", act);
+    return g;
+}
+
+/// The mxfp8 twin (q_kv, wq_b, wo_b): QmvTwin's inputs and formula; it replaces MLX's `fp_qmv_nax` calls over the slices.
+const RowsFp8 = struct {
+    pub const Params = struct { tune: rtwin.Tune = .{} };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or !rtwin.fp8Serves(true, s.k, s.n)) return null;
+        var g = rowsNaxGeometry(p.tune, s);
+        g.int("TILES", p.tune.tiles);
+        return g;
+    }
+
+    pub const fill = QmvTwin.fill;
+    pub const compute = QmvTwin.compute;
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        return rowsReplaced(k, 2, none, 32, 8, "mxfp8", 1);
+    }
+};
+
+/// The affine twin (the head at 8 bits, groups of 64): w, scales, biases `Bank`'s, x `[L, K]`; each weight rounded to
+/// bf16 before its product, as the kernel dequantizes into its fragments.
+const RowsAffine = struct {
+    pub const Params = struct { bits: u32 = 8, gs: usize = 64, tune: rtwin.Tune = .{} };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or !rtwin.affineServes(true, s.k, s.n, p.bits, @intCast(p.gs))) return null;
+        var g = rowsNaxGeometry(p.tune, s);
+        g.int("GS", p.gs);
+        g.int("BITS", p.bits);
+        g.int("TILES", p.tune.tiles);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const K = k.shape.k;
+        const bank = try Bank.add(k, &.{k.shape.n}, k.p.bits, k.p.gs, K);
+        const x = try k.add(act, &.{ L, K });
+        if (f == .stress) {
+            const perm = try k.scratch().alloc(usize, K / 2);
+            defer k.scratch().free(perm);
+            // Every row the same mirrored halves against the bank's mirrored weights: exact sums.
+            mirroredX(rng, x[0..K], perm);
+            for (1..L) |r| @memcpy(x[r * K ..][0..K], x[0..K]);
+            try bank.mirrored(rng, perm, k.scratch());
+        } else {
+            try bank.random(rng, k.scratch());
+            kit.uniform(rng, x, -2, 2);
+            if (f == .nonfinite) kit.plantRows(x, L, K);
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const K = k.shape.k;
+        const N = k.shape.n;
+        const kw = K * k.p.bits / 32;
+        const kg = K / k.p.gs;
+        const t = try k.scratch().alloc(f64, 2 * K);
+        defer k.scratch().free(t);
+        const wr = t[K..];
+        for (0..N) |j| {
+            for (wr, 0..) |*v, i| {
+                const q = codeAt(k.in(0)[j * kw ..][0..kw], i, k.p.bits);
+                v.* = bf(q * k.in(1)[j * kg + i / k.p.gs] + k.in(2)[j * kg + i / k.p.gs]);
+            }
+            for (0..k.shape.rows) |r| {
+                var m: f64 = 0;
+                for (t[0..K], k.in(3)[r * K ..][0..K], wr) |*v, a, w| {
+                    v.* = a * w;
+                    m += @abs(v.*);
+                }
+                out[r * N + j] = sum.of(t[0..K]);
+                mag[r * N + j] = m;
+            }
+        }
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        return rowsReplaced(k, 3, k.args[2], @intCast(k.p.gs), @intCast(k.p.bits), "affine", 1);
+    }
+};
+
+/// The grouped twin (wo_a's groups): QmvTwin's inputs a group (w `[groups, N, K / 4]`) against x `[L, groups K]`, the
+/// groups' outputs joined along each row; it replaces MLX's batched `fp_qmv_wide` calls over the slices.
+const RowsGrouped = struct {
+    pub const Params = struct { groups: usize = 4, tune: rtwin.Tune = .{} };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.k % 32 != 0 or s.k == 64 or s.k == 128) return null;
+        const geo = rtwin.wideGeometry(p.tune, s.rows, s.n, p.groups);
+        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&.{ ci(s.rows), ci(p.groups * s.n) }, act);
+        g.dtype("T", act);
+        g.int("NV", p.tune.nv);
+        g.int("RB", p.tune.rb);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        return QmvTwin.fillGroups(k, f, rng, k.p.groups);
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * p.groups * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        return QmvTwin.computeGroups(k, out, mag, sum, k.p.groups);
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        return rowsReplaced(k, 2, none, 32, 8, "mxfp8", k.p.groups);
     }
 };
 
@@ -5250,6 +5425,40 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = rows[0], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1536 } },
         });
     }
+    // The rows twin at the deal it serves (`rtwin.Tune`'s defaults), past 16 rows; widths of the release's class kept
+    // small enough for the float64 reference.
+    const tune: rtwin.Tune = .{};
+    const rows_tile: spec.Tile = .{ .size = 16 * tune.tiles, .min = 17 };
+    try kit.add(set, RowsFp8, &rows_fp8_l, .{}, .{
+        .name = "dsv41 rows_fp8 (fp_qmv_nax over 16-row tiles)",
+        .nax = true,
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .replaces = "MLX's mxfp8 quantized matmul over the call's 16-row slices",
+        .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+        .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
+    });
+    try kit.add(set, RowsAffine, &rows_affine_l, .{}, .{
+        .name = "dsv41 rows_affine (affine_qmv_nax over 16-row tiles, 8 bits, groups of 64)",
+        .nax = true,
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
+        .tiles = .{ rows_tile, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+        .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
+    });
+    try kit.add(set, RowsGrouped, &rows_wide_l, .{}, .{
+        .name = "dsv41 rows_wide (batched fp_qmv_wide over a call's rows, 4 groups)",
+        .nax = true,
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .replaces = "MLX's batched mxfp8 quantized matmul over the call's 16-row slices, the groups joined",
+        .tiles = .{ .{ .size = tune.nv, .min = 17 }, .{ .size = 4 * tune.rb, .step = 4, .min = 4 }, .{ .size = 512, .step = 32, .min = 256 } },
+        .served = &.{ .{ .rows = 17, .n = 64, .k = 512 }, .{ .rows = 64, .n = 256, .k = 1024 } },
+    });
 }
 
 fn registerStreamed(set: *kc.Set) !void {
@@ -5527,6 +5736,29 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const y = (try kern.linear(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (device.naxAvailable()) {
+        // The rows twin's three launches through `rtwin.Rows`.
+        var rows = try rtwin.Rows.build(.{});
+        defer rows.deinit();
+        {
+            const r = try ours(RowsFp8, a, &rows_fp8_l, .{}, .{ .rows = 40, .n = 1024, .k = 1280 });
+            const y = (try rows.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
+            defer _ = mlx.mlx_array_free(y);
+            try Expect.same(r.c, r.bytes, &.{y});
+        }
+        {
+            const r = try ours(RowsAffine, a, &rows_affine_l, .{}, .{ .rows = 40, .n = 512, .k = 1280 });
+            const y = (try rows.affine(m.s, r.c.args[3], r.c.args[0], r.c.args[1], r.c.args[2], 8, 64)).?;
+            defer _ = mlx.mlx_array_free(y);
+            try Expect.same(r.c, r.bytes, &.{y});
+        }
+        {
+            const r = try ours(RowsGrouped, a, &rows_wide_l, .{}, .{ .rows = 40, .n = 64, .k = 512 });
+            const y = (try rows.grouped(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
+            defer _ = mlx.mlx_array_free(y);
+            try Expect.same(r.c, r.bytes, &.{y});
+        }
     }
     {
         // `Dsv41Model.dec_batch`'s launches through its own wrappers.

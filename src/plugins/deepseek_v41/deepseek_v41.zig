@@ -84,6 +84,8 @@ const edec = @import("decode/engram_decode.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 /// The batched twin of MLX's one-row mxfp8 quantized matmul (`Dsv41Model.qmv_twin`).
 const qtwin = @import("decode/qmv_twin.zig");
+/// A batched stretch's projections past 16 rows in one launch each (`Dsv41Model.rows_twin`).
+const rtwin = @import("decode/rows_twin.zig");
 /// the attn_core.zig: the wide gather's pv at 64 output columns a threadgroup (its text derived at
 /// load) and its tensor-op launches three-dimensional, the same words.
 const acore = @import("prompt/attn_core.zig");
@@ -408,7 +410,11 @@ pub fn vocabRange(vocab: usize, rank: usize, size: usize) struct { lo: usize, hi
 
 /// This rank's logits `[L, part.rows]` over the normed rows `xn`, in the head's output dtype, zero past `hi`.
 pub fn vocabPart(sc: *Scope, part: *const HeadPart, xn: A) !A {
-    const y = try part.lin.apply(sc, xn);
+    return vocabPad(sc, part, try part.lin.apply(sc, xn));
+}
+
+/// This rank's head outputs `y` `[L, hi - lo]` as `vocabPart` hands them out, `[L, part.rows]`.
+fn vocabPad(sc: *Scope, part: *const HeadPart, y: A) !A {
     const n = part.hi - part.lo;
     if (n == part.rows) return y;
     return sc.concat(&.{ y, try sc.zeros(&.{ ci(dim(y, 0)), ci(part.rows - n) }, mlx.mlx_array_dtype(y)) }, -1);
@@ -599,6 +605,8 @@ pub const Dsv41Model = struct {
     /// `qat` per kind, compiled at init (null: the op chain).
     /// Per trunk layer: its decode-width stretches compiled (`Region`).
     regions: []LayerRegions = &.{},
+    /// A batched stretch past `region_rows` runs q_rows, attn_out and the head on it (`RowsTwin`); null: in `rowSlices`.
+    rows_twin: ?RowsTwin = null,
     /// Arrays made at load (casts, reshapes, stacks); freed in `deinit`.
     owned: std.ArrayList(A) = .empty,
     /// The outside quant plugin that reads the pack's weights (`InitOpts.quant`), while `init` runs.
@@ -795,6 +803,7 @@ pub const Dsv41Model = struct {
         self.dec.deinit();
         gtwin.deinit();
         self.freeQuant();
+        if (self.rows_twin) |*t| t.k.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
     }
@@ -1124,6 +1133,7 @@ fn headSliced(sc: *Scope, m: *const Dsv41Model, h: A, sliced: bool) !A {
     const R = dim(h, 0);
     const n = if (sliced) rowSlices(R) else 1;
     if (n <= 1) return headOf(sc, m, h);
+    if (try headTwin(sc, m, h)) |y| return y;
     if (n > max_row_slices) return error.Dsv41BatchUnsupported;
     var parts: [max_row_slices]A = undefined;
     for (parts[0..n], 0..) |*o, k| {
@@ -1137,6 +1147,15 @@ fn headSliced(sc: *Scope, m: *const Dsv41Model, h: A, sliced: bool) !A {
 fn headOf(sc: *Scope, m: *const Dsv41Model, h: A) !A {
     const xn = try sc.rms(h, m.norm, m.cfg.rms_norm_eps);
     return if (m.head_part) |*p| vocabPart(sc, p, xn) else m.head.apply(sc, xn);
+}
+
+/// `headOf` over a batched round's rows on the rows twin (`RowsTwin.head`), one launch; null where it is off.
+fn headTwin(sc: *Scope, m: *const Dsv41Model, h: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (!t.head) return null;
+    const xn = try sc.rms(h, m.norm, m.cfg.rms_norm_eps);
+    if (m.head_part) |*p| return try vocabPad(sc, p, try rowsLinear(sc, m, &p.lin, xn) orelse return null);
+    return rowsLinear(sc, m, &m.head, xn);
 }
 
 var ced_env: ?bool = null;
@@ -2462,6 +2481,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     if (env.on(.DSV41_DECODE_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.dprof = .{ .gpa = gpa };
     if (env.on(.DSV41_DRAFT_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
+    try buildRowsTwin(m);
     m.exact = exactWanted();
     if (m.exact.on) {
         // Proven (decode/exact_test.zig, the live corpus) only where every verify row takes the fused decode kernels'
@@ -4443,14 +4463,19 @@ fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
 const QkvLatent = struct { kv: A, qr: A };
 
 fn qkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !QkvLatent {
+    if (ly.q_kv) |*f| return latentOf(sc, m, ly, try f.apply(sc, x));
+    const qa = try ly.wq_a.apply(sc, x);
+    const kv = try ly.wkv.apply(sc, x);
+    return .{ .kv = kv, .qr = try sc.rms(qa, ly.q_norm, m.cfg.rms_norm_eps) };
+}
+
+/// The window row and query latent off the fused q_kv's output `y` (wq_a's columns, then wkv's).
+fn latentOf(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, y: A) !QkvLatent {
     const c = &m.cfg;
-    const qa, const kv = if (ly.q_kv) |*f| blk: {
-        const y = try f.apply(sc, x);
-        const n = dim(y, -1);
-        break :blk .{ try sc.slice(y, -1, 0, n - c.head_dim), try sc.slice(y, -1, n - c.head_dim, n) };
-    } else .{ try ly.wq_a.apply(sc, x), try ly.wkv.apply(sc, x) };
-    const qr = try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
-    return .{ .kv = kv, .qr = qr };
+    const n = dim(y, -1);
+    const qa = try sc.slice(y, -1, 0, n - c.head_dim);
+    const kv = try sc.slice(y, -1, n - c.head_dim, n);
+    return .{ .kv = kv, .qr = try sc.rms(qa, ly.q_norm, c.rms_norm_eps) };
 }
 
 fn ownedQkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, total: usize, r: seq_split.Rows) !QkvLatent {
@@ -9652,8 +9677,95 @@ pub fn rowSlice(rows: usize, k: usize) [2]usize {
     return .{ k * rows / n, (k + 1) * rows / n };
 }
 
+/// `Dsv41Model.rows_twin`: the kernels, and whether the head takes them too (else it keeps its slices).
+pub const RowsTwin = struct { k: rtwin.Rows, head: bool };
+
+/// `Dsv41Model.rows_twin` where this GPU's 16-row calls run the kernels it copies (`rtwin.fp8Serves`, `wideServes`) for
+/// every held trunk layer's q_kv, wq_b, wo_a and wo_b in bf16, each kernel launched once on zeros so it compiles at the
+/// load; left null (each region in `rowSlices`) elsewhere, or where the GPU refuses a launch.
+fn buildRowsTwin(m: *Dsv41Model) !void {
+    if (!mlx.streamIsGpu(m.s) or !device.naxAvailable() or m.act != .bfloat16 or m.regions.len == 0 or m.quant != null) return;
+    var ab: [64]u8 = undefined;
+    const arch = device.gpuArchitecture(&ab) orelse return;
+    var first: ?*const Layer = null;
+    for (m.layers[0..m.n_layers], 0..) |*ly, li| {
+        if (!m.held(li)) continue;
+        const f = &(ly.q_kv orelse return);
+        for ([_]*const Lin{ f, &ly.wq_b, &ly.wo_b }) |l| if (!mxfp8Lin(l) or !rtwin.fp8Serves(true, 4 * dim(l.w, -1), dim(l.w, 0))) return;
+        if (!mxfp8Lin(&ly.wo_a) or mlx.mlx_array_ndim(ly.wo_a.w) != 3 or !rtwin.wideServes(arch, 4 * dim(ly.wo_a.w, -1), dim(ly.wo_a.w, 1))) return;
+        if (first == null) first = ly;
+    }
+    const ly = first orelse return;
+    const hl: ?*const Lin = if (m.head_part) |*p| &p.lin else if (m.hasHead()) &m.head else null;
+    const head = if (hl) |l| l.ext == null and l.s.ctx != null and l.b.ctx != null and l.qp.mode == .affine and
+        rtwin.affineServes(true, 32 * dim(l.w, -1) / l.qp.bits, dim(l.w, 0), l.qp.bits, l.qp.group_size) else false;
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{}), .head = head };
+    const had = mlx.errorPending();
+    warmRowsTwin(m, ly, hl) catch |e| {
+        mlx.dropLatchedErrorUnless(had);
+        m.rows_twin.?.k.deinit();
+        m.rows_twin = null;
+        log.info("deepseek_v41: the rows twin does not launch on this GPU ({s}); a wide stretch runs its projections in 16-row calls\n", .{@errorName(e)});
+        return;
+    };
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each\n", .{ region_rows, if (head) " and the head" else "" });
+}
+
+/// One evaluated launch of each twin kernel on zeros of `region_rows + 1` rows against layer `ly`'s weights and the
+/// head's.
+fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const rows = ci(region_rows + 1);
+    var ev: [5]A = undefined;
+    var n: usize = 0;
+    for ([_]*const Lin{ &ly.q_kv.?, &ly.wq_b, &ly.wo_b }) |l| {
+        ev[n] = try rowsLinear(&sc, m, l, try sc.zeros(&.{ rows, ci(4 * dim(l.w, -1)) }, .bfloat16)) orelse return error.Dsv41RowsTwin;
+        n += 1;
+    }
+    const heads = try sc.zeros(&.{ rows, ci(dim(ly.wo_a.w, 0)), ci(4 * dim(ly.wo_a.w, -1)) }, .bfloat16);
+    ev[n] = try attnOutTwin(&sc, m, ly, heads) orelse return error.Dsv41RowsTwin;
+    n += 1;
+    if (m.rows_twin.?.head) if (hl) |l| {
+        ev[n] = try rowsLinear(&sc, m, l, try sc.zeros(&.{ rows, ci(32 * dim(l.w, -1) / l.qp.bits) }, .bfloat16)) orelse return error.Dsv41RowsTwin;
+        n += 1;
+    };
+    try evalAll(ev[0..n]);
+}
+
+/// `l` over a batched stretch's rows on `Dsv41Model.rows_twin`, each row a 16-row call's words; null (nothing
+/// launched) where the twin does not read `l`.
+fn rowsLinear(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (l.ext != null or l.s.ctx == null) return null;
+    const y = switch (l.qp.mode) {
+        .mxfp8 => if (mxfp8Lin(l)) try t.k.fp8(sc.s, x, l.w, l.s) else null,
+        .affine => if (l.b.ctx != null) try t.k.affine(sc.s, x, l.w, l.s, l.b, l.qp.bits, l.qp.group_size) else null,
+        else => null,
+    };
+    return if (y) |v| try sc.keep(v) else null;
+}
+
+/// `qkvRows` past `region_rows` on the rows twin: q_kv and wq_b over every row in one launch each; null (nothing
+/// launched) where it is off.
+fn qkvRowsTwin(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?Proj {
+    const f = &(ly.q_kv orelse return null);
+    const lat = try latentOf(sc, m, ly, try rowsLinear(sc, m, f, x) orelse return null);
+    const q = try rowsLinear(sc, m, &ly.wq_b, lat.qr) orelse return error.Dsv41RowsTwin;
+    return .{ .q = try sc.reshape(q, &.{ ci(dim(x, 0)), -1, ci(m.cfg.head_dim) }), .kv = lat.kv, .qr = lat.qr };
+}
+
+/// `attnOutRoped` past `region_rows` on the rows twin: wo_a's groups read straight from the heads `r` `[L, H, hd]` into
+/// the joined rows `[L, og * ol]`, then wo_b; null (nothing launched) where it is off.
+fn attnOutTwin(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, r: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (!mxfp8Lin(&ly.wo_a) or m.act != .bfloat16) return null;
+    const a = try t.k.grouped(sc.s, try sc.reshape(r, &.{ ci(dim(r, 0)), -1 }), ly.wo_a.w, ly.wo_a.s) orelse return null;
+    return try rowsLinear(sc, m, &ly.wo_b, try sc.keep(a)) orelse error.Dsv41RowsTwin;
+}
+
 /// Whether `batchedLayer` runs `rows` rows as one stretch (shared projections and FFN, attention per state): compiled
-/// up to `region_rows`; past it `q_rows` and `attn_out` run compiled `rowSlices` and the rest eager.
+/// up to `region_rows`; past it `q_rows` and `attn_out` run on the rows twin or in compiled `rowSlices`.
 fn stretchAt(m: *const Dsv41Model, rows: usize) bool {
     return rows <= batch_rows and m.regions.len > 0 and m.trace == null;
 }
@@ -9677,10 +9789,27 @@ fn freeRegions(m: *Dsv41Model) void {
 }
 
 pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !void {
-    // Past `region_rows` the projections of these two leave MLX's few-row kernels (`rowSlices`): each slice runs as a
-    // call of its own, so every row keeps a 16-row call's words.
-    if ((kind == .q_rows or kind == .attn_out) and dim(args[0], 0) > region_rows) return runSlices(sc, m, li, kind, args, out);
+    // Past `region_rows` the projections of these two leave MLX's few-row kernels (`rowSlices`): they run on their
+    // twin, or each slice as a call of its own, so every row keeps a 16-row call's words.
+    if ((kind == .q_rows or kind == .attn_out) and dim(args[0], 0) > region_rows) {
+        if (try runTwin(sc, m, li, kind, args, out)) return;
+        return runSlices(sc, m, li, kind, args, out);
+    }
     return runWhole(sc, m, li, kind, args, out);
+}
+
+/// `runRegion`'s q_rows or attn_out over every row on `Dsv41Model.rows_twin`; false (nothing launched) where it is off.
+fn runTwin(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !bool {
+    const ly = &m.layers[li];
+    switch (kind) {
+        .q_rows => {
+            const pj = try qkvRowsTwin(sc, m, ly, args[0]) orelse return false;
+            out[0..3].* = .{ pj.q, pj.kv, pj.qr };
+        },
+        .attn_out => out[0] = try attnOutTwin(sc, m, ly, args[0]) orelse return false,
+        else => @compileError("runTwin: q_rows and attn_out"),
+    }
+    return true;
 }
 
 /// `runRegion` over `rowSlices` of every input's rows, the outputs joined along the rows.
@@ -16319,7 +16448,17 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 for (base, args_b[0..base.len]) |inp, *o| o.* = try sc.slice(inp, 0, bi * 16, bi * 16 + 16);
                 try compiledRegion(&sc, m, li, region, args_b[0..base.len], blk);
             }
-            for (path_widths) |width| {
+            // q_rows and attn_out on the rows twin where this GPU builds it, then in `rowSlices`.
+            const sliced = kind == .q_rows or kind == .attn_out;
+            const built = m.rows_twin;
+            const arms = [_]bool{ true, false };
+            for (arms[0..if (sliced) 2 else 1]) |twin_arm| for (path_widths) |width| {
+                if (sliced and twin_arm and built == null) {
+                    if (width == path_widths[0]) std.debug.print("[region-rows] layer={d} region={s}: no rows twin on this GPU\n", .{ li, @tagName(kind) });
+                    continue;
+                }
+                m.rows_twin = if (twin_arm) built else null;
+                defer m.rows_twin = built;
                 var args: [5]A = undefined;
                 for (base, args[0..base.len]) |inp, *o| o.* = try sc.slice(inp, 0, 0, width);
                 var got: [outs.len]A = undefined;
@@ -16344,9 +16483,9 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                     }
                 }
                 if (!same) path_differ += 1;
-                const calls = if (kind == .q_rows or kind == .attn_out) rowSlices(width) else 1;
-                std.debug.print("[region-rows] layer={d} region={s} path width={d} calls={d}:{s}\n", .{ li, @tagName(kind), width, calls, w.buffered() });
-            }
+                const path = if (!sliced) "whole" else if (twin_arm) "twin" else "slices";
+                std.debug.print("[region-rows] layer={d} region={s} path={s} width={d}:{s}\n", .{ li, @tagName(kind), path, width, w.buffered() });
+            };
         }
     }
     std.debug.print("[region-rows] verdict: {d} of {d} calls past 16 rows give the 16 rows other bits ({s})\n", .{ differ, cells, if (differ == 0) "compiled buckets keep a row's words" else "buckets change words where listed" });
@@ -16375,6 +16514,7 @@ fn rankHeadForTest(sc: *Scope, m: *Dsv41Model, h: *A) !void {
     try mlx.check(mlx.mlx_random_normal(&nr, &[_]c_int{D}, 1, .bfloat16, 1, 0.1, key, sc.s));
     m.cfg = c;
     m.head_part = null;
+    m.rows_twin = null;
     m.head = .{ .w = q[0], .s = q[1], .b = q[2], .qp = .{ .bits = 8, .group_size = 64 } };
     m.norm = try sc.keep(nr);
     try evalAll(&.{ q[0], h.*, m.norm });
@@ -16390,8 +16530,17 @@ test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-r
     try rankHeadForTest(&sc, &m, &h);
     var blocks: [4]A = undefined;
     for (&blocks, 0..) |*o, b| o.* = try headLogits(&sc, &m, try sc.slice(h, 0, b * 16, b * 16 + 16), false);
+    // The head on the rows twin where this GPU takes it, in `rowSlices`, and whole (today's call, printed only).
+    var twin: ?rtwin.Rows = if (device.naxAvailable()) try rtwin.Rows.build(.{}) else null;
+    defer if (twin) |*t| t.deinit();
+    const Arm = enum { twin, slices, whole };
     var differ: usize = 0;
-    for (path_widths) |width| for ([_]bool{ true, false }) |sliced| {
+    var calls: usize = 0;
+    for (path_widths) |width| for ([_]Arm{ .twin, .slices, .whole }) |arm| {
+        if (arm == .twin and twin == null) continue;
+        m.rows_twin = if (arm == .twin) .{ .k = twin.?, .head = true } else null;
+        defer m.rows_twin = null;
+        const sliced = arm != .whole;
         const got = try headLogits(&sc, &m, try sc.slice(h, 0, 0, width), sliced);
         var d: RowsDiff = .{ .words = 0, .rows = 0, .gap = 0 };
         var lo: usize = 0;
@@ -16400,32 +16549,33 @@ test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-r
             const e = try rowsDiff(&sc, try sc.slice(blocks[lo / 16], 0, 0, hi - lo), try sc.slice(got, 0, lo, hi));
             d = .{ .words = d.words + e.words, .rows = d.rows + e.rows, .gap = @max(d.gap, e.gap) };
         }
+        if (sliced) calls += 1;
         if (sliced and d.words > 0) differ += 1;
-        std.debug.print("[region-rows] head [{d}, {d}] 8-bit width={d} {s}: {d} words, {d}/{d} rows differ, gap={e:.2}\n", .{ dim(m.head.w, 0), dim(h, 1), width, if (sliced) "in slices" else "whole", d.words, d.rows, width, d.gap });
+        std.debug.print("[region-rows] head [{d}, {d}] 8-bit path={s} width={d}: {d} words, {d}/{d} rows differ, gap={e:.2}\n", .{ dim(m.head.w, 0), dim(h, 1), @tagName(arm), width, d.words, d.rows, width, d.gap });
     };
-    std.debug.print("[region-rows] head verdict: {d} of {d} sliced calls give a row other logits than its 16-row call\n", .{ differ, path_widths.len });
+    std.debug.print("[region-rows] head verdict: {d} of {d} twin and sliced calls give a row other logits than its 16-row call\n", .{ differ, calls });
     try testing.expectEqual(@as(usize, 0), differ);
 }
 
 /// A chain of a batched layer's projections for `dkern.chainUs`: step i runs `q_rows` then `attn_out` on layer 20 + i % 2
-/// (two layers' weights, as a round reads every layer's once), in `rowSlices` or whole (today's eager stretch),
-/// each step fed by the last one's output.
+/// (two layers' weights, as a round reads every layer's once), whole (today's eager stretch) or as `runRegion` runs
+/// them (the model's rows twin, else `rowSlices`), each step fed by the last one's output.
 const ProjChain = struct {
     sc: *Scope,
     m: *const Dsv41Model,
     prev: A,
-    sliced: bool,
+    whole: bool,
 
     pub fn step(c: *ProjChain, i: usize) !A {
         const li = 20 + i % 2;
         var q: [3]A = undefined;
         var ao: [1]A = undefined;
-        if (c.sliced) {
-            try runRegion(c.sc, c.m, li, .q_rows, &.{c.prev}, &q);
-            try runRegion(c.sc, c.m, li, .attn_out, &.{q[0]}, &ao);
-        } else {
+        if (c.whole) {
             try runWhole(c.sc, c.m, li, .q_rows, &.{c.prev}, &q);
             try runWhole(c.sc, c.m, li, .attn_out, &.{q[0]}, &ao);
+        } else {
+            try runRegion(c.sc, c.m, li, .q_rows, &.{c.prev}, &q);
+            try runRegion(c.sc, c.m, li, .attn_out, &.{q[0]}, &ao);
         }
         c.prev = ao[0];
         return c.prev;
@@ -16464,7 +16614,7 @@ const HeadChain = struct {
     }
 };
 
-test "dsv41 region rows: ubench, a batched round's projections, router and head over 16 to 64 rows, in 16-row slices and whole (DSV41_DEC_UBENCH)" {
+test "dsv41 region rows: ubench, a batched round's projections, router and head over 16 to 64 rows, whole, in 16-row slices and on the rows twin (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -16477,26 +16627,53 @@ test "dsv41 region rows: ubench, a batched round's projections, router and head 
     var hh: A = undefined;
     try rankHeadForTest(&sc, &hm, &hh);
     const x = try sc.keep(try fx.normal(&.{ 64, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    // Arms: whole, slices, then the twin at each deal (`rtwin.tunes`) where this GPU takes it.
+    var deals: [rtwin.tunes.len]rtwin.Rows = undefined;
+    var made: usize = 0;
+    defer for (deals[0..made]) |*r| r.deinit();
+    if (device.naxAvailable()) for (rtwin.tunes) |t| {
+        deals[made] = try rtwin.Rows.build(t);
+        made += 1;
+    };
+    const built = m.rows_twin;
+    defer m.rows_twin = built;
     const steps = 20;
     const layers: f64 = 40;
     for ([_]usize{ 16, 32, 48, 64 }) |width| {
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
         const xw = try ssc.slice(x, 0, 0, width);
-        var us: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
-        var gate_us: [2]f64 = us;
-        var head_us: [2]f64 = us;
-        // The arms in turn, so a slow minute of the machine lands on both.
-        for (0..3) |_| for (0..2) |arm| {
-            var p: ProjChain = .{ .sc = &ssc, .m = m, .prev = xw, .sliced = arm == 1 };
+        var us: [2 + rtwin.tunes.len]f64 = @splat(std.math.inf(f64));
+        var head_us = us;
+        var gate_us: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
+        // The arms in turn, so a slow minute of the machine lands on each.
+        for (0..3) |_| for (0..2 + made) |arm| {
+            const twin: ?RowsTwin = if (arm >= 2) .{ .k = deals[arm - 2], .head = true } else null;
+            m.rows_twin = twin;
+            hm.rows_twin = twin;
+            var p: ProjChain = .{ .sc = &ssc, .m = m, .prev = xw, .whole = arm == 0 };
             us[arm] = @min(us[arm], try dkern.chainUs(&p, steps));
-            var g: GateChain = .{ .sc = &ssc, .m = m, .x = xw, .prev = none, .rows_kernel = arm == 1 };
-            gate_us[arm] = @min(gate_us[arm], try dkern.chainUs(&g, steps));
-            var hc: HeadChain = .{ .sc = &ssc, .m = &hm, .prev = try ssc.slice(hh, 0, 0, width), .sliced = arm == 1 };
+            var hc: HeadChain = .{ .sc = &ssc, .m = &hm, .prev = try ssc.slice(hh, 0, 0, width), .sliced = arm != 0 };
             head_us[arm] = @min(head_us[arm], try dkern.chainUs(&hc, 4));
+            if (arm < 2) {
+                var g: GateChain = .{ .sc = &ssc, .m = m, .x = xw, .prev = none, .rows_kernel = arm == 1 };
+                gate_us[arm] = @min(gate_us[arm], try dkern.chainUs(&g, steps));
+            }
         };
-        const round_ms = (layers * (us[1] - us[0] + gate_us[1] - gate_us[0]) + head_us[1] - head_us[0]) / 1e3;
-        std.debug.print("[region-ubench] width={d} calls={d}: q_rows+attn_out {d:.1} us a layer whole, {d:.1} in slices; router {d:.1} / {d:.1}; head {d:.1} / {d:.1}; slices cost {d:.2} ms a 40-layer round\n", .{ width, rowSlices(width), us[0], us[1], gate_us[0], gate_us[1], head_us[0], head_us[1], round_ms });
+        var line: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        for (0..2 + made) |arm| {
+            // What the arm adds to a 40-layer round over the whole call: projections and router a layer, the head once.
+            const gate = if (arm == 0) 0 else gate_us[1] - gate_us[0];
+            const round_ms = (layers * (us[arm] - us[0] + gate) + head_us[arm] - head_us[0]) / 1e3;
+            if (arm < 2) {
+                try w.print(" | {s}: {d:.1} us, head {d:.1}, {d:.2} ms a round", .{ if (arm == 0) "whole" else "slices", us[arm], head_us[arm], round_ms });
+            } else {
+                const t = rtwin.tunes[arm - 2];
+                try w.print(" | twin t{d} nv{d} rb{d}: {d:.1} us, head {d:.1}, {d:.2} ms a round", .{ t.tiles, t.nv, t.rb, us[arm], head_us[arm], round_ms });
+            }
+        }
+        std.debug.print("[region-ubench] width={d}: q_rows+attn_out a layer{s} | router {d:.1} whole, {d:.1} rows kernel\n", .{ width, w.buffered(), gate_us[0], gate_us[1] });
     }
 }
 

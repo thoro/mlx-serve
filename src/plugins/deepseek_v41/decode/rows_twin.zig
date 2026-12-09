@@ -1,0 +1,465 @@
+//! A batched stretch's projections past 16 rows in one launch each: the twin of the kernels MLX runs a call of 16 rows
+//! or fewer on (`dsv41.rowSlices`), each row's words that call's, each weight tile read once a threadgroup.
+//!
+//! A call of 6 to 16 bf16 rows on a NAX GPU runs an mxfp8 linear (q_kv, wq_b, wo_b) on `fp_qmv_nax` and an affine one
+//! (the 8-bit head) on `affine_qmv_nax`, one 16-row MMA tile a threadgroup (quantized.cpp `dispatch_qmm_t`,
+//! `use_qmv_mma`), and a grouped mxfp8 linear (wo_a, `[groups, rows, in]`) on batched `fp_qmv_wide` while the rows stay
+//! under `qmvBatchLimit`. kernels/rows_twin_nax.metal and rows_twin_affine.metal run the NAX kernels' fragment
+//! statements on `Tune.tiles` 16-row tiles a threadgroup from one read of each weight tile; rows_twin_wide.metal runs
+//! `fp_qmv_wide`'s on `Tune.nv` vectors. `fp8Serves`, `affineServes` and `wideServes` name where a 16-row call takes those kernels; elsewhere the
+//! caller keeps its slices. Every input holds thousands of elements, so MLX binds each `device` (it binds one of fewer
+//! than 8 in `constant`). MLX only (no import of the model), so its MLX-free tests run in `zig build test`.
+
+const std = @import("std");
+const kernelSource = @import("../../../mlx/kernels.zig").source;
+const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
+const steel = @import("mlx_steel_sources");
+const ggemm = @import("../prompt/gate_gemm.zig");
+const qtwin = @import("qmv_twin.zig");
+
+const A = mlx.mlx_array;
+
+/// A launch's free axes. No word depends on them: a 16-row tile runs the kernel's statements whichever threadgroup runs
+/// it, and a vector whatever vectors share its threadgroup.
+pub const Tune = struct {
+    /// 16-row tiles a NAX threadgroup: 4 reads each weight tile once for 64 rows.
+    tiles: u32 = 4,
+    /// Vectors a grouped threadgroup, and its blocks of 4 output rows.
+    nv: u32 = 16,
+    rb: u32 = 1,
+};
+
+pub fn valid(t: Tune) bool {
+    return (t.tiles == 1 or t.tiles == 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2);
+}
+
+/// The deals the twin's tests and bench run: the default first.
+pub const tunes = [_]Tune{
+    .{},
+    .{ .tiles = 2 },
+    .{ .tiles = 1 },
+    .{ .nv = 64 },
+    .{ .nv = 16, .rb = 2 },
+    .{ .nv = 32, .rb = 2 },
+};
+
+/// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
+/// `k`-in, `n`-out quantized matmul leaves the vector kernels.
+pub fn qmvBatchLimit(arch: []const u8, k: usize, n: usize) usize {
+    const gen = device.naxArchGeneration(arch).gen;
+    const size: u8 = if (arch.len > 0) arch[arch.len - 1] else 0;
+    const small = k <= 2048 and n <= 2048;
+    const mid = k <= 4096 and n <= 4096;
+    if (gen >= 17 and size != 'd') return if (small) 33 else if (mid) 25 else 13;
+    if (gen >= 15 and size != 'd') return if (small) 13 else if (mid) 15 else 13;
+    if (gen >= 13 and size != 'd') return if (small) 14 else if (mid) 10 else if (gen == 13 and size == 's') 7 else 6;
+    if (size == 'd') return if (small) 32 else if (mid) 18 else 12;
+    return if (small) 18 else if (mid) 12 else 10;
+}
+
+/// Whether MLX runs 6 to 16 bf16 rows of an mxfp8 linear (`k` in, `n` out) on `fp_qmv_nax` (`use_qmv_mma`).
+pub fn fp8Serves(nax: bool, k: usize, n: usize) bool {
+    return nax and n >= 1024 and k >= 1024 and n % 32 == 0 and k % 128 == 0;
+}
+
+/// Whether MLX runs them of an affine linear (`bits`, groups of `gs`) on `affine_qmv_nax`; the twin reads groups of 32
+/// to 128.
+pub fn affineServes(nax: bool, k: usize, n: usize, bits: u32, gs: u32) bool {
+    return nax and bits >= 3 and bits <= 8 and bits != 7 and (gs == 32 or gs == 64 or gs == 128) and n >= 512 and k >= 1024 and n % 32 == 0 and k % 128 == 0;
+}
+
+/// Whether MLX runs 2 to 16 rows of a grouped mxfp8 linear (`[groups, rows, k]` against `[groups, n, k]`) on batched
+/// `fp_qmv_wide`: under the batch limit, past `qmv_quad`'s widths.
+pub fn wideServes(arch: []const u8, k: usize, n: usize) bool {
+    return 16 < qmvBatchLimit(arch, k, n) and k != 64 and k != 128 and k % 32 == 0 and n > 0;
+}
+
+/// The NAX kernels' header: MLX's steel NAX headers, the fp8 readers, the tile epilogue, then the kernel attribute
+/// that makes the compiler fit 256 threads (the body's last line undefines it, so MLX's instantiation keeps a plain
+/// `[[kernel]]`).
+pub const nax_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(256)\n");
+pub const fp8_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_nax.metal") ++ "\n#undef kernel\n");
+pub const affine_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_affine.metal") ++ "\n#undef kernel\n");
+pub const wide_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(64)\n");
+pub const wide_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide.metal") ++ "\n#undef kernel\n");
+
+pub const fp8_ins = [_][*:0]const u8{ "w", "scales", "x" };
+pub const affine_ins = [_][*:0]const u8{ "w", "scales", "biases", "x" };
+pub const wide_ins = fp8_ins;
+
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
+
+fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, source.ptr, header.ptr, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    return k;
+}
+
+/// Whether `a` is a loaded row-major array of `dims` dims in `dt` (a view of one would be copied whole at every call).
+fn rowMajor(a: A, dims: usize, dt: mlx.mlx_dtype) bool {
+    const sh = mlx.getShape(a);
+    if (sh.len != dims or mlx.mlx_array_dtype(a) != dt or mlx.mlx_array_size(a) < 8) return false;
+    const st = mlx.arrayStridesIfAvailable(a) orelse return false;
+    var want: usize = 1;
+    var i = dims;
+    while (i > 0) {
+        i -= 1;
+        if (st[i] != want) return false;
+        want *= @intCast(sh[i]);
+    }
+    return true;
+}
+
+/// A launch's grid and threadgroup, as `Rows` makes them (the contract declares the same).
+pub const Geometry = struct {
+    grid: [3]c_int,
+    tg: [3]c_int,
+};
+
+/// The NAX twins' geometry for `m` rows and `n` outputs: a threadgroup of 8 simdgroups a 32-column tile and `tiles`
+/// 16-row tiles.
+pub fn naxGeometry(t: Tune, m: usize, n: usize) Geometry {
+    const groups = (m + 16 * t.tiles - 1) / (16 * t.tiles);
+    return .{ .grid = .{ ci(32 * (n / 32)), ci(8 * groups), 1 }, .tg = .{ 32, 8, 1 } };
+}
+
+/// The grouped twin's geometry for `m` rows, `groups` groups of `n` outputs: `nv` vectors and `4 rb` rows a threadgroup.
+pub fn wideGeometry(t: Tune, m: usize, n: usize, groups: usize) Geometry {
+    return .{ .grid = .{ ci(32 * ((m + t.nv - 1) / t.nv)), ci(2 * ((n + 4 * t.rb - 1) / (4 * t.rb))), ci(groups) }, .tg = .{ 32, 2, 1 } };
+}
+
+pub const Rows = struct {
+    tune: Tune,
+    fp8_k: mlx.mlx_fast_metal_kernel,
+    affine_k: mlx.mlx_fast_metal_kernel,
+    wide_k: mlx.mlx_fast_metal_kernel,
+
+    pub fn build(tune: Tune) !Rows {
+        if (!valid(tune)) return error.RowsTwinTune;
+        const f = try buildKernel("dsv41_rows_fp8", &fp8_ins, fp8_source, nax_header);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(f);
+        const a = try buildKernel("dsv41_rows_affine", &affine_ins, affine_source, nax_header);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(a);
+        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
+    }
+
+    pub fn deinit(r: *Rows) void {
+        _ = mlx.mlx_fast_metal_kernel_free(r.fp8_k);
+        _ = mlx.mlx_fast_metal_kernel_free(r.affine_k);
+        _ = mlx.mlx_fast_metal_kernel_free(r.wide_k);
+    }
+
+    fn launch(k: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream, g: Geometry, out: [2]c_int, ins: []const A, ints: []const struct { [*:0]const u8, c_int }) !A {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.grid[0], g.grid[1], g.grid[2]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, g.tg[0], g.tg[1], g.tg[2]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+        for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], t[1]));
+        const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, s));
+        var y = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_vector_array_get(&y, ov, 0)) catch |e| {
+            _ = mlx.mlx_array_free(y);
+            return e;
+        };
+        return y;
+    }
+
+    /// x `[M, K]` bf16 times an mxfp8 weight (w uint32 `[N, K / 4]`, scales uint8 `[N, K / 32]`): y `[M, N]` bf16, each
+    /// row `fp_qmv_nax`'s words on its 16-row tile, a new array the caller owns. Null (nothing launched) outside the
+    /// shapes, layouts and dtypes the kernel reads.
+    pub fn fp8(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
+        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 2, .uint32) or !rowMajor(scales, 2, .uint8)) return null;
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        const ss = mlx.getShape(scales);
+        const m: usize = @intCast(xs[0]);
+        const k: usize = @intCast(xs[1]);
+        const n: usize = @intCast(ws[0]);
+        if (k % 128 != 0 or n % 32 != 0 or ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return null;
+        return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tiles) }});
+    }
+
+    /// x `[M, K]` bf16 times an affine weight of `bits` over groups of `gs` (w uint32 `[N, K bits / 32]`, scales and
+    /// biases bf16 `[N, K / gs]`): each row `affine_qmv_nax`'s words on its 16-row tile.
+    pub fn affine(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A, biases: A, bits: u32, gs: u32) !?A {
+        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 2, .uint32) or !rowMajor(scales, 2, .bfloat16) or !rowMajor(biases, 2, .bfloat16)) return null;
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        const k: usize = @intCast(xs[1]);
+        const n: usize = @intCast(ws[0]);
+        if (bits < 3 or bits > 8 or bits == 7 or (gs != 32 and gs != 64 and gs != 128) or k % 128 != 0 or n % 32 != 0) return null;
+        if (@as(usize, @intCast(ws[1])) * 32 != k * bits or !std.mem.eql(c_int, mlx.getShape(scales), &.{ ws[0], ci(k / gs) }) or !std.mem.eql(c_int, mlx.getShape(biases), &.{ ws[0], ci(k / gs) })) return null;
+        const m: usize = @intCast(xs[0]);
+        return try launch(r.affine_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) }, .{ "TILES", ci(r.tune.tiles) } });
+    }
+
+    /// x `[M, B K]` bf16 (row v's group b at v B K + b K) times a grouped mxfp8 weight (w uint32 `[B, N, K / 4]`, scales
+    /// uint8 `[B, N, K / 32]`): y `[M, B N]` bf16, the groups' outputs joined along each row, each word batched
+    /// `fp_qmv_wide`'s.
+    pub fn grouped(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
+        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 3, .uint32) or !rowMajor(scales, 3, .uint8)) return null;
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        const ss = mlx.getShape(scales);
+        const b: usize = @intCast(ws[0]);
+        const n: usize = @intCast(ws[1]);
+        const k: usize = @as(usize, @intCast(ws[2])) * 4;
+        if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return null;
+        const m: usize = @intCast(xs[0]);
+        return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
+    }
+};
+
+test "rows twin: MLX's batch limit on the pair's M5 Ultra and its neighbours" {
+    const t = std.testing;
+    // M5 Ultra: wo_a (4096 in, 1024 out) stays on the vector kernels to 17 rows; the projections past 4096 leave at 12.
+    try t.expectEqual(@as(usize, 18), qmvBatchLimit("applegpu_g17d", 4096, 1024));
+    try t.expectEqual(@as(usize, 12), qmvBatchLimit("applegpu_g17d", 5120, 1792));
+    try t.expectEqual(@as(usize, 25), qmvBatchLimit("applegpu_g17s", 4096, 1024));
+    try t.expectEqual(@as(usize, 15), qmvBatchLimit("applegpu_g16s", 4096, 1024));
+    try t.expectEqual(@as(usize, 10), qmvBatchLimit("applegpu_g14s", 4096, 1024));
+    try t.expectEqual(@as(usize, 7), qmvBatchLimit("applegpu_g13s", 5120, 5120));
+    try t.expectEqual(@as(usize, 6), qmvBatchLimit("applegpu_g13g", 5120, 5120));
+    try t.expect(wideServes("applegpu_g17d", 4096, 1024));
+    try t.expect(wideServes("applegpu_g17s", 4096, 1024));
+    // An M4 Max runs 16 rows of wo_a on qmm: no twin there.
+    try t.expect(!wideServes("applegpu_g16s", 4096, 1024));
+}
+
+test "rows twin: the release's projections are the kernels' shapes, and a deal's grid holds every row and column" {
+    const t = std.testing;
+    // One rank of the pair: q_kv 5120 -> 1792, wq_b 1280 -> 16384, wo_b 4096 -> 5120, the head 5120 -> 64640 at 8 bits.
+    try t.expect(fp8Serves(true, 5120, 1792) and fp8Serves(true, 1280, 16384) and fp8Serves(true, 4096, 5120));
+    try t.expect(affineServes(true, 5120, 64640, 8, 64));
+    try t.expect(!fp8Serves(false, 5120, 1792) and !fp8Serves(true, 5120, 512) and !affineServes(true, 5120, 64640, 7, 64));
+    for (tunes) |tune| {
+        try t.expect(valid(tune));
+        for ([_]usize{ 16, 17, 24, 32, 48, 64 }) |m| {
+            const g = naxGeometry(tune, m, 1792);
+            try t.expectEqual(@as(c_int, 32 * 56), g.grid[0]);
+            const groups: usize = @intCast(@divExact(g.grid[1], 8));
+            try t.expect(groups * 16 * tune.tiles >= m and (groups - 1) * 16 * tune.tiles < m);
+            const wg = wideGeometry(tune, m, 1024, 4);
+            const vecs: usize = @intCast(@divExact(wg.grid[0], 32));
+            const blocks: usize = @intCast(@divExact(wg.grid[1], 2));
+            try t.expect(vecs * tune.nv >= m and (vecs - 1) * tune.nv < m);
+            try t.expect(blocks * 4 * tune.rb >= 1024 and wg.grid[2] == 4);
+        }
+    }
+    try t.expect(!valid(.{ .tiles = 3 }) and !valid(.{ .nv = 12 }) and !valid(.{ .rb = 4 }));
+}
+
+/// The arrays a test makes, freed together.
+const Bag = struct {
+    items: std.ArrayList(A) = .empty,
+
+    fn add(b: *Bag, a: A) !A {
+        try b.items.append(std.testing.allocator, a);
+        return a;
+    }
+
+    fn deinit(b: *Bag) void {
+        for (b.items.items) |a| _ = mlx.mlx_array_free(a);
+        b.items.deinit(std.testing.allocator);
+    }
+
+    fn normal(b: *Bag, shape: []const c_int, std_: f32, seed: u64) !A {
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        try mlx.check(mlx.mlx_random_key(&k, seed));
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&o, shape.ptr, shape.len, .bfloat16, 0, std_, k, mlx.gpuStream()));
+        return b.add(o);
+    }
+
+    /// `w` quantized: codes, scales and (affine) biases; none where the mode has no biases.
+    fn quantize(b: *Bag, w: A, gs: c_int, bits: c_int, mode: [*:0]const u8) ![3]A {
+        var qv = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(qv);
+        try mlx.check(mlx.mlx_quantize(&qv, w, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(bits), mode, .{ .ctx = null }, mlx.gpuStream()));
+        var out: [3]A = .{ .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
+        for (out[0..mlx.mlx_vector_array_size(qv)], 0..) |*a, i| {
+            a.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(a, qv, i));
+            _ = try b.add(a.*);
+        }
+        return out;
+    }
+
+    fn rows(b: *Bag, x: A, lo: usize, hi: usize) !A {
+        const sh = mlx.getShape(x);
+        var start: [3]c_int = @splat(0);
+        var stop: [3]c_int = undefined;
+        @memcpy(stop[0..sh.len], sh);
+        start[0] = ci(lo);
+        stop[0] = ci(hi);
+        const st: [3]c_int = @splat(1);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&o, x, &start, sh.len, &stop, sh.len, &st, sh.len, mlx.gpuStream()));
+        return b.add(o);
+    }
+
+    fn op(b: *Bag, comptime f: anytype, args: anytype) !A {
+        var o = mlx.mlx_array_new();
+        try mlx.check(@call(.auto, f, .{&o} ++ args ++ .{mlx.gpuStream()}));
+        return b.add(o);
+    }
+
+    /// `x`'s values widened to f32 on the host (bf16 widens exactly), caller frees.
+    fn host(b: *Bag, x: A) ![]f32 {
+        const f = try b.op(mlx.mlx_astype, .{ x, mlx.mlx_dtype.float32 });
+        try mlx.check(mlx.mlx_array_eval(f));
+        const n = mlx.mlx_array_size(f);
+        return std.testing.allocator.dupe(f32, (mlx.mlx_array_data_float32(f) orelse return error.NoData)[0..n]);
+    }
+};
+
+/// The projections a test runs: an mxfp8 linear `[n, k]`, an affine 8-bit one at groups of 64, or wo_a's `groups`
+/// mxfp8 groups `[n, k]` each.
+const Case = struct {
+    kind: enum { fp8, affine, grouped },
+    k: usize,
+    n: usize,
+    groups: usize = 1,
+
+    /// MLX's call over 16 rows of `x16` (the rows today's 16-row call reads): `[16, out]`.
+    fn mlxCall(c: Case, b: *Bag, x16: A, q: [3]A) !A {
+        const some = mlx.mlx_optional_int.some;
+        return switch (c.kind) {
+            .fp8 => b.op(mlx.mlx_quantized_matmul, .{ x16, q[0], q[1], q[2], true, some(32), some(8), "mxfp8" }),
+            .affine => b.op(mlx.mlx_quantized_matmul, .{ x16, q[0], q[1], q[2], true, some(64), some(8), "affine" }),
+            .grouped => blk: {
+                // attnOutGrouped and regroupRows: `[groups, rows, k]` against `[groups, n, k]`, then each row's groups joined.
+                const r: c_int = @intCast(mlx.getShape(x16)[0]);
+                const g = ci(c.groups);
+                const ob = try b.op(mlx.mlx_transpose_axes, .{ try b.op(mlx.mlx_reshape, .{ x16, &[_]c_int{ r, g, ci(c.k) }, @as(usize, 3) }), &[_]c_int{ 1, 0, 2 }, @as(usize, 3) });
+                const y = try b.op(mlx.mlx_quantized_matmul, .{ ob, q[0], q[1], q[2], true, some(32), some(8), "mxfp8" });
+                const t = try b.op(mlx.mlx_transpose_axes, .{ y, &[_]c_int{ 1, 0, 2 }, @as(usize, 3) });
+                break :blk b.op(mlx.mlx_reshape, .{ t, &[_]c_int{ r, -1 }, @as(usize, 2) });
+            },
+        };
+    }
+
+    fn twin(c: Case, r: *const Rows, b: *Bag, x: A, q: [3]A) !A {
+        const y = switch (c.kind) {
+            .fp8 => try r.fp8(mlx.gpuStream(), x, q[0], q[1]),
+            .affine => try r.affine(mlx.gpuStream(), x, q[0], q[1], q[2], 8, 64),
+            .grouped => try r.grouped(mlx.gpuStream(), x, q[0], q[1]),
+        } orelse return error.RowsTwinDeclined;
+        return b.add(y);
+    }
+
+    /// Random weights and their codes: `[groups, n, k / 4]` codes for the grouped case.
+    fn weights(c: Case, b: *Bag, seed: u64) ![3]A {
+        const w = try b.normal(&.{ ci(c.groups * c.n), ci(c.k) }, 1 / @sqrt(@as(f32, @floatFromInt(c.k))), seed);
+        var q = switch (c.kind) {
+            .fp8, .grouped => try b.quantize(w, 32, 8, "mxfp8"),
+            .affine => try b.quantize(w, 64, 8, "affine"),
+        };
+        if (c.kind == .grouped) for (q[0..2]) |*a| {
+            a.* = try b.op(mlx.mlx_reshape, .{ a.*, &[_]c_int{ ci(c.groups), ci(c.n), @intCast(mlx.getShape(a.*)[1]) }, @as(usize, 3) });
+            a.* = try b.op(mlx.mlx_contiguous, .{ a.*, false });
+        };
+        return q;
+    }
+};
+
+/// One rank of the pair's projections (wq_b and wo_b at the release's widths, q_kv's 1792 outputs), a head's 8-bit
+/// rows (8192 of its 64640), and wo_a's four groups.
+const cases = [_]Case{
+    .{ .kind = .fp8, .k = 5120, .n = 1792 },
+    .{ .kind = .fp8, .k = 1280, .n = 16384 },
+    .{ .kind = .fp8, .k = 4096, .n = 5120 },
+    .{ .kind = .affine, .k = 5120, .n = 8192 },
+    .{ .kind = .grouped, .k = 4096, .n = 1024, .groups = 4 },
+};
+
+/// Rows of `got` (`[rows, n]`) whose words differ from the 16-row call over their block of 16 (`blocks[r / 16]`).
+fn rowsOff(b: *Bag, blocks: []const A, got: A, n: usize) !usize {
+    const g = try b.host(got);
+    defer std.testing.allocator.free(g);
+    const rows = g.len / n;
+    var off: usize = 0;
+    var lo: usize = 0;
+    while (lo < rows) : (lo += 16) {
+        const w = try b.host(blocks[lo / 16]);
+        defer std.testing.allocator.free(w);
+        for (lo..@min(lo + 16, rows)) |r| {
+            const want = w[(r - lo) * n ..][0..n];
+            for (want, g[r * n ..][0..n]) |a, v| {
+                if (!std.math.isFinite(a)) return error.NonFinite;
+                if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(v))) {
+                    off += 1;
+                    break;
+                }
+            }
+        }
+    }
+    return off;
+}
+
+test "dsv41 rows twin: each row of a call of 16 to 64 rows has its 16-row quantized matmul's words, every deal" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // The kernels copy the ones MLX runs 16 rows on with the matrix units.
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    var rows_k: [tunes.len]Rows = undefined;
+    var made: usize = 0;
+    defer for (rows_k[0..made]) |*r| r.deinit();
+    for (tunes) |t| {
+        rows_k[made] = try Rows.build(t);
+        made += 1;
+    }
+    var bad: usize = 0;
+    for (cases, 0..) |c, ci_| {
+        var b: Bag = .{};
+        defer b.deinit();
+        const q = try c.weights(&b, 100 + ci_);
+        const x = try b.normal(&.{ 64, ci(c.groups * c.k) }, 1, 200 + ci_);
+        var blocks: [4]A = undefined;
+        for (&blocks, 0..) |*o, bi| o.* = try c.mlxCall(&b, try b.rows(x, 16 * bi, 16 * bi + 16), q);
+        for (rows_k[0..made]) |*r| for ([_]usize{ 16, 24, 32, 48, 64 }) |width| {
+            const off = try rowsOff(&b, &blocks, try c.twin(r, &b, try b.rows(x, 0, width), q), c.groups * c.n);
+            if (off > 0) std.debug.print("[rows-twin] {s} k={d} n={d} groups={d} deal tiles={d} nv={d} rb={d} width={d}: {d} rows differ\n", .{ @tagName(c.kind), c.k, c.n, c.groups, r.tune.tiles, r.tune.nv, r.tune.rb, width, off });
+            bad += off;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "dsv41 rows twin: the row bar catches a moved row, and MLX's own 32-row call (control)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    var r = try Rows.build(.{});
+    defer r.deinit();
+    for (cases, 0..) |c, ci_| {
+        var b: Bag = .{};
+        defer b.deinit();
+        const q = try c.weights(&b, 300 + ci_);
+        const x = try b.normal(&.{ 32, ci(c.groups * c.k) }, 1, 400 + ci_);
+        const blocks = [_]A{ try c.mlxCall(&b, try b.rows(x, 0, 16), q), try c.mlxCall(&b, try b.rows(x, 16, 32), q) };
+        // Row 21 takes row 22's input: the bar flags row 21 and no other.
+        const parts = [_]A{ try b.rows(x, 0, 21), try b.rows(x, 22, 23), try b.rows(x, 22, 32) };
+        const pv = mlx.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = mlx.mlx_vector_array_free(pv);
+        const moved = try b.op(mlx.mlx_concatenate_axis, .{ pv, @as(c_int, 0) });
+        try std.testing.expectEqual(@as(usize, 1), try rowsOff(&b, &blocks, try c.twin(&r, &b, moved, q), c.groups * c.n));
+        // MLX's call over all 32 rows takes another kernel: its rows land elsewhere.
+        const whole = try rowsOff(&b, &blocks, try c.mlxCall(&b, x, q), c.groups * c.n);
+        std.debug.print("[rows-twin] control {s} n={d}: MLX's 32-row call gives {d} of 32 rows other words\n", .{ @tagName(c.kind), c.n, whole });
+        if (c.kind != .affine) try std.testing.expect(whole > 0);
+    }
+}

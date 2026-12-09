@@ -60,7 +60,7 @@ fn kept(line: []const u8) bool {
 
 /// turboexl3's steel.zig `inlined`: `texts` in order, one line at a time, without the include guards and MLX's own
 /// includes.
-fn inlined(comptime texts: []const []const u8) []const u8 {
+pub fn inlined(comptime texts: []const []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(20_000_000);
         var n: usize = 0;
@@ -86,7 +86,7 @@ fn inlined(comptime texts: []const []const u8) []const u8 {
     }
 }
 
-fn sentinel(comptime s: []const u8) [:0]const u8 {
+pub fn sentinel(comptime s: []const u8) [:0]const u8 {
     comptime {
         var buf: [s.len:0]u8 = undefined;
         @memcpy(buf[0..s.len], s);
