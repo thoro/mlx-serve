@@ -9468,12 +9468,25 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         var ev: std.ArrayList(A) = .empty;
         defer ev.deinit(gpa);
         try appendLayerState(gpa, &ev, &st.layers[li]);
-        // A replaying chunk's host builds the replay while the GPU runs this layer.
-        if (last) {
-            for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
-            if (sp.replay != null) try asyncEvalAll(ev.items) else try evalAll(ev.items);
-        } else try asyncEvalAll(ev.items);
+        if (last) for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
+        // The pass's last layer is committed, not waited for, as every other: the host builds what follows (the replay,
+        // CED's pooling, the next pass up to its first commit) while the GPU runs it, and MLX orders every reader of
+        // its arrays behind it.
+        const ends_pass = last and sp.replay == null;
+        if (ends_pass and test_pass_waits) try evalAll(ev.items) else try asyncEvalAll(ev.items);
+        if (ends_pass and !test_pass_waits) notePassCommitted(m);
     }
+}
+
+/// Tests: a prompt pass's last layer waited for where no replay follows it (`runHalfLayers`), as before passes ended
+/// committed.
+pub var test_pass_waits = false;
+/// Prompt passes that ended committed (`runHalfLayers`); the first is logged, the engagement line.
+pub var passes_committed: usize = 0;
+
+fn notePassCommitted(m: *const Dsv41Model) void {
+    if (passes_committed == 0) log.info("[dsv41] prompt passes end committed: the next pass is built under the last layer (rank {d})\n", .{if (m.tp) |t| t.rank else 0});
+    passes_committed += 1;
 }
 
 const WideInput = struct { x: A, pa: Normed, src: SeqAttnIn };
