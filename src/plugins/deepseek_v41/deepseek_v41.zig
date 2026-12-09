@@ -518,6 +518,9 @@ pub const Dsv41Model = struct {
     vocab: usize,
     n_mtp: usize = 0,
     ds_block: usize = 0,
+    /// A group draft's block (`dspark-group-block`, rank 0's plan `TpPlan.group_block`; 0: `ds_block`): a measurement of
+    /// shorter group drafts. Draft-only: the verified words never read a draft's length.
+    ds_group_block: usize = 0,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -2548,6 +2551,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
+        if (opts.tensor.group_block != 0) {
+            m.ds_group_block = @min(opts.tensor.group_block, m.ds_block);
+            log.info("deepseek_v41: dspark-group-block: a group round drafts {d} of the block's {d} tokens (rank 0's plan)\n", .{ m.ds_group_block, m.ds_block });
+        }
     }
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     {
@@ -5905,11 +5912,14 @@ pub const TpPlan = struct {
     /// `Dsv41Model.tail_ride`.
     tail_ride: bool = false,
     seq_sum_run: usize = 0,
+    /// `Dsv41Model.ds_group_block` (`dspark-group-block`, 0: the model's block): a group draft's Markov steps, so its
+    /// gathers, are as many as its block, so every rank takes rank 0's.
+    group_block: u8 = 0,
 
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, _unused: u6 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u3 = 0, tail_ride: bool = false, _high: u5 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u3 = 0, tail_ride: bool = false, _high: u5 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
@@ -5928,6 +5938,7 @@ pub const TpPlan = struct {
             .tail_ride = pair,
             .seq_pack = pair,
             .seq_sum_run = if (pair) 2 else 0,
+            .group_block = @intCast(@min(env.int(.DSPARK_GROUP_BLOCK, u32, 0), std.math.maxInt(u3))),
         };
     }
 
@@ -5946,6 +5957,7 @@ pub const TpPlan = struct {
             .picks_hide = p.picks_hide,
             .tail_ride = p.tail_ride,
             .seq_sum_run = @intCast(@min(p.seq_sum_run, max_seq_sum_run)),
+            .group_block = @intCast(@min(p.group_block, std.math.maxInt(u3))),
         });
     }
 
@@ -5953,7 +5965,7 @@ pub const TpPlan = struct {
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
         if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run };
+        return .{ .sum = @enumFromInt(w.sum), .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
     }
 };
 
@@ -11999,6 +12011,10 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
+    // A group's block (`ds_group_block`): the drafts' length, a lone round's the model's.
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    if (states.len > 1 and m.ds_group_block != 0) m.ds_block = m.ds_group_block;
     if (m.draft_prof) |*p| p.begin(states.len, states.len * m.ds_block);
     defer if (m.draft_prof) |*p| {
         p.on = false;
@@ -12042,6 +12058,10 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     try followVerifyBatch(m, states[0..gens.len], p0s);
     for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
     const lone = gens.len == 1;
+    // rank 0's group block (`draftBatchedUnder`), from the plan.
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    if (!lone and m.ds_group_block != 0) m.ds_block = m.ds_group_block;
     if (lone) engramAhead(m, states[0], t1s) else engramAheadGroup(m, states[0..gens.len], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -12394,6 +12414,11 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 
 /// Keep the first `keep_n` positions of `st`'s open verify chunk (`extendBatched` with `verify`, or
 /// `dsparkBeginWith`): the rest rolls back and the kept positions' main rows go to the DSpark windows.
+/// The drafts a group round's staged slot gets (`ds_group_block`, else the model's block).
+pub fn groupBlock(m: *const Dsv41Model) usize {
+    return if (m.ds_group_block != 0) m.ds_group_block else m.ds_block;
+}
+
 pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize) !void {
     return finishVerifyBatch(m, gpa, &.{st}, &.{keep_n});
 }
@@ -18457,7 +18482,7 @@ test "dsv41 tensor plan: the word carries every sum mode and split; a sum mode a
     try testing.expectEqual(TpPlan.max_seq_sum_run, (try TpPlan.parse((TpPlan{ .seq_split = true, .seq_sum_run = 1000 }).word())).seq_sum_run);
     // Mode 3, halves without the split, hiding, the CED rows, the tail rows or wide halves without the halves, an
     // unused bit, an unnamed high bit, the sign.
-    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 8, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 27, 1 << 30, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
+    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 11, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 27, 1 << 30, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
 }
 
 test "dsv41 tensor plan: hiding the waits uses bit seven and needs the halves" {
@@ -18537,6 +18562,20 @@ test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair the sequen
     try testing.expectEqual(line, try TpPlan.parse(line.word()));
     // Elsewhere a group scores split index spans and runs none of the pair's paths.
     try testing.expectEqual(TpPlan{ .sum = .f32, .idx_split = true }, try TpPlan.forLeader(false));
+}
+
+test "dsv41 tensor plan: rank 0's group draft block rides the word apart from the other bits, 0 when unset" {
+    try testing.expectEqual(@as(u8, 0), (try TpPlan.forLeader(true)).group_block);
+    const diag = env.override(.MLX_SERVE_DIAG, "dspark-group-block=3");
+    defer diag.restore();
+    const plan = try TpPlan.forLeader(true);
+    try testing.expectEqual(@as(u8, 3), plan.group_block);
+    try testing.expectEqual(plan, try TpPlan.parse(plan.word()));
+    var off = plan;
+    off.group_block = 0;
+    try testing.expectEqual(plan.word(), off.word() | (3 << 8));
+    // The word holds up to 7; the load takes at most the model's block.
+    try testing.expectEqual(@as(u8, 7), (try TpPlan.parse((TpPlan{ .group_block = 200 }).word())).group_block);
 }
 
 test "dsv41 tensor plan: a rank loads with the plan's split" {

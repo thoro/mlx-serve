@@ -346,6 +346,50 @@ test "dsv41 draft profile: a profiled draft times each stage and drafts the unpr
     for ([_]dsv41.DecodeProf.Stage{ .ds_in, .ds_attn, .ds_out, .ds_moe, .ds_expand, .ds_head, .ds_markov }) |stage| try testing.expect(p.us.get(stage) > 0);
 }
 
+test "dsv41 draft block switch: a group draft at a group block of k is the draft of a k-token block, a lone draft keeps the model's" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    const N = 8;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try moreStates(fx, &buf, &ptrs);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    const block = m.ds_block;
+    defer {
+        m.ds_block = block;
+        m.ds_group_block = 0;
+    }
+    for ([_]usize{ 3, 4 }) |k| {
+        m.ds_group_block = 0;
+        m.ds_block = k;
+        var want: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &want);
+        defer freeDrafts(gpa, &want);
+        m.ds_block = block;
+        m.ds_group_block = k;
+        try testing.expectEqual(k, dsv41.groupBlock(m));
+        var got: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &got);
+        defer freeDrafts(gpa, &got);
+        try testing.expectEqual(block, m.ds_block);
+        for (want, got) |a, b| {
+            try testing.expectEqual(k + 1, b.ids.len);
+            try testing.expectEqualSlices(u32, a.ids, b.ids);
+        }
+        // A lone draft keeps the model's block.
+        var lone: [1]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, ptrs[0..1], gens[0..1], t1s[0..1], false, &lone);
+        defer freeDrafts(gpa, &lone);
+        try testing.expectEqual(block + 1, lone[0].ids.len);
+    }
+}
+
 test "dsv41 draft block: 16 states' first k drafts from a 5-row block and from a (k + 1)-row block, bit for bit (DSV41_DRAFT_BLOCK)" {
     // A measurement: it prints what differs for k = 1 to 3, and fails only when the 5-row draft does not repeat itself.
     if (env.get(.DSV41_DRAFT_BLOCK) == null or gpuUnavailable()) return error.SkipZigTest;
