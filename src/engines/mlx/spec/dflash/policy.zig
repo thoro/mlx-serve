@@ -1911,10 +1911,10 @@ test "GroupMeasured: a slot is charged what it adds to a drafting group, the gro
 /// A 16-slot group on the pair's 16-user costs (window xv: plain verify 49.5 ms, draft rows 3.6 ms for the first and
 /// 1.35 ms each after, the block-3 draft 3.68 + 0.38 ms a staged slot, 1 ms of host a round): slot k's draft j is kept at
 /// q, drawn each round from Beta(mean conc, (1 - mean) conc); the chooser reads q * bias, with `floor` at least the slot's
-/// measured acceptance by place. `measured`: the measured
-/// policy as `dsv41-group-costs` runs it; else the served one (`GroupCost`, `chooseGroupRows`, the slot backoff on kept
-/// tokens at the plain step a token, no floor).
-const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true };
+/// measured acceptance by place. `depth`: every slot drafts and verifies that many (`dspark-force-depth`). Else
+/// `measured`: the measured policy as `dsv41-group-costs` runs it; else the served one (`GroupCost`, `chooseGroupRows`,
+/// the slot backoff on kept tokens at the plain step a token, no floor).
+const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true, depth: ?u32 = null };
 
 /// What a group policy keeps across rounds.
 const GroupRun = struct {
@@ -1930,24 +1930,27 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
     var tokens: f32 = 0;
     var verified: f32 = 0;
     for (0..rounds) |_| {
-        const group_drafts = !g.measured or run.gm.mayDraft();
+        const measured = g.measured and g.depth == null;
+        const group_drafts = !measured or run.gm.mayDraft();
         var q: [16][3]f32 = undefined;
         var p: [16][3]f32 = @splat(@splat(0));
         var ps: [16][]const f32 = undefined;
         var stage: [16]bool = undefined;
         var staged: usize = 0;
         for (0..16) |k| {
-            stage[k] = run.back[k].shouldDraft() and group_drafts;
+            stage[k] = if (g.depth) |d| d > 0 else run.back[k].shouldDraft() and group_drafts;
             for (&q[k], g.means[k]) |*x, m| x.* = betaDraw(rnd, m * g.conc, (1 - m) * g.conc);
             ps[k] = p[k][0..0];
             if (!stage[k]) continue;
             staged += 1;
             for (&p[k], q[k]) |*y, x| y.* = x * g.bias;
-            if (g.measured and g.floor) floorMeasured(&run.acc[k], &p[k]);
+            if (measured and g.floor) floorMeasured(&run.acc[k], &p[k]);
             ps[k] = &p[k];
         }
         var b: [16]u32 = undefined;
-        if (g.measured) {
+        if (g.depth) |d| {
+            _ = forcedGroupRows(&ps, d, &b);
+        } else if (measured) {
             var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
             run.gm.extraCosts(&extra);
             _ = chooseGroupRowsAt(&ps, &extra, run.gm.rateAt(16), &b);
@@ -1968,7 +1971,8 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
         ms += round_ms;
         tokens += @floatFromInt(16 + gained);
         verified += @floatFromInt(x);
-        if (g.measured) {
+        if (g.depth != null) continue;
+        if (measured) {
             const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
             _ = run.gm.learn(r);
             for (0..16) |k| if (stage[k]) run.gm.chargeSlot(&run.back[k], p[k][0..b[k]], r);
@@ -2036,4 +2040,26 @@ test "floorMeasured: a draft is priced at no less than its slot's measured accep
     try approx(p[0], 1);
     try approx(p[1], 0.3);
     try approx(p[2], 0.3);
+}
+
+test "GroupMeasured: by text kind at 16 users: code at forced depth 2's rate, prose at the plain step where depth 2 loses, mixed above both" {
+    const forced2 = struct {
+        fn of(means: [16][3]f32) f32 {
+            return groupMean(.{ .means = means, .depth = 2 }, null);
+        }
+    }.of;
+    const code: [16][3]f32 = @splat(CODE3);
+    try testing.expect(groupMean(.{ .means = code }, null) > 0.98 * forced2(code));
+    const prose: [16][3]f32 = @splat(PROSE3);
+    try testing.expect(forced2(prose) < 0.92 * GROUP_PLAIN);
+    try testing.expect(groupMean(.{ .means = prose }, null) > 0.97 * GROUP_PLAIN);
+    // A head that over-reads prose drafts by 20%, and prose kept less (chat-like, 45 / 30 / 20%) read 30% high: the
+    // group's backoff, charged the tokens its drafts kept, holds it plain.
+    try testing.expect(groupMean(.{ .means = prose, .bias = 1.2 }, null) > 0.97 * GROUP_PLAIN);
+    const low: [16][3]f32 = @splat(.{ 0.45, 0.30, 0.20 });
+    try testing.expect(groupMean(.{ .means = low, .bias = 1.3 }, null) > 0.97 * GROUP_PLAIN);
+    var mixed: [16][3]f32 = code;
+    for (mixed[8..]) |*m| m.* = PROSE3;
+    const m = groupMean(.{ .means = mixed }, null);
+    try testing.expect(m > forced2(mixed) and m > 1.05 * GROUP_PLAIN);
 }
