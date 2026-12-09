@@ -716,7 +716,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     var expect: ?f32 = null;
     const rate: ?f32 = if (soloCosts()) pol.rate.rate(soloPlainMs(self, pol.plain.ms)) else null;
     d.len = if (force) |k| @min(d.len, k) else if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else blk: {
-        const c = dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs, rate);
+        const c = dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs, rate, &pol.acc);
         expect = c.tokens;
         break :blk c.rows - 1;
     };
@@ -745,6 +745,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         solo.sample(d.len + 1, verify_ms);
         solo.sampleDraft(draft_ms);
         pol.rate.add(@floatFromInt(round.tokens.len), draft_ms + verify_ms);
+        pol.acc.observe(@intCast(d.len), round.accepted);
         if (expect) |e| gain = e * soloPlainMs(self, pol.plain.ms);
         spent = solo.draftMs() + solo.verifyMs(d.len + 1);
     }
@@ -759,16 +760,23 @@ pub fn sigmoid(x: f32) f32 {
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder `costs` (the draft is spent before it chooses).
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs) usize {
-    return dsparkVerifyChoice(conf_logits, calib, costs, null).rows - 1;
+    return dsparkVerifyChoice(conf_logits, calib, costs, null, null).rows - 1;
 }
 
-/// `dsparkVerifyDrafts`' rows (`t1` included) and the tokens it expects of them; with the request's own `rate`
-/// (tokens a ms), the rows that earn the most at it (`chooseRowsAt`).
-fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs, rate: ?f32) dflash_policy.Choice {
+/// `dsparkVerifyDrafts`' rows (`t1` included) and the tokens it expects of them. With the request's own `rate` (tokens
+/// a ms), the rows that earn the most at it (`chooseRowsAt`), each draft priced at the higher of its calibrated
+/// confidence and the request's measured acceptance at its place (`measuredPlaces` of `acc`).
+fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs, rate: ?f32, acc: ?*const spec_rounds.Acceptance) dflash_policy.Choice {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    return if (rate) |r| dflash_policy.chooseRowsAt(p[0..n], costs, r) else dflash_policy.chooseRows(p[0..n], costs);
+    const r = rate orelse return dflash_policy.chooseRows(p[0..n], costs);
+    if (acc) |a| {
+        var measured: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+        dflash_policy.measuredPlaces(a, measured[0..n]);
+        for (p[0..n], measured[0..n]) |*x, m| x.* = @max(x.*, m);
+    }
+    return dflash_policy.chooseRowsAt(p[0..n], costs, r);
 }
 
 /// A draft round's bookkeeping; the module stands at `position`.

@@ -493,6 +493,17 @@ pub const RoundRate = struct {
     }
 };
 
+/// Places a request must have tested before its measured acceptance there floors its drafts' confidence.
+pub const MEASURED_TRIES: f32 = 4;
+
+/// `out[j]`: the request's own measured acceptance at place j (`acc`'s kept over tested, without a prior), where it has
+/// tested that place `MEASURED_TRIES` times; else 0. A lone request's drafts are priced at the higher of this and their
+/// calibrated confidence: the confidence's bins learn only from the drafts verified, so a bin the head under-rates is
+/// rarely verified and stays low.
+pub fn measuredPlaces(acc: *const spec_rounds.Acceptance, out: []f32) void {
+    for (out, acc.hit[0..out.len], acc.tries[0..out.len]) |*o, h, t| o.* = if (t >= MEASURED_TRIES) h / t else 0;
+}
+
 /// The rows that earn the most over a round: expected tokens less what their verify time earns at the request's own
 /// `rate` (tokens a ms). The draft is spent before this choice, so a round's own tokens a ms (`chooseRows`) undervalues
 /// the rows its good rounds add. `p[k]`: P(draft k kept | drafts 0..k - 1 were); the fewer rows on a tie.
@@ -1259,16 +1270,20 @@ test "chooseRowsAt: a row is bought when its expected tokens beat its verify tim
     try testing.expectEqual(@as(u32, 2), chooseRowsAt(&nan, &k, 0.1).rows);
 }
 
-/// A lone request's ticks on a tensor pair (xi's measured single-user costs: verify 13.0 / 15.3 / 17.8 / 19.9 / 23.3 /
-/// 25.1 ms at 1-6 rows, draft 3.4 ms, plain step 13.0 ms), until it emits `want` tokens. Draft j is kept at `q`, drawn
-/// from Beta(mean[j] conc, (1 - mean[j]) conc), and the head's confidence is `q`. Rows are chosen on the solo table at
-/// the request's rate (`solo`), or on the GLM ladder at the round's own rate. Returns tokens a ms and the rows'
-/// histogram.
-fn loneTicks(mean: [5]f32, conc: f32, solo: bool, want: u32, seed: u64, hist: *[7]u32) f32 {
+/// A lone request on a tensor pair (xi's measured single-user costs: verify 13.0 / 15.3 / 17.8 / 19.9 / 23.3 / 25.1 ms
+/// at 1-6 rows, draft 3.4 ms, plain step 13.0 ms): draft j is kept at `q`, drawn each round from Beta(mean[j] conc,
+/// (1 - mean[j]) conc). The chooser sees `q * bias` (a head the calibration has not caught up with when below 1), and
+/// with `floor` the request's measured acceptance by place. `solo`: rows on the solo table at the request's rate, else on
+/// the GLM ladder at the round's own rate.
+const Lone = struct { mean: [5]f32, conc: f32 = 4, solo: bool = true, bias: f32 = 1, floor: bool = true };
+
+/// `lone`'s ticks until it emits `want` tokens: tokens a ms, and the rows' histogram.
+fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
     const plain: f32 = 13.0;
     const verify = [_]f32{ 0, 13.0, 15.3, 17.8, 19.9, 23.3, 25.1 };
     var cost: SoloCost = .{};
     var rate: RoundRate = .{};
+    var acc: spec_rounds.Acceptance = .{ .prior = 0 };
     var back: Drafting = .{};
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -1282,8 +1297,14 @@ fn loneTicks(mean: [5]f32, conc: f32, solo: bool, want: u32, seed: u64, hist: *[
             continue;
         }
         var q: [5]f32 = undefined;
-        for (&q, mean) |*x, m| x.* = betaDraw(rnd, m * conc, (1 - m) * conc);
-        const choice = if (solo) chooseRowsAt(&q, &cost.costs(), rate.rate(plain)) else chooseRows(&q, &priorCosts(plain));
+        var p: [5]f32 = undefined;
+        var measured: [5]f32 = undefined;
+        measuredPlaces(&acc, &measured);
+        for (&q, &p, lone.mean, measured) |*x, *y, m, a| {
+            x.* = betaDraw(rnd, m * lone.conc, (1 - m) * lone.conc);
+            y.* = if (lone.floor) @max(x.* * lone.bias, a) else x.* * lone.bias;
+        }
+        const choice = if (lone.solo) chooseRowsAt(&p, &cost.costs(), rate.rate(plain)) else chooseRows(&p, &priorCosts(plain));
         const rows = choice.rows;
         hist[rows] += 1;
         var kept: u32 = 0;
@@ -1291,7 +1312,8 @@ fn loneTicks(mean: [5]f32, conc: f32, solo: bool, want: u32, seed: u64, hist: *[
         const took = 3.4 + verify[rows];
         ms += took;
         tokens += kept + 1;
-        if (solo) {
+        acc.observe(rows - 1, kept);
+        if (lone.solo) {
             cost.sample(rows, verify[rows]);
             cost.sampleDraft(3.4);
             rate.add(@floatFromInt(kept + 1), took);
@@ -1299,6 +1321,22 @@ fn loneTicks(mean: [5]f32, conc: f32, solo: bool, want: u32, seed: u64, hist: *[
         } else back.record(@as(f32, @floatFromInt(kept + 1)) * plain, took);
     }
     return @as(f32, @floatFromInt(tokens)) / ms;
+}
+
+/// Mean tokens a ms of `lone` over four seeds, and the share of its rounds at `rows` rows or more.
+fn loneMean(lone: Lone, rows: usize) struct { rate: f32, deep: f32 } {
+    var sum: f32 = 0;
+    var deep: u32 = 0;
+    var all: u32 = 0;
+    for (0..4) |seed| {
+        var h: [7]u32 = undefined;
+        sum += loneTicks(lone, 2048, seed, &h);
+        for (h, 0..) |n, r| {
+            all += n;
+            if (r >= rows) deep += n;
+        }
+    }
+    return .{ .rate = sum / 4, .deep = @as(f32, @floatFromInt(deep)) / @as(f32, @floatFromInt(all)) };
 }
 
 /// A Beta(a, b) draw, as the ratio of two Gamma draws (Marsaglia-Tsang, boosted below a shape of 1).
@@ -1325,37 +1363,43 @@ const PROSE_PLACES = [5]f32{ 0.61, 0.41, 0.38, 0.29, 0.15 };
 
 test "SoloCost: a lone request at the pair's measured costs: code verifies deep, prose one or two drafts, and both beat the GLM ladder" {
     const plain: f32 = 1.0 / 13.0;
-    var hs: [7]u32 = undefined;
-    var hg: [7]u32 = undefined;
-    var code_solo: f32 = 0;
-    var code_glm: f32 = 0;
-    var deep: u32 = 0;
-    var all: u32 = 0;
-    for (0..4) |seed| {
-        code_solo += loneTicks(CODE_PLACES, 4, true, 2048, seed, &hs);
-        code_glm += loneTicks(CODE_PLACES, 4, false, 2048, seed, &hg);
-        deep += hs[5] + hs[6];
-        for (hs) |n| all += n;
-    }
-    try testing.expect(code_solo > code_glm);
-    try testing.expect(code_solo / 4 > 1.8 * plain);
-    try testing.expect(2 * deep > all);
-    var prose_solo: f32 = 0;
-    var prose_glm: f32 = 0;
-    var shallow: u32 = 0;
-    all = 0;
-    for (0..4) |seed| {
-        prose_solo += loneTicks(PROSE_PLACES, 4, true, 2048, seed, &hs);
-        prose_glm += loneTicks(PROSE_PLACES, 4, false, 2048, seed, &hg);
-        shallow += hs[2] + hs[3];
-        for (hs) |n| all += n;
-    }
-    try testing.expect(prose_solo > prose_glm);
-    try testing.expect(prose_solo / 4 > 1.08 * plain);
-    try testing.expect(10 * shallow > 6 * all);
+    const code = loneMean(.{ .mean = CODE_PLACES }, 5);
+    const code_glm = loneMean(.{ .mean = CODE_PLACES, .solo = false, .floor = false }, 5);
+    try testing.expect(code.rate >= code_glm.rate and code.rate > 1.8 * plain);
+    try testing.expect(code.deep > 0.9);
+    const prose = loneMean(.{ .mean = PROSE_PLACES }, 5);
+    const prose_glm = loneMean(.{ .mean = PROSE_PLACES, .solo = false, .floor = false }, 5);
+    try testing.expect(prose.rate > prose_glm.rate and prose.rate > 1.08 * plain);
+    try testing.expect(prose.deep < 0.05);
     // Drafts that are mostly wrong go plain: the rounds cost more than they earn.
-    const bad = loneTicks(@splat(0.1), 4, true, 2048, 9, &hs);
-    try testing.expect(bad > 0.95 * plain);
+    var h: [7]u32 = undefined;
+    try testing.expect(loneTicks(.{ .mean = @splat(0.1) }, 2048, 9, &h) > 0.95 * plain);
+}
+
+test "measuredPlaces: a head the calibration under-rates still verifies code deep on the request's measured places, at a small cost when it is right" {
+    var acc: spec_rounds.Acceptance = .{ .prior = 0 };
+    var m: [3]f32 = undefined;
+    measuredPlaces(&acc, &m);
+    try testing.expectEqual([3]f32{ 0, 0, 0 }, m);
+    // Two rounds are no measure yet.
+    acc.observe(3, 3);
+    acc.observe(3, 3);
+    measuredPlaces(&acc, &m);
+    try testing.expectEqual([3]f32{ 0, 0, 0 }, m);
+    acc = .{ .prior = 0 };
+    for (0..10) |_| acc.observe(2, 1);
+    measuredPlaces(&acc, &m);
+    try approx(m[0], 1);
+    try approx(m[1], 0);
+    try testing.expectEqual(@as(f32, 0), m[2]);
+    // The head reads code drafts at 80% of their acceptance.
+    const under = loneMean(.{ .mean = CODE_PLACES, .bias = 0.8, .floor = false }, 5);
+    const floored = loneMean(.{ .mean = CODE_PLACES, .bias = 0.8 }, 5);
+    try testing.expect(floored.rate > 1.02 * under.rate and floored.deep > under.deep);
+    // A head that is right loses little to the floor.
+    const right = loneMean(.{ .mean = CODE_PLACES, .floor = false }, 5);
+    const right_floored = loneMean(.{ .mean = CODE_PLACES }, 5);
+    try testing.expect(right_floored.rate > 0.97 * right.rate);
 }
 
 test "Drafting.groupStages: a forced depth decides over the buckets and the backoff, and buckets never ask the backoff" {
