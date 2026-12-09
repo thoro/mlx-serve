@@ -761,6 +761,8 @@ pub const Dsv41Model = struct {
     }
 
     pub fn deinit(self: *Dsv41Model) void {
+        self.solo.lateFree();
+        self.solo.late.deinit(self.gpa);
         if (self.warm_job) |j| j.finish();
         if (self.pool_cap_was) |c| mlx_state.restoreMlxCacheLimit(c);
         // scratch_x1.zig: the prompt's regions let go with the model.
@@ -3134,6 +3136,20 @@ pub const State = struct {
         self.gpa.free(self.ds);
         self.hist.deinit(self.gpa);
         if (self.mh.ctx != null) _ = mlx.mlx_array_free(self.mh);
+        self.dropVerify();
+    }
+
+    /// `dropVerify`, its arrays kept for `SoloWait.lateFree` where that cut is on.
+    fn dropVerifyLate(self: *State, w: *SoloWait, gpa: std.mem.Allocator) void {
+        if (w.late_free) if (self.verify) |*v| {
+            for ([_][]A{ v.pend_kv, v.pend_gate }) |xs| for (xs) |*x| if (x.ctx != null) {
+                w.late.append(gpa, x.*) catch continue;
+                x.* = none;
+            };
+            if (v.mh.ctx != null) if (w.late.append(gpa, v.mh)) |_| {
+                v.mh = none;
+            } else |_| {};
+        };
         self.dropVerify();
     }
 
@@ -6504,6 +6520,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     try ls.win.write(w.kv_row, p0, sc.s);
+    try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row });
     var comp_rows = none;
     var topk = none;
     if (ly.ratio > 0) {
@@ -6535,6 +6552,7 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
+    try m.solo.commitEarly(li, .sum_rows, &ao);
     if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
@@ -6820,6 +6838,18 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
 pub const SoloWait = struct {
     /// The verify's Engram rows read into the LRU while its draft runs (`engramAhead`).
     engram: bool = true,
+    /// Where a decode verify commits its first layer before building the rest of it, so the GPU starts while the host
+    /// builds (`commitEarly`): `.proj` its projections, whose evaluation holds no collective; `.sum_rows` the
+    /// attention's output, the sum's own rows, a planted control the fence-race check must catch (tests only).
+    commit: enum { none, proj, sum_rows } = .proj,
+    /// The handles a round lets go of (the draft's graph, the verify's anchors) freed once the next pass is committed,
+    /// not while the GPU waits for it (`lateFree`).
+    late_free: bool = true,
+    late: std.ArrayList(A) = .empty,
+    /// The layer `commitEarly` commits in, while that layer is built.
+    commit_li: ?usize = null,
+    commits: u64 = 0,
+    late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
     verifies: u64 = 0,
@@ -6830,11 +6860,13 @@ pub const SoloWait = struct {
     /// The LRU's counts at the last line.
     last: edec.Counts = .{},
 
-    /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` (or `all`, or the bare token) turns the early reads off.
+    /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` turns the early reads off, `host` the early commit and
+    /// the late frees, `all` (or the bare token) both.
     fn fromEnv() SoloWait {
         const v = env.span(.DSV41_SOLO_WAIT_OFF) orelse return .{};
         const all = std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "all");
-        return .{ .engram = !(all or std.mem.eql(u8, v, "engram")) };
+        const host = all or std.mem.eql(u8, v, "host");
+        return .{ .engram = !(all or std.mem.eql(u8, v, "engram")), .commit = if (host) .none else .proj, .late_free = !host };
     }
 
     /// A verify chunk's Engram takes (`pf`), counted; every 64th verify logs the 64 since the last line.
@@ -6847,14 +6879,37 @@ pub const SoloWait = struct {
         if (w.verifies % 64 != 0) return;
         const now = edec.counts();
         const c = now.since(w.last);
-        log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
+        log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early_commits={d} early={s} host={s}\n", .{
             if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, c.early_asked, c.early_rows,
-            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (w.engram) "on" else "off",
+            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, w.commits, if (w.engram) "on" else "off",
+            if (w.late_free) "on" else "off",
         });
         w.last = now;
         w.ready = 0;
         w.waited = 0;
         w.wait_us = 0;
+        w.commits = 0;
+    }
+
+    /// `rows` committed now, in the layer `commit_li` names, where `commit` is `at`.
+    fn commitEarly(w: *SoloWait, li: usize, at: @TypeOf(w.commit), rows: []const A) !void {
+        if (w.commit_li != li or w.commit != at) return;
+        try asyncEvalAll(rows);
+        w.commits += 1;
+    }
+
+    /// `sc`'s handles kept for `lateFree` (freed now where they cannot be kept or the cut is off).
+    fn keepLate(w: *SoloWait, gpa: std.mem.Allocator, sc: *Scope) void {
+        if (!w.late_free) return;
+        w.late.appendSlice(gpa, sc.items.items) catch return;
+        sc.items.clearRetainingCapacity();
+    }
+
+    /// The handles kept for later, freed: called once the next pass is committed.
+    fn lateFree(w: *SoloWait) void {
+        w.late_freed += w.late.items.len;
+        for (w.late.items) |x| _ = mlx.mlx_array_free(x);
+        w.late.clearRetainingCapacity();
     }
 };
 
@@ -7512,6 +7567,8 @@ fn chunkWaitLog(m: *const Dsv41Model, pf: *const engram.Prefetch, p0: usize, row
 }
 
 fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, want: Want, vision: ?VisionRows) !A {
+    // The round's handles kept for later are freed once this pass's layers are committed.
+    defer m.solo.lateFree();
     const c = &m.cfg;
     const L = switch (given) {
         .host => |h| h.len,
@@ -8064,6 +8121,9 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         first_layer = @min(hi, m.ced_split.?);
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
     };
+    // A decode verify's first layer commits part of itself before the rest is built (`SoloWait.commitEarly`).
+    m.solo.commit_li = if (n_spans == 1 and sp.L <= region_rows and st.verify != null) first_layer else null;
+    defer m.solo.commit_li = null;
     for (first_layer..hi) |li| {
         // Calibration (`abl.StreamTap`): the stream entering the layer, and after the last layer the stream leaving it.
         if (m.stream_tap) |t| try t.record(m.s, li, sp.xs);
@@ -11645,9 +11705,13 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
+    try asyncEvalAll(&ev);
+    m.solo.lateFree();
     try evalAll(&ev);
     engramAheadDrafted(m, st, t1, ev[0], 0);
-    return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
+    const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
+    m.solo.keepLate(m.gpa, &sc);
+    return d;
 }
 /// `draftRows`' graph (its arrays `sc`'s): the ids, the confidences (the ids again without them) and the rows `keep_logits`
 /// reads (the ids again otherwise).
@@ -11773,9 +11837,12 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
+    try asyncEvalAll(&ev);
+    m.solo.lateFree();
     try evalAll(&ev);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
+    if (lone) m.solo.keepLate(m.gpa, &sc);
     if (m.draft_prof) |*p| if (p.on) {
         try p.lap(.ds_read, &.{});
         p.end();
@@ -11807,8 +11874,11 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
+    try asyncEvalAll(&.{g.ids});
+    m.solo.lateFree();
     try evalAll(&.{g.ids});
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
+    if (lone) m.solo.keepLate(m.gpa, &sc);
 }
 
 /// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
@@ -12155,7 +12225,7 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize) !void {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    defer st.dropVerify();
+    defer st.dropVerifyLate(&m.solo, m.gpa);
     const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
     if (v.mh.ctx != null and keep_n > 0) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
@@ -12656,7 +12726,7 @@ fn plantBadEngramRows(m: *Dsv41Model, st: *const State, chunk: []const u32) anye
     edec.keep(tb.fd, tb.wlen, tb.slen, if (tb.mode == .affine) tb.slen else 0, ids[0 .. chunk.len * nc], raw.w, raw.s, raw.b);
 }
 
-test "dsv41 solo wait: a verify's Engram rows read while its draft runs give the rounds the same tokens and logits (DSV41_TINY)" {
+test "dsv41 solo wait: the lone round's wait cuts give its rounds the same tokens and logits (DSV41_TINY)" {
     const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     var t = try Tiny.open(root, "repack", "fixture.safetensors");
@@ -12674,16 +12744,24 @@ test "dsv41 solo wait: a verify's Engram rows read while its draft runs give the
         b.deinit(gpa);
     };
     var got: [2]edec.Counts = undefined;
-    // arm 0 reads each verify's rows at its forward, arm 1 while its draft runs; each from an empty LRU
+    var freed: [2]u64 = undefined;
+    // arm 0 with every cut off (`DSV41_SOLO_WAIT_OFF=all`), arm 1 as served; each from an empty LRU
     for (0..2) |arm| {
-        m.solo.engram = arm == 1;
+        const on = arm == 1;
+        m.solo.engram = on;
+        m.solo.commit = if (on) .proj else .none;
+        m.solo.late_free = on;
         edec.forget(m.engrams[0].table.fd);
         const before = edec.counts();
+        const freed0 = m.solo.late_freed;
         try soloRoundsForTest(m, prompt, rounds, &toks[arm], &logits[arm], null);
         edec.forget(m.engrams[0].table.fd);
         got[arm] = edec.counts().since(before);
+        freed[arm] = m.solo.late_freed - freed0;
     }
     m.solo.engram = true;
+    m.solo.commit = .proj;
+    m.solo.late_free = true;
     try testing.expectEqualSlices(u32, toks[0].items, toks[1].items);
     try testing.expectEqual(logits[0].items.len, logits[1].items.len);
     for (logits[0].items, logits[1].items) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
@@ -12691,6 +12769,8 @@ test "dsv41 solo wait: a verify's Engram rows read while its draft runs give the
     try testing.expectEqual(@as(u64, 0), got[0].early_asked);
     try testing.expect(got[1].early_rows > 0);
     try testing.expect(got[1].held > got[0].held);
+    try testing.expectEqual(@as(u64, 0), freed[0]);
+    try testing.expect(freed[1] > 0);
     // control: a verify whose LRU rows are wrong gives other logits, so the comparison above reads the LRU's rows
     edec.forget(m.engrams[0].table.fd);
     try soloRoundsForTest(m, prompt, 1, &toks[2], &logits[2], plantBadEngramRows);

@@ -3446,6 +3446,64 @@ const LoopRank = struct {
     }
 };
 
+/// A lone 6-row verify on a tensor rank whose collectives `Loop` serves, its first layer committed early at `at`
+/// (`SoloWait.commit`): its logits (caller frees), the collectives that took rows an evaluation had committed, and the
+/// early commits.
+fn soloVerify(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, at: @TypeOf(m.solo.commit), vocab: u32) !struct { logits: []f32, committed: usize, commits: u64 } {
+    m.solo.commit = at;
+    defer m.solo.commit = .proj;
+    var prompt: [40]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % vocab);
+    const chunk = [_]u32{ 11, 222, 3333, 4444, 555, 66 };
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    _ = mlx.mlx_array_free(try dsv41.extend(m, gpa, &st, &prompt, .last));
+    try dsv41.armVerify(&st, m.n_layers);
+    Loop.calls = 0;
+    Loop.committed = 0;
+    const c0 = m.solo.commits;
+    const l = try dsv41.extend(m, gpa, &st, &chunk, .all);
+    defer _ = mlx.mlx_array_free(l);
+    const logits = try dsv41.hostF32(l);
+    errdefer gpa.free(logits);
+    try dsv41.finishVerify(m, gpa, &st, chunk.len);
+    try std.testing.expect(Loop.calls > 0);
+    return .{ .logits = logits, .committed = Loop.committed, .commits = m.solo.commits - c0 };
+}
+
+test "dsv41 solo wait: a verify's first layer committed at its projections gives the same logits, and no collective takes rows it committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const vocab = 32768;
+    const fx = try Fixture.initPairRank(gpa, .{ .rank = 1, .size = 2 }, 16, vocab);
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const off = try soloVerify(gpa, fx.m, .none, vocab);
+    defer gpa.free(off.logits);
+    const on = try soloVerify(gpa, fx.m, .proj, vocab);
+    defer gpa.free(on.logits);
+    for (off.logits, on.logits) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    try std.testing.expectEqual(@as(u64, 0), off.commits);
+    try std.testing.expectEqual(@as(u64, 1), on.commits);
+    try std.testing.expectEqual(@as(usize, 0), off.committed);
+    try std.testing.expectEqual(@as(usize, 0), on.committed);
+}
+
+test "dsv41 solo wait: control: a verify's first layer committed at the attention sum's own rows is caught" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const vocab = 32768;
+    const fx = try Fixture.initPairRank(gpa, .{ .rank = 1, .size = 2 }, 16, vocab);
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const planted = try soloVerify(gpa, fx.m, .sum_rows, vocab);
+    defer gpa.free(planted.logits);
+    try std.testing.expectEqual(@as(u64, 1), planted.commits);
+    try std.testing.expect(planted.committed > 0);
+}
+
 test "dsv41 fence race: no collective of a split prompt chunk takes rows an evaluation had committed" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
