@@ -240,19 +240,19 @@ pub const GroupCost = struct {
 };
 
 /// What a DSpark group round costs on a DeepSeek-V4.1 tensor pair (`MLX_SERVE_DSV41_GROUP_BUCKETS`): the verify by its
-/// rows in all and slots, the pair's measured table at 16 slots with its step past 16 rows (24 rows on the 32-48 slope),
-/// and the batched draft by the slots it stages. Each knot learns from the rounds that land on it, by `GroupCost`'s rule.
+/// rows in all and slots, on a table of knots at 16 slots with lines between them, and the batched draft by the slots
+/// it stages. The seeds are the pair's; each knot and the draft then run on the rounds this process measures.
 /// It also holds what the model's staged drafts were kept at, the prior a slot's own counts are weighed against.
 pub const BucketCost = struct {
-    /// The table's rows in all and their verify ms at 16 slots.
+    /// The table's rows in all and their verify ms at 16 slots (24 and 32 on the 16-48 line).
     pub const ROWS = [_]u32{ 16, 24, 32, 48, 64 };
-    pub const SEED = [_]f32{ 56.1, 87.05, 93.3, 105.8, 119.0 };
-    /// Up to 16 rows (the compiled stretch): what a slot and what a draft row add.
-    const PER_STATE: f32 = 2.85;
-    const PER_ROW: f32 = 2.79;
+    pub const SEED = [_]f32{ 52.8, 65.4, 78.0, 103.2, 130.8 };
+    /// Up to 16 rows: what a slot and what a draft row add.
+    const PER_STATE: f32 = 2.24;
+    const PER_ROW: f32 = 1.8;
     /// The batched draft: its pass and each slot it stages.
-    const DRAFT_BASE: f32 = 3.6;
-    const DRAFT_SLOT: f32 = 0.61;
+    const DRAFT_BASE: f32 = 3.75;
+    const DRAFT_SLOT: f32 = 0.425;
 
     /// A cold model's acceptance at every place: optimistic, so a new group's first rounds draft and measure it.
     const ACCEPT_SEED: f32 = 0.8;
@@ -263,8 +263,11 @@ pub const BucketCost = struct {
     /// drafting probes again, rarely.
     const QUIET_KEEP: f32 = 0.99;
 
+    /// Each knot's and the draft's ratio to their seed, and the rounds that taught it (`fit`).
     scale: [ROWS.len]f32 = @splat(1),
+    rounds: [ROWS.len]u8 = @splat(0),
     draft_scale: f32 = 1,
+    draft_rounds: u8 = 0,
     /// Every staged slot's verified rounds, by place.
     accept: spec_rounds.Acceptance = .{ .prior = ACCEPT_SEED },
 
@@ -293,7 +296,35 @@ pub const BucketCost = struct {
     }
 
     fn knot(self: *const BucketCost, i: usize) f32 {
-        return SEED[i] * self.scale[i];
+        return SEED[i] * self.scaleOf(i);
+    }
+
+    /// Knot `i`'s ratio to its seed: its own once its rounds taught it, else the nearest taught knot's (a new build or
+    /// MoE deal moves neighbouring row counts alike), else 1.
+    fn scaleOf(self: *const BucketCost, i: usize) f32 {
+        var near: ?usize = null;
+        for (self.rounds, 0..) |n, j| if (taught(n)) {
+            if (near == null or rowGap(j, i) < rowGap(near.?, i)) near = j;
+        };
+        return if (near) |j| self.scale[j] else 1;
+    }
+
+    fn rowGap(a: usize, b: usize) u32 {
+        return @max(ROWS[a], ROWS[b]) - @min(ROWS[a], ROWS[b]);
+    }
+
+    fn taught(rounds: u8) bool {
+        return rounds >= 2;
+    }
+
+    /// One more round at `ratio` to a cost's estimate, its scale now `from`: bounded to [0.8, 1.25] so a stall moves it
+    /// little. Its first round is not taken (it may carry a kernel's first compile at that row count); then a running
+    /// mean with the seed worth one round, and past ten rounds a tenth a round.
+    fn fit(scale: *f32, rounds: *u8, from: f32, ratio: f32) void {
+        rounds.* +|= 1;
+        if (!taught(rounds.*)) return;
+        const rate = @max(1 / @as(f32, @floatFromInt(rounds.*)), 0.1);
+        scale.* = from * (1 + rate * (std.math.clamp(ratio, 0.8, 1.25) - 1));
     }
 
     /// The knot whose stretch of rows holds `rows`: up to 16, then each knot the rows above the one before.
@@ -306,8 +337,8 @@ pub const BucketCost = struct {
     pub fn verifyMs(self: *const BucketCost, slots: usize, rows: usize) f32 {
         const r: f32 = @floatFromInt(rows);
         const at16 = if (rows <= ROWS[0]) self.knot(0) - PER_ROW * (@as(f32, @floatFromInt(ROWS[0])) - r) else blk: {
-            // Past 16 rows: the line through the knots around `rows`, the first stretch on the second's slope.
-            const hi = @max(knotOf(rows), 2);
+            // Past 16 rows: the line through the knots around `rows` (past 64, the last stretch's).
+            const hi = knotOf(rows);
             const lo = hi - 1;
             const slope = (self.knot(hi) - self.knot(lo)) / @as(f32, @floatFromInt(ROWS[hi] - ROWS[lo]));
             break :blk self.knot(hi) + slope * (r - @as(f32, @floatFromInt(ROWS[hi])));
@@ -326,17 +357,17 @@ pub const BucketCost = struct {
         return self.draft_scale * DRAFT_SLOT;
     }
 
-    /// A verify of `rows` rows over `slots` slots took `took` ms: the knot that holds it moves toward it.
+    /// A verify of `rows` rows over `slots` slots took `took` ms: the knot that holds it learns it.
     pub fn sample(self: *BucketCost, slots: usize, rows: usize, took: f32) void {
         if (!std.math.isFinite(took) or took <= 0) return;
         const i = knotOf(rows);
-        self.scale[i] *= 1 + 0.1 * (std.math.clamp(took / self.verifyMs(slots, rows), 0.8, 1.25) - 1);
+        fit(&self.scale[i], &self.rounds[i], self.scaleOf(i), took / self.verifyMs(slots, rows));
     }
 
     /// A draft of `staged` slots took `took` ms.
     pub fn sampleDraft(self: *BucketCost, staged: usize, took: f32) void {
         if (staged == 0 or !std.math.isFinite(took) or took <= 0) return;
-        self.draft_scale *= 1 + 0.1 * (std.math.clamp(took / self.draftMs(staged), 0.8, 1.25) - 1);
+        fit(&self.draft_scale, &self.draft_rounds, self.draft_scale, took / self.draftMs(staged));
     }
 };
 
@@ -350,16 +381,19 @@ pub const PLAN_SLOTS = 32;
 /// expected tokens and ms (draft included).
 pub const BucketPlan = struct { rows: u32, bucket: u32, staged: u32, tokens: f32, ms: f32 };
 
+/// The most drafts a bucketed stage slot verifies: deeper places are rarely tested, so their rates are mostly the prior.
+pub const BUCKET_DEPTH = 3;
+
 /// What a round that drafts must beat the group's plain step by, as a share of its rate: its tokens are an estimate
 /// from counts, the plain step's are not.
 pub const WIDE_MARGIN: f32 = 0.05;
 
 /// The group's verify under `cost` (`MLX_SERVE_DSV41_GROUP_BUCKETS`). Slot k's drafts survive verify with `s[k][j]` =
-/// P(its drafts 0..j are all kept); `stages[k]`: its drafts take the draft pass (a copy's do not). Each row count up to
-/// 16 and each wide bucket takes the best survivals it holds and is priced (slots + their sum) / (verify + the draft of
-/// the slots it stages); a staged slot whose rows are worth less than its own draft drops out, since a row-by-row
-/// choice never crosses the step past 16 rows. The best rate wins if it beats the plain step's by `WIDE_MARGIN`, the
-/// fewer rows on a near tie; else the plain step. Writes `depth[k]`.
+/// P(its drafts 0..j are all kept); `stages[k]`: its drafts take the draft pass, at most `BUCKET_DEPTH` of them (a
+/// copy's take none). Each row count up to 16 and each wide bucket takes the best survivals it holds and is priced
+/// (slots + their sum) / (verify + the draft of the slots it stages); a staged slot whose rows are worth less than its
+/// own draft drops out. The best rate wins if it beats the plain step's by `WIDE_MARGIN`, the fewer rows on a near tie;
+/// else the plain step. Writes `depth[k]`.
 pub fn planBuckets(s: []const []const f32, stages: []const bool, cost: *const BucketCost, depth: []u32) BucketPlan {
     const n = s.len;
     std.debug.assert(n >= 1 and n <= PLAN_SLOTS and stages.len == n and depth.len == n);
@@ -369,7 +403,7 @@ pub fn planBuckets(s: []const []const f32, stages: []const bool, cost: *const Bu
     var m: usize = 0;
     for (s, 0..) |sk, k| {
         var prev: f32 = 1;
-        for (sk[0..@min(sk.len, MAX_DRAFTS)]) |v| {
+        for (sk[0..@min(sk.len, if (stages[k]) BUCKET_DEPTH else MAX_DRAFTS)]) |v| {
             prev = @min(prev, if (v >= 0) v else 0); // a NaN is no survival
             order[m] = .{ .k = @intCast(k), .s = prev };
             m += 1;
@@ -800,23 +834,49 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     try testing.expect(cost.scale <= 2.5);
 }
 
-test "BucketCost: the pair's table at 16 slots, its step past 16 rows, fewer slots cheaper, and a knot that learns within bounds" {
-    var c: BucketCost = .{};
+test "BucketCost: the pair's table, lines between knots, fewer slots cheaper, the draft by its slots" {
+    const c: BucketCost = .{};
     for (BucketCost.ROWS, BucketCost.SEED) |r, ms| try testing.expectApproxEqAbs(ms, c.verifyMs(16, r), 1e-3);
-    try testing.expect(c.verifyMs(16, 17) > c.verifyMs(16, 16) + 20);
-    try testing.expect(c.verifyMs(16, 17) < c.verifyMs(16, 24));
+    try testing.expectApproxEqAbs((BucketCost.SEED[2] + BucketCost.SEED[3]) / 2, c.verifyMs(16, 40), 1e-3);
+    try testing.expect(c.verifyMs(16, 72) > c.verifyMs(16, 64));
     try testing.expect(c.verifyMs(8, 16) < c.verifyMs(16, 16));
-    try testing.expectApproxEqAbs(@as(f32, 56.1 - 2.79), c.verifyMs(16, 15), 1e-3);
+    try testing.expectApproxEqAbs(BucketCost.SEED[0] - 1.8, c.verifyMs(16, 15), 1e-3);
     try testing.expectEqual(@as(f32, 0), c.draftMs(0));
-    try testing.expectApproxEqAbs(@as(f32, 3.6 + 0.61 * 16), c.draftMs(16), 1e-3);
-    // A stall moves its knot by a fortieth at most; a steady new speed is reached; other knots stay.
-    c.sample(16, 64, 1e6);
-    try testing.expect(c.verifyMs(16, 64) <= 119.0 * 1.025 + 1e-3);
-    for (0..200) |_| c.sample(16, 64, 100);
-    try testing.expectApproxEqAbs(@as(f32, 100), c.verifyMs(16, 64), 1);
-    try testing.expectApproxEqAbs(@as(f32, 56.1), c.verifyMs(16, 16), 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 3.75 + 0.425 * 16), c.draftMs(16), 1e-3);
+}
+
+test "BucketCost: a knot runs on its measured rounds, its first one not taken, a stall bounded; untaught knots follow the nearest taught one" {
+    var c: BucketCost = .{};
+    const seed48 = BucketCost.SEED[3];
+    // A new speed 30% below the seed is most of the way in within six rounds.
+    var fresh: BucketCost = .{};
+    for (0..6) |_| fresh.sample(16, 64, 0.7 * BucketCost.SEED[4]);
+    try testing.expect(fresh.verifyMs(16, 64) < 0.8 * BucketCost.SEED[4]);
+    // A knot's first round may carry a compile: not taken.
+    c.sample(16, 48, 1e6);
+    try testing.expectApproxEqAbs(seed48, c.verifyMs(16, 48), 1e-3);
+    // A stall moves it an eighth at most, then a steady new speed is its running mean.
+    c.sample(16, 48, 1e6);
+    try testing.expect(c.verifyMs(16, 48) <= seed48 * 1.125 + 1e-3);
+    for (0..60) |_| c.sample(16, 48, 80);
+    try testing.expectApproxEqAbs(@as(f32, 80), c.verifyMs(16, 48), 0.5);
+    // 64 and 32 have no rounds of their own: they move with 48, the nearest taught knot.
+    try testing.expectApproxEqAbs(BucketCost.SEED[4] * 80 / seed48, c.verifyMs(16, 64), 0.5);
+    try testing.expectApproxEqAbs(BucketCost.SEED[2] * 80 / seed48, c.verifyMs(16, 32), 0.5);
+    // Once 16 has its own rounds, 24 follows it, the nearer.
+    for (0..60) |_| c.sample(16, 16, 40);
+    try testing.expectApproxEqAbs(@as(f32, 40), c.verifyMs(16, 16), 0.5);
+    try testing.expectApproxEqAbs(BucketCost.SEED[1] * 40 / BucketCost.SEED[0], c.verifyMs(16, 24), 0.5);
+    // 64's own rounds take over from 48's.
+    for (0..60) |_| c.sample(16, 64, 150);
+    try testing.expectApproxEqAbs(@as(f32, 150), c.verifyMs(16, 64), 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 80), c.verifyMs(16, 48), 0.5);
     c.sample(16, 64, std.math.nan(f32));
-    for (0..200) |_| c.sampleDraft(16, 6.68);
+    try testing.expectApproxEqAbs(@as(f32, 150), c.verifyMs(16, 64), 0.5);
+    // The draft runs on its rounds the same way.
+    c.sampleDraft(16, 1e6);
+    try testing.expectApproxEqAbs(@as(f32, 3.75 + 0.425 * 16), c.draftMs(16), 1e-3);
+    for (0..60) |_| c.sampleDraft(16, 6.68);
     try testing.expectApproxEqAbs(@as(f32, 6.68), c.draftMs(16), 0.1);
 }
 
@@ -830,19 +890,19 @@ fn survivals(a: []const f32, out: []f32) []const f32 {
     return out[0..a.len];
 }
 
-// Acceptance a place (P(draft j kept | the drafts before it were)), the deeper places on the third's rate.
-const CODE_LIKE = [5]f32{ 0.90, 0.87, 0.86, 0.86, 0.86 };
+// Acceptance a place (P(draft j kept | the drafts before it were)), as deep as a bucketed slot verifies.
+const CODE_LIKE = [BUCKET_DEPTH]f32{ 0.90, 0.87, 0.86 };
 // Measured prose at 16 users: 1.59 / 1.88 / 2.02 tokens a user a round at forced depth 1 / 2 / 3.
-const PROSE = [5]f32{ 0.59, 0.49, 0.48, 0.48, 0.48 };
-const BORDERLINE = [5]f32{ 0.76, 0.65, 0.40, 0.40, 0.40 };
+const PROSE = [BUCKET_DEPTH]f32{ 0.59, 0.49, 0.48 };
+const BORDERLINE = [BUCKET_DEPTH]f32{ 0.76, 0.65, 0.40 };
 const ALL_STAGE: [16]bool = @splat(true);
 // A slot's counts before its first round (`BucketCost.rates` never reads their prior).
 const FRESH: spec_rounds.Acceptance = .{ .prior = 0 };
 
 /// Slots 0..7 at `a`'s acceptance and 8..15 at `b`'s, planned on the seeded table.
-fn planHalves(a: *const [5]f32, b: *const [5]f32, depth: *[16]u32) BucketPlan {
+fn planHalves(a: *const [BUCKET_DEPTH]f32, b: *const [BUCKET_DEPTH]f32, depth: *[16]u32) BucketPlan {
     const c: BucketCost = .{};
-    var buf: [2][5]f32 = undefined;
+    var buf: [2][BUCKET_DEPTH]f32 = undefined;
     var s: [16][]const f32 = undefined;
     @memset(s[0..8], survivals(a, &buf[0]));
     @memset(s[8..], survivals(b, &buf[1]));
@@ -852,9 +912,10 @@ fn planHalves(a: *const [5]f32, b: *const [5]f32, depth: *[16]u32) BucketPlan {
 test "planBuckets: code-like acceptance (0.90 / 0.87 / 0.86) goes wide on the pair's table" {
     var depth: [16]u32 = undefined;
     const p = planHalves(&CODE_LIKE, &CODE_LIKE, &depth);
-    try testing.expectEqual(@as(u32, 64), p.rows);
+    // 64 rows at depth 3 pay within 2% of 48 at depth 2: the fewer rows.
+    try testing.expectEqual(@as(u32, 48), p.rows);
     try testing.expectEqual(@as(u32, 16), p.staged);
-    for (depth) |d| try testing.expectEqual(@as(u32, 3), d);
+    for (depth) |d| try testing.expectEqual(@as(u32, 2), d);
     const c: BucketCost = .{};
     try testing.expect(p.tokens / p.ms > (1 + WIDE_MARGIN) * 16 / c.verifyMs(16, 16));
 }
@@ -868,26 +929,24 @@ test "planBuckets: measured prose acceptance stays at the plain step, no slot st
     for (depth) |d| try testing.expectEqual(@as(u32, 0), d);
 }
 
-test "planBuckets: a mixed batch splits, code-like slots verify deep and the others ride the spare rows shallow" {
+test "planBuckets: a mixed batch splits, prose slots plain and borderline ones shallow beside code-like slots" {
     var depth: [16]u32 = undefined;
-    for ([_]*const [5]f32{ &PROSE, &BORDERLINE }) |other| {
-        const p = planHalves(&CODE_LIKE, other, &depth);
-        try testing.expectEqual(@as(u32, 64), p.rows);
-        for (depth[0..8]) |d| try testing.expectEqual(@as(u32, 5), d);
-        for (depth[8..]) |d| try testing.expectEqual(@as(u32, 1), d);
-    }
-    // Alone, 16 borderline slots buy 48 rows at depth 2: 36.1 tokens in 119.2 ms beat the plain step by 6%.
-    const p = planHalves(&BORDERLINE, &BORDERLINE, &depth);
-    try testing.expectEqual(@as(u32, 48), p.rows);
-    for (depth) |d| try testing.expectEqual(@as(u32, 2), d);
+    const p = planHalves(&CODE_LIKE, &PROSE, &depth);
+    try testing.expectEqual(@as(u32, 32), p.rows);
+    for (depth[0..8]) |d| try testing.expectEqual(@as(u32, 2), d);
+    for (depth[8..]) |d| try testing.expectEqual(@as(u32, 0), d);
+    const q = planHalves(&CODE_LIKE, &BORDERLINE, &depth);
+    try testing.expectEqual(@as(u32, 48), q.rows);
+    for (depth[0..8]) |d| try testing.expectEqual(@as(u32, 3), d);
+    for (depth[8..]) |d| try testing.expectEqual(@as(u32, 1), d);
 }
 
 test "planBuckets: a round that drafts must beat the plain step by the margin" {
     const c: BucketCost = .{};
     const plain = 16 / c.verifyMs(16, 16);
     var depth: [16]u32 = undefined;
-    // Two places at s and s^2: only 48 rows hold them all, 4% and 6.5% over the plain step.
-    for ([_]f32{ 0.71, 0.73 }, [_]u32{ 16, 48 }) |a, want| {
+    // Two places at s and s^2, the best at 48 rows: 4% and 6.8% over the plain step.
+    for ([_]f32{ 0.72, 0.745 }, [_]u32{ 16, 48 }) |a, want| {
         var buf: [2]f32 = undefined;
         var s: [16][]const f32 = @splat(survivals(&.{ a, a }, &buf));
         const wide = 16 * (1 + a + a * a) / (c.verifyMs(16, 48) + c.draftMs(16));
@@ -927,15 +986,15 @@ const Tally = struct { drafted: u32 = 0, staged: [16]u32 = @splat(0), verified: 
 
 /// `rounds` group rounds of 16 slots on the seeded table, slot k keeping each draft at `keep[k]` a place (a seeded
 /// draw), its counts learning from its verified drafts and fading while unstaged.
-fn groupRounds(keep: *const [16][5]f32, rounds: usize) Tally {
+fn groupRounds(keep: *const [16][BUCKET_DEPTH]f32, rounds: usize) Tally {
     var c: BucketCost = .{};
     var acc: [16]spec_rounds.Acceptance = @splat(FRESH);
     var prng = std.Random.DefaultPrng.init(7);
     const rnd = prng.random();
     var t: Tally = .{};
     for (0..rounds) |_| {
-        var rate: [16][5]f32 = undefined;
-        var buf: [16][5]f32 = undefined;
+        var rate: [16][BUCKET_DEPTH]f32 = undefined;
+        var buf: [16][BUCKET_DEPTH]f32 = undefined;
         var s: [16][]const f32 = undefined;
         for (&rate, &buf, &s, &acc) |*r, *b, *x, *a| {
             c.rates(a, r);
@@ -960,16 +1019,17 @@ fn groupRounds(keep: *const [16][5]f32, rounds: usize) Tally {
 }
 
 test "BucketCost: over a group's rounds a prose crowd stays plain after its first rounds, a code crowd drafts every round, a mixed one splits" {
-    const prose = groupRounds(&@as([16][5]f32, @splat(PROSE)), 400);
+    const prose = groupRounds(&@as([16][BUCKET_DEPTH]f32, @splat(PROSE)), 400);
     // The cold model's first rounds measure the crowd; then it probes again only rarely.
     try testing.expect(prose.drafted >= 1 and prose.drafted <= 16);
-    const code = groupRounds(&@as([16][5]f32, @splat(CODE_LIKE)), 150);
+    const code = groupRounds(&@as([16][BUCKET_DEPTH]f32, @splat(CODE_LIKE)), 150);
     try testing.expectEqual(@as(u32, 150), code.drafted);
     for (code.staged) |st| try testing.expectEqual(@as(u32, 150), st);
     var total: u32 = 0;
     for (code.verified) |v| total += v;
-    try testing.expectEqual(@as(u32, 48 * 150), total);
-    var keep: [16][5]f32 = @splat(CODE_LIKE);
+    // Every round at 48 rows, two drafts a slot.
+    try testing.expectEqual(@as(u32, 32 * 150), total);
+    var keep: [16][BUCKET_DEPTH]f32 = @splat(CODE_LIKE);
     for (keep[8..]) |*x| x.* = PROSE;
     const mixed = groupRounds(&keep, 200);
     try testing.expectEqual(@as(u32, 200), mixed.drafted);
@@ -993,23 +1053,35 @@ test "Drafting.groupStages: a forced depth decides over the buckets and the back
 
 test "planBuckets: a slot whose rows in the bucket are worth less than its own draft is not staged" {
     const c: BucketCost = .{};
-    const sure = [_]f32{ 0.97, 0.95, 0.93, 0.9 };
+    const sure = [_]f32{ 0.97, 0.95, 0.93 };
     const weak = [_]f32{0.1};
     var s: [16][]const f32 = undefined;
-    for (s[0..11]) |*x| x.* = &sure;
-    for (s[11..]) |*x| x.* = &weak;
+    for (s[0..10]) |*x| x.* = &sure;
+    for (s[10..]) |*x| x.* = &weak;
     const stages: [16]bool = @splat(true);
     var depth: [16]u32 = undefined;
     const p = planBuckets(&s, &stages, &c, &depth);
-    try testing.expectEqual(@as(u32, 64), p.bucket);
-    try testing.expectEqual(@as(u32, 11), p.staged);
-    for (depth[0..11]) |d| try testing.expectEqual(@as(u32, 4), d);
-    for (depth[11..]) |d| try testing.expectEqual(@as(u32, 0), d);
-    // A copy's rows take no draft: the same weak survival rides the bucket's spare rows.
+    try testing.expectEqual(@as(u32, 48), p.bucket);
+    try testing.expectEqual(@as(u32, 10), p.staged);
+    for (depth[0..10]) |d| try testing.expectEqual(@as(u32, 3), d);
+    for (depth[10..]) |d| try testing.expectEqual(@as(u32, 0), d);
+    // A copy's rows take no draft: the same weak survival rides the bucket's two spare rows.
     var copies: [16]bool = @splat(true);
-    for (copies[11..]) |*x| x.* = false;
+    for (copies[10..]) |*x| x.* = false;
     _ = planBuckets(&s, &copies, &c, &depth);
-    for (depth[11..15]) |d| try testing.expectEqual(@as(u32, 1), d);
+    for (depth[10..12]) |d| try testing.expectEqual(@as(u32, 1), d);
+    for (depth[12..]) |d| try testing.expectEqual(@as(u32, 0), d);
+}
+
+test "planBuckets: a stage slot verifies at most BUCKET_DEPTH drafts, a copy deeper" {
+    const c: BucketCost = .{};
+    const sure = [_]f32{ 0.97, 0.94, 0.91, 0.88, 0.85 };
+    var s: [8][]const f32 = @splat(&sure);
+    var depth: [8]u32 = undefined;
+    _ = planBuckets(&s, &@as([8]bool, @splat(true)), &c, &depth);
+    for (depth) |d| try testing.expectEqual(@as(u32, BUCKET_DEPTH), d);
+    _ = planBuckets(&s, &@as([8]bool, @splat(false)), &c, &depth);
+    for (depth) |d| try testing.expectEqual(@as(u32, 5), d);
 }
 
 test "planBuckets: few slots take rows one at a time within 16, a poisoned survival is none, and no drafts is the plain step" {

@@ -197,7 +197,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (bucketed) {
         if (!buckets_logged) {
             const t = dflash_policy.BucketCost.SEED;
-            log.info("[dspark-group] bucketed verify engaged: rows 16/24/32/48/64 at 16 slots priced {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms, draft {d:.1} ms for 16 slots, a round drafts only to beat the plain step by {d:.0}%\n", .{ t[0], t[1], t[2], t[3], t[4], bcost.draftMs(16), 100 * dflash_policy.WIDE_MARGIN });
+            log.info("[dspark-group] bucketed verify engaged: rows 16/24/32/48/64 at 16 slots seeded {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms and draft {d:.1} ms for 16 slots, then measured; up to {d} drafts a slot; a round drafts only to beat the plain step by {d:.0}%\n", .{ t[0], t[1], t[2], t[3], t[4], bcost.draftMs(16), dflash_policy.BUCKET_DEPTH, 100 * dflash_policy.WIDE_MARGIN });
             buckets_logged = true;
         }
         expect = planGroupBuckets(gens, kinds[0..n], drafts[0..n], caps[0..n], suffix[0..n], mdl.ds_block, bcost, depth[0..n]);
