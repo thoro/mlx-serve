@@ -4,6 +4,8 @@
 //! candidate blocks (a block's value is its largest score): a pick lies among the K + 1 best blocks, so the picks come
 //! from the keys of the KBLK best blocks. The candidate source keeps KB of them for the later index layers, whose
 //! scores arrive gathered to them (`cand`); a row beyond one threadgroup's blocks is cut in chunks and merged.
+//! A prompt launch's rows take the same routes for their picks (`selectWide`): the kernels run a threadgroup a row,
+//! so the row count is the grid's height.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -46,6 +48,8 @@ const whole_bpt_picks: usize = 4;
 const chunk_blocks_cand: usize = 16384;
 /// Chunks a row may have: the longest row is `max_chunks * chunk_blocks_cand * bs` scores, beyond it the caller's chain.
 const max_chunks: usize = 8;
+/// The most rows a prompt launch brings (`selectWide`): a chunk half's. A wider call keeps the caller's chain.
+pub const wide_rows: usize = 16384;
 
 /// The model's shapes: picks a row, keys a block, blocks the candidate source keeps.
 pub const Geom = struct {
@@ -207,9 +211,24 @@ pub fn select(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, a: Args
 }
 
 pub fn selectG(sc: *Scope, g: Geom, k: *const Kernels, a: Args) !?Out {
+    return selectRows(sc, g, k, a, decode.max_rows);
+}
+
+/// The picks `[R, k]` of a prompt launch's rows from their scores `[R, n]`, up to `wide_rows` rows: `select`'s picks
+/// by its routes that make no candidate blocks, each reading a score once. Null where no instantiation covers `n`.
+pub fn selectWide(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, scores: A, p0: usize, ratio: usize) !?A {
+    return selectWideG(sc, Geom.of(m), k, scores, p0, ratio);
+}
+
+pub fn selectWideG(sc: *Scope, g: Geom, k: *const Kernels, scores: A, p0: usize, ratio: usize) !?A {
+    const out = (try selectRows(sc, g, k, .{ .scores = scores, .p0 = p0, .ratio = ratio }, wide_rows)) orelse return null;
+    return out.picks;
+}
+
+fn selectRows(sc: *Scope, g: Geom, k: *const Kernels, a: Args, max_rows: usize) !?Out {
     if (!mlx.streamIsGpu(sc.s) or mlx.mlx_array_dtype(a.scores) != .float32) return null;
     const sh = mlx.getShape(a.scores);
-    if (sh.len != 2 or sh[0] < 1 or sh[0] > decode.max_rows or sh[1] < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return null;
+    if (sh.len != 2 or sh[0] < 1 or sh[0] > max_rows or sh[1] < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return null;
     const rows: usize = @intCast(sh[0]);
     const n: usize = @intCast(sh[1]);
     const tg: usize = @intCast(k.tg);
@@ -355,8 +374,17 @@ const Sel = struct {
     pub const Params = struct { mode: Mode, kbl: usize = 2048 };
     const g: Geom = .{};
 
+    /// The most rows the wrapper brings a launch: a decode call's, or a prompt launch's on `selectWide`'s routes.
+    fn rowsMax(p: Params) usize {
+        return switch (p.mode) {
+            .gathered => decode.max_rows,
+            .pick => wide_rows,
+            .whole, .chunk, .merge => if (p.kbl == g.k + 1) wide_rows else decode.max_rows,
+        };
+    }
+
     fn plan(p: Params, s: Shape) ?Plan {
-        if (s.rows < 1 or s.rows > decode.max_rows) return null;
+        if (s.rows < 1 or s.rows > rowsMax(p)) return null;
         const tg = contract_tg;
         return switch (p.mode) {
             .pick => if (s.n < 1 or s.n > route_ept * tg) null else pickPlan(g, tg, s.rows, s.n, false),
@@ -512,7 +540,7 @@ pub fn register(set: *kc.Set) !void {
         .out = .u32,
         .nan = nan_rule,
         .tiles = .{ rows_edge, .{ .size = route_ept * contract_tg }, .{} },
-        .served = &.{ .{ .rows = 6, .n = 4096, .k = 1 }, .{ .rows = 1, .n = 3, .k = 1 }, .{ .rows = 2, .n = route_ept * contract_tg, .k = 1 } },
+        .served = &.{ .{ .rows = 6, .n = 4096, .k = 1 }, .{ .rows = 1, .n = 3, .k = 1 }, .{ .rows = 2, .n = route_ept * contract_tg, .k = 1 }, .{ .rows = 256, .n = 9248, .k = 1 } },
     });
     try kit.add(set, Sel, &pick_l, .{ .mode = .gathered }, .{
         .name = "dsv41 dec topk (picks, gathered to the candidate blocks)",
@@ -525,6 +553,9 @@ pub fn register(set: *kc.Set) !void {
     });
     inline for (.{ 2048, 513 }) |kbl| {
         const whole_n = comptime wholeBlocks(kbl, contract_tg) * 8;
+        // A tensor rank's rows of a prompt span, on the routes that make no candidate blocks: a padded key count.
+        const span_part = if (kbl >= 1024) [_]Shape{} else [_]Shape{.{ .rows = 128, .n = 18400, .k = 1 }};
+        const span_part_long = if (kbl >= 1024) [_]Shape{} else [_]Shape{.{ .rows = 128, .n = 65568, .k = 1 }};
         try kit.add(set, Sel, &whole_l, .{ .mode = .whole, .kbl = kbl }, .{
             .name = std.fmt.comptimePrint("dsv41 dec topk (blocks and picks of a row, {d} blocks)", .{kbl}),
             .accum = .none,
@@ -532,7 +563,7 @@ pub fn register(set: *kc.Set) !void {
             .out = .u32,
             .nan = nan_rule,
             .tiles = .{ rows_edge, .{ .size = whole_n, .min = route_ept * contract_tg + 1 }, .{} },
-            .served = &.{ .{ .rows = 2, .n = 20000, .k = 1 }, .{ .rows = 6, .n = whole_n, .k = 1 } },
+            .served = &([_]Shape{ .{ .rows = 2, .n = 20000, .k = 1 }, .{ .rows = 6, .n = whole_n, .k = 1 } } ++ span_part),
         });
         const long_max = max_chunks * chunk_blocks_cand * 8;
         const long_tiles: [3]spec.Tile = .{ rows_edge, .{ .size = long_max, .min = whole_n + 1 }, .{} };
@@ -541,7 +572,7 @@ pub fn register(set: *kc.Set) !void {
         const long_served: []const Shape = &(if (kbl >= 1024)
             [_]Shape{.{ .rows = 1, .n = whole_n + 1, .k = 1 }} ++ ladder
         else
-            [_]Shape{ .{ .rows = 1, .n = whole_n + 1, .k = 1 }, .{ .rows = 1, .n = 65537, .k = 1 }, .{ .rows = 1, .n = 131073, .k = 1 } } ++ ladder);
+            [_]Shape{ .{ .rows = 1, .n = whole_n + 1, .k = 1 }, .{ .rows = 1, .n = 65537, .k = 1 }, .{ .rows = 1, .n = 131073, .k = 1 } } ++ ladder ++ span_part_long);
         try kit.add(set, Sel, &chunk_l, .{ .mode = .chunk, .kbl = kbl }, .{
             .name = std.fmt.comptimePrint("dsv41 dec topk (a chunk's best blocks, {d} blocks)", .{kbl}),
             .accum = .none,
@@ -977,6 +1008,134 @@ test "dsv41 dec topk: picks and candidate blocks equal today's topkRows chain" {
     }
 }
 
+fn sameKernel(a: Plan, b: Plan) bool {
+    if (a.tg != b.tg or a.n_targs != b.n_targs) return false;
+    for (a.targs[0..a.n_targs], b.targs[0..b.n_targs]) |x, y| {
+        if (!std.mem.eql(u8, std.mem.span(x.name), std.mem.span(y.name)) or !std.meta.eql(x.v, y.v)) return false;
+    }
+    return true;
+}
+
+test "dsv41 dec topk: a prompt launch runs a decode row's instantiations, its rows the grid's height alone" {
+    const g: Geom = .{};
+    const tg = contract_tg;
+    const rows = 128;
+    // The widths of the picks test below: the register route, a row's blocks, chunks at every size.
+    for ([_]usize{ 600, 9248, 16384, 16416, 18412, 32768, 36896, 73760, 147488, 278496, 495584, 1048576 }) |n| {
+        if (n <= route_ept * tg) {
+            const one = pickPlan(g, tg, 1, n, false).?;
+            const many = pickPlan(g, tg, rows, n, false).?;
+            try testing.expect(sameKernel(one, many));
+            try testing.expectEqual([2]usize{ tg, rows }, many.threads);
+        } else if (wholePlan(g, tg, 1, n, g.k + 1)) |one| {
+            const many = wholePlan(g, tg, rows, n, g.k + 1).?;
+            try testing.expect(sameKernel(one, many));
+            try testing.expectEqual([2]usize{ tg, rows }, many.threads);
+        } else {
+            const one = longPlans(g, tg, 1, n, g.k + 1).?;
+            const many = longPlans(g, tg, rows, n, g.k + 1).?;
+            try testing.expect(sameKernel(one.chunk, many.chunk) and sameKernel(one.merge, many.merge));
+            try testing.expectEqual([2]usize{ one.chunks * tg, rows }, many.chunk.threads);
+            try testing.expectEqual([2]usize{ tg, rows }, many.merge.threads);
+        }
+    }
+    // One key past the longest row has no plan: the caller keeps its chain.
+    try testing.expect(longPlans(g, tg, rows, max_chunks * chunk_blocks_cand * g.bs + 1, g.k + 1) == null);
+}
+
+/// A prompt launch: `rows` rows at p0.., scored over `n` keys; row r sees the first (p0 + r + 1) / ratio of them.
+const Launch = struct { rows: usize, n: usize, p0: usize, ratio: usize = 2 };
+
+/// A tensor rank's 128 rows, from row `at`, of a 256-row span whose last row sees `nb` keys, scored over the pair's
+/// padded count while the cache holds `present` keys.
+fn spanPart(nb: usize, present: usize, at: usize) Launch {
+    return .{ .rows = 128, .n = @import("../prompt/idx_group.zig").padKeys(nb, present), .p0 = 2 * nb - 256 + at };
+}
+
+const Draw = enum { coarse, fine, flat };
+
+/// A launch's scores `[rows, n]` f32, made on the GPU: -inf from each row's reach on. `coarse`: a normal draw rounded
+/// to quarters (ties at every rank) with about one score in forty -inf; `fine`: the draw; `flat`: every score equal.
+fn launchScores(sc: *Scope, l: Launch, draw: Draw, seed: u64) !A {
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, seed));
+    var r = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&r, &[_]c_int{ ci(l.rows), ci(l.n) }, 2, .float32, 0, 1, key, sc.s));
+    const x = try keep(sc, r);
+    const ninf_a = try keep(sc, mlx.mlx_array_new_float(ninf));
+    const four = try keep(sc, mlx.mlx_array_new_float(4));
+    const made = switch (draw) {
+        .coarse => try mop3(sc, try mop(sc, mlx.mlx_greater, x, try keep(sc, mlx.mlx_array_new_float(2))), ninf_a, try mop(sc, mlx.mlx_divide, try mop1(sc, mlx.mlx_floor, try mop(sc, mlx.mlx_multiply, x, four)), four)),
+        .fine => x,
+        .flat => try mop(sc, mlx.mlx_add, try zeros(sc, &.{ ci(l.rows), ci(l.n) }, .float32), four),
+    };
+    var ar = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_arange(&ar, 0, @floatFromInt(l.n), 1, .int32, sc.s));
+    _ = try keep(sc, ar);
+    var col = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&col, ar, &[_]c_int{ 1, ci(l.n) }, 2, sc.s));
+    _ = try keep(sc, col);
+    const lens = try lensArr(sc, l.rows, l.p0, l.ratio);
+    return mop3(sc, try mop(sc, mlx.mlx_less, col, lens.arr), made, ninf_a);
+}
+
+test "dsv41 dec topk: a prompt launch's picks equal topkRows and its mask at a span part's rows, padded key counts and ties" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var ks = try Kernels.build();
+    defer ks.deinit();
+    try probe(gpa, &ks, mlx.gpuStream());
+    var m = try todayModel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
+    const g: Geom = .{};
+    // Each route at its edges: the row in registers (600 keys, where the first rows see fewer than they keep picks;
+    // 9248; 16384), a row's blocks in one threadgroup (16416; 32768), chunks and their merge at every chunk size up
+    // to the longest row. Then a whole span at a count that fills no block, and launches of more rows, a half's too.
+    const launches = [_]Launch{
+        spanPart(600, 600, 0),
+        spanPart(8320, 16384, 128),
+        spanPart(16384, 16384, 0),
+        spanPart(16384, 24576, 128),
+        spanPart(32768, 32768, 128),
+        spanPart(32896, 49152, 0),
+        spanPart(65664, 81920, 128),
+        spanPart(135168, 151552, 0),
+        spanPart(262272, 278528, 128),
+        spanPart(494940, 495616, 0),
+        spanPart(1048576, 1048576, 128),
+        .{ .rows = 256, .n = 18412, .p0 = 2 * 18412 - 256 },
+        .{ .rows = 1024, .n = 36896, .p0 = 2 * 36864 - 1024 },
+        .{ .rows = 2048, .n = 20000, .p0 = 2 * 20000 - 2048 },
+        .{ .rows = wide_rows, .n = 600, .p0 = 0, .ratio = 32 },
+    };
+    const part_n = [_]usize{ 600, 9248, 16384, 16416, 32768, 36896, 73760, 147488, 278496, 495584, 1048576 };
+    for (part_n, launches[0..part_n.len]) |n, l| try testing.expectEqual(n, l.n);
+    for (launches, 0..) |l, li| {
+        // No row sees a key past the launch's width, and the chain keeps 512 picks a row.
+        try testing.expect((l.p0 + l.rows) / l.ratio <= l.n and l.n >= g.k);
+        for (std.enums.values(Draw)) |draw| {
+            var sc = Scope.init(gpa, mlx.gpuStream());
+            defer sc.deinit();
+            const x = try launchScores(&sc, l, draw, 100 + li);
+            const got_a = (try selectWideG(&sc, g, &ks, x, l.p0, l.ratio)) orelse return error.Declined;
+            const want = try dsv41.hostI32(try todayPicks(&sc, &m, x, l.p0, l.ratio));
+            defer gpa.free(want);
+            const got = try dsv41.hostI32(got_a);
+            defer gpa.free(got);
+            const label = try std.fmt.allocPrint(gpa, "{d} rows, n {d}, {t}", .{ l.rows, l.n, draw });
+            defer gpa.free(label);
+            try expectRows(label, got, want, g.k);
+        }
+    }
+    // A launch past the entry's rows, or a row past the longest the chunks cover, is the caller's chain's.
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    try testing.expect(try selectWideG(&sc, g, &ks, try zeros(&sc, &.{ ci(wide_rows + 1), 8 }, .float32), 0, 1) == null);
+    try testing.expect(try selectWideG(&sc, g, &ks, try zeros(&sc, &.{ 1, ci(max_chunks * chunk_blocks_cand * g.bs + 8) }, .float32), 0, 1) == null);
+}
+
 const touch_src = "const uint i = thread_position_in_grid.x; out[i] = x[i] + float(as_type<uint>(prev[0]) & 0u);";
 
 /// One chain of the ubench: every step makes the scores of a copy from the previous step's output (a streaming kernel,
@@ -1010,7 +1169,10 @@ const Chain = struct {
         const s2 = (try run(sc, self.touch, &.{ x, self.prev }, .{ .threads = .{ mlx.mlx_array_size(x), 1 }, .tg = 256, .outs = .{ .{ .shape = .{ sh[0], sh[1], 0 }, .ndim = 2, .dt = .float32 }, .{} }, .n_outs = 1, .targs = undefined, .n_targs = 0 }))[0];
         const out: A = switch (self.arm) {
             .head => s2,
-            .mine => (try selectG(sc, self.g, self.ks, .{ .scores = s2, .cand = if (self.kind == .gathered) self.cands[i % self.cands.len] else none, .p0 = self.p0, .ratio = self.ratio, .made = self.kind == .made })).?.picks,
+            .mine => if (self.rows > decode.max_rows)
+                (try selectWideG(sc, self.g, self.ks, s2, self.p0, self.ratio)).?
+            else
+                (try selectG(sc, self.g, self.ks, .{ .scores = s2, .cand = if (self.kind == .gathered) self.cands[i % self.cands.len] else none, .p0 = self.p0, .ratio = self.ratio, .made = self.kind == .made })).?.picks,
             .today => switch (self.kind) {
                 .plain => try todayPicks(sc, self.mdl, s2, self.p0, self.ratio),
                 .made => blk: {
@@ -1075,9 +1237,11 @@ test "dsv41 dec topk: ubench" {
         .{ .kind = .gathered, .n = 131072 }, .{ .kind = .gathered, .n = 1048576 },
     };
     const copies = 4;
-    for (scenes) |sn| for ([_]usize{ 1, 6 }) |rows| {
+    // A plain scene also runs at a tensor rank's 128 rows of a prompt span, the picks `selectWideG` gives them.
+    for (scenes) |sn| for ([_]usize{ 1, 6, 128 }) |rows| {
         var tag: [48]u8 = undefined;
         if (!sceneOn(try std.fmt.bufPrint(&tag, "{t} {d}", .{ sn.kind, sn.n }))) continue;
+        if (rows > decode.max_rows and sn.kind != .plain) continue;
         const ratio: usize = if (sn.kind == .plain) 2 else 1;
         const c: Case = .{ .rows = rows, .n = sn.n, .ratio = ratio };
         var full: [copies]A = undefined;
@@ -1137,7 +1301,8 @@ test "dsv41 dec topk: ubench" {
             };
             if (on_slots and arm == .today) continue;
             if (!on_slots and sn.kind == .gathered and arm == .mine) continue;
-            const us = try decode.chainUs(&ch, 24);
+            // A span part's scores are 512 MiB at the longest row: fewer steps bound what a chain holds.
+            const us = try decode.chainUs(&ch, if (rows > decode.max_rows) 4 else 24);
             switch (arm) {
                 .head => if (on_slots) {
                     head_mine = us;
@@ -1165,7 +1330,7 @@ test "dsv41 dec topk: each declared launch is the wrapper's, byte for byte" {
     defer ks.deinit();
     try probe(a, &ks, mlx.gpuStream());
     const g: Geom = .{};
-    const Served = struct { l: *const metal.Launch, p: Sel.Params, shape: Shape, made: bool };
+    const Served = struct { l: *const metal.Launch, p: Sel.Params, shape: Shape, made: bool, wide: bool = false };
     for ([_]Served{
         .{ .l = &pick_l, .p = .{ .mode = .pick }, .shape = .{ .rows = 3, .n = 5000, .k = 1 }, .made = false },
         .{ .l = &pick_l, .p = .{ .mode = .gathered }, .shape = .{ .rows = 3, .n = 16384, .k = 1 }, .made = false },
@@ -1173,6 +1338,9 @@ test "dsv41 dec topk: each declared launch is the wrapper's, byte for byte" {
         .{ .l = &whole_l, .p = .{ .mode = .whole, .kbl = 513 }, .shape = .{ .rows = 2, .n = 30000, .k = 1 }, .made = false },
         .{ .l = &merge_l, .p = .{ .mode = .merge, .kbl = 2048 }, .shape = .{ .rows = 2, .n = 140001, .k = 1 }, .made = true },
         .{ .l = &merge_l, .p = .{ .mode = .merge, .kbl = 513 }, .shape = .{ .rows = 2, .n = 140001, .k = 1 }, .made = false },
+        .{ .l = &pick_l, .p = .{ .mode = .pick }, .shape = .{ .rows = 256, .n = 9248, .k = 1 }, .made = false, .wide = true },
+        .{ .l = &whole_l, .p = .{ .mode = .whole, .kbl = 513 }, .shape = .{ .rows = 128, .n = 18400, .k = 1 }, .made = false, .wide = true },
+        .{ .l = &merge_l, .p = .{ .mode = .merge, .kbl = 513 }, .shape = .{ .rows = 128, .n = 65568, .k = 1 }, .made = false, .wide = true },
     }) |sv| {
         const c = try a.create(kit.Case(Sel));
         c.* = .init(a, sv.l, sv.p);
@@ -1187,7 +1355,10 @@ test "dsv41 dec topk: each declared launch is the wrapper's, byte for byte" {
         var sc = Scope.init(a, mlx.gpuStream());
         defer sc.deinit();
         const meta = c.in(1);
-        const out = (try selectG(&sc, g, &ks, .{ .scores = c.args[0], .cand = if (sv.p.mode == .gathered) c.args[2] else none, .p0 = @intFromFloat(meta[0]), .ratio = @intFromFloat(meta[1]), .made = sv.made })) orelse return error.Declined;
+        const out: Out = if (sv.wide)
+            .{ .picks = (try selectWideG(&sc, g, &ks, c.args[0], @intFromFloat(meta[0]), @intFromFloat(meta[1]))) orelse return error.Declined }
+        else
+            (try selectG(&sc, g, &ks, .{ .scores = c.args[0], .cand = if (sv.p.mode == .gathered) c.args[2] else none, .p0 = @intFromFloat(meta[0]), .ratio = @intFromFloat(meta[1]), .made = sv.made })) orelse return error.Declined;
         const picks = try dsv41.hostI32(out.picks);
         defer a.free(picks);
         try testing.expectEqualSlices(u8, want[0 .. picks.len * 4], std.mem.sliceAsBytes(picks));

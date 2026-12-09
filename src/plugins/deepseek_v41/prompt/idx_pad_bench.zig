@@ -2,7 +2,9 @@
 //! picks), each span's scores at its own size against a tensor pair's padded sizes (`idx_group.padKeys`), under named
 //! MLX buffer-pool caps. A third arm pads to the class boundary itself (`idx_group.padKeysAligned`): the same pool
 //! behaviour, with every score row a multiple of a large power of two bytes after the one before. On NAX the scores
-//! run on the wide indexer kernel, as a pair's split spans do; each line names the scorer.
+//! run on the wide indexer kernel, as a pair's split spans do; each line names the scorer. A fourth arm picks from
+//! the padded scores as a pair does, on the decode top-k's block pipeline (`decode/topk.zig` `selectWide`); the other
+//! arms pick with `topkRows`.
 //!
 //! A rep is the next chunk of the prompt, so its score sizes are new to the pool, as in a prompt. After every index
 //! layer come the "other" buffers: a set the size of a rank's hc stream, live together and then dropped, as the wide
@@ -17,6 +19,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const device = @import("../../../mlx/device.zig");
 const env = @import("../../../env.zig");
 const igroup = @import("idx_group.zig");
+const dtopk = @import("../decode/topk.zig");
 
 const A = mlx.mlx_array;
 const Scope = dz.Scope;
@@ -35,12 +38,13 @@ const ws: f32 = 1.0 / @sqrt(@as(f32, 32 * 128));
 const stream_elems = (chunk / 2) * 4 * 5120;
 const other_bufs = 16;
 
-const Arm = enum { exact, padded, aligned };
+const Arm = enum { exact, padded, aligned, blocks };
 const n_arms = std.enums.values(Arm).len;
 
 /// The scorers and the top-k on a model shell, with the bench's inputs.
 const Bed = struct {
     m: dz.Dsv41Model,
+    blocks: dtopk.Kernels,
     sc: Scope,
     q: A,
     keys: A,
@@ -48,8 +52,10 @@ const Bed = struct {
     stream: A,
 
     fn init(max_keys: usize) !Bed {
-        var b: Bed = .{ .m = undefined, .sc = Scope.init(gpa, mlx.gpuStream()), .q = undefined, .keys = undefined, .w = undefined, .stream = undefined };
+        var b: Bed = .{ .m = undefined, .blocks = try dtopk.Kernels.build(), .sc = Scope.init(gpa, mlx.gpuStream()), .q = undefined, .keys = undefined, .w = undefined, .stream = undefined };
         errdefer b.sc.deinit();
+        errdefer b.blocks.deinit();
+        try dtopk.probe(gpa, &b.blocks, b.sc.s);
         b.m.idx_score_kernel = try dz.buildIdxScoreKernel();
         b.m.idx_tile_kernel = try dz.buildKernel("dsv41_index_tile", &dz.IDX_INS, &.{"scores"}, dz.IDX_TILE_SOURCE, "");
         b.m.idx_nax_kernel = if (device.naxAvailable()) try dz.buildIdxNaxKernel() else null;
@@ -79,6 +85,7 @@ const Bed = struct {
 
     fn deinit(b: *Bed) void {
         b.sc.deinit();
+        b.blocks.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ b.m.idx_score_kernel, b.m.idx_tile_kernel, b.m.topk_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (b.m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (b.m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -91,7 +98,7 @@ const Bed = struct {
     fn width(end: usize, k: usize, arm: Arm) usize {
         return switch (arm) {
             .exact => seen(end, k),
-            .padded => igroup.padKeys(seen(end, k), end),
+            .padded, .blocks => igroup.padKeys(seen(end, k), end),
             .aligned => igroup.padKeysAligned(seen(end, k), end),
         };
     }
@@ -100,6 +107,7 @@ const Bed = struct {
     fn picks(b: *const Bed, sc: *Scope, end: usize, k: usize, arm: Arm) !A {
         const at = 2 * end - chunk + k * dz.SPAN + part;
         const scores = try dz.indexScores(sc, &b.m, try sc.slice(b.q, 0, part, dz.SPAN), try sc.slice(b.keys, 0, 0, width(end, k, arm)), try sc.slice(b.w, 0, part, dz.SPAN), ws, at, 2);
+        if (arm == .blocks) return (try dtopk.selectWideG(sc, .{}, &b.blocks, scores, at, 2)) orelse return error.Declined;
         return dz.topkRows(sc, &b.m, scores, topk);
     }
 

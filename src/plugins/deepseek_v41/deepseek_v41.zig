@@ -2697,7 +2697,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts before the candidate source" else "in parts, one gather an index group" });
+    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
 
@@ -5261,9 +5261,11 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const rep = try sc.res(mlx.mlx_repeat_axis(&o, sh.cand, ci(bs), -1, sc.s), &o);
         scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, ninf);
     }
-    const idx = try topkRows(sc, m, scores, k);
-    // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
-    const picked = if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
+    const picked = (try blockPicks(sc, m, li, scores, p0, r, k)) orelse blk: {
+        const idx = try topkRows(sc, m, scores, k);
+        // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
+        break :blk if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
+    };
     // A profiled chunk picks before the next rows are scored, so the two stages do not run under each other.
     try profLap(m, .idx_topk, &.{ picked, sh.cand });
     if (m.trace) |t| {
@@ -5271,6 +5273,23 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
     }
     return picked;
+}
+
+/// Whether a wide call of `rows` rows at layer `li`, keeping `k` picks a row, takes them from `blockPicks`: on a
+/// tensor pair, a layer before the candidate source (its scores are neither cut to blocks nor masked) whose rows keep
+/// every pick.
+fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
+    const src = m.cfg.dsv41_candidate_source;
+    return m.pair_line and m.dec.topk != null and m.trace == null and rows > region_rows and
+        k == m.cfg.dsv4_index_topk and (src < 0 or li < @as(usize, @intCast(src)));
+}
+
+/// A wide call's picks from its scores `[L, width]` on the decode top-k's block pipeline (`dkern.topk.selectWide`),
+/// one read of a score where `topkRows` makes six. The ids are `topkRows` and its mask's: the pipeline drops a block
+/// whose scores are all -inf, and every key a row sees scores above -inf. Null: `topkRows`.
+fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize, r: usize, k: usize) !?A {
+    if (!blockPicksOn(m, li, dim(scores, 0), k)) return null;
+    return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
 }
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
@@ -15568,6 +15587,83 @@ test "dsv41 idx pad: an encoder index layer's split spans scored over padded key
     for ([_]bool{ false, true }) |line| {
         m.pair_line = line;
         try testing.expectEqual(line, idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+        };
+        try fixture.Group.expectSettled();
+    }
+}
+
+test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the indexer's own picks, whole and as padded parts" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 is an encoder index source (ratio 2, no candidate blocks). The fused kernels bring the block top-k.
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = 0, .fused = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    const topk: usize = m.cfg.dsv4_index_topk;
+    try testing.expect(m.dec.topk != null and m.layers[li].idx != null and m.ratio(li) == 2 and m.cfg.dsv41_candidate_source > li);
+    // Three whole spans and a short one, ending where the keys end.
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    // The cache's index keys are random rows: the indexer reads nothing else of the state. At 18432 keys a row's
+    // blocks fill one threadgroup, at 33792 they take chunks and a merge.
+    const cache = &st.layers[li].idx_k.?;
+    for ([_]usize{ 18432, 33792 }) |keys| {
+        try cache.append(try sc.keep(try fx.normal(&.{ ci(keys - cache.used), ci(cache.width) }, .bfloat16, 0, 1)), m.s);
+        const p0 = 2 * keys - L;
+        // Each span whole through `indexer`: first on `topkRows` and its mask, then as a pair picks, by blocks.
+        m.tp = null;
+        var want: [n_spans][]i32 = @splat(&.{});
+        defer for (want) |w| gpa.free(w);
+        for ([_]bool{ false, true }) |line| {
+            m.pair_line = line;
+            for (0..n_spans) |j| {
+                const lo = j * SPAN;
+                const hi = @min(L, lo + SPAN);
+                try testing.expectEqual(line, blockPicksOn(m, li, hi - lo, topk));
+                var sh: Shared = .{};
+                const got = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+                if (!line) {
+                    want[j] = got;
+                    continue;
+                }
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            }
+        }
+        // The pair's parts: each rank's 128 rows of a span over the padded key count, past a row in registers.
+        try testing.expect(blockPicksOn(m, li, SPAN / 2, topk) and idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
+        try testing.expect((p0 + SPAN) / 2 > 16384);
         var held: [2][4 * n_spans]A = @splat(@splat(none));
         defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
