@@ -14914,6 +14914,419 @@ test "dsv41 bench: a tensor rank's MXFP4 experts over an 8192-row prompt chunk, 
     std.debug.print("[dsv41-moep] rank MoE, 8192 rows x 6 of 384 experts, inter 1152: split {d:.2} ms, paired {d:.2} ms (medians of {d}), paired/split ratio median {d:.3} [{d:.3}, {d:.3}]; outputs bit-equal\n", .{ t[0][reps / 2], t[1][reps / 2], reps, ratio[reps / 2], ratio[0], ratio[reps - 1] });
 }
 
+/// The expert loads of the prompt experts ubench, fixed seed. `uniform`: every expert the same pairs. `lognormal`: an
+/// expert's weight exp(0.6 N(0, 1)), the draw of the earlier MoE benches. `zipf`: 1 / (rank + 11) over a shuffled
+/// expert order, the hottest expert about 9 times the mean. No prompt route dump exists to replay.
+const UbLoad = enum { uniform, lognormal, zipf };
+
+/// `ids`, `L` rows of `k` distinct experts of `E` under `load`, and their routing weights `ws`.
+fn ubRoutes(gpa: std.mem.Allocator, load: UbLoad, L: usize, k: usize, E: usize, ids: []u32, ws: []f32) !void {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    for (ws) |*w| w.* = 0.05 + rnd.float(f32);
+    if (load == .uniform) {
+        // Row l's pairs are 6l to 6l + 5 modulo E: distinct, and each expert takes L k / E of them.
+        for (ids, 0..) |*id, i| id.* = @intCast(i % E);
+        return;
+    }
+    const cum = try gpa.alloc(f64, E);
+    defer gpa.free(cum);
+    const rank = try gpa.alloc(usize, E);
+    defer gpa.free(rank);
+    for (rank, 0..) |*r, i| r.* = i;
+    if (load == .zipf) rnd.shuffle(usize, rank);
+    var tot: f64 = 0;
+    for (cum, rank) |*c, r| {
+        tot += if (load == .lognormal) @exp(0.6 * rnd.floatNorm(f64)) else 1 / @as(f64, @floatFromInt(r + 11));
+        c.* = tot;
+    }
+    for (0..L) |l| {
+        var j: usize = 0;
+        pick: while (j < k) {
+            const t = rnd.float(f64) * tot;
+            var lo: usize = 0;
+            var hi: usize = E - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (cum[mid] < t) lo = mid + 1 else hi = mid;
+            }
+            for (ids[l * k ..][0..j]) |p| if (p == lo) continue :pick;
+            ids[l * k + j] = @intCast(lo);
+            j += 1;
+        }
+    }
+}
+
+/// The swept gate/up and down plans, the served plan first. Every plan keeps the words (one f32 accumulator a
+/// product, the same MMAs over K in the same order, the same dequantized values); a plan only moves work.
+const ub_gu_plans = [_]gather_nax.Plan{
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 },
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 64, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 192, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 256, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 },
+};
+const ub_dn_plans = [_]gather_nax.Plan{
+    .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 192, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+};
+
+/// A part of a prompt MoE call as a NAX pair's rank runs it (`moePartialHeads` under `combine_epi`), an unfused
+/// alternative, a swept plan, or MLX over one expert's weights at the call's shape (perfect tiles, the weights hot).
+const UbPart = enum { whole, router, sort, take, gate_up, gate_up_gemm, act, down, shared_gu, shared_down, combine, combine_epi, plan_gu, plan_dn, ref_gu_bf16, ref_gu_q, ref_dn_bf16, ref_dn_q };
+
+/// `inner` copies of a short part evaluated together: its time is a copy's.
+const UbArm = struct { part: UbPart, plan: gather_nax.Plan = undefined, inner: usize = 1 };
+
+/// A part's words against its twin's (a swept plan against the served plan, an unfused part against the fused one).
+const UbWords = enum { unchecked, same, differ, declined };
+
+/// What the parts read: the call's rows `x` and routes, this rank's router rows `xl`, the served parts' outputs (`r`
+/// the sorted routes, `gu` the gate/up GEMM alone, `act`, `dn`, the shared expert's `sh_act` and `sh_y`, its kept down
+/// weight `sh_w`), and the references' inputs.
+const UbIn = struct { x: A, xl: A, idx: A, wts: A, r: Sorted, gu: A, act: A, dn: A, sh_act: A, sh_y: A, sh_w: A, sigtab: A, xq_gu: A, xq_dn: A, gu1: Bank, dn1: Bank, gu1_bf16: A, dn1_bf16: A };
+
+/// Builds `arm`'s part, its arrays added to `outs` (the part's result last); false where a swept plan's canary fails.
+fn ubLaunch(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, in: *const UbIn, arm: UbArm, outs: *std.ArrayList(A)) !bool {
+    const e = &ly.experts;
+    const gu = e.gu.?;
+    const L = dim(in.x, 0);
+    const d = dim(in.x, 1);
+    const n = dim(in.r.sidx, 0);
+    const inter = dim(gu.w, 1) / 2;
+    const y: A = switch (arm.part) {
+        .whole => try moePartialHeads(sc, m, ly, in.x, in.idx, in.wts, null),
+        .router => blk: {
+            const rt = try route(sc, m, ly, in.xl, none);
+            try outs.append(sc.a, rt.idx);
+            break :blk rt.wts;
+        },
+        .sort => blk: {
+            const r = try promptRoutes(sc, m, e, in.x, in.idx, in.wts);
+            const gt = r.gate_tiles orelse return error.SortedWithoutTiles;
+            const dt = r.down_tiles orelse return error.SortedWithoutTiles;
+            for ([_]A{ r.rows, r.sidx, r.inv, gt.tiles, gt.count, dt.tiles, dt.count }) |a| try outs.append(sc.a, a);
+            break :blk r.w_sorted;
+        },
+        .take => try sc.take(in.r.x3, in.r.rows, 0),
+        .gate_up => (try gateUpPaired(sc, m, e, in.r)) orelse return error.PairedDeclined,
+        .gate_up_gemm => try sortedBank(sc, in.r.x3, in.r.rows, &gu, in.r.sidx, in.r.gate_tiles, m.pair_line),
+        .act => blk: {
+            const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+            break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(in.gu, &.{ ci(n), ci(2 * inter) }), in.r.w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, .bfloat16, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
+        },
+        .down => try sortedBank(sc, in.act, null, &e.down, in.r.sidx, in.r.down_tiles, false),
+        .shared_gu => (try sharedWideAct(sc, m, ly, in.x)) orelse return error.SharedActDeclined,
+        .shared_down => try ly.shared[2].apply(sc, in.sh_act),
+        .combine => try flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(in.dn, &.{ ci(n), ci(d) }), in.r.inv, in.sh_y }, &.{ ci(L), ci(d) }, .bfloat16, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(in.r.k) } }),
+        .combine_epi => try sc.keep(try ggemm.launchCombine(sc.s, in.sh_act, in.sh_w, try sc.reshape(in.dn, &.{ ci(n), ci(d) }), in.r.inv, ggemm.combineTile(L, d), .{ @intCast(L), @intCast(d), @intCast(dim(in.sh_act, 1)) }, @intCast(in.r.k))),
+        .plan_gu => try sc.keep((try gather_nax.sortedGateUpFusedPlanned(in.r.x3, in.r.rows, gu.w, gu.s, gu.b, in.r.sidx, m.pair_line, in.sigtab, in.r.w_sorted, @intFromFloat(m.cfg.dsv4_swiglu_limit), .f32, gu.qp.bits, gu.qp.group_size, gu.qp.mode.isFp4(), arm.plan, sc.s)) orelse return false),
+        .plan_dn => try sc.keep((try gather_nax.sortedGatherPromptPlanned(in.act, e.down.w, e.down.s, e.down.b, in.r.sidx, e.down.qp.bits, e.down.qp.group_size, e.down.qp.mode.isFp4(), arm.plan, sc.s)) orelse return false),
+        .ref_gu_bf16 => try sc.matmul(in.xq_gu, try sc.t2(in.gu1_bf16)),
+        .ref_dn_bf16 => try sc.matmul(in.xq_dn, try sc.t2(in.dn1_bf16)),
+        .ref_gu_q, .ref_dn_q => blk: {
+            const b = if (arm.part == .ref_gu_q) in.gu1 else in.dn1;
+            var o = mlx.mlx_array_new();
+            break :blk try sc.res(mlx.mlx_quantized_matmul(&o, if (arm.part == .ref_gu_q) in.xq_gu else in.xq_dn, b.w, b.s, none, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), sc.s), &o);
+        },
+    };
+    try outs.append(sc.a, y);
+    return true;
+}
+
+/// One arm's time a copy (ms), null where it declines; with `want`, whether its result has `want`'s words.
+fn ubTime(gpa: std.mem.Allocator, m: *const Dsv41Model, ly: *const Layer, in: *const UbIn, arm: UbArm, want: ?A, same: ?*bool) !?f64 {
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var outs: std.ArrayList(A) = .empty;
+    defer outs.deinit(gpa);
+    const t0 = monoUs();
+    for (0..arm.inner) |_| if (!try ubLaunch(&sc, m, ly, in, arm, &outs)) return null;
+    try evalAll(outs.items);
+    const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000 / @as(f64, @floatFromInt(arm.inner));
+    if (want) |w| same.?.* = try @import("decode/fixture.zig").sameWords(w, outs.items[outs.items.len - 1]);
+    return ms;
+}
+
+/// A part's useful work: FLOPs (GEMMs) and the bytes it must move; its floor is the larger of the two times at the
+/// M5 Ultra's 125 TFLOP/s bf16 and 1.1 TB/s.
+const UbWork = struct {
+    flop: f64 = 0,
+    bytes: f64 = 0,
+
+    fn floorMs(w: UbWork) f64 {
+        return @max(w.flop / 125e9, w.bytes / 1.1e9);
+    }
+
+    fn of(part: UbPart, L: usize, k: usize, E: usize, d: usize, inter: usize) UbWork {
+        const f = struct {
+            fn v(x: usize) f64 {
+                return @floatFromInt(x);
+            }
+        }.v;
+        const n = L * k;
+        const gu = 2 * f(n) * f(d) * f(2 * inter);
+        const dn = 2 * f(n) * f(inter) * f(d);
+        const sgu = 2 * f(L) * f(d) * f(2 * inter);
+        const sdn = 2 * f(L) * f(inter) * f(d);
+        return switch (part) {
+            .whole => .{ .flop = gu + dn + sgu + sdn },
+            .router => .{ .flop = 2 * f(L / 2) * f(d) * f(E) },
+            // Ids and weights read twice, the four sorted arrays written.
+            .sort => .{ .bytes = f(n) * (8 * 2 + 16) },
+            .take => .{ .bytes = 2 * f(n) * f(d) * 2 },
+            .gate_up, .gate_up_gemm, .plan_gu, .ref_gu_bf16, .ref_gu_q => .{ .flop = gu },
+            .act => .{ .bytes = f(n) * (f(2 * inter) * 2 + 4 + f(inter) * 2) },
+            .down, .plan_dn, .ref_dn_bf16, .ref_dn_q => .{ .flop = dn },
+            .shared_gu => .{ .flop = sgu },
+            .shared_down => .{ .flop = sdn },
+            .combine => .{ .bytes = f(n) * (f(d) * 2 + 4) + 2 * f(L) * f(d) * 2 },
+            .combine_epi => .{ .flop = sdn, .bytes = f(n) * (f(d) * 2 + 4) + f(L) * f(d) * 2 },
+        };
+    }
+};
+
+fn ubLabel(arm: UbArm, buf: []u8) ![]const u8 {
+    return switch (arm.part) {
+        .plan_gu, .plan_dn => std.fmt.bufPrint(buf, "{s} plan {s} bm{d} bk{d} gx{d} pad{d}", .{ if (arm.part == .plan_gu) "gate/up" else "down", @tagName(arm.plan.sched), arm.plan.bm, arm.plan.bk, arm.plan.gx, arm.plan.pad }),
+        else => @tagName(arm.part),
+    };
+}
+
+test "dsv41 prompt experts ubench: one layer's experts on a tensor rank over a 32768-row chunk's half, part by part, with swept tile plans and MLX one-expert references (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths and formats, an encoder layer, with the paths a NAX pair's load
+    // takes: mxfp4 experts (each rank 1152 of an expert's 2304 rows), the counting sort, the paired gate/up kernel, the
+    // shared expert's dense weights and the combine in its down GEMM's store.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 384, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true, .combine_epi = true, .moe_csort = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.pair_line = true;
+    const ly = fx.layer(2);
+    const e = &ly.experts;
+    const gu = e.gu orelse return error.NoFusedBank;
+    // A 32768-row chunk runs two halves of 16384 rows, one expert call each; each rank routes its own 8192 rows of a half.
+    const L: usize = 16384;
+    const k: usize = ly.top_k;
+    const E: usize = dim(gu.w, 0);
+    const d: usize = m.cfg.hidden_size;
+    const inter = dim(gu.w, 1) / 2;
+    const n = L * k;
+    var top = Scope.init(gpa, mlx.gpuStream());
+    defer top.deinit();
+    const x = try top.keep(try fx.normal(&.{ ci(L), ci(d) }, .bfloat16, 0, 1));
+    const xl = try top.slice(x, 0, 0, L / 2);
+    const xq_gu = try top.keep(try fx.normal(&.{ ci(n), ci(d) }, .bfloat16, 0, 1));
+    const xq_dn = try top.keep(try fx.normal(&.{ ci(n), ci(inter) }, .bfloat16, 0, 1));
+    const gu1: Bank = .{ .w = try top.reshape(try top.slice(gu.w, 0, 0, 1), &.{ ci(2 * inter), -1 }), .s = try top.reshape(try top.slice(gu.s, 0, 0, 1), &.{ ci(2 * inter), -1 }), .qp = gu.qp };
+    const dn1: Bank = .{ .w = try top.reshape(try top.slice(e.down.w, 0, 0, 1), &.{ ci(d), -1 }), .s = try top.reshape(try top.slice(e.down.s, 0, 0, 1), &.{ ci(d), -1 }), .qp = e.down.qp };
+    var dense: [2]A = undefined;
+    for ([_]Bank{ gu1, dn1 }, &dense) |b, *o| {
+        var w = mlx.mlx_array_new();
+        o.* = try top.res(mlx.mlx_dequantize(&w, b.w, b.s, none, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), none, .{ .value = .bfloat16, .has_value = true }, top.s), &w);
+    }
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(top.s);
+    const sh_w = (try combineEpiWeight(&top, m, ly, x)) orelse return error.CombineEpiDeclined;
+    const sh_act = (try sharedWideAct(&top, m, ly, x)) orelse return error.SharedActDeclined;
+    const sh_y = try ly.shared[2].apply(&top, sh_act);
+    try evalAll(&.{ x, xl, xq_gu, xq_dn, gu1.w, gu1.s, dn1.w, dn1.s, dense[0], dense[1], sigtab, sh_w, sh_act, sh_y });
+    const served_gu = gather_nax.plan(ci(n), ci(E), ci(d), ci(inter), true);
+    const served_dn = gather_nax.plan(ci(n), ci(E), ci(inter), ci(d), false);
+    try testing.expectEqualDeep(ub_gu_plans[0], served_gu);
+    try testing.expectEqualDeep(ub_dn_plans[0], served_dn);
+    std.debug.print("[moe-ubench] rank 0 of 2, layer 2: a {d}-row expert call (a 32768-row chunk's half) x {d} of {d} experts, d {d}, inter {d} a rank, {s} g{d}; router over this rank's {d} rows; floors at 125 TFLOP/s and 1.1 TB/s; median of 9 ms (min-max)\n", .{ L, k, E, d, inter, @tagName(gu.qp.mode), gu.qp.group_size, L / 2 });
+    const ids = try gpa.alloc(u32, n);
+    defer gpa.free(ids);
+    const ws = try gpa.alloc(f32, n);
+    defer gpa.free(ws);
+    const counts = try gpa.alloc(u32, E);
+    defer gpa.free(counts);
+    const reps = 9;
+    for (std.enums.values(UbLoad), 0..) |load, li| {
+        try ubRoutes(gpa, load, L, k, E, ids, ws);
+        @memset(counts, 0);
+        for (ids) |id| counts[id] += 1;
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const idx = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ ci(L), ci(k) }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ ci(L), ci(k) }, 2, .float32));
+        var in: UbIn = .{ .x = x, .xl = xl, .idx = idx, .wts = wts, .r = try promptRoutes(&sc, m, e, x, idx, wts), .gu = none, .act = none, .dn = none, .sh_act = sh_act, .sh_y = sh_y, .sh_w = sh_w, .sigtab = sigtab, .xq_gu = xq_gu, .xq_dn = xq_dn, .gu1 = gu1, .dn1 = dn1, .gu1_bf16 = dense[0], .dn1_bf16 = dense[1] };
+        in.gu = try sortedBank(&sc, in.r.x3, in.r.rows, &gu, in.r.sidx, in.r.gate_tiles, m.pair_line);
+        in.act = (try gateUpPaired(&sc, m, e, in.r)) orelse return error.PairedDeclined;
+        in.dn = try sortedBank(&sc, in.act, null, &e.down, in.r.sidx, in.r.down_tiles, false);
+        try evalAll(&.{ in.r.rows, in.r.sidx, in.r.w_sorted, in.r.inv, in.gu, in.act, in.dn });
+        var arms: std.ArrayList(UbArm) = .empty;
+        defer arms.deinit(gpa);
+        try arms.appendSlice(gpa, &.{
+            .{ .part = .whole },     .{ .part = .router, .inner = 4 }, .{ .part = .sort, .inner = 8 },  .{ .part = .take, .inner = 2 },
+            .{ .part = .gate_up },   .{ .part = .gate_up_gemm },       .{ .part = .act, .inner = 4 },   .{ .part = .down },
+            .{ .part = .shared_gu }, .{ .part = .shared_down },        .{ .part = .combine, .inner = 2 }, .{ .part = .combine_epi },
+        });
+        for (ub_gu_plans) |p| try arms.append(gpa, .{ .part = .plan_gu, .plan = p });
+        for (ub_dn_plans) |p| try arms.append(gpa, .{ .part = .plan_dn, .plan = p });
+        // The references read no routes: the first load runs them.
+        if (li == 0) try arms.appendSlice(gpa, &.{ .{ .part = .ref_gu_bf16 }, .{ .part = .ref_gu_q }, .{ .part = .ref_dn_bf16 }, .{ .part = .ref_dn_q } });
+        const na = arms.items.len;
+        const t = try gpa.alloc(f64, na * reps);
+        defer gpa.free(t);
+        const words = try gpa.alloc(UbWords, na);
+        defer gpa.free(words);
+        // Two warm-up runs an arm (kernel builds, canaries); the second checks words where a part has a twin to match:
+        // a swept plan the served plan's, the unfused activation the paired kernel's, the combine pass the epilogue's.
+        var epi_out: A = none;
+        for (arms.items, words) |arm, *wd| {
+            const want: ?A = switch (arm.part) {
+                .plan_gu, .act => in.act,
+                .plan_dn => in.dn,
+                else => null,
+            };
+            var same = false;
+            var declined = false;
+            for (0..2) |_| declined = (try ubTime(gpa, m, ly, &in, arm, want, if (want != null) &same else null)) == null;
+            wd.* = if (declined) .declined else if (want == null) .unchecked else if (same) .same else .differ;
+            if (!declined and arm.part == .combine_epi) {
+                var outs: std.ArrayList(A) = .empty;
+                defer outs.deinit(gpa);
+                _ = try ubLaunch(&sc, m, ly, &in, arm, &outs);
+                epi_out = outs.items[outs.items.len - 1];
+                try evalAll(&.{epi_out});
+            }
+        }
+        for (arms.items, words) |arm, *wd| if (arm.part == .combine) {
+            var same = false;
+            _ = try ubTime(gpa, m, ly, &in, arm, epi_out, &same);
+            wd.* = if (same) .same else .differ;
+        };
+        for (0..reps) |rep| for (0..na) |i| {
+            const a = (rep + i) % na;
+            t[a * reps + rep] = (try ubTime(gpa, m, ly, &in, arms.items[a], null, null)) orelse std.math.nan(f64);
+        };
+        var cmin: u32 = std.math.maxInt(u32);
+        var cmax: u32 = 0;
+        var empty: usize = 0;
+        var gt: usize = 0;
+        var dt: usize = 0;
+        for (counts) |c| {
+            cmin = @min(cmin, c);
+            cmax = @max(cmax, c);
+            empty += @intFromBool(c == 0);
+            gt += (c + @as(u32, @intCast(served_gu.bm)) - 1) / @as(u32, @intCast(served_gu.bm));
+            dt += (c + @as(u32, @intCast(served_dn.bm)) - 1) / @as(u32, @intCast(served_dn.bm));
+        }
+        std.debug.print("[moe-ubench] {s}: rows an expert min {d} mean {d} max {d}, {d} empty; gate/up tiles {d} (bm{d}, {d:.2} full), down tiles {d} (bm{d}, {d:.2} full)\n", .{ @tagName(load), cmin, n / E, cmax, empty, gt, served_gu.bm, @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(gt * @as(usize, @intCast(served_gu.bm)))), dt, served_dn.bm, @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(dt * @as(usize, @intCast(served_dn.bm)))) });
+        const med = try gpa.alloc(f64, na);
+        defer gpa.free(med);
+        for (arms.items, words, med, 0..) |arm, wd, *md, ai| {
+            const v = t[ai * reps ..][0..reps];
+            std.mem.sort(f64, v, {}, std.sort.asc(f64));
+            md.* = v[reps / 2];
+            const w = UbWork.of(arm.part, L, k, E, d, inter);
+            const fl = w.floorMs();
+            var lbuf: [64]u8 = undefined;
+            var rbuf: [48]u8 = undefined;
+            const rate = if (w.flop > 0) try std.fmt.bufPrint(&rbuf, "{d:.1} TFLOP/s", .{w.flop / md.* / 1e9}) else try std.fmt.bufPrint(&rbuf, "{d:.0} GB/s", .{w.bytes / md.* / 1e6});
+            const wtag: []const u8 = switch (wd) {
+                .unchecked => "",
+                .same => ", same words",
+                .differ => ", WORDS DIFFER",
+                .declined => ", declined (canary)",
+            };
+            std.debug.print("[moe-ubench] {s}:   {s}: {d:.3} ({d:.3}-{d:.3}) ms, {s}, floor {d:.3} ms ({d:.0}% of the time){s}\n", .{ @tagName(load), try ubLabel(arm, &lbuf), md.*, v[0], v[reps - 1], rate, fl, 100 * fl / md.*, wtag });
+        }
+        const at = struct {
+            fn f(items: []const UbArm, ms: []const f64, part: UbPart) f64 {
+                for (items, ms) |a, v| if (a.part == part) return v;
+                return std.math.nan(f64);
+            }
+        }.f;
+        const whole = at(arms.items, med, .whole);
+        const served = at(arms.items, med, .sort) + at(arms.items, med, .gate_up) + at(arms.items, med, .down) + at(arms.items, med, .shared_gu) + at(arms.items, med, .combine_epi);
+        std.debug.print("[moe-ubench] {s}: the call as served {d:.2} ms; its parts sort + gate/up + down + shared gate/up + combine epi {d:.2} ms; unfused: gate/up GEMM + act {d:.2} vs gate/up {d:.2}, shared down + combine {d:.2} vs combine epi {d:.2}, an explicit row gather {d:.2} (the row map reads x in place)\n", .{ @tagName(load), whole, served, at(arms.items, med, .gate_up_gemm) + at(arms.items, med, .act), at(arms.items, med, .gate_up), at(arms.items, med, .shared_down) + at(arms.items, med, .combine), at(arms.items, med, .combine_epi), at(arms.items, med, .take) });
+        const wf = UbWork.of(.whole, L, k, E, d, inter);
+        // 20 encoder layers, two halves each.
+        std.debug.print("[moe-ubench] {s}: a 32768-row chunk (20 layers x 2 halves): experts {d:.0} ms + router {d:.0} ms; floor {d:.0} ms; GEMM time past the floor a chunk: gate/up {d:.0}, down {d:.0}, shared {d:.0} ms\n", .{ @tagName(load), 40 * whole, 40 * at(arms.items, med, .router), 40 * wf.floorMs(), 40 * (at(arms.items, med, .gate_up) - UbWork.of(.gate_up, L, k, E, d, inter).floorMs()), 40 * (at(arms.items, med, .down) - UbWork.of(.down, L, k, E, d, inter).floorMs()), 40 * (at(arms.items, med, .shared_gu) + at(arms.items, med, .combine_epi) - UbWork.of(.shared_gu, L, k, E, d, inter).floorMs() - UbWork.of(.shared_down, L, k, E, d, inter).floorMs()) });
+        // Each plan arm scans its own tiles; the served plan's arm is their baseline.
+        for ([_]UbPart{ .plan_gu, .plan_dn }) |pp| {
+            var base: f64 = std.math.nan(f64);
+            var best: f64 = std.math.inf(f64);
+            var best_i: usize = 0;
+            for (arms.items, med, 0..) |a, v, i| if (a.part == pp) {
+                if (std.math.isNan(base)) base = v;
+                if (v < best and words[i] == .same) {
+                    best = v;
+                    best_i = i;
+                }
+            };
+            var lbuf: [64]u8 = undefined;
+            std.debug.print("[moe-ubench] {s}: best {s} {d:.3} ms vs the served plan's {d:.3} ms (ratio {d:.3}, {d:.0} ms a chunk)\n", .{ @tagName(load), try ubLabel(arms.items[best_i], &lbuf), best, base, best / base, 40 * (best - base) });
+        }
+    }
+}
+
+test "dsv41 prompt experts: every swept tile plan gives the served plans' words at a rank's widths, with experts of 0, 1, a partial tile's and a hot run's rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths (K 5120 gate/up, 1152 down), 16 mxfp4 experts.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 16, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .moe_csort = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.pair_line = true;
+    const ly = fx.layer(2);
+    const e = &ly.experts;
+    const gu = e.gu orelse return error.NoFusedBank;
+    const L: usize = 1024;
+    const k: usize = ly.top_k;
+    const d: usize = m.cfg.hidden_size;
+    // Pairs an expert: none, one, tiles' edges at 96 and 128 rows, a run as long as the rows, and others.
+    const counts = [16]u32{ 0, 1, 127, 129, 1024, 255, 257, 96, 97, 640, 31, 33, 700, 800, 1000, 954 };
+    var ids: [L * 6]u32 = undefined;
+    var ws: [L * 6]f32 = undefined;
+    try testing.expectEqual(@as(usize, 6), k);
+    // The p-th pair in expert order goes to row p % L, slot p / L: a run of at most L pairs takes distinct rows.
+    var p: usize = 0;
+    for (counts, 0..) |c, ex| for (0..c) |_| {
+        ids[(p % L) * k + p / L] = @intCast(ex);
+        ws[(p % L) * k + p / L] = 0.05 + @as(f32, @floatFromInt((p * 37) % 101)) / 101;
+        p += 1;
+    };
+    try testing.expectEqual(ids.len, p);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ ci(L), ci(d) }, .bfloat16, 0, 1));
+    const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(L), ci(k) }, 2, .uint32));
+    const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(L), ci(k) }, 2, .float32));
+    const r = try promptRoutes(&sc, m, e, x, idx, wts);
+    try testing.expect(r.gate_tiles != null);
+    const act = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
+    const dn = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const lim: u32 = @intFromFloat(m.cfg.dsv4_swiglu_limit);
+    const n = ci(L * k);
+    try testing.expectEqualDeep(ub_gu_plans[0], gather_nax.plan(n, 16, ci(d), ci(dim(gu.w, 1) / 2), true));
+    try testing.expectEqualDeep(ub_dn_plans[0], gather_nax.plan(n, 16, ci(dim(gu.w, 1) / 2), ci(d), false));
+    for (ub_gu_plans) |pl| {
+        const got = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined;
+        try expectBf16Words(act, try sc.keep(got));
+    }
+    for (ub_dn_plans) |pl| {
+        const got = (try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined;
+        try expectBf16Words(dn, try sc.keep(got));
+    }
+    // Planted: the one-pair expert's routing weight doubled must move its words, so the check above can fail.
+    const w2 = try sc.concat(&.{ try sc.mul(try sc.slice(r.w_sorted, 0, 0, 1), try sc.f(2)), try sc.slice(r.w_sorted, 0, 1, L * k) }, 0);
+    const planted = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, w2, lim, .f32, gu.qp.bits, gu.qp.group_size, true, ub_gu_plans[1], sc.s)) orelse return error.PlanDeclined;
+    try testing.expect(!try fixture.sameWords(act, try sc.keep(planted)));
+}
+
 test "dsv41 ffn prefill, GGUF experts: the matrix units' fused gate+up and down stay within twice the per-pair gathers' distance from f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
