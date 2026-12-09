@@ -1824,7 +1824,8 @@ const QmvTwin = struct {
 const rows_ps_bytes = 7 * 16 * 32 * 4;
 const rows_fp8_l = metal.Launch{ .name = "dsv41_rows_fp8", .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.fp8_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
 const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
-const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0 };
+// Launched only where the rows twin is built, a NAX GPU (`buildRowsTwin`): no M1-M4 dispatch, so no M1/M2 limit to record.
+const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0, .min_gen = 17 };
 
 /// MLX's quantized matmul of x (input `xi` of `k`) over the call's `rowSlices`, each slice one call, the slices
 /// stacked: what the twin replaces. `grouped`: x's rows hold `groups` groups that run batched against w's, their outputs
