@@ -18069,8 +18069,8 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
         try testing.expect(!(try fixture.sameWords(stream, want)));
         var times: [arms.len][32]f64 = undefined;
         for (0..reps + 1) |rep| for (0..arms.len) |i| {
-            // Arm 0 today's launch a state. The switch: arm 1 without the twin, arm 2 with it, arm 3 with it on the
-            // stream the layer before held whole.
+            // Arm 0 today's launch a state, timed only. The switch: arm 1 without the twin, arm 2 with it, arm 3 with
+            // it on the stream the layer before held whole.
             const arm = (rep + i) % arms.len;
             m.qmv_twin = if (arm > 1) twin else null;
             var arm_sc = Scope.init(gpa, m.s);
@@ -18080,15 +18080,24 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
                 times[arm][rep - 1] = got.ms;
                 continue;
             }
-            if (arm == 0) {
-                // Planted control: a state of two or more rows in a launch of its own takes MLX's multi-row kernel,
-                // whose words are not the one-row call's.
-                try testing.expectEqual(R == N, try fixture.sameWords(want, got.x));
-            } else {
-                try testing.expectEqual(R >= 2, got.joined);
-                try testing.expect(try fixture.sameWords(want, got.x));
-            }
+            if (arm == 0) continue;
+            try testing.expectEqual(R >= 2, got.joined);
+            try testing.expect(try fixture.sameWords(want, got.x));
         };
+        // Planted control: one table id of the last row changed. On the twin that row alone must differ: the
+        // comparison sees one row, and no other row moves with it.
+        if (R >= 2) {
+            const planted = try gpa.dupe(u32, ids);
+            defer gpa.free(planted);
+            planted[(R - 1) * nc] = (planted[(R - 1) * nc] + 1) % 4;
+            m.qmv_twin = twin;
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, planted, nc, widths, true, false);
+            try testing.expect(got.joined);
+            try testing.expect(try fixture.sameWords(try csc.slice(want, 0, 0, R - 1), try csc.slice(got.x, 0, 0, R - 1)));
+            try testing.expect(!(try fixture.sameWords(try csc.slice(want, 0, R - 1, R), try csc.slice(got.x, 0, R - 1, R))));
+        }
         if (reps > 0) for (&times, arms) |*t, name| {
             std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
             std.debug.print("[dec-engram] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ N, R, name, t[reps / 2], t[0], t[reps - 1], reps });
