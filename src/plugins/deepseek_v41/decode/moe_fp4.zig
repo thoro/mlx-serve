@@ -62,18 +62,19 @@ pub const Tune = struct {
 };
 pub const twin_tune: Tune = .{};
 
-/// The deals by name (`dsv41-twin-tune=<name>`, the routes bench's lines), `twin_tune` first.
+/// The deals by name (`dsv41-twin-tune=<name>`, the routes bench's lines), `twin_tune` first: passes as their own
+/// items (`split`), two gate/up columns a simdgroup (`cs2`) and four down columns a lane (`dc4`), more threadgroups.
 pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "default", .t = twin_tune },
-    .{ .name = "rg2", .t = .{ .rg = 2 } },
-    .{ .name = "rg8", .t = .{ .rg = 8 } },
-    .{ .name = "cs2", .t = .{ .cs = 2 } },
-    .{ .name = "cs2-dc4", .t = .{ .cs = 2, .dc = 4 } },
-    .{ .name = "cs4-rg2", .t = .{ .cs = 4, .rg = 2 } },
     .{ .name = "split", .t = .{ .split = true } },
     .{ .name = "cs2-split", .t = .{ .cs = 2, .split = true } },
-    .{ .name = "g512", .t = .{ .groups = 512 } },
     .{ .name = "g2048", .t = .{ .groups = 2048 } },
+    .{ .name = "split-g2048", .t = .{ .split = true, .groups = 2048 } },
+    .{ .name = "cs2-split-g2048", .t = .{ .cs = 2, .split = true, .groups = 2048 } },
+    .{ .name = "cs2-dc4-split-g2048", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 2048 } },
+    .{ .name = "g4096", .t = .{ .groups = 4096 } },
+    .{ .name = "split-g4096", .t = .{ .split = true, .groups = 4096 } },
+    .{ .name = "cs2-split-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096 } },
 };
 
 /// The deal `name` names, or null.
@@ -1496,15 +1497,15 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
 test "dsv41 dec moe_fp4 twin: deals by name, the default first, an unknown name none" {
     try testing.expectEqual(twin_tune, deals[0].t);
     for (deals, 0..) |a, i| for (deals[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
-    try testing.expectEqual(@as(?Tune, .{ .cs = 4, .rg = 2 }), dealNamed("cs4-rg2"));
     try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true }), dealNamed("cs2-split"));
+    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .dc = 4, .split = true, .groups = 2048 }), dealNamed("cs2-dc4-split-g2048"));
     try testing.expectEqual(@as(?Tune, null), dealNamed("1"));
 }
 
 test "dsv41 dec moe_fp4 twin: a tensor rank's load takes the deal dsv41-twin-tune names, the default for an unknown one" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
-    for ([_]struct { [*:0]const u8, Tune }{ .{ "dsv41-twin-tune=cs4-rg2", .{ .cs = 4, .rg = 2 } }, .{ "dsv41-twin-tune=nope", twin_tune } }) |c| {
+    for ([_]struct { [*:0]const u8, Tune }{ .{ "dsv41-twin-tune=cs2-split-g2048", .{ .cs = 2, .split = true, .groups = 2048 } }, .{ "dsv41-twin-tune=nope", twin_tune } }) |c| {
         const diag = env.override(.MLX_SERVE_DIAG, c[0]);
         defer diag.restore();
         const fx = try rankFixture(gpa);
@@ -1896,9 +1897,13 @@ test "dsv41 dec moe_fp4: ubench, one row at widths 2304 1152 576, hc 4 and 1 (DS
 }
 
 /// One rank's MoE over `rows` rows: the launches (over 16-row slices of a wider batch), their twin, the routed and
-/// shared chain (`moePartial`), or the dependency op alone; each step fed by the one before.
+/// shared chain (`moePartial`), or the dependency op alone; each step fed by the one before. A chain's arrays live in
+/// its own scope, freed when the next chain starts: held for a whole arm, a 64-row twin's slot sums alone took
+/// ~20 GB an arm, and later arms ran past the GPU's working set.
 const RowsCtx = struct {
+    /// Holds the inputs; a chain's arrays go to `chain`.
     sc: *dsv41.Scope,
+    chain: ?dsv41.Scope = null,
     m: *const dsv41.Dsv41Model,
     ly: *const dsv41.Layer,
     /// `sorted`: the prompt's sorted experts (`moePrefill`).
@@ -1912,17 +1917,28 @@ const RowsCtx = struct {
     prev: A,
 
     pub fn step(c: *RowsCtx, i: usize) !A {
-        const h = try FpBench.dep(c.sc, c.h, c.prev, c.zero);
+        if (i == 0) {
+            c.free();
+            c.chain = dsv41.Scope.init(c.sc.a, c.sc.s);
+            c.prev = c.h;
+        }
+        const sc = &c.chain.?;
+        const h = try FpBench.dep(sc, c.h, c.prev, c.zero);
         const idx = c.idx[i % c.idx.len];
         const wts = c.wts[i % c.wts.len];
         c.prev = switch (c.what) {
             .dependency => h,
-            .launches => try slicedLaunches(c.sc, c.m, c.ly, h, idx, wts),
-            .twin => try twinRows(c.sc, c.m, c.ly, h, idx, wts, c.tune),
-            .chain => try dsv41.moePartial(c.sc, c.m, c.ly, h, idx, wts),
-            .sorted => try dsv41.moePrefill(c.sc, c.m, c.ly, h, idx, wts, try dsv41.shared(c.sc, c.m, c.ly, h)),
+            .launches => try slicedLaunches(sc, c.m, c.ly, h, idx, wts),
+            .twin => try twinRows(sc, c.m, c.ly, h, idx, wts, c.tune),
+            .chain => try dsv41.moePartial(sc, c.m, c.ly, h, idx, wts),
+            .sorted => try dsv41.moePrefill(sc, c.m, c.ly, h, idx, wts, try dsv41.shared(sc, c.m, c.ly, h)),
         };
         return c.prev;
+    }
+
+    fn free(c: *RowsCtx) void {
+        if (c.chain) |*s| s.deinit();
+        c.chain = null;
     }
 };
 
@@ -1951,6 +1967,7 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
         const arms = [_]@FieldType(RowsCtx, "what"){ .launches, .twin, .chain, .dependency };
         var ctx: [arms.len]RowsCtx = undefined;
         for (&ctx, arms) |*c, what| c.* = .{ .sc = &sc, .m = m, .ly = ly, .what = what, .h = h, .zero = zero, .idx = &idx, .wts = &wts, .prev = h };
+        defer for (&ctx) |*c| c.free();
         const first_ms = try moe_up.firstCallMs(&ctx[0]);
         for (ctx[1..3]) |*c| _ = try moe_up.firstCallMs(c);
         const dep_us = try moe_up.deviceUs(&ctx[3], bench_steps);
@@ -2042,6 +2059,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         const arms = [_]@FieldType(RowsCtx, "what"){ .twin, .launches, .sorted, .dependency };
         var ctx: [arms.len]RowsCtx = undefined;
         for (&ctx, arms) |*c, what| c.* = .{ .sc = &sc, .m = m, .ly = ly, .what = what, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
+        defer for (&ctx) |*c| c.free();
         for (ctx[0..3]) |*c| _ = try moe_up.firstCallMs(c);
         const dep_us = try moe_up.deviceUs(&ctx[3], bench_steps);
         var us: [3]f64 = @splat(std.math.inf(f64));
@@ -2052,6 +2070,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         // The twin's other deals, one line each, against the same dependency op.
         for (bench_tunes[1..]) |bt| {
             var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = bt.t, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
+            defer c.free();
             _ = try moe_up.firstCallMs(&c);
             var t_us: f64 = std.math.inf(f64);
             for (0..3) |_| t_us = @min(t_us, try moe_up.deviceUs(&c, bench_steps) - dep_us);
