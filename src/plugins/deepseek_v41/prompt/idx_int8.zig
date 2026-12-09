@@ -73,6 +73,16 @@ pub fn pow2(e: i32) f32 {
     return @bitCast(@as(u32, @intCast(e + 127)) << 23);
 }
 
+/// Every folded weight lies on the 2^-63 lattice. Even after a key's ±48 shift, every nonzero
+/// partial sum is normal and its magnitude is bounded by 32 heads times 2^21 times 2^41 times 2^48.
+pub const unit_weight_exp = 40;
+
+fn unitWeightOk(weight: f32, eq: i32) bool {
+    const mag = @as(u32, @bitCast(weight)) & 0x7fff_ffff;
+    const exponent = @as(i32, @intCast(mag >> 23)) - 127 + eq;
+    return mag == 0 or (exponent >= -unit_weight_exp and exponent <= unit_weight_exp);
+}
+
 /// The integer route's sum of products.
 pub fn dotInt(q: *const Code, k: *const Code) i32 {
     var s: i32 = 0;
@@ -767,4 +777,37 @@ test "dsv41 idx int8 proof: share of normal draws the route takes, by how far th
         std.debug.print("[idx-int8] block scale sd {d:.1} binades: vectors taken {d:.4}, groups of 32 taken {d:.4}\n", .{ sd, st.takenShare(), st.groupShare() });
         if (sd <= 0.5) try testing.expect(st.takenShare() > 0.99);
     }
+}
+
+test "dsv41 idx unit scale: the exponent bounds preserve score words and reject two wrong folds" {
+    var prng = std.Random.DefaultPrng.init(0x928);
+    const rng = prng.random();
+    var dots: [heads]f32 = undefined;
+    var scaled: [heads]f32 = undefined;
+    var weights: [heads]f32 = undefined;
+    var folded: [heads]f32 = undefined;
+    for (0..4096) |i| {
+        const ek: i32 = if (i % 2 == 0) -exp_max else exp_max;
+        for (0..heads) |h| {
+            const eq = rng.intRangeAtMost(i32, -exp_max, exp_max);
+            const fw_exp = rng.intRangeAtMost(i32, -40, 40);
+            weights[h] = (if (rng.boolean()) @as(f32, 1) else -1) * (1 + rng.float(f32)) * pow2(fw_exp - eq);
+            if (h % 11 == 0) weights[h] = -0.0;
+            try testing.expect(unitWeightOk(weights[h], eq));
+            folded[h] = weights[h] * pow2(eq);
+            dots[h] = @floatFromInt(rng.intRangeAtMost(i32, -2064512, 2064512));
+            scaled[h] = dots[h] * pow2(eq) * pow2(ek);
+        }
+        for ([_]bool{ false, true }) |fused|
+            try testing.expectEqual(orderKey(scoreWide(&scaled, &weights, fused)), orderKey(scoreWide(&dots, &folded, fused) * pow2(ek)));
+    }
+    // Ignoring either bound loses a finite score before the inverse key shift restores its scale.
+    for ([_]i32{ -120, 100 }, [_]i32{ -48, 48 }) |ew, eq| {
+        const w = pow2(ew);
+        try testing.expect(!unitWeightOk(w, eq));
+        const forced = (w * pow2(eq)) * pow2(-eq);
+        try testing.expect(orderKey(forced) != orderKey(w));
+    }
+    try testing.expect(unitWeightOk(pow2(-40), 0) and unitWeightOk(pow2(40), 0));
+    try testing.expect(!unitWeightOk(pow2(-41), 0) and !unitWeightOk(pow2(41), 0));
 }
