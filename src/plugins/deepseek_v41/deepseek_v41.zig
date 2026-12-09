@@ -76,8 +76,7 @@ const igroup = @import("prompt/idx_group.zig");
 const dgst = @import("prompt/digest.zig");
 /// the fused Markov chain (markov.zig): the draft's chain in B + 1 launches.
 const markov = @import("spec/markov.zig");
-/// a round's bonus token's Engram
-/// rows read while its draft runs (`engramEarly`).
+/// the Engram LRU; a verify's rows read while its draft runs (`engramAhead`).
 const edec = @import("decode/engram_decode.zig");
 /// the indexer's plain linears and the Engram layers' wkv on the
 /// batched gemv twin (every row MLX's M=1 words at any decode width, the weight read once a launch).
@@ -719,6 +718,8 @@ pub const Dsv41Model = struct {
     prof: ?*PrefillProf = null,
     /// The last draft's time, host sync included (`DsparkProfile`).
     ds_draft_ns: u64 = 0,
+    /// A lone DSpark round's waits cut (`SoloWait`), and its counts.
+    solo: SoloWait = .{},
     /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
     route_dump: ?RouteDump = null,
     /// `MLX_SERVE_DSV41_EXACT` (`Exact`), read at load.
@@ -2365,6 +2366,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
+    m.solo = SoloWait.fromEnv();
+    if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a lone round's verify reads its Engram rows at its forward\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -6812,17 +6815,80 @@ fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []co
     return out;
 }
 
-/// the Engram rows of `t1`, the round's bonus token and its verify's first
-/// row at `st.n`, read now on GCD workers into the plugin's Engram LRU, a table each, for that verify (the round's draft
-/// runs meanwhile); the history is not touched. A no-op on a pair's worker or without Engram layers.
-pub fn engramEarly(m: *const Dsv41Model, st: *const State, t1: u32) void {
-    if (m.pair != null or m.engrams.len == 0) return;
+/// What a lone DSpark round does so its verify waits less, each the same words (`DSV41_SOLO_WAIT_OFF` turns them off
+/// for a measurement), and the counts its `[dsv41-solo-wait]` line reports every 64 verifies.
+pub const SoloWait = struct {
+    /// The verify's Engram rows read into the LRU while its draft runs (`engramAhead`).
+    engram: bool = true,
+    /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
+    asked_at: ?usize = null,
+    verifies: u64 = 0,
+    /// Verifies whose Engram takes found every span read, those that waited, and the µs they waited.
+    ready: u64 = 0,
+    waited: u64 = 0,
+    wait_us: u64 = 0,
+    /// The LRU's counts at the last line.
+    last: edec.Counts = .{},
+
+    /// `DSV41_SOLO_WAIT_OFF`: unset keeps every cut on; `engram` (or `all`, or the bare token) turns the early reads off.
+    fn fromEnv() SoloWait {
+        const v = env.span(.DSV41_SOLO_WAIT_OFF) orelse return .{};
+        const all = std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "all");
+        return .{ .engram = !(all or std.mem.eql(u8, v, "engram")) };
+    }
+
+    /// A verify chunk's Engram takes (`pf`), counted; every 64th verify logs the 64 since the last line.
+    fn noteVerify(w: *SoloWait, m: *const Dsv41Model, pf: *const engram.Prefetch) void {
+        w.verifies += 1;
+        if (pf.waits == 0) w.ready += 1 else {
+            w.waited += 1;
+            w.wait_us += @intCast(@max(pf.waited_us, 0));
+        }
+        if (w.verifies % 64 != 0) return;
+        const now = edec.counts();
+        const c = now.since(w.last);
+        log.debug("[dsv41-solo-wait] rank={d} verifies=64 engram_ready={d} engram_waited={d} engram_wait_ms={d:.2} early_asked={d} early_rows={d} early_waits={d} early_wait_ms={d:.2} lru_rows={d} own_rows={d} early={s}\n", .{
+            if (m.tp) |t| t.rank else 0, w.ready, w.waited, @as(f64, @floatFromInt(w.wait_us)) / 1000, c.early_asked, c.early_rows,
+            c.early_waits, @as(f64, @floatFromInt(c.early_wait_us)) / 1000, c.held, c.read, if (w.engram) "on" else "off",
+        });
+        w.last = now;
+        w.ready = 0;
+        w.waited = 0;
+        w.wait_us = 0;
+    }
+};
+
+/// The Engram rows of `toks`, a verify chunk's rows from `st.n` on (`t1`, then the drafts it may verify), read now into
+/// the plugin's Engram LRU behind the reads asked before, a table at a time (`edec.early`), while the round's draft
+/// runs; the verify then takes them from the LRU by its own hash. The history is not touched. Each rank reads its own.
+pub fn engramAhead(m: *Dsv41Model, st: *const State, toks: []const u32) void {
+    if (!m.solo.engram or m.pair != null or m.engrams.len == 0 or toks.len == 0 or toks.len > 16) return;
     const hs = &(m.hash orelse return);
     const nc = hs.cols();
-    var out: [engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
-    const comp = [_]u32{m.compressedId(t1, false)};
-    hs.rows(st.hist.items, &comp, out[0 .. hs.n_layers * nc]);
-    for (m.engrams, 0..) |*e, k| e.table.readEarly(k, out[k * nc ..][0..nc]);
+    const nl = hs.n_layers;
+    var comp: [16]u32 = undefined;
+    for (toks, comp[0..toks.len]) |t, *o| o.* = m.compressedId(t, false);
+    var out: [16 * engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
+    hs.rows(st.hist.items, comp[0..toks.len], out[0 .. toks.len * nl * nc]);
+    var ids: [16 * engram.MAX_COLS]u32 = undefined;
+    for (m.engrams[0..@min(m.engrams.len, nl)], 0..) |*e, k| {
+        for (0..toks.len) |t| @memcpy(ids[t * nc ..][0..nc], out[(t * nl + k) * nc ..][0..nc]);
+        _ = e.table.readEarly(k, ids[0 .. toks.len * nc]);
+    }
+}
+
+/// `engramAhead` of a lone draft's chunk once its ids are read back: `t1` and the `B` drafts in row `k` of `drafts`
+/// (int32, evaluated).
+fn engramAheadDrafted(m: *Dsv41Model, st: *const State, t1: u32, drafts: A, k: usize) void {
+    if (!m.solo.engram) return;
+    const B = m.ds_block;
+    if (B + 1 > 16) return;
+    const data = mlx.mlx_array_data_int32(drafts) orelse return;
+    var toks: [16]u32 = undefined;
+    toks[0] = t1;
+    for (toks[1 .. B + 1], data[k * B ..][0..B]) |*o, v| o.* = @intCast(v);
+    engramAhead(m, st, toks[0 .. B + 1]);
+    m.solo.asked_at = st.n;
 }
 
 /// Rank 0's read widths before the first step. Zero rows defers the read to the step. `warm`: the chunk of `rows + next`
@@ -7490,6 +7556,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (!kept) pf.finish();
         if (!kept) warmAfter(m, st);
     };
+    // Runs before the finish above: a verify chunk's Engram takes, counted (`SoloWait`).
+    const verify_chunk = st.verify != null and L <= region_rows;
+    defer if (verify_chunk) if (prefetch) |pf| m.solo.noteVerify(m, pf);
     const eng_early = ids == .host and L > region_rows;
     if (eng_early) {
         // A prompt chunk: its codes go past the page cache while the cache has no room for them.
@@ -11571,11 +11640,13 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
         try dsparkDraftBatched(m, gpa, &.{st}, &.{m.state_gen}, &.{t1}, keep_logits, &out);
         return out[0];
     }
+    engramAhead(m, st, &.{t1});
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
     try evalAll(&ev);
+    engramAheadDrafted(m, st, t1, ev[0], 0);
     return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
 }
 /// `draftRows`' graph (its arrays `sc`'s): the ids, the confidences (the ids again without them) and the rows `keep_logits`
@@ -11694,12 +11765,16 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
         p.on = false;
     };
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
+    // A lone round's verify rows: its first as the draft starts, the drafted ones once read back (each rank its own).
+    const lone = states.len == 1;
+    if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try evalAll(&ev);
+    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
     if (m.draft_prof) |*p| if (p.on) {
         try p.lap(.ds_read, &.{});
@@ -11727,10 +11802,13 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
         if (st.n != p0) return error.DistPeerDiverged;
         o.* = st;
     }
+    const lone = gens.len == 1;
+    if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
     try evalAll(&.{g.ids});
+    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0);
 }
 
 /// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
@@ -11994,10 +12072,13 @@ pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
-    try armVerify(st, m.n_layers);
     var ids: [16]u32 = undefined;
     ids[0] = t1;
     @memcpy(ids[1 .. b + 1], d.ids[1 .. b + 1]);
+    // A copy round's rows (no draft asked for them) start reading before the verify's own setup.
+    if (m.solo.asked_at != st.n) engramAhead(m, st, ids[0 .. b + 1]);
+    m.solo.asked_at = null;
+    try armVerify(st, m.n_layers);
     const t0 = monoUs();
     const vl = extend(m, gpa, st, ids[0 .. b + 1], .all) catch |e| {
         st.dropVerify();
@@ -12517,6 +12598,105 @@ test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept 
     var dd2 = try draftRows(m, gpa, &st_d, after, true);
     defer dd2.deinit(gpa);
     try expectRowsClose("draft after full accept", dd2.logits, dc.logits, m.vocab);
+}
+
+/// `n` lone DSpark rounds after `prompt` on a fresh state through the solo round's calls (`dsparkDraft`,
+/// `dsparkBeginWith`, `dsparkFinish`, greedy): each round's verify logits (f32, its rows end to end) and emitted tokens
+/// appended. `plant`, when set, runs between the first round's draft and its verify.
+fn soloRoundsForTest(m: *Dsv41Model, prompt: []const u32, n: usize, toks: *std.ArrayList(u32), logits: *std.ArrayList(f32), plant: ?*const fn (m: *Dsv41Model, st: *const State, chunk: []const u32) anyerror!void) !void {
+    const gpa = testing.allocator;
+    var st = try initState(m, gpa);
+    defer st.deinit();
+    const first = try logitsHost(m, &st, prompt, .last);
+    var tok = argmaxRow(first);
+    gpa.free(first);
+    for (0..n) |round| {
+        var d = try dsparkDraft(m, gpa, &st, tok);
+        defer d.deinit(gpa);
+        if (round == 0) if (plant) |f| {
+            var chunk: [16]u32 = undefined;
+            chunk[0] = tok;
+            @memcpy(chunk[1 .. d.len + 1], d.ids[1 .. d.len + 1]);
+            try f(m, &st, chunk[0 .. d.len + 1]);
+        };
+        var pending = try dsparkBeginWith(m, gpa, &st, tok, &d);
+        defer pending.deinit();
+        const vl = try hostF32(pending.vl_g);
+        defer gpa.free(vl);
+        try logits.appendSlice(gpa, vl);
+        const V = vl.len / (pending.b + 1);
+        var accepted: usize = 0;
+        while (accepted < pending.b and argmaxRow(vl[accepted * V ..][0..V]) == d.ids[accepted + 1]) accepted += 1;
+        const next = argmaxRow(vl[accepted * V ..][0..V]);
+        var r = try dsparkFinish(m, gpa, &st, &pending, accepted, next);
+        defer r.deinit(gpa);
+        try toks.appendSlice(gpa, r.tokens);
+        tok = next;
+    }
+}
+
+/// A planted control for `soloRoundsForTest`: the LRU let go of, then table 0's rows of the verify chunk put back in it
+/// with their codes flipped, so the verify reads wrong rows if it takes them from the LRU.
+fn plantBadEngramRows(m: *Dsv41Model, st: *const State, chunk: []const u32) anyerror!void {
+    const gpa = testing.allocator;
+    const hs = &m.hash.?;
+    const nc = hs.cols();
+    const nl = hs.n_layers;
+    var comp: [16]u32 = undefined;
+    for (chunk, comp[0..chunk.len]) |t, *o| o.* = m.compressedId(t, false);
+    var out: [16 * engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
+    hs.rows(st.hist.items, comp[0..chunk.len], out[0 .. chunk.len * nl * nc]);
+    var ids: [16 * engram.MAX_COLS]u32 = undefined;
+    for (0..chunk.len) |t| @memcpy(ids[t * nc ..][0..nc], out[(t * nl) * nc ..][0..nc]);
+    const tb = &m.engrams[0].table;
+    const raw = try tb.read(gpa, ids[0 .. chunk.len * nc]);
+    defer raw.deinit(gpa);
+    for (raw.w) |*x| x.* ^= 0x55;
+    edec.forget(tb.fd);
+    edec.keep(tb.fd, tb.wlen, tb.slen, if (tb.mode == .affine) tb.slen else 0, ids[0 .. chunk.len * nc], raw.w, raw.s, raw.b);
+}
+
+test "dsv41 solo wait: a verify's Engram rows read while its draft runs give the rounds the same tokens and logits (DSV41_TINY)" {
+    const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var t = try Tiny.open(root, "repack", "fixture.safetensors");
+    defer t.deinit();
+    const m = t.m;
+    try testing.expect(m.n_mtp > 0 and m.engrams.len > 0);
+    const ids = try t.ids();
+    defer gpa.free(ids);
+    const prompt = ids[0..32];
+    const rounds = 8;
+    var toks: [3]std.ArrayList(u32) = @splat(.empty);
+    var logits: [3]std.ArrayList(f32) = @splat(.empty);
+    defer for (&toks, &logits) |*a, *b| {
+        a.deinit(gpa);
+        b.deinit(gpa);
+    };
+    var got: [2]edec.Counts = undefined;
+    // arm 0 reads each verify's rows at its forward, arm 1 while its draft runs; each from an empty LRU
+    for (0..2) |arm| {
+        m.solo.engram = arm == 1;
+        edec.forget(m.engrams[0].table.fd);
+        const before = edec.counts();
+        try soloRoundsForTest(m, prompt, rounds, &toks[arm], &logits[arm], null);
+        edec.forget(m.engrams[0].table.fd);
+        got[arm] = edec.counts().since(before);
+    }
+    m.solo.engram = true;
+    try testing.expectEqualSlices(u32, toks[0].items, toks[1].items);
+    try testing.expectEqual(logits[0].items.len, logits[1].items.len);
+    for (logits[0].items, logits[1].items) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    // engaged: arm 1 read rows early and its verifies took rows from the LRU; arm 0 asked for none
+    try testing.expectEqual(@as(u64, 0), got[0].early_asked);
+    try testing.expect(got[1].early_rows > 0);
+    try testing.expect(got[1].held > got[0].held);
+    // control: a verify whose LRU rows are wrong gives other logits, so the comparison above reads the LRU's rows
+    edec.forget(m.engrams[0].table.fd);
+    try soloRoundsForTest(m, prompt, 1, &toks[2], &logits[2], plantBadEngramRows);
+    edec.forget(m.engrams[0].table.fd);
+    const n0 = logits[2].items.len;
+    try testing.expect(!std.mem.eql(u32, @ptrCast(logits[0].items[0..n0]), @ptrCast(logits[2].items)));
 }
 
 test "dsv41 fixture: full-width copy rounds emit serial greedy and leave serial state (DSV41_TINY)" {

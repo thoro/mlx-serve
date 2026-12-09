@@ -752,7 +752,10 @@ pub const Table = struct {
         var held: [GCD_ROWS]bool = undefined;
         var pos: [GCD_ROWS]u32 = undefined;
         var np: usize = 0;
+        // A DSpark verify's rows read while its draft ran (`edec.early`) are taken once in the LRU, not read again.
+        _ = edec.awaitEarly(self.fd, job.ids);
         const nh = edec.take(self.fd, job.ids, self.wlen, self.slen, bl, job.w, job.s, job.b, held[0..n]);
+        edec.noteDecode(nh, n - nh);
         if (hits) |h| h.* += nh;
         if (nh == n) return;
         for (held[0..n], 0..) |h, i| if (!h) {
@@ -764,16 +767,22 @@ pub const Table = struct {
         if (job.bad.load(.acquire)) return error.EngramRead;
         edec.putMisses(self.fd, job.ids, held[0..n], self.wlen, self.slen, bl, job.w, job.s, job.b);
     }
-    /// `ids`' rows read on a GCD worker into the LRU, for the verify that reads them next
-    /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once.
-    pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) void {
-        edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
+    /// `ids`' rows read into the LRU behind the early reads asked before, for the verify that reads them next
+    /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once with the rows it asked for.
+    pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) usize {
+        return edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
     }
-    /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), a row a GCD work item; false on a failed read.
+    /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), each read a work item of the LRU's pool as a decode
+    /// read's misses are (`readHeld`); false on a failed read.
     fn readInto(ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool {
         const self: *const Table = @ptrCast(@alignCast(ctx));
+        if (ids.len > edec.max_early) return false;
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = s, .b = b };
-        dispatch_apply_f(ids.len, dispatch_get_global_queue(qos_user_initiated, 0), &job, Job.applyOne);
+        var pos: [edec.max_early]u32 = undefined;
+        for (pos[0..ids.len], 0..) |*p, i| p.* = @intCast(i);
+        const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
+        const rest: Job.Parts = .{ .job = &job, .pos = pos[0..ids.len], .parts = parts };
+        edec.parallel(&rest, ids.len * parts, Job.Parts.one);
         return !job.bad.load(.acquire);
     }
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (caller frees).
@@ -884,11 +893,6 @@ pub const Table = struct {
         b: []u8,
         bad: std.atomic.Value(bool) = .init(false),
 
-        fn applyOne(ctx: ?*anyopaque, i: usize) callconv(.c) void {
-            const job: *Job = @ptrCast(@alignCast(ctx.?));
-            _ = job.run(i, job.ids.len);
-        }
-
         fn runVoid(self: *Job, first: usize, stride: usize) void {
             _ = self.run(first, stride);
         }
@@ -993,6 +997,9 @@ pub const Prefetch = struct {
     /// What `take` spent waiting for rows the drive had not handed over yet: the forward's time at an Engram layer
     /// with nothing for the GPU to do.
     waited_ms: i64 = 0,
+    /// The takes that waited, and their wait in µs.
+    waits: u32 = 0,
+    waited_us: i64 = 0,
     /// When the reader thread began and ended (`crt.monotonicMs`; 0: not yet), for the chunk's wait line.
     read_t0_ms: std.atomic.Value(i64) = .init(0),
     read_t1_ms: std.atomic.Value(i64) = .init(0),
@@ -1381,9 +1388,12 @@ pub const Prefetch = struct {
             const item = &g.items[layer * (g.items.len / self.tables.len) + k];
             if (item.state.load(.acquire) == pending) {
                 const t0 = crt.monotonicMs();
+                const t0_us = edec.nowUs();
                 while (item.state.load(.acquire) == pending) std.Thread.yield() catch {};
                 const wait = crt.monotonicMs() - t0;
                 self.waited_ms += wait;
+                self.waits += 1;
+                self.waited_us += edec.nowUs() - t0_us;
                 if (self.trace) g.stats[layer].wait_ms += wait;
             }
             if (item.state.load(.acquire) == failed) return error.EngramRead;

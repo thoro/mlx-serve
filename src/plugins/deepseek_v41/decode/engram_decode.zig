@@ -10,8 +10,10 @@
 //!   the two tables for a 16K-token prompt), and so does every row a decode read reads;
 //! - a decode read takes every id the LRU holds from it and reads the others on a pool of `pool_threads` threads, each
 //!   read (a repacked table's record, else a row's codes or its scales) a work item;
-//! - a round's bonus token (`t1`, the verify's first row, known before its draft runs) has its rows read when the round
-//!   starts, on a GCD worker, into the LRU, where the verify after the draft finds them.
+//! - a DSpark round's verify rows are read into the LRU before its verify asks for them (`early`): its first row
+//!   (`t1`) as the draft starts, the drafted rows once the draft's ids are read back, a table at a time on one serial
+//!   GCD queue, each read a work item of the pool; a decode read waits for a live early read of its rows
+//!   (`awaitEarly`) instead of reading them again. Each rank reads its own tables into its own LRU.
 //! The LRU's bytes are billed at the load beside the host's own (`bill.engram_store_bytes`): fewer slot rows where they
 //! do not fit beside them; the load line says how many. Exact: a row's bytes are the table's whichever way they come.
 
@@ -28,7 +30,12 @@ const State = struct {
     lru: Lru = .{},
     mutex: Lock = .{},
     pool: Pool = .{},
-    early_jobs: [max_tables]Early = @splat(.{}),
+    /// Two early reads a table: a round's `t1` and its drafted rows can both be in flight.
+    early_jobs: [max_tables][early_per_table]Early = @splat(@splat(.{})),
+    /// The serial queue the early reads run on, made at the first one.
+    early_queue: ?*anyopaque = null,
+    /// Under `mutex`.
+    counts: Counts = .{},
 };
 pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_decode", .{}, @This());
 pub inline fn ps() *State {
@@ -38,9 +45,10 @@ pub const default_mb: u32 = 256;
 pub const max_mb: u32 = 16384;
 /// The decode reads' pool (the caller reads beside it).
 pub const pool_threads = 64;
-/// The most ids one early read takes (engram.zig's `MAX_COLS`), and the tables it may serve.
+/// The most ids one early read takes (a verify's 6 rows at up to 18 columns), and the tables it may serve.
 pub const max_early = 112;
 pub const max_tables = 4;
+pub const early_per_table = 2;
 /// The longest row part (codes, scales or biases) an early read holds.
 pub const max_part = 512;
 
@@ -365,15 +373,42 @@ pub fn parallel(ctx: *const anyopaque, n: usize, f: *const fn (ctx: *const anyop
     }
 }
 
-// ── a round's bonus row, read early ──
+// ── a verify's rows, read while its draft runs ──
 
 /// An early read's reader: `ids`' rows of the table at `ctx` into `w`, `s` and `b` (`Table.read`'s layout); false on a
 /// failed read.
 pub const ReadFn = *const fn (ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool;
 
-/// A table's early read in flight: what it reads and where.
+/// What the early reads and the decode reads beside them did (`counts`).
+pub const Counts = struct {
+    /// Ids an early read was asked for, and the rows it read (the others the LRU held or a live read was reading).
+    early_asked: u64 = 0,
+    early_rows: u64 = 0,
+    /// Decode reads that waited for a live early read of their rows, and the µs they waited.
+    early_waits: u64 = 0,
+    early_wait_us: u64 = 0,
+    /// A decode read's rows: those the LRU held when it looked, those it read itself.
+    held: u64 = 0,
+    read: u64 = 0,
+
+    /// `c` less `before`, field by field.
+    pub fn since(c: Counts, before: Counts) Counts {
+        var out: Counts = undefined;
+        inline for (@typeInfo(Counts).@"struct".field_names) |f| @field(out, f) = @field(c, f) - @field(before, f);
+        return out;
+    }
+};
+
+/// The counts so far.
+pub fn counts() Counts {
+    ps().mutex.lock();
+    defer ps().mutex.unlock();
+    return ps().counts;
+}
+
+/// One early read: what it reads and where. `live` (under the mutex) from its claim until its rows are in the LRU.
 const Early = struct {
-    busy: std.atomic.Value(bool) = .init(false),
+    live: bool = false,
     ctx: *const anyopaque = undefined,
     read: ReadFn = undefined,
     fd: c_int = 0,
@@ -386,45 +421,55 @@ const Early = struct {
     s: [max_early * max_part]u8 = undefined,
     b: [max_early * max_part]u8 = undefined,
 
-    fn run(ctx: ?*anyopaque) callconv(.c) void {
-        const e: *Early = @ptrCast(@alignCast(ctx.?));
-        defer e.busy.store(false, .release);
+    /// The rows read, put in the LRU and the job let go in one hold of the mutex, so a decode read that stops waiting
+    /// finds them there. A failed read puts none: the decode read reads them itself.
+    fn run(e: *Early) void {
         const n = e.n;
         const w = e.w[0 .. n * e.wlen];
         const s = e.s[0 .. n * e.slen];
         const b = e.b[0 .. n * e.blen];
-        if (!e.read(e.ctx, e.ids[0..n], w, s, b)) return;
-        putMisses(e.fd, e.ids[0..n], &.{}, e.wlen, e.slen, e.blen, w, s, b);
+        const ok = e.read(e.ctx, e.ids[0..n], w, s, b);
+        ps().mutex.lock();
+        defer ps().mutex.unlock();
+        if (ok) if (lruFor(e.wlen, e.slen, e.blen)) |l| {
+            for (e.ids[0..n], 0..) |id, i| l.put(keyOf(e.fd, id), w[i * e.wlen ..][0..e.wlen], s[i * e.slen ..][0..e.slen], b[i * e.blen ..][0..e.blen]);
+            ps().counts.early_rows += n;
+        };
+        e.live = false;
+    }
+
+    fn runC(ctx: ?*anyopaque) callconv(.c) void {
+        run(@ptrCast(@alignCast(ctx.?)));
     }
 };
 
-const qos_user_initiated: isize = 0x19;
-extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
-extern "c" fn dispatch_async_f(queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
+/// Whether a live early read of table `fd` reads `id`. Under the mutex.
+fn reading(fd: c_int, id: u32) bool {
+    for (&ps().early_jobs) |*jobs| for (jobs) |*j| {
+        if (j.live and j.fd == fd and std.mem.indexOfScalar(u32, j.ids[0..j.n], id) != null) return true;
+    };
+    return false;
+}
 
-/// The bonus token's ids of table `slot` (descriptor `fd`, the table at `ctx`, read by `read`): those the LRU does not
-/// hold read now on a GCD worker into it; returns at once. Skipped while the table's last one is still in flight.
-pub fn early(slot: usize, ctx: *const anyopaque, read: ReadFn, fd: c_int, wlen: usize, slen: usize, blen: usize, ids: []const u32) void {
-    if (comptime !builtin.os.tag.isDarwin()) return;
-    if (slot >= max_tables or ids.len == 0 or ids.len > max_early or wlen > max_part or slen > max_part or blen > max_part) return;
-    const e = &ps().early_jobs[slot];
-    if (e.busy.swap(true, .acquire)) return;
+/// A free early job of table `slot` claimed for those of `ids` (the first `max_early` new ones) the LRU does not hold
+/// and no live early read reads; null where none is left, no job is free or the LRU serves another geometry.
+fn claim(slot: usize, ctx: *const anyopaque, read: ReadFn, fd: c_int, wlen: usize, slen: usize, blen: usize, ids: []const u32) ?*Early {
+    if (slot >= max_tables or ids.len == 0 or wlen > max_part or slen > max_part or blen > max_part) return null;
+    ps().mutex.lock();
+    defer ps().mutex.unlock();
+    ps().counts.early_asked += ids.len;
+    const e = for (&ps().early_jobs[slot]) |*j| {
+        if (!j.live) break j;
+    } else return null;
+    const l = lruFor(wlen, slen, blen) orelse return null;
     var n: usize = 0;
-    {
-        ps().mutex.lock();
-        defer ps().mutex.unlock();
-        const l = lruFor(wlen, slen, blen);
-        for (ids) |id| {
-            if (l) |x| if (x.find(keyOf(fd, id)) != null) continue;
-            if (std.mem.indexOfScalar(u32, e.ids[0..n], id) != null) continue;
-            e.ids[n] = id;
-            n += 1;
-        }
+    for (ids) |id| {
+        if (n == max_early) break;
+        if (l.find(keyOf(fd, id)) != null or reading(fd, id) or std.mem.indexOfScalar(u32, e.ids[0..n], id) != null) continue;
+        e.ids[n] = id;
+        n += 1;
     }
-    if (n == 0) {
-        e.busy.store(false, .release);
-        return;
-    }
+    if (n == 0) return null;
     e.ctx = ctx;
     e.read = read;
     e.fd = fd;
@@ -432,14 +477,81 @@ pub fn early(slot: usize, ctx: *const anyopaque, read: ReadFn, fd: c_int, wlen: 
     e.slen = slen;
     e.blen = blen;
     e.n = n;
-    dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), e, Early.run);
+    e.live = true;
+    return e;
+}
+
+const qos_user_initiated: c_uint = 0x19;
+extern "c" fn dispatch_queue_attr_make_with_qos_class(attr: ?*anyopaque, qos_class: c_uint, relative_priority: c_int) ?*anyopaque;
+extern "c" fn dispatch_queue_create(label: [*:0]const u8, attr: ?*anyopaque) ?*anyopaque;
+extern "c" fn dispatch_async_f(queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
+
+/// Table `slot`'s rows of `ids` (descriptor `fd`, the table at `ctx`, read by `read`) that the LRU does not hold and no
+/// live early read reads, read into the LRU behind the early reads asked before; returns at once, with the rows it
+/// asked for (0: none to read, or no job free). One queue keeps the tables in the order a forward takes them.
+pub fn early(slot: usize, ctx: *const anyopaque, read: ReadFn, fd: c_int, wlen: usize, slen: usize, blen: usize, ids: []const u32) usize {
+    if (comptime !builtin.os.tag.isDarwin()) return 0;
+    if (ps().early_queue == null) {
+        ps().early_queue = dispatch_queue_create("dsv41.engram.early", dispatch_queue_attr_make_with_qos_class(null, qos_user_initiated, 0)) orelse return 0;
+    }
+    const e = claim(slot, ctx, read, fd, wlen, slen, blen, ids) orelse return 0;
+    const n = e.n;
+    dispatch_async_f(ps().early_queue, e, Early.runC);
+    return n;
+}
+
+/// A decode read of table `fd`'s `ids` waits here while a live early read reads one of them, so it takes those rows
+/// from the LRU rather than reading them again; the µs it waited (0: no early read had them).
+pub fn awaitEarly(fd: c_int, ids: []const u32) u64 {
+    var t0: i64 = 0;
+    while (true) {
+        {
+            ps().mutex.lock();
+            defer ps().mutex.unlock();
+            const coming = for (ids) |id| {
+                if (reading(fd, id)) break true;
+            } else false;
+            if (!coming) {
+                if (t0 == 0) return 0;
+                const us: u64 = @intCast(@max(nowUs() - t0, 0));
+                ps().counts.early_waits += 1;
+                ps().counts.early_wait_us += us;
+                return us;
+            }
+        }
+        if (t0 == 0) t0 = nowUs();
+        std.Thread.yield() catch {};
+    }
+}
+
+/// A decode read's rows: `held` the LRU held when it looked, `read` it read itself.
+pub fn noteDecode(held: usize, read: usize) void {
+    ps().mutex.lock();
+    defer ps().mutex.unlock();
+    ps().counts.held += held;
+    ps().counts.read += read;
+}
+
+/// Monotonic µs (0 on Windows, which opens no Engram table).
+pub fn nowUs() i64 {
+    if (comptime builtin.os.tag == .windows) return 0;
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1_000_000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1000);
+}
+
+fn anyLive() bool {
+    ps().mutex.lock();
+    defer ps().mutex.unlock();
+    for (&ps().early_jobs) |*jobs| for (jobs) |*j| if (j.live) return true;
+    return false;
 }
 
 /// At a table's close: the early reads in flight waited for, then the LRU let go of (the next load makes a new one; a
 /// later table may take the same descriptor).
 pub fn forget(fd: c_int) void {
     _ = fd;
-    for (&ps().early_jobs) |*e| while (e.busy.load(.acquire)) std.Thread.yield() catch {};
+    while (anyLive()) std.Thread.yield() catch {};
     ps().mutex.lock();
     defer ps().mutex.unlock();
     if (ps().lru.ready) _ = ps().lru.drop();
@@ -555,7 +667,27 @@ test "engram decode pool: every item once, on the pool's threads and the caller'
     if (comptime builtin.os.tag.isDarwin()) try testing.expect(ps().pool.width > 0);
 }
 
-test "engram decode early read: the ids the LRU does not hold read on a GCD worker into it" {
+/// A table reader for the early-read tests: row `id`'s codes are `id, id`, its scale `id * 10`; every call counted.
+const FakeRead = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var got: [8]u32 = undefined;
+    var n: usize = 0;
+    fn read(ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool {
+        _ = ctx;
+        _ = b;
+        _ = calls.fetchAdd(1, .monotonic);
+        n = ids.len;
+        for (ids, 0..) |id, i| {
+            if (i < got.len) got[i] = id;
+            w[2 * i] = @truncate(id);
+            w[2 * i + 1] = @truncate(id);
+            s[i] = @truncate(id * 10);
+        }
+        return true;
+    }
+};
+
+test "engram decode early read: the ids the LRU does not hold read on the queue into it" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const saved = ps().lru_mb;
     defer {
@@ -564,32 +696,15 @@ test "engram decode early read: the ids the LRU does not hold read on a GCD work
     }
     ps().lru_mb = 1;
     resetForTest();
+    FakeRead.calls.store(0, .monotonic);
     const fd: c_int = 4444;
     keep(fd, 2, 1, 0, &.{5}, &.{ 5, 5 }, &.{50}, &.{});
-    const Fake = struct {
-        var calls: usize = 0;
-        var got: [8]u32 = undefined;
-        var n: usize = 0;
-        fn read(ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool {
-            _ = ctx;
-            _ = b;
-            calls += 1;
-            n = ids.len;
-            for (ids, 0..) |id, i| {
-                got[i] = id;
-                w[2 * i] = @truncate(id);
-                w[2 * i + 1] = @truncate(id);
-                s[i] = @truncate(id * 10);
-            }
-            return true;
-        }
-    };
     const tag: u8 = 0;
     // 5 is held, 6 repeats: 6 and 8 read
-    early(1, &tag, Fake.read, fd, 2, 1, 0, &.{ 6, 5, 8, 6 });
-    while (ps().early_jobs[1].busy.load(.acquire)) std.Thread.yield() catch {};
-    try testing.expectEqual(@as(usize, 1), Fake.calls);
-    try testing.expectEqualSlices(u32, &.{ 6, 8 }, Fake.got[0..Fake.n]);
+    try testing.expectEqual(@as(usize, 2), early(1, &tag, FakeRead.read, fd, 2, 1, 0, &.{ 6, 5, 8, 6 }));
+    while (anyLive()) std.Thread.yield() catch {};
+    try testing.expectEqual(@as(usize, 1), FakeRead.calls.load(.monotonic));
+    try testing.expectEqualSlices(u32, &.{ 6, 8 }, FakeRead.got[0..FakeRead.n]);
     var w: [6]u8 = undefined;
     var s: [3]u8 = undefined;
     var held: [3]bool = undefined;
@@ -597,7 +712,61 @@ test "engram decode early read: the ids the LRU does not hold read on a GCD work
     try testing.expectEqualSlices(u8, &.{ 8, 8, 5, 5, 6, 6 }, &w);
     try testing.expectEqualSlices(u8, &.{ 80, 50, 60 }, &s);
     // nothing new: no read
-    early(1, &tag, Fake.read, fd, 2, 1, 0, &.{ 5, 6 });
-    while (ps().early_jobs[1].busy.load(.acquire)) std.Thread.yield() catch {};
-    try testing.expectEqual(@as(usize, 1), Fake.calls);
+    try testing.expectEqual(@as(usize, 0), early(1, &tag, FakeRead.read, fd, 2, 1, 0, &.{ 5, 6 }));
+    while (anyLive()) std.Thread.yield() catch {};
+    try testing.expectEqual(@as(usize, 1), FakeRead.calls.load(.monotonic));
+}
+
+test "engram decode early read: a claim skips held and live rows, a decode read waits for the live read and finds its rows" {
+    const saved = ps().lru_mb;
+    defer {
+        ps().lru_mb = saved;
+        resetForTest();
+    }
+    ps().lru_mb = 1;
+    resetForTest();
+    FakeRead.calls.store(0, .monotonic);
+    const fd: c_int = 4445;
+    const other: c_int = 4446;
+    keep(fd, 2, 1, 0, &.{5}, &.{ 5, 5 }, &.{50}, &.{});
+    const before = counts();
+    const tag: u8 = 0;
+    // `t1`'s read: 5 is held; 7 and 9 claimed
+    const a = claim(0, &tag, FakeRead.read, fd, 2, 1, 0, &.{ 5, 7, 9 }).?;
+    try testing.expectEqualSlices(u32, &.{ 7, 9 }, a.ids[0..a.n]);
+    // the drafted rows while it is live: 7 is being read, so only 11 and 13
+    const b = claim(0, &tag, FakeRead.read, fd, 2, 1, 0, &.{ 7, 11, 13, 11 }).?;
+    try testing.expectEqualSlices(u32, &.{ 11, 13 }, b.ids[0..b.n]);
+    // both jobs of table 0 live: no third; another table's descriptor has its own rows
+    try testing.expect(claim(0, &tag, FakeRead.read, fd, 2, 1, 0, &.{15}) == null);
+    try testing.expect(!reading(other, 7));
+    // a decode read of 9 and 13 waits for both reads, a read of rows no early read has does not
+    try testing.expectEqual(@as(u64, 0), awaitEarly(fd, &.{ 5, 21 }));
+    try testing.expectEqual(@as(u64, 0), awaitEarly(other, &.{ 7, 9 }));
+    // the reads finish on another thread 2 ms after this read starts waiting for them
+    const Runner = struct {
+        fn go(x: *Early, y: *Early) void {
+            const ts = std.c.timespec{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+            x.run();
+            y.run();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Runner.go, .{ a, b });
+    const waited = awaitEarly(fd, &.{ 9, 13 });
+    th.join();
+    try testing.expect(waited >= 1000);
+    // what it then takes is the reads' rows; nothing live is left
+    var w: [8]u8 = undefined;
+    var s: [4]u8 = undefined;
+    var held: [4]bool = undefined;
+    try testing.expectEqual(@as(usize, 4), take(fd, &.{ 9, 13, 7, 11 }, 2, 1, 0, &w, &s, &.{}, &held));
+    try testing.expectEqualSlices(u8, &.{ 9, 9, 13, 13, 7, 7, 11, 11 }, &w);
+    try testing.expectEqualSlices(u8, &.{ 90, 130, 70, 110 }, &s);
+    try testing.expect(!anyLive());
+    const c = counts().since(before);
+    try testing.expectEqual(@as(u64, 3 + 4 + 1), c.early_asked);
+    try testing.expectEqual(@as(u64, 4), c.early_rows);
+    try testing.expectEqual(@as(u64, 1), c.early_waits);
+    try testing.expectEqual(@as(usize, 2), FakeRead.calls.load(.monotonic));
 }
