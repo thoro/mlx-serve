@@ -172,18 +172,18 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const n = gens.len;
     const xfm = gens[0].xfm;
     const mdl = intree.dsv41(xfm).?;
-    mdl.host_timer.begin(n);
-    defer {
-        mdl.host_timer.mark(.end);
-        mdl.host_timer.finish(log.info);
-    }
-    errdefer mdl.host_timer.active = false;
     const gpa = allocs[0];
     var ctxs: [MAX_SLOTS]*ForwardCtx = undefined;
     for (gens, ctxs[0..n]) |g, *c| c.* = &g.ctx;
     var states: [MAX_SLOTS]*dsv41_mod.State = undefined;
     var ids: [MAX_SLOTS]u64 = undefined;
     if (!intree.dsv41States(xfm, ctxs[0..n], states[0..n], ids[0..n])) return error.Dsv41BatchUnsupported;
+    mdl.host_timer.begin(ids[0..n]);
+    defer {
+        mdl.host_timer.mark(.end);
+        mdl.host_timer.finish(log.info);
+    }
+    errdefer mdl.host_timer.active = false;
 
     // Drafts: the context's continuation where it holds one, else the stages for every slot that drafts, in one pass.
     var kinds: [MAX_SLOTS]Kind = undefined;
@@ -314,6 +314,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     for (gens, rows_k[0..n]) |g, b| greedy = greedy or (b > 0 and !g.dspark_stochastic);
     const best: []const i32 = if (picks != null) try readIds(gpa, head) else if (greedy) try argmaxRows(gpa, head, mdl.s) else &.{};
     defer gpa.free(best);
+    if (greedy) mdl.host_timer.mark(.verdict);
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
     var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
@@ -343,6 +344,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             const rows_l = try rowsOf(head, off, ch.len, mdl.vocab, mdl.s);
             defer _ = mlx.mlx_array_free(rows_l);
             const v = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy));
+            mdl.host_timer.mark(.verdict);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
@@ -354,12 +356,12 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (n_draw > 0) {
         var drawn: [MAX_SLOTS]i32 = undefined;
         try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], mdl.s);
+        mdl.host_timer.mark(.verdict);
         for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
             next[k] = @intCast(t);
             gens[k].sampling.draw = sp.draw;
         }
     }
-    mdl.host_timer.mark(.verdict);
     const verify_ms = msOf(verify_watch.read());
     cost.sample(n, rows, verify_ms);
     if (bucketed) {
@@ -386,6 +388,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
         done += 1;
         // Its clear, if it made one, returned the process's pool for every slot: they all restart their clocks.
+        if (mdl.host_timer.active and gen.last_cache_clear_step == gen.step) mdl.host_timer.cleared = true;
         shareAllocatorClear(gens, k);
         switch (kind) {
             .stage => {
