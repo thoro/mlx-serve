@@ -171,13 +171,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var staged: [MAX_SLOTS]usize = undefined;
     var n_stage: usize = 0;
     const force = forcedDepth();
+    // `MLX_SERVE_DSV41_GROUP_BUCKETS`: the verify's rows in all and the slots that draft, from each slot's own counts.
+    const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
         const copy = if (force == 0) 0 else dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
-        const stage = copy == 0 and if (force) |f| f > 0 else if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
+        const stage = copy == 0 and if (gen.dspark_pol) |*pol| pol.drafting.groupStages(force, bucketed) else force != 0;
         kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
         const ids_k = try gpa.alloc(u32, copy + 1);
         ids_k[0] = t1;
@@ -188,17 +190,17 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         drafts[k] = .{ .ids = ids_k, .len = copy, .logits = &.{}, .confidence = &.{} };
         made += 1;
     }
-    // `MLX_SERVE_DSV41_GROUP_BUCKETS`: the verify's rows in all and the slots that draft, from each slot's own counts.
-    const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
     const bcost = &xfm.dspark_bucket_cost;
     var depth: [MAX_SLOTS]u32 = @splat(0);
+    // The round's expected tokens, by the plan that chose its rows (none for a forced depth).
+    var expect: f32 = 0;
     if (bucketed) {
         if (!buckets_logged) {
             const t = dflash_policy.BucketCost.SEED;
-            log.info("[dspark-group] bucketed verify engaged: rows 16/24/32/48/64 at 16 slots priced {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms, draft {d:.1} ms for 16 slots\n", .{ t[0], t[1], t[2], t[3], t[4], bcost.draftMs(16) });
+            log.info("[dspark-group] bucketed verify engaged: rows 16/24/32/48/64 at 16 slots priced {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms, draft {d:.1} ms for 16 slots, a round drafts only to beat the plain step by {d:.0}%\n", .{ t[0], t[1], t[2], t[3], t[4], bcost.draftMs(16), 100 * dflash_policy.WIDE_MARGIN });
             buckets_logged = true;
         }
-        planGroupBuckets(gens, kinds[0..n], drafts[0..n], caps[0..n], suffix[0..n], mdl.ds_block, bcost, depth[0..n]);
+        expect = planGroupBuckets(gens, kinds[0..n], drafts[0..n], caps[0..n], suffix[0..n], mdl.ds_block, bcost, depth[0..n]);
         // A slot the plan gives no draft runs its one row.
         for (kinds[0..n], depth[0..n]) |*kind, d| if (kind.* == .stage and d == 0) {
             kind.* = .plain;
@@ -251,7 +253,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (rows_k[0..n], depth[0..n], p[0..n]) |*r, d, pk| r.* = @min(d, @as(u32, @intCast(pk.len)));
     } else {
         const costs = cost.costs(n);
-        _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+        expect = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
     }
     var chunks: [MAX_SLOTS][]const u32 = undefined;
     var rows: usize = 0;
@@ -324,10 +326,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
     var kept: usize = n;
     for (accepted[0..n]) |a| kept += a;
-    log.debug("[dspark-group] slots={d} rows={d} kept={d} verify={d:.1}ms draft={d:.1}ms staged={d} pick={d:.2}ms\n", .{ n, rows, kept, verify_ms, draft_ms, n_stage, pick_ms });
+    log.debug("[dspark-group] slots={d} rows={d} kept={d} verify={d:.1}ms draft={d:.1}ms staged={d} pick={d:.2}ms expect={d:.1}\n", .{ n, rows, kept, verify_ms, draft_ms, n_stage, pick_ms, expect });
 
-    // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
-    // its rows) against what its accepted drafts saved (the group's plain step a token).
+    // Each slot keeps its prefix and teaches its counts. Outside buckets it also teaches its drafting backoff what
+    // drafting cost the round (its share of the draft, its rows) against what its accepted drafts saved (the group's
+    // plain step a token).
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
@@ -342,7 +345,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                     pol.calib.observe(dspark.sigmoid(c), j < accepted[k]);
                 };
                 gen.dspark_stats.record(@intCast(d.len), accepted[k]);
-                if (bucketed) if (gen.dspark_pol) |*pol| pol.acc.observe(@intCast(d.len), accepted[k]);
+                if (bucketed) if (gen.dspark_pol) |*pol| bcost.learn(&pol.acc, @intCast(d.len), accepted[k]);
             },
             .copy => {
                 gen.dspark_copies += 1;
@@ -352,16 +355,18 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             },
             .plain => gen.dspark_plain += 1,
         }
-        // A slot that drafted nothing this round fades its counts back toward the prior, so it is staged again.
+        // A slot that drafted nothing this round fades its counts toward the model's rate, so it is staged again when
+        // the model's staged slots say its drafts would pay.
         if (bucketed and kind != .stage) if (gen.dspark_pol) |*pol| pol.acc.idle();
         gen.dspark_group_rounds += 1;
     }
-    const nf: f32 = @floatFromInt(n);
-    const token_ms = if (bucketed) bcost.verifyMs(n, n) / nf else cost.ms(n, n) / nf;
-    // Under buckets a verify row costs the round's extra verify time spread over its extra rows.
-    const row_ms = if (!bucketed) cost.rowMs() else if (rows > n) (bcost.verifyMs(n, rows) - bcost.verifyMs(n, n)) / @as(f32, @floatFromInt(rows - n)) else 0;
+    if (bucketed) {
+        if (n_stage == 0) bcost.quiet();
+        return;
+    }
+    const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
     for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage) if (gen.dspark_pol) |*pol| {
-        const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * row_ms;
+        const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
         pol.drafting.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
     };
 }
@@ -369,9 +374,10 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 var buckets_logged = false;
 
 /// `dflash_policy.planBuckets` over the group's slots: a copy's survival from its match (`CopyStats`), a stage slot's
-/// from its own acceptance counts (`DflashPol.acc`) over the stages' block, a plain slot none; never past a slot's
-/// token budget. Writes each slot's drafts to verify to `depth`.
-fn planGroupBuckets(gens: []const *Generator, kinds: []const Kind, drafts: []const dsv41_mod.DsparkDraft, caps: []const u32, suffix: []const u32, block: usize, cost: *const dflash_policy.BucketCost, depth: []u32) void {
+/// from its own acceptance counts (`DflashPol.acc`) weighed against the model's (`BucketCost.rates`) over the stages'
+/// block, a plain slot none; never past a slot's token budget. Writes each slot's drafts to verify to `depth`; returns
+/// the plan's expected tokens.
+fn planGroupBuckets(gens: []const *Generator, kinds: []const Kind, drafts: []const dsv41_mod.DsparkDraft, caps: []const u32, suffix: []const u32, block: usize, cost: *const dflash_policy.BucketCost, depth: []u32) f32 {
     var surv: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
     var s: [MAX_SLOTS][]const f32 = undefined;
     var stages: [MAX_SLOTS]bool = undefined;
@@ -384,7 +390,7 @@ fn planGroupBuckets(gens: []const *Generator, kinds: []const Kind, drafts: []con
         const ps = surv[k][0..@min(len, cap, dflash_policy.MAX_DRAFTS)];
         if (gen.dspark_pol) |*pol| switch (kind) {
             .copy => @memset(ps, pol.copy.probability(sfx)),
-            .stage => pol.acc.fill(ps),
+            .stage => cost.rates(&pol.acc, ps),
             .plain => {},
         } else @memset(ps, 1);
         var alive: f32 = 1;
@@ -395,7 +401,7 @@ fn planGroupBuckets(gens: []const *Generator, kinds: []const Kind, drafts: []con
         s[k] = ps;
         stages[k] = kind == .stage;
     }
-    _ = dflash_policy.planBuckets(s[0..gens.len], stages[0..gens.len], cost, depth);
+    return dflash_policy.planBuckets(s[0..gens.len], stages[0..gens.len], cost, depth).tokens;
 }
 
 /// The `dspark-force-depth=K` diag, for measuring wide verifies: every slot of a group round drafts and verifies
