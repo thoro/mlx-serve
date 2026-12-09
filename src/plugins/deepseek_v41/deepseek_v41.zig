@@ -70,6 +70,8 @@ const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
 const ggemm = @import("prompt/gate_gemm.zig");
+/// woa_piece.zig: a split layer's full piece's grouped `wo_a` as one launch, stored as `wo_b`'s rows.
+const wpiece = @import("prompt/woa_piece.zig");
 /// the indexer span groups (idx_group.zig): a wide index layer's spans evaluated a group at a time past
 /// the bound, and the rows of a span each tensor rank scores.
 const igroup = @import("prompt/idx_group.zig");
@@ -730,6 +732,9 @@ pub const Dsv41Model = struct {
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
+    /// A full piece's grouped `wo_a` runs as one launch over its spans' heads, written as `wo_b`'s rows
+    /// (`wpiece.launch`). The same words.
+    woa_piece: bool = false,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: ?HeadPart = null,
@@ -2531,6 +2536,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.solo = SoloWait.fromEnv();
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
+    m.woa_piece = line and mlx.streamIsGpu(s) and device.naxAvailable();
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -5176,6 +5182,15 @@ pub fn attnOutGrouped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense
     if (wd.ctx != null) return sc.matmul(ob, try sc.transpose(wd, &.{ 0, 2, 1 }));
     var ro = mlx.mlx_array_new();
     return sc.res(mlx.mlx_quantized_matmul(&ro, ob, ly.wo_a.w, ly.wo_a.s, ly.wo_a.b, true, mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.group_size)), mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.bits)), ly.wo_a.qp.mode.cstr(), sc.s), &ro);
+}
+
+/// woa_piece.zig: the weight a split layer's full pieces run their grouped `wo_a` launch on, the one each span's matmul
+/// reads (`attnOutGrouped`: the chunk's dense `wo_a`, or a dense one as loaded); null where a span keeps its matmul (a
+/// quantized one under `DENSE_ROWS`, an outside plugin's, a type or shape the launch does not take).
+fn woaPieceWeight(m: *const Dsv41Model, ly: *const Layer, dense_woa: ?A, span: usize) ?A {
+    if (m.act != .bfloat16 or ly.wo_a.ext != null) return null;
+    const w = dense_woa orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else return null;
+    return if (wpiece.serves(w, span, wpiece.tile) and dim(w, 0) == m.cfg.dsv4_o_groups) w else null;
 }
 
 /// The most spans one piece of a split layer's attention sum holds: `TpPlan.max_seq_sum_run` of each rank's half.
@@ -9616,7 +9631,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     var n_heads: usize = 0;
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
-    var woa_dense = none;
+    const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
     const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
@@ -9632,6 +9647,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // The layer's full pieces share one dequantized `wo_b` where a piece has the rows `Lin.apply` goes dense at (lazy: a
     // chunk with no such piece never evaluates it). Built here, it runs with the first piece's `wo_b`: that stage's.
     const wob_dense: ?A = if (piece_join and ly.wo_b.denseAt(2 * m.seq_sum_run * sp.span, m.act)) try ly.wo_b.dense(sc, m.act) else null;
+    // woa_piece.zig: a full piece's spans hand back their grouped heads, and the piece runs their `wo_a` as one launch
+    // on the weight their matmuls would read (`attnOutGrouped`).
+    const piece_woa: ?A = if (piece_join and m.woa_piece and 2 * m.seq_sum_run <= wpiece.max_parts) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
+    // Their heads are owned here until the piece's launch takes them; on an error, those it had not taken.
+    defer if (piece_woa != null) for (heads[0..n_heads], 0..) |*h, j| if (pieces.?.full(pieces.?.pieceOf(j), sp.L)) holdOwned(h, none);
     const run_heads = try gpa.alloc(A, run);
     defer gpa.free(run_heads);
     var in_run: usize = 0;
@@ -9738,8 +9758,6 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // joined. Heads the core handed back plain are roped and grouped here.
         if (!sh.grouped) o_k = try ssc.transpose(try ssc.reshape(try ropeTail(&ssc, m, o_k, ropeFor(m, li).inv, try ssc.i(ci(sp.p0 + lo)), 1.0), &.{ ci(hi - lo), og, -1 }), &.{ 1, 0, 2 });
         try profLap(m, .attn, &.{o_k});
-        if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) woa_dense = try ly.wo_a.dense(sc, m.act);
-        const dense_woa: ?A = if (woa_dense.ctx != null) woa_dense else null;
         if (run > 1) {
             if (run_scope == null) run_scope = Scope.init(gpa, m.s);
             run_heads[in_run] = try run_scope.?.keep(ssc.out(o_k));
@@ -9760,9 +9778,12 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 run_scope = null;
             }
         } else if (piece_join and pieces.?.full(pieces.?.pieceOf(k), sp.L)) {
-            // A full piece's span hands back its grouped `wo_a` rows: the piece regroups, joins and projects them.
-            heads[n_heads] = try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa)));
-            try profLap(m, .wo_a, &.{heads[n_heads]});
+            // A full piece's span hands back its grouped `wo_a` rows, or with `piece_woa` its grouped heads: the piece
+            // joins and projects them.
+            if (piece_woa == null) {
+                heads[n_heads] = try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa)));
+                try profLap(m, .wo_a, &.{heads[n_heads]});
+            } else heads[n_heads] = ssc.out(o_k);
             n_heads += 1;
         } else {
             heads[n_heads] = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
@@ -9770,10 +9791,16 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         }
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
-            sums[n_sums] = try seqSumCross(sc, try sc.keep(if (piece_join and pc.full(n_sums, sp.L))
-                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense)
+            const joined = piece_join and pc.full(n_sums, sp.L);
+            sums[n_sums] = try seqSumCross(sc, try sc.keep(if (joined)
+                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
                 try seqSumInput(m, gpa, pc, n_sums, heads[0..n_heads])));
+            // The piece's launch holds its heads now.
+            if (joined and piece_woa != null) for (0..2) |rank| {
+                const first, const end = pc.spansOf(n_sums, rank);
+                for (heads[first..end]) |*h| holdOwned(h, none);
+            };
         };
         if (!sp_picked) {
             hold(&sp.topks[k], sh.topk);
@@ -10039,8 +10066,9 @@ fn seqSumInput(m: *Dsv41Model, gpa: std.mem.Allocator, pc: seq_split.Pieces, i: 
 
 /// `seqSumInput` of a full piece (`seq_split.Pieces.full`) from its spans' grouped `wo_a` rows `oas[k]`: joined in one
 /// copy (`regroupRows`), then one `wo_b` over the piece's rows, dense from `DENSE_ROWS` rows (`wob_dense`). Each row
-/// meets its span's own `wo_b` operands in the same order, so it gets the same words.
-pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A) !A {
+/// meets its span's own `wo_b` operands in the same order, so it gets the same words. With `woa_w` (`woaPieceWeight`)
+/// `oas[k]` are the spans' grouped heads, and one launch writes their `wo_a` rows (woa_piece.zig).
+pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A, woa_w: ?A) !A {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: [max_piece_spans]A = undefined;
@@ -10050,7 +10078,11 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
         @memcpy(parts[n..][0 .. hi - lo], oas[lo..hi]);
         n += hi - lo;
     }
-    const rows = try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
+    const rows = if (woa_w) |w| blk: {
+        const oa = try sc.keep(try wpiece.launch(sc.s, parts[0..n], w, wpiece.tile));
+        try profLap(m, .wo_a, &.{oa});
+        break :blk oa;
+    } else try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
     const dense = wob_dense != null and ly.wo_b.denseAt(dim(rows, 0), m.act);
     const sent = try sc.astype(if (dense) try denseMatmul(&sc, rows, wob_dense.?, null) else try ly.wo_b.apply(&sc, rows), m.act);
     try profLap(m, .wo_b, &.{sent});
@@ -16592,14 +16624,18 @@ test "dsv41 bench: a tensor rank's 32-head attention core per 8192-row chunk, th
     };
 }
 
+/// A piece test's arm: span by span (`seqSumInput`), one `wo_b` a full piece (`seqSumInputJoined`), or that with the
+/// piece's `wo_a` as one launch (woa_piece.zig, `wideAttention`'s `piece_woa`).
+const OutArm = enum { span, piece, launch };
+
 /// One arm of the piece test: what a tensor rank sends of every piece of a split layer's attention sum (`pc`) from its
-/// spans' grouped heads, span by span (`seqSumInput`) or, with `piece`, `seqSumInputJoined` for the full pieces. Its
-/// wall time; the pieces' rows on the host when `out` is given (caller frees).
-fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: []const A, pc: seq_split.Pieces, piece: bool, out: ?*[]f32) !f64 {
+/// spans' grouped heads. Its wall time; the pieces' rows on the host when `out` is given (caller frees).
+fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: []const A, pc: seq_split.Pieces, arm: OutArm, out: ?*[]f32) !f64 {
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const span = dim(spans[0], 1);
     const L = spans.len * span;
+    const piece = arm != .span;
     const was = m.out_piece;
     defer m.out_piece = was;
     m.out_piece = piece;
@@ -16610,13 +16646,18 @@ fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: 
     const t0 = monoUs();
     const woa_dense: ?A = if (ly.wo_a.s.ctx != null and L >= DENSE_ROWS) try ly.wo_a.dense(&sc, m.act) else null;
     const wob_dense: ?A = if (piece and ly.wo_b.denseAt(2 * pc.run * span, m.act)) try ly.wo_b.dense(&sc, m.act) else null;
+    const piece_woa: ?A = if (arm == .launch and 2 * pc.run <= wpiece.max_parts) woaPieceWeight(m, ly, woa_dense, span) else null;
+    if (arm == .launch and 2 * pc.run <= wpiece.max_parts and piece_woa == null) return error.WoaPieceDeclined;
     var n: usize = 0;
     for (spans, heads, 0..) |ob, *h, k| {
         var ssc = Scope.init(gpa, sc.s);
         defer ssc.deinit();
-        h.* = try sc.keep(if (piece and pc.full(pc.pieceOf(k), L)) ssc.out(try attnOutGrouped(&ssc, m, ly, ob, woa_dense)) else try wideOut(&ssc, m, ly, ob, woa_dense, false));
+        h.* = if (piece and pc.full(pc.pieceOf(k), L))
+            (if (piece_woa != null) ob else try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, ob, woa_dense))))
+        else
+            try sc.keep(try wideOut(&ssc, m, ly, ob, woa_dense, false));
         while (n < pc.readyAfter(k)) : (n += 1) {
-            sent[n] = try sc.keep(if (piece and pc.full(n, L)) try seqSumInputJoined(m, gpa, ly, pc, n, heads[0 .. k + 1], wob_dense) else try seqSumInput(m, gpa, pc, n, heads[0 .. k + 1]));
+            sent[n] = try sc.keep(if (piece and pc.full(n, L)) try seqSumInputJoined(m, gpa, ly, pc, n, heads[0 .. k + 1], wob_dense, piece_woa) else try seqSumInput(m, gpa, pc, n, heads[0 .. k + 1]));
             // Committed as built, as the piece's scatter commits it.
             try asyncEvalAll(&.{sent[n]});
         }
@@ -16651,6 +16692,11 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
     const og: usize = m.cfg.dsv4_o_groups;
     const in: usize = @as(usize, m.cfg.num_attention_heads) / og * m.cfg.head_dim;
     try testing.expect(og == 4 and in == 4096 and ly.wo_a.s.ctx != null and ly.wo_b.qp.mode == .mxfp8);
+    // A NAX pair's tiles (`wo_a` in column bands); the launch arm needs the matrix units.
+    const t_was = m.dense_t;
+    defer m.dense_t = t_was;
+    if (device.naxAvailable()) m.dense_t = dense_tiles.pair;
+    const arms: []const OutArm = if (device.naxAvailable()) &.{ .span, .piece, .launch } else &.{ .span, .piece };
     // DSV41_BENCH_OUT_PIECE = reps: a layer's 32 spans (an 8192-row chunk), each arm timed; unset, 16 spans, words only.
     const reps: usize = if (env.get(.DSV41_BENCH_OUT_PIECE)) |v| std.math.clamp(try std.fmt.parseInt(usize, std.mem.span(v), 10), 1, 32) else 0;
     const n_spans: usize = if (reps > 0) 32 else 16;
@@ -16674,35 +16720,42 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
         const pc = seq_split.Pieces.init(ns * SPAN, SPAN, (ns + 1) / 2 * SPAN, run);
         var want: []f32 = &.{};
         defer gpa.free(want);
-        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, false, &want);
-        var got: []f32 = &.{};
-        defer gpa.free(got);
-        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, true, &got);
-        var moved: usize = 0;
-        var worst: u32 = 0;
-        for (want, got) |u, v| {
-            const d = fixture.bf16Ulps(u, v);
-            moved += @intFromBool(d != 0);
-            worst = @max(worst, d);
+        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, .span, &want);
+        for (arms[1..]) |arm| {
+            var got: []f32 = &.{};
+            defer gpa.free(got);
+            _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, arm, &got);
+            var moved: usize = 0;
+            var worst: u32 = 0;
+            for (want, got) |u, v| {
+                const d = fixture.bf16Ulps(u, v);
+                moved += @intFromBool(d != 0);
+                worst = @max(worst, d);
+            }
+            std.debug.print("[out-piece] {d} spans, {d} a rank a piece, {s} against span by span: {d} of {d} words moved, at most {d} bf16 steps\n", .{ ns, run, @tagName(arm), moved, want.len, worst });
+            try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
         }
-        std.debug.print("[out-piece] {d} spans, {d} a rank a piece, against span by span: {d} of {d} words moved, at most {d} bf16 steps\n", .{ ns, run, moved, want.len, worst });
-        try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
     };
     if (reps == 0) return;
-    // One pass of every arm a rep, the order turned each rep; the first rep warms. Arm 2 r is span by span under runs[r],
-    // arm 2 r + 1 the pieces.
-    var ms: [2 * runs.len][32]f64 = undefined;
-    for (0..reps + 1) |rep| for (0..2 * runs.len) |i| {
-        const a = (rep + i) % (2 * runs.len);
-        const t = try outPieceArm(gpa, m, ly, spans[0..n_spans], seq_split.Pieces.init(L, SPAN, L / 2, runs[a / 2]), a % 2 == 1, null);
+    // One pass of every arm a rep, the order turned each rep; the first rep warms. Arm na r + j is arms[j] under runs[r].
+    const na = arms.len;
+    var ms: [3 * runs.len][32]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..na * runs.len) |i| {
+        const a = (rep + i) % (na * runs.len);
+        const t = try outPieceArm(gpa, m, ly, spans[0..n_spans], seq_split.Pieces.init(L, SPAN, L / 2, runs[a / na]), arms[a % na], null);
         if (rep > 0) ms[a][rep - 1] = t;
     };
     // A layer's `wo_a` and `wo_b` multiply-adds over the chunk, in TFLOP.
     const tflop = 2 * @as(f64, @floatFromInt(L * og * m.cfg.dsv4_o_lora_rank)) * @as(f64, @floatFromInt(in + m.cfg.hidden_size)) / 1e12;
-    for (&ms, 0..) |*a, i| {
+    for (ms[0 .. na * runs.len], 0..) |*a, i| {
         std.mem.sort(f64, a[0..reps], {}, std.sort.asc(f64));
         const med = a[reps / 2];
-        std.debug.print("[out-piece] rank wo_a + wo_b and the pieces' joins, {d} rows, {d} spans a rank a piece, {s}: median {d:.2} ms of {d} ({d:.2}-{d:.2}), {d:.0} TFLOPS\n", .{ L, runs[i / 2], if (i % 2 == 1) "one wo_b a piece" else "span by span", med, reps, a[0], a[reps - 1], tflop * 1000 / med });
+        const label = switch (arms[i % na]) {
+            .span => "span by span",
+            .piece => "one wo_b a piece",
+            .launch => "one wo_a launch and one wo_b a piece",
+        };
+        std.debug.print("[out-piece] rank wo_a + wo_b and the pieces' joins, {d} rows, {d} spans a rank a piece, {s}: median {d:.2} ms of {d} ({d:.2}-{d:.2}), {d:.0} TFLOPS\n", .{ L, runs[i / na], label, med, reps, a[0], a[reps - 1], tflop * 1000 / med });
     }
     // What keeping the dense weights from the load (`keepDense`) saves a layer of every chunk: their dequantization.
     var dq: [32]f64 = undefined;
@@ -16721,6 +16774,120 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
     }
     std.mem.sort(f64, dq[0..reps], {}, std.sort.asc(f64));
     std.debug.print("[dense-keep] a rank's layer, q_kv + wq_b + wo_a + wo_b + shared expert dequantized: median {d:.2} ms of {d} ({d:.2}-{d:.2})\n", .{ dq[reps / 2], reps, dq[0], dq[reps - 1] });
+}
+
+/// The woa piece ubench's arms over a half's spans in pieces of four: `wo_a` a matmul a span (MLX, a NAX pair's column
+/// bands), that and the regroup into each piece's rows, one launch a piece; `wo_b` alone on each piece's rows; today's
+/// three together; the launch and `wo_b`.
+const WoaArm = enum { span, regroup, launch, wo_b, today, new };
+
+/// One evaluation of `arm` over `heads` (a piece every four), timed from its evaluation's start, in ms.
+fn woaArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, heads: []const A, wd: A, ww: A, wob: A, rows: []const A, arm: WoaArm, t: wpiece.Tile) !f64 {
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var outs: std.ArrayList(A) = .empty;
+    defer outs.deinit(gpa);
+    const parts = 4;
+    for (0..heads.len / parts) |i| {
+        const hs = heads[i * parts ..][0..parts];
+        switch (arm) {
+            .span => for (hs) |h| try outs.append(gpa, try attnOutGrouped(&sc, m, ly, h, wd)),
+            .regroup, .today => {
+                var oas: [parts]A = undefined;
+                for (hs, &oas) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+                const r = try regroupRows(&sc, &oas, true);
+                try outs.append(gpa, if (arm == .today) try denseMatmul(&sc, r, wob, null) else r);
+            },
+            .launch, .new => {
+                const r = try sc.keep(try wpiece.launch(sc.s, hs, ww, t));
+                try outs.append(gpa, if (arm == .new) try denseMatmul(&sc, r, wob, null) else r);
+            },
+            .wo_b => try outs.append(gpa, try denseMatmul(&sc, rows[i], wob, null)),
+        }
+    }
+    const t0 = monoUs();
+    try evalAll(outs.items);
+    return @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+}
+
+test "dsv41 woa piece: one launch's wo_a rows are a matmul a span's regrouped words at every tile (DSV41_DEC_UBENCH times a rank's wo_a and wo_b over a 16384-row half)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths and formats, an encoder layer, its dense weights kept as a pair's.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 8, .ctx = 0, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    const t_was = m.dense_t;
+    defer m.dense_t = t_was;
+    m.dense_t = dense_tiles.pair;
+    const og: usize = m.cfg.dsv4_o_groups;
+    const in: usize = @as(usize, m.cfg.num_attention_heads) / og * m.cfg.head_dim;
+    const ol: usize = m.cfg.dsv4_o_lora_rank;
+    try testing.expect(og == 4 and in == 4096 and ol == 1024 and m.woa_piece);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const wd = try ly.wo_a.dense(&sc, m.act);
+    const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.TestUnexpectedResult;
+    const ubench = dkern.ubenchOn();
+    // A 16384-row half: 64 spans of grouped heads.
+    var heads: [64]A = undefined;
+    const n_heads: usize = if (ubench) heads.len else wpiece.max_parts;
+    for (heads[0..n_heads]) |*h| h.* = try sc.keep(try fx.normal(&.{ ci(og), ci(SPAN), ci(in) }, .bfloat16, 0, 1));
+    for ([_]usize{ 1, 2, 4, wpiece.max_parts }) |p| {
+        var oas: [wpiece.max_parts]A = undefined;
+        for (heads[0..p], oas[0..p]) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+        const want = try regroupRows(&sc, oas[0..p], true);
+        for (wpiece.sweep) |t| try expectBf16Words(want, try sc.keep(try wpiece.launch(sc.s, heads[0..p], ww, t)));
+    }
+    if (!ubench) return;
+    const wob = try ly.wo_b.dense(&sc, m.act);
+    var rows: [16]A = undefined;
+    for (&rows, 0..) |*r, i| {
+        var oas: [4]A = undefined;
+        for (heads[4 * i ..][0..4], &oas) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+        r.* = try regroupRows(&sc, &oas, true);
+    }
+    try evalAll(&rows);
+    // Each arm a rep, the order turned each rep, the first rep warms. The launch arms once a tile.
+    const fixed = [_]WoaArm{ .span, .regroup, .wo_b, .today };
+    const n_arms = fixed.len + 2 * wpiece.sweep.len;
+    const reps = 9;
+    var ms: [n_arms][reps]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..n_arms) |i| {
+        const a = (rep + i) % n_arms;
+        const arm: WoaArm = if (a < fixed.len) fixed[a] else if ((a - fixed.len) % 2 == 0) .launch else .new;
+        const t = if (a < fixed.len) wpiece.tile else wpiece.sweep[(a - fixed.len) / 2];
+        const v = try woaArm(gpa, m, ly, &heads, wd, ww, wob, &rows, arm, t);
+        if (rep > 0) ms[a][rep - 1] = v;
+    };
+    // GFLOP a half: wo_a 2 x 16384 x 4 x 1024 x 4096, wo_b 2 x 16384 x 5120 x 4096; floors at 125 TFLOP/s.
+    const rows_half: f64 = @floatFromInt(heads.len * SPAN);
+    const gf_a = 2 * rows_half * @as(f64, @floatFromInt(og * ol * in)) / 1e9;
+    const gf_b = 2 * rows_half * @as(f64, @floatFromInt(m.cfg.hidden_size * og * ol)) / 1e9;
+    std.debug.print("[woa-piece] a rank's 16384-row half (64 spans, 16 pieces of 4), median of {d} ms (min-max); floors at 125 TFLOP/s: wo_a {d:.2}, wo_b {d:.2}\n", .{ reps, gf_a / 125, gf_b / 125 });
+    var med: [n_arms]f64 = undefined;
+    for (&ms, &med, 0..) |*a, *md, i| {
+        std.mem.sort(f64, a, {}, std.sort.asc(f64));
+        md.* = a[reps / 2];
+        const arm: WoaArm = if (i < fixed.len) fixed[i] else if ((i - fixed.len) % 2 == 0) .launch else .new;
+        const gf: f64 = switch (arm) {
+            .span, .regroup, .launch => gf_a,
+            .wo_b => gf_b,
+            .today, .new => gf_a + gf_b,
+        };
+        var tbuf: [48]u8 = undefined;
+        const tile_s = if (i < fixed.len) "" else blk: {
+            const t = wpiece.sweep[(i - fixed.len) / 2];
+            break :blk try std.fmt.bufPrint(&tbuf, " tile {d}x{d}x{d} wm{d} wn{d} swz{d}", .{ t.bm, t.bn, t.bk, t.wm, t.wn, t.swz });
+        };
+        std.debug.print("[woa-piece]   {s}{s}: {d:.3} ({d:.3}-{d:.3}), {d:.1} TFLOP/s\n", .{ @tagName(arm), tile_s, md.*, a[0], a[reps - 1], gf / md.* });
+    }
+    // 20 encoder layers a 32768-row chunk, two halves each: 40 halves.
+    var new_best = med[fixed.len + 1];
+    for (0..wpiece.sweep.len) |j| new_best = @min(new_best, med[fixed.len + 2 * j + 1]);
+    std.debug.print("[woa-piece] a 32768-row chunk (40 halves): today wo_a + regroup + wo_b {d:.0} ms, launch + wo_b at MLX's tile {d:.0} ms, at the best tile {d:.0} ms\n", .{ 40 * med[3], 40 * med[fixed.len + 1], 40 * new_best });
 }
 
 test "dsv41 dense keep: the bill is the encoder layers' dense weights, and nothing without an encoder split" {
