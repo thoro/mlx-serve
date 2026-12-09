@@ -1537,6 +1537,66 @@ test "deepseek_v41 served: a forced draft depth verifies K drafts for each of 16
     }
 }
 
+test "deepseek_v41 served: bucketed group rounds of 16 slots price their verify on the table, teach each slot's counts and keep each slot's cache" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
+    const Result = @import("../../engines/mlx/spec/drafter.zig").DrafterStepResult;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const on = env.override(.MLX_SERVE_DSV41_GROUP_BUCKETS, "1");
+    defer on.restore();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const N = 16;
+    const rounds = 4;
+    var tok: Tokenizer = undefined;
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+    defer p.close();
+    var slots: [N]Slot = undefined;
+    var gens: [N]Generator = undefined;
+    var prompts: [N][8]u32 = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made], gens[0..made]) |*s, *gen| {
+        gen.deinit(a);
+        s.kv.deinit();
+    };
+    for (&prompts, &slots, &gens, 0..) |*prompt, *s, *gen, k| {
+        for (prompt, 0..) |*t, j| t.* = @intCast((k * 7 + j * 13) % 90 + 2);
+        try s.init();
+        gen.* = Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
+            s.kv.deinit();
+            return e;
+        };
+        made += 1;
+    }
+    var ptrs: [N]*Generator = undefined;
+    for (&ptrs, &gens) |*q, *g| q.* = g;
+    const allocs: [N]std.mem.Allocator = @splat(a);
+    for (0..rounds) |_| {
+        var res: [N]Result = undefined;
+        try dspark_group.moduleGroupRound(&ptrs, &allocs, &res);
+        for (res, &gens, &prompts) |r, *gen, *prompt| {
+            a.free(r.tokens);
+            try testing.expectEqual(prompt.len + gen.generated_ids.items.len, gen.ctx.cache.step);
+        }
+    }
+    // Fresh counts start at the prior, which buys a wide bucket: the first round drafts, and its verify and draft
+    // were sampled into the table.
+    const c = &p.xfm.dspark_bucket_cost;
+    var moved = c.draft_scale != 1;
+    for (c.scale) |x| moved = moved or x != 1;
+    try testing.expect(moved);
+    var taught: usize = 0;
+    for (&gens) |*gen| {
+        try testing.expectEqual(@as(u64, rounds), gen.dspark_group_rounds);
+        if (gen.dspark_pol) |*pol| taught += @intFromBool(pol.acc.all_tries > 0);
+    }
+    try testing.expect(taught > 0);
+}
+
 test "deepseek_v4 served: mlx-community's withdrawn preview pack is refused by the legacy parse and, at load, by name" {
     const preview = @embedFile("fixtures/real/mlx-community_DeepSeek-V4-Flash-4bit.json");
     try testing.expectError(error.UnsupportedDsv4Config, model.parseConfigFromJson(testing.allocator, preview));
