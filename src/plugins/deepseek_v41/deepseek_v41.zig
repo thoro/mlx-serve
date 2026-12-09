@@ -2481,7 +2481,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     if (env.on(.DSV41_DECODE_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.dprof = .{ .gpa = gpa };
     if (env.on(.DSV41_DRAFT_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
-    try buildRowsTwin(m);
     m.exact = exactWanted();
     if (m.exact.on) {
         // Proven (decode/exact_test.zig, the live corpus) only where every verify row takes the fused decode kernels'
@@ -2538,6 +2537,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // verify.
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
     if (m.dec_engram) try warmQmvTwin(m);
+    // After `evalWeights`: the rows twin reads only evaluated weights.
+    try buildRowsTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
@@ -9684,31 +9685,75 @@ pub const RowsTwin = struct { k: rtwin.Rows, head: bool };
 /// every held trunk layer's q_kv, wq_b, wo_a and wo_b in bf16, each kernel launched once on zeros so it compiles at the
 /// load; left null (each region in `rowSlices`) elsewhere, or where the GPU refuses a launch.
 fn buildRowsTwin(m: *Dsv41Model) !void {
-    if (!mlx.streamIsGpu(m.s) or !device.naxAvailable() or m.act != .bfloat16 or m.regions.len == 0 or m.quant != null) return;
-    var ab: [64]u8 = undefined;
-    const arch = device.gpuArchitecture(&ab) orelse return;
-    var first: ?*const Layer = null;
-    for (m.layers[0..m.n_layers], 0..) |*ly, li| {
-        if (!m.held(li)) continue;
-        const f = &(ly.q_kv orelse return);
-        for ([_]*const Lin{ f, &ly.wq_b, &ly.wo_b }) |l| if (!mxfp8Lin(l) or !rtwin.fp8Serves(true, 4 * dim(l.w, -1), dim(l.w, 0))) return;
-        if (!mxfp8Lin(&ly.wo_a) or mlx.mlx_array_ndim(ly.wo_a.w) != 3 or !rtwin.wideServes(arch, 4 * dim(ly.wo_a.w, -1), dim(ly.wo_a.w, 1))) return;
-        if (first == null) first = ly;
-    }
-    const ly = first orelse return;
+    const ly = rowsTwinLayer(m) catch |e| {
+        // Once a reason: a test binary loads many models.
+        const why = rowsTwinOff(e);
+        if (rows_twin_off != why.ptr) rtwin.say("deepseek_v41: rows twin off ({s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ why, region_rows });
+        rows_twin_off = why.ptr;
+        return;
+    };
     const hl: ?*const Lin = if (m.head_part) |*p| &p.lin else if (m.hasHead()) &m.head else null;
     const head = if (hl) |l| l.ext == null and l.s.ctx != null and l.b.ctx != null and l.qp.mode == .affine and
         rtwin.affineServes(true, 32 * dim(l.w, -1) / l.qp.bits, dim(l.w, 0), l.qp.bits, l.qp.group_size) else false;
+    if (hl != null and !head) rtwin.say("deepseek_v41: rows twin: the head is not an affine linear `affine_qmv_nax` serves; it keeps its 16-row calls\n", .{});
     m.rows_twin = .{ .k = try rtwin.Rows.build(.{}), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
-        mlx.dropLatchedErrorUnless(had);
+        // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.
+        var buf: [1024]u8 = undefined;
+        const why = if (had) "" else mlx.takeError(&buf) orelse "";
         m.rows_twin.?.k.deinit();
         m.rows_twin = null;
-        log.info("deepseek_v41: the rows twin does not launch on this GPU ({s}); a wide stretch runs its projections in 16-row calls\n", .{@errorName(e)});
+        rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
     log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each\n", .{ region_rows, if (head) " and the head" else "" });
+}
+
+/// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes
+/// whose 16-row call takes MLX's kernels on this GPU; the failed check as an error otherwise (`rowsTwinOff`).
+fn rowsTwinLayer(m: *const Dsv41Model) !*const Layer {
+    if (!mlx.streamIsGpu(m.s)) return error.NotGpu;
+    if (!device.naxAvailable()) return error.NoNax;
+    if (m.act != .bfloat16) return error.NotBf16;
+    if (m.regions.len == 0) return error.NoRegions;
+    if (m.quant != null) return error.OutsideQuant;
+    var ab: [64]u8 = undefined;
+    const arch = device.gpuArchitecture(&ab) orelse return error.NoArch;
+    var first: ?*const Layer = null;
+    for (m.layers[0..m.n_layers], 0..) |*ly, li| {
+        if (!m.held(li)) continue;
+        const f = &(ly.q_kv orelse return error.NoQkv);
+        for ([_]*const Lin{ f, &ly.wq_b, &ly.wo_b }) |l| {
+            if (!mxfp8Lin(l)) return error.NotMxfp8;
+            if (!rtwin.fp8Serves(true, 4 * dim(l.w, -1), dim(l.w, 0))) return error.Fp8Shape;
+        }
+        if (!mxfp8Lin(&ly.wo_a) or mlx.mlx_array_ndim(ly.wo_a.w) != 3) return error.WoaNotGrouped;
+        if (!rtwin.wideServes(arch, 4 * dim(ly.wo_a.w, -1), dim(ly.wo_a.w, 1))) return error.WoaPastLimit;
+        if (first == null) first = ly;
+    }
+    return first orelse error.NoLayer;
+}
+
+/// The last reason `buildRowsTwin` printed.
+var rows_twin_off: ?[*]const u8 = null;
+
+fn rowsTwinOff(e: anyerror) []const u8 {
+    return switch (e) {
+        error.NotGpu => "not on the GPU",
+        error.NoNax => "no NAX: a 16-row call takes other kernels",
+        error.NotBf16 => "activations not bf16",
+        error.NoRegions => "no compiled regions",
+        error.OutsideQuant => "an outside quant plugin's weights",
+        error.NoArch => "the GPU's architecture is unknown",
+        error.NoQkv => "a layer without a fused q_kv",
+        error.NotMxfp8 => "a layer's q_kv, wq_b or wo_b is not mxfp8 g32",
+        error.Fp8Shape => "a layer's q_kv, wq_b or wo_b shape takes no fp_qmv_nax at 16 rows",
+        error.WoaNotGrouped => "a layer's wo_a is not grouped mxfp8",
+        error.WoaPastLimit => "a 16-row wo_a call leaves fp_qmv_wide on this GPU",
+        error.NoLayer => "no held trunk layer",
+        else => @errorName(e),
+    };
 }
 
 /// One evaluated launch of each twin kernel on zeros of `region_rows + 1` rows against layer `ly`'s weights and the
@@ -9737,11 +9782,11 @@ fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
 /// launched) where the twin does not read `l`.
 fn rowsLinear(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
     const t = &(m.rows_twin orelse return null);
-    if (l.ext != null or l.s.ctx == null) return null;
+    if (l.ext != null or l.s.ctx == null) return rtwin.declined("rowsLinear: an outside or dense weight");
     const y = switch (l.qp.mode) {
-        .mxfp8 => if (mxfp8Lin(l)) try t.k.fp8(sc.s, x, l.w, l.s) else null,
-        .affine => if (l.b.ctx != null) try t.k.affine(sc.s, x, l.w, l.s, l.b, l.qp.bits, l.qp.group_size) else null,
-        else => null,
+        .mxfp8 => if (mxfp8Lin(l)) try t.k.fp8(sc.s, x, l.w, l.s) else rtwin.declined("rowsLinear: an mxfp8 weight not 8-bit g32"),
+        .affine => if (l.b.ctx != null) try t.k.affine(sc.s, x, l.w, l.s, l.b, l.qp.bits, l.qp.group_size) else rtwin.declined("rowsLinear: an affine weight without biases"),
+        else => rtwin.declined("rowsLinear: a weight neither mxfp8 nor affine"),
     };
     return if (y) |v| try sc.keep(v) else null;
 }
@@ -9749,7 +9794,10 @@ fn rowsLinear(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
 /// `qkvRows` past `region_rows` on the rows twin: q_kv and wq_b over every row in one launch each; null (nothing
 /// launched) where it is off.
 fn qkvRowsTwin(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?Proj {
-    const f = &(ly.q_kv orelse return null);
+    const f = &(ly.q_kv orelse {
+        _ = rtwin.declined("q_rows: a layer without a fused q_kv");
+        return null;
+    });
     const lat = try latentOf(sc, m, ly, try rowsLinear(sc, m, f, x) orelse return null);
     const q = try rowsLinear(sc, m, &ly.wq_b, lat.qr) orelse return error.Dsv41RowsTwin;
     return .{ .q = try sc.reshape(q, &.{ ci(dim(x, 0)), -1, ci(m.cfg.head_dim) }), .kv = lat.kv, .qr = lat.qr };
@@ -9759,7 +9807,7 @@ fn qkvRowsTwin(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?Proj 
 /// the joined rows `[L, og * ol]`, then wo_b; null (nothing launched) where it is off.
 fn attnOutTwin(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, r: A) !?A {
     const t = &(m.rows_twin orelse return null);
-    if (!mxfp8Lin(&ly.wo_a) or m.act != .bfloat16) return null;
+    if (!mxfp8Lin(&ly.wo_a) or m.act != .bfloat16) return rtwin.declined("attn_out: wo_a not mxfp8 or activations not bf16");
     const a = try t.k.grouped(sc.s, try sc.reshape(r, &.{ ci(dim(r, 0)), -1 }), ly.wo_a.w, ly.wo_a.s) orelse return null;
     return try rowsLinear(sc, m, &ly.wo_b, try sc.keep(a)) orelse error.Dsv41RowsTwin;
 }
@@ -16465,7 +16513,17 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 var line: [512]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&line);
                 path_cells += 1;
-                try runRegion(&sc, m, li, region, args[0..base.len], &got);
+                // The twin arm counts a decline (the line before names the check) as a failed call, not the slices'.
+                const twin_ran = if (comptime kind == .q_rows or kind == .attn_out)
+                    twin_arm and try runTwin(&sc, m, li, region, args[0..base.len], &got)
+                else
+                    false;
+                if (twin_arm and !twin_ran) {
+                    std.debug.print("[region-rows] layer={d} region={s} path=twin width={d}: the twin declined\n", .{ li, @tagName(kind), width });
+                    path_differ += 1;
+                    continue;
+                }
+                if (!twin_ran) try runRegion(&sc, m, li, region, args[0..base.len], &got);
                 var same = true;
                 for (outs, got, 0..) |name, g, j| {
                     var d: RowsDiff = .{ .words = 0, .rows = 0, .gap = 0 };
@@ -16517,7 +16575,7 @@ fn rankHeadForTest(sc: *Scope, m: *Dsv41Model, h: *A) !void {
     m.rows_twin = null;
     m.head = .{ .w = q[0], .s = q[1], .b = q[2], .qp = .{ .bits = 8, .group_size = 64 } };
     m.norm = try sc.keep(nr);
-    try evalAll(&.{ q[0], h.*, m.norm });
+    try evalAll(&.{ q[0], q[1], q[2], h.*, m.norm });
 }
 
 test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-row call its 16-row call's logits, bit for bit (DSV41_REGION_ROWS)" {
@@ -16541,7 +16599,12 @@ test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-r
         m.rows_twin = if (arm == .twin) .{ .k = twin.?, .head = true } else null;
         defer m.rows_twin = null;
         const sliced = arm != .whole;
-        const got = try headLogits(&sc, &m, try sc.slice(h, 0, 0, width), sliced);
+        const rows = try sc.slice(h, 0, 0, width);
+        // The twin arm fails where the twin declines (the line before names the check), not on the slices' words.
+        const got = if (arm == .twin and rowSlices(width) > 1)
+            try sc.astype(try headTwin(&sc, &m, rows) orelse return error.RowsTwinDeclined, .float32)
+        else
+            try headLogits(&sc, &m, rows, sliced);
         var d: RowsDiff = .{ .words = 0, .rows = 0, .gap = 0 };
         var lo: usize = 0;
         while (lo < width) : (lo += 16) {

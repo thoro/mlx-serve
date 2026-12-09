@@ -6,19 +6,39 @@
 //! `use_qmv_mma`), and a grouped mxfp8 linear (wo_a, `[groups, rows, in]`) on batched `fp_qmv_wide` while the rows stay
 //! under `qmvBatchLimit`. kernels/rows_twin_nax.metal and rows_twin_affine.metal run the NAX kernels' fragment
 //! statements on `Tune.tiles` 16-row tiles a threadgroup from one read of each weight tile; rows_twin_wide.metal runs
-//! `fp_qmv_wide`'s on `Tune.nv` vectors. `fp8Serves`, `affineServes` and `wideServes` name where a 16-row call takes those kernels; elsewhere the
-//! caller keeps its slices. Every input holds thousands of elements, so MLX binds each `device` (it binds one of fewer
-//! than 8 in `constant`). MLX only (no import of the model), so its MLX-free tests run in `zig build test`.
+//! `fp_qmv_wide`'s on `Tune.nv` vectors. `fp8Serves`, `affineServes` and `wideServes` name where a 16-row call takes
+//! those kernels; elsewhere the caller keeps its slices. x may be lazy; the weights must be evaluated, so their layout
+//! is known. Every input holds at least 8 elements, so MLX binds each `device` (it binds a smaller one in `constant`).
+//! A decline logs the check that failed. MLX only (no import of the model): the MLX-free tests run in `zig build test`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const device = @import("../../../mlx/device.zig");
 const steel = @import("mlx_steel_sources");
 const ggemm = @import("../prompt/gate_gemm.zig");
 const qtwin = @import("qmv_twin.zig");
+const log = @import("../../../sdk/util/log.zig");
 
 const A = mlx.mlx_array;
+
+/// Null, after one line naming the check that failed (the first decline for that check in the process).
+pub fn declined(comptime why: []const u8) ?A {
+    const Once = struct {
+        var said: bool = false;
+    };
+    if (!Once.said) {
+        Once.said = true;
+        say("[rows-twin] declined: " ++ why ++ "\n", .{});
+    }
+    return null;
+}
+
+/// A warning, on stderr in a test binary too (where `log` keeps quiet): a test run shows why the twin is off.
+pub fn say(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) std.debug.print(fmt, args) else log.warn(fmt, args);
+}
 
 /// A launch's free axes. No word depends on them: a 16-row tile runs the kernel's statements whichever threadgroup runs
 /// it, and a vector whatever vectors share its threadgroup.
@@ -103,8 +123,14 @@ fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [:0]cons
     return k;
 }
 
-/// Whether `a` is a loaded row-major array of `dims` dims in `dt` (a view of one would be copied whole at every call).
-fn rowMajor(a: A, dims: usize, dt: mlx.mlx_dtype) bool {
+/// Whether `x` is `dims` dims of bf16 with at least 8 elements. It may be lazy: MLX copies a strided one row-major.
+fn actRows(x: A, dims: usize) bool {
+    return mlx.getShape(x).len == dims and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_size(x) >= 8;
+}
+
+/// Whether weight `a` is evaluated, `dims` dims of `dt`, at least 8 elements and row-major: a view of one would be
+/// copied whole at every call, and a lazy one's layout is not known yet.
+fn loaded(a: A, dims: usize, dt: mlx.mlx_dtype) bool {
     const sh = mlx.getShape(a);
     if (sh.len != dims or mlx.mlx_array_dtype(a) != dt or mlx.mlx_array_size(a) < 8) return false;
     const st = mlx.arrayStridesIfAvailable(a) orelse return false;
@@ -182,27 +208,35 @@ pub const Rows = struct {
     /// row `fp_qmv_nax`'s words on its 16-row tile, a new array the caller owns. Null (nothing launched) outside the
     /// shapes, layouts and dtypes the kernel reads.
     pub fn fp8(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
-        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 2, .uint32) or !rowMajor(scales, 2, .uint8)) return null;
+        if (!mlx.streamIsGpu(s)) return declined("fp8: not a GPU stream");
+        if (!actRows(x, 2)) return declined("fp8: x is not [M, K] bf16");
+        if (!loaded(w, 2, .uint32)) return declined("fp8: w is not an evaluated row-major [N, K / 4] uint32");
+        if (!loaded(scales, 2, .uint8)) return declined("fp8: scales are not an evaluated row-major [N, K / 32] uint8");
         const xs = mlx.getShape(x);
         const ws = mlx.getShape(w);
         const ss = mlx.getShape(scales);
         const m: usize = @intCast(xs[0]);
         const k: usize = @intCast(xs[1]);
         const n: usize = @intCast(ws[0]);
-        if (k % 128 != 0 or n % 32 != 0 or ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return null;
+        if (k % 128 != 0 or n % 32 != 0) return declined("fp8: K is not a multiple of 128 or N of 32");
+        if (ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return declined("fp8: w, scales and x do not agree on N and K");
         return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tiles) }});
     }
 
     /// x `[M, K]` bf16 times an affine weight of `bits` over groups of `gs` (w uint32 `[N, K bits / 32]`, scales and
     /// biases bf16 `[N, K / gs]`): each row `affine_qmv_nax`'s words on its 16-row tile.
     pub fn affine(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A, biases: A, bits: u32, gs: u32) !?A {
-        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 2, .uint32) or !rowMajor(scales, 2, .bfloat16) or !rowMajor(biases, 2, .bfloat16)) return null;
+        if (!mlx.streamIsGpu(s)) return declined("affine: not a GPU stream");
+        if (!actRows(x, 2)) return declined("affine: x is not [M, K] bf16");
+        if (!loaded(w, 2, .uint32)) return declined("affine: w is not an evaluated row-major [N, K bits / 32] uint32");
+        if (!loaded(scales, 2, .bfloat16) or !loaded(biases, 2, .bfloat16)) return declined("affine: scales or biases are not evaluated row-major [N, K / gs] bf16");
         const xs = mlx.getShape(x);
         const ws = mlx.getShape(w);
         const k: usize = @intCast(xs[1]);
         const n: usize = @intCast(ws[0]);
-        if (bits < 3 or bits > 8 or bits == 7 or (gs != 32 and gs != 64 and gs != 128) or k % 128 != 0 or n % 32 != 0) return null;
-        if (@as(usize, @intCast(ws[1])) * 32 != k * bits or !std.mem.eql(c_int, mlx.getShape(scales), &.{ ws[0], ci(k / gs) }) or !std.mem.eql(c_int, mlx.getShape(biases), &.{ ws[0], ci(k / gs) })) return null;
+        if (bits < 3 or bits > 8 or bits == 7 or (gs != 32 and gs != 64 and gs != 128)) return declined("affine: bits outside 3-8 (not 7) or groups other than 32, 64, 128");
+        if (k % 128 != 0 or n % 32 != 0) return declined("affine: K is not a multiple of 128 or N of 32");
+        if (@as(usize, @intCast(ws[1])) * 32 != k * bits or !std.mem.eql(c_int, mlx.getShape(scales), &.{ ws[0], ci(k / gs) }) or !std.mem.eql(c_int, mlx.getShape(biases), &.{ ws[0], ci(k / gs) })) return declined("affine: w, scales, biases and x do not agree on N and K");
         const m: usize = @intCast(xs[0]);
         return try launch(r.affine_k, s, naxGeometry(r.tune, m, n), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) }, .{ "TILES", ci(r.tune.tiles) } });
     }
@@ -211,14 +245,17 @@ pub const Rows = struct {
     /// uint8 `[B, N, K / 32]`): y `[M, B N]` bf16, the groups' outputs joined along each row, each word batched
     /// `fp_qmv_wide`'s.
     pub fn grouped(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
-        if (!mlx.streamIsGpu(s) or !rowMajor(x, 2, .bfloat16) or !rowMajor(w, 3, .uint32) or !rowMajor(scales, 3, .uint8)) return null;
+        if (!mlx.streamIsGpu(s)) return declined("grouped: not a GPU stream");
+        if (!actRows(x, 2)) return declined("grouped: x is not [M, B K] bf16");
+        if (!loaded(w, 3, .uint32)) return declined("grouped: w is not an evaluated row-major [B, N, K / 4] uint32");
+        if (!loaded(scales, 3, .uint8)) return declined("grouped: scales are not an evaluated row-major [B, N, K / 32] uint8");
         const xs = mlx.getShape(x);
         const ws = mlx.getShape(w);
         const ss = mlx.getShape(scales);
         const b: usize = @intCast(ws[0]);
         const n: usize = @intCast(ws[1]);
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
-        if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return null;
+        if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
     }
@@ -322,7 +359,12 @@ const Bag = struct {
     /// `x`'s values widened to f32 on the host (bf16 widens exactly), caller frees.
     fn host(b: *Bag, x: A) ![]f32 {
         const f = try b.op(mlx.mlx_astype, .{ x, mlx.mlx_dtype.float32 });
-        try mlx.check(mlx.mlx_array_eval(f));
+        mlx.check(mlx.mlx_array_eval(f)) catch |e| {
+            // The launch's kernels compile here: MLX's message names a kernel that does not.
+            var buf: [1024]u8 = undefined;
+            std.debug.print("[rows-twin] evaluation failed: {s}: {s}\n", .{ @errorName(e), mlx.takeError(&buf) orelse "" });
+            return e;
+        };
         const n = mlx.mlx_array_size(f);
         return std.testing.allocator.dupe(f32, (mlx.mlx_array_data_float32(f) orelse return error.NoData)[0..n]);
     }
@@ -374,6 +416,8 @@ const Case = struct {
             a.* = try b.op(mlx.mlx_reshape, .{ a.*, &[_]c_int{ ci(c.groups), ci(c.n), @intCast(mlx.getShape(a.*)[1]) }, @as(usize, 3) });
             a.* = try b.op(mlx.mlx_contiguous, .{ a.*, false });
         };
+        // Evaluated, as a load leaves the model's weights: the twin reads only a known layout.
+        for (q) |a| if (a.ctx != null) try mlx.check(mlx.mlx_array_eval(a));
         return q;
     }
 };
