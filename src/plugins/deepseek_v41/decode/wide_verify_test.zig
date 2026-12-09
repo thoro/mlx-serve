@@ -1,0 +1,114 @@
+//! A wide DSpark verify on a tensor rank against plain decode (`DSV41_WIDE_VERIFY`): 16 states verifying 1 + k rows
+//! each (k = 1..3: 32 to 64 rows) give every row the logits k + 1 plain 16-state steps give it, bit for bit. It holds
+//! only once every part of a batched call past 16 rows runs a 16-row step's arithmetic: the projections and head in
+//! `rowSlices`, the MoE, the states' attention and Engram.
+
+const std = @import("std");
+const env = @import("../../../env.zig");
+const mlx = @import("../../../mlx/ffi.zig");
+const dsv41 = @import("../deepseek_v41.zig");
+const fixture = @import("fixture.zig");
+
+const A = mlx.mlx_array;
+const N = 16;
+
+test "dsv41 wide verify: 16 states verifying 1 + k rows give each row the logits of k + 1 plain 16-state steps, bit for bit, k = 1..3 (DSV41_WIDE_VERIFY)" {
+    if (env.get(.DSV41_WIDE_VERIFY) == null) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // Rank 1 of a pair, alone: no rank 0 runs, so each sum is its own part (rank 0 would hand rounds over). Each call
+    // starts the rank's program again (`Group.begin`), so the group holds two calls' parts at most.
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    const vocab = 32768;
+    const fx = try fixture.Fixture.initPairRank(gpa, .{ .rank = 1, .size = 2 }, 16, vocab);
+    defer fx.deinit();
+    const m = fx.m;
+    // Prompt lengths inside the 128-row window and past it, before the first compressed row and past 512 picks.
+    const lens = [N]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 2, 129, 1050, 90, 520, 1024 };
+    const gens: [N]u64 = @splat(0);
+    var bad: usize = 0;
+    for (1..4) |k| {
+        var plain: [N]dsv41.State = undefined;
+        var wide: [N]dsv41.State = undefined;
+        var made: usize = 0;
+        defer for (plain[0..made], wide[0..made]) |*x, *y| {
+            x.deinit();
+            y.deinit();
+        };
+        for (lens, 0..) |len, s| {
+            const prompt = try gpa.alloc(u32, len + k);
+            defer gpa.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = @intCast((i * 7919 + 13 + s * 104729) % vocab);
+            plain[s] = try dsv41.initState(m, gpa);
+            wide[s] = dsv41.initState(m, gpa) catch |e| {
+                plain[s].deinit();
+                return e;
+            };
+            made += 1;
+            for ([_]*dsv41.State{ &plain[s], &wide[s] }) |st| {
+                fixture.Group.begin(1);
+                _ = mlx.mlx_array_free(try dsv41.extend(m, gpa, st, prompt, .last));
+            }
+        }
+        var plain_of: [N]*dsv41.State = undefined;
+        var wide_of: [N]*dsv41.State = undefined;
+        for (&plain, &wide, &plain_of, &wide_of) |*x, *y, *px, *py| {
+            px.* = x;
+            py.* = y;
+        }
+        // Each state's block: its t1 and k drafts.
+        var blocks: [N][4]u32 = undefined;
+        for (&blocks, 0..) |*b, s| for (b, 0..) |*t, j| {
+            t.* = @intCast((s * 131 + j * 977 + k * 7 + 1) % vocab);
+        };
+        var steps: [4][]f32 = undefined;
+        var taken: usize = 0;
+        defer for (steps[0..taken]) |x| gpa.free(x);
+        var chunks: [N][]const u32 = undefined;
+        for (0..k + 1) |j| {
+            for (&chunks, &blocks) |*ch, *b| ch.* = b[j .. j + 1];
+            fixture.Group.begin(1);
+            const logits = try dsv41.extendBatched(m, gpa, &plain_of, &gens, &chunks, false);
+            defer _ = mlx.mlx_array_free(logits);
+            steps[j] = try dsv41.hostF32(logits);
+            taken += 1;
+        }
+        for (&chunks, &blocks) |*ch, *b| ch.* = b[0 .. k + 1];
+        fixture.Group.begin(1);
+        const logits = try dsv41.extendBatched(m, gpa, &wide_of, &gens, &chunks, true);
+        const got = blk: {
+            defer _ = mlx.mlx_array_free(logits);
+            break :blk try dsv41.hostF32(logits);
+        };
+        defer gpa.free(got);
+        for (wide_of) |st| try dsv41.finishVerify(m, gpa, st, k + 1);
+        const V = got.len / (N * (k + 1));
+        var rows: usize = 0;
+        var by_pos: [4]usize = @splat(0);
+        var gap: f32 = 0;
+        var peak: f32 = 0;
+        for (0..N) |s| for (0..k + 1) |j| {
+            const want = steps[j][s * V ..][0..V];
+            const have = got[(s * (k + 1) + j) * V ..][0..V];
+            var same = true;
+            for (want, have) |a, b| {
+                if (!std.math.isFinite(a)) return error.NonFinite;
+                peak = @max(peak, @abs(a));
+                if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) {
+                    same = false;
+                    gap = @max(gap, @abs(a - b));
+                }
+            }
+            if (!same) {
+                rows += 1;
+                by_pos[j] += 1;
+            }
+        };
+        try std.testing.expect(peak > 0);
+        for (plain_of, wide_of) |x, y| try std.testing.expectEqual(x.n, y.n);
+        std.debug.print("[wide-verify] k={d}: {d} of {d} verify rows differ from their plain step (by position {any}), widest gap {e:.2} of peak {e:.2}\n", .{ k, rows, N * (k + 1), by_pos[0 .. k + 1], gap, peak });
+        bad += rows;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}

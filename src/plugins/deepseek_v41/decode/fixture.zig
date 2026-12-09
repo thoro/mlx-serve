@@ -228,18 +228,8 @@ pub const Fixture = struct {
     pub fn initCedRankOf(gpa: std.mem.Allocator, dec: usize, experts: ?u32) !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
-        var cfg = try releaseConfig();
-        if (experts) |e| cfg.num_experts = e;
+        var cfg = try cedConfig(dec, experts);
         const n = 1 + dec;
-        cfg.num_hidden_layers = @intCast(n);
-        cfg.vocab_size = 1024;
-        cfg.dsv41_n_engram_layers = 0;
-        cfg.dsv4_n_compress_ratios = @intCast(n);
-        cfg.dsv4_compress_ratios = @splat(1);
-        cfg.dsv4_compress_ratios[0] = 2;
-        cfg.dsv41_kv_sources = 0b11;
-        cfg.dsv41_index_sources = 0b11;
-        cfg.dsv41_candidate_source = 1;
         cfg.num_attention_heads /= 2;
         cfg.dsv4_o_groups /= 2;
         cfg.moe_intermediate_size /= 2;
@@ -254,6 +244,45 @@ pub const Fixture = struct {
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{});
         errdefer fx.m.deinit();
         if ((fx.m.ced_split orelse 0) != 1) return error.TestUnexpectedResult;
+        return fx;
+    }
+
+    /// The release's config cut to `initCedRankOf`'s layers (1 + `dec`, the first pooling pairs, the rest at ratio 1;
+    /// layers 0 and 1 KV and index sources, 1 the candidate source) over a 1024-row vocabulary, without Engram.
+    fn cedConfig(dec: usize, experts: ?u32) !config.Config {
+        var cfg = try releaseConfig();
+        if (experts) |e| cfg.num_experts = e;
+        const n = 1 + dec;
+        cfg.num_hidden_layers = @intCast(n);
+        cfg.vocab_size = 1024;
+        cfg.dsv41_n_engram_layers = 0;
+        cfg.dsv4_n_compress_ratios = @intCast(n);
+        cfg.dsv4_compress_ratios = @splat(1);
+        cfg.dsv4_compress_ratios[0] = 2;
+        cfg.dsv41_kv_sources = 0b11;
+        cfg.dsv41_index_sources = 0b11;
+        cfg.dsv41_candidate_source = 1;
+        return cfg;
+    }
+
+    /// Rank `tp` of a tensor pair as a pair's load builds it, over `cedConfig(1, experts)` with a `vocab`-row head: its
+    /// slice of every expert and head, its vocabulary rows of the head served 8-bit (`head_part`), the pair's decode
+    /// batch on. It sums through `Group`. No state yet.
+    pub fn initPairRank(gpa: std.mem.Allocator, tp: Shard, experts: u32, vocab: u32) !*Fixture {
+        const fx = try gpa.create(Fixture);
+        errdefer gpa.destroy(fx);
+        var cfg = try cedConfig(1, experts);
+        cfg.vocab_size = vocab;
+        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
+        errdefer fx.w.deinit();
+        const d: c_int = @intCast(cfg.hidden_size);
+        const v: c_int = @intCast(cfg.vocab_size);
+        try fx.putVec("embed.weight", .{}, &.{ v, d }, .bfloat16, 0, 1);
+        try fx.putVec("head.weight", .{}, &.{ v, d }, .bfloat16, 0, 0.05);
+        try fx.putVec("norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
+        for (0..cfg.num_hidden_layers) |li| try fx.putLayer(&cfg, "layers.{d}.", li, experts, true, null);
+        try fx.sliceShard(tp);
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .tp = tp, .pair_line = tp.size == 2, .head_8bit = true });
         return fx;
     }
 
