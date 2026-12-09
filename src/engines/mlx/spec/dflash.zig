@@ -74,6 +74,8 @@ pub const DflashPol = struct {
     probe_m: u32 = 0,
     full_streak: u8 = 0,
     drafting: dflash_policy.Drafting = .{},
+    /// What a lone DeepSeek-V4.1 request's drafted rounds earn (`MLX_SERVE_DSV41_SOLO_COSTS`).
+    rate: dflash_policy.RoundRate = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
     /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.

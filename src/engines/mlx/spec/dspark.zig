@@ -114,12 +114,18 @@ var solo_logged = false;
 /// The verify ladder a lone request's rounds are priced on, at its plain step `plain_ms`.
 fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
     if (!soloCosts()) return dflash_policy.priorCosts(plain_ms);
+    const c = &self.xfm.dspark_solo_cost;
     if (!solo_logged) {
         solo_logged = true;
-        const c = &self.xfm.dspark_solo_cost;
-        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, at a {d:.1} ms plain step, then measured\n", .{ c.verifyMs(1, plain_ms), c.verifyMs(6, plain_ms), c.draftMs(plain_ms), plain_ms });
+        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, then measured; rows priced at the request's own rate\n", .{ c.verifyMs(1), c.verifyMs(6), c.draftMs() });
     }
-    return self.xfm.dspark_solo_cost.costs(plain_ms);
+    return c.costs();
+}
+
+/// The plain step a lone request's backoff weighs its rounds against: never more than a measured one-row verify, which
+/// does a plain step's work unpipelined (the model's plain step starts at a prior until a plain tick runs).
+fn soloPlainMs(self: *const Generator, plain_ms: f32) f32 {
+    return @min(plain_ms, self.xfm.dspark_solo_cost.verifyMs(1));
 }
 
 /// PLD draft+verify decode step. The draft comes from an n-gram lookup
@@ -628,7 +634,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| {
         pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
-        if (soloCosts()) self.xfm.dspark_solo_cost.sample(n + 1, msSince(&watch), pol.plain.ms);
+        if (soloCosts()) self.xfm.dspark_solo_cost.sample(n + 1, msSince(&watch));
     }
     return self.commitDsparkRound(allocator, round, st.n);
 }
@@ -708,8 +714,9 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const costs = verifyCosts(self, pol.plain.ms);
     // The tokens the row choice expects of the rows it picked (none under a forced or pinned depth).
     var expect: ?f32 = null;
+    const rate: ?f32 = if (soloCosts()) pol.rate.rate(soloPlainMs(self, pol.plain.ms)) else null;
     d.len = if (force) |k| @min(d.len, k) else if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else blk: {
-        const c = dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs);
+        const c = dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs, rate);
         expect = c.tokens;
         break :blk c.rows - 1;
     };
@@ -722,7 +729,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
-    log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms });
+    log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms rate={d:.0}\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms, 1000 * (rate orelse 0) });
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
@@ -735,10 +742,11 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         // The backoff reads what the row choice priced: its rows' expected tokens on the calibrated confidence against
         // the table's cost of such a round, so one lucky or unlucky round, or a stall, does not decide drafting.
         const solo = &self.xfm.dspark_solo_cost;
-        solo.sample(d.len + 1, verify_ms, pol.plain.ms);
-        solo.sampleDraft(draft_ms, pol.plain.ms);
-        if (expect) |e| gain = e * pol.plain.ms;
-        spent = solo.draftMs(pol.plain.ms) + solo.verifyMs(d.len + 1, pol.plain.ms);
+        solo.sample(d.len + 1, verify_ms);
+        solo.sampleDraft(draft_ms);
+        pol.rate.add(@floatFromInt(round.tokens.len), draft_ms + verify_ms);
+        if (expect) |e| gain = e * soloPlainMs(self, pol.plain.ms);
+        spent = solo.draftMs() + solo.verifyMs(d.len + 1);
     }
     pol.drafting.record(gain, spent);
     return self.commitDsparkRound(allocator, round, st.n);
@@ -751,15 +759,16 @@ pub fn sigmoid(x: f32) f32 {
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder `costs` (the draft is spent before it chooses).
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs) usize {
-    return dsparkVerifyChoice(conf_logits, calib, costs).rows - 1;
+    return dsparkVerifyChoice(conf_logits, calib, costs, null).rows - 1;
 }
 
-/// `dsparkVerifyDrafts`' rows (`t1` included) and the tokens it expects of them.
-fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs) dflash_policy.Choice {
+/// `dsparkVerifyDrafts`' rows (`t1` included) and the tokens it expects of them; with the request's own `rate`
+/// (tokens a ms), the rows that earn the most at it (`chooseRowsAt`).
+fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs, rate: ?f32) dflash_policy.Choice {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    return dflash_policy.chooseRows(p[0..n], costs);
+    return if (rate) |r| dflash_policy.chooseRowsAt(p[0..n], costs, r) else dflash_policy.chooseRows(p[0..n], costs);
 }
 
 /// A draft round's bookkeeping; the module stands at `position`.
