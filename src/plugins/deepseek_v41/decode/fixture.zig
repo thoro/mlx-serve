@@ -1760,6 +1760,53 @@ test "dsv41 dec proj: 1, 2, 7 and 16 states, plain and verifying, decode the log
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 
+test "dsv41 dec proj ubench: 16 states' plain step with a projection a state and with the batch's (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.initCedRankOf(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    var batch = try dsv41.DecBatch.build();
+    defer batch.deinit();
+    m.dec_batch = batch;
+    defer m.dec_batch = null;
+    defer m.dec_proj = true;
+    var twin = try @import("qmv_twin.zig").Twin.build();
+    defer twin.deinit();
+    const wq_b = &m.layers[0].idx.?.wq_b;
+    try std.testing.expect(try twin.warm(m.s, wq_b.w, wq_b.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    var p: BatchStates = .{};
+    defer p.deinit();
+    try p.init(m, gpa);
+    const gens: [16]u64 = @splat(0);
+    const reps = 15;
+    var ms: [2][reps]f64 = undefined;
+    for (0..3 + reps) |rep| for (0..2) |i| {
+        // Alternate the arm that runs first; each arm steps its own copy of the states.
+        const arm = (rep + i) % 2;
+        m.dec_proj = arm == 1;
+        var ids: [16][1]u32 = undefined;
+        var chunks: [16][]const u32 = undefined;
+        for (&ids, &chunks, 0..) |*id, *ch, k| {
+            id[0] = @intCast((rep * 31 + k * 7 + 1) % 1000);
+            ch.* = id;
+        }
+        const t0 = nowUs();
+        const out = try dsv41.extendBatched(m, gpa, if (arm == 1) &p.got else &p.want, &gens, &chunks, false);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        if (rep >= 3) ms[arm][rep - 3] = @as(f64, @floatFromInt(nowUs() - t0)) / 1000;
+    };
+    const layers: f64 = @floatFromInt(m.n_layers);
+    for (&ms, 0..) |*t, arm| {
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[dec-proj-ubench] states=16 layers={d} proj={s}: {d:.3} ms a step ({d:.3}-{d:.3}, n={d}), {d:.3} ms a layer\n", .{ m.n_layers, if (arm == 1) "batched" else "per-state", t[reps / 2], t[0], t[reps - 1], reps, t[reps / 2] / layers });
+    }
+}
+
 test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no further from an f32 model than one model's chain" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;

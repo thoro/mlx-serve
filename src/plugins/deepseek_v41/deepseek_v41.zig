@@ -18794,3 +18794,58 @@ test "dsv41 dec proj: 2, 7 and 16 states' DSpark windows and main rows from one 
         }
     };
 }
+
+test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batched (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.dec_batch = try DecBatch.build();
+    defer {
+        m.dec_batch.?.deinit();
+        m.dec_batch = null;
+    }
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    const N = 16;
+    var states: [N]State = undefined;
+    var made: usize = 0;
+    defer for (states[0..made]) |*st| st.deinit();
+    var ptrs: [N]*State = undefined;
+    for (&states, &ptrs, 0..) |*st, *p, k| {
+        st.* = try initState(m, gpa);
+        made += 1;
+        try fx.fillWindows(st, 1024 + 37 * k);
+        p.* = st;
+    }
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var mhs: [N]A = undefined;
+    for (&mhs) |*mh| mh.* = try sc.keep(try fx.normal(&.{ 1, ci(m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size) }, m.act, 0, 1));
+    const reps = 15;
+    var ms: [2][reps]f64 = undefined;
+    for (0..3 + reps) |rep| for (0..2) |i| {
+        const arm = (rep + i) % 2;
+        var rsc = Scope.init(gpa, m.s);
+        defer rsc.deinit();
+        const t0 = monoUs();
+        if (arm == 1) try testing.expect(try commitMainBatch(&rsc, m, &ptrs, &mhs)) else for (&states, mhs) |*st, mh| try commitMain(&rsc, m, st, mh, st.n);
+        var ev: [N * 3]A = undefined;
+        var n: usize = 0;
+        for (&states) |*st| for (st.ds) |r| {
+            ev[n] = r.buf;
+            n += 1;
+        };
+        try evalAll(ev[0..n]);
+        if (rep >= 3) ms[arm][rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+    };
+    for (&ms, 0..) |*t, arm| {
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[dec-proj-ubench] states=16 dspark commit={s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ if (arm == 1) "batched" else "per-state", t[reps / 2], t[0], t[reps - 1], reps });
+    }
+}
