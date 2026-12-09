@@ -11058,10 +11058,12 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     for (0..m.n_layers) |li| {
         try batchedLayer(m, gpa, states, &sp, li);
         if (li + 1 == m.n_layers) break;
-        // As a solo decode step: hand each layer to the GPU as it is built.
+        // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
+        // whole hands those, not each state's views of them: a view is evaluated only where a later stage reads it.
         var ev: std.ArrayList(A) = .empty;
         defer ev.deinit(gpa);
-        for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
+        const views: usize = if (sp.whole.len == 2 and sp.whole[0].ctx != null) 2 * N else 0;
+        for (held[views..]) |x| if (x.ctx != null) try ev.append(gpa, x);
         for (states) |st| try appendLayerState(gpa, &ev, &st.layers[li]);
         const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
