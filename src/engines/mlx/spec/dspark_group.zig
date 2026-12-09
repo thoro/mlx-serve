@@ -211,6 +211,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             drafts[k] = b;
         }
     }
+    // From the drafts on the host to the verify's call: the GPU waits.
+    const pick_watch = io_util.Stopwatch.init(gens[0].timer.io);
 
     // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
     // calibration, a copy's survival), never past its token budget.
@@ -242,6 +244,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
 
     // One verify: a round that verifies no draft is the group's plain step, with nothing to roll back.
+    const pick_ms = msOf(pick_watch.read());
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const drafted = rows > n;
     const logits = try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted);
@@ -299,7 +302,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     cost.sample(n, rows, verify_ms);
     var kept: usize = n;
     for (accepted[0..n]) |a| kept += a;
-    log.debug("[dspark-group] slots={d} rows={d} kept={d} verify={d:.1}ms draft={d:.1}ms\n", .{ n, rows, kept, verify_ms, draft_ms });
+    log.debug("[dspark-group] slots={d} rows={d} kept={d} verify={d:.1}ms draft={d:.1}ms staged={d} pick={d:.2}ms\n", .{ n, rows, kept, verify_ms, draft_ms, n_stage, pick_ms });
 
     // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
     // its rows) against what its accepted drafts saved (the group's plain step a token).

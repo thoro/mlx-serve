@@ -690,6 +690,8 @@ pub const Dsv41Model = struct {
     ds_prof: ?dsv4.DsparkProfile = null,
     /// `DSV41_DECODE_PROFILE` on rank 0: the batched decode calls' stages (`DecodeProf`).
     dprof: ?DecodeProf = null,
+    /// `DSV41_DRAFT_PROFILE` on rank 0: the batched DSpark drafts' stages (`DecodeProf`'s `ds_` stages).
+    draft_prof: ?DecodeProf = null,
     ds_prof_head_ns: u64 = 0,
     ds_prof_comp_sync_ns: u64 = 0,
     /// The prompt chunk whose encoder layers `DSV41_PREFILL_PROFILE` is timing (`profLap`); null otherwise.
@@ -2399,15 +2401,16 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         u.* = .{ .pre = try ownConst(m, &.{ r, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ r, 1 }, .float32, 1), .comb = try ownConst(m, &.{ r, 1, 1 }, .float32, 0) };
     };
     try compileRegions(m);
-    if (env.on(.DSV41_ROUTE_DUMP)) {
+    if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
         // The routes are read where the tensor split's FFN hands them out of its region (`tpFfn`).
         if (m.tp == null) log.warn("deepseek_v41: dsv41-route-dump reads a tensor split's routes; none logged\n", .{});
         if (m.tp) |t| if (t.rank == 0) {
-            m.route_dump = .{};
-            log.info("deepseek_v41: route dump on: layers 0, 20, 39, one batched round in {d}\n", .{RouteDump.every});
+            m.route_dump = .{ .ids = env.on(.DSV41_ROUTE_IDS) };
+            log.info("deepseek_v41: route dump on: layers 0, 20, 39, one batched round in {d}{s}\n", .{ RouteDump.every, if (m.route_dump.?.ids) ", with the ids" else "" });
         };
     }
     if (env.on(.DSV41_DECODE_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.dprof = .{ .gpa = gpa };
+    if (env.on(.DSV41_DRAFT_PROFILE) and (opts.tp == null or opts.tp.?.rank == 0)) m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
     m.exact = exactWanted();
     if (m.exact.on) {
         // Proven (decode/exact_test.zig, the live corpus) only where every verify row takes the fused decode kernels'
@@ -5493,7 +5496,7 @@ fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: 
 /// The routed experts over `L` rows at once plus the shared expert `sh`, as `[L, d]` in `x`'s dtype:
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
-fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
+pub fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
     return moePrefillHeads(sc, m, ly, x, idx, wts, sh, null);
 }
 
@@ -7692,9 +7695,15 @@ pub const DecodeProf = struct {
     /// stretches'. Then what each state runs for itself, every state's at once: `state_graph` the host's time building
     /// those graphs, `win` the window rows roped and written, `compress` the compressors' rows and index keys, `index`
     /// the picks, `attn` the attention. `ffn`: one Mac's whole FFN stretch.
-    pub const Stage = enum { between, setup, head, span_in, solo, in_proj, wq_b, attn_in, q_rows, state_graph, win, compress, index, attn, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, ffn };
+    /// `ds_`: a batched DSpark draft's (`Dsv41Model.draft_prof`), the stages' summed over the stages: `ds_in` the mix,
+    /// norm and projections, `ds_attn_graph` the host building each state's attention, `ds_attn` it, `ds_out` the
+    /// output projection and its sum, `ds_moe` the router, experts and sum; then the head, the Markov chain with its
+    /// argmax gathers, and `ds_read` the drafts copied to the host before the verify is built.
+    pub const Stage = enum { between, setup, head, span_in, solo, in_proj, wq_b, attn_in, q_rows, state_graph, win, compress, index, attn, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, ffn, ds_embed, ds_in, ds_attn_graph, ds_attn, ds_out, ds_ffn_in, ds_moe, ds_expand, ds_head, ds_markov, ds_read };
     const EVERY = 32;
     gpa: std.mem.Allocator,
+    /// The log line's tag.
+    label: []const u8 = "dsv41-dprof",
     us: std.EnumArray(Stage, i64) = .initFill(0),
     /// The shape being summed and its calls so far.
     states: usize = 0,
@@ -7786,7 +7795,7 @@ pub const DecodeProf = struct {
             if (s != .between) total += v;
             if (v != 0) w.print(" {s}={d:.2}", .{ @tagName(s), @as(f64, @floatFromInt(v)) / 1000.0 / n }) catch {};
         }
-        log.info("[dsv41-dprof] states={d} rows={d} calls={d} total={d:.2}{s}\n", .{ p.states, p.rows, p.calls, @as(f64, @floatFromInt(total)) / 1000.0 / n, w.buffered() });
+        log.info("[{s}] states={d} rows={d} calls={d} total={d:.2}{s}\n", .{ p.label, p.states, p.rows, p.calls, @as(f64, @floatFromInt(total)) / 1000.0 / n, w.buffered() });
         p.us = .initFill(0);
         p.calls = 0;
     }
@@ -7795,6 +7804,11 @@ pub const DecodeProf = struct {
 /// A stage of a profiled batched decode call (`DecodeProf.lap`); nothing otherwise.
 fn dlap(m: *Dsv41Model, stage: DecodeProf.Stage, xs: []const A) !void {
     if (m.dprof) |*p| try p.lap(stage, xs);
+}
+
+/// A stage of a profiled batched DSpark draft (`Dsv41Model.draft_prof`); nothing otherwise.
+fn draftLap(m: *Dsv41Model, stage: DecodeProf.Stage, xs: []const A) !void {
+    if (m.draft_prof) |*p| try p.lap(stage, xs);
 }
 
 /// `dlap` over `xs` and layer `li` of every state.
@@ -10445,6 +10459,8 @@ pub const RouteDump = struct {
     pub const layers = [_]usize{ 0, 20, 39 };
     pub const every: u64 = 64;
 
+    /// Each line also lists the routes' expert ids (`dsv41-route-ids`).
+    ids: bool = false,
     /// Batched rounds begun.
     rounds: u64 = 0,
     /// Whether the round being built keeps its routes.
@@ -10482,7 +10498,7 @@ pub const RouteDump = struct {
     fn flush(self: *RouteDump, gpa: std.mem.Allocator, experts: usize) void {
         for (&self.held, layers) |*h, li| {
             if (h.ctx == null or !mlx.arrayIsAvailable(h.*)) continue;
-            logRoutes(gpa, self.round, li, h.*, experts) catch |e| log.warn("deepseek_v41: route dump of layer {d} not logged ({s})\n", .{ li, @errorName(e) });
+            logRoutes(gpa, self.round, li, h.*, experts, self.ids) catch |e| log.warn("deepseek_v41: route dump of layer {d} not logged ({s})\n", .{ li, @errorName(e) });
             hold(h, none);
         }
     }
@@ -10494,18 +10510,42 @@ pub const RouteDump = struct {
     }
 };
 
-/// One `[route-dump]` line for layer `li`'s finished routes `idx` `[rows, top_k]` u32 in round `round`.
-fn logRoutes(gpa: std.mem.Allocator, round: u64, li: usize, idx: A, experts: usize) !void {
+/// One `[route-dump]` line for layer `li`'s finished routes `idx` `[rows, top_k]` u32 in round `round`; with `with_ids`
+/// it ends with the ids, row by row.
+fn logRoutes(gpa: std.mem.Allocator, round: u64, li: usize, idx: A, experts: usize, with_ids: bool) !void {
     const sh = mlx.getShape(idx);
     const st = mlx.arrayStridesIfAvailable(idx) orelse return error.Dsv41RouteDumpPending;
     if (sh.len != 2 or mlx.mlx_array_dtype(idx) != .uint32 or st[1] != 1 or st[0] != @as(usize, @intCast(sh[1]))) return error.Dsv41RouteDumpLayout;
     const ids = (mlx.mlx_array_data_uint32(idx) orelse return error.NoData)[0..mlx.mlx_array_size(idx)];
     const counts = try gpa.alloc(u32, experts);
     defer gpa.free(counts);
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeRoutes(&w, ids, dim(idx, 0), counts);
-    log.info("[route-dump] round={d} layer={d} {s}\n", .{ round, li, w.buffered() });
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try writeRoutes(&w.writer, ids, dim(idx, 0), counts);
+    if (with_ids) try writeIds(&w.writer, ids);
+    log.info("[route-dump] round={d} layer={d} {s}\n", .{ round, li, w.written() });
+}
+
+/// ` ids=3,17,...`: the routes' expert ids, flat and row-major (what `readRouteIds` reads back).
+pub fn writeIds(w: *std.Io.Writer, ids: []const u32) !void {
+    try w.writeAll(" ids=");
+    for (ids, 0..) |e, i| try w.print("{s}{d}", .{ if (i > 0) "," else "", e });
+}
+
+/// A `[route-dump]` line's rows and ids (null: a line without ids), the ids into `out`.
+pub fn readRouteIds(line: []const u8, out: []u32) !?struct { rows: usize, ids: []u32 } {
+    const at = std.mem.indexOf(u8, line, " ids=") orelse return null;
+    const r = std.mem.indexOf(u8, line, " rows=") orelse return error.Dsv41RouteDumpLine;
+    const rows_end = std.mem.indexOfScalarPos(u8, line, r + 6, ' ') orelse return error.Dsv41RouteDumpLine;
+    const rows = try std.fmt.parseInt(usize, line[r + 6 .. rows_end], 10);
+    var it = std.mem.tokenizeAny(u8, line[at + 5 ..], ", \r\n");
+    var n: usize = 0;
+    while (it.next()) |tok| : (n += 1) {
+        if (n == out.len) return error.Dsv41RouteDumpLine;
+        out[n] = try std.fmt.parseInt(u32, tok, 10);
+    }
+    if (rows == 0 or n % rows != 0) return error.Dsv41RouteDumpLine;
+    return .{ .rows = rows, .ids = out[0..n] };
 }
 
 /// `rows=R experts=E experts_by_rows=1:40,2:12,...` for `rows` rows routed to `ids` (top-k distinct experts a row,
@@ -11164,13 +11204,22 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
+    if (m.draft_prof) |*p| p.begin(states.len, states.len * m.ds_block);
+    defer if (m.draft_prof) |*p| {
+        p.on = false;
+    };
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
+    try draftLap(m, .ds_markov, &ev);
     try evalAll(&ev);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
+    if (m.draft_prof) |*p| if (p.on) {
+        try p.lap(.ds_read, &.{});
+        p.end();
+    };
 }
 
 /// Rank 0 of a sharded draft: the states it drafts and their first tokens to every other rank, before its first sum.
@@ -11221,6 +11270,7 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids, m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try onehotPre(sc, m, N * B);
+    try draftLap(m, .ds_embed, &.{ x, pre });
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
@@ -11264,7 +11314,7 @@ fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: 
 /// The last stage's collapse through the head over its norm, then the Markov bigram bias chained position by position
 /// (greedy), and the confidence head's logit per position when asked. A sharded draft projects this rank's rows of
 /// the head and the Markov head, and each step's token is the best of every rank's (`vocabArgmax`).
-pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want_conf: bool, keep_logits: bool) !BatchGraph {
+pub fn draftTail(sc: *Scope, m: *Dsv41Model, x: A, pre: A, firsts: A, want_conf: bool, keep_logits: bool) !BatchGraph {
     const ds = &m.dspark.?;
     const B = m.ds_block;
     const N = dim(x, 0) / B;
@@ -11273,6 +11323,7 @@ pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want
     const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
     const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
     const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
+    try draftLap(m, .ds_head, &.{ logits, hout });
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
     var rows_k: [16]A = undefined;
@@ -11333,6 +11384,7 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
+    try draftLap(m, .ds_in, &.{ rows.q, rows.kv, rows.qr });
     const heads = try m.gpa.alloc(A, states.len);
     defer m.gpa.free(heads);
     for (states, heads, 0..) |st, *o, k| {
@@ -11341,12 +11393,19 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
         const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
         o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
     }
+    try draftLap(m, .ds_attn_graph, &.{});
+    try draftLap(m, .ds_attn, heads);
     const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
+    try draftLap(m, .ds_out, &.{h});
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    try draftLap(m, .ds_ffn_in, &.{ pf.x1, pf.h, pf.sp.pre, pf.sp.post, pf.sp.comb });
     const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
+    try draftLap(m, .ds_moe, &.{y});
     pre.* = pf.sp.pre;
-    return hcExpand(sc, pf.x1, y, &pf.sp);
+    const out = try hcExpand(sc, pf.x1, y, &pf.sp);
+    try draftLap(m, .ds_expand, &.{out});
+    return out;
 }
 
 pub const DsparkPending = struct {
@@ -15955,6 +16014,163 @@ test "dsv41 route dump: a line holds the rows, the distinct experts and how many
     // Round 0 and every 64th after it are dumped.
     try testing.expect(RouteDump.dumps(0) and RouteDump.dumps(128));
     try testing.expect(!RouteDump.dumps(1) and !RouteDump.dumps(63));
+}
+
+test "dsv41 route dump: a line's ids read back as written, and a line without them reads as none" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("[route-dump] round=64 layer=20 ");
+    var counts: [400]u32 = undefined;
+    const ids = [_]u32{ 5, 1, 383, 7, 5, 2 };
+    try writeRoutes(&w, &ids, 3, &counts);
+    try writeIds(&w, &ids);
+    var out: [8]u32 = undefined;
+    const got = (try readRouteIds(w.buffered(), &out)).?;
+    try testing.expectEqual(@as(usize, 3), got.rows);
+    try testing.expectEqualSlices(u32, &ids, got.ids);
+    try testing.expect(try readRouteIds("[route-dump] round=0 layer=0 rows=3 experts=4 experts_by_rows=1:3,3:1", &out) == null);
+    // More ids than the caller holds, or ids that do not fill whole rows, refuse.
+    try testing.expectError(error.Dsv41RouteDumpLine, readRouteIds(w.buffered(), out[0..5]));
+    try testing.expectError(error.Dsv41RouteDumpLine, readRouteIds("[route-dump] round=0 layer=0 rows=4 experts=1 ids=1,2,3", &out));
+}
+
+/// A compiled stretch's outputs for `args` at any width: `runRegion` runs one past `region_rows` eager.
+fn compiledRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Region, args: []const A, out: []A) !void {
+    const f = m.regions[li].fns[@backingInt(kind)];
+    if (f.ctx == null) return error.Dsv41RegionUncompiled;
+    const in = mlx.mlx_vector_array_new_data(args.ptr, args.len);
+    defer _ = mlx.mlx_vector_array_free(in);
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_closure_apply(&res, f, in));
+    for (out, 0..) |*o, i| {
+        var x = mlx.mlx_array_new();
+        o.* = try sc.res(mlx.mlx_vector_array_get(&x, res, i), &x);
+    }
+}
+
+/// How `got`'s rows differ from `want`'s (same shape): words not bit-equal, rows with any such word, the widest gap.
+const RowsDiff = struct { words: usize, rows: usize, gap: f32 };
+
+fn rowsDiff(sc: *Scope, want: A, got: A) !RowsDiff {
+    if (!std.mem.eql(c_int, mlx.getShape(want), mlx.getShape(got)) or mlx.mlx_array_dtype(want) != mlx.mlx_array_dtype(got)) return error.Dsv41RegionShape;
+    const bits: mlx.mlx_dtype = if (mlx.mlx_array_itemsize(want) == 2) .uint16 else .uint32;
+    const R = dim(want, 0);
+    const eq = try sc.astype(try sc.reshape(try sc.op2(mlx.mlx_equal, try sc.view(want, bits), try sc.view(got, bits)), &.{ ci(R), -1 }), .float32);
+    const ne = try sc.sub(try sc.f(1), eq);
+    const words = try sc.sum(try sc.sum(ne, 1, false), 0, false);
+    const rows = try sc.sum(try sc.max(ne, 1, false), 0, false);
+    const gap = try sc.max(try sc.reshape(try sc.op1(mlx.mlx_abs, try sc.sub(try sc.astype(got, .float32), try sc.astype(want, .float32))), &.{-1}), 0, false);
+    try evalAll(&.{ words, rows, gap });
+    const v = struct {
+        fn of(x: A) f32 {
+            return mlx.mlx_array_data_float32(x).?[0];
+        }
+    }.of;
+    return .{ .words = @intFromFloat(v(words)), .rows = @intFromFloat(v(rows)), .gap = v(gap) };
+}
+
+test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, at its front and at its back, bit for bit (DSV41_REGION_ROWS)" {
+    // A measurement: it prints what differs, layer by layer and stretch by stretch, and fails only when a 16-row call
+    // does not repeat its own bits.
+    if (env.get(.DSV41_REGION_ROWS) == null) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // One rank of the pair at the release's widths and expert count: the bodies a pair's verify runs.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const W = 64;
+    const Kind = enum { attn_in, q_rows, attn_out, ffn_pre };
+    const names = struct {
+        const attn_in = [_][]const u8{ "pre", "post", "comb", "h" };
+        const q_rows = [_][]const u8{ "q", "kv", "qr" };
+        const attn_out = [_][]const u8{"ao"};
+        const ffn_pre = [_][]const u8{ "x1", "pre", "post", "comb", "h", "idx", "wts" };
+    };
+    var cells: usize = 0;
+    var differ: usize = 0;
+    var failed: usize = 0;
+    for (20..22) |li| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        // Every input at 64 rows; a call of `w` rows takes rows [0, 16) as the 16 rows under test, at its front or back.
+        const x = try sc.keep(try fx.stream(W));
+        const cpre = try sc.keep(try fx.cpre(W));
+        var a: [4]A = undefined;
+        try compiledRegion(&sc, m, li, .attn_in, &.{ x, cpre }, &a);
+        var q: [3]A = undefined;
+        try compiledRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+        const heads = try sc.keep(try fx.normal(mlx.getShape(q[0]), m.act, 0, 1));
+        const ao = try sc.keep(try fx.normal(&.{ W, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+        try evalAll(&.{ a[0], a[1], a[2], a[3], heads, ao });
+        inline for (comptime std.enums.values(Kind)) |kind| {
+            const outs = @field(names, @tagName(kind));
+            var base_buf: [5]A = undefined;
+            const base = switch (kind) {
+                .attn_in => blk: {
+                    base_buf[0..2].* = .{ x, cpre };
+                    break :blk base_buf[0..2];
+                },
+                .q_rows => blk: {
+                    base_buf[0] = a[3];
+                    break :blk base_buf[0..1];
+                },
+                .attn_out => blk: {
+                    base_buf[0] = heads;
+                    break :blk base_buf[0..1];
+                },
+                .ffn_pre => blk: {
+                    base_buf = .{ x, ao, a[0], a[1], a[2] };
+                    break :blk base_buf[0..5];
+                },
+            };
+            const region = @field(Region, @tagName(kind));
+            var want: [outs.len]A = undefined;
+            var again: [outs.len]A = undefined;
+            var args16: [5]A = undefined;
+            for (base, args16[0..base.len]) |b, *o| o.* = try sc.slice(b, 0, 0, 16);
+            try compiledRegion(&sc, m, li, region, args16[0..base.len], &want);
+            try compiledRegion(&sc, m, li, region, args16[0..base.len], &again);
+            for (want, again) |w_, g| if (!try fixture.sameWords(w_, g)) {
+                std.debug.print("[region-rows] layer={d} region={s}: a 16-row call does not repeat its own bits\n", .{ li, @tagName(kind) });
+                failed += 1;
+            };
+            for ([_]usize{ 32, 64 }) |width| for ([_]bool{ false, true }) |at_back| {
+                var args: [5]A = undefined;
+                for (base, args[0..base.len]) |b, *o| {
+                    const mine = try sc.slice(b, 0, 0, 16);
+                    const other = try sc.slice(b, 0, 16, width);
+                    o.* = try sc.concat(if (at_back) &.{ other, mine } else &.{ mine, other }, 0);
+                }
+                var got: [outs.len]A = undefined;
+                var line: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&line);
+                cells += 1;
+                compiledRegion(&sc, m, li, region, args[0..base.len], &got) catch |e| {
+                    std.debug.print("[region-rows] layer={d} region={s} width={d} at={s}: error {s}\n", .{ li, @tagName(kind), width, if (at_back) "back" else "front", @errorName(e) });
+                    differ += 1;
+                    continue;
+                };
+                var same = true;
+                for (want, got, outs) |w_, g, name| {
+                    const lo = if (at_back) width - 16 else 0;
+                    const d = try rowsDiff(&sc, w_, try sc.slice(g, 0, lo, lo + 16));
+                    if (d.words == 0) {
+                        try w.print(" {s}=same", .{name});
+                    } else {
+                        same = false;
+                        try w.print(" {s}={d}/{d}words,{d}/16rows,gap={e:.2}", .{ name, d.words, mlx.mlx_array_size(w_), d.rows, d.gap });
+                    }
+                }
+                if (!same) differ += 1;
+                std.debug.print("[region-rows] layer={d} region={s} width={d} at={s}:{s}\n", .{ li, @tagName(kind), width, if (at_back) "back" else "front", w.buffered() });
+            };
+        }
+    }
+    std.debug.print("[region-rows] verdict: {d} of {d} calls past 16 rows give the 16 rows other bits ({s})\n", .{ differ, cells, if (differ == 0) "compiled buckets keep a row's words" else "buckets change words where listed" });
+    try testing.expectEqual(@as(usize, 0), failed);
 }
 
 test "dsv41 seq split: latent and window words match before the first attention span" {

@@ -10,6 +10,7 @@ const decode = @import("decode/decode.zig");
 const fixture = @import("decode/fixture.zig");
 const dsv41 = @import("deepseek_v41.zig");
 const device = @import("../../mlx/device.zig");
+const env = @import("../../env.zig");
 
 const A = mlx.mlx_array;
 const testing = std.testing;
@@ -297,6 +298,104 @@ test "dsv41 draft shard: a sharded draft refuses to copy logits and a state othe
     var other = try dsv41.initState(fx.m, gpa);
     defer other.deinit();
     try testing.expectError(error.Dsv41TpStateNotLive, dsv41.dsparkDraft(fx.m, gpa, &other, 1));
+}
+
+/// `n` states of `fx` at its first state's position, each with its own random DSpark windows; the first is `fx`'s.
+fn moreStates(fx: *fixture.Fixture, buf: []dsv41.State, ptrs: []*dsv41.State) !usize {
+    ptrs[0] = fx.state();
+    var made: usize = 0;
+    errdefer for (buf[0..made]) |*st| st.deinit();
+    for (buf[0 .. ptrs.len - 1], ptrs[1..]) |*st, *p| {
+        st.* = try dsv41.initState(fx.m, fx.gpa);
+        made += 1;
+        try fx.fillWindows(st, fx.state().n);
+        p.* = st;
+    }
+    return made;
+}
+
+test "dsv41 draft profile: a profiled draft times each stage and drafts the unprofiled draft's ids and confidences, bit for bit" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .ctx = 120, .act = .float32 });
+    defer fx.deinit();
+    fx.m.ds_want_conf = true;
+    var buf: [1]dsv41.State = undefined;
+    var ptrs: [2]*dsv41.State = undefined;
+    const made = try moreStates(fx, &buf, &ptrs);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const gens = [_]u64{ 0, 0 };
+    const t1s = [_]u32{ 42, 4000 };
+    var want: [2]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(fx.m, gpa, &ptrs, &gens, &t1s, false, &want);
+    defer freeDrafts(gpa, &want);
+    fx.m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
+    defer fx.m.draft_prof = null;
+    var got: [2]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(fx.m, gpa, &ptrs, &gens, &t1s, false, &got);
+    defer freeDrafts(gpa, &got);
+    for (want, got) |a, b| {
+        try testing.expectEqualSlices(u32, a.ids, b.ids);
+        try testing.expectEqualSlices(f32, a.confidence, b.confidence);
+    }
+    const p = &fx.m.draft_prof.?;
+    try testing.expectEqual(@as(u32, 1), p.calls);
+    try testing.expectEqual(@as(usize, 2), p.states);
+    try testing.expectEqual(2 * fx.m.ds_block, p.rows);
+    try testing.expect(!p.on);
+    for ([_]dsv41.DecodeProf.Stage{ .ds_in, .ds_attn, .ds_out, .ds_moe, .ds_expand, .ds_head, .ds_markov }) |stage| try testing.expect(p.us.get(stage) > 0);
+}
+
+test "dsv41 draft block: 16 states' first k drafts from a 5-row block and from a (k + 1)-row block, bit for bit (DSV41_DRAFT_BLOCK)" {
+    // A measurement: it prints what differs for k = 1 to 3, and fails only when the 5-row draft does not repeat itself.
+    if (env.get(.DSV41_DRAFT_BLOCK) == null or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{});
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    const N = dsv41.region_rows;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try moreStates(fx, &buf, &ptrs);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    var want: [N]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &want);
+    defer freeDrafts(gpa, &want);
+    var again: [N]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &again);
+    defer freeDrafts(gpa, &again);
+    for (want, again) |a, b| try testing.expectEqualSlices(u32, a.ids, b.ids);
+    const V = m.vocab;
+    for (1..@min(4, block)) |k| {
+        m.ds_block = k + 1;
+        var got: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &got);
+        defer freeDrafts(gpa, &got);
+        var ids_same: usize = 0;
+        var rows_same: usize = 0;
+        var conf_same: usize = 0;
+        var gap: f32 = 0;
+        var first_miss: ?[2]usize = null;
+        for (want, got, 0..) |a, b, si| for (0..k) |j| {
+            const same_id = a.ids[j + 1] == b.ids[j + 1];
+            ids_same += @intFromBool(same_id);
+            if (!same_id and first_miss == null) first_miss = .{ si, j };
+            const ra = a.logits[j * V ..][0..V];
+            const rb = b.logits[j * V ..][0..V];
+            rows_same += @intFromBool(std.mem.eql(u32, @ptrCast(ra), @ptrCast(rb)));
+            conf_same += @intFromBool(@as(u32, @bitCast(a.confidence[j])) == @as(u32, @bitCast(b.confidence[j])));
+            for (ra, rb) |x, y| gap = @max(gap, @abs(x - y));
+        };
+        const n = N * k;
+        std.debug.print("[draft-block] k={d} B={d} vs {d}, {d} states: ids same {d}/{d}, logit rows same {d}/{d} (widest gap {e:.2}), confidences same {d}/{d}", .{ k, k + 1, block, N, ids_same, n, rows_same, n, gap, conf_same, n });
+        if (first_miss) |f| std.debug.print(", first id miss at state {d} draft {d}\n", .{ f[0], f[1] }) else std.debug.print("\n", .{});
+    }
 }
 
 fn nowUs() i64 {

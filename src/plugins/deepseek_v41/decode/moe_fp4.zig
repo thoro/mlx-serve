@@ -7,6 +7,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
+const env = @import("../../../env.zig");
 const moe_up = @import("moe_up.zig");
 const params = @import("../../../sdk/quant/params.zig");
 
@@ -1158,7 +1159,8 @@ const RowsCtx = struct {
     sc: *dsv41.Scope,
     m: *const dsv41.Dsv41Model,
     ly: *const dsv41.Layer,
-    what: enum { launches, chain, dependency },
+    /// `sliced`: the launches over 16-row slices of a wider batch; `sorted`: the prompt's sorted experts (`moePrefill`).
+    what: enum { launches, chain, dependency, sliced, sorted },
     h: A,
     zero: A,
     idx: []const A,
@@ -1173,10 +1175,26 @@ const RowsCtx = struct {
             .dependency => h,
             .launches => (try dsv41.moeFused(c.sc, c.m, c.ly, h, idx, wts)).?,
             .chain => try dsv41.moePartial(c.sc, c.m, c.ly, h, idx, wts),
+            .sliced => try slicedLaunches(c.sc, c.m, c.ly, h, idx, wts),
+            .sorted => try dsv41.moePrefill(c.sc, c.m, c.ly, h, idx, wts, try dsv41.shared(c.sc, c.m, c.ly, h)),
         };
         return c.prev;
     }
 };
+
+/// `moeFused` over `h`'s rows in slices of at most `max_rows`: today's launches, a slice at a time.
+fn slicedLaunches(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h: A, idx: A, wts: A) !A {
+    const R = dims(h, 0);
+    var parts: [dsv41.batch_rows / max_rows]A = undefined;
+    var n: usize = 0;
+    var lo: usize = 0;
+    while (lo < R) : (lo += max_rows) {
+        const hi = @min(R, lo + max_rows);
+        parts[n] = (try dsv41.moeFused(sc, m, ly, try sc.slice(h, 0, lo, hi), try sc.slice(idx, 0, lo, hi), try sc.slice(wts, 0, lo, hi))) orelse return error.TestUnexpectedResult;
+        n += 1;
+    }
+    return if (n == 1) parts[0] else sc.concat(parts[0..n], 0);
+}
 
 test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, the launches against the routed chain (DSV41_DEC_UBENCH)" {
     if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -1213,5 +1231,97 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
             c_us = @min(c_us, try moe_up.deviceUs(&ctx[1], bench_steps) - dep_us);
         }
         std.debug.print("[dec-ubench] moe_fp4 rows R={d} (rank 0 of 2, 384 experts; dependency op {d:.1} us taken off, first launches {d:.0} ms): launches {d:.1} us, routed chain {d:.1} us ({d:.2}x)\n", .{ rows, dep_us, first_ms, f_us, c_us, c_us / f_us });
+    }
+}
+
+fn bytesOf(a: A) f64 {
+    if (a.ctx == null) return 0;
+    return @floatFromInt(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
+}
+
+/// Bytes one routed expert's weights take on this rank (codes and scales), and the shared expert's.
+fn expertBytes(ly: *const dsv41.Layer) [2]f64 {
+    const e = &ly.experts;
+    var routed: f64 = bytesOf(e.down.w) + bytesOf(e.down.s);
+    if (e.gu) |gu| routed += bytesOf(gu.w) + bytesOf(gu.s) else routed += bytesOf(e.gate.w) + bytesOf(e.gate.s) + bytesOf(e.up.w) + bytesOf(e.up.s);
+    var sh: f64 = bytesOf(ly.shared[2].w) + bytesOf(ly.shared[2].s);
+    if (ly.shared_gu) |gu| sh += bytesOf(gu.w) + bytesOf(gu.s);
+    if (ly.shared_gu == null) for (ly.shared[0..2]) |l| {
+        sh += bytesOf(l.w) + bytesOf(l.s);
+    };
+    return .{ routed / @as(f64, @floatFromInt(mlx.getShape(e.down.w)[0])), sh };
+}
+
+test "dsv41 dec moe_fp4: dumped routes on one rank of two, today's launches in 16-row slices and the sorted experts against the union's bytes (DSV41_BENCH_ROUTES)" {
+    // DSV41_BENCH_ROUTES = a file of `[route-dump]` lines with their ids (`dsv41-route-ids`), any rows.
+    const path = std.mem.span(env.get(.DSV41_BENCH_ROUTES) orelse return error.SkipZigTest);
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 << 20));
+    defer gpa.free(text);
+    const Set = struct { rows: usize, ids: []u32 };
+    var sets: std.ArrayList(Set) = .empty;
+    defer {
+        for (sets.items) |x| gpa.free(x.ids);
+        sets.deinit(gpa);
+    }
+    var buf: [dsv41.batch_rows * TOPK]u32 = undefined;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "[route-dump]") == null) continue;
+        const got = (try dsv41.readRouteIds(line, &buf)) orelse continue;
+        if (got.ids.len != got.rows * TOPK) return error.TestUnexpectedResult;
+        try sets.append(gpa, .{ .rows = got.rows, .ids = try gpa.dupe(u32, got.ids) });
+    }
+    if (sets.items.len == 0) return error.SkipZigTest;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    const per = expertBytes(ly);
+    var prng = std.Random.DefaultPrng.init(7);
+    var done: [dsv41.batch_rows + 1]bool = @splat(false);
+    for (sets.items) |first| {
+        const rows = first.rows;
+        if (done[rows]) continue;
+        done[rows] = true;
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var idx: [bench_steps]A = undefined;
+        var wts: [bench_steps]A = undefined;
+        var n: usize = 0;
+        var union_sum: f64 = 0;
+        var seen: [384]bool = undefined;
+        for (sets.items) |x| {
+            if (x.rows != rows or n == bench_steps) continue;
+            if (std.mem.max(u32, x.ids) >= 384) return error.TestUnexpectedResult;
+            @memset(&seen, false);
+            for (x.ids) |e| seen[e] = true;
+            union_sum += @floatFromInt(std.mem.count(bool, &seen, &.{true}));
+            const ws = try gpa.alloc(f32, x.ids.len);
+            defer gpa.free(ws);
+            for (ws) |*w| w.* = 0.05 + 0.3 * prng.random().float(f32);
+            idx[n] = try sc.keep(mlx.mlx_array_new_data(x.ids.ptr, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+            wts[n] = try sc.keep(mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+            n += 1;
+        }
+        const experts = union_sum / @as(f64, @floatFromInt(n));
+        const floor_us = (experts * per[0] + per[1]) / decode.stream_bytes_per_us;
+        const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const zero = try sc.keep(mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32));
+        var ctx: [3]RowsCtx = undefined;
+        for (&ctx, [_]@FieldType(RowsCtx, "what"){ .sliced, .sorted, .dependency }) |*c, what|
+            c.* = .{ .sc = &sc, .m = m, .ly = ly, .what = what, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
+        _ = try moe_up.firstCallMs(&ctx[0]);
+        _ = try moe_up.firstCallMs(&ctx[1]);
+        const dep_us = try moe_up.deviceUs(&ctx[2], bench_steps);
+        var l_us: f64 = std.math.inf(f64);
+        var s_us: f64 = std.math.inf(f64);
+        for (0..3) |_| {
+            l_us = @min(l_us, try moe_up.deviceUs(&ctx[0], bench_steps) - dep_us);
+            s_us = @min(s_us, try moe_up.deviceUs(&ctx[1], bench_steps) - dep_us);
+        }
+        std.debug.print("[route-bench] rows={d} sets={d} experts={d:.1} (+1 shared, {d:.2} MB an expert on this rank) floor={d:.1} us: launches in 16-row slices {d:.1} us ({d:.0}% of floor), sorted experts {d:.1} us ({d:.0}% of floor)\n", .{ rows, n, experts, per[0] / 1e6, floor_us, l_us, 100 * floor_us / l_us, s_us, 100 * floor_us / s_us });
     }
 }
