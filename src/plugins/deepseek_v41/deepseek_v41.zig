@@ -683,6 +683,8 @@ pub const Dsv41Model = struct {
     tp_units: [tp_moe_cap]Split = undefined,
     /// The most rows `moeFused` takes (`InitOpts.tp_moe_rows`): rank 0's cap, the same on every rank.
     tp_moe_rows: usize = tp_moe_cap,
+    /// How `moeFused`'s twin deals its work (`dsv41-twin-tune`): the same words whatever this rank picks.
+    twin_tune: dkern.moe_fp4.Tune = dkern.moe_fp4.twin_tune,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
     /// replaced, so a state parked by its slot and swapped back in keeps its own.
     state_gen: u64 = 0,
@@ -2443,6 +2445,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const n = ci(tp_moe_cap);
         const all: Split = .{ .pre = try ownConst(m, &.{ n, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ n, 1 }, .float32, 1), .comb = try ownConst(m, &.{ n, 1, 1 }, .float32, 0) };
         for (&m.tp_units, 1..) |*u, R| u.* = .{ .pre = try ownLead(m, all.pre, R), .post = try ownLead(m, all.post, R), .comb = try ownLead(m, all.comb, R) };
+        const name = env.span(.DSV41_TWIN_TUNE) orelse "default";
+        const deal = dkern.moe_fp4.dealNamed(name);
+        if (deal) |t| m.twin_tune = t else log.warn("deepseek_v41: dsv41-twin-tune={s} names no deal; the default runs\n", .{name});
+        const t = m.twin_tune;
+        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, {d} threadgroups, {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, if (t.split) "split passes" else "whole experts" });
     }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
@@ -6608,7 +6615,7 @@ pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A
     const kf = m.dec.moe_fp4 orelse return null;
     const R = dim(h, 0);
     if (R > m.tp_moe_rows) return null;
-    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], R >= dkern.moe_fp4.twin_from);
+    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], if (R >= dkern.moe_fp4.twin_from) m.twin_tune else null);
 }
 
 /// wo_b through the routes on the fused `ffn_in` launches: the new stream, the FFN's normed input, split and routes.

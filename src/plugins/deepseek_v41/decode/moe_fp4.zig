@@ -47,7 +47,7 @@ const twin_threads = 256;
 /// The plan's threadgroup: one, of `twin_threads`.
 const plan_threads = twin_threads;
 
-/// How the twin deals its work; every choice gives each row the same words (the bench compares them, `bench_tunes`).
+/// How the twin deals its work; every choice gives each row the same words (`deals` names them).
 pub const Tune = struct {
     /// Slots a pass decodes an expert's codes for.
     rg: u8 = 4,
@@ -61,6 +61,26 @@ pub const Tune = struct {
     split: bool = false,
 };
 pub const twin_tune: Tune = .{};
+
+/// The deals by name (`dsv41-twin-tune=<name>`, the routes bench's lines), `twin_tune` first.
+pub const deals = [_]struct { name: []const u8, t: Tune }{
+    .{ .name = "default", .t = twin_tune },
+    .{ .name = "rg2", .t = .{ .rg = 2 } },
+    .{ .name = "rg8", .t = .{ .rg = 8 } },
+    .{ .name = "cs2", .t = .{ .cs = 2 } },
+    .{ .name = "cs2-dc4", .t = .{ .cs = 2, .dc = 4 } },
+    .{ .name = "cs4-rg2", .t = .{ .cs = 4, .rg = 2 } },
+    .{ .name = "split", .t = .{ .split = true } },
+    .{ .name = "cs2-split", .t = .{ .cs = 2, .split = true } },
+    .{ .name = "g512", .t = .{ .groups = 512 } },
+    .{ .name = "g2048", .t = .{ .groups = 2048 } },
+};
+
+/// The deal `name` names, or null.
+pub fn dealNamed(name: []const u8) ?Tune {
+    for (deals) |d| if (std.mem.eql(u8, d.name, name)) return d.t;
+    return null;
+}
 
 /// The pipelines and the swiglu clamp they read (`dsv4_swiglu_limit`).
 pub const Kernels = struct {
@@ -234,10 +254,10 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// A tensor rank's MoE rows `[R, dim]` (bf16 parts) on the launches or, with `twin`, on the twin (the same words): the
+/// A tensor rank's MoE rows `[R, dim]` (bf16 parts) on the launches or, given a deal, on the twin (the same words): the
 /// down's hc expand over `unit` (one copy, no residual, a unit post) is the MoE output itself. Null where they decline.
-pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split, twin: bool) !?A {
-    const y = if (twin) try moeTwin(sc, m, kern, ly, h, idx, wts, unit.pre, unit) else blk: {
+pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split, twin: ?Tune) !?A {
+    const y = if (twin) |t| try moeTwinTuned(sc, m, kern, ly, h, idx, wts, unit.pre, unit, t) else blk: {
         const act = try moeUp(sc, m, kern, ly, h, idx, wts) orelse return null;
         break :blk try moeDown(sc, kern, ly, act, idx, unit.pre, unit);
     };
@@ -1381,7 +1401,7 @@ fn slicedLaunches(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41
     var lo: usize = 0;
     while (lo < R) : (lo += max_rows) {
         const hi = @min(R, lo + max_rows);
-        parts[n] = (try fused(sc, m, m.dec.moe_fp4.?, ly, try sc.slice(h, 0, lo, hi), try sc.slice(idx, 0, lo, hi), try sc.slice(wts, 0, lo, hi), &m.tp_units[hi - lo - 1], false)) orelse return error.TestUnexpectedResult;
+        parts[n] = (try fused(sc, m, m.dec.moe_fp4.?, ly, try sc.slice(h, 0, lo, hi), try sc.slice(idx, 0, lo, hi), try sc.slice(wts, 0, lo, hi), &m.tp_units[hi - lo - 1], null)) orelse return error.TestUnexpectedResult;
         n += 1;
     }
     return if (n == 1) parts[0] else sc.concat(parts[0..n], 0);
@@ -1395,20 +1415,9 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
     return sc.reshape(y, &.{ ci(R), ci(dims(h, 1)) });
 }
 
-/// The twin's deals the routes bench times side by side, `twin_tune` first: rows a pass, columns a gate/up simdgroup
-/// and a down lane, passes as their own items, the grid. Each must give every row the launch's words.
-const bench_tunes = [_]struct { name: []const u8, t: Tune }{
-    .{ .name = "default", .t = twin_tune },
-    .{ .name = "rg2", .t = .{ .rg = 2 } },
-    .{ .name = "rg8", .t = .{ .rg = 8 } },
-    .{ .name = "cs2", .t = .{ .cs = 2 } },
-    .{ .name = "cs2 dc4", .t = .{ .cs = 2, .dc = 4 } },
-    .{ .name = "cs4 rg2", .t = .{ .cs = 4, .rg = 2 } },
-    .{ .name = "split", .t = .{ .split = true } },
-    .{ .name = "cs2 split", .t = .{ .cs = 2, .split = true } },
-    .{ .name = "g512", .t = .{ .groups = 512 } },
-    .{ .name = "g2048", .t = .{ .groups = 2048 } },
-};
+/// The twin's deals the routes bench times side by side: rows a pass, columns a gate/up simdgroup and a down lane,
+/// passes as their own items, the grid. Each must give every row the launch's words.
+const bench_tunes = deals;
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1482,6 +1491,26 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     const chain = try moe_up.bitsOf(try sc.astype(try dsv41.moePartial(&sc, m, ly, h, idx, wts), .bfloat16));
     defer gpa.free(chain);
     try testing.expect(rowDiff(chain, launches, dim) != null);
+}
+
+test "dsv41 dec moe_fp4 twin: deals by name, the default first, an unknown name none" {
+    try testing.expectEqual(twin_tune, deals[0].t);
+    for (deals, 0..) |a, i| for (deals[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a.name, b.name));
+    try testing.expectEqual(@as(?Tune, .{ .cs = 4, .rg = 2 }), dealNamed("cs4-rg2"));
+    try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true }), dealNamed("cs2-split"));
+    try testing.expectEqual(@as(?Tune, null), dealNamed("1"));
+}
+
+test "dsv41 dec moe_fp4 twin: a tensor rank's load takes the deal dsv41-twin-tune names, the default for an unknown one" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    for ([_]struct { [*:0]const u8, Tune }{ .{ "dsv41-twin-tune=cs4-rg2", .{ .cs = 4, .rg = 2 } }, .{ "dsv41-twin-tune=nope", twin_tune } }) |c| {
+        const diag = env.override(.MLX_SERVE_DIAG, c[0]);
+        defer diag.restore();
+        const fx = try rankFixture(gpa);
+        defer fx.deinit();
+        try testing.expectEqual(c[1], fx.m.twin_tune);
+    }
 }
 
 test "dsv41 dec moe_fp4 twin: the host plan lists the union in expert order, each expert's slots in slot order" {
