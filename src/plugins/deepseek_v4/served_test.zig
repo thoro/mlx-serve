@@ -1537,6 +1537,45 @@ test "deepseek_v41 served: a forced draft depth verifies K drafts for each of 16
     }
 }
 
+test "deepseek_v41 served: a forced draft depth makes a lone request's rounds verify K drafts with no copy, or at K = 0 run its plain steps" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const rounds = 4;
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 };
+    for ([_][:0]const u8{ "dspark-force-depth=0", "dspark-force-depth=3" }, [_]u32{ 0, 3 }) |diag, K| {
+        const d = env.override(.MLX_SERVE_DIAG, diag);
+        defer d.restore();
+        var tok: Tokenizer = undefined;
+        const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+        defer p.close();
+        var s: Slot = undefined;
+        try s.init();
+        defer s.kv.deinit();
+        var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, &prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = &prompt });
+        defer gen.deinit(a);
+        // A drafting backoff that owes plain rounds is not asked.
+        gen.dspark_pol.?.drafting.owed = 2 * rounds;
+        for (0..rounds) |_| {
+            const r = (try gen.nextDspark(a)) orelse return error.RoundsEnded;
+            a.free(r.tokens);
+        }
+        try testing.expectEqual(@as(u64, 0), gen.dspark_copies);
+        if (K == 0) {
+            try testing.expectEqual(@as(u64, rounds), gen.dspark_plain);
+            try testing.expectEqual(@as(u64, 0), gen.dspark_attempted);
+        } else {
+            try testing.expectEqual(@as(u64, rounds), gen.dspark_attempted);
+            try testing.expectEqual(@as(u64, rounds), gen.dspark_stats.rows[K + 1]);
+        }
+    }
+}
+
 test "deepseek_v41 served: bucketed group rounds of 16 slots price their verify on the table, teach each slot's counts and keep each slot's cache" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");

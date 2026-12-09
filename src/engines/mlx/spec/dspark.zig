@@ -95,6 +95,14 @@ pub fn dsparkEnabled() bool {
     return if (env.get(.MLX_SERVE_DSV4_DSPARK)) |v| v[0] != '0' else true;
 }
 
+/// The `dspark-force-depth=K` diag, for measuring a depth: every DeepSeek-V4.1 DSpark round, solo or in a group, drafts
+/// and verifies min(K, drafted) drafts, with no copy, past the row choice and the drafting backoff; K = 0 is the plain
+/// step (solo: the pipelined one).
+pub fn forcedDepth() ?u32 {
+    const k = env.int(.DSPARK_FORCE_DEPTH, i32, -1);
+    return if (k < 0) null else @intCast(k);
+}
+
 /// PLD draft+verify decode step. The draft comes from an n-gram lookup
 /// over `prompt_ids_owned ++ generated_ids`, NOT a model call — that's
 /// what makes PLD model-agnostic and cheap.
@@ -138,7 +146,8 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 return null;
             }
         }
-        if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
+        const plain = if (forcedDepth()) |k| k == 0 and self.dflashCanPipeline() else try staysPlain(self, pol, allocator);
+        if (plain) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
         if (self.has_pending_logits or self.has_pending_token) switch (try self.drainPipelineForSpec(allocator)) {
             .drained => |tok| return try mtpSerialOneToken(allocator, tok),
@@ -567,8 +576,9 @@ pub fn moduleRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         try plugin_settle.activate(self.xfm, &self.ctx);
         // An exact greedy accept masks what the serial sampler masks.
         mdl.suppress = self.xfm.suppress_mask orelse .{ .ctx = null };
-        if (try self.dsparkCopyStep(allocator, mdl)) |res| return res;
-        return self.dsparkPolicyStep(allocator, mdl);
+        const force = forcedDepth();
+        if (force == null) if (try self.dsparkCopyStep(allocator, mdl)) |res| return res;
+        return self.dsparkPolicyStep(allocator, mdl, force);
     }
     return self.dsparkStep(allocator, dsv4_mod, intree.dsv4(self.xfm).?);
 }
@@ -661,15 +671,17 @@ fn msSince(w: *const io_util.Stopwatch) f32 {
 }
 
 /// One DeepSeek-V4.1 stage round under `dspark_pol`: draft, verify the prefix the calibrated confidence pays
-/// for (none = the trunk token alone), and teach the calibration and the drafting backoff what it bought.
-pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) !?DrafterStepResult {
+/// for (none = the trunk token alone), and teach the calibration and the drafting backoff what it bought. A `force`d
+/// depth verifies min(`force`, drafted) instead.
+pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model, force: ?u32) !?DrafterStepResult {
     const watch = io_util.Stopwatch.init(self.timer.io);
     const pol = &self.dspark_pol.?;
     const st = &mdl.dec_state.?;
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
+    const draft_ms = msSince(&watch);
+    d.len = if (force) |k| @min(d.len, k) else if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
@@ -679,6 +691,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
+    log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms });
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;

@@ -170,7 +170,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     defer for (drafts[0..made]) |*d| d.deinit(gpa);
     var staged: [MAX_SLOTS]usize = undefined;
     var n_stage: usize = 0;
-    const force = forcedDepth();
+    // `dspark-force-depth`: every slot drafts and verifies min(K, drafted) drafts; K = 0 is the group's plain step.
+    const force = dspark.forcedDepth();
     // `MLX_SERVE_DSV41_GROUP_BUCKETS`: the verify's rows in all and the slots that draft, from each slot's own counts.
     const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
     for (gens, 0..) |gen, k| {
@@ -402,13 +403,6 @@ fn planGroupBuckets(gens: []const *Generator, kinds: []const Kind, drafts: []con
         stages[k] = kind == .stage;
     }
     return dflash_policy.planBuckets(s[0..gens.len], stages[0..gens.len], cost, depth).tokens;
-}
-
-/// The `dspark-force-depth=K` diag, for measuring wide verifies: every slot of a group round drafts and verifies
-/// min(K, drafted) drafts, past the row chooser and the drafting backoff; K = 0 is the group's plain step, no copies.
-fn forcedDepth() ?u32 {
-    const k = env.int(.DSPARK_FORCE_DEPTH, i32, -1);
-    return if (k < 0) null else @intCast(k);
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).
