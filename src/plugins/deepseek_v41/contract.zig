@@ -1253,7 +1253,7 @@ pub const RopeTail = struct {
         var m = rowModel(k.rig.stream());
         m.rope_kernel = try v41.buildKernel("dsv41_rope_tail", rope_l.inputs, rope_l.outputs, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER);
         defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
-        var rows: [REGION]A = undefined;
+        var rows: [v41.dec_rows]A = undefined;
         if (!k.p.rows or k.shape.rows > rows.len) return error.NoBaseline;
         for (rows[0..k.shape.rows], 0..) |*y, l| {
             const pos = try sc.i(@intFromFloat(k.in(2)[l]));
@@ -3447,7 +3447,7 @@ const AttnMerge = struct {
         defer _ = mlx.mlx_fast_metal_kernel_free(kern);
         var ly: v41.Layer = undefined;
         ly.sink = k.args[3];
-        var rows: [REGION]A = undefined;
+        var rows: [v41.dec_rows]A = undefined;
         if (!k.p.rows or k.shape.rows > rows.len) return error.NoBaseline;
         for (rows[0..k.shape.rows], 0..) |*y, i| {
             const parts = [3]A{ try sc.slice(k.args[0], 0, i, i + 1), try sc.slice(k.args[1], 0, i, i + 1), try sc.slice(k.args[2], 0, i, i + 1) };
