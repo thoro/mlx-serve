@@ -670,6 +670,14 @@ pub const Dsv41Model = struct {
     /// changed its rows, not the states' rows joined again. Every kernel works a row at a time, so the words are
     /// today's. On by default on a tensor pair; no collective changes, so each rank reads its own environment.
     dec_batch: ?DecBatch = null,
+    /// Under `dec_batch`: a layer's compressor projection, index queries and head weights run over the batch's rows at
+    /// once (`batchProj`), each row its own call's words. A field for the tests' per-state arm, not a switch.
+    dec_proj: bool = true,
+    /// `dsv41-dec-proj-verify`: a verify state's rows take the one-row twins too, plain decode's words for those rows in
+    /// place of MLX's few-row call's (the same math, other roundings). Each rank reads its own: set it on both.
+    dec_proj_verify: bool = false,
+    /// `batchProj`'s engagement line is logged.
+    dec_proj_said: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -2352,6 +2360,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
+        m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
+        log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
@@ -2536,7 +2546,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // the gemv twin's launches for each Engram layer's plain wkv compiled now, not in a request's first
     // verify.
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
-    if (m.dec_engram) try warmQmvTwin(m);
+    if (m.dec_engram or m.dec_batch != null) try warmQmvTwin(m);
     // After `evalWeights`: the rows twin reads only evaluated weights.
     try buildRowsTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
@@ -2554,29 +2564,46 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
 /// the gemv twin's served launches (gemv_twin.zig `served`) for the indexer's plain
 /// linears (`rowLinear`'s), each launch shape compiled once.
 fn warmTwin(m: *Dsv41Model) !void {
-    for (m.layers[0..m.n_layers]) |*ly| if (ly.idx) |*iw| {
-        if (iw.weights_proj.ext == null and iw.weights_proj.s.ctx == null) try gtwin.warm(m.s, iw.weights_proj.w);
-        if (iw.wk) |*wk| if (wk.ext == null and wk.s.ctx == null) try gtwin.warm(m.s, wk.w);
-    };
+    for (m.layers[0..m.n_layers]) |*ly| {
+        if (ly.idx) |*iw| {
+            if (iw.weights_proj.ext == null and iw.weights_proj.s.ctx == null) try gtwin.warm(m.s, iw.weights_proj.w);
+            if (iw.wk) |*wk| if (wk.ext == null and wk.s.ctx == null) try gtwin.warm(m.s, wk.w);
+        }
+        // `batchProj`'s ratio-1 compressor rows.
+        if (m.dec_batch != null and ly.ratio == 1) if (ly.comp) |*cw| if (cw.wkv.ext == null and cw.wkv.s.ctx == null) try gtwin.warm(m.s, cw.wkv.w);
+    }
 }
 /// the gemv twin's served launches for each Engram layer's plain wkv (`engramWkv`'s), each
 /// launch shape compiled once (the layers share one shape).
 fn warmEngramTwin(m: *Dsv41Model) !void {
     for (m.engrams) |*e| if (e.wkv.ext == null and e.wkv.s.ctx == null) try gtwin.warm(m.s, e.wkv.w);
 }
-/// `Dsv41Model.qmv_twin` built and compiled against every Engram layer's wkv. Left null where a layer's weight is
-/// not the twin's or the GPU refuses a launch: `engramOnes` then takes `rowQmv`.
+/// `Dsv41Model.qmv_twin` built and compiled against every Engram layer's wkv (`dec_engram`) and, under `dec_batch`,
+/// the first mxfp8 index wq_b. Left null where a layer's weight is not the twin's or the GPU refuses a launch:
+/// `engramOnes` then takes `rowQmv`, and each state projects its own index queries.
 fn warmQmvTwin(m: *Dsv41Model) !void {
-    if (m.engrams.len == 0) return;
+    const engrams = m.dec_engram and m.engrams.len > 0;
+    var index: ?*const Lin = null;
+    if (m.dec_batch != null) for (m.layers[0..m.n_layers]) |*ly| if (ly.idx) |*iw| if (mxfp8Lin(&iw.wq_b)) {
+        index = &iw.wq_b;
+        break;
+    };
+    if (!engrams and index == null) return;
     var t = try qtwin.Twin.build();
     const had = mlx.errorPending();
-    for (m.engrams) |*e| {
+    if (engrams) for (m.engrams) |*e| {
         if (mxfp8Lin(&e.wkv) and (t.warm(m.s, e.wkv.w, e.wkv.s) catch false)) continue;
         mlx.dropLatchedErrorUnless(had);
         t.deinit();
         log.info("deepseek_v41: decode Engram: the mxfp8 twin does not take this pack's wkv on this GPU; the rows run on MLX's one-row kernel\n", .{});
         return;
-    }
+    };
+    if (index) |l| if (!(t.warm(m.s, l.w, l.s) catch false)) {
+        mlx.dropLatchedErrorUnless(had);
+        t.deinit();
+        log.info("deepseek_v41: decode batch: the mxfp8 twin does not take this pack's index wq_b on this GPU; each state projects its own index queries\n", .{});
+        return;
+    };
     m.qmv_twin = t;
 }
 /// Whether `l` is an mxfp8 weight as MLX packs it: 8-bit codes, an e8m0 scale per 32 columns, no biases.
@@ -3799,12 +3826,39 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
 /// The compressed rows the rows at [p0, p0 + L) attend and the indexer's picks among them (none at ratio 0): the
 /// compressor and the indexer run first.
 fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0: usize, sh: *Shared) ![2]A {
+    return compressedRows(sc, m, st, li, .{ .x = x, .qr = qr, .lo = 0, .hi = dim(if (x.ctx != null) x else qr, 0) }, p0, sh);
+}
+
+/// A state's rows [lo, hi) of a batch's normed input `x` and query latents `qr` (each sliced only where a stage reads
+/// it), and what `StateProj` projected for them over the batch.
+const StateRows = struct {
+    x: A,
+    qr: A,
+    lo: usize,
+    hi: usize,
+    proj: StateProj = .{},
+
+    fn rows(r: *const StateRows, sc: *Scope, a: A) !A {
+        return if (r.lo == 0 and r.hi == dim(a, 0)) a else sc.slice(a, 0, r.lo, r.hi);
+    }
+};
+
+/// `compressed` over a state's rows of a batch: its compressor's projection, index queries and head weights taken from
+/// `r.proj` where the batch projected them (`batchProj`), else its own.
+fn compressedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, r: StateRows, p0: usize, sh: *Shared) ![2]A {
     const ly = &m.layers[li];
     if (ly.ratio == 0) return .{ none, none };
-    const clen = (p0 + dim(if (x.ctx != null) x else qr, 0)) / ly.ratio;
-    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
+    const clen = (p0 + r.hi - r.lo) / ly.ratio;
+    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) {
+        const proj = if (r.proj.comp.ctx != null) r.proj.comp else try compressorProjection(sc, m, li, cw, try r.rows(sc, r.x));
+        try compressFrom(sc, m, st, li, cw, proj, p0);
+    };
     if (ly.idx) |*iw| if (!sh.topk_ready) {
-        sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
+        sh.topk = if (clen == 0) none else blk: {
+            const q = if (r.proj.iq.ctx != null) r.proj.iq else try indexHeads(sc, m, iw, try r.rows(sc, r.qr), p0);
+            const w = if (r.proj.iw.ctx != null) r.proj.iw else if (sh.idx_weights.ctx != null) sh.idx_weights else try rowLinear(sc, &iw.weights_proj, try r.rows(sc, r.x));
+            break :blk try indexerQ(sc, m, st, li, w, q, p0, sh);
+        };
     };
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
     return .{ try compRows(sc, m, st, li, clen), sh.topk };
@@ -4681,11 +4735,20 @@ pub fn regroupRows(sc: *Scope, parts: []const A, words: bool) !A {
 /// `x` [L, K] f32 through the dense linear `l` in f32: decode rows read `l`
 /// as stored (`DENSE_F32X_SOURCE`); wider inputs widen it (MLX promotes).
 pub fn denseF32x(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
-    if (l.ext != null) return l.apply(sc, x);
+    if (dim(x, 0) > region_rows or !denseF32xServes(sc, l, x)) return l.apply(sc, x);
+    return denseF32xRows(sc, m, l, x);
+}
+
+/// Whether `denseF32x`'s kernel takes `l` over x's rows, at any row count.
+fn denseF32xServes(sc: *const Scope, l: *const Lin, x: A) bool {
+    return l.ext == null and l.s.ctx == null and mlx.mlx_array_dtype(l.w) != .float32 and dim(x, 1) % 128 == 0 and dim(l.w, 0) % dense_f32x_rps == 0 and mlx.streamIsGpu(sc.s);
+}
+
+/// `denseF32x`'s kernel over every row of x (`denseF32xServes`): a simdgroup a (row, `dense_f32x_rps` outputs), so a
+/// row's words do not depend on the rows beside it.
+fn denseF32xRows(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
     const L = dim(x, 0);
     const N = dim(l.w, 0);
-    const K = dim(x, 1);
-    if (L > region_rows or l.s.ctx != null or mlx.mlx_array_dtype(l.w) == .float32 or K % 128 != 0 or N % dense_f32x_rps != 0 or !mlx.streamIsGpu(sc.s)) return l.apply(sc, x);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(N) }, 2, .float32));
@@ -11125,6 +11188,101 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     if (sp.whole.len == 2) for (sp.whole, o) |*w, y| hold(w, y);
 }
 
+/// A state's rows of `BatchProj`; none where the state projects its own.
+const StateProj = struct { comp: A = none, iq: A = none, iw: A = none };
+
+/// A layer's compressor projection, index queries (roped, round-tripped) and index head weights over every state of a
+/// batch at once, each row the words of the call its state made alone (`batchProj`). A state of several rows (a
+/// verify's) takes `comp` / `iq` only where `rows_comp` / `rows_iq` say its own call's words are the batch's.
+const BatchProj = struct {
+    comp: A = none,
+    rows_comp: bool = false,
+    iq: A = none,
+    rows_iq: bool = false,
+    iw: A = none,
+
+    fn of(p: *const BatchProj, sc: *Scope, lo: usize, hi: usize) !StateProj {
+        const one = hi - lo == 1;
+        const take = struct {
+            fn f(s: *Scope, a: A, ok: bool, l: usize, h: usize) !A {
+                return if (a.ctx == null or !ok) none else if (l == 0 and h == dim(a, 0)) a else s.slice(a, 0, l, h);
+            }
+        }.f;
+        return .{
+            .comp = try take(sc, p.comp, one or p.rows_comp, lo, hi),
+            .iq = try take(sc, p.iq, one or p.rows_iq, lo, hi),
+            .iw = try take(sc, p.iw, hi - lo <= dec_twin_rows, lo, hi),
+        };
+    }
+};
+
+/// `batchedHeads`' `BatchProj` for layer `li` over the batch's normed input `h` and query latents `qr`, rows at `pos`:
+/// the pooled compressor's kv and gate on `denseF32x`'s kernel (a row's words its own whatever its state's rows), and
+/// the one-row twins (`oneRowWords`, `gemvRows`) where MLX gives a lone row those words. A verify state's rows take a
+/// one-row twin only under `Dsv41Model.dec_proj_verify`: MLX's call over its few rows rounds them apart.
+fn batchProj(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, sp: *const Spans, li: usize, h: A, qr: A, pos: A) !BatchProj {
+    const ly = &m.layers[li];
+    const n = sp.xs.len;
+    if (!m.dec_proj or n < 2 or ly.ratio == 0 or (ly.comp == null and ly.idx == null)) return .{};
+    var ones: usize = 0;
+    for (0..n) |k| {
+        const lo, const hi = sp.bounds(k);
+        ones += @intFromBool(hi - lo == 1);
+    }
+    const all = m.dec_proj_verify;
+    const twins = ones >= 2 or all;
+    var p: BatchProj = .{};
+    if (ly.comp) |*cw| if (ly.ratio > 1) {
+        if (cw.wgate == null and denseF32xServes(sc, &cw.wkv, h)) {
+            p.comp = try denseF32xRows(sc, m, &cw.wkv, try sc.astype(h, .float32));
+            p.rows_comp = true;
+        }
+    } else if (twins) if (try oneRowWords(sc, m, &cw.wkv, h)) |y| {
+        p.comp = y;
+        p.rows_comp = all;
+    };
+    if (ly.idx) |*iw| {
+        p.iw = (try gemvRows(sc, &iw.weights_proj, h)) orelse none;
+        if (twins) if (try qmvRows(sc, m, &iw.wq_b, qr)) |y| {
+            const c = &m.cfg;
+            const q = try sc.reshape(y, &.{ ci(sp.L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) });
+            p.iq = try ropeQatOn(sc, m, b.rope, q, m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32);
+            p.rows_iq = all;
+        };
+    }
+    if (!m.dec_proj_said and (p.comp.ctx != null or p.iq.ctx != null or p.iw.ctx != null)) {
+        m.dec_proj_said = true;
+        log.info("deepseek_v41: decode batch: layer {d}'s compressor rows {s}, index queries {s} and head weights {s} ran over {d} states at once ({d} rows)\n", .{ li, onOff(p.comp), onOff(p.iq), onOff(p.iw), n, sp.L });
+    }
+    return p;
+}
+
+fn onOff(a: A) []const u8 {
+    return if (a.ctx != null) "batched" else "per state";
+}
+
+/// `l` over rows `x` with each row the words MLX's matmul gives it alone: a plain half-type weight on the gemv twin, an
+/// mxfp8 one on `qmvRows`; null where neither serves.
+fn oneRowWords(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
+    if (l.ext != null) return null;
+    if (l.s.ctx == null) return gemvRows(sc, l, x);
+    return qmvRows(sc, m, l, x);
+}
+
+/// A plain half-type linear over 2..`dec_rows` rows on the gemv twin, in near-equal calls of at most its 16 rows, each
+/// row MLX's one-row words; null where the twin declines.
+fn gemvRows(sc: *Scope, l: *const Lin, x: A) !?A {
+    const R = dim(x, 0);
+    if (l.ext != null or l.s.ctx != null or R < 2 or R > dec_rows) return null;
+    const n = (R + gtwin.max_rows - 1) / gtwin.max_rows;
+    var ys: [dec_rows / gtwin.max_rows]A = undefined;
+    for (ys[0..n], 0..) |*y, k| {
+        const part = if (n == 1) x else try sc.slice(x, 0, k * R / n, (k + 1) * R / n);
+        y.* = try sc.keep((try gtwin.linear(sc.s, part, l.w)) orelse return null);
+    }
+    return try sc.concat(ys[0..n], 0);
+}
+
 /// `batchedLayer`'s heads under `Dsv41Model.dec_batch`, `[R, H, hd]` inverse-roped: the batch's query heads and window
 /// rows `q` (`qkvRows`) roped in one launch each at every row's own position, then each state's window write,
 /// compressor and indexer, then the states' attention at once (`attnUsers`). Where that declines each state takes
@@ -11141,6 +11299,7 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
     const fwd = ropeFor(m, li).fwd;
     const q_all = try ropeRows(sc, m, b, q[0], fwd, pos);
     const kv_all = try kvRows(sc, m, b, ly, fwd, q[1], pos);
+    const proj = try batchProj(sc, m, b, sp, li, h, q[2], pos);
     var users: [region_rows]dkern.attn.User = undefined;
     for (states, users[0..N], 0..) |st, *u, k| {
         var ssc = Scope.init(gpa, m.s);
@@ -11149,7 +11308,7 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
         var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
         const ls = &st.layers[li];
         try ls.win.write(try ssc.slice(kv_all, 0, lo, hi), st.n, ssc.s);
-        const comp_rows, _ = try compressed(&ssc, m, st, li, try ssc.slice(h, 0, lo, hi), try ssc.slice(q[2], 0, lo, hi), st.n, &sh);
+        const comp_rows, _ = try compressedRows(&ssc, m, st, li, .{ .x = h, .qr = q[2], .lo = lo, .hi = hi, .proj = try proj.of(&ssc, lo, hi) }, st.n, &sh);
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
         // The picks are the span's held ones from here: the state's scope ends with this pass.
@@ -18430,5 +18589,105 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
             std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
             std.debug.print("[dec-engram] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ N, R, name, t[reps / 2], t[0], t[reps - 1], reps });
         };
+    }
+}
+
+test "dsv41 dec proj: 1, 2, 7 and 16 states take the batch's compressor projection, index queries and head weights with each state's own words, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Layer 0 pools pairs (kv and gate) and indexes them; layer 1 compresses at ratio 1, indexes and makes blocks.
+    const fx = try fixture.Fixture.initCedRankOf(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    var b = try DecBatch.build();
+    defer b.deinit();
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    try testing.expect(try twin.warm(m.s, m.layers[0].idx.?.wq_b.w, m.layers[0].idx.?.wq_b.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    defer m.dec_proj_verify = false;
+    const one: [region_rows]usize = @splat(1);
+    var mixed: [region_rows]usize = undefined;
+    for (&mixed, 0..) |*w, k| w.* = 1 + k % 4;
+    // Positions: the first rows, both sides of a pooling pair and of the 512 picks at either ratio, and far on.
+    const starts = [region_rows]usize{ 0, 1, 2, 127, 1023, 1024, 1025, 511, 512, 2047, 2048, 3, 16383, 16384, 70001, 9 };
+    const batches = [_][]const usize{ one[0..1], one[0..2], one[0..7], one[0..16], &.{ 1, 3, 1, 2, 1, 4, 1 }, &mixed };
+    for (batches) |widths| {
+        const N = widths.len;
+        var offs: [region_rows + 1]usize = undefined;
+        offs[0] = 0;
+        for (widths, 0..) |w, k| offs[k + 1] = offs[k] + w;
+        const R = offs[N];
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const h = try sc.keep(try fx.normal(&.{ ci(R), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const qr = try sc.keep(try fx.normal(&.{ ci(R), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+        var pos_v: [dec_rows]i32 = undefined;
+        for (0..N) |k| for (offs[k]..offs[k + 1], 0..) |r, j| {
+            pos_v[r] = @intCast(starts[k] + j);
+        };
+        const pos = try sc.ints(pos_v[0..R], &.{ci(R)});
+        var held: [4 * region_rows]A = @splat(none);
+        var sp = spansOf(held[0 .. 4 * N], N, 0, 1, R, 0);
+        sp.offs = offs[0 .. N + 1];
+        for (0..2) |li| for ([_]bool{ false, true }) |rows| {
+            m.dec_proj_verify = rows;
+            const ly = &m.layers[li];
+            const p = try batchProj(&sc, m, &b, &sp, li, h, qr, pos);
+            if (N == 1) {
+                try testing.expect(p.comp.ctx == null and p.iq.ctx == null and p.iw.ctx == null);
+                continue;
+            }
+            var ones: usize = 0;
+            for (widths) |w| ones += @intFromBool(w == 1);
+            const twins = rows or ones >= 2;
+            try testing.expect(p.iw.ctx != null and (p.iq.ctx != null) == twins and (p.comp.ctx != null) == (ly.ratio > 1 or twins));
+            for (0..N) |k| {
+                const lo, const hi = sp.bounds(k);
+                const st = try p.of(&sc, lo, hi);
+                const xk = try sc.slice(h, 0, lo, hi);
+                const iw = &ly.idx.?;
+                // The head weights and a pooling compressor's rows are every state's own call's.
+                try testing.expect(try fixture.sameWords(try rowLinear(&sc, &iw.weights_proj, xk), st.iw));
+                const own = try compressorProjection(&sc, m, li, &ly.comp.?, xk);
+                if (ly.ratio > 1 or (twins and (hi - lo == 1 or rows))) {
+                    // A verify state on the twins: each row the words of that row's own one-row call.
+                    for (lo..hi) |r| {
+                        const at = r - lo;
+                        const want_c = if (ly.ratio > 1) try sc.slice(own, 0, at, at + 1) else try compressorProjection(&sc, m, li, &ly.comp.?, try sc.slice(h, 0, r, r + 1));
+                        try testing.expect(try fixture.sameWords(want_c, try sc.slice(st.comp, 0, at, at + 1)));
+                    }
+                } else try testing.expect(st.comp.ctx == null);
+                if (twins and (hi - lo == 1 or rows)) {
+                    for (lo..hi) |r| {
+                        const at = r - lo;
+                        const want_q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, r, r + 1), starts[k] + at);
+                        try testing.expect(try fixture.sameWords(want_q, try sc.slice(st.iq, 0, at, at + 1)));
+                    }
+                } else try testing.expect(st.iq.ctx == null);
+            }
+        };
+    }
+    // Planted control: one state's rows roped one position on. That state's index queries alone must differ.
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    m.dec_proj_verify = false;
+    const N = 7;
+    const h = try sc.keep(try fx.normal(&.{ N, ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ N, ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    var offs: [N + 1]usize = undefined;
+    var pos_v: [N]i32 = undefined;
+    for (&offs, 0..) |*o, k| o.* = k;
+    for (&pos_v, 0..) |*v, k| v.* = @intCast(starts[k] + @intFromBool(k == 4));
+    var held: [4 * N]A = @splat(none);
+    var sp = spansOf(&held, N, 0, 1, N, 0);
+    sp.offs = &offs;
+    const p = try batchProj(&sc, m, &b, &sp, 1, h, qr, try sc.ints(&pos_v, &.{N}));
+    for (0..N) |k| {
+        const want_q = try indexHeads(&sc, m, &m.layers[1].idx.?, try sc.slice(qr, 0, k, k + 1), starts[k]);
+        try testing.expectEqual(k != 4, try fixture.sameWords(want_q, try sc.slice(p.iq, 0, k, k + 1)));
     }
 }

@@ -4928,7 +4928,7 @@ pub fn register(set: *kc.Set) !void {
         .depth = depthK,
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 4, .step = 4, .min = 4 }, .{ .size = 128, .step = 128, .min = 128 } },
-        .served = &.{ .{ .rows = 1, .n = 2 * IHD, .k = DIM }, .{ .rows = REGION, .n = 2 * IHD, .k = DIM } },
+        .served = &.{ .{ .rows = 1, .n = 2 * IHD, .k = DIM }, .{ .rows = REGION, .n = 2 * IHD, .k = DIM }, .{ .rows = v41.dec_rows, .n = 2 * IHD, .k = DIM } },
     });
     try kit.add(set, Route, &route_l, .{}, .{
         .name = "dsv41 route (sqrt-softplus top-6)",
@@ -5392,6 +5392,16 @@ fn registerBatch(set: *kc.Set) !void {
         .nan = quant_nan,
         .served = &.{ .{ .rows = 2, .n = 8, .k = HD }, .{ .rows = v41.dec_rows, .n = 8, .k = HD } },
     });
+    try kit.add(set, RopeTail, &rope_rows_l, .{ .qk = .fp4, .ot = .float32, .off = 3001, .rows = true }, .{
+        .name = "dsv41 rope_rows indexer q (a position a row, fp4 / 32 / ue8m0, f32 out)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .f32,
+        .replaces = "rope_tail on each state's index queries alone at their positions",
+        .nan = quant_nan,
+        .known = nan_code,
+        .served = &.{ .{ .rows = 2, .n = IH, .k = IHD }, .{ .rows = v41.dec_rows, .n = IH, .k = IHD } },
+    });
     try kit.add(set, KvRow, &kv_rows_l, .{ .rows = true }, .{
         .name = "dsv41 kv_rows (a position a row)",
         .accum = .f32,
@@ -5412,8 +5422,8 @@ fn registerBatch(set: *kc.Set) !void {
         .nan = .{ .stated = "classes as float64 gives them; outputs within the intervals of the online softmax's roundings" },
         .served = &.{ .{ .rows = 2, .n = HEADS, .k = 512 }, .{ .rows = v41.dec_rows, .n = HEADS, .k = 512 } },
     });
-    // The twin's kernels at the rows each serves (`qmv_twin.served`), on Engram's wkv by its class: whole output
-    // tiles, six 256-column steps.
+    // The twin's kernels at the rows each serves (`qmv_twin.served`), on Engram's wkv by its class (whole output
+    // tiles, six 256-column steps) and the index wq_b's (five).
     inline for (qtwin.served_variants, 0..) |v, vi| {
         const l = comptime qtwinLaunch(v);
         const rows = comptime qtwinRows(vi);
@@ -5424,7 +5434,7 @@ fn registerBatch(set: *kc.Set) !void {
             .out = .bf16,
             .replaces = "MLX's quantized matmul of each row alone",
             .tiles = .{ .{ .size = v.nr }, .{ .size = 2 * v.rps, .step = 2 * v.rps, .min = 2 * v.rps }, .{ .size = 512, .step = 256, .min = 256 } },
-            .served = &.{ .{ .rows = rows[0], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1536 } },
+            .served = &.{ .{ .rows = rows[0], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1536 }, .{ .rows = rows[1], .n = 1024, .k = 1280 } },
         });
     }
     // The rows twin at the deal it serves (`rtwin.Tune`'s defaults), past 16 rows; widths of the release's class kept
@@ -5495,11 +5505,19 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "the draft's argmax and confidence matmul",
         .served = &.{ .{ .rows = 6, .n = DIM, .k = 256 }, .{ .rows = 16, .n = DIM, .k = 256 } },
     });
-    // The twin's served launches (`gemv_twin.choices`) on the indexer's weights_proj (32 x 5120) and wk (128 x 512);
+    // The twin's served launches (`gemv_twin.choices`) on the indexer's weights_proj (32 x 5120) and wk (128 x 512),
+    // a batch's ratio-1 compressor wkv (512 x 5120, `gemv_twin.served`'s default: up to 8 rows a threadgroup);
     // Engram's wkv (25600 x 6144) by its plan's class at 4096 x 1024 (the same MLX tiling: bm 8, bn 1).
     const twins = .{
         .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } }, 1024 },
-        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{.{ .rows = 6, .n = 32, .k = 5120 }}, 1024 },
+        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{ .{ .rows = 6, .n = 32, .k = 5120 }, .{ .rows = 16, .n = 32, .k = 5120 } }, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 2, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 2, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 3, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 3, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 4, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 4, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 5, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 5, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 6, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 7, .tm = 4, .bm = 4 }, &[_]Shape{.{ .rows = 7, .n = 512, .k = 5120 }}, 1024 },
+        .{ 512, 5120, gtwin.Variant{ .nr = 8, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 8, .n = 512, .k = 5120 }, .{ .rows = 16, .n = 512, .k = 5120 } }, 1024 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 2, .n = 128, .k = 512 }, .{ .rows = 5, .n = 128, .k = 512 } }, 928 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }}, 1024 },
         .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }}, 1024 },

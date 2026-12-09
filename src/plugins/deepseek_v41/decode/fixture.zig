@@ -1511,7 +1511,10 @@ const BatchStates = struct {
     got: [16]*dsv41.State = undefined,
 
     fn init(p: *BatchStates, m: *dsv41.Dsv41Model, gpa: std.mem.Allocator) !void {
-        const lens = [16]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 };
+        return p.initLens(m, gpa, .{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 });
+    }
+
+    fn initLens(p: *BatchStates, m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, lens: [16]usize) !void {
         for (lens, 0..) |len, k| {
             const prompt = try gpa.alloc(u32, len);
             defer gpa.free(prompt);
@@ -1545,6 +1548,37 @@ const BatchStates = struct {
         m.dec_batch = batch;
         defer m.dec_batch = null;
         return .{ want, try dsv41.extendBatched(m, gpa, p.got[0..n], gens[0..n], got_chunks, verify) };
+    }
+
+    /// `step` with both arms on `batch`: `want` each state's own compressor and index projections, `got` the batch's
+    /// (`Dsv41Model.dec_proj`).
+    fn stepProj(p: *BatchStates, m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, chunks: []const []const u32, verify: bool) ![2]A {
+        const gens: [16]u64 = @splat(0);
+        const n = chunks.len;
+        m.dec_batch = batch;
+        defer m.dec_batch = null;
+        defer m.dec_proj = true;
+        m.dec_proj = false;
+        const want = try dsv41.extendBatched(m, gpa, p.want[0..n], gens[0..n], chunks, verify);
+        errdefer _ = mlx.mlx_array_free(want);
+        m.dec_proj = true;
+        return .{ want, try dsv41.extendBatched(m, gpa, p.got[0..n], gens[0..n], chunks, verify) };
+    }
+
+    /// Whether every state's rows the next step reads (window, compressed rows, index keys, open group) are the same on
+    /// both arms.
+    fn sameStates(p: *BatchStates, m: *dsv41.Dsv41Model, gpa: std.mem.Allocator) !bool {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        for (p.want[0..p.made], p.got[0..p.made]) |x, y| for (0..m.n_layers) |li| {
+            const a = try dsv41.stateRowsForTest(&sc, m, x, li);
+            const b = try dsv41.stateRowsForTest(&sc, m, y, li);
+            for (a, b) |u, v| {
+                if ((u.ctx == null) != (v.ctx == null)) return false;
+                if (u.ctx != null and !try sameWords(u, v)) return false;
+            }
+        };
+        return true;
     }
 
     /// Each arm's verify kept to its first `keep[k]` rows a state.
@@ -1662,6 +1696,68 @@ test "dsv41 dec batch: 16 states verifying 2, 3, 4 and 1 to 4 rows each (up to 6
     const out = try p.step(m, gpa, broken, &chunks, &chunks, true);
     defer freeBoth(out);
     try std.testing.expect(!(try sameWords(out[0], out[1])));
+}
+
+test "dsv41 dec proj: 1, 2, 7 and 16 states, plain and verifying, decode the logits and state of a projection a state with the batch's, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.initCedRankOf(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    var batch = try dsv41.DecBatch.build();
+    defer batch.deinit();
+    defer m.dec_batch = null;
+    var twin = try @import("qmv_twin.zig").Twin.build();
+    defer twin.deinit();
+    const wq_b = &m.layers[0].idx.?.wq_b;
+    try std.testing.expect(try twin.warm(m.s, wq_b.w, wq_b.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    var p: BatchStates = .{};
+    defer p.deinit();
+    // Around a pooling pair, the 512 picks at ratio 2 (1024 / 1026 rows) and at ratio 1, and a candidate block's end.
+    try p.initLens(m, gpa, .{ 1, 2, 3, 16, 17, 129, 130, 511, 1023, 1024, 1025, 1026, 1100, 40, 600, 5 });
+    m.dec_proj_said = false;
+    for ([_]usize{ 16, 7, 2, 1, 16 }, 0..) |n, s| {
+        var ids: [16][1]u32 = undefined;
+        var chunks: [16][]const u32 = undefined;
+        for (ids[0..n], chunks[0..n], 0..) |*id, *ch, k| {
+            id[0] = @intCast((s * 37 + k * 13 + 1) % 1000);
+            ch.* = id;
+        }
+        const out = try p.stepProj(m, gpa, batch, chunks[0..n], false);
+        defer freeBoth(out);
+        try std.testing.expect(try sameWords(out[0], out[1]));
+    }
+    // The batch's projections ran (the engagement line's flag).
+    try std.testing.expect(m.dec_proj_said);
+    // Verify rounds of one-row and wider states, part of each kept, then a plain step over every state.
+    var blocks: [16][4]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    var keep: [16]usize = undefined;
+    for ([_]usize{ 7, 16 }, 0..) |n, s| {
+        for (blocks[0..n], chunks[0..n], keep[0..n], 0..) |*b, *ch, *kp, k| {
+            const w = if (n == 7) ([7]usize{ 1, 3, 1, 2, 1, 4, 1 })[k] else 1 + k % 4;
+            for (b[0..w], 0..) |*t, j| t.* = @intCast((s * 131 + k * 17 + j * 7 + 3) % 1000);
+            ch.* = b[0..w];
+            kp.* = (w + 1) / 2;
+        }
+        const out = try p.stepProj(m, gpa, batch, chunks[0..n], true);
+        defer freeBoth(out);
+        try std.testing.expect(try sameWords(out[0], out[1]));
+        try p.finish(m, gpa, keep[0..n]);
+    }
+    var ids: [16][1]u32 = undefined;
+    var ones: [16][]const u32 = undefined;
+    for (&ids, &ones, 0..) |*id, *ch, k| {
+        id[0] = @intCast((k * 29 + 5) % 1000);
+        ch.* = id;
+    }
+    const out = try p.stepProj(m, gpa, batch, &ones, false);
+    defer freeBoth(out);
+    try std.testing.expect(try sameWords(out[0], out[1]));
+    try std.testing.expect(try p.sameStates(m, gpa));
 }
 
 test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no further from an f32 model than one model's chain" {
