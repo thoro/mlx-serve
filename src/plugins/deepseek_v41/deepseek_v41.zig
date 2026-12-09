@@ -4751,7 +4751,7 @@ fn denseF32xServes(sc: *const Scope, l: *const Lin, x: A) bool {
 
 /// `denseF32x`'s kernel over every row of x (`denseF32xServes`): a simdgroup a (row, `dense_f32x_rps` outputs), so a
 /// row's words do not depend on the rows beside it.
-fn denseF32xRows(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
+pub fn denseF32xRows(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
     const L = dim(x, 0);
     const N = dim(l.w, 0);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();

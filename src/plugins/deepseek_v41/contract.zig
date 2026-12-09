@@ -222,7 +222,8 @@ const DenseF32x = struct {
     const RPS = 4;
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > REGION or s.k == 0 or s.k % 128 != 0 or s.n == 0 or s.n % RPS != 0) return null;
+        // A decode call's rows, and a batch's compressor projection over all its rows (`denseF32xRows`).
+        if (s.rows == 0 or s.rows > v41.dec_rows or s.k == 0 or s.k % 128 != 0 or s.n == 0 or s.n % RPS != 0) return null;
         var g = metal.Geometry{ .grid = .{ 32, ci(s.n / RPS), ci(s.rows) }, .tg = .{ 32, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("RPS", RPS);
@@ -5728,6 +5729,11 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(DenseF32x, a, &dense_l, .{}, .{ .rows = 2, .n = 64, .k = 256 });
         const lin: v41.Lin = .{ .w = r.c.args[1] };
         try Expect.same(r.c, r.bytes, &.{try v41.denseF32x(&sc, m, &lin, r.c.args[0])});
+    }
+    {
+        const r = try ours(DenseF32x, a, &dense_l, .{}, .{ .rows = v41.dec_rows, .n = 64, .k = 256 });
+        const lin: v41.Lin = .{ .w = r.c.args[1] };
+        try Expect.same(r.c, r.bytes, &.{try v41.denseF32xRows(&sc, m, &lin, r.c.args[0])});
     }
     {
         const r = try ours(TopK, a, &topk_l, .{}, .{ .rows = 3, .n = 64, .k = 600 });
