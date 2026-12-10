@@ -96,6 +96,8 @@ pub const Tune = struct {
     us: u8 = 1,
     /// Streams the down pass's routed items are dealt from (with `dmix` 2), as `us` does for gate/up.
     dus: u8 = 1,
+    /// A gate/up pass's outputs are closed (SwiGLU, weight, bf16) by a lane each, side by side, not all by lane 0.
+    pe: bool = false,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -462,7 +464,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SMIX", t.smix }, .{ "FAT", @intFromBool(t.fat) }, .{ "US", t.us } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SMIX", t.smix }, .{ "FAT", @intFromBool(t.fat) }, .{ "US", t.us }, .{ "PE", @intFromBool(t.pe) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -1002,6 +1004,7 @@ const TwinUpK = struct {
         g.int("SMIX", t.smix);
         g.int("FAT", @intFromBool(t.fat));
         g.int("US", t.us);
+        g.int("PE", @intFromBool(t.pe));
         g.dtype("T", adt);
         return g;
     }

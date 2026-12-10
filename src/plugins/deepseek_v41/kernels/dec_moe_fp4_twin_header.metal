@@ -86,13 +86,29 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
 // Output columns n0 .. n0 + CS - 1 of the M routed slots `slots` (slot s = row s / TOPK, pick s % TOPK, weight `wt`)
 // through the expert whose gate row for column n0 is `row`.
 template <int M, int CS, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane) {
+inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, bool pe) {
   uint xr[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) xr[m] = slots[m] / TOPK;
   float acc[M][2 * CS];
   dec_twin_up_routed<M, CS, K, N, T>(w, sc, row, x, xr, lane, acc);
-  if (lane == 0) {
+  if (pe) {
+    // Lane m CS + j closes output (m, j) (`pe`): simd_sum leaves every lane the same sums, so any lane gives the
+    // same words, and the closes run side by side instead of one after another on lane 0.
+    float g = 0.0f, u = 0.0f, ww = 0.0f;
+    uint at = 0;
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int j = 0; j < CS; ++j)
+        if (lane == uint(m * CS + j)) {
+          g = acc[m][2 * j];
+          u = acc[m][2 * j + 1];
+          ww = wt[m];
+          at = (xr[m] * (TOPK + 1) + slots[m] % TOPK) * N + n0 + j;
+        }
+    if (lane < uint(M * CS)) out[at] = dec_up_act<T>(g, u, lim, ww);
+  } else if (lane == 0) {
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -102,12 +118,22 @@ inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc
 
 // Output columns n0 .. n0 + CS - 1 of the shared expert's slot of rows r0 .. r0 + M - 1, a column at a time.
 template <int M, int CS, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane) {
+inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane, bool pe) {
 #pragma unroll
   for (int j = 0; j < CS; ++j) {
     float acc[M][2];
     dec_up_shared<M, K, N, T>(sw, ss, n0 + j, x + size_t(r0) * K, lane, acc);
-    if (lane == 0) {
+    if (pe) {
+      // Lane m closes row r0 + m (`pe`), as the routed passes do.
+      float g = 0.0f, u = 0.0f;
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+        if (lane == uint(m)) {
+          g = acc[m][0];
+          u = acc[m][1];
+        }
+      if (lane < uint(M)) out[((r0 + lane) * (TOPK + 1) + TOPK) * N + n0 + j] = dec_up_act<T>(g, u, lim, 1.0f);
+    } else if (lane == 0) {
 #pragma unroll
       for (int m = 0; m < M; ++m) out[((r0 + m) * (TOPK + 1) + TOPK) * N + n0 + j] = dec_up_act<T>(acc[m][0], acc[m][1], lim, 1.0f);
     }
@@ -116,20 +142,20 @@ inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* 
 
 // The two up passes for a runtime count m (1..M): one instantiation a count, so a pass computes no row it drops.
 template <int M, int CS, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m) {
+inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m, bool pe) {
   if (m == uint(M)) {
-    dec_twin_up_slots<M, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane);
+    dec_twin_up_slots<M, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, pe);
   } else if constexpr (M > 1) {
-    dec_twin_up_slots_m<M - 1, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, m);
+    dec_twin_up_slots_m<M - 1, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, m, pe);
   }
 }
 
 template <int M, int CS, int K, int N, int TOPK, typename T>
-inline void dec_twin_up_shared_m(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane, uint m) {
+inline void dec_twin_up_shared_m(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane, uint m, bool pe) {
   if (m == uint(M)) {
-    dec_twin_up_shared<M, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane);
+    dec_twin_up_shared<M, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane, pe);
   } else if constexpr (M > 1) {
-    dec_twin_up_shared_m<M - 1, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane, m);
+    dec_twin_up_shared_m<M - 1, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane, m, pe);
   }
 }
 
