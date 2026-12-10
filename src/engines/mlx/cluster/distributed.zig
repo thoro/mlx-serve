@@ -694,12 +694,12 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
+    // A worker took every part of the message before that rode the bell (`inlineRecv`), as rank 0 sent each one.
+    if (link.rank != 0 and cluster().inline_at != cluster().inline_len) return error.DistBadMessage;
     if (link.rank != 0) switch (try link.bells[0].wait()) {
         Bell.pipe_byte => return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 },
         Bell.inline_byte => {
-            // The parts of the message before were all taken (`inlineRecv`): a worker takes each one rank 0 sent.
             const c = cluster();
-            if (c.inline_at != c.inline_len) return error.DistBadMessage;
             const r = try link.bells[0].readInline(&c.inline_body);
             c.inline_len = r.len;
             c.inline_at = 0;
