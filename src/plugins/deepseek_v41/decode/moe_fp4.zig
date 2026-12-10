@@ -90,6 +90,9 @@ pub const Tune = struct {
     one: u8 = 0,
     /// Rows a shared pass of the down launch takes (0: `sharedRows`).
     dsrg: u8 = 0,
+    /// A gate/up pass of `pair` slots or more decodes a column's gate and up words before either row's products (0:
+    /// never): the same statements in another order.
+    pair: u8 = 0,
     /// The down launch reads its own plan, an expert's slots in runs of the down's slots a pass, whatever cut the
     /// gate/up launch's plan takes.
     dplan: bool = false,
@@ -148,15 +151,14 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     // `m4` with the twin and the gate's deal from 5 rows (s1: a lone 5-row verify -18 us a layer; from 4 or 3 rows it loses).
     .{ .name = "m4f5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1 } },
-    // `m4f5` with the plan's cut of an expert's slots changed (the same slots, each in one pass). Gate/up: one entry
-    // up to 4 slots and runs of 2 past it (`o4e2`), the same walked 2 slots a pass (`r2o4`: an entry of 3 or 4 slots
-    // is two passes of one item). Down: its own plan in runs of 3 (`d3`), shared passes of 8 rows (`ds8`).
-    .{ .name = "m4f5-o4e2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4 } },
-    .{ .name = "m4f5-r2o4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4 } },
-    .{ .name = "m4f5-d3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true } },
-    .{ .name = "m4f5-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dsrg = 8 } },
+    // `m4f5` with a gate/up pass of 3 slots or more in the paired order (`p3`), and the down launch on its own plan in
+    // runs of 3 with shared passes of 8 rows (`d3-ds8`); the two together are the candidate. `r5p3`: gate/up passes
+    // of up to 5 slots over near-equal entries. `r2o4`: no gate/up pass over 2 slots (one entry up to 4 slots, walked
+    // 2 a pass), the best form without the paired order.
+    .{ .name = "m4f5-p3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .pair = 3 } },
     .{ .name = "m4f5-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-o4e2-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4, .dplan = true, .dsrg = 8 } },
+    .{ .name = "m4f5-p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .pair = 3, .dplan = true, .dsrg = 8 } },
+    .{ .name = "m4f5-r5p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 5, .dmix = 1, .rg = 5, .srg = 4, .even = true, .pair = 3, .dplan = true, .dsrg = 8 } },
     .{ .name = "m4f5-r2o4-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4, .dplan = true, .dsrg = 8 } },
     .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
@@ -467,7 +469,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "PAIR", t.pair } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -677,7 +679,8 @@ fn fillShared(rng: std.Random, words: []f64, exps: []f64, rows: usize, K: usize,
 
 /// The block's gate/up half: `rows` decode rows over `Params.experts` routed mxfp4 experts plus the shared mxfp8 expert.
 const UpK = struct {
-    pub const Params = struct { experts: usize = 8, lim: f64 = 10 };
+    /// `deal`: the twin's deal (`deals`), read by `TwinUpK` alone.
+    pub const Params = struct { experts: usize = 8, lim: f64 = 10, deal: usize = 0 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
@@ -996,7 +999,7 @@ const TwinUpK = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
-        const t = twin_tune;
+        const t = deals[p.deal].t;
         const cs = twinCols(s.n, 1, t.cs);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / cs, t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
@@ -1008,6 +1011,7 @@ const TwinUpK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
+        g.int("PAIR", t.pair);
         g.dtype("T", adt);
         return g;
     }
@@ -1228,6 +1232,18 @@ pub fn register(set: *kc.Set) !void {
     const rows_tile: spec.Tile = .{ .size = twin_tune.rg, .step = 1, .min = 1 };
     try kit.add(set, TwinUpK, &twin_up_l, .{}, .{
         .name = "dsv41 dec moe_fp4 twin up (expert-major, the launch's words a row)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 8,
+        .mids = 1,
+        .out = .bf16,
+        .replaces = "dsv41 dec moe_fp4 up over slices of 16 rows",
+        .tiles = .{ rows_tile, .{}, .{ .size = 1024, .step = 1024, .min = 1024 } },
+        .served = &.{ .{ .rows = 17, .n = 17, .k = 5120 }, .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = twin_rows, .n = 64, .k = 5120 } },
+        .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
+    });
+    try kit.add(set, TwinUpK, &twin_up_l, .{ .deal = dealIndex("m4f5-p3") }, .{
+        .name = "dsv41 dec moe_fp4 twin up (a pass of 3 slots or more decodes a column's two words first)",
         .accum = .f32,
         .depth = depth,
         .ops = 8,
@@ -1581,7 +1597,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m4f5", "m4f5-o4e2", "m4f5-r2o4", "m4f5-d3", "m4f5-ds8", "m4f5-d3-ds8", "m4f5-o4e2-d3-ds8", "m4f5-r2o4-d3-ds8", "m5" };
+const ffn_deals = [_][]const u8{ "default", "m4f5", "m4f5-p3", "m4f5-d3-ds8", "m4f5-p3-d3-ds8", "m4f5-r5p3-d3-ds8", "m4f5-r2o4-d3-ds8", "m5" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1658,7 +1674,7 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m4f5-o4e2").?, dealNamed("m4f5-r2o4-d3-ds8").? }) |t| {
+    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m4f5-p3-d3-ds8").?, dealNamed("m4f5-r2o4-d3-ds8").? }) |t| {
         const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
         defer gpa.free(twin);
         try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
