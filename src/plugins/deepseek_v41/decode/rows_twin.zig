@@ -50,11 +50,16 @@ pub const Tune = struct {
     rb: u32 = 1,
     /// The mxfp8 linears on rows_twin_kept.metal at the deal `keptDeal` picks a call; the affine one keeps `tilesFor`.
     kept: bool = false,
-    /// wo_a on rows_twin_wide_kept.metal at `wide_nv` vectors and `wide_sg` simdgroups a threadgroup (`nv` and `rb`
-    /// then idle); follows `kept` where the model builds its twin.
+    /// wo_a on rows_twin_wide_kept.metal at `wide_sg` simdgroups and `wide_nv` vectors a threadgroup, 0 the vectors
+    /// `wideNvFor` picks a call (`nv` and `rb` then idle).
     wide_kept: bool = false,
-    wide_nv: u32 = 12,
+    wide_nv: u32 = 0,
     wide_sg: u32 = 8,
+
+    /// The kept grouped kernel's vectors a threadgroup for a call of `m` rows.
+    pub fn wideNv(t: Tune, m: usize) u32 {
+        return if (t.wide_nv != 0) t.wide_nv else wideNvFor(m);
+    }
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
     /// The kept kernel summing its K partials last to first: the bit test's control, never served.
@@ -70,11 +75,30 @@ pub const Tune = struct {
 
     /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
     pub fn name(t: Tune, buf: *[32]u8) []const u8 {
-        if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s} wide nv{d} sg{d}", .{ if (t.short) " short" else "", t.wide_nv, t.wide_sg }) catch unreachable;
+        if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s} wide sg{d}", .{ if (t.short) " short" else "", t.wide_sg }) catch unreachable;
         if (t.kept) return std.fmt.bufPrint(buf, "kept{s} nv{d} rb{d}", .{ if (t.short) " short" else "", t.nv, t.rb }) catch unreachable;
         return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}", .{ t.nv, t.rb }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}", .{ t.tiles, t.nv, t.rb })) catch unreachable;
     }
 };
+
+/// The vector counts `wideNvFor` deals, and what a vector slot costs at each (ns, measured on the pair at 40 to 64
+/// rows): the kept grouped kernel's time is its slots (the rows rounded up to whole threadgroups) times this.
+pub const wide_nvs = [_]u32{ 13, 12, 14, 11, 10, 9 };
+const wide_slot_ns = [_]u32{ 2600, 2630, 2620, 2640, 2720, 2700 };
+
+/// The vectors a threadgroup that cost a call of `m` rows least: few slots past its rows, at a cheap count.
+pub fn wideNvFor(m: usize) u32 {
+    var best: u32 = wide_nvs[0];
+    var best_ns: usize = std.math.maxInt(usize);
+    for (wide_nvs, wide_slot_ns) |nv, ns| {
+        const cost = (m + nv - 1) / nv * nv * ns;
+        if (cost < best_ns) {
+            best_ns = cost;
+            best = nv;
+        }
+    }
+    return best;
+}
 
 /// The kept kernel's deal for a call: simdgroups a threadgroup (each runs 8 / sg of the K partials in turn) and 16-row
 /// tiles a threadgroup.
@@ -90,7 +114,7 @@ pub fn keptDeal(m: usize, n: usize, k: usize) Deal {
 }
 
 pub fn valid(t: Tune) bool {
-    if (t.wide_kept and (wideKeptIndex(t.wide_sg) == null or t.wide_nv == 0 or t.wide_nv > 16)) return false;
+    if (t.wide_kept and (wideKeptIndex(t.wide_sg) == null or t.wide_nv > 16)) return false;
     return (t.tiles <= 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2);
 }
 
@@ -242,7 +266,8 @@ pub fn naxGeometry(t: Tune, m: usize, n: usize, k: usize) Geometry {
 /// The kept grouped kernel's geometry for `m` rows, `groups` groups of `n` outputs: `nv` vectors and `2 sg` output
 /// rows a threadgroup.
 pub fn wideKeptGeometry(t: Tune, m: usize, n: usize, groups: usize) Geometry {
-    return .{ .grid = .{ ci(32 * ((m + t.wide_nv - 1) / t.wide_nv)), ci(t.wide_sg * ((n + 2 * t.wide_sg - 1) / (2 * t.wide_sg))), ci(groups) }, .tg = .{ 32, ci(t.wide_sg), 1 } };
+    const nv = t.wideNv(m);
+    return .{ .grid = .{ ci(32 * ((m + nv - 1) / nv)), ci(t.wide_sg * ((n + 2 * t.wide_sg - 1) / (2 * t.wide_sg))), ci(groups) }, .tg = .{ 32, ci(t.wide_sg), 1 } };
 }
 
 /// The kept kernel's geometry at deal `d`: `sg` simdgroups a 32-column tile and `tiles` 16-row tiles.
@@ -379,7 +404,7 @@ pub const Rows = struct {
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
-        if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wide_nv) }});
+        if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wideNv(m)) }});
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
     }
 };
@@ -446,6 +471,23 @@ test "rows twin: the kept kernel's deal holds every row at each release shape, a
     try t.expectEqual(Deal{ .sg = 8, .tiles = 1 }, keptDeal(58, 1792, 5120));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 4 }, keptDeal(58, 5120, 4096));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 3 }, keptDeal(48, 5120, 4096));
+}
+
+test "rows twin: the kept grouped kernel's vectors a call waste few slots, and every count is one it deals" {
+    const t = std.testing;
+    for (1..65) |m| {
+        const nv = wideNvFor(m);
+        try t.expect(std.mem.indexOfScalar(u32, &wide_nvs, nv) != null);
+        // Never more than 6 slots past the rows from 17 rows on (16 vectors a threadgroup waste up to 15).
+        if (m >= 17) try t.expect((m + nv - 1) / nv * nv - m <= 6);
+    }
+    // As measured: a count that divides the rows where one is dealt.
+    try t.expectEqual(@as(u32, 12), wideNvFor(48));
+    try t.expectEqual(@as(u32, 12), wideNvFor(60));
+    try t.expectEqual(@as(u32, 13), wideNvFor(52));
+    try t.expectEqual(@as(u32, 11), wideNvFor(33));
+    try t.expectEqual(@as(u32, 10), wideNvFor(40));
+    for (wide_nvs) |nv| try t.expectEqual(nv, wideNvFor(nv));
 }
 
 /// The arrays a test makes, freed together.
@@ -729,7 +771,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
         for (&q, 0..) |*o, i| o.* = try c.weights(&wb, 500 + 10 * ci_ + i);
         const x = try wb.normal(&.{ 64, ci(c.groups * c.k) }, 1, 600 + ci_);
         try mlx.check(mlx.mlx_array_eval(x));
-        for ([_]usize{ 17, 32, 40, 48, 52, 58, 64 }) |width| {
+        for ([_]usize{ 17, 32, 40, 48, 52, 58, 61, 64 }) |width| {
             const xw = try wb.rows(x, 0, width);
             try mlx.check(mlx.mlx_array_eval(xw));
             var us: [1 + deals.len]f64 = @splat(std.math.inf(f64));
@@ -748,7 +790,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
             };
             const d = keptDeal(width, c.n, c.k);
             if (c.kind == .grouped) {
-                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wide_nv, deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
+                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
                 continue;
             }
             std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });

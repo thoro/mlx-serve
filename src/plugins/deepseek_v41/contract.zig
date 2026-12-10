@@ -5888,7 +5888,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             const y = (try kept.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
             defer _ = mlx.mlx_array_free(y);
             try Expect.same(r.c, r.bytes, &.{y});
-            const rw = try ours(RowsGroupedKept, a, &rows_wide_kept_l[rtwin.wideKeptIndex(kept.tune.wide_sg).?], .{ .nv = kept.tune.wide_nv, .sg = kept.tune.wide_sg }, .{ .rows = 40, .n = 64, .k = 512 });
+            const rw = try ours(RowsGroupedKept, a, &rows_wide_kept_l[rtwin.wideKeptIndex(kept.tune.wide_sg).?], .{ .nv = kept.tune.wideNv(40), .sg = kept.tune.wide_sg }, .{ .rows = 40, .n = 64, .k = 512 });
             const yw = (try kept.grouped(m.s, rw.c.args[2], rw.c.args[0], rw.c.args[1])).?;
             defer _ = mlx.mlx_array_free(yw);
             try Expect.same(rw.c, rw.bytes, &.{yw});
