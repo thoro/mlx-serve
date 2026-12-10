@@ -21652,6 +21652,11 @@ test "dsv41 verify row groups: a ratio-1 KV source's compressor rows and its ind
         var sp = spansOf(held[0 .. 4 * rows.len], rows.len, 0, 1, R, 0);
         sp.offs = offs[0 .. rows.len + 1];
         for ([_]*const Lin{ &ly.comp.?.wkv, &ly.idx.?.wq_b }) |l| {
+            // Row groups take a quantized linear only.
+            if (l.s.ctx == null or l.ext != null) {
+                std.debug.print("[row-groups] a {s} linear: not grouped\n", .{@tagName(l.qp.mode)});
+                continue;
+            }
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
             const k = 32 * dim(l.w, -1) / l.qp.bits;
