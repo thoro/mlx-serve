@@ -149,16 +149,15 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // `m4` with the twin and the gate's deal from 5 rows (s1: a lone 5-row verify -18 us a layer; from 4 or 3 rows it loses).
     .{ .name = "m4f5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1 } },
     // `m4f5` with the plan's cut of an expert's slots changed (the same slots, each in one pass). Gate/up: one entry
-    // up to 4 slots and runs of 2 past it (`o4e2`), runs of 2 (`s2`), near-equal entries of at most 3 (`e3`). Down:
-    // its own plan in runs of 3 (`d3`), shared passes of 8 rows (`ds8`).
+    // up to 4 slots and runs of 2 past it (`o4e2`), the same walked 2 slots a pass (`r2o4`: an entry of 3 or 4 slots
+    // is two passes of one item). Down: its own plan in runs of 3 (`d3`), shared passes of 8 rows (`ds8`).
     .{ .name = "m4f5-o4e2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4 } },
-    .{ .name = "m4f5-e3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 3, .dmix = 1, .even = true } },
+    .{ .name = "m4f5-r2o4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4 } },
     .{ .name = "m4f5-d3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true } },
     .{ .name = "m4f5-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dsrg = 8 } },
     .{ .name = "m4f5-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-o4e2-d3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4, .dplan = true } },
     .{ .name = "m4f5-o4e2-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-s2-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .dplan = true, .dsrg = 8 } },
+    .{ .name = "m4f5-r2o4-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4, .dplan = true, .dsrg = 8 } },
     .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
     .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
@@ -1582,7 +1581,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m4f5", "m4f5-o4e2", "m4f5-e3", "m4f5-d3", "m4f5-ds8", "m4f5-d3-ds8", "m4f5-o4e2-d3", "m4f5-o4e2-d3-ds8", "m4f5-s2-d3-ds8", "m5" };
+const ffn_deals = [_][]const u8{ "default", "m4f5", "m4f5-o4e2", "m4f5-r2o4", "m4f5-d3", "m4f5-ds8", "m4f5-d3-ds8", "m4f5-o4e2-d3-ds8", "m4f5-r2o4-d3-ds8", "m5" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1659,7 +1658,7 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m4f5-o4e2").?, dealNamed("m4f5-o4e2-d3-ds8").? }) |t| {
+    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m4f5-o4e2").?, dealNamed("m4f5-r2o4-d3-ds8").? }) |t| {
         const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
         defer gpa.free(twin);
         try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
