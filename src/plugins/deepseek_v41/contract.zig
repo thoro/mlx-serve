@@ -5609,7 +5609,7 @@ fn registerBatch(set: *kc.Set) !void {
     // The kept twin at each deal `rtwin.keptDeal` hands out.
     inline for (.{ false, true }) |short| inline for (rtwin.kept_deals, 0..) |d, di| {
         try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles, .pairs = d.pairs }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d}{s}{s} (fp_qmv_nax over 16-row tiles)", .{ d.sg, d.tiles, if (d.pairs) " paired" else "", if (short) " short" else "" }),
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d}{s}{s}{s} (fp_qmv_nax over 16-row tiles)", .{ d.sg, d.tiles, if (d.pairs) " paired" else "", if (d.bare) " bare" else "", if (short) " short" else "" }),
             .nax = true,
             .accum = .f32,
             .depth = depthK,

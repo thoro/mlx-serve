@@ -1,8 +1,9 @@
 // rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with their free axes dealt another way. The
 // header names the deal: DSV41_KEPT_SG simdgroups a threadgroup (8, 2 or 1), each running 8 / SG of the kernel's eight
 // K partials one after the other; DSV41_KEPT_NT 16-row tiles, each with its own destination tensor for a whole
-// partial; DSV41_KEPT_SHORT the short dequant; DSV41_KEPT_PAIRS the threadgroup's two tiles in one 32 x 32 x 16 op,
-// whose operands are the two tiles' operands back to back and whose words are the 16-row op's. An output's words do
+// partial; DSV41_KEPT_SHORT the short dequant; DSV41_KEPT_PAIRS the threadgroup's first two tiles in one 32 x 32 x 16
+// op, whose operands are the two tiles' operands back to back and whose words are the 16-row op's (a third tile, if
+// dealt, keeps its 16-row op); DSV41_KEPT_BARE a one-tile threadgroup's op outside the tile guard. An output's words do
 // not move: each partial takes its K steps in the kernel's order, and the partials are summed first to last
 // (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to first: the bit
 // test's control.
@@ -56,6 +57,9 @@ mpp::tensor_ops::matmul2d<desc2, metal::execution_simdgroup> op2;
 auto a2 = op2.template get_left_input_cooperative_tensor<T, Wtype, float>();
 auto b2 = op2.template get_right_input_cooperative_tensor<T, Wtype, float>();
 auto d2 = op2.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a2)>, metal::remove_addrspace_t<decltype(b2)>, float>();
+#if DSV41_KEPT_NT == 3
+auto c2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+#endif
 #else
 #define DSV41_KEPT_DST(t) auto c##t = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
 DSV41_KEPT_TILES(DSV41_KEPT_DST)
@@ -66,9 +70,17 @@ DSV41_KEPT_TILES(DSV41_KEPT_DST)
 NAXTile<float, 1, TN> Dtile[TILES];
 threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 16 * BN];
 
+// A one-tile threadgroup always has rows: the guard is dead there, and its one op measured faster outside it (two or
+// more ops a step measured faster inside theirs).
+#if DSV41_KEPT_BARE
+#define DSV41_KEPT_LIVE(t)
+#else
+#define DSV41_KEPT_LIVE(t) if (m0 + 16 * t < M)
+#endif
+
 // Tile t's fragment: its rows of x against the K step's weights, into its tensor.
 #define DSV41_KEPT_STEP(t) \
-  if (m0 + 16 * t < M) { \
+  DSV41_KEPT_LIVE(t) { \
     STEEL_PRAGMA_UNROLL \
     for (short r = 0; r < 2; r++) { \
       const int row = m0 + 16 * t + 8 * r + fm; \
@@ -120,6 +132,9 @@ for (int pp = 0; pp < PPG; pp++) {
   for (short i = 0; i < 32; i++) {
     d2[i] = 0.0f;
   }
+#if DSV41_KEPT_NT == 3
+  DSV41_KEPT_CLEAR(2)
+#endif
 #else
   DSV41_KEPT_TILES(DSV41_KEPT_CLEAR)
 #endif
@@ -153,6 +168,9 @@ for (int pp = 0; pp < PPG; pp++) {
           for (short j = 0; j < 4; j++) {
 #if DSV41_KEPT_PAIRS
             b2[8 * n + 4 * r + j] = v[j];
+#if DSV41_KEPT_NT == 3
+            ct_b[8 * n + 4 * r + j] = v[j];
+#endif
 #else
             ct_b[8 * n + 4 * r + j] = v[j];
 #endif
@@ -176,6 +194,9 @@ for (int pp = 0; pp < PPG; pp++) {
         }
         op2.run(a2, b2, d2);
       }
+#if DSV41_KEPT_NT == 3
+      DSV41_KEPT_STEP(2)
+#endif
 #else
       DSV41_KEPT_TILES(DSV41_KEPT_STEP)
 #endif
@@ -192,6 +213,7 @@ for (int pp = 0; pp < PPG; pp++) {
   DSV41_KEPT_TILES(DSV41_KEPT_TAKE)
 }
 #undef DSV41_KEPT_STEP
+#undef DSV41_KEPT_LIVE
 #undef DSV41_KEPT_TAKE
 #undef DSV41_KEPT_CLEAR
 #undef DSV41_KEPT_TILES
@@ -231,3 +253,4 @@ if (SG == 8) {
 #undef DSV41_KEPT_NT
 #undef DSV41_KEPT_SHORT
 #undef DSV41_KEPT_PAIRS
+#undef DSV41_KEPT_BARE

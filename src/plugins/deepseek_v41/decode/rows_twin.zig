@@ -58,6 +58,8 @@ pub const Tune = struct {
 
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
+    /// The kept kernel's deals of `bareDeal`: one-tile threadgroups with their op outside the tile guard.
+    bare: bool = false,
     /// The kept kernel summing its K partials last to first: the bit test's control, never served.
     plant: bool = false,
 
@@ -76,7 +78,7 @@ pub const Tune = struct {
 
     /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
     pub fn name(t: Tune, buf: *[32]u8) []const u8 {
-        if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s} wide sg{d}", .{ if (t.short) " short" else "", t.wide_sg }) catch unreachable;
+        if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s}{s} wide sg{d}", .{ if (t.short) " short" else "", if (t.bare) " bare" else "", t.wide_sg }) catch unreachable;
         if (t.kept) return std.fmt.bufPrint(buf, "kept{s} nv{d} rb{d}", .{ if (t.short) " short" else "", t.nv, t.rb }) catch unreachable;
         return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}", .{ t.nv, t.rb }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}", .{ t.tiles, t.nv, t.rb })) catch unreachable;
     }
@@ -102,8 +104,9 @@ pub fn wideNvFor(m: usize) u32 {
 }
 
 /// The kept kernel's deal for a call: simdgroups a threadgroup (each runs 8 / sg of the K partials in turn), 16-row
-/// tiles a threadgroup, and whether its two tiles run in one 32-row op.
-pub const Deal = struct { sg: u32, tiles: u32, pairs: bool = false };
+/// tiles a threadgroup, whether its first two tiles run in one 32-row op, and whether its one tile's op runs outside
+/// the tile guard.
+pub const Deal = struct { sg: u32, tiles: u32, pairs: bool = false, bare: bool = false };
 
 /// The measured choice on the pair at 17 to 64 rows (the kernel texts under a standalone meter at the release's
 /// shapes): a short K (wq_b) a tile pair on one simdgroup, on two up to 32 rows; few column tiles (q_kv) the 16-row
@@ -116,6 +119,15 @@ pub fn keptDeal(m: usize, n: usize, k: usize) Deal {
     if (m <= 32) return .{ .sg = 8, .tiles = 2, .pairs = true };
     if (m <= 48) return .{ .sg = 8, .tiles = 3 };
     return .{ .sg = 2, .tiles = 2, .pairs = true };
+}
+
+/// `keptDeal` with the bare one-tile deals where the same meter has them ahead: q_kv on eight simdgroups at every
+/// width, a short K (wq_b) on one up to 48 rows, wo_b on two from 33 rows.
+pub fn bareDeal(m: usize, n: usize, k: usize) Deal {
+    if (k <= 2048) return if (m <= 48) .{ .sg = 1, .tiles = 1, .bare = true } else keptDeal(m, n, k);
+    if (n / 32 < 128) return .{ .sg = 8, .tiles = 1, .bare = true };
+    if (m <= 32) return keptDeal(m, n, k);
+    return .{ .sg = 2, .tiles = 1, .bare = true };
 }
 
 pub fn valid(t: Tune) bool {
@@ -131,6 +143,7 @@ pub const tunes = [_]Tune{
     .{ .tiles = 1 },
     .{ .kept = true },
     .{ .kept = true, .short = true, .wide_kept = true },
+    .{ .kept = true, .short = true, .bare = true, .wide_kept = true },
 };
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
@@ -174,23 +187,23 @@ pub fn naxHeader(comptime sg: u32) [:0]const u8 {
 }
 /// The kept kernel's header at deal `d`: its simdgroups and tiles are text, so a lane declares only its tiles' tensors.
 pub fn keptHeader(comptime d: Deal, comptime short: bool) [:0]const u8 {
-    return ggemm.sentinel(naxHeader(d.sg) ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal") ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n#define DSV41_KEPT_SHORT {d}\n#define DSV41_KEPT_PAIRS {d}\n", .{ d.sg, d.tiles, @intFromBool(short), @intFromBool(d.pairs) }));
+    return ggemm.sentinel(naxHeader(d.sg) ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal") ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n#define DSV41_KEPT_SHORT {d}\n#define DSV41_KEPT_PAIRS {d}\n#define DSV41_KEPT_BARE {d}\n", .{ d.sg, d.tiles, @intFromBool(short), @intFromBool(d.pairs), @intFromBool(d.bare) }));
 }
 /// The dequant pairs test's launch: both dequants over every code, scale byte and place.
 pub const pairs_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal"));
 pub const pairs_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_pairs.metal"));
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
-/// The deals `keptDeal` hands out, each its own kernel.
-pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .sg = 2, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 3 } };
+/// The deals `keptDeal` and `bareDeal` hand out, each its own kernel.
+pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .sg = 2, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 1, .tiles = 1, .bare = true }, .{ .sg = 2, .tiles = 1, .bare = true }, .{ .sg = 8, .tiles = 1, .bare = true } };
 /// Each deal's kernel name with today's dequant, then with the short one.
 pub const kept_names = [2][kept_deals.len][*:0]const u8{
-    .{ "dsv41_rows_fp8_kept_sg1_p2", "dsv41_rows_fp8_kept_sg2_p2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_p2", "dsv41_rows_fp8_kept_sg8_t3" },
-    .{ "dsv41_rows_fp8_kept_sg1_p2_short", "dsv41_rows_fp8_kept_sg2_p2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_p2_short", "dsv41_rows_fp8_kept_sg8_t3_short" },
+    .{ "dsv41_rows_fp8_kept_sg1_p2", "dsv41_rows_fp8_kept_sg2_p2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_p2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg1_b1", "dsv41_rows_fp8_kept_sg2_b1", "dsv41_rows_fp8_kept_sg8_b1" },
+    .{ "dsv41_rows_fp8_kept_sg1_p2_short", "dsv41_rows_fp8_kept_sg2_p2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_p2_short", "dsv41_rows_fp8_kept_sg8_t3_short", "dsv41_rows_fp8_kept_sg1_b1_short", "dsv41_rows_fp8_kept_sg2_b1_short", "dsv41_rows_fp8_kept_sg8_b1_short" },
 };
 
 /// `d`'s place in `kept_deals`.
 pub fn keptIndex(d: Deal) ?usize {
-    for (kept_deals, 0..) |k, i| if (k.sg == d.sg and k.tiles == d.tiles and k.pairs == d.pairs) return i;
+    for (kept_deals, 0..) |k, i| if (std.meta.eql(k, d)) return i;
     return null;
 }
 pub const fp8_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_nax.metal") ++ "\n#undef kernel\n");
@@ -369,7 +382,7 @@ pub const Rows = struct {
         if (k % 128 != 0 or n % 32 != 0) return declined("fp8: K is not a multiple of 128 or N of 32");
         if (ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return declined("fp8: w, scales and x do not agree on N and K");
         if (r.tune.kept) {
-            const d = keptDeal(m, n, k);
+            const d = if (r.tune.bare) bareDeal(m, n, k) else keptDeal(m, n, k);
             return try launch(r.kept_k[keptIndex(d).?], s, keptGeometry(d, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "PLANT", @intFromBool(r.tune.plant) }});
         }
         return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n, k), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tilesFor(m, n, k)) }});
@@ -461,8 +474,7 @@ test "rows twin: the release's projections are the kernels' shapes, and a deal's
 
 test "rows twin: the kept kernel's deal holds every row at each release shape, and is a kernel it builds" {
     const t = std.testing;
-    for ([_][2]usize{ .{ 1792, 5120 }, .{ 16384, 1280 }, .{ 5120, 4096 } }) |nk| for (1..65) |m| {
-        const d = keptDeal(m, nk[0], nk[1]);
+    for ([_][2]usize{ .{ 1792, 5120 }, .{ 16384, 1280 }, .{ 5120, 4096 } }) |nk| for (1..65) |m| for ([_]Deal{ keptDeal(m, nk[0], nk[1]), bareDeal(m, nk[0], nk[1]) }) |d| {
         try t.expect(keptIndex(d) != null);
         // The staged partials of every simdgroup past the first fit Metal's 32 KiB of threadgroup memory.
         if (d.sg > 1 and d.sg < 8) try t.expect((8 - 8 / d.sg) * d.tiles * 16 * 32 * 4 <= 32768);
@@ -476,8 +488,12 @@ test "rows twin: the kept kernel's deal holds every row at each release shape, a
     try t.expectEqual(Deal{ .sg = 8, .tiles = 1 }, keptDeal(58, 1792, 5120));
     try t.expectEqual(Deal{ .sg = 2, .tiles = 2, .pairs = true }, keptDeal(58, 5120, 4096));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 3 }, keptDeal(48, 5120, 4096));
-    // A pair is two tiles: the 32-row op takes no other count.
-    for (kept_deals) |d| try t.expect(!d.pairs or d.tiles == 2);
+    try t.expectEqual(Deal{ .sg = 8, .tiles = 1, .bare = true }, bareDeal(40, 1792, 5120));
+    try t.expectEqual(Deal{ .sg = 1, .tiles = 1, .bare = true }, bareDeal(48, 16384, 1280));
+    try t.expectEqual(keptDeal(58, 16384, 1280), bareDeal(58, 16384, 1280));
+    try t.expectEqual(Deal{ .sg = 2, .tiles = 1, .bare = true }, bareDeal(58, 5120, 4096));
+    // A pair is two tiles: the 32-row op takes no other count. A bare op is a one-tile threadgroup's: its guard is dead.
+    for (kept_deals) |d| try t.expect((!d.pairs or d.tiles == 2) and (!d.bare or d.tiles == 1));
 }
 
 test "rows twin: the kept grouped kernel's vectors a call waste few slots, and every count is one it deals" {
@@ -686,7 +702,7 @@ test "dsv41 rows twin: each row of a call of 16 to 64 rows has its 16-row quanti
 test "dsv41 rows twin: the row bar catches a moved row, and MLX's own 32-row call (control)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable()) return error.SkipZigTest;
-    for ([_]Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true } }) |tune| try rowBarControl(tune);
+    for ([_]Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true }, .{ .kept = true, .short = true, .bare = true, .wide_kept = true } }) |tune| try rowBarControl(tune);
 }
 
 fn rowBarControl(tune: Tune) !void {
@@ -714,9 +730,13 @@ fn rowBarControl(tune: Tune) !void {
 test "dsv41 rows twin kept: partials summed last to first give other words where the order shows (planted control)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable()) return error.SkipZigTest;
-    var kept = try Rows.build(.{ .kept = true });
+    for ([_]bool{ false, true }) |bare| try plantedControl(bare);
+}
+
+fn plantedControl(bare: bool) !void {
+    var kept = try Rows.build(.{ .kept = true, .bare = bare });
     defer kept.deinit();
-    var planted = try Rows.build(.{ .kept = true, .plant = true });
+    var planted = try Rows.build(.{ .kept = true, .bare = bare, .plant = true });
     defer planted.deinit();
     var today = try Rows.build(.{});
     defer today.deinit();
@@ -744,7 +764,7 @@ test "dsv41 rows twin kept: partials summed last to first give other words where
             try std.testing.expectEqual(@as(usize, 0), try rowsOff(&b, &blocks, try c.twin(&kept, &b, xw, q), c.n));
             try std.testing.expectEqual(@as(usize, 0), try rowsOff(&b, &blocks, try c.twin(&today, &b, xw, q), c.n));
             const off = try rowsOff(&b, &blocks, try c.twin(&planted, &b, xw, q), c.n);
-            std.debug.print("[rows-kept] control case {d} width={d}: planted order moves {d} of {d} rows\n", .{ ci_, width, off, width });
+            std.debug.print("[rows-kept] control case {d} width={d}{s}: planted order moves {d} of {d} rows\n", .{ ci_, width, if (bare) " bare" else "", off, width });
             try std.testing.expectEqual(width, off);
         }
     }
@@ -762,7 +782,7 @@ fn fedRows(b: *Bag, x: A, last: ?A) !A {
 test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launches at 17 to 64 rows, today's deal and the kept ones (DSV41_DEC_UBENCH)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
-    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }) };
+    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }), try Rows.build(.{ .kept = true, .short = true, .bare = true, .wide_kept = true }) };
     defer for (&deals) |*r| r.deinit();
     const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "wo_a" };
     // A chain long enough (tens of ms) that the GPU leaves its slow state early in it, over `sets` weight sets in
@@ -800,7 +820,8 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
                 std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
                 continue;
             }
-            std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d}{s} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, if (d.pairs) " paired" else "", us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
+            const bd = bareDeal(width, c.n, c.k);
+            std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d}{s} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1}), bare sg{d} t{d}{s} {d:.1} us (saved {d:.1} more)\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, if (d.pairs) " paired" else "", us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3], bd.sg, bd.tiles, if (bd.pairs) " paired" else if (bd.bare) " bare" else "", us[4] - us[0], us[3] - us[4] });
         }
     }
 }
