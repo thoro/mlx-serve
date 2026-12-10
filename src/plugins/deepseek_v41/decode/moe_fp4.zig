@@ -81,8 +81,9 @@ pub const Tune = struct {
     /// of its own count, so the two may differ over one plan. The shared passes keep `sharedRows`.
     drg: u8 = 0,
     span: u8 = 0,
-    /// The order the down pass's simdgroups take its items in: 0 entry by entry, 1 column block by column block
-    /// (every entry in turn), 2 a column block's shared passes before each run of the routed items in entry order.
+    /// The order the down pass's simdgroups take its items in: 0 entry by entry, the shared expert's first; else in
+    /// runs, a column block's shared passes before each run of routed items, column block by column block over every
+    /// entry (1, 4) or entry by entry (2, 3); 3 and 4 spread the shared column-block pairs over every run.
     dmix: u8 = 0,
     /// The order the gate/up pass's simdgroups take its items in: 0 the shared expert's first, 1 a column block's
     /// shared passes before each run of the routed items, so the shared expert's compute spreads over the launch.
@@ -153,6 +154,10 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // and the down's routed items entry by entry with its shared passes spread alike (`m6d2`).
     .{ .name = "m6", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .smix = 1 } },
     .{ .name = "m6d2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 2, .smix = 1 } },
+    // `m6` with shared passes of 8 rows, or the down's shared pairs spread over every run (entry by entry or not).
+    .{ .name = "m6s8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .smix = 1, .srg = 8 } },
+    .{ .name = "m6d3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 3, .smix = 1 } },
+    .{ .name = "m6d4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 4, .smix = 1 } },
     // Their twin parts alone (no gate change: the twin-alone bench times these on the dumped routes).
     .{ .name = "ps-d3m-g8192-su", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .smix = 1 } },
     .{ .name = "ps-d3-g8192-su-d2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 2, .smix = 1 } },

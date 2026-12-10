@@ -10,19 +10,22 @@ const uint V = plan[0];
 const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-// MIX 1 takes the items column block by column block, every entry in turn (0: entry by entry): the same items.
-// MIX 2 takes them in runs of V + SG: a column block's SG shared passes, then the next V routed items entry by entry.
+// The items in runs of V + SG (MIX 1-4): a column block's SG shared passes, then V routed items, column block by
+// column block over every entry (MIX 1, 4) or entry by entry (2, 3); MIX 0 takes every shared item first, then the
+// routed ones entry by entry. The same items in every order.
 const uint EN = V + SG;
+constexpr bool CBM = MIX == 1 || MIX == 4, EVEN = MIX >= 3;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
   const uint b = item / EN, o = item % EN, j = b * V + o - SG;
-  const uint u = MIX == 1 ? o : MIX == 2 ? (o < SG ? o : SG + j / CB) : item / CB;
-  const uint cb = MIX == 1 ? b : MIX == 2 ? (o < SG ? b : j % CB) : item % CB;
+  const uint u = MIX == 0 ? item / CB : (o < SG || CBM) ? o : SG + j / CB;
+  const uint cb = MIX == 0 ? item % CB : (o < SG || CBM) ? b : j % CB;
   const uint d0 = cb * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {
-    // SWIDE: the shared pass's lanes take 2 DC columns each, the first half of its items two column blocks.
-    if (SWIDE != 0 && cb >= CB / 2) continue;
-    const uint ds = 2 * cb * uint(NC * DC);
+    // SWIDE: the shared pass's lanes take 2 DC columns each, so half its items take two column blocks: the first
+    // half (MIX 0-2) or the even ones (MIX 3, 4: spread over every run).
+    if (SWIDE != 0 && (EVEN ? (cb & 1u) != 0 : cb >= CB / 2)) continue;
+    const uint ds = (EVEN ? cb : 2 * cb) * uint(NC * DC);
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
     uint xs[SRG];
     for (uint r0 = u * SRG; r0 < r1; r0 += SRG) {
