@@ -13,8 +13,10 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 /// The gathers' matrix-unit calls: `deep` takes two 16-deep steps of K a call (`MSV_NAX_K32`), the same steps in the
 /// same order, so the same words; `swapped` is a test's planted control, the second step first, and `deep_alt` a
 /// test's other operand order for the weight fragments.
-/// `memfed`: a full 16-row fragment's 32-deep sub-step is one call that reads the activations and the weight tile
-/// from memory itself (`MSV_NAX_MEMFED`, the plain gathers: a prompt's down), the same K steps in the same order.
+/// `memfed` (`MSV_NAX_MEMFED`): the seg gathers' 32-deep sub-steps are one call a 16-row fragment that reads the
+/// weight tile from threadgroup memory itself, and the activations too where their rows are regular (the plain gathers'
+/// full fragments); row-mapped or partial fragments go in as the call's cooperative operand. The same K steps in the
+/// same order.
 /// `memfed_swapped` is its planted control, the destination's halves swapped.
 pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped };
 /// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.

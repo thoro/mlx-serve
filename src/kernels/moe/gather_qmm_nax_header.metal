@@ -445,6 +445,37 @@ METAL_FUNC void mma_mem(
   for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
 #endif
 }
+
+// The same sub-step where the activations are fragments already (rows through a row map, a tile's last rows): they go
+// in as the call's cooperative left operand, and the unit reads only the weight tile itself. The same words.
+template <typename T, typename WT, int BKP>
+METAL_FUNC void mma_half(
+    thread metal::vec<float, 8>& c0,
+    thread metal::vec<float, 8>& c1,
+    const thread metal::vec<T, 8>& a0,
+    const thread metal::vec<T, 8>& a1,
+    const threadgroup WT* b) {
+  using ext_t = metal::dextents<int, 2>;
+  using str_t = metal::array<int, 2>;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  tensor<threadgroup WT, ext_t, metal::tensor_inline> b_t((threadgroup WT*)b, ext_t(32, 32), str_t{1, BKP});
+  auto b0 = b_t.template slice<32, 32>(0, 0);
+  auto a = op.template get_left_input_cooperative_tensor<T, WT, float>();
+  auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b0), float>();
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { a[i] = a0[i]; a[8 + i] = a1[i]; c[i] = c0[i]; c[8 + i] = c1[i]; }
+  op.run(a, b0, c);
+#if MSV_NAX_MEMFED == 2
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c1[i] = c[i]; c0[i] = c[8 + i]; }
+#else
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+#endif
+}
 #endif
 
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
@@ -497,7 +528,9 @@ METAL_FUNC void sub_step(
         Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
-#ifdef MSV_NAX_K32
+#if defined(MSV_NAX_MEMFED)
+          mma_half<T, WT, BKP>(Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1), ws);
+#elif defined(MSV_NAX_K32)
           BaseNAXFrag::mma2(
               Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1),
               Btile.frag_at(nn, 0), Btile.frag_at(nn + 1, 0), Btile.frag_at(nn, 1), Btile.frag_at(nn + 1, 1));

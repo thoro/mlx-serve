@@ -15387,7 +15387,9 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
     var moved: [2]usize = .{ 0, 0 };
     for (ub_gu_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm != .memfed_swapped) try expectBf16Words(act, got);
+        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped) {
+            try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(act, got));
+        } else try expectBf16Words(act, got);
     }
     for (ub_dn_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
