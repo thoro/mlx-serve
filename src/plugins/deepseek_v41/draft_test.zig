@@ -437,12 +437,12 @@ fn roundCutArms(gpa: std.mem.Allocator, plant: bool) !usize {
     return committed;
 }
 
-test "dsv41 round cuts: a tensor rank's group draft and wide verify handed over early, the draft's handles let go under it, keep 16 states' words, and no collective takes rows they committed" {
+test "dsv41 draft cuts: a tensor rank's group draft and wide verify handed over early, the draft's handles let go under it, keep 16 states' words, and no collective takes rows they committed" {
     if (gpuUnavailable()) return error.SkipZigTest;
     try testing.expectEqual(@as(usize, 0), try roundCutArms(testing.allocator, false));
 }
 
-test "dsv41 round cuts: control: an early hand-over that also commits the rows its sum takes is caught" {
+test "dsv41 draft cuts: control: an early hand-over that also commits the rows its sum takes is caught" {
     if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
     try testing.expect(try roundCutArms(testing.allocator, true) > 0);
 }
