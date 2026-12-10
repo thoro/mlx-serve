@@ -1801,8 +1801,19 @@ fn tpPipeWanted(link: *const Link) bool {
     return bellMask(&link.bells, link.size) == allBells(link.size);
 }
 
+fn tpBatchHeader(states: usize, rows: usize, verify: bool, picks: ?dsv41_mod.HeadPicks) Msg {
+    const slots = if (picks) |p| p.slots else [2]u16{ 0, 0 };
+    return .{ OP_DSV41_TP_BATCH, @intCast(states), @intCast(rows), @intFromBool(verify), @intFromBool(picks != null), slots[0], slots[1], 0 };
+}
+
+/// A set of slot bits has one vocabulary mask in the batch payload, in header order.
+fn tpBatchPicks(msg: Msg) !?dsv41_mod.HeadPicks {
+    if (msg[4] == 0) return null;
+    return .{ .slots = .{ std.math.cast(u16, msg[5]) orelse return error.DistBadMessage, std.math.cast(u16, msg[6]) orelse return error.DistBadMessage } };
+}
+
 /// Host: one batched step over the states `gens`, each at its position `p0s[k]` with its ids `chunks[k]`.
-fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void {
+fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41_mod.HeadPicks) anyerror!void {
     const self = try tpPeer();
     var rows: usize = 0;
     for (chunks) |ch| rows += ch.len;
@@ -1813,7 +1824,16 @@ fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u
     const a = mlx.mlx_array_new_data(body.ptr, &[_]c_int{@intCast(body.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     self.exchanges += 1;
-    try self.tpSend(.{ OP_DSV41_TP_BATCH, @intCast(gens.len), @intCast(rows), @intFromBool(verify), 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
+    const msg = tpBatchHeader(gens.len, rows, verify, picks);
+    var parts: [3]mlx.mlx_array = undefined;
+    parts[0] = a;
+    var n: usize = 1;
+    if (picks) |p| for (p.slots, p.masks) |bits, mask| {
+        if (bits == 0) continue;
+        parts[n] = mask;
+        n += 1;
+    };
+    try self.tpSend(msg, parts[0..n], LinkSend{ .link = &self.link });
 }
 
 /// Whether rank 0's DSpark stages load and split across the group: the pack declares them, ships their weights and the
@@ -1909,16 +1929,16 @@ fn tpHeader(ids: []const u32, p0: usize, flags: i32, gen: u64, next_rows: ?usize
 }
 
 /// A tensor step's flags: bit 0 a snapshot at its end, 1 every row's logits, 2 a verify chunk, 3 its image rows follow,
-/// 4 its request has image rows, 5 encoder layers only (`Want.encode`), 6 its decoder tail replays (`cedTail`).
+/// 4 its request has image rows, 5 encoder layers only (`Want.encode`), 6 its decoder tail replays (`cedTail`), 7 greedy IDs per row.
 fn tpStepFlags(snap: bool, want: dsv41_mod.Want, replay: bool, verify: bool, images: bool, vision: bool) i32 {
     return @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(want == .all)) << 1 | @as(i32, @intFromBool(verify)) << 2 |
         @as(i32, @intFromBool(images)) << 3 | @as(i32, @intFromBool(vision)) << 4 | @as(i32, @intFromBool(want == .encode)) << 5 |
-        @as(i32, @intFromBool(replay)) << 6;
+        @as(i32, @intFromBool(replay)) << 6 | @as(i32, @intFromBool(want == .greedy_ids)) << 7;
 }
 
 /// The passes a tensor step's flags ask of a worker (`tpStepFlags`).
 fn tpStepWant(flags: i32) dsv41_mod.Want {
-    return if (flags & 2 != 0) .all else if (flags & 32 != 0) .encode else .last;
+    return if (flags & 128 != 0) .greedy_ids else if (flags & 2 != 0) .all else if (flags & 32 != 0) .encode else .last;
 }
 
 /// The rows rank 0's read-ahead expects after a tensor step (`tpHeader`), null when as many as the step's.
@@ -1980,6 +2000,16 @@ test "tensor load plan: rank 0's sum mode, index split and run width reach the w
     try std.testing.expectError(error.DistBadMessage, got.takeId(unknown));
 }
 
+test "dsv41 head argmax gather batch header carries the result and plain-slot masks" {
+    const stock: Msg = .{ OP_DSV41_TP_BATCH, 16, 48, 1, 0, 0, 0, 0 };
+    try std.testing.expectEqual(stock, tpBatchHeader(16, 48, true, null));
+    try std.testing.expect(try tpBatchPicks(stock) == null);
+    for ([_][2]u16{ .{ 0, 0 }, .{ 0x8001, 0 }, .{ 0x8021, 0x108 } }) |slots| {
+        const msg = tpBatchHeader(16, 48, true, .{ .slots = slots });
+        try std.testing.expectEqual(slots, (try tpBatchPicks(msg)).?.slots);
+    }
+}
+
 test "tensor step header: one id and the state's gen ride in it" {
     const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3, null);
     try std.testing.expectEqual(@as(i32, 129279), m[5]);
@@ -1990,12 +2020,13 @@ test "tensor step header: one id and the state's gen ride in it" {
 }
 
 test "tensor step header: the passes a step runs and the rows its read-ahead expects next reach the worker" {
-    for ([_]dsv41_mod.Want{ .last, .all, .encode }) |want| for ([_]bool{ false, true }) |on| {
+    for ([_]dsv41_mod.Want{ .last, .all, .encode, .greedy_ids }) |want| for ([_]bool{ false, true }) |on| {
         try std.testing.expectEqual(want, tpStepWant(tpStepFlags(on, want, on, on, on, on)));
     };
     // Each flag alone sets the one bit `serveDsv41` reads it at.
     const alone = [_][2]i32{
         .{ tpStepFlags(true, .last, false, false, false, false), 1 },
+        .{ tpStepFlags(false, .greedy_ids, false, false, false, false), 1 << 7 },
         .{ tpStepFlags(false, .all, false, false, false, false), 1 << 1 },
         .{ tpStepFlags(false, .last, false, true, false, false), 1 << 2 },
         .{ tpStepFlags(false, .last, false, false, true, false), 1 << 3 },
@@ -2212,7 +2243,14 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     chunks[k] = e.ids;
                 }
                 noteTpStep(p0s[0], rows);
-                try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0);
+                var picks = try tpBatchPicks(msg);
+                defer if (picks) |p| for (p.masks) |mask| {
+                    if (mask.ctx != null) _ = mlx.mlx_array_free(mask);
+                };
+                if (picks) |*p| for (p.slots, &p.masks) |bits, *mask| {
+                    if (bits != 0) mask.* = try queuedRecv(link, &.{@intCast(m.vocab)}, .bool_, 0);
+                };
+                try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0, picks);
                 steps += 1;
             },
             OP_DSV41_TP_DRAFT => {

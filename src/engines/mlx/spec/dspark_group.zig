@@ -148,6 +148,22 @@ fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
 
 const Kind = enum { plain, copy, stage };
 
+fn greedyHeadPicks(gens: []const *Generator, depths: []const u32, vocab: usize) ?dsv41_mod.HeadPicks {
+    var picks: dsv41_mod.HeadPicks = .{};
+    for (gens, depths, 0..) |gen, depth, k| {
+        if (gen.dspark_stochastic or gen.logprobs_n != 0) return null;
+        if (depth == 0) {
+            // A plain slot draws with sampleRows. Positive-temperature top-k=1 still runs its sampler.
+            if (!(gen.sampling.temperature < 0.01)) return null;
+            if (gen.sampling.suppress_mask) |mask| {
+                const shape = mlx.getShape(mask);
+                if (shape.len != 1 or shape[0] != vocab or mlx.mlx_array_dtype(mask) != .bool_ or !picks.maskSlot(k, mask)) return null;
+            }
+        }
+    }
+    return picks;
+}
+
 /// One DSpark round for each of `gens` (slots of one DeepSeek-V4.1 model, each at the spec invariant): its drafts, the
 /// verify rows the group's pricing buys, one batched verify, its accept under its own sampling, its kept prefix.
 /// `out[k]` is `gens[k]`'s committed block, its tokens owned through `allocs[k]`.
@@ -282,13 +298,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const pick_ms = msOf(pick_watch.read());
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const drafted = rows > n;
-    const logits = try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted);
-    defer _ = mlx.mlx_array_free(logits);
+    const picks = if (mdl.head_argmax_gather) greedyHeadPicks(gens, rows_k[0..n], mdl.vocab) else null;
+    const head = try dsv41_mod.extendBatchedOutput(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted, picks);
+    defer _ = mlx.mlx_array_free(head);
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
     // plain batched tick does.
     var greedy = false;
     for (gens, rows_k[0..n]) |g, b| greedy = greedy or (b > 0 and !g.dspark_stochastic);
-    const best: []const i32 = if (greedy) try argmaxRows(gpa, logits, mdl.s) else &.{};
+    const best: []const i32 = if (picks != null) try readIds(gpa, head) else if (greedy) try argmaxRows(gpa, head, mdl.s) else &.{};
     defer gpa.free(best);
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
@@ -302,8 +319,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var off: usize = 0;
     for (gens, chunks[0..n], 0..) |gen, ch, k| {
         defer off += ch.len;
-        if (ch.len == 1) {
-            const row = try rowsOf(logits, off, 1, mdl.vocab, mdl.s);
+        if (ch.len == 1 and picks != null) {
+            next[k] = @intCast(best[off]);
+            gen.sampling.draw +%= 1;
+        } else if (ch.len == 1) {
+            const row = try rowsOf(head, off, 1, mdl.vocab, mdl.s);
             defer _ = mlx.mlx_array_free(row);
             var r = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(r);
@@ -313,16 +333,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             draw_slot[n_draw] = k;
             n_draw += 1;
         } else if (gen.dspark_stochastic) {
-            const rows_l = try rowsOf(logits, off, ch.len, mdl.vocab, mdl.s);
+            const rows_l = try rowsOf(head, off, ch.len, mdl.vocab, mdl.s);
             defer _ = mlx.mlx_array_free(rows_l);
             const v = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy));
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
-            var a: u32 = 0;
-            while (a + 1 < ch.len and @as(u32, @intCast(best[off + a])) == ch[a + 1]) a += 1;
-            accepted[k] = @min(a, caps[k]);
-            next[k] = @intCast(best[off + accepted[k]]);
+            const v = dsv41_mod.greedyVerdict(best[off..][0..ch.len], ch[1..], caps[k]);
+            accepted[k] = v.accepted;
+            next[k] = v.next;
         }
     }
     if (n_draw > 0) {
@@ -457,11 +476,37 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
     var am32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(am32);
     try mlx.check(mlx.mlx_astype(&am32, am, .int32, s));
-    try mlx.check(mlx.mlx_array_eval(am32));
-    const data = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
-    return gpa.dupe(i32, data[0..mlx.mlx_array_size(am32)]);
+    return readIds(gpa, am32);
+}
+
+fn readIds(gpa: std.mem.Allocator, ids: mlx.mlx_array) ![]i32 {
+    try mlx.check(mlx.mlx_array_eval(ids));
+    const data = mlx.mlx_array_data_int32(ids) orelse return error.NoData;
+    return gpa.dupe(i32, data[0..mlx.mlx_array_size(ids)]);
 }
 
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+test "dsv41 head argmax gather uses rows for mixed sampling and logprobs" {
+    var a: Generator = undefined;
+    var b: Generator = undefined;
+    a.dspark_stochastic = false;
+    a.logprobs_n = 0;
+    a.sampling = .{ .temperature = 0 };
+    b.dspark_stochastic = false;
+    b.logprobs_n = 0;
+    b.sampling = .{ .temperature = 0 };
+    const gens = [_]*Generator{ &a, &b };
+    try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 0 }, 5) != null);
+    b.dspark_stochastic = true;
+    try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 2 }, 5) == null);
+    b.dspark_stochastic = false;
+    b.logprobs_n = 1;
+    try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 0 }, 5) == null);
+    b.logprobs_n = 0;
+    b.sampling = .{ .temperature = 0.6, .top_k = 1 };
+    try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 0 }, 5) == null);
+    try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 1 }, 5) != null);
 }

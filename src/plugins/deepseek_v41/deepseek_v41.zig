@@ -699,6 +699,7 @@ pub const Dsv41Model = struct {
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: ?HeadPart = null,
+    head_argmax_gather: bool = false,
     /// Tensor parallel: every rank holds its slice of the DSpark stages and its rows of the Markov head, and drafts with
     /// rank 0 (`InitOpts.draft_shard`).
     draft_shard: bool = false,
@@ -1137,6 +1138,63 @@ fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize, copy: bool) !A {
     _ = try m.own(o);
     try mlx.check(mlx.mlx_array_eval(o));
     return o;
+}
+
+/// Masks applied by the plain sampler to one-row slots. The model supplies at most its reserved-ID and CJK masks.
+pub const HeadPicks = struct {
+    comptime {
+        std.debug.assert(region_rows == @bitSizeOf(u16));
+    }
+
+    masks: [2]A = .{ none, none },
+    slots: [2]u16 = .{ 0, 0 },
+
+    pub fn maskSlot(p: *HeadPicks, slot: usize, mask: A) bool {
+        for (&p.masks, &p.slots) |*m, *bits| {
+            if (m.ctx != null and m.ctx != mask.ctx) continue;
+            m.* = mask;
+            bits.* |= @as(u16, 1) << @intCast(slot);
+            return true;
+        }
+        return false;
+    }
+
+    fn oneSlot(p: HeadPicks, slot: usize) HeadPicks {
+        var single = p;
+        for (&single.slots) |*bits| bits.* = (bits.* >> @intCast(slot)) & 1;
+        return single;
+    }
+
+    fn local(p: HeadPicks, sc: *Scope, part: *const HeadPart, logits: A, chunks: []const []const u32) !A {
+        const width = part.hi - part.lo;
+        var x = if (width == part.rows) logits else try sc.slice(logits, 1, 0, width);
+        for (p.slots, p.masks) |bits, mask| {
+            if (bits == 0) continue;
+            var rows: [batch_rows]bool = undefined;
+            var n: usize = 0;
+            for (chunks, 0..) |ch, slot| {
+                @memset(rows[n..][0..ch.len], bits & (@as(u16, 1) << @intCast(slot)) != 0);
+                n += ch.len;
+            }
+            const apply = try sc.keep(mlx.mlx_array_new_data(&rows, &.{ ci(n), 1 }, 2, .bool_));
+            const blocked = try sc.op2(mlx.mlx_logical_and, apply, try sc.slice(mask, 0, part.lo, part.hi));
+            x = try sc.where(blocked, try sc.f(-std.math.inf(f32)), x);
+        }
+        return x;
+    }
+};
+
+var head_gather_logged = false;
+
+fn headIds(sc: *Scope, m: *const Dsv41Model, h: A, sliced: bool, picks: HeadPicks, chunks: []const []const u32) !A {
+    const part = &(m.head_part orelse return error.Dsv41VocabSplit);
+    const logits = try picks.local(sc, part, try headSliced(sc, m, h, sliced), chunks);
+    const ids = try shardArgmax(sc, part, logits);
+    if (!head_gather_logged) {
+        log.info("[head-argmax-gather] engaged rows={d} rank_offset={d} bytes={d}\n", .{ dim(h, 0), part.lo, dim(h, 0) * 8 });
+        head_gather_logged = true;
+    }
+    return ids;
 }
 
 /// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
@@ -2151,7 +2209,7 @@ const ClusterHooksState = struct {
     /// Tensor parallel, rank 0, a sharded draft: the states `gens` at `p0s[k]` draft from `t1s[k]`.
     tp_draft: ?*const fn (gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void = null,
     /// Tensor parallel, rank 0: one batched step over the states `gens`, each from `p0s[k]` with `chunks[k]`.
-    tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void = null,
+    tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) anyerror!void = null,
     /// Tensor parallel, rank 0: the state `gen` is gone.
     tp_free: ?*const fn (gen: u64) void = null,
     /// Tensor parallel, rank 0: a snapshot read from disk, as the cache tensors of `tpLoadPlan` in order.
@@ -2497,6 +2555,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // already, but a load from anywhere else (a test fixture, a tool) died at the first refused probe.
     mlx.installErrorHandler();
     if (opts.tp != null and mlx.streamIsGpu(s) and env.on(.DSV41_ROUTER_TWIN)) m.router_twin = try buildRouterTwin();
+    m.head_argmax_gather = opts.tensor.head_argmax and m.head_part != null and m.vocab <= 1 << 24;
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
     if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
@@ -5943,16 +6002,19 @@ pub const TpPlan = struct {
     /// gathers, are as many as its block, so every rank takes rank 0's.
     group_block: u8 = 0,
 
+    head_argmax: bool = false,
+
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u3 = 0, tail_ride: bool = false, _high: u5 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, _high: u5 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
     pub fn forLeader(pair: bool) !TpPlan {
         return .{
             .sum = try tpSumWanted(),
+            .head_argmax = pair and env.on(.DSV41_HEAD_ARGMAX_GATHER),
             .idx_split = true,
             .seq_split = pair,
             .seq_halves = pair,
@@ -5972,6 +6034,7 @@ pub const TpPlan = struct {
     pub fn word(p: TpPlan) i32 {
         return @bitCast(Word{
             .sum = @intCast(@intFromEnum(p.sum)),
+            .head_argmax = p.head_argmax,
             .idx_split = p.idx_split,
             .seq_split = p.seq_split,
             .seq_pack = p.seq_pack,
@@ -5992,7 +6055,7 @@ pub const TpPlan = struct {
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
         if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
+        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
     }
 };
 
@@ -6502,7 +6565,7 @@ pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "str
 /// compressor runs, so the global rows and index keys stay as they are (`rewind`).
 /// `encode`: no logits. A prompt chunk the same call continues with one that replays (`extendCold`): the encoder's
 /// layers and the decoder's global rows, without the decoder's replay, whose windows the next chunk never reads.
-pub const Want = enum { last, all, replay, encode };
+pub const Want = enum { last, all, replay, encode, greedy_ids };
 
 /// One block over one span: the staggered hyper-connections around
 /// attention and the MoE. Returns the new stream; `pre` becomes the FFN's
@@ -8022,7 +8085,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h, false);
+    const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try headIds(&sc, m, h, false, .{}, &.{}) else try headLogits(&sc, m, h, false);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -8694,14 +8757,14 @@ pub fn tpWorkerFree(m: *Dsv41Model, parked: *Parked, gen: u64) void {
 
 /// Tensor-parallel rank past 0: one batched step rank 0 handed over (`ClusterHooksState.tp_batch`) over its states
 /// `gens`, each first rolled back to where an open verify kept it.
-pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) !void {
+pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) !void {
     var states: [region_rows]*State = undefined;
     for (gens, states[0..gens.len]) |g, *o| {
         o.* = if (m.dec_state != null and m.state_gen == g) &m.dec_state.? else parked.getPtr(g) orelse return error.DistPeerDiverged;
     }
     try followVerifyBatch(m, states[0..gens.len], p0s);
     for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
-    _ = mlx.mlx_array_free(try extendBatched(m, gpa, states[0..gens.len], gens, chunks, verify));
+    _ = mlx.mlx_array_free(try extendBatchedOutput(m, gpa, states[0..gens.len], gens, chunks, verify, picks));
 }
 
 /// Tensor-parallel rank past 0: the step rank 0 handed over (`ClusterHooksState.tp_step`) on its state `gen`, on this
@@ -11259,10 +11322,15 @@ pub fn writeRoutes(w: *std.Io.Writer, ids: []const u32, rows: usize, counts: []u
 /// is one decode token a state; with `verify` each chunk is a DSpark verify `[t1, drafts…]` (`dsparkBeginWith`'s
 /// rollback anchors, kept by `finishVerify`). Returns every row's `[R, V]` f32 logits, state by state (caller frees).
 pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool) !A {
+    return extendBatchedOutput(m, gpa, states, gens, chunks, verify, null);
+}
+
+/// Rank zero requests compact IDs only when every consumer can take a greedy pick.
+pub fn extendBatchedOutput(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) !A {
     const N = chunks.len;
     if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
-    if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
+    if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, picks, states[0].ablation);
     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
@@ -11272,7 +11340,8 @@ pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     };
     errdefer if (verify) for (states) |st| st.dropVerify();
     for (0..N) |k| {
-        parts[k] = try extendBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], chunks[k..][0..1], verify, states[k].ablation);
+        const single = if (picks) |p| p.oneSlot(k) else null;
+        parts[k] = try extendBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], chunks[k..][0..1], verify, single, states[k].ablation);
         done += 1;
     }
     var sc = Scope.init(gpa, m.s);
@@ -11288,7 +11357,7 @@ fn agreed(states: []const *State) bool {
 }
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
-fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
+fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, picks: ?HeadPicks, ablation: ?abl.Ablation) !A {
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -11326,7 +11395,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
-        try batch(gens, p0s[0..N], chunks, verify);
+        try batch(gens, p0s[0..N], chunks, verify, picks);
     };
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // Each state's Engram row ids off its own look-back, laid out by row as one chunk's.
@@ -11420,7 +11489,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
-    const logits = try headLogits(&sc, m, try sc.concat(rows, 0), true);
+    const h = try sc.concat(rows, 0);
+    const logits = if (picks) |p| try headIds(&sc, m, h, true, p, chunks) else try headLogits(&sc, m, h, true);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -12220,11 +12290,18 @@ fn markovStep(sc: *Scope, m: *const Dsv41Model, logits: A, hout: A, cur: A, k: u
 /// which is the whole row's first.
 pub fn vocabArgmax(sc: *Scope, m: *const Dsv41Model, row: A) !A {
     if (!m.draft_shard) return sc.astype(try sc.argmax(row, -1), .int32);
-    const p = &m.head_part.?;
+    return shardArgmax(sc, &m.head_part.?, row);
+}
+
+fn localBest(sc: *Scope, p: *const HeadPart, row: A) !A {
+    const id = try sc.add(try sc.astype(try sc.argmax(row, -1), .float32), try sc.f(@floatFromInt(p.lo)));
+    return sc.stack(&.{ try sc.max(row, -1, false), id }, 1);
+}
+
+fn shardArgmax(sc: *Scope, p: *const HeadPart, row: A) !A {
     const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const N = dim(row, 0);
-    const id = try sc.add(try sc.astype(try sc.argmax(row, -1), .float32), try sc.f(@floatFromInt(p.lo)));
-    const mine = try sc.stack(&.{ try sc.max(row, -1, false), id }, 1); // [N, 2]: ids below 2^24 stay exact in f32
+    const mine = try localBest(sc, p, row);
     const all = try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(p.size), ci(N), 2 });
     const best = try sc.expand(try sc.argmax(try sc.reshape(try sc.slice(all, 2, 0, 1), &.{ ci(p.size), ci(N) }), 0), 0);
     const ids = try sc.takeAlong(try sc.reshape(try sc.slice(all, 2, 1, 2), &.{ ci(p.size), ci(N) }), best, 0);
@@ -12361,6 +12438,10 @@ test "dsv41 verify drafts: a streamed bank's verify (drafts + the committed toke
 /// the returned `vl_g` holds every position's logits, lazily. The drafts
 /// may be the stages' block or a copied continuation (`VERIFY_MAX_DRAFTS`).
 pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft) !DsparkPending {
+    return dsparkBeginOutput(m, gpa, st, t1, d, .all);
+}
+
+fn dsparkBeginOutput(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, want: Want) !DsparkPending {
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
@@ -12372,7 +12453,7 @@ pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     m.solo.asked_at = null;
     try armVerify(st, m.n_layers);
     const t0 = monoUs();
-    const vl = extend(m, gpa, st, ids[0 .. b + 1], .all) catch |e| {
+    const vl = extend(m, gpa, st, ids[0 .. b + 1], want) catch |e| {
         st.dropVerify();
         return e;
     };
@@ -12496,6 +12577,44 @@ pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
     }
 }
 
+/// Keep the draft prefix on which the target agrees and return its pick at the first uncommitted position.
+pub fn greedyVerdict(best: []const i32, drafts: []const u32, cap: usize) struct { accepted: u32, next: u32 } {
+    var keep: usize = 0;
+    while (keep < @min(drafts.len, cap) and @as(u32, @intCast(best[keep])) == drafts[keep]) keep += 1;
+    return .{ .accepted = @intCast(keep), .next = @intCast(best[keep]) };
+}
+
+test "dsv41 greedy verdict reads the bonus row after the capped accepted prefix" {
+    const best = [_]i32{ 9, 2, 4 };
+    const drafts = [_]u32{ 9, 2 };
+    for (0..3) |cap| {
+        const v = greedyVerdict(&best, &drafts, cap);
+        try std.testing.expectEqual(@as(u32, @intCast(cap)), v.accepted);
+        try std.testing.expectEqual(@as(u32, @intCast(best[cap])), v.next);
+    }
+    const reject = greedyVerdict(&best, &.{ 9, 3 }, 2);
+    try std.testing.expectEqual(@as(u32, 1), reject.accepted);
+    try std.testing.expectEqual(@as(u32, 2), reject.next);
+}
+
+fn greedyIds(m: *const Dsv41Model, logits: A) !A {
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    const vl = if (exactServes(m) and m.exact.argmax and m.suppress.ctx != null) blk: {
+        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        defer _ = mlx.mlx_array_free(neg_inf);
+        try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, logits, m.s));
+        break :blk masked;
+    } else logits;
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    try mlx.check(mlx.mlx_argmax_axis(&am, vl, -1, false, m.s));
+    var am32 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+    return am32;
+}
+
 /// One greedy round: draft, verify, keep the longest prefix the trunk's own
 /// argmax agrees with, and the trunk's token after it.
 pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, accepted_cap: usize) !DsparkRound {
@@ -12506,30 +12625,17 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 
 /// `dsparkRound` over a given draft (a copied continuation).
 pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
-    var pending = try dsparkBeginWith(m, gpa, st, t1, d);
+    const compact = m.head_argmax_gather;
+    var pending = try dsparkBeginOutput(m, gpa, st, t1, d, if (compact) .greedy_ids else .all);
     defer pending.deinit();
-    var am = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(am);
-    // The serial sampler's greedy argmax runs over `where(mask, -inf, logits)` (`applySuppressMask`): an exact accept
-    // and its bonus token take the same masked argmax, so no masked id is ever committed.
-    var masked = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(masked);
-    const vl = if (exactServes(m) and m.exact.argmax and m.suppress.ctx != null) blk: {
-        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
-        defer _ = mlx.mlx_array_free(neg_inf);
-        try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, pending.vl_g, m.s));
-        break :blk masked;
-    } else pending.vl_g;
-    try mlx.check(mlx.mlx_argmax_axis(&am, vl, -1, false, m.s));
-    var am32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(am32);
-    try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
-    try mlx.check(mlx.mlx_array_eval(am32));
-    const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
-    var accepted: usize = 0;
-    while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
-    accepted = @min(accepted, accepted_cap);
-    var r = try dsparkFinish(m, gpa, st, &pending, accepted, @intCast(best[accepted]));
+    const ids = if (compact) pending.vl_g else try greedyIds(m, pending.vl_g);
+    defer if (!compact) {
+        _ = mlx.mlx_array_free(ids);
+    };
+    try mlx.check(mlx.mlx_array_eval(ids));
+    const best = mlx.mlx_array_data_int32(ids) orelse return error.NoData;
+    const v = greedyVerdict(best[0 .. pending.b + 1], d.ids[1 .. pending.b + 1], accepted_cap);
+    var r = try dsparkFinish(m, gpa, st, &pending, v.accepted, v.next);
     r.phases.draft_ns = m.ds_draft_ns;
     dsparkObserve(m, r.phases);
     return r;
@@ -18643,6 +18749,25 @@ test "dsv41 tensor plan: the chunk plan uses bit six, with or without the split"
     }
 }
 
+test "dsv41 head argmax gather keeps the plain mask of a slot split out of a batch" {
+    const p: HeadPicks = .{ .slots = .{ 0x8002, 0x0004 } };
+    for ([_]usize{ 0, 1, 2, 15 }, [_][2]u16{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 } }) |slot, want| {
+        try testing.expectEqual(want, p.oneSlot(slot).slots);
+    }
+}
+
+test "dsv41 head argmax gather plan reaches only a tensor pair" {
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-head-argmax-gather");
+    defer diag.restore();
+    const plan = try TpPlan.forLeader(true);
+    try testing.expect(plan.head_argmax);
+    try testing.expectEqual(plan, try TpPlan.parse(plan.word()));
+    try testing.expect(!(try TpPlan.forLeader(false)).head_argmax);
+    var off = plan;
+    off.head_argmax = false;
+    try testing.expectEqual(off.word() | (1 << 25), plan.word());
+}
+
 test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair the sequence split and its prompt paths" {
     const sum_env = env.override(.DSV41_TP_SUM, "f32");
     defer sum_env.restore();
@@ -18694,6 +18819,74 @@ test "dsv41 head: the 8-bit head is the default, MLX_SERVE_DSV41_HEAD8=0 keeps t
     try testing.expect(head8From(null));
     try testing.expect(head8From("1"));
     try testing.expect(!head8From("0"));
+}
+
+test "dsv41 head argmax gather matches joined rows, masked plain slots, ties and padding" {
+    const stream = if (mlx.virtualGpu()) mlx.mlx_default_cpu_stream_new() else mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(stream);
+    var sc = Scope.init(testing.allocator, stream);
+    defer sc.deinit();
+    const low: HeadPart = .{ .lin = undefined, .lo = 0, .hi = 3, .rows = 3, .size = 2 };
+    const high: HeadPart = .{ .lin = undefined, .lo = 3, .hi = 5, .rows = 3, .size = 2 };
+    const a = try sc.astype(try sc.ints(&.{ -6, -2, -2, -3, -4, -1, -5, -6, -7, 4, 4, 4 }, &.{ 4, 3 }), .bfloat16);
+    const b = try sc.astype(try sc.ints(&.{ -2, -3, 0, -1, 3, 0, -3, -2, 0, 4, 4, 0 }, &.{ 4, 3 }), .bfloat16);
+    const all = try vocabJoin(&sc, try sc.concat(&.{ a, b }, 0), 2, 5);
+    const chunks: []const []const u32 = &.{ &.{ 0, 1 }, &.{0}, &.{0} };
+    var picks: HeadPicks = .{};
+    const mask = try sc.astype(try sc.ints(&.{ 0, 0, 0, 0, 1 }, &.{5}), .bool_);
+    const other_mask = try sc.astype(try sc.ints(&.{ 1, 0, 0, 0, 0 }, &.{5}), .bool_);
+    try testing.expect(picks.maskSlot(1, mask));
+    try testing.expect(picks.maskSlot(2, other_mask));
+    const neg_inf = try sc.f(-std.math.inf(f32));
+    const masked = try sc.where(mask, neg_inf, all);
+    const other_masked = try sc.where(other_mask, neg_inf, all);
+    const reference = try sc.concat(&.{ try sc.slice(all, 0, 0, 2), try sc.slice(masked, 0, 2, 3), try sc.slice(other_masked, 0, 3, 4) }, 0);
+    const want = try hostI32(try sc.astype(try sc.argmax(reference, -1), .int32));
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(i32, &.{ 1, 4, 3, 1 }, want);
+    const Mock = struct {
+        var s: S = undefined;
+        var peer: A = none;
+        var reverse: bool = false;
+        fn gather(mine: A) anyerror!A {
+            var scope = Scope.init(testing.allocator, s);
+            defer scope.deinit();
+            return scope.out(try scope.concat(if (reverse) &.{ peer, mine } else &.{ mine, peer }, 0));
+        }
+    };
+    const previous = clusterHooks().tp_gather;
+    clusterHooks().tp_gather = &Mock.gather;
+    defer clusterHooks().tp_gather = previous;
+    const left = try picks.local(&sc, &low, a, chunks);
+    const right = try picks.local(&sc, &high, b, chunks);
+    Mock.s = stream;
+    Mock.peer = try localBest(&sc, &high, right);
+    try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(Mock.peer));
+    try testing.expectEqualSlices(c_int, &.{ 4, 2 }, mlx.getShape(Mock.peer));
+    for ([_]bool{ false, true }) |reverse| {
+        Mock.reverse = reverse;
+        const got = try hostI32(try shardArgmax(&sc, &low, left));
+        defer testing.allocator.free(got);
+        if (reverse) {
+            // Reversing rank order breaks both tied rows, including the first accepted draft.
+            try testing.expectEqualSlices(i32, &.{ 3, 4, 3, 3 }, got);
+        } else try testing.expectEqualSlices(i32, want, got);
+        const accepted = greedyVerdict(got, &.{1}, 1);
+        try testing.expectEqual(@as(u32, if (reverse) 0 else 1), accepted.accepted);
+        try testing.expectEqual(@as(u32, if (reverse) 3 else 4), accepted.next);
+        const rejected = greedyVerdict(got, &.{2}, 1);
+        try testing.expectEqual(@as(u32, 0), rejected.accepted);
+        try testing.expectEqual(@as(u32, @intCast(got[0])), rejected.next);
+    }
+    // A real upper-shard ID needs more mantissa bits than bf16 carries.
+    var upper = high;
+    upper.lo = 64640;
+    upper.hi = upper.lo + 2;
+    Mock.reverse = false;
+    Mock.peer = try localBest(&sc, &upper, right);
+    const large_ids = try hostI32(try shardArgmax(&sc, &low, left));
+    defer testing.allocator.free(large_ids);
+    try testing.expectEqualSlices(i32, &.{ 1, 64641, 64640, 1 }, large_ids);
 }
 
 test "dsv41 vocab head: each tensor rank takes ceil(vocab / size) rows, the last rank what remains" {
