@@ -18219,7 +18219,7 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
             };
             // attn_out of 2 to 16 rows with wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`) against the compiled region.
             if (comptime kind == .attn_out) if (rb_k) |rk| for ([_]usize{ 2, 3, 5, 6, 8, 11, 16 }) |width| {
-                var args1: [1]A = .{try sc.slice(heads, 0, 0, width)};
+                const args1: [1]A = .{try sc.slice(heads, 0, 0, width)};
                 var whole: [1]A = undefined;
                 m.rows_twin = null;
                 try compiledRegion(&sc, m, li, region, &args1, &whole);
