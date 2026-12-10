@@ -101,7 +101,7 @@ pub fn gemmInts(d: Deal) [9]struct { [*:0]const u8, c_int } {
     };
 }
 
-/// Every state's product in one launch: `a` `[*, lda]` f32 and `b` `[*, ldb]` f32, `tab` a state's (a's first row,
+/// Every state's product in one launch: `a` `[*, lda]` and `b` `[*, ldb]` (f32 or a half type), `tab` a state's (a's first row,
 /// b's first row, N, K), `ms` rows a state, `nw` output columns: `[parts, g ms, nw]` f32, each word MLX's call's on
 /// the state alone.
 pub fn products(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, tab: []const i32, ms: usize, nw: usize, d: Deal) !A {
@@ -287,7 +287,10 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     }
     for (srcs[G .. SRCS - 1]) |*x| x.* = srcs[0];
     srcs[SRCS - 1] = kv;
-    const keys = try sc.astype(try copyRows(sc, k.rows, &srcs, map, hd), .float32);
+    // The products' launch reads the stored types (each element cast to f32 as it loads: `astype`'s values); MLX's
+    // calls read these casts, lazy until then.
+    const keys_stored = try copyRows(sc, k.rows, &srcs, map, hd);
+    const keys = try sc.astype(keys_stored, .float32);
     const qf = try sc.astype(q, .float32);
     var part: [MAX_STATES]A = undefined;
     const H: usize = @intCast(mlx.getShape(qf)[1]);
@@ -306,7 +309,7 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
             deal.parts = 1;
             deal.part_k = 0;
         }
-        const cs = try products(sc, k.gemm, try sc.reshape(qf, &.{ ci(R * H), ci(hd) }), keys, tab[0 .. 4 * G], MS, Wk, deal);
+        const cs = try products(sc, k.gemm, try sc.reshape(q, &.{ ci(R * H), ci(hd) }), keys_stored, tab[0 .. 4 * G], MS, Wk, deal);
         // MLX's accumulate kernel (`gemm_splitk_accum`): 0, plus each partition in turn.
         var acc = try sc.f(0);
         for (0..@as(usize, deal.parts)) |pi| acc = try sc.add(acc, try sc.slice(cs, 0, pi, pi + 1));
@@ -331,7 +334,7 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
     const pvs = if (gemm) blk: {
         for (0..G) |g| tab[4 * g ..][0..4].* = .{ @intCast(g * MS), @intCast(off[g]), @intCast(hd), @intCast(wk[g]) };
-        const y = try products(sc, k.gemm, try sc.reshape(p, &.{ ci(R * H), ci(Wk) }), keys, tab[0 .. 4 * G], MS, hd, pv_deal);
+        const y = try products(sc, k.gemm, try sc.reshape(p, &.{ ci(R * H), ci(Wk) }), keys_stored, tab[0 .. 4 * G], MS, hd, pv_deal);
         break :blk try sc.reshape(y, &.{ ci(R), ci(H), ci(hd) });
     } else if (jn.pv)
         try sc.reshape(try sc.matmul(try sc.reshape(p, &.{ ci(G), ci(B * H), ci(Wk) }), keys3), &.{ ci(R), ci(H), ci(hd) })
@@ -421,7 +424,15 @@ fn depthPv(s: kit.Shape) usize {
 /// windows of one length or (`ragged`) of several, as `heads` launches them. The output is what the softmax reads:
 /// the partitions added as MLX's accumulate kernel adds them.
 const StageGemm = struct {
-    pub const Params = struct { qk: bool, ragged: bool = false };
+    /// `half`: the operands `heads` passes in their stored type (bf16: the logits' queries and every keys array).
+    pub const Params = struct { qk: bool, ragged: bool = false, half: bool = false };
+
+    fn aType(p: Params) mlx.mlx_dtype {
+        return if (p.half and p.qk) .bfloat16 else .float32;
+    }
+    fn bType(p: Params) mlx.mlx_dtype {
+        return if (p.half) .bfloat16 else .float32;
+    }
 
     fn deal(p: Params) Deal {
         return if (p.qk) qkDeal(HD, p.ragged) else pv_deal;
@@ -438,8 +449,8 @@ const StageGemm = struct {
         const geo = gemmGeometry(d, s.rows, s.n, if (p.qk) s.k else HD);
         var g = kit.metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
         g.out(&geo.out, .float32);
-        g.dtype("TA", .float32);
-        g.dtype("TB", .float32);
+        g.dtype("TA", aType(p));
+        g.dtype("TB", bType(p));
         for (gemmInts(d)) |t| g.int(t[0], @as(usize, @intCast(t[1])));
         return g;
     }
@@ -449,8 +460,8 @@ const StageGemm = struct {
         const MS = c.shape.n;
         var keys: usize = 0;
         for (0..G) |g| keys += keysOf(c.p, c.shape, g);
-        const a = try c.add(.float32, &.{ G * MS, if (c.p.qk) HD else c.shape.k });
-        const b = try c.add(.float32, &.{ keys, HD });
+        const a = try c.add(aType(c.p), &.{ G * MS, if (c.p.qk) HD else c.shape.k });
+        const b = try c.add(bType(c.p), &.{ keys, HD });
         const tab = try c.add(.int32, &.{ G, 4 });
         const meta = try c.add(.int32, &.{8});
         // Sixteenths with 7 significant bits: every product is exact whatever the multiplier keeps of an f32 operand.
@@ -569,8 +580,8 @@ const StageGemm = struct {
         var off: usize = 0;
         for (ys[0..G], 0..) |*y, g| {
             const w = keysOf(c.p, c.shape, g);
-            const ag = try sc.slice(c.args[0], 0, g * MS, (g + 1) * MS);
-            const bg = try sc.slice(c.args[1], 0, off, off + w);
+            const ag = try sc.astype(try sc.slice(c.args[0], 0, g * MS, (g + 1) * MS), .float32);
+            const bg = try sc.astype(try sc.slice(c.args[1], 0, off, off + w), .float32);
             if (c.p.qk) {
                 y.* = try sc.matmul(ag, try sc.t2(bg));
                 if (w < c.shape.k) {
@@ -585,15 +596,15 @@ const StageGemm = struct {
 };
 
 pub fn register(set: *kc.Set) !void {
-    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| {
-        try kit.add(set, StageGemm, &gemm_decl, .{ .qk = qk, .ragged = ragged }, .{
-            .name = "dsv41 stage_gemm (a draft run's " ++ (if (qk) "logits" else "values") ++ (if (ragged) ", windows of several lengths)" else ")"),
+    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| inline for (.{ false, true }) |half| {
+        try kit.add(set, StageGemm, &gemm_decl, .{ .qk = qk, .ragged = ragged, .half = half }, .{
+            .name = "dsv41 stage_gemm (a draft run's " ++ (if (qk) "logits" else "values") ++ (if (half) ", bf16 operands" else "") ++ (if (ragged) ", windows of several lengths)" else ")"),
             .accum = .f32,
             .depth = if (qk) depthQk else depthPv,
             .out = .f32,
             .nax = true,
             .replaces = if (qk) "MLX's matmul of each state alone (its NAX split K)" else "MLX's matmul of each state alone (its regular NAX kernel)",
-            .served = &.{ .{ .rows = 16, .n = 96, .k = 131 }, .{ .rows = 16, .n = 160, .k = 133 }, .{ .rows = 5, .n = 192, .k = 70 } },
+            .served = &.{ .{ .rows = 16, .n = 96, .k = 131 }, .{ .rows = 16, .n = 160, .k = 133 }, .{ .rows = 5, .n = 192, .k = 70 }, .{ .rows = 2, .n = 160, .k = 133 } },
         });
     };
     try kit.add(set, StageRows, &launch_decl, .{ .dt = .bfloat16 }, .{
@@ -647,14 +658,14 @@ test "dsv41 stage gemm: the declared launch is the wrapper's, byte for byte, log
     defer sc.deinit();
     const kern = try dsv41.buildKernel("dsv41_stage_gemm", &GEMM_INS, &GEMM_OUTS, gemm_body, ggemm.header);
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
-    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| {
+    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| inline for (.{ false, true }) |half| {
         const cs = try a.create(kit.Case(StageGemm));
         defer {
             cs.deinit();
             a.destroy(cs);
         }
         const shape: kit.Shape = .{ .rows = 5, .n = 96, .k = 131 };
-        cs.* = .init(a, &gemm_decl, .{ .qk = qk, .ragged = ragged });
+        cs.* = .init(a, &gemm_decl, .{ .qk = qk, .ragged = ragged, .half = half });
         try testing.expect(try cs.prepare(shape, .random, 7));
         try cs.run();
         var tab: [4 * 5]i32 = undefined;
