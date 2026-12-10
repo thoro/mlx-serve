@@ -137,6 +137,8 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // m1's down pass over `m3`: 3 slots a down pass on the gate/up plan's 4-slot entries, items column block by
     // column block, 8192 threadgroups (`m4`); the parts alone for attribution.
     .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    // `m4` with the twin and the gate's deal from 5 rows (s1: a lone 5-row verify -18 us a layer; from 4 or 3 rows it loses).
+    .{ .name = "m4f5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
     .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
