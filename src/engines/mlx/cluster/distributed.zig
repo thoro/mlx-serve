@@ -3380,7 +3380,7 @@ fn sumSweep(io: std.Io, link: *const Link) !void {
     const gpa = std.heap.c_allocator;
     var rng = std.Random.DefaultPrng.init(512 + link.rank);
     const iters = 200;
-    for ([_]usize{ 64, 256, 448, 480, 512, 520, 545, 600, 768, 1024, 2048, 4096 }) |kib| {
+    for (@import("sum_sweep.zig").sizes_kib) |kib| {
         const bytes = kib * 1024;
         const n = bytes / @sizeOf(u16);
         const words = try gpa.alloc(u16, n);
@@ -3394,7 +3394,8 @@ fn sumSweep(io: std.Io, link: *const Link) !void {
         const split = try dsv41_mod.sum_split.reduce(gpa, x, link);
         defer _ = mlx.mlx_array_free(split);
         try evalOne(split);
-        const same = std.mem.eql(u16, mlx.mlx_array_data_bfloat16(baseline).?[0..n], mlx.mlx_array_data_bfloat16(split).?[0..n]);
+        const result_words = mlx.mlx_array_data_bfloat16(baseline).?[0..n];
+        const same = std.mem.eql(u16, result_words, mlx.mlx_array_data_bfloat16(split).?[0..n]);
         const mismatch = mlx.mlx_array_new_int(@intFromBool(!same));
         defer _ = mlx.mlx_array_free(mismatch);
         const mismatches = try link.allSum(mismatch);
@@ -3405,6 +3406,8 @@ fn sumSweep(io: std.Io, link: *const Link) !void {
             log.err("[dist-probe] split sum differs at {d} B on {d} ranks\n", .{ bytes, count });
             return error.DistSumMismatch;
         }
+
+        log.info("[dist-probe] sum words {d} B hash {x:0>16}\n", .{ bytes, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(result_words)) });
 
         var total = [2]u64{ 0, 0 };
         var best: [2]u64 = @splat(std.math.maxInt(u64));
@@ -4534,6 +4537,10 @@ test "dist N-rank: chooseSplits partitions layers contiguously with non-empty sp
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(8, 4, &.{ 100, 100, 100, 100 }, null, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 10, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 40, &buf));
+}
+
+test {
+    _ = @import("sum_sweep.zig");
 }
 
 test "dist-probe sum sweep accepts the pair and rejects competing modes" {
