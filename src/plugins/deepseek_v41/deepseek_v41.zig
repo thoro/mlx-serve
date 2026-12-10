@@ -709,6 +709,8 @@ pub const Dsv41Model = struct {
     /// windows on the GPU as soon as the round accepts them, the other ranks told at once (`finishVerifyGroup`), not with
     /// the next draft.
     commit_early: bool = false,
+    /// `dsv41-moe-db2`: a sorted MoE gather whose plan is `db` runs `db2` (`gatherPlan`).
+    moe_db2: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -2501,6 +2503,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
+        m.moe_db2 = env.on(.DSV41_MOE_DB2);
+        if (m.moe_db2) log.info("deepseek_v41: dsv41-moe-db2: a sorted MoE gather on the double-buffered tiles keeps two K steps of weight loads in flight\n", .{});
         m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
         if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
@@ -5840,8 +5844,23 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
     const fp4 = gu.qp.mode.isFp4();
     if (gu.qp.mode != .affine and !(fp4 and m.pair_line)) return null;
-    const y = (try gather_nax.sortedGateUpFusedWithTiles(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, sc.s)) orelse return null;
-    return try sc.keep(y);
+    // `gatherPlan`'s db2 first; where it declines, the gather's own plan (today's words either way).
+    const plans = [_]?gather_nax.Plan{ gatherPlan(m, dim(r.sidx, 0), dim(gu.w, 0), dim(r.x3, 2), @divExact(dim(gu.w, 1), 2), true), null };
+    for (plans, 0..) |p, i| {
+        if (i == 0 and p == null) continue;
+        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| return try sc.keep(y);
+    }
+    return null;
+}
+
+/// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db`
+/// as `db2` under `Dsv41Model.moe_db2` (the same tiles and MMAs, so the same words); null keeps the gather's own.
+fn gatherPlan(m: *const Dsv41Model, rows: usize, experts: usize, k: usize, n: usize, paired: bool) ?gather_nax.Plan {
+    if (!m.moe_db2) return null;
+    var p = gather_nax.plan(ci(rows), ci(experts), ci(k), ci(n), paired);
+    if (p.sched != .db) return null;
+    p.sched = .db2;
+    return p;
 }
 
 /// Gate and up as sorted gathers (`sortedBank`), then the clipped SwiGLU x weight kernel: `[n, 1, inter]`.
@@ -5861,8 +5880,16 @@ fn moeDown(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted, act: 
     const L = dim(r.x3, 0);
     const d = dim(r.x3, 2);
     const dt = mlx.mlx_array_dtype(r.x3);
-    const dn = try sortedBank(sc, act, null, &e.down, r.sidx, r.down_tiles, false); // [n, 1, d]
+    const dn = try sortedDown(sc, m, act, &e.down, r.sidx, r.down_tiles); // [n, 1, d]
     return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(L * r.k), ci(d) }), r.inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(r.k) } });
+}
+
+/// `sortedBank` of a down bank, on `gatherPlan`'s plan where it gives one (the same words).
+fn sortedDown(sc: *Scope, m: *const Dsv41Model, x: A, b: *const Bank, idx: A, tiles: ?gather_nax.Tiles) !A {
+    if (gatherPlan(m, dim(idx, 0), dim(b.w, 0), dim(x, 2), dim(b.w, 1), false)) |p| if (verify_qmm_nax.verifyQmmNaxAvailable() and b.s.ctx != null and (b.qp.mode == .affine or b.qp.mode.isFp4())) {
+        if (try gather_nax.sortedGatherPromptPlanned(x, b.w, b.s, b.b, idx, tiles, if (tiles) |t| t.bm else 0, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, p, sc.s)) |y| return sc.keep(y);
+    };
+    return sortedBank(sc, x, null, b, idx, tiles, false);
 }
 
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
@@ -21512,6 +21539,60 @@ test "dsv41 draft moe plans ubench: a pair rank's stage gate-up and down gathers
         const gu_apart = try wordsApart(ref_gu, act);
         const dn_apart = if (dn_opt) |dn| try wordsApart(ref_dn, dn) else 0;
         std.debug.print("[draft-moe-plans] {s} bm={d} bk={d} gx={d}: gate-up {d:.1} us ({d} words apart), down {d:.1} us ({d} words apart{s})\n", .{ @tagName(p.sched), p.bm, p.bk, p.gx, us[0], gu_apart, us[1], dn_apart, if (dn_opt == null) ", declined" else "" });
+    }
+}
+
+test "dsv41 moe db2: 16 states' block-3 drafts with the stage MoE's gathers on db2 are today's drafts: ids, logit rows and confidences bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    m.ds_group_block = 3;
+    defer {
+        m.ds_group_block = 0;
+        m.moe_db2 = false;
+    }
+    // The stage MoE's two gathers at 48 rows take db2 under the switch.
+    const ly = &m.layers[m.n_layers];
+    m.moe_db2 = true;
+    try testing.expectEqual(gather_nax.Plan{ .sched = .db2, .bm = 32, .bk = 64, .gx = 0, .pad = 0 }, gatherPlan(m, 144, dim(ly.experts.down.w, 0), m.cfg.hidden_size, @divExact(dim(ly.experts.gu.?.w, 1), 2), true).?);
+    try testing.expect(gatherPlan(m, 144, dim(ly.experts.down.w, 0), dim(ly.experts.down.w, 2) * 8, m.cfg.hidden_size, false) != null);
+    const N = 16;
+    var buf: [N - 1]State = undefined;
+    var ptrs: [N]*State = undefined;
+    ptrs[0] = fx.state();
+    try fx.fillWindows(fx.state(), 1024);
+    var made: usize = 0;
+    defer for (buf[0..made]) |*st| st.deinit();
+    for (buf[0..], ptrs[1..], 1..) |*st, *pp, k| {
+        st.* = try initState(m, gpa);
+        made += 1;
+        try fx.fillWindows(st, 1024 + 37 * k);
+        pp.* = st;
+    }
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    var arms: [3][N]DsparkDraft = undefined;
+    var done: usize = 0;
+    defer for (arms[0..done]) |*a| for (a) |*d| d.deinit(gpa);
+    // Today's, db2's, and the control: db2 with state 0's first token moved (its draft alone moves).
+    for (0..3) |arm| {
+        m.moe_db2 = arm > 0;
+        var t = t1s;
+        if (arm == 2) t[0] = (t[0] + 1) % @as(u32, @intCast(m.vocab));
+        try dsparkDraftBatched(m, gpa, &ptrs, &gens, &t, true, &arms[arm]);
+        done += 1;
+    }
+    for (arms[0], arms[1], arms[2], 0..) |a, b, c, k| {
+        try testing.expectEqualSlices(u32, a.ids, b.ids);
+        try testing.expect(std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+        try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+        const same = std.mem.eql(u32, a.ids, c.ids) and std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(c.logits));
+        if (k == 0) try testing.expect(!same);
     }
 }
 

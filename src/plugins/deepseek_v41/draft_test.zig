@@ -942,3 +942,50 @@ test "dsv41 commit early ubench: a pair rank's group commit, a host gap, then th
 fn dim0(x: A) usize {
     return @intCast(mlx.getShape(x)[0]);
 }
+
+test "dsv41 moe db2 ubench: a pair rank's 16-state block-3 draft with the stage MoE's gathers on db and db2 (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_group_block = 3;
+    defer {
+        m.ds_group_block = 0;
+        m.moe_db2 = false;
+    }
+    const N = 16;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    const reps = 15;
+    var t: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        m.moe_db2 = arm == 1;
+        var out: [N]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&t, 0..) |*ta, arm| std.debug.print("[moe-db2-ubench] pair-rank0 states=16 block=3 moe={s}: draft {d:.3} ms\n", .{ if (arm == 1) "db2" else "db", median(ta) / 1e3 });
+}
