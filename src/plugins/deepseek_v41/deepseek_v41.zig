@@ -10547,10 +10547,10 @@ fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
     const widths: []const usize = if (m.rows_twin.?.k.tune.kept) &.{ region_rows + 1, 2 * region_rows + 1, 3 * region_rows + 1, 4 * region_rows } else &.{ region_rows + 1, 4 * region_rows };
     for (widths) |r| try warmRowsTwinAt(m, ly, hl, ci(r));
     // The kept grouped kernels compile once a vector count: a call of that many rows takes it.
-    if (m.rows_twin.?.k.tune.wide_rb != 0) for (rtwin.wide_rb_nvs) |nv| {
+    if (m.rows_twin.?.k.tune.wide_rb != 0) for (rtwin.wide_rb_deals) |d| {
         var sc = Scope.init(m.gpa, m.s);
         defer sc.deinit();
-        const heads = try sc.zeros(&.{ ci(nv), ci(dim(ly.wo_a.w, 0)), ci(4 * dim(ly.wo_a.w, -1)) }, .bfloat16);
+        const heads = try sc.zeros(&.{ ci(d.nv), ci(dim(ly.wo_a.w, 0)), ci(4 * dim(ly.wo_a.w, -1)) }, .bfloat16);
         try evalAll(&.{try attnOutTwin(&sc, m, ly, heads) orelse return error.Dsv41RowsTwin});
     } else if (m.rows_twin.?.k.tune.wide_kept) for (rtwin.wide_nvs) |nv| {
         var sc = Scope.init(m.gpa, m.s);

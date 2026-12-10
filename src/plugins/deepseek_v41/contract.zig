@@ -2055,7 +2055,7 @@ const RowsGroupedKept = struct {
 
 /// rows_twin_wide_rb.metal at `rb` rows a lane and `nv` vectors: RowsGroupedKept's inputs, formula and baseline.
 const RowsGroupedRb = struct {
-    pub const Params = struct { groups: usize = 4, nv: u32 = 6, rb: u32 = 2 };
+    pub const Params = struct { groups: usize = 4, nv: u32 = 6, rb: u32 = 2, js: u32 = 1 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or s.k % 32 != 0 or s.k == 64 or s.k == 128) return null;
@@ -2065,6 +2065,7 @@ const RowsGroupedRb = struct {
         g.dtype("T", act);
         g.int("NV", p.nv);
         g.int("RB", p.rb);
+        g.int("JS", p.js);
         return g;
     }
 
@@ -5667,9 +5668,10 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 64, .k = 512 }, .{ .rows = 64, .n = 256, .k = 1024 } },
         });
     }
-    inline for (rtwin.wide_rb_nvs) |nv| {
-        try kit.add(set, RowsGroupedRb, &rows_wide_rb_l, .{ .nv = nv }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_wide_rb nv{d} (batched fp_qmv_wide over a call's rows, 4 groups, two rows a lane)", .{nv}),
+    inline for (rtwin.wide_rb_deals) |d| {
+        const nv = d.nv;
+        try kit.add(set, RowsGroupedRb, &rows_wide_rb_l, .{ .nv = nv, .js = d.js }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_wide_rb nv{d} js{d} (batched fp_qmv_wide over a call's rows, 4 groups, two rows a lane)", .{ nv, d.js }),
             .nax = true,
             .accum = .f32,
             .depth = depthK,
@@ -6025,7 +6027,8 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         {
             var rb = try rtwin.Rows.build(.{ .wide_rb = 2 });
             defer rb.deinit();
-            const rw = try ours(RowsGroupedRb, a, &rows_wide_rb_l, .{ .nv = rtwin.wideRbNvFor(40) }, .{ .rows = 40, .n = 64, .k = 512 });
+            const d = rtwin.wideRbDealFor(40);
+            const rw = try ours(RowsGroupedRb, a, &rows_wide_rb_l, .{ .nv = d.nv, .js = d.js }, .{ .rows = 40, .n = 64, .k = 512 });
             const yw = (try rb.grouped(m.s, rw.c.args[2], rw.c.args[0], rw.c.args[1])).?;
             defer _ = mlx.mlx_array_free(yw);
             try Expect.same(rw.c, rw.bytes, &.{yw});

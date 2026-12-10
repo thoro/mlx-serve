@@ -55,7 +55,7 @@ pub const Tune = struct {
     wide_kept: bool = false,
     wide_nv: u32 = 0,
     wide_sg: u32 = 8,
-    /// wo_a on rows_twin_wide_rb.metal at `wide_rb` output rows a lane and `wideRbNvFor` vectors (0: off; it takes
+    /// wo_a on rows_twin_wide_rb.metal at `wide_rb` output rows a lane and `wideRbDealFor` vectors (0: off; it takes
     /// precedence over `wide_kept`).
     wide_rb: u32 = 0,
 
@@ -105,20 +105,20 @@ pub fn wideNvFor(m: usize) u32 {
     return best;
 }
 
-/// The vector counts `wideRbNvFor` deals at two rows a lane, and a vector slot's cost at each (ns, measured on the pair
-/// at 40 to 64 rows): 8 and more vectors spill (221 us at 58 rows against 141 at 6).
-pub const wide_rb_nvs = [_]u32{6};
-const wide_rb_slot_ns = [_]u32{2340};
+/// rows_twin_wide_rb.metal's vectors a threadgroup and words a step, and what a vector slot costs at the deal (ns,
+/// measured on the pair at 40 to 64 rows). One word a step spills past 6 vectors; 8 take two words and 16-byte x reads.
+pub const WideRbDeal = struct { nv: u32, js: u32, slot_ns: u32 };
+pub const wide_rb_deals = [_]WideRbDeal{ .{ .nv = 6, .js = 1, .slot_ns = 2090 }, .{ .nv = 5, .js = 1, .slot_ns = 2120 }, .{ .nv = 8, .js = 2, .slot_ns = 2045 } };
 
-/// rows_twin_wide_rb.metal's vectors a threadgroup for a call of `m` rows: the cheapest slots, as `wideNvFor`.
-pub fn wideRbNvFor(m: usize) u32 {
-    var best: u32 = wide_rb_nvs[0];
+/// rows_twin_wide_rb.metal's deal for a call of `m` rows: the cheapest slots (the rows rounded up to whole threadgroups).
+pub fn wideRbDealFor(m: usize) WideRbDeal {
+    var best = wide_rb_deals[0];
     var best_ns: usize = std.math.maxInt(usize);
-    for (wide_rb_nvs, wide_rb_slot_ns) |nv, ns| {
-        const cost = (m + nv - 1) / nv * nv * ns;
+    for (wide_rb_deals) |d| {
+        const cost = (m + d.nv - 1) / d.nv * d.nv * d.slot_ns;
         if (cost < best_ns) {
             best_ns = cost;
-            best = nv;
+            best = d;
         }
     }
     return best;
@@ -232,7 +232,7 @@ pub const wide_kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/
 pub const wide_rb_sg = 8;
 const wide_rb_ju = 8;
 /// rows_twin_wide_rb.metal's header: the readers, the word decode, its simdgroups, unroll and thread count.
-pub const wide_rb_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal") ++ std.fmt.comptimePrint("\n#define DSV41_WIDE_SG {d}\n#define DSV41_WIDE_JU {d}\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{ wide_rb_sg, wide_rb_ju, 32 * wide_rb_sg }));
+pub const wide_rb_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb_header.metal") ++ std.fmt.comptimePrint("\n#define DSV41_WIDE_SG {d}\n#define DSV41_WIDE_JU {d}\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{ wide_rb_sg, wide_rb_ju, 32 * wide_rb_sg }));
 pub const wide_rb_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb.metal") ++ "\n#undef kernel\n");
 /// The simdgroup counts the kept grouped kernel is built at.
 pub const wide_kept_sgs = [_]u32{ 2, 4, 8, 16 };
@@ -241,8 +241,8 @@ pub const wide_kept_names = [_][*:0]const u8{ "dsv41_rows_wide_kept_sg2", "dsv41
 pub fn wideKeptIndex(sg: u32) ?usize {
     return std.mem.indexOfScalar(u32, &wide_kept_sgs, sg);
 }
-/// The codes test's launch: `dsv41_qmv_e4m3` against its four-at-once form.
-pub const codes_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal"));
+/// The codes test's launch: `dsv41_qmv_e4m3` against its four-at-once forms.
+pub const codes_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb_header.metal"));
 pub const codes_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_codes.metal"));
 
 pub const fp8_ins = [_][*:0]const u8{ "w", "scales", "x" };
@@ -453,8 +453,8 @@ pub const Rows = struct {
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
         if (r.tune.wide_rb != 0) {
-            const nv = wideRbNvFor(m);
-            return try launch(r.wide_rb_k, s, wideRbGeometry(r.tune.wide_rb, nv, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(nv) }, .{ "RB", ci(r.tune.wide_rb) } });
+            const d = wideRbDealFor(m);
+            return try launch(r.wide_rb_k, s, wideRbGeometry(r.tune.wide_rb, d.nv, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(d.nv) }, .{ "RB", ci(r.tune.wide_rb) }, .{ "JS", ci(d.js) } });
         }
         if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wideNv(m)) }});
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
@@ -544,19 +544,24 @@ test "rows twin: the kept grouped kernel's vectors a call waste few slots, and e
     for (wide_nvs) |nv| try t.expectEqual(nv, wideNvFor(nv));
 }
 
-test "rows twin: rows_twin_wide_rb's grid holds every row and output, at a vector count it deals" {
+test "rows twin: rows_twin_wide_rb's grid holds every row and output, at a deal it has, with few slots past the rows" {
     const t = std.testing;
     for (1..65) |m| {
-        const nv = wideRbNvFor(m);
-        try t.expect(std.mem.indexOfScalar(u32, &wide_rb_nvs, nv) != null);
+        const d = wideRbDealFor(m);
+        const nv = d.nv;
+        try t.expect(d.js == 1 or d.js == 2);
+        if (m >= 17) try t.expect((m + nv - 1) / nv * nv - m <= 4);
         const g = wideRbGeometry(2, nv, m, 1024, 4);
         const vecs: usize = @intCast(@divExact(g.grid[0], 32));
         const blocks: usize = @intCast(@divExact(g.grid[1], g.tg[1]));
         try t.expect(vecs * nv >= m and (vecs - 1) * nv < m);
         try t.expect(blocks * 2 * 2 * wide_rb_sg >= 1024 and (blocks - 1) * 2 * 2 * wide_rb_sg < 1024 and g.grid[2] == 4);
     }
-    // The load warms each count with a call of that many rows.
-    for (wide_rb_nvs) |nv| try t.expectEqual(nv, wideRbNvFor(nv));
+    // The load warms each deal with a call of that many rows; as measured, 6 vectors at 58 rows, 8 at 61 and 64.
+    for (wide_rb_deals) |d| try t.expectEqual(d, wideRbDealFor(d.nv));
+    try t.expectEqual(@as(u32, 6), wideRbDealFor(58).nv);
+    try t.expectEqual(@as(u32, 8), wideRbDealFor(61).nv);
+    try t.expectEqual(@as(u32, 8), wideRbDealFor(64).nv);
 }
 
 /// The arrays a test makes, freed together.
@@ -861,7 +866,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
             };
             const d = keptDeal(width, c.n, c.k);
             if (c.kind == .grouped) {
-                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1}), rb2 nv{d} {d:.1} us (saved {d:.1} against kept wide)\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3], wideRbNvFor(width), us[4] - us[0], us[3] - us[4] });
+                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1}), rb2 nv{d} {d:.1} us (saved {d:.1} against kept wide)\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3], wideRbDealFor(width).nv, us[4] - us[0], us[3] - us[4] });
                 continue;
             }
             std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d}{s} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, if (d.pairs) " paired" else "", us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
@@ -910,7 +915,7 @@ test "dsv41 rows twin dequant pairs: the short dequant gives today's word for ev
     try std.testing.expect(control > threads / 2);
 }
 
-test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are the byte decode's floats, every code in each place" {
+test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once (both forms) are the byte decode's floats, every code in each place" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var b: Bag = .{};
     defer b.deinit();
@@ -921,7 +926,7 @@ test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are t
     const threads = 3 * 4 * 256;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 2 }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 3 }, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
@@ -933,15 +938,18 @@ test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are t
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     _ = try b.add(y);
     try mlx.check(mlx.mlx_array_eval(y));
-    const w = (mlx.mlx_array_data_uint32(y) orelse return error.NoData)[0 .. 2 * threads];
+    const w = (mlx.mlx_array_data_uint32(y) orelse return error.NoData)[0 .. 3 * threads];
     var off: usize = 0;
+    var off_b: usize = 0;
     var distinct: usize = 0;
     for (0..threads) |i| {
-        off += @intFromBool(w[2 * i] != w[2 * i + 1]);
+        off += @intFromBool(w[3 * i] != w[3 * i + 1]);
+        off_b += @intFromBool(w[3 * i] != w[3 * i + 2]);
         // The bar is not vacuous: a code and its neighbour decode apart (but 0x7e / 0x7f and their negatives' pair rule).
-        if (i % 256 != 0) distinct += @intFromBool(w[2 * i] != w[2 * (i - 1)]);
+        if (i % 256 != 0) distinct += @intFromBool(w[3 * i] != w[3 * (i - 1)]);
     }
-    std.debug.print("[rows-kept] wide codes: {d} of {d} floats differ; {d} neighbouring codes decode apart\n", .{ off, threads, distinct });
+    std.debug.print("[rows-kept] wide codes: {d} (x4) and {d} (x4b) of {d} floats differ; {d} neighbouring codes decode apart\n", .{ off, off_b, threads, distinct });
     try std.testing.expectEqual(@as(usize, 0), off);
+    try std.testing.expectEqual(@as(usize, 0), off_b);
     try std.testing.expect(distinct > threads * 9 / 10);
 }

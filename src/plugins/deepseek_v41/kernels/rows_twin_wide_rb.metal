@@ -1,9 +1,10 @@
 // rows_twin_wide_rb (decode/rows_twin.zig): rows_twin_wide_kept.metal's statements a row (its dot order over a group,
-// its scale product, its shuffle ladder over the K lanes) with a group's words outermost: a lane decodes one word of
-// each of its RB output rows, reads each vector's 4 x values once for all RB, and keeps each (row, vector) pair's
-// group sum in its own register, so every pair's chain is the kept kernel's. NV vectors and RB rows a lane are
-// template ints; the header names the simdgroups (DSV41_WIDE_SG) and the words a step of the unrolled loop
-// (DSV41_WIDE_JU: a fully unrolled loop hoists a group's every x read and spills).
+// its scale product, its shuffle ladder over the K lanes) with a group's words outermost: a lane decodes JS words of
+// each of its RB output rows (`dsv41_qmv_e4m3_x4b`, the same floats), reads each vector's x for them once for all RB
+// (16 bytes at once where JS is 2), and keeps each (row, vector) pair's group sum in its own register, so every pair's
+// chain is the kept kernel's. NV, RB and JS are template ints; the header names the simdgroups (DSV41_WIDE_SG) and
+// the word loop's unroll (DSV41_WIDE_JU: capped, it exposes the reads' latency; past 6 vectors at one word a step the
+// full unroll spills).
 constexpr int group_size = 32;
 constexpr int k_lanes = 16;
 constexpr int num_simdgroups = DSV41_WIDE_SG;
@@ -68,19 +69,32 @@ for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
 #else
   _Pragma("clang loop unroll(full)")
 #endif
-  for (int j = 0; j < nf4; j++) {
-    float4 w4[RB];
+  for (int j = 0; j < nf4; j += JS) {
+    float4 w4[RB][JS];
     _Pragma("clang loop unroll(full)")
     for (int rb = 0; rb < RB; rb++) {
-      w4[rb] = dsv41_qmv_e4m3_x4(((const device uint*)(wrow[rb] + k0))[j]);
+      _Pragma("clang loop unroll(full)")
+      for (int jj = 0; jj < JS; jj++) {
+        w4[rb][jj] = dsv41_qmv_e4m3_x4b(((const device uint*)(wrow[rb] + k0))[j + jj]);
+      }
     }
     _Pragma("clang loop unroll(full)")
     for (int v = 0; v < NV; v++) {
       const int dv = whole ? v : metal::min(vec0 + v, M - 1) - row0;
-      const float4 xj = float4(*(const device vec<T, 4>*)(xb + dv * x_stride + k0 + 4 * j));
+      const device T* xp = xb + dv * x_stride + k0 + 4 * j;
       _Pragma("clang loop unroll(full)")
-      for (int rb = 0; rb < RB; rb++) {
-        acc[rb][v] += dot(w4[rb], xj);
+      for (int jj = 0; jj < JS; jj++) {
+        float4 xj;
+        if (JS == 2) {
+          const uint4 u = *(const device uint4*)xp;
+          xj = float4(as_type<vec<T, 4>>(jj == 0 ? u.xy : u.zw));
+        } else {
+          xj = float4(*(const device vec<T, 4>*)(xp + 4 * jj));
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int rb = 0; rb < RB; rb++) {
+          acc[rb][v] += dot(w4[rb][jj], xj);
+        }
       }
     }
   }
