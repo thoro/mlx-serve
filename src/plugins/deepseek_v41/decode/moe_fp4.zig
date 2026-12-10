@@ -2111,6 +2111,12 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
     }
 }
 
+/// Deals the routes bench no longer times.
+fn benchSkips(name: []const u8) bool {
+    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192", "plan1" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
 /// The least of three timings of a deal's chain, the dependency op taken off.
 fn dealUs(c: *RowsCtx, dep_us: f64) !f64 {
     _ = try moe_up.firstCallMs(c);
@@ -2209,8 +2215,8 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         std.debug.print("[route-bench] rows={d} sets={d} experts={d:.1} (+1 shared, {d:.2} MB an expert on this rank) floor={d:.1} us: twin {d:.1} us ({d:.0}% of floor), launches in 16-row slices {d:.1} us ({d:.0}% of floor), sorted experts {d:.1} us ({d:.0}% of floor)\n", .{ rows, n, experts, per[0] / 1e6, floor_us, us[0], 100 * floor_us / us[0], us[1], 100 * floor_us / us[1], us[2], 100 * floor_us / us[2] });
         // The twin's other deals, one line each, against the same dependency op.
         for (bench_tunes[1..]) |bt| {
-            // The gate is not in this chain.
-            if (bt.t.gate != 1) continue;
+            // The gate is not in this chain; the older deals are measured (TW2B).
+            if (bt.t.gate != 1 or benchSkips(bt.name)) continue;
             var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = bt.t, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
             defer c.free();
             const t_us = dealUs(&c, dep_us) catch |e| {
