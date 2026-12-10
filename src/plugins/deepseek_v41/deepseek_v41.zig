@@ -705,8 +705,9 @@ pub const Dsv41Model = struct {
     /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
     /// row its own state's commit's words. Each rank reads its own.
     commit_exact: bool = false,
-    /// `dsv41-commit-early`, rank 0: a group round's kept rows go to the DSpark windows on the GPU as soon as the round
-    /// accepts them, the other ranks told at once (`finishVerifyGroup`), not with the next draft.
+    /// `dsv41-commit-early`, rank 0: a DSpark round's kept rows (a group's, or the module's lone state's) go to the DSpark
+    /// windows on the GPU as soon as the round accepts them, the other ranks told at once (`finishVerifyGroup`), not with
+    /// the next draft.
     commit_early: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
@@ -2501,7 +2502,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
         m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
-        if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a group verify's kept rows go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
+        if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
@@ -13005,7 +13006,8 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
     const t0 = monoUs();
     // The engine has read the verify back: the GPU idles until the next draft is committed.
     gapStart(m);
-    try finishVerify(m, gpa, st, keep_n);
+    // `commit_early`: the module's lone state, as the other ranks know it (`draftRows`).
+    if (m.commit_early and m.dec_state != null and st == &m.dec_state.?) try finishVerifyGroup(m, gpa, &.{st}, &.{m.state_gen}, &.{keep_n}) else try finishVerify(m, gpa, st, keep_n);
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
     @memcpy(tokens, pending.verify[0..keep_n]);

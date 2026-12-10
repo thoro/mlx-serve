@@ -296,7 +296,7 @@ fn sameWindows(gpa: std.mem.Allocator, a: *const dsv41.State, b: *const dsv41.St
     return true;
 }
 
-test "dsv41 commit early: the workers follow rank 0's group commit when it accepts; their windows are rank 0's and the next drafts the whole model's" {
+test "dsv41 commit early: the workers follow rank 0's group and lone commits when it accepts; their windows are rank 0's and the next drafts the whole model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var ms = try Models.init(gpa, .{});
@@ -327,43 +327,48 @@ test "dsv41 commit early: the workers follow rank 0's group commit when it accep
     defer r0.commit_early = false;
     dsv41.clusterHooks().tp_commit = &Committed.send;
     defer dsv41.clusterHooks().tp_commit = null;
-    // Round 0 keeps 3 of 4 rows on the first state and 2 on the second; round 1 keeps 1 and 4, and worker 1 is told
-    // one row less on the first state (the control: its windows then differ from rank 0's).
-    const rounds = [_][2]usize{ .{ 3, 2 }, .{ 1, 4 } };
-    for (rounds, 0..) |keeps, round| {
+    // Round 0 keeps 3 of 4 rows on the first state and 2 on the second; round 1 is the first state's lone round (it
+    // keeps 2); round 2 keeps 1 and 4, and worker 1 is told one row less on the first state (the control: its windows
+    // then differ from rank 0's).
+    const Round = struct { n: usize, keeps: [2]usize };
+    const rounds = [_]Round{ .{ .n = 2, .keeps = .{ 3, 2 } }, .{ .n = 1, .keeps = .{ 2, 0 } }, .{ .n = 2, .keeps = .{ 1, 4 } } };
+    for (rounds, 0..) |rd, round| {
+        const n = rd.n;
+        const keeps = rd.keeps[0..n];
         for (fxs, 0..) |fx, i| {
             const pair = [_]*dsv41.State{ fx.state(), if (i == 0) &seconds[0] else worker_second[i - 1] };
-            for (pair) |st| try openVerify(fx, st, 4);
+            for (pair[0..n]) |st| try openVerify(fx, st, 4);
         }
-        for ([_]*dsv41.State{ ms.whole.state(), &seconds[0] }, keeps) |st, keep_n| try dsv41.finishVerify(ms.whole.m, gpa, st, keep_n);
+        for ((&[_]*dsv41.State{ ms.whole.state(), &seconds[0] })[0..n], keeps) |st, keep_n| try dsv41.finishVerify(ms.whole.m, gpa, st, keep_n);
         Committed.sends = 0;
-        try dsv41.finishVerifyGroup(r0, gpa, &.{ ms.rank[0].state(), worker_second[0] }, &gens, &keeps);
+        try dsv41.finishVerifyGroup(r0, gpa, (&[_]*dsv41.State{ ms.rank[0].state(), worker_second[0] })[0..n], gens[0..n], keeps);
         try testing.expectEqual(@as(usize, 1), Committed.sends);
-        try testing.expectEqualSlices(u64, &gens, Committed.gens[0..Committed.n]);
+        try testing.expectEqualSlices(u64, gens[0..n], Committed.gens[0..Committed.n]);
+        const planted_round = round == rounds.len - 1;
         for (1..ranks) |r| {
             var p0s: [2]usize = Committed.p0s[0..2].*;
-            const planted = round == 1 and r == 1;
+            const planted = planted_round and r == 1;
             if (planted) p0s[0] -= 1;
-            try dsv41.tpWorkerCommit(ms.rank[r].m, gpa, &parked[r], &gens, &p0s);
+            try dsv41.tpWorkerCommit(ms.rank[r].m, gpa, &parked[r], gens[0..n], p0s[0..n]);
             try testing.expectEqual(!planted, try sameWindows(gpa, ms.rank[0].state(), ms.rank[r].state()));
             try testing.expect(try sameWindows(gpa, worker_second[0], worker_second[r]));
         }
-        if (round == 1) break;
+        if (planted_round) break;
         // The next drafts: the workers find their verifies followed, and draft the whole model's ids.
         const t1s = [_]u32{ 7, 1000 };
         var want: [2]dsv41.DsparkDraft = undefined;
-        try dsv41.dsparkDraftBatched(ms.whole.m, gpa, &.{ ms.whole.state(), &seconds[0] }, &.{ 0, 0 }, &t1s, false, &want);
-        defer freeDrafts(gpa, &want);
+        try dsv41.dsparkDraftBatched(ms.whole.m, gpa, (&[_]*dsv41.State{ ms.whole.state(), &seconds[0] })[0..n], (&[_]u64{ 0, 0 })[0..n], t1s[0..n], false, want[0..n]);
+        defer freeDrafts(gpa, want[0..n]);
         var states: [ranks][]const *dsv41.State = undefined;
         var lists: [ranks][2]*dsv41.State = undefined;
         for (&lists, &states, 0..) |*l, *st, r| {
             l.* = .{ ms.rank[r].state(), worker_second[r] };
-            st.* = l[0..2];
+            st.* = l[0..n];
         }
         var got: [2]dsv41.DsparkDraft = undefined;
-        try groupDraft(gpa, &ms, states, &parked, &gens, &t1s, &got);
-        defer freeDrafts(gpa, &got);
-        try expectSameIds(&want, &got);
+        try groupDraft(gpa, &ms, states, &parked, gens[0..n], t1s[0..n], got[0..n]);
+        defer freeDrafts(gpa, got[0..n]);
+        try expectSameIds(want[0..n], got[0..n]);
         for (fxs) |fx| fx.state().n += 1;
         seconds[0].n += 1;
         for (worker_second) |st| st.n += 1;
