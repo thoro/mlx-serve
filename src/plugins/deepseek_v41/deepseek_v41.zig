@@ -534,6 +534,8 @@ pub const Dsv41Model = struct {
     /// Threads per threadgroup of the hc kernels, all four alike so the wide and decode-width stages sum in one order.
     hc_tg: usize = HC_TG,
     resident_hc_fuse: bool = false,
+    verify_hc_fuse: bool = false,
+    verify_hc_reported: bool = false,
     hc_t: hc_tiles.Plan = .off,
     dense_t: dense_tiles.Plan = dense_tiles.off,
     /// Threads per top-k threadgroup (`probeTopkThreads`); the picks are the same at any width.
@@ -2559,6 +2561,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try hcFuseInit(gpa, m);
     if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
+    // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
+    m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
+        cfg.hidden_size % m.hc_tg == 0 and env.on(.DSV41_VERIFY_HC_FUSE);
     try probeTopkThreads(gpa, m);
     if (mlx.streamIsGpu(s)) m.dec = try Dec.init(gpa, cfg);
     if (opts.tp != null and m.dec.moe_fp4 != null) {
@@ -3563,6 +3568,36 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     };
     return s;
 }
+
+fn verifyHcEnabled(m: *const Dsv41Model, rows: usize) bool {
+    return rows > region_rows and rows <= dec_rows and m.verify_hc_fuse;
+}
+
+fn verifyFfnHc(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const Split, hc: *const Hc, w: A) !Staged {
+    if (verifyHcEnabled(m, dim(x, 0))) return hcStage(sc, m, x, .{ .y = y, .sp = sp }, sp.pre, hc, w);
+    return hcExpandPreNorm(sc, m, x, y, sp, sp.pre, hc, w);
+}
+
+/// The first layer and an Engram layer take their mixes from the materialized input.
+fn verifyAttnHc(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, ly: *const Layer) !Normed {
+    if (verifyHcEnabled(m, dim(x, 0))) return (try hcMixNormFused(sc, m, x, pre, &ly.hc_attn, ly.attn_norm, null, try hcEps(sc, m))).n;
+    return hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
+}
+
+/// The MoE sum completes the next attention input except where Engram must write to it first.
+fn verifyHcTail(sc: *Scope, m: *const Dsv41Model, next: usize, x: A, y: A, sp: *const Split, ahead: *[4]A) !A {
+    if (next < m.n_layers) regular: {
+        for (m.engrams) |e| if (e.layer == next) break :regular;
+        const ly = &m.layers[next];
+        const stage = try hcStage(sc, m, x, .{ .y = y, .sp = sp }, sp.pre, &ly.hc_attn, ly.attn_norm);
+        for (ahead, [_]A{ stage.sp.pre, stage.sp.post, stage.sp.comb, stage.h }) |*slot, v| hold(slot, v);
+        return stage.x1;
+    }
+    const stream = try hcExpand(sc, x, y, sp);
+    for (ahead) |*v| hold(v, none);
+    return stream;
+}
+
 /// scratch_x1.zig: rows from which a wide layer's streams after its attention go into the prompt's x1 region.
 const scratch_rows = 4096;
 /// scratch_x1.zig: `hcExpandPreNorm` of a wide layer whose streams `x1` are written into the prompt's x1
@@ -6613,7 +6648,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
             pre.* = p[1];
             return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
         }
-        if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
+        if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre, null);
         return ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
@@ -6669,7 +6704,7 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
     try m.solo.commitEarly(li, .sum_rows, &ao);
-    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre, null);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
 
@@ -6805,7 +6840,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 /// A tensor split's FFN over a stretch of rows (a decode batch, or a batched verify of up to `batch_rows`), from the
 /// summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
-fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
+fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
@@ -6817,7 +6852,16 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     if (lapped) try dlap(m, .experts, &.{part});
     const sum = try tpSum(sc, m, part);
     if (lapped) try dlap(m, .moe_sum, &.{sum});
-    return hcExpand(sc, p[0], sum, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
+    const sp: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
+    if (ahead) |a| {
+        const stream = try verifyHcTail(sc, m, li + 1, p[0], sum, &sp, a);
+        if (!m.verify_hc_reported and a[0].ctx != null) {
+            log.info("[hc-fuse] tensor rank {d} fused verify FFN and next attention at {d} rows (layer {d})\n", .{ m.tp.?.rank, dim(x, 0), li });
+            m.verify_hc_reported = true;
+        }
+        return stream;
+    }
+    return hcExpand(sc, p[0], sum, &sp);
 }
 
 /// A block's FFN stretch (a decode batch, or a batched verify of up to `batch_rows`) from the attention's output `ao`
@@ -10383,7 +10427,7 @@ fn RegionBody(comptime kind: Region) type {
             switch (kind) {
                 // x, the previous FFN mix -> the attention's mix and its normed input
                 .attn_in => {
-                    const pa = try hcPreNorm(&sc, m, a[0], a[1], &ly.hc_attn, ly.attn_norm);
+                    const pa = try verifyAttnHc(&sc, m, a[0], a[1], ly);
                     res.* = mlx.mlx_vector_array_new_data(&.{ pa.sp.pre, pa.sp.post, pa.sp.comb, pa.h }, 4);
                 },
                 // the attention's input and position -> its query, window row and query latent
@@ -10412,7 +10456,7 @@ fn RegionBody(comptime kind: Region) type {
                 // `ffn` up to the router: the new stream, the FFN's mix, its normed input and its routes
                 .ffn_pre => {
                     const sa: Split = .{ .pre = a[2], .post = a[3], .comb = a[4] };
-                    const pf = try hcExpandPreNorm(&sc, m, a[0], a[1], &sa, a[2], &ly.hc_ffn, ly.ffn_norm);
+                    const pf = try verifyFfnHc(&sc, m, a[0], a[1], &sa, &ly.hc_ffn, ly.ffn_norm);
                     const r = try routeFrom(&sc, m, ly, try gateRows(&sc, m, ly, pf.h), none);
                     res.* = mlx.mlx_vector_array_new_data(&.{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts }, 7);
                 },
@@ -11456,8 +11500,11 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         }
     }
     try dlap(m, .setup, held);
+    var next_attn: [4]A = @splat(none);
+    const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
+    defer for (&next_attn) |*v| hold(v, none);
     for (0..m.n_layers) |li| {
-        try batchedLayer(m, gpa, states, &sp, li);
+        try batchedLayer(m, gpa, states, &sp, li, ahead);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
         // whole hands those, not each state's views of them: a view is evaluated only where a later stage reads it.
@@ -11509,7 +11556,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
 }
 
 /// Layer `li` of `extendBatched`: one stretch over every state's rows (`stretchAt`), attention per state.
-fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize) !void {
+fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, ahead: ?*[4]A) !void {
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -11549,7 +11596,9 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     }
     const x = if (whole) sp.whole[0] else if (engram_x.ctx != null) engram_x else try sc.concat(parts, 0);
     var a: [4]A = undefined; // the attention's pre, post, comb; its input
-    try runRegion(&sc, m, li, .attn_in, &.{ x, if (whole) sp.whole[1] else try sc.concat(sp.pres, 0) }, &a);
+    if (ahead != null and ahead.?[0].ctx != null) {
+        a = ahead.?.*;
+    } else try runRegion(&sc, m, li, .attn_in, &.{ x, if (whole) sp.whole[1] else try sc.concat(sp.pres, 0) }, &a);
     try dlap(m, .attn_in, &a);
     // The projections read their weights once for every state's rows; the rope, the state and the attention are each
     // state's own.
@@ -11586,7 +11635,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         defer if (m.dprof) |*p| {
             p.in_ffn = false;
         };
-        o[0] = try tpFfn(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        o[0] = try tpFfn(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead);
         try dlap(m, .hc_expand, &o);
     } else {
         o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
@@ -11819,7 +11868,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         p.in_ffn = false;
     };
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, s, &w.sa, &pre);
+    const y = try tpFfn(sc, m, li, x, s, &w.sa, &pre, null);
     try dlap(m, .hc_expand, &.{ y, pre });
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
@@ -16152,6 +16201,107 @@ test "dsv41 resident FFN fusion preserves every expanded, normalized and split w
     try expectBits(got.sp.pre, want.sp.pre);
     try expectBits(got.sp.post, want.sp.post);
     try expectBits(got.sp.comb, want.sp.comb);
+}
+
+const VerifyHcInputs = struct {
+    x: A,
+    y: A,
+    sp: Split,
+    hc: Hc,
+    w: A,
+
+    fn init(sc: *Scope, rows: c_int, seed: u64) !VerifyHcInputs {
+        return .{
+            .x = try bfRandom(sc, seed, &.{ rows, 4, 5120 }, 0, 1),
+            .y = try randomNormal(sc, seed + 1, &.{ rows, 5120 }, .float32, 0, 1),
+            .sp = .{
+                .pre = try randomNormal(sc, seed + 2, &.{ rows, 4 }, .float32, 0.5, 0.2),
+                .post = try randomNormal(sc, seed + 3, &.{ rows, 4 }, .float32, 1, 0.2),
+                .comb = try randomNormal(sc, seed + 4, &.{ rows, 4, 4 }, .float32, 0.25, 0.1),
+            },
+            .hc = .{
+                .fn_w = try randomNormal(sc, seed + 5, &.{ 24, 20480 }, .float32, 0, 0.01),
+                .scale = try randomNormal(sc, seed + 6, &.{24}, .float32, 1, 0.2),
+                .base = try randomNormal(sc, seed + 7, &.{24}, .float32, 0, 0.1),
+            },
+            .w = try bfRandom(sc, seed + 8, &.{5120}, 1, 0.1),
+        };
+    }
+};
+
+test "dsv41 verify HC fusion selects only enabled widths between 17 and 64" {
+    var m: Dsv41Model = undefined;
+    for ([_]bool{ false, true }) |on| {
+        m.verify_hc_fuse = on;
+        for ([_]usize{ 1, 16, 17, 32, 48, 58, 64, 65, 8192 }) |rows|
+            try testing.expectEqual(on and rows >= 17 and rows <= 64, verifyHcEnabled(&m, rows));
+    }
+}
+
+test "dsv41 verify HC fusion keeps every stream, norm and split bit at 17, 32, 48, 58 and 64 rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    defer _ = mlx.mlx_stream_free(m.s);
+    try probeHcThreads(gpa, &m);
+    try hcFuseInit(gpa, &m);
+    if (hcf_k == null) return error.SkipZigTest;
+    const expectBits = @import("../../mlx/ops.zig").expectBitEqual;
+    var layers: [2]Layer = undefined;
+    m.layers = &layers;
+    m.n_layers = layers.len;
+    for ([_]c_int{ 17, 32, 48, 58, 64 }) |rows| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const f = try VerifyHcInputs.init(&sc, rows, @intCast(rows));
+        layers[1].hc_attn = f.hc;
+        layers[1].attn_norm = f.w;
+        const x1 = try hcExpand(&sc, f.x, f.y, &f.sp);
+        const eps = try hcEps(&sc, &m);
+        const z = try hcMixWide(&sc, &m, x1, &f.hc, eps);
+        const stock = try hcNorm(&sc, &m, z, x1, f.sp.pre, f.w, eps);
+        const words = [_]A{ stock.sp.pre, stock.sp.post, stock.sp.comb, stock.h };
+        var ahead: [4]A = @splat(none);
+        defer for (&ahead) |*v| hold(v, none);
+
+        m.verify_hc_fuse = false;
+        const off = try verifyFfnHc(&sc, &m, f.x, f.y, &f.sp, &f.hc, f.w);
+        try testing.expect(off.z.ctx == null);
+        m.verify_hc_fuse = true;
+        const on = try verifyFfnHc(&sc, &m, f.x, f.y, &f.sp, &f.hc, f.w);
+        try expectBits(on.z, z);
+        try expectBits(on.x1, x1);
+        for ([_]A{ on.sp.pre, on.sp.post, on.sp.comb, on.h }, words) |got, want| try expectBits(got, want);
+
+        m.engrams = &.{};
+        const stream = try verifyHcTail(&sc, &m, 1, f.x, f.y, &f.sp, &ahead);
+        try expectBits(stream, x1);
+        for (ahead, words) |got, want| try expectBits(got, want);
+
+        // A post value in place of the previous pre must break the normalized words.
+        const bad = try hcStage(&sc, &m, f.x, .{ .y = f.y, .sp = &f.sp }, f.sp.post, &f.hc, f.w);
+        try testing.expect(!(try @import("../../sdk/testing/parity.zig").bf16BitEqual(bad.h, stock.h, sc.s)));
+
+        // Halving TG changes only the mix reduction tree; the f32 word comparison must catch it.
+        if (m.hc_tg > 32) {
+            const granted = m.hc_tg;
+            m.hc_tg /= 2;
+            defer m.hc_tg = granted;
+            const reordered = try hcMixWide(&sc, &m, x1, &f.hc, eps);
+            try testing.expect((try rowsDiff(&sc, z, reordered)).words > 0);
+        }
+
+        var eng: [1]EngramLayer = undefined;
+        eng[0].layer = 1;
+        m.engrams = &eng;
+        try expectBits(try verifyHcTail(&sc, &m, 1, f.x, f.y, &f.sp, &ahead), x1);
+        for (ahead) |v| try testing.expect(v.ctx == null);
+        const plain = try verifyAttnHc(&sc, &m, x1, f.sp.pre, &layers[1]);
+        for ([_]A{ plain.sp.pre, plain.sp.post, plain.sp.comb, plain.h }, words) |got, want| try expectBits(got, want);
+    }
 }
 
 test "dsv41 hc: a decode-width stage gives the wide path's mixes, split, norm and expanded stream bit for bit" {
