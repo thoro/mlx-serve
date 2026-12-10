@@ -108,18 +108,53 @@ pub fn window(m: *const dsv41.Dsv41Model, st: *const dsv41.State) usize {
     return @min(m.cfg.sliding_window, st.n);
 }
 
+/// The longest softmax row (a window and a block) MLX's `sum` reduces one element after the other
+/// (reduce.cpp `row_reduce_general_dispatch`: `row_reduce_small` to 64 elements); a longer row, up to 512 elements,
+/// is reduced by a threadgroup of 32 threads, thread t taking elements 4 t .. 4 t + 3 of each 128.
+pub const SUM_SMALL: usize = 64;
+pub const SUM_ONE_SIMD: usize = 512;
+
+/// Whether two states' softmax rows (`a` and `b` keys) can share a padded call: both in the sequential class or both
+/// in the one-simdgroup class. Zeros appended to a row then join each partial sum after its own elements, so the
+/// row's sum keeps its bits; across the classes the order of a row's own elements would change.
+pub fn sameSumClass(a: usize, b: usize) bool {
+    if (a > SUM_ONE_SIMD or b > SUM_ONE_SIMD) return a == b;
+    return (a <= SUM_SMALL) == (b <= SUM_SMALL);
+}
+
+/// Whether states `a` and `b` can share a `heads` call at a block of `B`: equal windows, or with `ragged` windows
+/// whose softmax rows are of one sum class.
+pub fn joins(m: *const dsv41.Dsv41Model, a: *const dsv41.State, b: *const dsv41.State, B: usize) bool {
+    const wa = window(m, a);
+    const wb = window(m, b);
+    return wa == wb or (m.stage_ragged and sameSumClass(wa + B, wb + B));
+}
+
 /// Stage `si`'s heads (`ly`) for `states`' draft rows, `B` a state, from their projections `rows` (`[G * B, H, hd]`
 /// queries, `[G * B, hd]` window rows), inverse-roped: each state's rows are its own `dsparkHeads`' words. Null where
-/// the run does not serve: fewer than 2 or more than `MAX_STATES` states, windows of different lengths, or a ring of
-/// another dtype than the window rows.
+/// the run does not serve: fewer than 2 or more than `MAX_STATES` states, windows the run cannot join (`joins`), or
+/// a ring of another dtype than the window rows.
+///
+/// Windows of different lengths (`Dsv41Model.stage_ragged`): each state's products keep its own shapes; its logits
+/// are padded with -inf to the run's longest row before the softmax's ops, so a pad is 0 after the exp and adds
+/// nothing to the row's sum, and the values' product reads the row without its pad.
 pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv41.Layer, si: usize, states: []const *dsv41.State, rows: dsv41.Proj, B: usize) !?A {
     const G = states.len;
     if (G < 2 or G > MAX_STATES or B == 0 or B > 16) return null;
-    const W = window(m, states[0]);
     const dt = mlx.mlx_array_dtype(rows.kv);
-    for (states) |st| if (window(m, st) != W or mlx.mlx_array_dtype(st.ds[si].buf) != dt) return null;
+    var wk: [MAX_STATES]usize = undefined;
+    var off: [MAX_STATES + 1]usize = undefined;
+    off[0] = 0;
+    var Wk: usize = 0;
+    var even = true;
+    for (states, 0..) |st, g| {
+        if (!joins(m, states[0], st, B) or mlx.mlx_array_dtype(st.ds[si].buf) != dt) return null;
+        wk[g] = window(m, st) + B;
+        off[g + 1] = off[g] + wk[g];
+        Wk = @max(Wk, wk[g]);
+        even = even and wk[g] == wk[0];
+    }
     const R = G * B;
-    const Wk = W + B;
     const hd = m.cfg.head_dim;
     const a = sc.a;
     const pos_v = try a.alloc(i32, R);
@@ -132,13 +167,14 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const kv = try dsv41.kvRows(sc, m, &k.batch, ly, m.rope_plain.fwd, rows.kv, pos);
     // Each state's keys: its window's rows from its ring, then its draft rows.
     var srcs: [SRCS]A = undefined;
-    const map = try a.alloc(i32, 2 * G * Wk);
+    const map = try a.alloc(i32, 2 * off[G]);
     defer a.free(map);
     for (states, 0..) |st, g| {
         const ring = &st.ds[si];
         srcs[g] = ring.buf;
-        for (0..Wk) |r| {
-            const at = 2 * (g * Wk + r);
+        const W = wk[g] - B;
+        for (0..wk[g]) |r| {
+            const at = 2 * (off[g] + r);
             map[at] = if (r < W) @intCast(g) else SRCS - 1;
             map[at + 1] = @intCast(if (r < W) (st.n - W + r) % ring.cap else g * B + r - W);
         }
@@ -149,13 +185,20 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const qf = try sc.astype(q, .float32);
     var part: [MAX_STATES]A = undefined;
     const H: usize = @intCast(mlx.getShape(qf)[1]);
-    const jn = m.stage_join;
+    const jn: Join = if (even) m.stage_join else .{};
     // A state's keys as one batch entry: a batched product reads each state's own rows.
     const keys3 = if (jn.qk or jn.pv) try sc.reshape(keys, &.{ ci(G), ci(Wk), ci(hd) }) else keys;
     const raw = if (jn.qk)
         try sc.reshape(try sc.matmul(try sc.reshape(qf, &.{ ci(G), ci(B * H), ci(hd) }), try sc.transpose(keys3, &.{ 0, 2, 1 })), &.{ ci(R), ci(H), ci(Wk) })
     else blk: {
-        for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(qf, 0, g * B, (g + 1) * B), try sc.t2(try sc.slice(keys, 0, g * Wk, (g + 1) * Wk)));
+        const fill: A = if (even) .{ .ctx = null } else try sc.f(if (m.stage_ragged_plant) std.math.inf(f32) else -std.math.inf(f32));
+        for (part[0..G], 0..) |*x, g| {
+            x.* = try sc.matmul(try sc.slice(qf, 0, g * B, (g + 1) * B), try sc.t2(try sc.slice(keys, 0, off[g], off[g + 1])));
+            if (wk[g] < Wk) {
+                var o = mlx.mlx_array_new();
+                x.* = try sc.res(mlx.mlx_pad(&o, x.*, &[_]c_int{2}, 1, &[_]c_int{0}, 1, &[_]c_int{ci(Wk - wk[g])}, 1, fill, "constant", sc.s), &o);
+            }
+        }
         break :blk try join(sc, k.rows, part[0..G], B);
     };
     const logits = try sc.mul(raw, try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
@@ -165,7 +208,10 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const pvs = if (jn.pv)
         try sc.reshape(try sc.matmul(try sc.reshape(p, &.{ ci(G), ci(B * H), ci(Wk) }), keys3), &.{ ci(R), ci(H), ci(hd) })
     else blk: {
-        for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(p, 0, g * B, (g + 1) * B), try sc.slice(keys, 0, g * Wk, (g + 1) * Wk));
+        for (part[0..G], 0..) |*x, g| {
+            const pg = try sc.slice(p, 0, g * B, (g + 1) * B);
+            x.* = try sc.matmul(if (wk[g] < Wk) try sc.slice(pg, 2, 0, wk[g]) else pg, try sc.slice(keys, 0, off[g], off[g + 1]));
+        }
         break :blk try join(sc, k.rows, part[0..G], B);
     };
     const o = try sc.astype(try sc.div(pvs, denom), m.act);
@@ -273,3 +319,11 @@ test "dsv41 stage rows: the declared launch is the wrapper's, byte for byte" {
         try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{got}));
     }
 }
+
+test "dsv41 stage attn: softmax rows share a padded call only inside one of MLX's sum classes" {
+    const t = std.testing;
+    try t.expect(sameSumClass(4, 64) and sameSumClass(65, 133) and sameSumClass(133, 512));
+    try t.expect(!sameSumClass(64, 65) and !sameSumClass(4, 133));
+    try t.expect(sameSumClass(600, 600) and !sameSumClass(512, 513) and !sameSumClass(600, 700));
+}
+

@@ -711,6 +711,11 @@ pub const Dsv41Model = struct {
     /// `dsv41-draft-attn-join`: the run's states take one batched product each for the logits (`qk`) and the values
     /// (`pv`) instead of one a state. Each rank reads its own.
     stage_join: dkern.stage_attn.Join = .{},
+    /// `dsv41-draft-attn-ragged`: a run of states whose windows differ (contexts under the sliding window) takes the
+    /// batched stage attention too, each state's logits padded to the run's longest row (`stage_attn.heads`). Each rank
+    /// reads its own. `stage_ragged_plant`: the pad is +inf, not -inf (the bit test's control, never served).
+    stage_ragged: bool = false,
+    stage_ragged_plant: bool = false,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -2698,6 +2703,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.n_mtp = n_stages;
         if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
         m.stage_join = dkern.stage_attn.Join.parse(env.span(.DSV41_DRAFT_ATTN_JOIN));
+        m.stage_ragged = env.on(.DSV41_DRAFT_ATTN_RAGGED) and m.stage_attn != null;
+        if (m.stage_ragged) log.info("deepseek_v41: dsv41-draft-attn-ragged: a batched draft's states with windows of different lengths share the stage attention's softmax (rows of one sum class a call)\n", .{});
         if (m.stage_join.qk or m.stage_join.pv) log.info("deepseek_v41: dsv41-draft-attn-join: a batched draft's stage attention takes one product over its states for{s}{s}\n", .{ if (m.stage_join.qk) " the logits" else "", if (m.stage_join.pv) " the values" else "" });
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
@@ -12735,9 +12742,8 @@ pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, state
     var n: usize = 0;
     var lo: usize = 0;
     while (lo < states.len) {
-        const w = dkern.stage_attn.window(m, states[lo]);
         var hi = lo + 1;
-        while (hi < states.len and hi - lo < dkern.stage_attn.MAX_STATES and dkern.stage_attn.window(m, states[hi]) == w) hi += 1;
+        while (hi < states.len and hi - lo < dkern.stage_attn.MAX_STATES and dkern.stage_attn.joins(m, states[lo], states[hi], B)) hi += 1;
         if (m.stage_attn) |*k| if (try dkern.stage_attn.heads(sc, m, k, ly, si, states[lo..hi], try projRows(sc, rows, lo * B, hi * B), B)) |h| {
             parts[n] = h;
             n += 1;
