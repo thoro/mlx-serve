@@ -46,19 +46,18 @@ pub fn sumKernel(plant: bool) !mlx.mlx_fast_metal_kernel {
     return slot.*.?;
 }
 
-/// The threads of a part launch's threadgroup: 24 / ms simdgroups. The norm threadgroups run the tiled kernel's
-/// stripes, so with them a threadgroup's threads divide the stock 1024.
+/// The threads of a part launch's threadgroup: 24 / ms simdgroups. The norm threadgroups run the stock threads in
+/// stripes of that many (a last stripe past the stock count sits out whole simdgroups).
 pub fn threads(mixes: usize, ms: usize) usize {
     return mixes / ms * 32;
 }
 
 pub fn normFits(tg: usize, mixes: usize, ms: usize) bool {
-    const t = threads(mixes, ms);
-    return mixes % ms == 0 and tg % t == 0;
+    return mixes % ms == 0 and tg % 32 == 0 and threads(mixes, ms) <= tg;
 }
 
 test "hc_mix_g serves the release stream at the stock 1024 threads only" {
-    try std.testing.expect(normFits(1024, 24, 3) and normFits(1024, 24, 6) and !normFits(1024, 24, 4) and !normFits(1024, 24, 2));
+    try std.testing.expect(normFits(1024, 24, 3) and normFits(1024, 24, 4) and normFits(1024, 24, 6) and !normFits(1024, 24, 5));
     try std.testing.expect(serves(1024, 8192, 4, 5120, 24, .bfloat16));
     try std.testing.expect(!serves(512, 8192, 4, 5120, 24, .bfloat16));
     try std.testing.expect(!serves(1024, 128, 4, 5120, 24, .bfloat16));

@@ -4,7 +4,8 @@
 // thread's statements, the simd sums the stock simd sums. Out: the simdgroup sums `part` [L, MIX, TG / 32] and the square
 // sums `pss` [L, TG / 32]; hc_mix_sum.metal adds them over g as the stock threadgroup does.
 // HC_NORM: threadgroup x = TG / 32 + r collapses row r of the run with `cpre` and rms-norms it with `w` (and `w2` into
-// `h2`), hc_mix_tiled.metal's norm statements at WG threads (the stock TG threads' stripes, their sums in their order).
+// `h2`), hc_mix_tiled.metal's norm statements at WG threads (the stock TG threads in stripes of WG, each stock thread's
+// sums in its order, the simd sums the stock simdgroups').
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int g = threadgroup_position_in_grid.x, r0 = threadgroup_position_in_grid.y * RT;
 const int N = fn_shape[1], MIX = fn_shape[0], L = x_shape[0];
@@ -13,21 +14,25 @@ constexpr int G = TG / 32;
 #ifdef HC_NORM
 threadgroup float squares[TG / 32][1];
 if (g >= G) {
+  // The stock threads' stripes of WG (a multiple of 32, not always a divisor of TG: a simdgroup past the stock TG
+  // threads sits out).
+  constexpr int S = (TG + WG - 1) / WG, C = (D + TG - 1) / TG;
   const uint tid = thread_index_in_threadgroup;
   const int l = r0 + g - G;
   if (l >= L) return;
-  T held[(D + WG - 1) / WG];
+  T held[S][C];
   #pragma clang loop unroll(full)
-  for (int stripe = 0; stripe < TG / WG; ++stripe) {
+  for (int stripe = 0; stripe < S; ++stripe) {
+    if (stripe * WG + 32 * int(sg) >= TG) continue;
     float ss = 0.0f;
     #pragma clang loop unroll(full)
-    for (int chunk = 0; chunk < (D + TG - 1) / TG; ++chunk) {
-      const int d = chunk * TG + stripe * WG + tid;
+    for (int chunk = 0; chunk < C; ++chunk) {
+      const int d = chunk * TG + stripe * WG + int(tid);
       if (d >= D) continue;
       float h = 0.0f;
       for (int j = 0; j < HC; ++j) h += cpre[l * HC + j] * float(x[(size_t(l) * HC + j) * D + d]);
       const T hb = T(h);
-      held[chunk * (TG / WG) + stripe] = hb;
+      held[stripe][chunk] = hb;
       ss += float(hb) * float(hb);
     }
     const float s = metal::simd_sum(ss);
@@ -38,13 +43,17 @@ if (g >= G) {
   for (int gg = 0; gg < TG / 32; ++gg) tot += squares[gg][0];
   const float inv = metal::precise::rsqrt(tot / float(D) + eps[0]);
   #pragma clang loop unroll(full)
-  for (int i = 0; i < (D + WG - 1) / WG; ++i) {
-    const int d = i * WG + tid;
-    if (d >= D) continue;
-    const size_t o = size_t(l) * D + d;
-    const T normed = T(float(held[i]) * inv);
-    h_out[o] = w[d] * normed;
-    if (H2 != 0) h2[o] = w2[d] * normed;
+  for (int stripe = 0; stripe < S; ++stripe) {
+    if (stripe * WG + 32 * int(sg) >= TG) continue;
+    #pragma clang loop unroll(full)
+    for (int chunk = 0; chunk < C; ++chunk) {
+      const int d = chunk * TG + stripe * WG + int(tid);
+      if (d >= D) continue;
+      const size_t o = size_t(l) * D + d;
+      const T normed = T(float(held[stripe][chunk]) * inv);
+      h_out[o] = w[d] * normed;
+      if (H2 != 0) h2[o] = w2[d] * normed;
+    }
   }
   return;
 }
