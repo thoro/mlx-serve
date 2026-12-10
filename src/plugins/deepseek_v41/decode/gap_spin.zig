@@ -11,13 +11,22 @@ const log = @import("../../../sdk/util/log.zig");
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
-/// The kernel's loop, a volatile read a step (else the compiler reads the word once) or an atomic one.
-const sources = [_][*:0]const u8{
-    "const volatile device uint* f = (const volatile device uint*)flag; const uint w = want[0], n = want[1]; uint i = 0; while (i < n && f[0] == w) i++; y[0] = i;",
-    "volatile device atomic_uint* f = (volatile device atomic_uint*)flag; const uint w = want[0], n = want[1]; uint i = 0; while (i < n && atomic_load_explicit(f, memory_order_relaxed) == w) i++; y[0] = i;",
+/// A kernel form: `header` at file scope, `body` the loop.
+const Form = struct { header: [*:0]const u8, body: [*:0]const u8 };
+
+/// The loop, most likely to see the host's store first: MLX's fence form (a system-coherent word behind a
+/// system-scope fence a step; the scope by value, the runtime compiler has no name for it), then a volatile read a
+/// step, then an atomic one.
+const forms = [_]Form{
+    .{
+        .header = "#pragma METAL internals : enable\n#include <metal_atomic>\n",
+        .body = "volatile coherent(system) device uint* f = (volatile coherent(system) device uint*)flag; const uint w = want[0], n = want[1]; uint i = 0; while (i < n) { metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, static_cast<metal::thread_scope>(3)); if (f[0] != w) break; i++; } y[0] = i;",
+    },
+    .{ .header = "", .body = "const volatile device uint* f = (const volatile device uint*)flag; const uint w = want[0], n = want[1]; uint i = 0; while (i < n && f[0] == w) i++; y[0] = i;" },
+    .{ .header = "", .body = "volatile device atomic_uint* f = (volatile device atomic_uint*)flag; const uint w = want[0], n = want[1]; uint i = 0; while (i < n && atomic_load_explicit(f, memory_order_relaxed) == w) i++; y[0] = i;" },
 };
 
-/// What a spin step takes on an M5 Ultra, for the step cap.
+/// The least a spin step takes on an M5 Ultra (the volatile form), for the first step cap; `init` measures the form.
 const step_ns = 14;
 
 fn nowUs() i64 {
@@ -34,6 +43,9 @@ pub const Spin = struct {
     /// The running launch's output (none: nothing runs).
     out: A = none,
     max_steps: u32,
+    /// The form in use (`forms`) and what one of its steps takes, measured at `init`.
+    form: usize = 0,
+    step_ns: u64 = step_ns,
     starts: u64 = 0,
     failed: bool = false,
 
@@ -48,28 +60,32 @@ pub const Spin = struct {
         errdefer _ = mlx.mlx_array_free(flag);
         try mlx.check(mlx.mlx_array_eval(flag));
         const steps: u32 = @intCast(@min(max_us * 1000 / step_ns, std.math.maxInt(u32)));
-        for (sources) |src| {
-            var sp: Spin = .{ .dev = dev, .s = s, .k = try build(src), .flag = flag, .max_steps = steps };
+        for (forms, 0..) |form, fi| {
+            var sp: Spin = .{ .dev = dev, .s = s, .k = try build(form), .flag = flag, .max_steps = steps, .form = fi };
             const ok = sp.endsWhenTold() catch blk: {
                 // A form the compiler refuses: MLX's message is dropped, the next form is tried.
                 var buf: [512]u8 = undefined;
                 _ = mlx.takeError(&buf);
                 break :blk false;
             };
-            if (ok) return sp;
+            if (ok) {
+                sp.max_steps = @intCast(@min(max_us * 1000 / @max(sp.step_ns, 1), std.math.maxInt(u32)));
+                sp.starts = 0;
+                return sp;
+            }
             _ = mlx.mlx_fast_metal_kernel_free(sp.k);
         }
         return error.Dsv41GapSpinKernel;
     }
 
-    fn build(src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+    fn build(form: Form) !mlx.mlx_fast_metal_kernel {
         const ins = [_][*:0]const u8{ "flag", "want" };
         const outs = [_][*:0]const u8{"y"};
         const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new("dsv41_gap_spin", iv, ov, src, "", true, false);
+        const k = mlx.mlx_fast_metal_kernel_new("dsv41_gap_spin", iv, ov, form.body, form.header, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         return k;
     }
@@ -82,21 +98,33 @@ pub const Spin = struct {
         _ = mlx.mlx_device_free(sp.dev);
     }
 
-    /// The steps a launch stopped after ~200 us took: under the cap where the kernel sees the host's write.
+    /// Whether a launch stopped ~300 us in took fewer steps than its cap: the kernel sees the host's write. Measures
+    /// the form's step first, on a short launch left alone, so the cap is 20 ms whatever a step costs.
     fn endsWhenTold(sp: *Spin) !bool {
         const cap = sp.max_steps;
-        sp.max_steps = @max(cap, 2_000_000 / step_ns);
         defer sp.max_steps = cap;
+        sp.max_steps = 4000;
+        const t0 = nowUs();
+        _ = try sp.run(null);
+        sp.step_ns = @intCast(@max(@divTrunc((nowUs() - t0) * 1000, 4000), 1));
+        sp.max_steps = @intCast(@min(20_000_000 / sp.step_ns, std.math.maxInt(u32)));
+        return try sp.run(300) < sp.max_steps;
+    }
+
+    /// One launch waited for, stopped `stop_us` after it was committed (null: left alone): the steps it took.
+    fn run(sp: *Spin, stop_us: ?i64) !u32 {
         try sp.launch();
         var held = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(held);
         try mlx.check(mlx.mlx_array_set(&held, sp.out));
-        const t0 = nowUs();
-        while (nowUs() - t0 < 200) {}
-        sp.stop();
+        if (stop_us) |us| {
+            const t0 = nowUs();
+            while (nowUs() - t0 < us) {}
+            sp.stop();
+        }
         try mlx.check(mlx.mlx_array_eval(held));
-        const took = (mlx.mlx_array_data_uint32(held) orelse return error.NoData)[0];
-        return took < sp.max_steps;
+        sp.stop();
+        return (mlx.mlx_array_data_uint32(held) orelse return error.NoData)[0];
     }
 
     fn launch(sp: *Spin) !void {
@@ -147,24 +175,14 @@ fn gpuUnavailable() bool {
 
 test "dsv41 gap spin: a launch spins to its step cap, and ends early once the host stops it" {
     if (gpuUnavailable()) return error.SkipZigTest;
-    var sp = try Spin.init(1000);
+    var sp = try Spin.init(3000);
     defer sp.deinit();
-    for ([_]bool{ false, true }) |told| {
-        sp.start();
-        var held = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(held);
-        try mlx.check(mlx.mlx_array_set(&held, sp.out));
-        if (told) {
-            const t0 = nowUs();
-            while (nowUs() - t0 < 100) {}
-            sp.stop();
-        }
-        try mlx.check(mlx.mlx_array_eval(held));
-        const took = (mlx.mlx_array_data_uint32(held) orelse return error.NoData)[0];
-        std.debug.print("[gap-spin] {s}: {d} of {d} steps\n", .{ if (told) "stopped after 100 us" else "left alone", took, sp.max_steps });
-        if (told) try std.testing.expect(took < sp.max_steps) else try std.testing.expectEqual(sp.max_steps, took);
-        sp.stop();
-    }
+    const alone = try sp.run(null);
+    // Stopped once it runs (an idle GPU starts it ~100 us after the commit): some steps, far fewer than the cap.
+    const told = try sp.run(600);
+    std.debug.print("[gap-spin] form {d}, {d} ns a step: left alone {d} of {d} steps, stopped 600 us in {d}\n", .{ sp.form, sp.step_ns, alone, sp.max_steps, told });
+    try std.testing.expectEqual(sp.max_steps, alone);
+    try std.testing.expect(told > 0 and told < sp.max_steps / 2);
     try std.testing.expectEqual(@as(u64, 2), sp.starts);
 }
 
@@ -172,8 +190,9 @@ test "dsv41 gap spin ubench: a host round trip after a pause, the GPU idle and b
     if (!@import("decode.zig").ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
     const env = @import("../../../env.zig");
     if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
-    var sp = try Spin.init(3000);
+    var sp = try Spin.init(8000);
     defer sp.deinit();
+    std.debug.print("[gap-spin] form {d}, {d} ns a step\n", .{ sp.form, sp.step_ns });
     const gpu = mlx.gpuStream();
     var row: [16]f32 = undefined;
     for (&row, 0..) |*v, i| v.* = @floatFromInt(i);
@@ -182,7 +201,7 @@ test "dsv41 gap spin ubench: a host round trip after a pause, the GPU idle and b
     const one = mlx.mlx_array_new_data(&[_]f32{1}, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(one);
     // A trip as a lone round makes it: the host works for `pause`, commits, then waits and reads.
-    for ([_]i64{ 300, 1000 }) |pause| for ([_]bool{ false, true, false, true }) |beside| {
+    for ([_]i64{ 100, 300, 1000, 2500, 5000 }) |pause| for ([_]bool{ false, true, false, true }) |beside| {
         var times: [60]f64 = undefined;
         var check: f32 = 0;
         for (0..5 + times.len) |rep| {
