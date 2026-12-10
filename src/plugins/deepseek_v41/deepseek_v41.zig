@@ -21198,6 +21198,45 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
     }
 }
 
+extern "c" fn open_memstream(bufp: *?[*]u8, sizep: *usize) ?*std.c.FILE;
+
+/// `[layer-ops]` lines: the primitives MLX runs to evaluate `outs`, counted by name, most first.
+fn printOpCounts(gpa: std.mem.Allocator, outs: []const A) !void {
+    var buf: ?[*]u8 = null;
+    var len: usize = 0;
+    const f = open_memstream(&buf, &len) orelse return error.NoStream;
+    const v = mlx.mlx_vector_array_new_data(outs.ptr, outs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    const namer = mlx.mlx_node_namer_new();
+    defer _ = mlx.mlx_node_namer_free(namer);
+    const rc = mlx.mlx_print_graph(f, namer, v);
+    _ = std.c.fclose(f);
+    defer if (buf) |b| std.c.free(b);
+    try mlx.check(rc);
+    const text = if (buf) |b| b[0..len] else "";
+    var counts: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    defer counts.deinit(gpa);
+    var total: u32 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "Inputs") or std.mem.startsWith(u8, line, "Outputs")) continue;
+        const end = std.mem.indexOfAny(u8, line, " (") orelse line.len;
+        const g = try counts.getOrPut(gpa, line[0..end]);
+        if (!g.found_existing) g.value_ptr.* = 0;
+        g.value_ptr.* += 1;
+        total += 1;
+    }
+    const Ctx = struct {
+        vals: []const u32,
+        pub fn lessThan(c: @This(), a_index: usize, b_index: usize) bool {
+            return c.vals[a_index] > c.vals[b_index];
+        }
+    };
+    counts.sort(Ctx{ .vals = counts.values() });
+    std.debug.print("[layer-ops] one 1-row layer: {d} primitives\n", .{total});
+    for (counts.keys(), counts.values()) |k, n| std.debug.print("[layer-ops] {d} {s}\n", .{ n, k });
+}
+
 /// This thread's CPU time, us (0 where the clock is missing).
 fn threadCpuUs() i64 {
     var ts: std.c.timespec = undefined;
@@ -21233,6 +21272,21 @@ test "dsv41 plain host ubench: a tensor rank's lone decode step over 20 release-
         }
     }
     const st = &m.dec_state.?;
+    // One 1-row layer's primitives as MLX would run them (`mlx_print_graph`: a line a primitive), counted by name.
+    {
+        const x = try fx.stream(1);
+        defer _ = mlx.mlx_array_free(x);
+        var pre = try fx.cpre(1);
+        defer _ = mlx.mlx_array_free(pre);
+        const pre_in = pre;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var sh: Shared = .{};
+        const y = try soloLayerCut(&sc, m, st, lo, x, &pre, p0, &sh, .expand, izero);
+        pre = pre_in;
+        try printOpCounts(gpa, &.{y});
+        try evalAll(&.{y});
+    }
     // served: each layer handed to the GPU as it is built (`runLayers`' decode step); whole: built, then one evaluation.
     for ([_]usize{ 1, 3, 6 }) |rows| for ([_]bool{ true, false }) |served| {
         const x = try fx.stream(rows);
