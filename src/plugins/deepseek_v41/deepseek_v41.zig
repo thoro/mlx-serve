@@ -20826,3 +20826,152 @@ test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batc
         std.debug.print("[dec-proj-ubench] states=16 dspark commit={s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ if (arm == 1) "batched" else "per-state", t[reps / 2], t[0], t[reps - 1], reps });
     }
 }
+
+/// A tensor rank's decode layer in `blockFused`'s order, where the solo ubench can cut it.
+const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_pre, moe, sum_moe, expand };
+
+/// The solo ubench's wq_b threadgroups (0: `dkern.wq_b.groups()`), a free axis of the kernel.
+var solo_wq_groups: usize = 0;
+
+/// `x` plus zero times one word of each of `outs`: the next layer waits for them and reads the same stream.
+fn soloFeed(sc: *Scope, x: A, outs: []const A, izero: A) !A {
+    var t = izero;
+    for (outs) |o| t = try sc.add(t, try sc.astype(try sc.slice(try sc.reshape(o, &.{-1}), 0, 0, 1), .int32));
+    return sc.add(x, try sc.astype(try sc.mul(t, izero), mlx.mlx_array_dtype(x)));
+}
+
+/// `blockFused` on a tensor rank through stage `cut`: the new stream at `.expand` (`pre` then the FFN's mix), else `x`
+/// fed by the cut stage's outputs.
+fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, sh: *Shared, cut: SoloStage, izero: A) !A {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const L = dim(x, 0);
+    if (cut == .feed) return soloFeed(sc, x, &.{x}, izero);
+    const kp = &(m.dec.in_proj orelse return error.Dsv41SoloDeclined);
+    const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return error.Dsv41SoloDeclined;
+    if (cut == .in_proj) return soloFeed(sc, x, &.{ a.qa, a.z }, izero);
+    const w = try dkern.wq_b.launch(sc, m, m.dec.wq_b orelse return error.Dsv41SoloDeclined, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L), if (solo_wq_groups != 0) solo_wq_groups else dkern.wq_b.groups()) orelse return error.Dsv41SoloDeclined;
+    try ls.win.write(w.kv_row, p0, sc.s);
+    if (cut == .wq_b) return soloFeed(sc, x, &.{ w.q, w.sa.pre }, izero);
+    var comp_rows = none;
+    var topk = none;
+    if (ly.ratio > 0) {
+        const clen = (p0 + L) / ly.ratio;
+        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, a.comp.?, p0)) try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
+        if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
+        topk = sh.topk;
+        if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+    }
+    if (cut == .picks) return soloFeed(sc, x, if (topk.ctx != null) &.{ w.q, topk } else &.{ w.q, w.sa.pre }, izero);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const p = try dkern.attn.partials(sc, m.dec.attn orelse return error.Dsv41SoloDeclined, m, w.q, ls.win, comp_rows, topk, p0, scale) orelse return error.Dsv41SoloDeclined;
+    if (cut == .attn) return soloFeed(sc, x, &.{ p.acc, p.l }, izero);
+    const oa = try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a orelse return error.Dsv41SoloDeclined, m.dec.wo_a_counter, ropeFor(m, li).inv, try attnMeta(sc, m, w.q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l) orelse return error.Dsv41SoloDeclined;
+    if (cut == .wo_a) return soloFeed(sc, x, &.{ oa, oa }, izero);
+    const ao = try ly.wo_b.apply(sc, oa);
+    if (cut == .wo_b) return soloFeed(sc, x, &.{ ao, ao }, izero);
+    const sa_sum = try tpSum(sc, m, ao);
+    if (cut == .sum_attn) return soloFeed(sc, x, &.{ sa_sum, sa_sum }, izero);
+    var f: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
+    try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
+    if (cut == .ffn_pre) return soloFeed(sc, x, &.{ f[0], f[5] }, izero);
+    const part = try moeFused(sc, m, ly, f[4], f[5], f[6]) orelse return error.Dsv41SoloDeclined;
+    if (cut == .moe) return soloFeed(sc, x, &.{ part, f[0] }, izero);
+    const sum = try tpDecodeSum(sc, m, part);
+    if (cut == .sum_moe) return soloFeed(sc, x, &.{ sum, f[0] }, izero);
+    pre.* = f[1];
+    return hcExpand(sc, f[0], sum, &.{ .pre = f[1], .post = f[2], .comb = f[3] });
+}
+
+test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    // 700 positions through the served step: the windows full and 512 picks a row. Its last steps are the whole step's time.
+    var p0: usize = 0;
+    for ([_]usize{ dkern.max_rows, 1 }) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre);
+        const steps: usize = if (rows == 1) 16 else 117;
+        var times: [9]f64 = undefined;
+        for (0..steps) |k| {
+            const t0 = monoUs();
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            times[k % times.len] = @floatFromInt(monoUs() - t0);
+            p0 += rows;
+        }
+        std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+        std.debug.print("[solo-cut] rank 0 of 2, served step R={d} at {d} positions: {d:.1} us a layer (median of the last 9 steps, host and GPU)\n", .{ rows, p0, times[times.len / 2] / layers });
+    }
+    const st = &m.dec_state.?;
+    for ([_]usize{ 1, dkern.max_rows }) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        for ([_]?[]const u8{ null, "m3" }) |deal| {
+            const tune0 = m.twin_tune;
+            defer m.twin_tune = tune0;
+            if (deal) |name| {
+                if (rows < dkern.max_rows) continue;
+                m.twin_tune = for (dkern.moe_fp4.deals) |d| {
+                    if (std.mem.eql(u8, d.name, name)) break d.t;
+                } else return error.Dsv41SoloDeal;
+            }
+            var prev: f64 = 0;
+            const wq_groups = [_]usize{ 0, 8, 16, 24, 40, 80, 120, 240, 320 };
+            for (std.enums.values(SoloStage)) |cut| for (wq_groups) |wg| {
+                if (wg != 0 and (cut != .wq_b or deal != null)) continue;
+                solo_wq_groups = wg;
+                defer solo_wq_groups = 0;
+                if (deal != null and @intFromEnum(cut) < @intFromEnum(SoloStage.sum_attn)) continue;
+                var gpu: [7]f64 = undefined;
+                var build: [7]f64 = undefined;
+                for (0..3 + gpu.len) |rep| {
+                    var sc = Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    const t0 = monoUs();
+                    var xl = x;
+                    var pre = pre0;
+                    var sh: Shared = .{};
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    for (lo..hi) |li| {
+                        xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, cut, izero);
+                        try appendLayerState(gpa, &ev, &st.layers[li]);
+                    }
+                    try ev.appendSlice(gpa, &.{ xl, pre });
+                    const t1 = monoUs();
+                    try evalAll(ev.items);
+                    const t2 = monoUs();
+                    if (rep >= 3) {
+                        build[rep - 3] = @floatFromInt(t1 - t0);
+                        gpu[rep - 3] = @floatFromInt(t2 - t1);
+                    }
+                }
+                std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+                std.mem.sort(f64, &build, {}, std.sort.asc(f64));
+                const us = gpu[gpu.len / 2] / layers;
+                if (wg != 0) {
+                    std.debug.print("[solo-cut] R={d} through wq_b at {d} threadgroups: {d:.1} us a layer evaluated ({d:.1} against the default's)\n", .{ rows, wg, us, us - prev });
+                    continue;
+                }
+                std.debug.print("[solo-cut] R={d} deal={s} through {s}: {d:.1} us a layer evaluated (stage {d:.1}), graph built in {d:.1} us a layer\n", .{ rows, deal orelse "default", @tagName(cut), us, us - prev, build[build.len / 2] / layers });
+                prev = us;
+            };
+        }
+    }
+}
