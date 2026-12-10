@@ -746,6 +746,10 @@ pub const Dsv41Model = struct {
     /// `dsv41-route-one-barrier`: a tensor rank's FFN up to its routes for a call of up to `dkern.max_rows` rows runs
     /// its top-k on `ROUTE_ONE_BARRIER_SOURCE` (`ffnPreEager`). The route kernel's words, so each rank reads its own.
     route_one_barrier: bool = false,
+    /// `dsv41-in-proj-passes=<n>`: the decode in_proj launch takes n quads of rows a threadgroup
+    /// (`dkern.in_proj.passesFor`); a free axis, each rank reads its own. The MoE launches' own axes
+    /// (`dsv41-moe-up-tg`, `dsv41-moe-down-passes`) live on `Dec.moe_fp4`.
+    in_proj_np: u8 = 1,
     /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
     /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
     /// rank reads its own.
@@ -2553,6 +2557,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         },
     };
     if (!mlx.streamIsGpu(s)) m.ffn_pre_ge = 0;
+    m.in_proj_np = @intCast(std.math.clamp(env.int(.DSV41_IN_PROJ_PASSES, usize, 1), 1, 16));
+    if (m.in_proj_np > 1) log.info("deepseek_v41: dsv41-in-proj-passes: the decode in_proj launch takes {d} quads of rows a threadgroup\n", .{m.in_proj_np});
     m.route_one_barrier = env.on(.DSV41_ROUTE_ONE_BARRIER) and mlx.streamIsGpu(s);
     if (m.route_one_barrier) log.info("deepseek_v41: dsv41-route-one-barrier: a decode call of up to {d} rows takes its top-k with one barrier a pick\n", .{dkern.max_rows});
     m.attn_fresh = env.on(.DSV41_ATTN_FRESH) and mlx.streamIsGpu(s);
@@ -2689,6 +2695,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         cfg.hidden_size % m.hc_tg == 0 and env.on(.DSV41_VERIFY_HC_FUSE);
     try probeTopkThreads(gpa, m);
     if (mlx.streamIsGpu(s)) m.dec = try Dec.init(gpa, cfg);
+    if (m.dec.moe_fp4) |*k| {
+        const up_tg = env.int(.DSV41_MOE_UP_TG, usize, 64);
+        if (up_tg >= 32 and up_tg <= 1024 and up_tg % 32 == 0) k.up_tg = @intCast(up_tg) else log.warn("deepseek_v41: dsv41-moe-up-tg={d} is not 32 to 1024 threads in simdgroups: off\n", .{up_tg});
+        k.down_np = std.math.clamp(env.int(.DSV41_MOE_DOWN_PASSES, usize, 1), 1, 64);
+        if (k.up_tg != 64 or k.down_np != 1) log.info("deepseek_v41: the one-row MoE launches: gate/up threadgroups of {d} threads (dsv41-moe-up-tg), {d} column groups a down threadgroup (dsv41-moe-down-passes)\n", .{ k.up_tg, k.down_np });
+    }
     if (opts.tp != null and m.dec.moe_fp4 != null) {
         const n = ci(tp_moe_cap);
         const all: Split = .{ .pre = try ownConst(m, &.{ n, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ n, 1 }, .float32, 1), .comb = try ownConst(m, &.{ n, 1, 1 }, .float32, 0) };
@@ -21476,7 +21488,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0, r1b: bool = false, one_rows: u8 = dkern.max_rows };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0, r1b: bool = false, one_rows: u8 = dkern.max_rows, up_tg: c_int = 64, down_np: usize = 1, in_np: u8 = 1 };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
@@ -21505,7 +21517,36 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         out[3 + deals.len] = .{ .name = "default again", .cuts = &.{ .picks, .attn, .wo_a }, .max_rows = 3 };
         break :blk out;
     };
-    const arms = lever_arms ++ [_]Arm{
+    // Free axes of the one-row MoE launches and of in_proj (threadgroup counts; the same words on any).
+    const axis_arms = comptime blk: {
+        const ups = [_]c_int{ 128, 256, 512, 1024 };
+        const downs = [_]usize{ 4, 16, 64 };
+        const both = [_][2]usize{ .{ 256, 16 }, .{ 1024, 16 }, .{ 256, 64 }, .{ 1024, 64 } };
+        const ins = [_]u8{ 2, 4, 8 };
+        var out: [ups.len + downs.len + both.len + ins.len + 2]Arm = undefined;
+        var n: usize = 0;
+        out[n] = .{ .name = "default (moe)", .cuts = &.{ .ffn_pre, .moe } };
+        n += 1;
+        for (ups) |t| {
+            out[n] = .{ .name = std.fmt.comptimePrint("moe up tg {d}", .{t}), .up_tg = t, .cuts = &.{ .ffn_pre, .moe } };
+            n += 1;
+        }
+        for (downs) |d| {
+            out[n] = .{ .name = std.fmt.comptimePrint("moe down passes {d}", .{d}), .down_np = d, .cuts = &.{ .ffn_pre, .moe } };
+            n += 1;
+        }
+        for (both) |b| {
+            out[n] = .{ .name = std.fmt.comptimePrint("moe up tg {d}, down passes {d}", .{ b[0], b[1] }), .up_tg = b[0], .down_np = b[1], .cuts = &.{ .ffn_pre, .moe } };
+            n += 1;
+        }
+        for (ins) |q| {
+            out[n] = .{ .name = std.fmt.comptimePrint("in_proj passes {d}", .{q}), .in_np = q, .cuts = &.{ .feed, .in_proj, .wq_b } };
+            n += 1;
+        }
+        out[n] = .{ .name = "default (in_proj)", .cuts = &.{ .feed, .in_proj, .wq_b } };
+        break :blk out;
+    };
+    const arms = lever_arms ++ axis_arms ++ [_]Arm{
         .{ .name = "default", .cuts = std.enums.values(SoloStage), .whole = true },
         .{ .name = "default", .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
         .{ .name = "m3 from this call's rows", .m3 = true, .from = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 3, .max_rows = dkern.max_rows - 1 },
@@ -21531,6 +21572,11 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             m.attn_fresh = arm.fresh;
             m.route_one_barrier = arm.r1b;
             m.ffn_pre_rows = arm.one_rows;
+            m.in_proj_np = arm.in_np;
+            if (m.dec.moe_fp4) |*k| {
+                k.up_tg = arm.up_tg;
+                k.down_np = arm.down_np;
+            }
             ffn_pre_meter_cut = arm.ffn_cut;
             defer ffn_pre_meter_cut = 0;
             if (arm.from) {
@@ -21552,6 +21598,11 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.ffn_pre_ge = 0;
         m.route_one_barrier = false;
         m.attn_fresh = false;
+        m.in_proj_np = 1;
+        if (m.dec.moe_fp4) |*k| {
+            k.up_tg = 64;
+            k.down_np = 1;
+        }
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
         for (0..3 + served[0].len) |rep| for (0..2) |i| {
