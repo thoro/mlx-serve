@@ -21146,6 +21146,89 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
     }
 }
 
+/// This thread's CPU time, us (0 where the clock is missing).
+fn threadCpuUs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1000);
+}
+
+test "dsv41 plain host ubench: a tensor rank's lone decode step over 20 release-width layers, the host's hand-over and CPU time against the step's (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    var p0: usize = 0;
+    {
+        const x = try fx.stream(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(pre);
+        for (0..117) |_| {
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += dkern.max_rows;
+        }
+    }
+    const st = &m.dec_state.?;
+    // served: each layer handed to the GPU as it is built (`runLayers`' decode step); whole: built, then one evaluation.
+    for ([_]usize{ 1, 3, 6 }) |rows| for ([_]bool{ true, false }) |served| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        const reps = 9;
+        var wall: [reps]f64 = undefined;
+        var handed: [reps]f64 = undefined;
+        var cpu_build: [reps]f64 = undefined;
+        var cpu_eval: [reps]f64 = undefined;
+        for (0..3 + reps) |rep| {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const t0 = monoUs();
+            const c0 = threadCpuUs();
+            var xl = x;
+            var pre = pre0;
+            var sh: Shared = .{};
+            var ev: std.ArrayList(A) = .empty;
+            defer ev.deinit(gpa);
+            for (lo..hi) |li| {
+                xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, .expand, izero);
+                try appendLayerState(gpa, &ev, &st.layers[li]);
+                if (served) {
+                    try ev.appendSlice(gpa, &.{ xl, pre });
+                    try asyncEvalAll(ev.items);
+                    ev.clearRetainingCapacity();
+                }
+            }
+            try ev.appendSlice(gpa, &.{ xl, pre });
+            const t1 = monoUs();
+            const c1 = threadCpuUs();
+            try evalAll(ev.items);
+            const t2 = monoUs();
+            const c2 = threadCpuUs();
+            if (rep >= 3) {
+                wall[rep - 3] = @as(f64, @floatFromInt(t2 - t0)) / layers;
+                handed[rep - 3] = @as(f64, @floatFromInt(t1 - t0)) / layers;
+                cpu_build[rep - 3] = @as(f64, @floatFromInt(c1 - c0)) / layers;
+                cpu_eval[rep - 3] = @as(f64, @floatFromInt(c2 - c1)) / layers;
+            }
+        }
+        for ([_]*[reps]f64{ &wall, &handed, &cpu_build, &cpu_eval }) |t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[plain-host] R={d} {s}: {d:.1} us a layer (least {d:.1}); the host handed the last layer over at {d:.1} us a layer, its thread busy {d:.1} us a layer building and handing over, {d:.1} in the final evaluation\n", .{ rows, if (served) "served, a layer handed over as built" else "whole, one evaluation", wall[reps / 2], wall[0], handed[reps / 2], cpu_build[reps / 2], cpu_eval[reps / 2] });
+    };
+}
+
 test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
