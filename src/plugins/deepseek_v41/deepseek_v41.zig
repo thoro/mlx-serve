@@ -14962,6 +14962,10 @@ const ub_dn_plans = [_]gather_nax.Plan{
     .{ .sched = .db, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
     .{ .sched = .db, .bm = 192, .bk = 64, .gx = 32, .pad = 0 },
     .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 64, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 192, .bk = 128, .gx = 32, .pad = 0 },
 };
 
 /// A part of a prompt MoE call as a NAX pair's rank runs it (`moePartialHeads` under `combine_epi`), an unfused
