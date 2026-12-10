@@ -71,6 +71,8 @@ pub const Tune = struct {
     gate_words: bool = false,
     /// Rows of x a simdgroup of the gate takes (with `gate_words`): a gate row is read once for them.
     gate_rows: u8 = 1,
+    /// The fewest rows the gate's deal serves; fewer run a simdgroup an expert by values.
+    gate_from: u8 = 0,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
@@ -116,8 +118,9 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // Every exact change measured faster, m1's and m2's: m1's plan kernel and 3 slots a routed pass, with the shared
     // pass kept at 4 rows, its down at 4 columns a lane, and the gate at 2 experts and 4 rows a simdgroup by words.
     .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
-    // `m2` with the twin from 4 rows: a lone request's verify of 6 rows runs it too.
-    .{ .name = "m2-f4", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .from = 4 } },
+    // `m2` with the twin and the gate's deal from 6 rows: a lone request's verify of 6 rows runs the twin too, and
+    // its one-row steps keep the plain gate.
+    .{ .name = "m3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
     .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
     .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
 };
@@ -1497,7 +1500,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m2" };
+const ffn_deals = [_][]const u8{ "default", "m2", "m3" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -2053,7 +2056,8 @@ const RowsCtx = struct {
     /// The twin's deal.
     tune: Tune = twin_tune,
     /// The layer's router runs ahead of the MoE as in a served layer (gate, top-k) and the step takes its routes, not
-    /// the dumped ones: the launches then depend on each other as a layer's do.
+    /// the dumped ones: the launches then depend on each other as a layer's do. Fewer rows than the deal's `from`
+    /// take the launches, as `moeFused` deals them.
     routed: bool = false,
     h: A,
     zero: A,
@@ -2075,9 +2079,11 @@ const RowsCtx = struct {
             @constCast(c.m).twin_tune.gate = c.tune.gate;
             @constCast(c.m).twin_tune.gate_words = c.tune.gate_words;
             @constCast(c.m).twin_tune.gate_rows = c.tune.gate_rows;
+            @constCast(c.m).twin_tune.gate_from = c.tune.gate_from;
             defer @constCast(c.m).twin_tune.gate = 1;
             defer @constCast(c.m).twin_tune.gate_words = false;
             defer @constCast(c.m).twin_tune.gate_rows = 1;
+            defer @constCast(c.m).twin_tune.gate_from = 0;
             const r = try dsv41.routeFrom(sc, c.m, c.ly, try dsv41.gateRows(sc, c.m, c.ly, h), none);
             idx = r.idx;
             wts = r.wts;
@@ -2085,7 +2091,7 @@ const RowsCtx = struct {
         c.prev = switch (c.what) {
             .dependency => h,
             .launches => try slicedLaunches(sc, c.m, c.ly, h, idx, wts),
-            .twin => try twinRows(sc, c.m, c.ly, h, idx, wts, c.tune),
+            .twin => if (c.routed and dims(h, 0) < c.tune.from) try slicedLaunches(sc, c.m, c.ly, h, idx, wts) else try twinRows(sc, c.m, c.ly, h, idx, wts, c.tune),
             .chain => try dsv41.moePartial(sc, c.m, c.ly, h, idx, wts),
             .sorted => try dsv41.moePrefill(sc, c.m, c.ly, h, idx, wts, try dsv41.shared(sc, c.m, c.ly, h)),
         };

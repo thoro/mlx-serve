@@ -5771,14 +5771,16 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
-    // Experts a simdgroup (`Tune.gate`): one sum a lane each, so a thread runs that many chains at once.
-    const ec: usize = m.twin_tune.gate;
+    // Experts a simdgroup (`Tune.gate`, from `Tune.gate_from` rows): one sum a lane each, so a thread runs that many
+    // chains at once.
+    const dealt = L >= m.twin_tune.gate_from;
+    const ec: usize = if (dealt) m.twin_tune.gate else 1;
     var lo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(lo);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
-    const bf = m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
+    const bf = dealt and m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
     // Rows of x a simdgroup (`Tune.gate_rows`, the bf16 path's).
     const rc: usize = if (bf) m.twin_tune.gate_rows else 1;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * ((L + rc - 1) / rc)), 1));
