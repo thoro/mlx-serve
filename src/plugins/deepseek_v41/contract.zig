@@ -170,14 +170,18 @@ fn rowsMix(s: Shape) usize {
 // ── router logits: one simdgroup an expert, 8 inputs a lane per step ──
 
 const Gate = struct {
-    pub const Params = struct {};
+    /// `ec`: experts a simdgroup (`moe_fp4.Tune.gate`); `words`: bf16 by words; `rc`: rows of x a simdgroup.
+    pub const Params = struct { ec: usize = 1, words: bool = false, rc: usize = 1, x16: bool = false };
     const SGS = 8;
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > v41.dec_rows or s.n == 0 or s.k == 0 or s.k % 8 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ ci((s.n + SGS - 1) / SGS * 32), ci(SGS * s.rows), 1 }, .tg = .{ 32, SGS, 1 } };
+        var g = metal.Geometry{ .grid = .{ ci((s.n + SGS * p.ec - 1) / (SGS * p.ec) * 32), ci(SGS * ((s.rows + p.rc - 1) / p.rc)), 1 }, .tg = .{ 32, SGS, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("SGS", SGS);
+        g.int("EC", p.ec);
+        g.int("BF", if (!p.words) 0 else if (p.x16) 2 else 1);
+        g.int("RC", p.rc);
         return g;
     }
 
@@ -4933,11 +4937,8 @@ const swiglu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN gate sum
 
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
-pub fn register(set: *kc.Set) !void {
-    try @import("prompt/moe_csort_contract.zig").register(set);
-    try @import("decode/decode.zig").register(set);
-    try registerStreamed(set);
-    try registerBatch(set);
+/// The router gate: a simdgroup an expert, 4 experts a simdgroup, and those by bf16 words.
+fn registerGate(set: *kc.Set) !void {
     try kit.add(set, Gate, &gate_l, .{}, .{
         .name = "dsv41 gate (router logits)",
         .accum = .f32,
@@ -4955,6 +4956,56 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 8 }, .{}, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = 8, .k = DIM }, .{ .rows = v41.dec_rows, .n = 8, .k = DIM } },
     });
+    try kit.add(set, Gate, &gate_l, .{ .ec = 2 }, .{
+        .name = "dsv41 gate (router logits, 2 experts a simdgroup)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 2, .words = true, .rc = 4 }, .{
+        .name = "dsv41 gate (router logits, 2 experts and 4 rows a simdgroup, bf16 by words)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 2, .words = true, .rc = 4, .x16 = true }, .{
+        .name = "dsv41 gate (router logits, 2 experts and 4 rows a simdgroup, bf16 as 16-bit values)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true, .rc = 2 }, .{
+        .name = "dsv41 gate (router logits, 4 experts and 2 rows a simdgroup, bf16 by words)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{ .size = 2, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+}
+
+test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try registerGate(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+pub fn register(set: *kc.Set) !void {
+    try @import("prompt/moe_csort_contract.zig").register(set);
+    try @import("decode/decode.zig").register(set);
+    try registerStreamed(set);
+    try registerBatch(set);
+    try registerGate(set);
     try kit.add(set, DenseF32x, &dense_l, .{}, .{
         .name = "dsv41 dense_f32x (compressor wkv)",
         .accum = .f32,

@@ -6,6 +6,25 @@ inline float dec_up_bf(uint w, int i) {
   return as_type<float>(i & 1 ? (w & 0xFFFF0000u) : (w << 16));
 }
 
+// The eight bf16 values at the uint4 `p` as the floats v[0..7]. DEC_X16: loaded as 16-bit values, so each widens by
+// a shift alone (the odd value of a 32-bit word takes a mask).
+#if defined(DEC_X16)
+#define DEC_UP_X8(v, p) \
+  { \
+    const device ushort4* h_ = (const device ushort4*)(p); \
+    const float4 lo_ = as_type<float4>(uint4(h_[0]) << 16), hi_ = as_type<float4>(uint4(h_[1]) << 16); \
+    v[0] = lo_.x; v[1] = lo_.y; v[2] = lo_.z; v[3] = lo_.w; \
+    v[4] = hi_.x; v[5] = hi_.y; v[6] = hi_.z; v[7] = hi_.w; \
+  }
+#else
+#define DEC_UP_X8(v, p) \
+  { \
+    const uint4 xq_ = *(p); \
+    v[0] = dec_up_bf(xq_.x, 0); v[1] = dec_up_bf(xq_.x, 1); v[2] = dec_up_bf(xq_.y, 0); v[3] = dec_up_bf(xq_.y, 1); \
+    v[4] = dec_up_bf(xq_.z, 0); v[5] = dec_up_bf(xq_.z, 1); v[6] = dec_up_bf(xq_.w, 0); v[7] = dec_up_bf(xq_.w, 1); \
+  }
+#endif
+
 // Element i (0..31) of a unit of BITS-bit fields spread over BITS words, as mx.quantize packs them (dense, straddling).
 template <int BITS>
 inline uint dec_up_field(thread const uint* q, int i) {
@@ -131,8 +150,8 @@ inline void dec_up_shared(const device uint32_t* sw, const device uint8_t* ss, u
       }
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const uint4 xq = ((const device uint4*)(x + r * K))[(32 * k + lane) * 4 + c];
-        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+        float xf[8];
+        DEC_UP_X8(xf, ((const device uint4*)(x + r * K)) + ((32 * k + lane) * 4 + c));
 #pragma unroll
         for (int wr = 0; wr < 2; ++wr) {
           float d = dq[r][wr];

@@ -2594,7 +2594,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const deal = dkern.moe_fp4.dealNamed(name);
         if (deal) |t| m.twin_tune = t else log.warn("deepseek_v41: dsv41-twin-tune={s} names no deal; the default runs\n", .{name});
         const t = m.twin_tune;
-        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts" });
+        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s}, plan by {s}, shared down {d} columns a lane; gate {d} experts and {d} rows a simdgroup by {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts", if (t.plan) "counts" else "walk", if (t.sdw) 2 * t.dc else t.dc, t.gate, t.gate_rows, if (t.gate_words) "words" else "values" });
     }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
@@ -5892,10 +5892,12 @@ var router_twin_logged = false;
 
 /// `gateLogits`' decode GEMV at any width: a simdgroup a row and expert, so a row's logits do not depend on the
 /// rows beside it. A decode stretch past `region_rows` routes on it and keeps a 16-row call's weights.
-fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
+pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
+    // Experts a simdgroup (`Tune.gate`): one sum a lane each, so a thread runs that many chains at once.
+    const ec: usize = m.twin_tune.gate;
     var lo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(lo);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -5910,9 +5912,15 @@ fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(d)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NR", ci((L + 7) / 8)));
     } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs - 1) / sgs * 32), ci(sgs * L), 1));
+        const bf = m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
+        // Rows of x a simdgroup (`Tune.gate_rows`, the bf16 path's).
+        const rc: usize = if (bf) m.twin_tune.gate_rows else 1;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * ((L + rc - 1) / rc)), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EC", ci(ec)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BF", if (!bf) 0 else if (m.twin_tune.gate_x16) 2 else 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", ci(rc)));
     }
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
