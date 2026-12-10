@@ -85,9 +85,15 @@ pub const Tune = struct {
     /// runs, a column block's shared passes before each run of routed items, column block by column block over every
     /// entry (1, 4) or entry by entry (2, 3); 3 and 4 spread the shared column-block pairs over every run.
     dmix: u8 = 0,
-    /// The order the gate/up pass's simdgroups take its items in: 0 the shared expert's first, 1 a column block's
-    /// shared passes before each run of the routed items, so the shared expert's compute spreads over the launch.
+    /// The order the gate/up pass's simdgroups take its items in: 0 the shared expert's first; in runs of the routed
+    /// items, a column block's shared passes before each (1) or a pass's column blocks (2).
     smix: u8 = 0,
+    /// The gate/up pass's shared expert on threadgroups spread over the grid, a simdgroup a column block and every pass
+    /// of it (with `smix` 0); the other threadgroups take the routed items.
+    fat: bool = false,
+    /// Streams the gate/up pass's routed items are dealt from (with `smix` 0), a threadgroup's items from one: items of
+    /// as many regions of the plan's entries run side by side.
+    us: u8 = 1,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -454,7 +460,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SMIX", t.smix } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SMIX", t.smix }, .{ "FAT", @intFromBool(t.fat) }, .{ "US", t.us } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -992,6 +998,8 @@ const TwinUpK = struct {
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
         g.int("SMIX", t.smix);
+        g.int("FAT", @intFromBool(t.fat));
+        g.int("US", t.us);
         g.dtype("T", adt);
         return g;
     }

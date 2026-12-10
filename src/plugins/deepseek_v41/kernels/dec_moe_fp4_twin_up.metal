@@ -9,14 +9,43 @@ const uint V = plan[0];
 const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
-const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-// SMIX 1 takes the items in runs of V + SG: a column block's SG shared passes, then the next V routed items in entry
-// order, so the shared work spreads over the launch and its passes of a column block still run side by side.
+const uint G = threadgroups_per_grid.x, spt = simdgroups_per_threadgroup, tg = threadgroup_position_in_grid.x;
+// FAT: F threadgroups spread over the grid take the shared expert, a simdgroup a column block and every pass of it (its
+// codes read once, x shared by the threadgroup's passes); the others the routed items. Else SMIX: 0 the shared items
+// first; 1 in runs of V + SG items, a column block's SG passes then V routed items; 2 the same runs with the shared
+// items in their order of 0 (a pass's column blocks side by side).
+const uint F = (CB + spt - 1) / spt, D = max(1u, G / F);
+const bool fat = FAT != 0 && SG != 0 && G >= 4 * F;
+const bool mine = fat && tg % D == D / 2 && tg / D < F;
+const uint cbf = (tg / D) * spt + simdgroup_index_in_threadgroup;
+const uint nf = tg > D / 2 ? min(F, (tg - D / 2 - 1) / D + 1) : 0;
+// US: the routed items in US streams of equal length, a threadgroup's spt items from one stream, so items of US
+// regions of the plan's entries run side by side. 1: one stream, the plan's order.
+const uint RI = V * CB, L = (RI + US * spt - 1) / (US * spt) * spt;
 const uint W = V + SG;
-for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < W * CB; item += sgs) {
-  const uint b = item / W, o = item % W, j = b * V + o - SG;
-  const uint u = SMIX == 0 ? item / CB : o < SG ? o : SG + j / CB;
-  const uint n0 = (SMIX == 0 ? item % CB : o < SG ? b : j % CB) * uint(CS);
+const uint first = mine ? 0 : (fat ? tg - nf : tg) * spt + simdgroup_index_in_threadgroup;
+const uint stride = mine ? 1 : (fat ? G - F : G) * spt;
+const uint total = mine ? (cbf < CB ? SG : 0) : fat ? US * L : SMIX == 0 ? SG * CB + US * L : W * CB;
+for (uint item = first; item < total; item += stride) {
+  uint u, n0;
+  // The routed item ri (entry-major) of virtual routed item v.
+  uint v = fat ? item : SMIX == 0 ? item - SG * CB : 0;
+  if (mine) {
+    u = item;
+    n0 = cbf * uint(CS);
+  } else if (!fat && SMIX != 0) {
+    const uint b = item / W, o = item % W, j = b * V + o - SG, i = b * SG + o;
+    u = o < SG ? (SMIX == 1 ? o : i / CB) : SG + j / CB;
+    n0 = (o < SG ? (SMIX == 1 ? b : i % CB) : j % CB) * uint(CS);
+  } else if (!fat && item < SG * CB) {
+    u = item / CB;
+    n0 = (item % CB) * uint(CS);
+  } else {
+    const uint c = v / spt, ri = (c % US) * L + (c / US) * spt + v % spt;
+    if (ri >= RI) continue;
+    u = SG + ri / CB;
+    n0 = (ri % CB) * uint(CS);
+  }
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
     for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
