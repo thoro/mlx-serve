@@ -21166,19 +21166,34 @@ test "dsv41 commit exact words: main_proj and wkv over states that kept 1 to 5 r
         defer rig.deinit();
         const m = rig.fx.m;
         const lins = [_]*const Lin{ &m.dspark.?.main_proj, &m.layers[m.n_layers].wkv, &m.layers[m.n_layers + 2].wkv };
-        for (lins) |l| for (mixes) |keeps| {
+        // Rows of N(0, 1), whose sums the two kernels' orders round alike; then rows spread over 2^-12..2^12, whose sums
+        // they do not, so the control (one-row words where a state's call runs fp_qmv_wide) must move some word.
+        for ([_]bool{ false, true }) |spread| for (lins) |l| for (mixes) |keeps| {
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
             const K = 4 * dim(l.w, 1);
             var xs: [region_rows]A = undefined;
-            for (keeps, xs[0..keeps.len]) |keep_n, *x| x.* = try sc.keep(try rig.fx.normal(&.{ ci(keep_n), ci(K) }, m.act, 0, 1));
+            for (keeps, xs[0..keeps.len]) |keep_n, *x| {
+                const shape = [_]c_int{ ci(keep_n), ci(K) };
+                const v = if (!spread) try rig.fx.normal(&shape, m.act, 0, 1) else blk: {
+                    const n = try sc.keep(try rig.fx.normal(&shape, .float32, 0, 1));
+                    const e = try sc.keep(try rig.fx.uniform(&shape, -12, 12));
+                    var o = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&o, try sc.astype(try sc.mul(n, try sc.op1(mlx.mlx_exp, try sc.mul(e, try sc.f(std.math.ln2)))), m.act)));
+                    break :blk o;
+                };
+                x.* = try sc.keep(v);
+            }
             const c = try commitWordsCase(&sc, m, l, xs[0..keeps.len]);
             if (!try fixture.sameWords(c.want, c.got)) {
-                std.debug.print("[commit-exact] K={d} N={d} keeps={any}: the batch's words differ from the states' own calls\n", .{ K, dim(l.w, 0), keeps });
+                std.debug.print("[commit-exact] K={d} N={d} spread={} keeps={any}: the batch's words differ from the states' own calls\n", .{ K, dim(l.w, 0), spread, keeps });
                 return error.TestUnexpectedResult;
             }
-            // The control: one-row words where a state's call runs fp_qmv_wide move some word.
-            if (c.control) |ctl| try testing.expect(!try fixture.sameWords(c.want, ctl));
+            if (c.control) |ctl| {
+                const same = try fixture.sameWords(c.want, ctl);
+                std.debug.print("[commit-exact] K={d} spread={} keeps={d} states: one-row words for the 2+-row keeps {s}\n", .{ K, spread, keeps.len, if (same) "equal theirs" else "differ" });
+                if (spread) try testing.expect(!same);
+            }
         };
     }
 }
