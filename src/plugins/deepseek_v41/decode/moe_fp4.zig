@@ -159,6 +159,9 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // at a time: column block by column block on concentrated routes, entry by entry past `dth` entries a thousand
     // slots (`m7`); the parts alone, for attribution.
     .{ .name = "m7", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4, .close = 1 } },
+    // `m7` with the routed down passes loading whole lines (`m8`), and that part alone.
+    .{ .name = "m8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4, .close = 1, .dld = true } },
+    .{ .name = "ps-d3m-g8192-ld", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .dld = true } },
     .{ .name = "m7c", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .close = 1 } },
     .{ .name = "ps-d3m-g8192-c1", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .close = 1 } },
     .{ .name = "ps-d3-g8192-a", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4 } },
@@ -1564,7 +1567,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm", "m4f5", "m7" };
+const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm", "m4f5", "m7", "m8" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1641,7 +1644,7 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m7").? }) |t| {
+    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m7").?, dealNamed("m8").? }) |t| {
         const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
         defer gpa.free(twin);
         try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));

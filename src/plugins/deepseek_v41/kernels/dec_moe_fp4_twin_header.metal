@@ -193,6 +193,36 @@ inline void dec_twin_up_shared_m(const device uint32_t* sw, const device uint8_t
   }
 }
 
+// One unit of `dec_twin_down_routed`: the codes `qv` and scales `f` of unit u of a lane's DC rows against the M slots
+// `xr`, added to `acc`.
+template <int M, int DC, int K, typename T>
+inline void dec_twin_down_unit(thread const uint4* qv, thread const float* f, const device T* x, thread const uint* xr, uint u, thread float (*acc)[DC]) {
+  float d[M][DC];
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q) d[m][q] = 0.0f;
+#pragma unroll
+  for (int cc = 0; cc < 4; ++cc) {
+    float wv[DC][8];
+#pragma unroll
+    for (int q = 0; q < DC; ++q) dec_fp4_word(qv[q][cc], wv[q]);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
+      const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+#pragma unroll
+      for (int q = 0; q < DC; ++q)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d[m][q] = fma(xf[i], wv[q][i], d[m][q]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < DC; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+}
+
 // `dec_fp4_down_routed` for the M slots `xr` of x and the DC bank rows row0 + c + NC q (q < DC) a lane sums, then the
 // launch's lane sums (`dec_moe_fp4_down`): lanes below NC hold column c + NC q of each slot.
 template <int M, int DC, int K, int NC, typename T>
@@ -219,30 +249,7 @@ inline void dec_twin_down_routed(const device uint32_t* w, const device uint8_t*
       qv[q] = wp[q][u];
       f[q] = dec_fp4_scale(uint(sp[q][u]));
     }
-    float d[M][DC];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-      for (int q = 0; q < DC; ++q) d[m][q] = 0.0f;
-#pragma unroll
-    for (int cc = 0; cc < 4; ++cc) {
-      float wv[DC][8];
-#pragma unroll
-      for (int q = 0; q < DC; ++q) dec_fp4_word(qv[q][cc], wv[q]);
-#pragma unroll
-      for (int m = 0; m < M; ++m) {
-        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
-        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
-#pragma unroll
-        for (int q = 0; q < DC; ++q)
-#pragma unroll
-          for (int i = 0; i < 8; ++i) d[m][q] = fma(xf[i], wv[q][i], d[m][q]);
-      }
-    }
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-      for (int q = 0; q < DC; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+    dec_twin_down_unit<M, DC, K, T>(qv, f, x, xr, u, acc);
   }
 #pragma unroll
   for (int m = 0; m < M; ++m)
@@ -252,34 +259,12 @@ inline void dec_twin_down_routed(const device uint32_t* w, const device uint8_t*
       for (uint o = 16; o >= uint(NC); o >>= 1) acc[m][q] += simd_shuffle_xor(acc[m][q], o);
 }
 
-// One step of `dec_twin_down_routed` for DC 2: the codes `qa`, `qb` and scale bytes `ea`, `eb` of unit u of a lane's two
-// rows against the M slots `xr`, added to `acc` as that loop adds them.
+// A unit of a lane's two rows from their codes and scale bytes (`dec_twin_down_routed_l`).
 template <int M, int K, typename T>
 inline void dec_twin_down_step2(uint4 qa, uint4 qb, uint ea, uint eb, const device T* x, thread const uint* xr, uint u, thread float (*acc)[2]) {
   const float f[2] = {dec_fp4_scale(ea), dec_fp4_scale(eb)};
   const uint4 qv[2] = {qa, qb};
-  float d[M][2];
-#pragma unroll
-  for (int m = 0; m < M; ++m) d[m][0] = d[m][1] = 0.0f;
-#pragma unroll
-  for (int cc = 0; cc < 4; ++cc) {
-    float wv[2][8];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) dec_fp4_word(qv[q][cc], wv[q]);
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-      const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
-      const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
-#pragma unroll
-      for (int q = 0; q < 2; ++q)
-#pragma unroll
-        for (int i = 0; i < 8; ++i) d[m][q] = fma(xf[i], wv[q][i], d[m][q]);
-    }
-  }
-#pragma unroll
-  for (int m = 0; m < M; ++m)
-#pragma unroll
-    for (int q = 0; q < 2; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+  dec_twin_down_unit<M, 2, K, T>(qv, f, x, xr, u, acc);
 }
 
 // `dec_twin_down_routed` for DC 2 and NC 8 with the codes loaded 4 bank rows x 128 B at a time: over a pair of steps
