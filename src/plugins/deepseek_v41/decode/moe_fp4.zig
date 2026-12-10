@@ -162,9 +162,9 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m3-rg2-s4", .t = .{ .rg = 2, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
 };
 
-/// Entries a thousand slots past which a plan of 4-slot entries takes the down's items entry by entry (`dmix` 3): the
-/// dumped routes' sets cross over there (t2o lab9).
-const DTH4 = 500;
+/// Entries a thousand slots past which a plan of 4-slot entries takes the down's items entry by entry (`dmix` 3): every
+/// dumped route set past it ran faster so, and none with hot experts below it did.
+const DTH4 = 515;
 
 /// `name`'s place in `deals`.
 fn dealIndex(comptime name: []const u8) usize {
