@@ -89,7 +89,24 @@ pub fn partialsFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv4
     const ks = mlx.getShape(f.kv);
     if (ks.len != 2 or ks[0] != mlx.getShape(q)[0] or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return run(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
+    return runFresh(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
+}
+
+/// `run` for `FRESH_SOURCE`: the same checks and launch with the call's rows as one more input.
+fn runFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: A) !?Partials {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
+    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
+    const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
+    const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
+    if (K > 0 and nc == 0) return null;
+    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K))) orelse return null;
+    const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
+    const meta = try sc.ints(&meta_v, &.{meta_v.len});
+    const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
+    const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
+    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kvnew }, qs[0], qs[1], S, K, m.attn_psg);
 }
 
 pub fn buildUsers() !mlx.mlx_fast_metal_kernel {
@@ -118,10 +135,10 @@ fn splitsFor(keys: usize) ?c_int {
 /// none; absent at ratio 0). Null: the shape, dtype or stream is not one it serves (the caller keeps today's path).
 pub fn partials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return run(sc, kern, m, q, win, comp_rows, topk, p0, scal, null);
+    return run(sc, kern, m, q, win, comp_rows, topk, p0, scal);
 }
 
-fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: ?A) !?Partials {
+fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
     const qs = mlx.getShape(q);
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
@@ -136,7 +153,6 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
-    if (kvnew) |kv| return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kv }, R, H, S, K, m.attn_psg);
     return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K, m.attn_psg);
 }
 
@@ -963,7 +979,7 @@ test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
         try cs.run();
         const g = cs.p.g;
         const win: dsv41.Ring = .{ .buf = cs.args[1], .cap = g.cap, .width = HD };
-        const p = (try run(&sc, kern, &m, cs.args[0], win, if (c[3] > 0) cs.args[2] else none, cs.args[3], g.p0, cs.args[5], null)) orelse return error.Declined;
+        const p = (try run(&sc, kern, &m, cs.args[0], win, if (c[3] > 0) cs.args[2] else none, cs.args[3], g.p0, cs.args[5])) orelse return error.Declined;
         try testing.expectEqual(@as(c_int, c[0]), p.splits);
         var got: std.ArrayList(u8) = .empty;
         defer got.deinit(a);
@@ -1047,7 +1063,7 @@ const NewChain = struct {
             self.sc = Scope.init(self.gpa, mlx.gpuStream());
             self.scal = self.scal0;
         }
-        const p = (try run(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal, null)) orelse return error.Declined;
+        const p = (try run(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal)) orelse return error.Declined;
         self.scal = p.l;
         return p.acc;
     }

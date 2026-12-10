@@ -724,12 +724,6 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
-    /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
-    /// `gapStop`). Each rank reads its own.
-    gap_spin: ?gspin.Spin = null,
-    /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
-    /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
-    solo_wo_b: bool = false,
     /// `dsv41-wo-a-deal=<simdgroups>x<passes>`: the fused wo_a's vector arm (1 to 3 rows) on that threadgroup deal
     /// (`dkern.wo_a.Deal`). Every deal gives the same words, so each rank reads its own.
     wo_a_deal: ?dkern.wo_a.Deal = null,
@@ -754,6 +748,12 @@ pub const Dsv41Model = struct {
     /// the in_proj launch itself (today 1 and 2 rows do) instead of a stage launch before it. The same statements, so
     /// the same words; each rank reads its own.
     in_proj_fuse_rows: u8 = 2,
+    /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
+    /// `gapStop`). Each rank reads its own.
+    gap_spin: ?gspin.Spin = null,
+    /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
+    /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
+    solo_wo_b: bool = false,
     /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
     /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
     /// rank reads its own.
