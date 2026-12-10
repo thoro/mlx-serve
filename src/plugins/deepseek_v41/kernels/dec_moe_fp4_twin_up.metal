@@ -11,7 +11,13 @@ const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
-  const uint u = item / CB;
+  uint u = item / CB;
+  // MIX: the shared expert's passes sit evenly among the entries, not ahead of them (unit p is shared pass p / ST
+  // where ST divides p); `u` is then again a shared pass (below SG) or SG + an entry.
+  if (MIX != 0 && SG != 0) {
+    const uint ST = max((V + SG) / SG, 1u);
+    u = (u % ST == 0 && u / ST < SG) ? u / ST : SG + u - min(SG, (u + ST - 1) / ST);
+  }
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * RG) : R;
