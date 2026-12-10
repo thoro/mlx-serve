@@ -141,6 +141,12 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m2-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52, .sx = true } },
 };
 
+/// `name`'s place in `deals`.
+fn dealIndex(comptime name: []const u8) usize {
+    inline for (deals, 0..) |d, i| if (comptime std.mem.eql(u8, d.name, name)) return i;
+    @compileError("no deal " ++ name);
+}
+
 /// The deal `name` names (`default`: `twin_tune`), or null.
 pub fn dealNamed(name: []const u8) ?Tune {
     if (std.mem.eql(u8, name, "default")) return twin_tune;
@@ -619,7 +625,8 @@ fn fillShared(rng: std.Random, words: []f64, exps: []f64, rows: usize, K: usize,
 
 /// The block's gate/up half: `rows` decode rows over `Params.experts` routed mxfp4 experts plus the shared mxfp8 expert.
 const UpK = struct {
-    pub const Params = struct { experts: usize = 8, lim: f64 = 10 };
+    /// `deal`: the twin's deal (an index into `deals`; the launches ignore it).
+    pub const Params = struct { experts: usize = 8, lim: f64 = 10, deal: usize = 0 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
@@ -734,7 +741,8 @@ const UpK = struct {
 /// The block's down half: `rows` decode rows over `Params.experts` routed mxfp4 experts plus the shared mxfp8 expert, y
 /// rounded to bf16 once, then the hc expand.
 const DownK = struct {
-    pub const Params = struct { experts: usize = 8 };
+    /// `deal`: the twin's deal (an index into `deals`; the launch ignores it).
+    pub const Params = struct { experts: usize = 8, deal: usize = 0 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
@@ -936,7 +944,7 @@ const TwinUpK = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
-        const t = twin_tune;
+        const t = deals[p.deal].t.at(s.rows);
         const cs = twinCols(s.n, 1, t.cs);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / cs, t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
@@ -946,7 +954,7 @@ const TwinUpK = struct {
         g.int("RG", t.rg);
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("SX", 0);
+        g.int("SX", @intFromBool(t.sx));
         g.int("SHARED", 1);
         g.dtype("T", adt);
         return g;
@@ -986,7 +994,7 @@ const TwinDownK = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
-        const t = twin_tune;
+        const t = deals[p.deal].t.at(s.rows);
         const dc = twinCols(s.n, nc, t.dc);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
@@ -997,7 +1005,7 @@ const TwinDownK = struct {
         g.int("DC", dc);
         g.int("RG", t.rg);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("SWIDE", 0);
+        g.int("SWIDE", @intFromBool(t.sdw and s.n / (nc * dc) % 2 == 0));
         g.int("SHARED", 1);
         g.dtype("T", adt);
         return g;
@@ -1176,6 +1184,28 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         .tiles = .{ rows_tile, .{}, .{ .size = 32, .step = 32, .min = 32 } },
         .served = &.{ .{ .rows = 6, .n = 64, .k = 2304 }, .{ .rows = twin_rows, .n = 64, .k = 1152 }, .{ .rows = 17, .n = 32, .k = 32 } },
+    });
+    // The candidate deal's passes: the shared gate/up reading x once, and from 52 rows 4 down columns a lane.
+    try kit.add(set, TwinUpK, &twin_up_l, .{ .deal = dealIndex("m2-sx") }, .{
+        .name = "dsv41 dec moe_fp4 twin up (the shared pass reads x once)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 8,
+        .mids = 1,
+        .out = .bf16,
+        .replaces = "dsv41 dec moe_fp4 up over slices of 16 rows",
+        .tiles = .{ rows_tile, .{}, .{ .size = 1024, .step = 1024, .min = 1024 } },
+        .served = &.{ .{ .rows = 17, .n = 17, .k = 5120 }, .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = twin_rows, .n = 64, .k = 5120 } },
+        .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
+    });
+    try kit.add(set, TwinDownK, &twin_down_l, .{ .deal = dealIndex("m2-sx") }, .{
+        .name = "dsv41 dec moe_fp4 twin down (4 columns a lane from 52 rows)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 1,
+        .out = .f32,
+        .tiles = .{ rows_tile, .{}, .{ .size = 32, .step = 32, .min = 32 } },
+        .served = &.{ .{ .rows = 6, .n = 64, .k = 2304 }, .{ .rows = twin_rows, .n = 64, .k = 1152 }, .{ .rows = 52, .n = 64, .k = 1152 }, .{ .rows = 17, .n = 32, .k = 32 } },
     });
     try kit.add(set, TwinSumK, &sum_l, .{}, .{
         .name = "dsv41 dec moe_fp4 twin sum (slot sums, hc expand)",
