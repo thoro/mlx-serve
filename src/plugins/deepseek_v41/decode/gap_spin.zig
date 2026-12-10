@@ -99,14 +99,19 @@ pub const Spin = struct {
     }
 
     /// Whether a launch stopped ~300 us in took fewer steps than its cap: the kernel sees the host's write. Measures
-    /// the form's step first, on a short launch left alone, so the cap is 20 ms whatever a step costs.
+    /// the form's step first, as the difference of a long and a short launch left alone (the first launch compiles
+    /// the kernel, and each pays the GPU's start), so the cap is 20 ms whatever a step costs.
     fn endsWhenTold(sp: *Spin) !bool {
         const cap = sp.max_steps;
         defer sp.max_steps = cap;
-        sp.max_steps = 4000;
-        const t0 = nowUs();
-        _ = try sp.run(null);
-        sp.step_ns = @intCast(@max(@divTrunc((nowUs() - t0) * 1000, 4000), 1));
+        var took: [3]i64 = undefined;
+        for ([_]u32{ 1000, 1000, 11000 }, &took) |n, *t| {
+            sp.max_steps = n;
+            const t0 = nowUs();
+            _ = try sp.run(null);
+            t.* = nowUs() - t0;
+        }
+        sp.step_ns = @intCast(std.math.clamp(@divTrunc((took[2] - took[1]) * 1000, 10000), 1, 100_000));
         sp.max_steps = @intCast(@min(20_000_000 / sp.step_ns, std.math.maxInt(u32)));
         return try sp.run(300) < sp.max_steps;
     }
