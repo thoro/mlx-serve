@@ -588,6 +588,8 @@ const OP_DSV41_TP_LOAD: i32 = 13;
 const OP_DSV41_TP_DRAFT: i32 = 14;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 const OP_DSV41_TP_PIPE: i32 = 15;
+/// Tensor parallel: a group round's kept positions on its states, as soon as rank 0 accepts them (`dsv41.tpWorkerCommit`).
+const OP_DSV41_TP_COMMIT: i32 = 16;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 const OP_PLUGIN_TP: i32 = 17;
 /// Tensor parallel: the prompt rank 0 armed on a state (`dsv41.holdPrompt`), its ids after the header (`tpPromptMsg`).
@@ -1663,6 +1665,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             log.info("[dist] tensor: decode steps {s}\n", .{if (dsv41_mod.tpPipeOn()) "keep their token on the GPU, each rung on the bells alone" else "each send their id in a header (a worker has no bell)"});
             dsv41_mod.clusterHooks().tp_batch = &dsv41TpBatch;
             dsv41_mod.clusterHooks().tp_draft = &dsv41TpDraft;
+            dsv41_mod.clusterHooks().tp_commit = &dsv41TpCommit;
             dsv41_mod.clusterHooks().tp_free = &dsv41TpFree;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
@@ -1857,6 +1860,18 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
     const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     try self.tpSend(.{ OP_DSV41_TP_DRAFT, @intCast(gens.len), 0, 0, 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
+}
+
+/// Host: a group round kept its states `gens` up to `p0s[k]`; the workers follow their verifies there now.
+fn dsv41TpCommit(gens: []const u64, p0s: []const usize) anyerror!void {
+    const self = try tpPeer();
+    var chunks: [dsv41_mod.region_rows][]const u32 = @splat(&.{});
+    var body: [tpBatchLen(dsv41_mod.region_rows, 0)]i32 = undefined;
+    const len = tpBatchLen(gens.len, 0);
+    tpBatchPack(body[0..len], gens, p0s, chunks[0..gens.len]);
+    const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    try self.tpSend(.{ OP_DSV41_TP_COMMIT, @intCast(gens.len), 0, 0, 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
 }
 
 /// Host: the prompt it armed on the state `gen`; every worker reads that state's chunks ahead from it too.
@@ -2271,6 +2286,22 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 }
                 noteTpStep(p0s[0], 0);
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
+            },
+            OP_DSV41_TP_COMMIT => {
+                const n: usize = @intCast(msg[1]);
+                if (n == 0 or n > dsv41_mod.region_rows) return error.DistBadMessage;
+                const sent = try queuedRecv(link, &.{@intCast(tpBatchLen(n, 0))}, .int32, 0);
+                defer _ = mlx.mlx_array_free(sent);
+                const body = (mlx.mlx_array_data_int32(sent) orelse return error.NoData)[0..tpBatchLen(n, 0)];
+                var gens: [dsv41_mod.region_rows]u64 = undefined;
+                var p0s: [dsv41_mod.region_rows]usize = undefined;
+                for (0..n) |k| {
+                    const e = tpBatchState(body, n, k);
+                    if (e.ids.len != 0) return error.DistBadMessage;
+                    gens[k] = e.gen;
+                    p0s[k] = e.p0;
+                }
+                try dsv41_mod.tpWorkerCommit(m, allocator, &parked, gens[0..n], p0s[0..n]);
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
             OP_DSV41_TP_PROMPT => {

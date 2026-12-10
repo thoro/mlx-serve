@@ -371,7 +371,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (drafted) {
         var keeps: [MAX_SLOTS]usize = undefined;
         for (keeps[0..n], accepted[0..n]) |*kp, a| kp.* = a + 1;
-        try dsv41_mod.finishVerifyBatch(mdl, gpa, states[0..n], keeps[0..n]);
+        try dsv41_mod.finishVerifyGroup(mdl, gpa, states[0..n], ids[0..n], keeps[0..n]);
     }
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);

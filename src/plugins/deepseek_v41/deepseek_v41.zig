@@ -705,6 +705,9 @@ pub const Dsv41Model = struct {
     /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
     /// row its own state's commit's words. Each rank reads its own.
     commit_exact: bool = false,
+    /// `dsv41-commit-early`, rank 0: a group round's kept rows go to the DSpark windows on the GPU as soon as the round
+    /// accepts them, the other ranks told at once (`finishVerifyGroup`), not with the next draft.
+    commit_early: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -2248,6 +2251,8 @@ const ClusterHooksState = struct {
     tp_pipe: ?*const fn (gen: u64, n: usize) anyerror!bool = null,
     /// Tensor parallel, rank 0, a sharded draft: the states `gens` at `p0s[k]` draft from `t1s[k]`.
     tp_draft: ?*const fn (gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void = null,
+    /// Tensor parallel, rank 0, a group round's verify kept up to `p0s[k]` on the states `gens` (`finishVerifyGroup`).
+    tp_commit: ?*const fn (gens: []const u64, p0s: []const usize) anyerror!void = null,
     /// Tensor parallel, rank 0: one batched step over the states `gens`, each from `p0s[k]` with `chunks[k]`.
     tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) anyerror!void = null,
     /// Tensor parallel, rank 0: the state `gen` is gone.
@@ -2495,6 +2500,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
+        m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
+        if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a group verify's kept rows go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
@@ -8814,6 +8821,43 @@ fn followVerifyBatch(m: *Dsv41Model, states: []const *State, p0s: []const usize)
         n += 1;
     }
     if (n > 0) try finishVerifyBatch(m, open[0].gpa, open[0..n], keeps[0..n]);
+}
+
+/// `finishVerifyBatch` of a group round's states (`gens` as the other tensor ranks know them). Under
+/// `Dsv41Model.commit_early` the other ranks are told the kept positions first (`tpWorkerCommit`) and every rank hands
+/// the windows to the GPU at once, so the writes run while the hosts finish the round, not at the next draft.
+pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, keeps: []const usize) !void {
+    if (!m.commit_early) return finishVerifyBatch(m, gpa, states, keeps);
+    if (m.tp) |t| if (t.rank == 0) {
+        const send = clusterHooks().tp_commit orelse return error.DsvTpNotJoined;
+        var p0s: [region_rows]usize = undefined;
+        for (states, keeps, p0s[0..states.len]) |st, keep_n, *p| p.* = (st.verify orelse return error.Dsv41BatchUnsupported).n0 + keep_n;
+        try send(gens, p0s[0..states.len]);
+    };
+    try finishVerifyBatch(m, gpa, states, keeps);
+    try evalWindows(gpa, states);
+}
+
+/// Tensor-parallel rank past 0: rank 0's group round kept up to `p0s[k]` on its states `gens` (`finishVerifyGroup`):
+/// each state follows its open verify there and its windows go to the GPU now. The draft that follows finds them done.
+pub fn tpWorkerCommit(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize) !void {
+    if (gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
+    var states: [region_rows]*State = undefined;
+    for (gens, states[0..gens.len]) |g, *o| o.* = try tpStateOf(m, parked, g);
+    try followVerifyBatch(m, states[0..gens.len], p0s);
+    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
+    try evalWindows(gpa, states[0..gens.len]);
+}
+
+/// Every state's DSpark windows and last main row handed to the GPU, not waited for.
+fn evalWindows(gpa: std.mem.Allocator, states: []const *State) !void {
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    for (states) |st| {
+        for (st.ds) |r| try ev.append(gpa, r.buf);
+        if (st.mh.ctx != null) try ev.append(gpa, st.mh);
+    }
+    if (ev.items.len > 0) try asyncEvalAll(ev.items);
 }
 
 /// The state `gen` is gone: its armed prompt and read-ahead go with it, and rank 0 tells the other ranks
