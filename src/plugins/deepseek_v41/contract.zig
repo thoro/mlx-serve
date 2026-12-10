@@ -1825,6 +1825,14 @@ const QmvTwin = struct {
 const rows_ps_bytes = 7 * 16 * 32 * 4;
 const rows_fp8_l = metal.Launch{ .name = "dsv41_rows_fp8", .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.fp8_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
 const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
+/// rows_twin_kept.metal at each of `rtwin.kept_sgs`: no scratch on one simdgroup, four staged partials of two tiles on
+/// two (`rtwin.keptDeal`), the 16-row kernel's seven on eight.
+const rows_kept_l = blk: {
+    var l: [rtwin.kept_sgs.len]metal.Launch = undefined;
+    for (&l, rtwin.kept_sgs, rtwin.kept_names) |*o, sg, name| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.naxHeader(sg), .tg_bytes = if (sg == 1) 4 else if (sg == 8) rows_ps_bytes else 4 * 2 * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+    const final = l;
+    break :blk final;
+};
 // Launched only where the rows twin is built, a NAX GPU (`buildRowsTwin`): no M1-M4 dispatch, so no M1/M2 limit to record.
 const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0, .min_gen = 17 };
 
@@ -1880,6 +1888,28 @@ const RowsFp8 = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         return rowsReplaced(k, 2, none, 32, 8, "mxfp8", 1);
     }
+};
+
+/// The kept mxfp8 twin at one deal (`rtwin.Deal`): RowsFp8's inputs, formula and baseline.
+const RowsFp8Kept = struct {
+    pub const Params = struct { sg: u32 = 8, tiles: u32 = 1 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or !rtwin.fp8Serves(true, s.k, s.n)) return null;
+        const geo = rtwin.keptGeometry(.{ .sg = p.sg, .tiles = p.tiles }, s.rows, s.n);
+        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.dtype("T", act);
+        g.int("TILES", p.tiles);
+        g.int("SG", p.sg);
+        g.int("PLANT", 0);
+        return g;
+    }
+
+    pub const fill = QmvTwin.fill;
+    pub const compute = QmvTwin.compute;
+    pub const count = RowsFp8.count;
+    pub const replaced = RowsFp8.replaced;
 };
 
 /// The affine twin (the head at 8 bits, groups of 64): w, scales, biases `Bank`'s, x `[L, K]`; each weight rounded to
@@ -5462,6 +5492,19 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
         });
     }
+    // The kept twin at each deal `rtwin.keptDeal` hands out.
+    inline for (.{ .{ 1, 2 }, .{ 2, 2 }, .{ 8, 1 }, .{ 8, 2 }, .{ 8, 3 }, .{ 8, 4 } }) |d| {
+        try kit.add(set, RowsFp8Kept, &rows_kept_l[comptime std.mem.indexOfScalar(u32, &rtwin.kept_sgs, d[0]).?], .{ .sg = d[0], .tiles = d[1] }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d[0], d[1] }),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's mxfp8 quantized matmul over the call's 16-row slices",
+            .tiles = .{ .{ .size = 16 * d[1], .min = 17 }, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
+        });
+    }
     const tune: rtwin.Tune = .{};
     try kit.add(set, RowsGrouped, &rows_wide_l, .{}, .{
         .name = "dsv41 rows_wide (batched fp_qmv_wide over a call's rows, 4 groups)",
@@ -5779,6 +5822,15 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         {
             const r = try ours(RowsFp8, a, &rows_fp8_l, .{}, .{ .rows = 40, .n = 1024, .k = 1280 });
             const y = (try rows.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
+            defer _ = mlx.mlx_array_free(y);
+            try Expect.same(r.c, r.bytes, &.{y});
+        }
+        {
+            // A short K: `keptDeal` hands it one simdgroup and two tiles.
+            var kept = try rtwin.Rows.build(.{ .kept = true });
+            defer kept.deinit();
+            const r = try ours(RowsFp8Kept, a, &rows_kept_l[0], .{ .sg = 1, .tiles = 2 }, .{ .rows = 40, .n = 1024, .k = 1280 });
+            const y = (try kept.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
             defer _ = mlx.mlx_array_free(y);
             try Expect.same(r.c, r.bytes, &.{y});
         }
