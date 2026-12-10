@@ -62,6 +62,36 @@ fn perUser(comptime name: []const u8) [USERS][*:0]const u8 {
     return out;
 }
 
+/// `SOURCE` reading a call's own window rows from `kvnew` (wq_b's `kv_row`, `[R, 512]`, the rows the ring write puts
+/// at positions p0 ..) and every older key from the ring as it was before that write: the same key words, without
+/// waiting for the write.
+pub const FRESH_SOURCE = dsv41.patched(
+    dsv41.patched(
+        dsv41.patched(SOURCE, "constexpr int RING = 1 << 24;\n", "constexpr int RING = 1 << 24;\nconstexpr int FRESH = 1 << 25;\n"),
+        "    if (t < nw) s = RING | ((lo + t) % cap);",
+        "    if (t < nw) s = lo + t >= p0 ? (FRESH | (lo + t - p0)) : (RING | ((lo + t) % cap));",
+    ),
+    "  return s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+    "  return s >= FRESH ? kvnew + size_t(s - FRESH) * D : s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+);
+pub const FRESH_INS = INS ++ [_][*:0]const u8{"kvnew"};
+
+pub fn buildFresh() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41_dec_attn_fresh", &FRESH_INS, &OUTS, FRESH_SOURCE, HEADER);
+}
+
+/// A call's window before its rows were written, and those rows (`partialsFresh`).
+pub const Fresh = struct { ring: dsv41.Ring, kv: A };
+
+/// `partials` on `FRESH_SOURCE`: `f.ring` is the window before this call's rows were written, `f.kv` those rows
+/// `[R, 512]` bf16. Null where `partials` would be, or the rows are not that.
+pub fn partialsFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, f: Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
+    const ks = mlx.getShape(f.kv);
+    if (ks.len != 2 or ks[0] != mlx.getShape(q)[0] or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    return run(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
+}
+
 pub fn buildUsers() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41_dec_attn_users", &USERS_INS, &OUTS, USERS_SOURCE, HEADER);
 }
@@ -88,10 +118,10 @@ fn splitsFor(keys: usize) ?c_int {
 /// none; absent at ratio 0). Null: the shape, dtype or stream is not one it serves (the caller keeps today's path).
 pub fn partials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return run(sc, kern, m, q, win, comp_rows, topk, p0, scal);
+    return run(sc, kern, m, q, win, comp_rows, topk, p0, scal, null);
 }
 
-fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
+fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: ?A) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
     const qs = mlx.getShape(q);
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
@@ -106,6 +136,7 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
+    if (kvnew) |kv| return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kv }, R, H, S, K, m.attn_psg);
     return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K, m.attn_psg);
 }
 
@@ -741,6 +772,42 @@ fn ringWith(sc: *Scope, buf: A, new_rows: A, p0: usize) !A {
     return cur;
 }
 
+test "dsv41 attn fresh: the call's window rows read from the projection give the partials of the written ring bit for bit at 1 to 6 rows, and other rows do not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m = try todayModel();
+    defer freeTodayModel(&m);
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    const fresh = try buildFresh();
+    defer _ = mlx.mlx_fast_metal_kernel_free(fresh);
+    var cases: usize = 0;
+    // Positions before a full window, at one, and where the ring wraps under the call's rows (p0 near a multiple of 144).
+    for ([_]usize{ 512, 100, 0 }) |k| for (1..decode.max_rows + 1) |R| for ([_]usize{ 60, 300, 5000, 144 * 40 - 3 }) |ctx| {
+        const rig = try Rig.init(&sc, R, @max(ctx, 300), k, 1, 1, ctx, 20 + R);
+        defer rig.deinit();
+        const kv = try Rig.randn(&sc, &.{ @intCast(R), HD }, 900 + R);
+        const other = try Rig.randn(&sc, &.{ @intCast(R), HD }, 950 + R);
+        const before = rig.win();
+        const after: dsv41.Ring = .{ .buf = try ringWith(&sc, before.buf, kv, rig.p0), .cap = before.cap, .width = before.width };
+        for ([_]c_int{ default_psg, 16 }) |psg| {
+            m.attn_psg = psg;
+            const want = (try partials(&sc, kern, &m, rig.q, after, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            const got = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = kv }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            if (!try fixture.sameWords(want.acc, got.acc) or !try fixture.sameWords(want.m, got.m) or !try fixture.sameWords(want.l, got.l)) {
+                std.debug.print("[attn-fresh] K={d} R={d} p0={d} psg={d}: DIFFERS from the written ring\n", .{ k, R, ctx, psg });
+                return error.TestUnexpectedResult;
+            }
+            const off = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = other }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            try testing.expect(!try fixture.sameWords(want.acc, off.acc));
+        }
+        cases += 1;
+    };
+    std.debug.print("[attn-fresh] {d} cases (picks 512 / 100 / 0, rows 1 to 6, four positions, 4 and 16 simdgroups): the written ring's words; other rows differ\n", .{cases});
+}
+
 test "dsv41 dec attn: rows 1, 2, 4, 6 on the fixture equal today's split and merge, no further from truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -896,7 +963,7 @@ test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
         try cs.run();
         const g = cs.p.g;
         const win: dsv41.Ring = .{ .buf = cs.args[1], .cap = g.cap, .width = HD };
-        const p = (try run(&sc, kern, &m, cs.args[0], win, if (c[3] > 0) cs.args[2] else none, cs.args[3], g.p0, cs.args[5])) orelse return error.Declined;
+        const p = (try run(&sc, kern, &m, cs.args[0], win, if (c[3] > 0) cs.args[2] else none, cs.args[3], g.p0, cs.args[5], null)) orelse return error.Declined;
         try testing.expectEqual(@as(c_int, c[0]), p.splits);
         var got: std.ArrayList(u8) = .empty;
         defer got.deinit(a);
@@ -980,7 +1047,7 @@ const NewChain = struct {
             self.sc = Scope.init(self.gpa, mlx.gpuStream());
             self.scal = self.scal0;
         }
-        const p = (try run(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal)) orelse return error.Declined;
+        const p = (try run(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal, null)) orelse return error.Declined;
         self.scal = p.l;
         return p.acc;
     }

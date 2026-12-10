@@ -740,6 +740,10 @@ pub const Dsv41Model = struct {
     /// for a lone call of up to `dkern.max_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank
     /// reads its own.
     ffn_pre_ge: u8 = 0,
+    /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
+    /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
+    /// rank reads its own.
+    attn_fresh: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -969,11 +973,13 @@ pub const Dec = struct {
     /// zeroed array serves every launch of one `Dsv41Model.ffn_pre_ge`).
     ffn_pre: ?mlx.mlx_fast_metal_kernel = null,
     ffn_pre_counter: A = none,
+    /// `dkern.attn.FRESH_SOURCE` (`Dsv41Model.attn_fresh`); with `attn`, on the matrix units only.
+    attn_fresh: ?mlx.mlx_fast_metal_kernel = null,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter() };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter(), .attn_fresh = if (nax) try dkern.attn.buildFresh() else null };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
@@ -992,7 +998,7 @@ pub const Dec = struct {
         if (d.moe_up) |k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down, d.ffn_pre }) |k| if (k) |kern| {
+        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down, d.ffn_pre, d.attn_fresh }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
@@ -2537,6 +2543,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         },
     };
     if (!mlx.streamIsGpu(s)) m.ffn_pre_ge = 0;
+    m.attn_fresh = env.on(.DSV41_ATTN_FRESH) and mlx.streamIsGpu(s);
+    if (m.attn_fresh) log.info("deepseek_v41: dsv41-attn-fresh: a lone call's attention reads its new window rows from the projection, not from the ring's write\n", .{});
     if (m.ffn_pre_ge > 0) log.info("deepseek_v41: dsv41-ffn-pre-one: a lone call's hc stage, router and top-k run as one launch, {d} experts a router threadgroup\n", .{m.ffn_pre_ge});
     const psg = env.int(.DSV41_ATTN_PSG, usize, dkern.attn.default_psg);
     if (dkern.attn.psgOk(psg)) m.attn_psg = @intCast(psg) else log.warn("deepseek_v41: dsv41-attn-psg={d} is not 4, 8 or 16: off\n", .{psg});
@@ -3727,6 +3735,10 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     return s;
 }
 
+/// A meter's cut of `FFN_PRE_SOURCE` (`dsv41 solo cut ubench`), never served: every threadgroup returns after the
+/// expand (1), the router threadgroups do (2), or they return before their rendezvous and top-k (3).
+pub var ffn_pre_meter_cut: c_int = 0;
+
 pub fn ffnPreGeOk(v: usize) bool {
     return v == 4 or v == 8 or v == 16 or v == 32;
 }
@@ -3763,6 +3775,7 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     inline for (.{ .{ "TG", tg }, .{ "HC", nh }, .{ "ND", (D + tg - 1) / tg }, .{ "DD", D }, .{ "GE", ge }, .{ "NGT", ng }, .{ "TOPK", K } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CUT", ffn_pre_meter_cut));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, m.dec.ffn_pre_counter }, 14);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -6910,6 +6923,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const L = dim(x, 0);
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
+    const fresh = try attnFresh(sc, m, ls, w.kv_row);
     try ls.win.write(w.kv_row, p0, sc.s);
     try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row });
     var comp_rows = none;
@@ -6922,18 +6936,42 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
         if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
     }
     if (m.tp == null and exactPart(m, st.verify != null, L, "tail")) return try blockFusedRows(sc, m, st, li, x, pre, p0, &w, topk);
-    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk);
+    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk, fresh);
 }
+
+/// `Dsv41Model.attn_fresh`: the window as it is now (a handle of its own, taken before the ring's write of `kv_row`)
+/// and those rows, what `dkern.attn.partialsFresh` reads; null where the switch is off.
+fn attnFresh(sc: *Scope, m: *const Dsv41Model, ls: *const LState, kv_row: A) !?dkern.attn.Fresh {
+    if (!m.attn_fresh or m.dec.attn_fresh == null) return null;
+    var old = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&old, ls.win.buf));
+    return .{ .ring = .{ .buf = try sc.keep(old), .cap = ls.win.cap, .width = ls.win.width }, .kv = kv_row };
+}
+
+/// The attention partials of `blockTail`: on the fresh-rows kernel where `fresh` holds them and it serves, else over
+/// the written window.
+fn tailPartials(sc: *Scope, m: *const Dsv41Model, ka: mlx.mlx_fast_metal_kernel, q: A, win: Ring, fresh: ?dkern.attn.Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?dkern.attn.Partials {
+    if (fresh) |f| if (m.dec.attn_fresh) |kf| if (try dkern.attn.partialsFresh(sc, kf, m, q, f, comp_rows, topk, p0, scale)) |p| {
+        if (!attn_fresh_logged) {
+            log.info("[attn-fresh] engaged rows={d}\n", .{dim(q, 0)});
+            attn_fresh_logged = true;
+        }
+        return p;
+    };
+    return dkern.attn.partials(sc, ka, m, q, win, comp_rows, topk, p0, scale);
+}
+
+var attn_fresh_logged = false;
 
 /// `blockFused` from attention on, over its rows' heads `q` and hc split `sa`: attention over the window and the picked
 /// compressed rows, attn_out and the FFN. `pre` becomes the FFN's mix.
-fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, q: A, sa: Split, comp_rows: A, topk: A) !A {
+fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, q: A, sa: Split, comp_rows: A, topk: A, fresh: ?dkern.attn.Fresh) !A {
     const ly = &m.layers[li];
     const ls = &st.layers[li];
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var oa: ?A = null;
-    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale)) |p| {
+    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try tailPartials(sc, m, ka, q, ls.win, fresh, comp_rows, topk, p0, scale)) |p| {
         oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
     };
     // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
@@ -7097,7 +7135,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
         }
         var pr = try sc.slice(pre.*, 0, l, l + 1);
         const sa: Split = .{ .pre = try sc.slice(w.sa.pre, 0, l, l + 1), .post = try sc.slice(w.sa.post, 0, l, l + 1), .comb = try sc.slice(w.sa.comb, 0, l, l + 1) };
-        ys[l] = try blockTail(sc, m, st, li, try sc.slice(x, 0, l, l + 1), &pr, p, try sc.slice(w.q, 0, l, l + 1), sa, comp_rows, picks);
+        ys[l] = try blockTail(sc, m, st, li, try sc.slice(x, 0, l, l + 1), &pr, p, try sc.slice(w.q, 0, l, l + 1), sa, comp_rows, picks, null);
         pres[l] = pr;
     }
     pre.* = try sc.concat(pres[0..L], 0);
@@ -21041,6 +21079,7 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return error.Dsv41SoloDeclined;
     if (cut == .in_proj) return soloFeed(sc, x, &.{ a.qa, a.z }, izero);
     const w = try dkern.wq_b.launch(sc, m, m.dec.wq_b orelse return error.Dsv41SoloDeclined, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L), dkern.wq_b.groups()) orelse return error.Dsv41SoloDeclined;
+    const fresh = try attnFresh(sc, m, ls, w.kv_row);
     try ls.win.write(w.kv_row, p0, sc.s);
     if (cut == .wq_b) return soloFeed(sc, x, &.{ w.q, w.sa.pre }, izero);
     var comp_rows = none;
@@ -21054,7 +21093,7 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     }
     if (cut == .picks) return soloFeed(sc, x, if (topk.ctx != null) &.{ w.q, topk } else &.{ w.q, w.sa.pre }, izero);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
-    const p = try dkern.attn.partials(sc, m.dec.attn orelse return error.Dsv41SoloDeclined, m, w.q, ls.win, comp_rows, topk, p0, scale) orelse return error.Dsv41SoloDeclined;
+    const p = try tailPartials(sc, m, m.dec.attn orelse return error.Dsv41SoloDeclined, w.q, ls.win, fresh, comp_rows, topk, p0, scale) orelse return error.Dsv41SoloDeclined;
     if (cut == .attn) return soloFeed(sc, x, &.{ p.acc, p.l }, izero);
     const oa = try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a orelse return error.Dsv41SoloDeclined, m.dec.wo_a_counter, ropeFor(m, li).inv, try attnMeta(sc, m, w.q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l) orelse return error.Dsv41SoloDeclined;
     if (cut == .wo_a) return soloFeed(sc, x, &.{ oa, oa }, izero);
@@ -21234,6 +21273,7 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
     defer {
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
+        m.attn_fresh = false;
     }
     for (1..dkern.max_rows + 1) |rows| {
         const x = try fx.stream(rows);
@@ -21248,7 +21288,8 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
         for (0..3) |arm| {
             try freshFfnPreCounter(m);
             m.ffn_pre_ge = if (arm == 0) 0 else 8;
-            m.wo_a_deal = if (arm == 0) null else .{ .nsg = 8, .np = 8 };
+            m.wo_a_deal = if (arm == 0) null else .{ .nsg = 8, .np = 4 };
+            m.attn_fresh = arm != 0;
             m.attn_psg = if (arm == 0) dkern.attn.default_psg else 16;
             m.dec.ffn_pre = if (arm == 2) planted else kern;
             outs[ran] = try workerStep(m, gpa, x, pre, 0, false, false);
@@ -21261,7 +21302,7 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
         };
         try testing.expect(!try fixture.sameWords(outs[0][0], outs[2][0]));
     }
-    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-wo-a-deal=8x8 and dsv41-attn-psg=16: today's stream and mix; the planted kernel moves the stream\n", .{});
+    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-wo-a-deal=8x4, dsv41-attn-psg=16 and dsv41-attn-fresh: today's stream and mix; the planted kernel moves the stream\n", .{});
 }
 
 test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
@@ -21291,6 +21332,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
         m.ffn_pre_ge = 0;
+        m.attn_fresh = false;
     }
     const m3 = for (dkern.moe_fp4.deals) |d| {
         if (std.mem.eql(u8, d.name, "m3")) break d.t;
@@ -21309,13 +21351,16 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0 };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0 };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
         // Where a launch's time goes: the kernel returning early at each of its seams (`Deal.cut`, `attn.meter_cut`).
-        const n_cut = 4 + 4 + 3 + 3;
+        const n_cut = 4 + 4 + 3 + 3 + 3 + 2;
         var out: [deals.len + 4 + 5 + n_cut]Arm = undefined;
+        for (0..3) |i| out[deals.len + 23 + i] = .{ .name = std.fmt.comptimePrint("ffn_pre one ge=8 cut {d}", .{i + 1}), .ge = 8, .ffn_cut = i + 1, .cuts = &.{ .sum_attn, .ffn_pre } };
+        out[deals.len + 26] = .{ .name = "attn fresh", .fresh = true, .cuts = &.{ .wq_b, .picks, .attn, .wo_a } };
+        out[deals.len + 27] = .{ .name = "attn fresh psg 16", .fresh = true, .psg = 16, .cuts = &.{ .wq_b, .picks, .attn, .wo_a } };
         for (0..4) |i| {
             out[deals.len + 9 + i] = .{ .name = std.fmt.comptimePrint("attn cut {d}", .{i + 1}), .attn_cut = i + 1, .cuts = &.{ .picks, .attn } };
             out[deals.len + 13 + i] = .{ .name = std.fmt.comptimePrint("attn psg 16 cut {d}", .{i + 1}), .psg = 16, .attn_cut = i + 1, .cuts = &.{ .picks, .attn } };
@@ -21325,7 +21370,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             out[deals.len + 20 + i] = .{ .name = std.fmt.comptimePrint("wo_a 8x4 cut {d}", .{i + 1}), .deal = .{ .nsg = 8, .np = 4, .cut = i + 1 }, .cuts = &.{ .attn, .wo_a }, .max_rows = 3 };
         }
         for ([_]u8{ 4, 8, 16, 32 }, 0..) |ge, i| out[deals.len + 4 + i] = .{ .name = std.fmt.comptimePrint("ffn_pre one ge={d}", .{ge}), .ge = ge, .cuts = &.{ .sum_attn, .ffn_pre, .moe } };
-        out[deals.len + 8] = .{ .name = "all three (8x8, psg 16, ge 8)", .ge = 8, .psg = 16, .deal = .{ .nsg = 8, .np = 8 }, .cuts = &.{ .picks, .attn, .wo_a, .wo_b, .sum_attn, .ffn_pre, .moe, .expand } };
+        out[deals.len + 8] = .{ .name = "all four (8x4, psg 16, ge 8, fresh)", .ge = 8, .psg = 16, .fresh = true, .deal = .{ .nsg = 8, .np = 4 }, .cuts = &.{ .picks, .attn, .wo_a, .wo_b, .sum_attn, .ffn_pre, .moe, .expand } };
         out[0] = .{ .name = "default", .cuts = &.{ .picks, .attn, .wo_a }, .min_rows = 2, .max_rows = dkern.max_rows - 1 };
         out[1] = .{ .name = "attn psg 8", .psg = 8, .cuts = &.{ .picks, .attn } };
         out[2] = .{ .name = "attn psg 16", .psg = 16, .cuts = &.{ .picks, .attn } };
@@ -21356,6 +21401,9 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             m.attn_psg = arm.psg;
             dkern.attn.meter_cut = arm.attn_cut;
             defer dkern.attn.meter_cut = 0;
+            m.attn_fresh = arm.fresh;
+            ffn_pre_meter_cut = arm.ffn_cut;
+            defer ffn_pre_meter_cut = 0;
             if (arm.from) {
                 m.twin_tune.from = @intCast(rows);
                 m.twin_tune.gate_from = @intCast(rows);
@@ -21373,6 +21421,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
         m.ffn_pre_ge = 0;
+        m.attn_fresh = false;
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
         for (0..3 + served[0].len) |rep| for (0..2) |i| {

@@ -10,6 +10,7 @@ threadgroup T t_h[DD];
 threadgroup float t_s[TG], t_v[TG / 32];
 threadgroup int t_i[TG / 32], t_pick[TOPK];
 threadgroup bool last;
+if (CUT == 1 || (CUT == 2 && router)) return;
 if (role == 0 || router) {
   float cp[HC];
   for (int j = 0; j < HC; ++j) cp[j] = cpre[l * HC + j];
@@ -54,6 +55,7 @@ if (role == 0 || router) {
       if (lane == 0 && e0 + c < E) metal::atomic_store_explicit((device metal::atomic_float*)logits + size_t(l) * E + e0 + c, s, metal::memory_order_relaxed);
     }
   }
+  if (CUT == 3) return;
   metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
   threadgroup_barrier(metal::mem_flags::mem_device);
   if (tid == 0) {
