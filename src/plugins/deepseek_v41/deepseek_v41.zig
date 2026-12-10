@@ -10075,7 +10075,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
-    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}\n", .{ region_rows, if (head) " and the head" else "", if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "" });
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}\n", .{ region_rows, if (head) " and the head" else "", if (short) " (dsv41-rows-kept=short: on the kept kernels, q_kv, wq_b and wo_b with the short dequant)" else if (kept) " (dsv41-rows-kept: on the kept kernels)" else "" });
 }
 
 /// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes

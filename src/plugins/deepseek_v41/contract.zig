@@ -1835,6 +1835,13 @@ const rows_kept_l = blk: {
     const final = l;
     break :blk final;
 };
+/// rows_twin_affine_kept.metal at 1 to 4 tiles.
+const rows_affine_kept_l = blk: {
+    var l: [4]metal.Launch = undefined;
+    for (&l, rtwin.affine_kept_names, 1..) |*o, name, tiles| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_kept_source, .header = rtwin.keptAffineHeader(tiles), .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
+    const final = l;
+    break :blk final;
+};
 // Launched only where the rows twin is built, a NAX GPU (`buildRowsTwin`): no M1-M4 dispatch, so no M1/M2 limit to record.
 const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0, .min_gen = 17 };
 
@@ -1908,7 +1915,11 @@ const RowsFp8Kept = struct {
 
     pub const fill = QmvTwin.fill;
     pub const compute = QmvTwin.compute;
-    pub const count = RowsFp8.count;
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
     pub const replaced = RowsFp8.replaced;
 };
 
@@ -1977,6 +1988,31 @@ const RowsAffine = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         return rowsReplaced(k, 3, k.args[2], @intCast(k.p.gs), @intCast(k.p.bits), "affine", 1);
     }
+};
+
+/// The kept affine twin at `tiles` tiles: RowsAffine's inputs, formula and baseline.
+const RowsAffineKept = struct {
+    pub const Params = struct { bits: u32 = 8, gs: usize = 64, tiles: u32 = 1 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or !rtwin.affineServes(true, s.k, s.n, p.bits, @intCast(p.gs))) return null;
+        const geo = rtwin.keptGeometry(.{ .sg = 8, .tiles = p.tiles }, s.rows, s.n);
+        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.dtype("T", act);
+        g.int("GS", p.gs);
+        g.int("BITS", p.bits);
+        return g;
+    }
+
+    pub const fill = RowsAffine.fill;
+    pub const compute = RowsAffine.compute;
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub const replaced = RowsAffine.replaced;
 };
 
 /// The grouped twin (wo_a's groups): QmvTwin's inputs a group (w `[groups, N, K / 4]`) against x `[L, groups K]`, the
@@ -5492,6 +5528,18 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
         });
     }
+    inline for (1..5) |tiles| {
+        try kit.add(set, RowsAffineKept, &rows_affine_kept_l[tiles - 1], .{ .tiles = tiles }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_affine_kept t{d} (affine_qmv_nax over 16-row tiles, accumulators kept, 8 bits, groups of 64)", .{tiles}),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
+            .tiles = .{ .{ .size = 16 * tiles, .min = 17 }, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
+        });
+    }
     // The kept twin at each deal `rtwin.keptDeal` hands out.
     inline for (.{ false, true }) |short| inline for (rtwin.kept_deals, 0..) |d, di| {
         try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles }, .{
@@ -5833,6 +5881,11 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             const y = (try kept.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
             defer _ = mlx.mlx_array_free(y);
             try Expect.same(r.c, r.bytes, &.{y});
+            // 40 rows: three tiles.
+            const ra = try ours(RowsAffineKept, a, &rows_affine_kept_l[2], .{ .tiles = 3 }, .{ .rows = 40, .n = 512, .k = 1280 });
+            const ya = (try kept.affine(m.s, ra.c.args[3], ra.c.args[0], ra.c.args[1], ra.c.args[2], 8, 64)).?;
+            defer _ = mlx.mlx_array_free(ya);
+            try Expect.same(ra.c, ra.bytes, &.{ya});
         }
         {
             const r = try ours(RowsAffine, a, &rows_affine_l, .{}, .{ .rows = 40, .n = 512, .k = 1280 });
