@@ -67,14 +67,16 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
     return rewrite(a, stock, &pv64_subs);
 }
 
-/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all`: which launches read a row's window keys where
-/// they lie (`qk`, `pv`), and whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`).
-/// `qkpv32` (the two that measured faster on a real prompt's picks) = qk + pv32. `plant`: a test's control, the direct
-/// read one key off and the 32-head call's two column halves swapped.
+/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all|frag`: which launches read a row's window keys
+/// where they lie (`qk`, `pv`), whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`), or
+/// (`frag`, in place of the others) a 32-head rank's scores and heads run on the fragment kernels below.
+/// `qkpv32` = qk + pv32. `plant`: a test's control, the direct read one key off, the 32-head call's two column halves
+/// swapped, a fragment kernel's four keys a lane in the wrong order.
 pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
     pv32: bool = false,
+    frag: bool = false,
     plant: bool = false,
 
     pub fn parse(v: ?[]const u8) ?Win {
@@ -86,9 +88,24 @@ pub const Win = struct {
         if (std.mem.eql(u8, t, "pv32win")) return .{ .pv = true, .pv32 = true };
         if (std.mem.eql(u8, t, "qkpv32")) return .{ .qk = true, .pv32 = true };
         if (std.mem.eql(u8, t, "all")) return .{ .qk = true, .pv = true, .pv32 = true };
+        if (std.mem.eql(u8, t, "frag")) return .{ .frag = true };
         return null;
     }
 };
+
+/// The fragment kernels (kernels/attn_qk_frag.metal, attn_pv_frag.metal), for a rank of 32 heads: nothing is staged
+/// in threadgroup memory and no step waits on a barrier. A lane loads its elements of the tensor op's right operand
+/// (the keys, or the keys as values) straight from the rows they lie in, and the unit reads the left operand (the
+/// queries, the probabilities) itself; the op is 32 x 32 x 32. Each output word is attn_qk_t's / attn_pv's
+/// contraction: the same operands in the same order along the contracted axis into one f32 accumulator, then (pv) the
+/// stock epilogue. A threadgroup is four simdgroups over 128 keys (scores) or 128 columns (heads): `launchSgs` at 4.
+pub const frag_heads = 32;
+pub const frag_tile = 128;
+pub const qk_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_frag.metal");
+pub const pv_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_pv_frag.metal");
+/// The planted controls: a lane's four keys loaded in the reverse order.
+pub const qk_frag_plant = [_]Sub{.{ .old = "  const int c = kt * KT + n0 + r8 + 8 * kq;\n", .new = "  const int c = kt * KT + n0 + r8 + 8 * (3 - kq);\n" }};
+pub const pv_frag_plant = [_]Sub{.{ .old = "    const int c = ks * 32 + r8 + 8 * kq;\n", .new = "    const int c = ks * 32 + r8 + 8 * (3 - kq);\n" }};
 
 /// pv at 64 columns for a rank of 32 heads with all 32 in a simdgroup's call: the op 32 x 32 x 32 (launched with HS 32,
 /// NP 2), two simdgroups a threadgroup (`launchSgs` at 2), each 32 of the tile's 64 columns; a thread stages 32
@@ -313,6 +330,18 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     try testing.expectEqual([3]c_int{ 256, 256, 2 }, launchSgs(8, 256, 2).grid);
     try testing.expectEqual(Win{ .qk = true, .pv = true, .pv32 = true }, Win.parse("all").?);
     try testing.expectEqual(Win{ .qk = true, .pv32 = true }, Win.parse("qkpv32").?);
+    try testing.expectEqual(Win{ .frag = true }, Win.parse("frag").?);
+    // the fragment kernels: their planted controls rewrite once, their twins derive, the heads twin finds its store
+    const qf = try rewrite(a, qk_frag_source, &qk_frag_plant);
+    defer a.free(qf);
+    const pf = try rewrite(a, pv_frag_source, &pv_frag_plant);
+    defer a.free(pf);
+    const qf_ring = try twins.derive(a, qk_frag_source, mpp_header, &s_io, &.{});
+    defer a.free(qf_ring);
+    const pf_ring = try twins.derive(a, pv_frag_source, mpp_header, &.{}, &p_io);
+    defer a.free(pf_ring);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pv_frag_source, "    device OT* dst = o + (size_t(h / hg) * L + l) * size_t(hg * D) + size_t(h % hg) * D + d;\n"));
+    try testing.expectEqual([3]c_int{ 32 * 5, 256, 4 }, launchSgs(640 / frag_tile, 256, 4).grid);
     try testing.expectEqual(Win{ .qk = true, .pv = true }, Win.parse("both").?);
     try testing.expectEqual(Win{}, Win.parse(null).?);
     try testing.expectEqual(@as(?Win, null), Win.parse("1"));
