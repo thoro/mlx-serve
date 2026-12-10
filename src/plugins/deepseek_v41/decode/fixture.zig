@@ -1760,6 +1760,46 @@ test "dsv41 dec proj: 1, 2, 7 and 16 states, plain and verifying, decode the log
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 
+test "dsv41 verify comp batch: 16 states verifying 1 to 4 rows decode the logits and state of a compressor a state with every state's groups pooled at once, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.initCedRankOf(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    var batch = try dsv41.DecBatch.build();
+    defer batch.deinit();
+    m.dec_batch = batch;
+    defer m.dec_batch = null;
+    defer m.verify_comp_batch = false;
+    var p: BatchStates = .{};
+    defer p.deinit();
+    try p.init(m, gpa);
+    m.verify_comp_said = false;
+    const gens: [16]u64 = @splat(0);
+    var blocks: [16][4]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    var keep: [16]usize = undefined;
+    // Each round keeps about half of a state's rows, so the open groups and their rollback rows move between rounds.
+    for ([_]usize{ 0, 3, 2, 4, 0 }, 0..) |rows, s| {
+        for (&blocks, &chunks, &keep, 0..) |*b, *ch, *kp, k| {
+            const w = if (rows > 0) rows else 1 + (k + s) % 4;
+            for (b[0..w], 0..) |*t, j| t.* = @intCast((s * 131 + k * 17 + j * 7 + 3) % 1000);
+            ch.* = b[0..w];
+            kp.* = (w + 1) / 2;
+        }
+        m.verify_comp_batch = false;
+        const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &chunks, true);
+        defer _ = mlx.mlx_array_free(want);
+        m.verify_comp_batch = true;
+        const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &chunks, true);
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expect(try sameWords(want, got));
+        try p.finish(m, gpa, &keep);
+    }
+    try std.testing.expect(m.verify_comp_said);
+    try std.testing.expect(try p.sameStates(m, gpa));
+}
+
 test "dsv41 dec proj ubench: 16 states' plain step with a projection a state and with the batch's (DSV41_DEC_UBENCH)" {
     if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
