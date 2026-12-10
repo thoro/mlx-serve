@@ -21418,6 +21418,98 @@ test "dsv41 draft moe ubench: a pair rank's stage MoE at a group draft's 48 rows
     }
 }
 
+/// Words of `a` that differ from `b`'s (both evaluated, one dtype).
+fn wordsApart(a: A, b: A) !usize {
+    const x = try hostF32(a);
+    defer testing.allocator.free(x);
+    const y = try hostF32(b);
+    defer testing.allocator.free(y);
+    var n: usize = 0;
+    for (x, y) |u, v| n += @intFromBool(@as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
+    return n;
+}
+
+test "dsv41 draft moe plans ubench: a pair rank's stage gate-up and down gathers at 48 rows on other tile plans, their words against today's plan (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[m.n_layers];
+    const e = &ly.experts;
+    const gu = e.gu.?;
+    const R = 48;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const r0 = try route(&sc, m, ly, x, none);
+    const r = try promptRoutes(&sc, m, e, x, r0.idx, r0.wts);
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const lim: u32 = @intFromFloat(m.cfg.dsv4_swiglu_limit);
+    const npairs: c_int = @intCast(dim(r.sidx, 0));
+    const E: c_int = @intCast(dim(e.down.w, 0));
+    const Plan = gather_nax.Plan;
+    const plans = [_]Plan{
+        .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 32, .bk = 64, .gx = 32, .pad = 0 },
+        .{ .sched = .seg, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .seg, .bm = 32, .bk = 128, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 32, .bk = 128, .gx = 0, .pad = 0 },
+    };
+    const izero = try sc.keep(mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32));
+    var ref_gu = none;
+    var ref_dn = none;
+    for (plans) |p| {
+        const tiles = try gather_nax.scanTiles(r.sidx, npairs, E, p.bm, sc.s);
+        defer tiles.deinit();
+        const act = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, tiles, m.pair_line, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, true, p, sc.s)) orelse {
+            std.debug.print("[draft-moe-plans] {s} bm={d} bk={d} gx={d}: gate-up declined\n", .{ @tagName(p.sched), p.bm, p.bk, p.gx });
+            continue;
+        };
+        _ = try sc.keep(act);
+        try evalAll(&.{act});
+        if (ref_gu.ctx == null) ref_gu = act;
+        const dn_opt = try gather_nax.sortedGatherPromptPlanned(ref_gu, e.down.w, e.down.s, e.down.b, r.sidx, tiles, p.bm, e.down.qp.bits, e.down.qp.group_size, true, true, p, sc.s);
+        if (dn_opt) |dn| {
+            _ = try sc.keep(dn);
+            try evalAll(&.{dn});
+            if (ref_dn.ctx == null) ref_dn = dn;
+        }
+        // Times: a chain of 10 a call, each fed the last one's first word times zero.
+        var us: [2]f64 = .{ 0, 0 };
+        for (0..2) |which| {
+            if (which == 1 and dn_opt == null) continue;
+            const chain = 10;
+            const reps = 7;
+            var t: [reps]f64 = undefined;
+            for (0..reps + 2) |rep| {
+                var csc = Scope.init(gpa, m.s);
+                defer csc.deinit();
+                var xi = if (which == 0) r.x3 else ref_gu;
+                const t0 = monoUs();
+                for (0..chain) |_| {
+                    const y = if (which == 0)
+                        (try gather_nax.sortedGateUpFusedPlanned(xi, r.rows, gu.w, gu.s, gu.b, r.sidx, tiles, m.pair_line, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, true, p, csc.s)).?
+                    else
+                        (try gather_nax.sortedGatherPromptPlanned(xi, e.down.w, e.down.s, e.down.b, r.sidx, tiles, p.bm, e.down.qp.bits, e.down.qp.group_size, true, true, p, csc.s)).?;
+                    xi = try soloFeed(&csc, xi, &.{try csc.keep(y)}, izero);
+                }
+                try evalAll(&.{xi});
+                if (rep >= 2) t[rep - 2] = @as(f64, @floatFromInt(monoUs() - t0)) / chain;
+            }
+            std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+            us[which] = t[reps / 2];
+        }
+        const gu_apart = try wordsApart(ref_gu, act);
+        const dn_apart = if (dn_opt) |dn| try wordsApart(ref_dn, dn) else 0;
+        std.debug.print("[draft-moe-plans] {s} bm={d} bk={d} gx={d}: gate-up {d:.1} us ({d} words apart), down {d:.1} us ({d} words apart{s})\n", .{ @tagName(p.sched), p.bm, p.bk, p.gx, us[0], gu_apart, us[1], dn_apart, if (dn_opt == null) ", declined" else "" });
+    }
+}
+
 /// A tensor rank's decode layer in `blockFused`'s order, where the solo ubench can cut it.
 const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_pre, moe, sum_moe, expand };
 

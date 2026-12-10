@@ -445,12 +445,21 @@ pub fn promptSupported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi
     return supported(x, w, sc, bi, idx, bits, group, mx, row_map, true);
 }
 
+/// `sortedGatherPromptWithTiles` on the tile plan `p` rather than `plan`'s: a meter's arm.
+pub fn sortedGatherPromptPlanned(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, p: Plan, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherPlan(x, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, p, s);
+}
+
 fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherPlan(x, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, prompt, null, s);
+}
+
+fn sortedGatherPlan(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, plan_in: ?Plan, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null, prompt)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(xs[0], ws[0], xs[2], ws[1], false);
+    const p = plan_in orelse plan(xs[0], ws[0], xs[2], ws[1], false);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
@@ -723,6 +732,11 @@ pub fn sortedGateUpFusedWeighted(x: mlx.mlx_array, row_map: mlx.mlx_array, w: ml
 }
 
 pub fn sortedGateUpFusedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, whole: bool, sigtab: mlx.mlx_array, row_wt: ?mlx.mlx_array, limit: u32, act: Act, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGateUpFusedPlanned(x, row_map, w, sc, bi, idx, pre_tiles, whole, sigtab, row_wt, limit, act, bits, group, mx, nax_available, null, s);
+}
+
+/// `sortedGateUpFusedWithTiles` on the tile plan `plan_in` (null: `plan`'s).
+pub fn sortedGateUpFusedPlanned(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, whole: bool, sigtab: mlx.mlx_array, row_wt: ?mlx.mlx_array, limit: u32, act: Act, bits: u32, group: u32, mx: bool, nax_available: bool, plan_in: ?Plan, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, true)) return null;
     if (sigtab.ctx == null or mlx.mlx_array_dtype(sigtab) != .bfloat16 or mlx.mlx_array_size(sigtab) != 65536) return null;
@@ -731,7 +745,7 @@ pub fn sortedGateUpFusedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: m
     const xs = mlx.getShape(x);
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
+    const p = plan_in orelse plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
     const weighted = row_wt != null;
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     var mk = key;
