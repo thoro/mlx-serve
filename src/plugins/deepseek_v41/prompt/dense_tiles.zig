@@ -6,6 +6,9 @@ pub const Plan = std.EnumArray(Op, ?Variant);
 pub const off = Plan.initFill(null);
 /// A tensor pair's plans: `wo_a` in column bands and `wq_b` on its own threadgroup schedule.
 pub const pair = Plan.init(.{ .wo_a = .woa4, .wq_b = .wqb2 });
+/// 128 rows by 64 weight rows, the weight tile 128 deep in threadgroup memory (17 KB): `dsv41-dense-staged`'s tile for
+/// wq_b, wo_b, q_kv and the shared expert's gate/up (gate_gemm.zig `Staged`).
+pub const staged_tile: Tile = schedule(128, 64, 128, 2);
 pub const Tile = struct { bm: u16, bn: u16, bk: u16, wm: u8, wn: u8, swz: u8 };
 
 fn schedule(bm: u16, bn: u16, bk: u16, swz: u8) Tile {
@@ -15,11 +18,12 @@ fn schedule(bm: u16, bn: u16, bk: u16, swz: u8) Tile {
 pub const Variant = enum {
     woa4,
     wqb2,
+    staged,
 
     pub fn op(v: Variant) Op {
         return switch (v) {
             .woa4 => .wo_a,
-            .wqb2 => .wq_b,
+            .wqb2, .staged => .wq_b,
         };
     }
 
@@ -27,6 +31,7 @@ pub const Variant = enum {
         return switch (v) {
             .woa4 => null, // MLX batches independent output bands.
             .wqb2 => schedule(64, 128, 256, 0),
+            .staged => staged_tile,
         };
     }
 
@@ -35,6 +40,7 @@ pub const Variant = enum {
         if (m < 1024 or !mlxRegular(@intCast(m), @intCast(n), @intCast(k))) return false;
         return switch (v) {
             .wqb2 => n == 16384 and k == 1280,
+            .staged => true,
             else => false,
         };
     }

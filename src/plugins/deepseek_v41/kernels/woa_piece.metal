@@ -44,8 +44,19 @@
     const short tm = SM * (simd_group_id / WN);
     const short tn = SN * (simd_group_id % WN);
     A += tm * lda;
-    B += tn * ldb;
     D += tm * ldd + tn;
+#ifdef DSV41_GEMM_STAGED
+    // A weight tile that fits is staged (f3_gemm_staged): the same words.
+    constexpr int f3_ws_n = F3_STAGED_TILES * BN * (BK + 16 / sizeof(T));
+    constexpr bool f3_staged = SN % 32 == 0 && f3_ws_n * sizeof(T) <= 32768;
+    threadgroup T f3_ws[f3_staged ? f3_ws_n : 1];
+    if constexpr (f3_staged) {
+      NAXTile<float, TM, TN> St = f3_gemm_staged<T, SM, SN, BN, BK, WM * WN * 32>(A, B, lda, ldb, K, tn, thread_index_in_threadgroup, f3_ws);
+      St.store(D, int(ldd));
+      return;
+    }
+#endif
+    B += tn * ldb;
     NAXTile<float, TM, TN> Dtile = f3_gemm_loop<
         T,
         T,
