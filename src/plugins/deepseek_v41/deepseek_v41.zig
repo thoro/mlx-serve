@@ -724,30 +724,6 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
-    /// `dsv41-wo-a-deal=<simdgroups>x<passes>`: the fused wo_a's vector arm (1 to 3 rows) on that threadgroup deal
-    /// (`dkern.wo_a.Deal`). Every deal gives the same words, so each rank reads its own.
-    wo_a_deal: ?dkern.wo_a.Deal = null,
-    /// `dsv41-attn-psg=<8|16>`: a lone call's attention partials deal P V over that many simdgroups a threadgroup
-    /// (`dkern.attn.default_psg` scores and holds the dims today). The same words, so each rank reads its own.
-    attn_psg: c_int = dkern.attn.default_psg,
-    /// `dsv41-ffn-pre-one[=<experts a threadgroup>]`: a tensor rank's FFN up to its routes (`.ffn_pre`) as one launch
-    /// for a call of up to `ffn_pre_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank reads
-    /// its own.
-    ffn_pre_ge: u8 = 0,
-    /// The rows `ffnPreOne` takes: the plain one-row step, where one launch is the faster (measured; from 3 rows its
-    /// 73 threadgroups a row pass the GPU's cores and the three launches win).
-    ffn_pre_rows: u8 = 1,
-    /// `dsv41-route-one-barrier`: a tensor rank's FFN up to its routes for a call of up to `dkern.max_rows` rows runs
-    /// its top-k on `ROUTE_ONE_BARRIER_SOURCE` (`ffnPreEager`). The route kernel's words, so each rank reads its own.
-    route_one_barrier: bool = false,
-    /// `dsv41-in-proj-passes=<n>`: the decode in_proj launch takes n quads of rows a threadgroup
-    /// (`dkern.in_proj.passesFor`); a free axis, each rank reads its own. The MoE launches' own axes
-    /// (`dsv41-moe-up-tg`, `dsv41-moe-down-passes`) live on `Dec.moe_fp4`.
-    in_proj_np: u8 = 1,
-    /// `dsv41-in-proj-fuse-rows=<rows>`: with `in_proj_np` past 1, calls of up to this many rows collapse the stream in
-    /// the in_proj launch itself (today 1 and 2 rows do) instead of a stage launch before it. The same statements, so
-    /// the same words; each rank reads its own.
-    in_proj_fuse_rows: u8 = 2,
     /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
     /// `gapStop`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
@@ -774,6 +750,30 @@ pub const Dsv41Model = struct {
     tp_moe_rows: usize = tp_moe_cap,
     /// How `moeFused`'s twin deals its work (`dsv41-twin-tune`): the same words whatever this rank picks.
     twin_tune: dkern.moe_fp4.Tune = dkern.moe_fp4.twin_tune,
+    /// `dsv41-wo-a-deal=<simdgroups>x<passes>`: the fused wo_a's vector arm (1 to 3 rows) on that threadgroup deal
+    /// (`dkern.wo_a.Deal`). Every deal gives the same words, so each rank reads its own.
+    wo_a_deal: ?dkern.wo_a.Deal = null,
+    /// `dsv41-attn-psg=<8|16>`: a lone call's attention partials deal P V over that many simdgroups a threadgroup
+    /// (`dkern.attn.default_psg` scores and holds the dims today). The same words, so each rank reads its own.
+    attn_psg: c_int = dkern.attn.default_psg,
+    /// `dsv41-ffn-pre-one[=<experts a threadgroup>]`: a tensor rank's FFN up to its routes (`.ffn_pre`) as one launch
+    /// for a call of up to `ffn_pre_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank reads
+    /// its own.
+    ffn_pre_ge: u8 = 0,
+    /// The rows `ffnPreOne` takes: the plain one-row step, where one launch is the faster (measured; from 3 rows its
+    /// 73 threadgroups a row pass the GPU's cores and the three launches win).
+    ffn_pre_rows: u8 = 1,
+    /// `dsv41-route-one-barrier`: a tensor rank's FFN up to its routes for a call of up to `dkern.max_rows` rows runs
+    /// its top-k on `ROUTE_ONE_BARRIER_SOURCE` (`ffnPreEager`). The route kernel's words, so each rank reads its own.
+    route_one_barrier: bool = false,
+    /// `dsv41-in-proj-passes=<n>`: the decode in_proj launch takes n quads of rows a threadgroup
+    /// (`dkern.in_proj.passesFor`); a free axis, each rank reads its own. The MoE launches' own axes
+    /// (`dsv41-moe-up-tg`, `dsv41-moe-down-passes`) live on `Dec.moe_fp4`.
+    in_proj_np: u8 = 1,
+    /// `dsv41-in-proj-fuse-rows=<rows>`: with `in_proj_np` past 1, calls of up to this many rows collapse the stream in
+    /// the in_proj launch itself (today 1 and 2 rows do) instead of a stage launch before it. The same statements, so
+    /// the same words; each rank reads its own.
+    in_proj_fuse_rows: u8 = 2,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
     /// replaced, so a state parked by its slot and swapped back in keeps its own.
     state_gen: u64 = 0,
