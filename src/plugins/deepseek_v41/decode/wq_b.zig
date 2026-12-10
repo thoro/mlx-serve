@@ -589,19 +589,6 @@ fn split(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, z: A) !dsv41.Split {
     return .{ .pre = g[0], .post = g[1], .comb = g[2] };
 }
 
-/// `src` with `deps` its dependencies: evaluating it evaluates them (a chain's step carries this on).
-fn after(sc: *dsv41.Scope, src: A, deps: []const A) !A {
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{src}, 1);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    const dv = mlx.mlx_vector_array_new_data(deps.ptr, deps.len);
-    defer _ = mlx.mlx_vector_array_free(dv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_depends(&ov, iv, dv));
-    var o = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
-}
-
 fn randn(sc: *dsv41.Scope, key: u64, shape: []const c_int, dt: mlx.mlx_dtype, std_: f32) !A {
     var k = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k);
@@ -704,7 +691,7 @@ const Steps = struct {
             deps[4] = qi;
             break :blk 5;
         } else 4;
-        s.kv = try after(&s.sc, out.kv_row, deps[0..n]);
+        s.kv = try s.sc.after(out.kv_row, deps[0..n]);
         return s.kv;
     }
 };
