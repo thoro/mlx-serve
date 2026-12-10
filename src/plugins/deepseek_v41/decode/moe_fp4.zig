@@ -80,6 +80,9 @@ pub const Tune = struct {
     sx: bool = false,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
+    /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
+    /// the difference to the whole twin is the shared expert's time.
+    probe_no_shared: bool = false,
 
     /// The deal a call of `rows` rows runs (`hi_from`).
     pub fn at(t: Tune, rows: usize) Tune {
@@ -340,7 +343,7 @@ pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune)
     const sgs: usize = t.tg / 32;
     const slots = rows * topk;
     const entries = if (t.split) @min(slots, experts + slots / t.rg) else @min(experts, slots);
-    const shared = if (t.split) (rows + t.rg - 1) / t.rg else 1;
+    const shared = if (t.probe_no_shared) 0 else if (t.split) (rows + t.rg - 1) / t.rg else 1;
     return @max(1, @min(t.groups, ((entries + shared) * per + sgs - 1) / sgs));
 }
 
@@ -391,7 +394,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", @intFromBool(t.sx) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", @intFromBool(t.sx) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -399,7 +402,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -926,6 +929,7 @@ const TwinUpK = struct {
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SX", 0);
+        g.int("SHARED", 1);
         g.dtype("T", adt);
         return g;
     }
@@ -976,6 +980,7 @@ const TwinDownK = struct {
         g.int("RG", t.rg);
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SWIDE", 0);
+        g.int("SHARED", 1);
         g.dtype("T", adt);
         return g;
     }
@@ -2222,6 +2227,16 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
                 continue;
             };
             std.debug.print("[route-bench-twin] rows={d} floor={d:.1} us {s}: {d:.1} us ({d:.0}% of floor)\n", .{ rows, floor_us, bt.name, t_us, 100 * floor_us / t_us });
+        }
+        // What the shared expert's passes take: the default deal with them skipped.
+        {
+            var probe = twin_tune;
+            probe.probe_no_shared = true;
+            var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = probe, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
+            defer c.free();
+            if (dealUs(&c, dep_us)) |t_us| {
+                std.debug.print("[route-bench-probe] rows={d} twin {d:.1} us, without the shared expert's passes {d:.1} us: the shared expert takes {d:.1} us\n", .{ rows, us[0], t_us, us[0] - t_us });
+            } else |e| std.debug.print("[route-bench-probe] rows={d}: {s}\n", .{ rows, @errorName(e) });
         }
         // The router ahead of the twin, as a layer runs them: a step is the dependency op, the gate, the top-k and the
         // twin over the router's own routes (the fixture's gate, a wider union than the dump's). Arms alternate; the
