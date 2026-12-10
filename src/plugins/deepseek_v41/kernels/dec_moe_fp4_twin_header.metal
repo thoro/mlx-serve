@@ -52,15 +52,7 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
       float xf[M][8];
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[(32 * k + lane) * 4 + c];
-        xf[m][0] = dec_up_bf(xq.x, 0);
-        xf[m][1] = dec_up_bf(xq.x, 1);
-        xf[m][2] = dec_up_bf(xq.y, 0);
-        xf[m][3] = dec_up_bf(xq.y, 1);
-        xf[m][4] = dec_up_bf(xq.z, 0);
-        xf[m][5] = dec_up_bf(xq.z, 1);
-        xf[m][6] = dec_up_bf(xq.w, 0);
-        xf[m][7] = dec_up_bf(xq.w, 1);
+        DEC_UP_X8(xf[m], ((const device uint4*)(x + size_t(xr[m]) * K)) + ((32 * k + lane) * 4 + c));
       }
 #pragma unroll
       for (int r = 0; r < 2 * CS; ++r) {
@@ -171,8 +163,8 @@ inline void dec_twin_down_routed(const device uint32_t* w, const device uint8_t*
       for (int q = 0; q < DC; ++q) dec_fp4_word(qv[q][cc], wv[q]);
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
-        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+        float xf[8];
+        DEC_UP_X8(xf, ((const device uint4*)(x + size_t(xr[m]) * K)) + (u * 4 + cc));
 #pragma unroll
         for (int q = 0; q < DC; ++q)
 #pragma unroll
@@ -241,8 +233,8 @@ inline void dec_twin_down_shared(const device uint32_t* sw, const device uint8_t
       }
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
-        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+        float xf[8];
+        DEC_UP_X8(xf, ((const device uint4*)(x + size_t(xr[m]) * K)) + (u * 4 + cc));
 #pragma unroll
         for (int q = 0; q < DC; ++q) {
           float dd = d[m][q];

@@ -5785,7 +5785,7 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EC", ci(ec)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BF", @intFromBool(bf)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BF", if (!bf) 0 else if (m.twin_tune.gate_x16) 2 else 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", ci(rc)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
