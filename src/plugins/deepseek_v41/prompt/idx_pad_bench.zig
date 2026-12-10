@@ -73,7 +73,8 @@ const Bed = struct {
     int8: bool,
     codes: ?dz.IdxCodes = null,
 
-    fn init(max_keys: usize) !Bed {
+    /// `q_up`: the binades one query head in 211 has a block larger (10: refused; 4 or 5: the pair's wide heads).
+    fn init(max_keys: usize, q_up: i32) !Bed {
         var b: Bed = .{ .m = undefined, .blocks = try dtopk.Kernels.build(), .sc = Scope.init(gpa, mlx.gpuStream()), .q = undefined, .keys = undefined, .w = undefined, .stream = undefined, .int8 = device.naxAvailable() };
         errdefer b.sc.deinit();
         errdefer b.blocks.deinit();
@@ -103,7 +104,7 @@ const Bed = struct {
         b.w = t[2];
         if (b.int8) {
             const periods = try i8b.fp4Shell(&b.m, &b.sc);
-            const qs = try i8b.blockScales(dz.SPAN * 32, 10, &i8b.rare);
+            const qs = try i8b.blockScales(dz.SPAN * 32, q_up, &i8b.rare);
             defer gpa.free(qs);
             const ks = try i8b.blockScales(max_keys, 10, &rareKey);
             defer gpa.free(ks);
@@ -248,7 +249,7 @@ pub fn run() !void {
     }
     const io = std.Io.Threaded.global_single_threaded.io();
     const base_keys = [_]usize{ 65536, 262144, 520192 };
-    var bed = try Bed.init(base_keys[base_keys.len - 1] + reps * chunk_keys);
+    var bed = try Bed.init(base_keys[base_keys.len - 1] + reps * chunk_keys, 10);
     defer bed.deinit();
     const cap_was = setCap(0);
     _ = setCap(cap_was);
@@ -365,7 +366,7 @@ pub fn unitBench() !void {
     defer _ = mlx.mlx_fast_metal_kernel_free(unit);
     for ([_]usize{ 520 * 1024, 928 * 1024 }) |p0| {
         const end = (p0 + chunk) / 2;
-        var bed = try Bed.init(end);
+        var bed = try Bed.init(end, 10);
         defer bed.deinit();
         const plain = bed.m.idx_nax_wide_i8_kernel.?;
         defer bed.m.idx_nax_wide_i8_kernel = plain;
@@ -387,5 +388,66 @@ pub fn unitBench() !void {
         const baseline = median(times[0][0..reps]);
         const factored = median(times[1][0..reps]);
         std.debug.print("[idx-unit] pos={d} rows={d} end_keys={d} reps={d} plain_ms={d:.1} factored_ms={d:.1} saved_ms={d:.1}\n", .{ p0, chunk, end, reps, baseline, factored, baseline - factored });
+    }
+}
+
+/// Alternate the factored build and the wide-rows build on the same chunk, one query head in 211 four binades wide
+/// (about 15% of the rows, the pair's share): the factored build runs those rows on bf16, the wide-rows build as
+/// bf16 heads against int8 keys. Only the three index layers contribute to the time.
+pub fn wideBench() !void {
+    const raw = env.span(.DSV41_BENCH_IDX_UNIT) orelse return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const reps = std.math.clamp(try std.fmt.parseInt(usize, raw, 10), 1, 15);
+    const cap_was = setCap(@as(usize, 16) << 30);
+    defer {
+        _ = setCap(cap_was);
+        _ = mlx.mlx_clear_cache();
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const scorers = [3]mlx.mlx_fast_metal_kernel{ try dz.buildIdxNaxWideI8Kernel(), try dz.buildIdxUnitKernel(), try dz.buildIdxWideRowsKernel() };
+    defer for (scorers) |k| {
+        _ = mlx.mlx_fast_metal_kernel_free(k);
+    };
+    const coders = [2]mlx.mlx_fast_metal_kernel{ try dz.buildIdxI8CodeQKernel(), try dz.buildIdxI8CodeQWideKernel() };
+    defer for (coders) |k| {
+        _ = mlx.mlx_fast_metal_kernel_free(k);
+    };
+    for ([_]usize{ 520 * 1024, 928 * 1024 }) |p0| {
+        const end = (p0 + chunk) / 2;
+        var bed = try Bed.init(end, 4);
+        defer bed.deinit();
+        const was = .{ bed.m.idx_nax_wide_i8_kernel, bed.m.idx_i8_code_q_kernel };
+        defer {
+            bed.m.idx_nax_wide_i8_kernel = was[0];
+            bed.m.idx_i8_code_q_kernel = was[1];
+        }
+        var rows: [2]usize = undefined;
+        for (coders, &rows) |coder, *n| {
+            var sc = Scope.init(gpa, bed.sc.s);
+            defer sc.deinit();
+            bed.m.idx_i8_code_q_kernel = coder;
+            n.* = (try i8b.groupsTaken(&sc, (try dz.queryCodes(&sc, &bed.m, try sc.slice(bed.q, 0, part, dz.SPAN))).e)).taken;
+        }
+        var times: [3][15]f64 = undefined;
+        for (0..reps + 1) |rep| {
+            for (0..3) |order| {
+                const arm = (rep + order) % 3;
+                bed.m.idx_nax_wide_i8_kernel = scorers[arm];
+                bed.m.idx_i8_code_q_kernel = coders[arm / 2];
+                var elapsed: f64 = 0;
+                for (0..layers) |_| {
+                    try bed.others();
+                    const t0 = std.Io.Timestamp.now(io, .awake);
+                    try bed.layer(end, .int8, spans, false);
+                    elapsed += msSince(io, t0);
+                }
+                if (rep != 0) times[arm][rep - 1] = elapsed;
+            }
+        }
+        const plain = median(times[0][0..reps]);
+        const factored = median(times[1][0..reps]);
+        const wide = median(times[2][0..reps]);
+        std.debug.print("[idx-wide] pos={d} rows={d} end_keys={d} reps={d} rows_not_refused={d}/{d} (wide coder {d}/{d}) plain_ms={d:.1} factored_ms={d:.1} wide_ms={d:.1} saved_vs_factored_ms={d:.1}\n", .{ p0, chunk, end, reps, rows[0], part, rows[1], part, plain, factored, wide, factored - wide });
     }
 }
