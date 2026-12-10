@@ -1818,7 +1818,6 @@ fn tpPeer() !*Peer {
     return self;
 }
 
-/// A tensor message's sends over the link (`Peer.tpSend`).
 /// Rank 0 (`dsv41-tp-msg-us`): one tensor message took `us` to send; a line every `every`.
 fn noteMsg(us: i64, inlined: bool, every: u32) void {
     const t = &cluster().msg_timing;
@@ -1832,6 +1831,7 @@ fn noteMsg(us: i64, inlined: bool, every: u32) void {
     t.* = .{};
 }
 
+/// A tensor message's sends over the link (`Peer.tpSend`).
 const LinkSend = struct {
     link: *const Link,
     fn msg(s: LinkSend, m: Msg, dst: u32) !void {
@@ -4095,6 +4095,67 @@ test "tensor inline parts: int32 parts lie end to end and a worker's receives ta
     c.inline_at = 0;
     try std.testing.expectError(error.DistBadMessage, inlineRecv(&.{1}, .float32));
     try std.testing.expectError(error.DistBadMessage, inlineRecv(&.{3}, .int32));
+}
+
+test "tensor inline message: rank 0's batch, draft and step messages reach a worker's receives whole over the bell, with nothing on the link" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[0]);
+    defer _ = std.c.close(sv[1]);
+    const d = env.override(.MLX_SERVE_DIAG, "dsv41-tp-inline");
+    defer d.restore();
+    // The link's group is never touched: a part that went on it would fault here.
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/V41", .split = null, .planned = true, .ready = true };
+    cluster().peer_slot.?.link.bells[1] = .{ .fd = sv[0] };
+    defer cluster().peer_slot = null;
+    var worker: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+    worker.bells[0] = .{ .fd = sv[1] };
+    defer {
+        cluster().inline_len = 0;
+        cluster().inline_at = 0;
+        cluster().tp_live = null;
+    }
+    const gens = [_]u64{ 7, 1 << 40, 9 };
+    const p0s = [_]usize{ 100, 2, 3000 };
+    const chunks = [_][]const u32{ &.{ 1, 2, 3 }, &.{4}, &.{ 5, 6 } };
+    // A group verify.
+    try dsv41TpBatch(&gens, &p0s, &chunks, true, null);
+    try std.testing.expectEqualSlices(i32, &tpBatchHeader(3, 6, true, null), &(try recvMsg(&worker, 0)));
+    const sent = try queuedRecv(&worker, &.{@intCast(tpBatchLen(3, 6))}, .int32, 0);
+    defer _ = mlx.mlx_array_free(sent);
+    const body = mlx.mlx_array_data_int32(sent).?[0..tpBatchLen(3, 6)];
+    for (gens, p0s, chunks, 0..) |g, p, ch, k| {
+        const e = tpBatchState(body, 3, k);
+        try std.testing.expectEqual(g, e.gen);
+        try std.testing.expectEqual(p, e.p0);
+        try std.testing.expectEqualSlices(u32, ch, e.ids);
+    }
+    // A group draft.
+    const t1s = [_]u32{ 11, 12, 13 };
+    try dsv41TpDraft(&gens, &p0s, &t1s);
+    const md = try recvMsg(&worker, 0);
+    try std.testing.expectEqual(OP_DSV41_TP_DRAFT, md[0]);
+    const dsent = try queuedRecv(&worker, &.{@intCast(tpBatchLen(3, 3))}, .int32, 0);
+    defer _ = mlx.mlx_array_free(dsent);
+    for (t1s, 0..) |t, k| try std.testing.expectEqualSlices(u32, &.{t}, tpBatchState(mlx.mlx_array_data_int32(dsent).?[0..tpBatchLen(3, 3)], 3, k).ids);
+    // A lone verify of 4 rows, then a 1-row step (its id in the header).
+    const ids = [_]u32{ 21, 22, 23, 24 };
+    try dsv41TpStep(&ids, 50, false, .all, false, true, 5, false, null, null);
+    const ms = try recvMsg(&worker, 0);
+    try std.testing.expectEqualSlices(i32, &tpHeader(&ids, 50, ms[4], 5, null), &ms);
+    const isent = try queuedRecv(&worker, &.{ids.len}, .int32, 0);
+    defer _ = mlx.mlx_array_free(isent);
+    try std.testing.expectEqualSlices(u32, &ids, @as([*]const u32, @ptrCast(mlx.mlx_array_data_int32(isent).?))[0..ids.len]);
+    try dsv41TpStep(&.{31}, 54, false, .last, false, false, 5, false, null, null);
+    const m1 = try recvMsg(&worker, 0);
+    try std.testing.expectEqual(@as(i32, 31), m1[5]);
+    try std.testing.expectEqual(cluster().inline_len, cluster().inline_at);
+    // A worker that left a part untaken refuses the next message (one is written, so a missed check cannot block).
+    try dsv41TpDraft(&gens, &p0s, &t1s);
+    _ = try recvMsg(&worker, 0);
+    try dsv41TpDraft(&gens, &p0s, &t1s);
+    try std.testing.expectError(error.DistBadMessage, recvMsg(&worker, 0));
 }
 
 test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {
