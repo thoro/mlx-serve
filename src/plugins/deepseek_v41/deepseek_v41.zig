@@ -17356,6 +17356,14 @@ test "dsv41 woa piece memfed: the same words and timings with the dense launches
     }
     std.debug.print("[woa-piece] the lines below: the dense launches memory-fed\n", .{});
     try woaPieceWords();
+    // Planted: with the memory-fed call's destination halves swapped the words check must fail, so the launch took it.
+    ggemm.memfed_swapped = true;
+    defer ggemm.memfed_swapped = false;
+    ggemm.dropKernels();
+    wpiece.dropKernel();
+    const planted = woaPieceWords();
+    std.debug.print("[woa-piece] planted control (halves swapped): {s}\n", .{if (planted) |_| "the words did NOT move: the memory-fed call was not taken" else |err| @errorName(err)});
+    if (planted) |_| return error.DenseMemfedNotTaken else |err| if (err == error.SkipZigTest) return err;
 }
 
 fn woaPieceWords() !void {

@@ -29,8 +29,14 @@ METAL_FUNC void f3_mma_mem(thread F& c0, thread F& c1, const device TA* a, const
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c[i] = c0[i]; c[8 + i] = c1[i]; }
   op.run(a0, b0, c);
+#if DSV41_GEMM_MEMFED == 2
+  // A test's planted control: the destination's halves swapped.
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c1[i] = c[i]; c0[i] = c[8 + i]; }
+#else
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+#endif
 }
 #endif
 

@@ -102,11 +102,15 @@ pub const header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_
 pub const dense_header: [:0]const u8 = sentinel("#define DSV41_DENSE_BF16 1\n" ++ header);
 /// `dense_header` whose full tiles run memory-fed matrix-unit calls (gate_gemm_loop.metal `f3_mma_mem`): the same words.
 pub const dense_memfed_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 1\n" ++ dense_header);
+/// The planted control: `f3_mma_mem` hands back the destination's halves swapped.
+pub const dense_memfed_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 2\n" ++ dense_header);
 /// A test's or a bench's arm (`dropKernels` after setting it): the dense launches take `dense_memfed_header`.
 pub var memfed: bool = false;
+/// With `memfed`: the planted control's header.
+pub var memfed_swapped: bool = false;
 
 pub fn denseHeader() [:0]const u8 {
-    return if (memfed) dense_memfed_header else dense_header;
+    return if (!memfed) dense_header else if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
 }
 
 /// Frees the launches' kernels: the next launch builds them for `memfed`.
