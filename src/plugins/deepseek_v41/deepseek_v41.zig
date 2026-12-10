@@ -21517,10 +21517,21 @@ test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 
                 const yb = try sc.reshape(try sc.slice(joint, 0, b, b + 1), &.{ ci(rows), -1 });
                 batched = batched and try fixture.sameWords(yb, try pr.l.apply(&sc, xb));
             }
-            try w.print(" {d}:{s}{s}{s}", .{ rows, if (same) "same" else "DIFF", twin, if (batched) "b" else "B" });
+            // The same four states as a strided view (a row of padding between states): not row-contiguous, so MLX
+            // keeps the batch axis instead of folding it into the rows.
+            const xp = try sc.keep(try fx.normal(&.{ 4, ci(rows + 1), ci(k) }, m.act, 0, 1));
+            const xv = try sc.slice(xp, 1, 0, rows);
+            const jv = try pr.l.apply(&sc, xv);
+            var strided = true;
+            for (0..4) |b| {
+                const xb = try sc.reshape(try sc.slice(xv, 0, b, b + 1), &.{ ci(rows), ci(k) });
+                const yb = try sc.reshape(try sc.slice(jv, 0, b, b + 1), &.{ ci(rows), -1 });
+                strided = strided and try fixture.sameWords(yb, try pr.l.apply(&sc, xb));
+            }
+            try w.print(" {d}:{s}{s}{s}{s}", .{ rows, if (same) "same" else "DIFF", twin, if (batched) "b" else "B", if (strided) "v" else "V" });
             if (rows == 1) try testing.expect(same);
         }
-        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call; b/B: a [4, rows, in] call gives each state its own call's words / not)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
+        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call; b/B: a [4, rows, in] call gives each state its own call's words / not; v/V: the same as a strided view)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
     }
 }
 
