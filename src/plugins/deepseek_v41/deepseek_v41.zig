@@ -21089,6 +21089,251 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
     }
 }
 
+/// A tensor rank's batched verify layer past `region_rows` in `batchedLayer`'s order, where the verify cut ubench can
+/// cut it.
+const VerifyStage = enum { feed, attn_in, q_rows, rope_kv, picks, attn, attn_out, sum_attn, ffn_pre, moe, sum_moe, expand };
+
+/// `batchedLayer` over the batch's whole stream `x` and mix `pre` through stage `cut`: the new stream at `.expand`
+/// (`pre` then the FFN's mix), else `x` fed by two of the cut stage's outputs (`soloFeed`), the rest tied to them.
+fn verifyLayerCut(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, x: A, pre: *A, cut: VerifyStage, izero: A) !A {
+    const ly = &m.layers[li];
+    const b = &(m.dec_batch orelse return error.Dsv41VerifyCutDeclined);
+    const N = states.len;
+    if (cut == .feed) return soloFeed(sc, x, &.{ x, x }, izero);
+    var a: [4]A = undefined; // the attention's pre, post, comb; its input
+    try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
+    if (cut == .attn_in) return soloFeed(sc, x, &.{ try sc.after(a[0], a[1..3]), a[3] }, izero);
+    var q: [3]A = undefined; // query heads, window rows, query latents
+    try runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
+    if (cut == .q_rows) return soloFeed(sc, x, &.{ try sc.after(q[0], q[2..3]), q[1] }, izero);
+    var pos_v: [dec_rows]i32 = undefined;
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        for (pos_v[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
+    }
+    const pos = try sc.ints(pos_v[0..sp.L], &.{ci(sp.L)});
+    const fwd = ropeFor(m, li).fwd;
+    const q_all = try ropeRows(sc, m, b, q[0], fwd, pos);
+    const kv_all = try kvRows(sc, m, b, ly, fwd, q[1], pos);
+    const proj = try batchProj(sc, m, b, sp, li, a[3], q[2], pos);
+    var deps: [3 + 2 * region_rows]A = undefined;
+    var nd: usize = 0;
+    for ([_]A{ proj.comp, proj.iq, proj.iw }) |v| if (v.ctx != null) {
+        deps[nd] = v;
+        nd += 1;
+    };
+    if (cut == .rope_kv) return soloFeed(sc, x, &.{ try tieTo(sc, q_all, deps[0..nd]), kv_all }, izero);
+    var users: [region_rows]dkern.attn.User = undefined;
+    for (states, users[0..N], 0..) |st, *u, k| {
+        var ssc = Scope.init(gpa, m.s);
+        defer ssc.deinit();
+        const lo, const hi = sp.bounds(k);
+        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+        const ls = &st.layers[li];
+        try ls.win.write(try ssc.slice(kv_all, 0, lo, hi), st.n, ssc.s);
+        const comp_rows, _ = try compressedRows(&ssc, m, st, li, .{ .x = a[3], .qr = q[2], .lo = lo, .hi = hi, .proj = try proj.of(&ssc, lo, hi) }, st.n, &sh);
+        hold(&sp.topks[k], sh.topk);
+        hold(&sp.cands[k], sh.cand);
+        u.* = .{ .win = ls.win, .comp = if (comp_rows.ctx != null) try sc.keep(ssc.out(comp_rows)) else none, .topk = sp.topks[k], .p0 = st.n, .rows = hi - lo };
+        for ([_]A{ u.win.buf, u.topk }) |v| if (v.ctx != null) {
+            deps[nd] = v;
+            nd += 1;
+        };
+    }
+    if (cut == .picks) return soloFeed(sc, x, &.{ try tieTo(sc, q_all, deps[0..nd]), kv_all }, izero);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const inv = ropeFor(m, li).inv;
+    const all = (try attnUsers(sc, m, b, ly, q_all, users[0..N], scale, inv)) orelse return error.Dsv41VerifyCutDeclined;
+    if (cut == .attn) return soloFeed(sc, x, &.{ all, all }, izero);
+    var ao: [1]A = undefined;
+    try runRegion(sc, m, li, .attn_out, &.{all}, &ao);
+    if (cut == .attn_out) return soloFeed(sc, x, &.{ ao[0], ao[0] }, izero);
+    const s = try tpDecodeSum(sc, m, ao[0]);
+    if (cut == .sum_attn) return soloFeed(sc, x, &.{ s, s }, izero);
+    var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
+    try runRegion(sc, m, li, .ffn_pre, &.{ x, s, a[0], a[1], a[2] }, &p);
+    if (cut == .ffn_pre) return soloFeed(sc, x, &.{ try sc.after(p[0], &.{ p[4], p[6] }), p[5] }, izero);
+    const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
+    if (cut == .moe) return soloFeed(sc, x, &.{ part, p[0] }, izero);
+    const sum = try tpDecodeSum(sc, m, part);
+    if (cut == .sum_moe) return soloFeed(sc, x, &.{ sum, p[0] }, izero);
+    pre.* = p[1];
+    return hcExpand(sc, p[0], sum, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
+}
+
+/// `x` evaluated after `deps` (none: `x`).
+fn tieTo(sc: *Scope, x: A, deps: []const A) !A {
+    return if (deps.len == 0) x else sc.after(x, deps);
+}
+
+/// The best decode config's switch string (COORD round 2), as the pair's load reads it.
+const best_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=all,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m4f5,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64";
+
+test "dsv41 verify cut ubench: a tensor rank's batched verify layer of 16 states at 16 to 64 rows on the best config, served and cut after each stage, and the lone layer at 1, 5 and 6 rows (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, best_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    std.debug.print("[verify-cut] config: dec_batch {}, rows twin {} (kept {}), hc mix pad {}, twin from {d} (gate from {d}), solo wo_b {}\n", .{ m.dec_batch != null, m.rows_twin != null, if (m.rows_twin) |t| t.k.tune.kept else false, m.hc_mix_pad, m.twin_tune.from, m.twin_tune.gate_from, m.solo_wo_b });
+    if (m.dec_batch == null) return error.Dsv41VerifyCutDeclined;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    // 16 states, each prefilled through the rank's layers to its own length (a held-out wave's spread).
+    const lens = [region_rows]usize{ 1500, 2300, 3100, 4000, 1800, 2700, 3500, 4400, 2000, 2900, 3800, 1600, 2500, 3300, 4200, 2100 };
+    var sts: [region_rows]State = undefined;
+    var made: usize = 0;
+    defer for (sts[0..made]) |*st| st.deinit();
+    for (lens) |len| {
+        var p0: usize = 0;
+        while (p0 < len) {
+            const L = @min(len - p0, 2048);
+            const xs = try fx.stream(L);
+            defer _ = mlx.mlx_array_free(xs);
+            const ps = try fx.cpre(L);
+            defer _ = mlx.mlx_array_free(ps);
+            const out = try workerStep(m, gpa, xs, ps, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += L;
+        }
+        sts[made] = m.dec_state.?;
+        m.dec_state = null;
+        made += 1;
+    }
+    var states: [region_rows]*State = undefined;
+    for (&states, &sts) |*p, *st| p.* = st;
+    // Rows a state: 1, 3, 10 x 4 + 6 x 3 (58, the held-out wave's), 4.
+    const Width = struct { R: usize, four: usize, rest: usize };
+    const widths = [_]Width{ .{ .R = 16, .four = 0, .rest = 1 }, .{ .R = 48, .four = 0, .rest = 3 }, .{ .R = 58, .four = 10, .rest = 3 }, .{ .R = 64, .four = 16, .rest = 3 } };
+    const held = try gpa.alloc(A, 4 * region_rows + 2);
+    defer freeHeld(gpa, held);
+    @memset(held, none);
+    for (widths) |wd| {
+        var offs: [region_rows + 1]usize = undefined;
+        offs[0] = 0;
+        for (0..region_rows) |k| offs[k + 1] = offs[k] + (if (k < wd.four) @as(usize, 4) else wd.rest);
+        std.debug.assert(offs[region_rows] == wd.R);
+        var sp = spansOf(held, region_rows, 0, 1, wd.R, 0);
+        sp.whole = held[held.len - 2 ..][0..2];
+        sp.offs = &offs;
+        const x = try fx.stream(wd.R);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(wd.R);
+        defer _ = mlx.mlx_array_free(pre0);
+        const reps = 7;
+        // The served layer: `batchedLayer` as `extendBatched` runs it, each layer handed to the GPU as it is built.
+        var served: [reps]f64 = undefined;
+        for (0..3 + reps) |rep| {
+            hold(&sp.whole[0], x);
+            hold(&sp.whole[1], pre0);
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            for (0..region_rows) |k| {
+                const a, const z = sp.bounds(k);
+                hold(&sp.xs[k], try sc.slice(x, 0, a, z));
+                hold(&sp.pres[k], try sc.slice(pre0, 0, a, z));
+                hold(&sp.topks[k], none);
+                hold(&sp.cands[k], none);
+            }
+            const t0 = monoUs();
+            for (lo..hi) |li| {
+                try batchedLayer(m, gpa, &states, &sp, li, null);
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
+                for (states) |st| try appendLayerState(gpa, &ev, &st.layers[li]);
+                const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_async_eval(vec));
+            }
+            try evalAll(sp.whole);
+            if (rep >= 3) served[rep - 3] = @floatFromInt(monoUs() - t0);
+        }
+        std.mem.sort(f64, &served, {}, std.sort.asc(f64));
+        std.debug.print("[verify-cut] R={d} served batchedLayer: {d:.1} us a layer (least {d:.1}), host and GPU\n", .{ wd.R, served[reps / 2] / layers, served[0] / layers });
+        // The same layers cut after each stage, built lazily and evaluated at once.
+        var prev: f64 = 0;
+        for (std.enums.values(VerifyStage)) |cut| {
+            var gpu: [reps]f64 = undefined;
+            var build: [reps]f64 = undefined;
+            for (0..3 + reps) |rep| {
+                for (0..region_rows) |k| {
+                    hold(&sp.topks[k], none);
+                    hold(&sp.cands[k], none);
+                }
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const t0 = monoUs();
+                var xl = x;
+                var pre = pre0;
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (lo..hi) |li| {
+                    xl = try verifyLayerCut(&sc, m, gpa, &states, &sp, li, xl, &pre, cut, izero);
+                    for (states) |st| try appendLayerState(gpa, &ev, &st.layers[li]);
+                }
+                try ev.appendSlice(gpa, &.{ xl, pre });
+                for (sp.topks) |v| if (v.ctx != null) try ev.append(gpa, v);
+                const t1 = monoUs();
+                try evalAll(ev.items);
+                const t2 = monoUs();
+                if (rep >= 3) {
+                    build[rep - 3] = @floatFromInt(t1 - t0);
+                    gpu[rep - 3] = @floatFromInt(t2 - t1);
+                }
+            }
+            std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+            std.mem.sort(f64, &build, {}, std.sort.asc(f64));
+            const us = gpu[reps / 2] / layers;
+            std.debug.print("[verify-cut] R={d} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1}), graph built in {d:.1} us a layer\n", .{ wd.R, @tagName(cut), us, us - prev, gpu[0] / layers, build[reps / 2] / layers });
+            prev = us;
+        }
+    }
+    // One user: the lone layer on state 0 as the loaded config serves it (the deal from 5 rows, wo_b on the twin from 6).
+    const st0 = states[0];
+    const lone_p0 = st0.n;
+    for ([_]usize{ 1, 5, 6 }) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        var prev: f64 = 0;
+        for (std.enums.values(SoloStage)) |cut| {
+            var gpu: [7]f64 = undefined;
+            for (0..3 + gpu.len) |rep| {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                var xl = x;
+                var pre = pre0;
+                var sh: Shared = .{};
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (lo..hi) |li| {
+                    xl = try soloLayerCut(&sc, m, st0, li, xl, &pre, lone_p0, &sh, cut, izero);
+                    try appendLayerState(gpa, &ev, &st0.layers[li]);
+                }
+                try ev.appendSlice(gpa, &.{ xl, pre });
+                const t1 = monoUs();
+                try evalAll(ev.items);
+                if (rep >= 3) gpu[rep - 3] = @floatFromInt(monoUs() - t1);
+            }
+            std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+            const us = gpu[gpu.len / 2] / layers;
+            std.debug.print("[verify-cut] lone R={d} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1})\n", .{ rows, @tagName(cut), us, us - prev, gpu[0] / layers });
+            prev = us;
+        }
+    }
+}
+
 test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
