@@ -11,19 +11,22 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/li
  #include <ranges>
 
  namespace jaccl {
-@@ -261,8 +264,9 @@
+@@ -261,8 +264,12 @@
  }
 
  template <typename Fn>
 -void MeshGroup::split_wires(size_t n_bytes, int64_t total, Fn&& fn) {
 -  int n_wires = n_bytes >= MESH_MULTI_WIRE_MIN_BYTES ? n_wires_ : 1;
 +void MeshGroup::split_wires(size_t n_bytes, int64_t total, Fn&& fn,
-+                            size_t threshold) {
-+  int n_wires = n_bytes >= threshold ? n_wires_ : 1;
++                            size_t threshold, size_t limit) {
++  // Sums from the limit up to the compiled threshold stay on one cable.
++  bool split = n_bytes >= threshold &&
++      (n_bytes < limit || n_bytes >= MESH_MULTI_WIRE_MIN_BYTES);
++  int n_wires = split ? n_wires_ : 1;
    int64_t per_wire = (total + n_wires - 1) / n_wires;
    dispatch_wires(&pool_, n_wires, [&](int w) {
      int64_t offset = std::min(total, w * per_wire);
-@@ -270,6 +274,45 @@
+@@ -270,6 +277,50 @@
    });
  }
 
@@ -51,13 +54,18 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/li
 +    }
 +    o.multi_wire_min = env_number("JACCL_MESH_MULTI_WIRE_MIN_BYTES",
 +                                  o.multi_wire_min, 1, INT64_MAX);
++    o.multi_wire_max = env_number("JACCL_MESH_MULTI_WIRE_MAX_BYTES",
++                                  o.multi_wire_max, 1, INT64_MAX);
 +    o.short_tail = env_number("JACCL_MESH_REDUCE_TAIL", 0, 0, 1);
 +    o.fewer_copies = env_number("JACCL_MESH_REDUCE_FEWER_COPIES", 0, 0, 1);
 +    if (o.short_tail || o.fewer_copies || o.chunk_cap != MAX_BUFFER_SIZE ||
-+        o.multi_wire_min != MESH_MULTI_WIRE_MIN_BYTES) {
++        o.multi_wire_min != MESH_MULTI_WIRE_MIN_BYTES ||
++        o.multi_wire_max != PairSumOptions{}.multi_wire_max) {
 +      std::fprintf(stderr, "[jaccl] bf16 pair sum: tail=%d fewer_copies=%d "
-+                   "chunk_cap=%zu multi_wire_min=%zu\n", o.short_tail,
-+                   o.fewer_copies, static_cast<size_t>(o.chunk_cap), o.multi_wire_min);
++                   "chunk_cap=%zu multi_wire_min=%zu multi_wire_max=%zu\n",
++                   o.short_tail, o.fewer_copies,
++                   static_cast<size_t>(o.chunk_cap), o.multi_wire_min,
++                   o.multi_wire_max);
 +    }
 +    return o;
 +  }();
@@ -69,7 +77,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/li
  template <typename T, typename ReduceOp>
  void MeshGroup::all_reduce(
      const void* input,
-@@ -279,6 +322,10 @@
+@@ -279,6 +330,10 @@
    auto in_ptr = static_cast<const T*>(input);
    auto out_ptr = static_cast<T*>(output);
    int64_t count = n_bytes / sizeof(T);
@@ -80,7 +88,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/li
    split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
      size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
      if (wire_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
-@@ -298,9 +345,9 @@
+@@ -298,9 +353,9 @@
      } else {
        // Small messages are latency bound so use the single phase fully
        // connected all_reduce cause it is a bit better.
@@ -89,33 +97,35 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/li
 -  });
 +      meshes_[w].all_reduce(in_ptr + offset, out_ptr + offset, n, reduce_op, options);
 +    }
-+  }, options.multi_wire_min);
++  }, options.multi_wire_min, options.multi_wire_max);
  }
 
  template <typename T, typename ReduceOp>
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-@@ -69,7 +69,8 @@
+@@ -69,7 +69,9 @@
        ReduceOp reduce_op);
 
    template <typename Fn>
 -  void split_wires(size_t n_bytes, int64_t total, Fn&& fn);
 +  void split_wires(size_t n_bytes, int64_t total, Fn&& fn,
-+                   size_t threshold = MESH_MULTI_WIRE_MIN_BYTES);
++                   size_t threshold = MESH_MULTI_WIRE_MIN_BYTES,
++                   size_t limit = INT64_MAX);
 
    /**
     * Performs the connection initialization. Namely, after this call all
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
-@@ -28,6 +28,13 @@
+@@ -28,6 +28,14 @@
      "Wide sliding window must stay below macOS TB5 4 MiB posted-RX limit");
 
  namespace jaccl {
 +
 +struct PairSumOptions {
 +  size_t multi_wire_min = MESH_MULTI_WIRE_MIN_BYTES;
++  size_t multi_wire_max = INT64_MAX;
 +  int64_t chunk_cap = MAX_BUFFER_SIZE;
 +  bool short_tail = false;
 +  bool fewer_copies = false;
@@ -123,7 +133,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
 
  class MeshImpl {
   public:
-@@ -56,16 +63,18 @@
+@@ -56,16 +64,18 @@
    }
 
    template <typename T, typename ReduceOp>
@@ -152,7 +162,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
      int64_t N = buffer_size / sizeof(T);
      constexpr int PIPELINE = 2;
      constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
-@@ -83,7 +92,8 @@
+@@ -83,7 +93,8 @@
      int completed_send_count[PIPELINE] = {0};
      int recv_end[MESH_MAX_PEERS] = {0};
      int reduce_chunk = 0;
@@ -162,7 +172,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
 
      // Total number of chunks
      int64_t total_chunks = (total + N - 1) / N;
-@@ -91,18 +101,17 @@
+@@ -91,18 +102,17 @@
      // Prefill the pipeline
      int buff = 0;
      while (read_offset < total && buff < PIPELINE) {
@@ -186,7 +196,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
 
        buff++;
        in_flight += 2 * num_peers;
-@@ -139,7 +148,7 @@
+@@ -139,7 +149,7 @@
                  in + read_offset,
                  in + read_offset + elems,
                  send_buffer(sz, buff).begin<T>());
@@ -195,7 +205,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
 
              completed_send_count[buff] = 0;
              in_flight += num_peers;
-@@ -153,9 +162,6 @@
+@@ -153,9 +163,6 @@
        }
 
        // Process the received chunks in order.
@@ -205,7 +215,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
        while (reduce_chunk < total_chunks) {
          // w is our write location so break if it is ahead of the read location.
          int64_t w = static_cast<int64_t>(reduce_chunk) * N;
-@@ -192,26 +198,41 @@
+@@ -192,26 +199,41 @@
 
          // Data is read from the recv buffers
          else {
@@ -256,7 +266,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
            reduce_chunk++;
          }
        }
-@@ -946,9 +967,10 @@
+@@ -946,9 +968,10 @@
          send_buffer(sz, buff), SEND_WR << 16 | buff << 8 | rank);
    }
 
@@ -269,7 +279,7 @@ diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl
    }
 
    SharedBuffer& send_buffer(int sz, int buff) {
-@@ -959,25 +981,23 @@
+@@ -959,25 +982,23 @@
      return buffers_[sz * NUM_BUFFERS * size_ + buff * size_ + rank];
    }
 
@@ -331,7 +341,7 @@ diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
            auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
            return PendingSend{
                cur.wr_id,
-@@ -1231,3 +1236,77 @@
+@@ -1231,3 +1236,85 @@
    CHECK_EQ(fb.back(), 3.0f);
  #endif
  }
@@ -347,9 +357,11 @@ diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
 +  };
 +  const bool tail = setting("JACCL_MESH_REDUCE_TAIL", 0);
 +  const size_t cap = setting("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES", 512 * 1024);
-+  const size_t threshold = setting("JACCL_MESH_MULTI_WIRE_MIN_BYTES", 4096 * 1024);
++  const size_t compiled = 4096 * 1024;
++  const size_t threshold = setting("JACCL_MESH_MULTI_WIRE_MIN_BYTES", compiled);
++  const size_t limit = setting("JACCL_MESH_MULTI_WIRE_MAX_BYTES", SIZE_MAX);
 +  using B = jaccl::bfloat16_t;
-+  for (size_t kib : {64, 256, 480, 520, 580, 640, 1024, 4096, 581}) {
++  for (size_t kib : {64, 256, 480, 512, 520, 580, 640, 1024, 2664, 4096, 581}) {
 +    // The extra odd word makes unequal wire slices and sub-cacheline tails.
 +    size_t count = kib * 512 + (kib == 581);
 +    size_t bytes = count * sizeof(B);
@@ -386,7 +398,13 @@ diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
 +      });
 +      CHECK_EQ(std::memcmp(expected.data(), dst0, bytes) == 0, !plant);
 +      CHECK_EQ(std::memcmp(expected.data(), dst1, bytes) == 0, !plant);
-+      int wires = bytes >= threshold ? 2 : 1;
++      int wires = bytes >= threshold && (bytes < limit || bytes >= compiled) ? 2 : 1;
++      if (threshold == 256 * 1024 && limit == 1024 * 1024) {
++        // The decode band splits 512 KiB, keeps a 2.6 MiB prefill span on one
++        // cable and leaves the compiled 4 MiB rule alone.
++        if (kib == 512 || kib == 4096) CHECK_EQ(wires, 2);
++        if (kib == 2664) CHECK_EQ(wires, 1);
++      }
 +      size_t first = (count + wires - 1) / wires;
 +      for (int w = 0; w < 2; ++w) {
 +        size_t useful = (w == 0 ? first : count - first) * sizeof(B);
