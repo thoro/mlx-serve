@@ -6,6 +6,20 @@
 
 // The eight e2m1 codes of word `a` (code i in bits 4i..4i+3) as `dec_fp4_pair` decodes them, codes i and i + 4 a shift.
 inline void dec_fp4_word(uint a, thread float (&v)[8]) {
+#if defined(DEC_FP4_BITS)
+  // The same halves from bit fields, which cost less than a mask or an or here: a code's three low bits at 9, its
+  // sign at 15 (DEC_FP4_BITS 1: the sign inserted; 2: added as the sign bit times 2^15).
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint m = extract_bits(a, uint(4 * i), 3u) << 9;
+    const uint sg = extract_bits(a, uint(4 * i + 3), 1u);
+#if DEC_FP4_BITS == 1
+    v[i] = float(as_type<half>(ushort(insert_bits(m, sg, 15u, 1u))));
+#else
+    v[i] = float(as_type<half>(ushort(sg * 32768u + m)));
+#endif
+  }
+#else
   const float2 p0 = float2(as_type<half2>(((a << 9) & 0x0E000E00u) | ((a << 12) & 0x80008000u)));
   const float2 p1 = float2(as_type<half2>(((a << 5) & 0x0E000E00u) | ((a << 8) & 0x80008000u)));
   const float2 p2 = float2(as_type<half2>(((a << 1) & 0x0E000E00u) | ((a << 4) & 0x80008000u)));
@@ -18,6 +32,7 @@ inline void dec_fp4_word(uint a, thread float (&v)[8]) {
   v[5] = p1.y;
   v[6] = p2.y;
   v[7] = p3.y;
+#endif
 }
 
 // `dec_fp4_up_routed` for the M rows `xr` of x and the CS output columns from `row` (bank row row + j gate,

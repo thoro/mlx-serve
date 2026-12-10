@@ -23,6 +23,9 @@ pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/d
 pub const max_rows = dsv41.region_rows;
 
 pub const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
+/// The twin's header with `dec_fp4_word` decoding by bit fields (`Tune.dec` 1 and 2): the same floats.
+pub const TWIN_HEADER_DEC1 = "#define DEC_FP4_BITS 1\n" ++ TWIN_HEADER;
+pub const TWIN_HEADER_DEC2 = "#define DEC_FP4_BITS 2\n" ++ TWIN_HEADER;
 pub const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
 pub const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
 pub const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
@@ -94,6 +97,8 @@ pub const Tune = struct {
     sx: u8 = 0,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
+    /// How the routed passes decode a word of codes: 0 masks and an or, 1 and 2 bit fields (`TWIN_HEADER_DEC1`, `2`).
+    dec: u8 = 0,
     /// The shared expert's passes sit evenly among the routed ones in the item order, not ahead of them.
     mix: bool = false,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -140,6 +145,8 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "gate8i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = 2 } },
     .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1 } },
     .{ .name = "sxi", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 2 } },
+    .{ .name = "dec1", .t = .{ .cs = 2, .split = true, .groups = 4096, .dec = 1 } },
+    .{ .name = "dec2", .t = .{ .cs = 2, .split = true, .groups = 4096, .dec = 2 } },
     .{ .name = "mix", .t = .{ .cs = 2, .split = true, .groups = 4096, .mix = true } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
     .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1, .sdw = true } },
@@ -171,16 +178,19 @@ pub const Kernels = struct {
     twin_up: mlx.mlx_fast_metal_kernel,
     twin_down: mlx.mlx_fast_metal_kernel,
     twin_sum: mlx.mlx_fast_metal_kernel,
+    /// `twin_up` and `twin_down` over `TWIN_HEADER_DEC1` and `TWIN_HEADER_DEC2`.
+    twin_up_dec: [2]mlx.mlx_fast_metal_kernel,
+    twin_down_dec: [2]mlx.mlx_fast_metal_kernel,
     lim: A,
 
     pub fn deinit(self: Kernels) void {
-        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum, self.twin_up_dec[0], self.twin_up_dec[1], self.twin_down_dec[0], self.twin_down_dec[1] }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
-    var ks: [6]mlx.mlx_fast_metal_kernel = undefined;
+    var ks: [10]mlx.mlx_fast_metal_kernel = undefined;
     var made: usize = 0;
     errdefer for (ks[0..made]) |k| {
         _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -192,12 +202,16 @@ pub fn build(limit: f32) !Kernels {
         .{ "dsv41_dec_moe_fp4_twin_up", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER },
         .{ "dsv41_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER },
         .{ "dsv41_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, "out", TWIN_SUM_SOURCE, "" },
+        .{ "dsv41_dec_moe_fp4_twin_up_dec1", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER_DEC1 },
+        .{ "dsv41_dec_moe_fp4_twin_up_dec2", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER_DEC2 },
+        .{ "dsv41_dec_moe_fp4_twin_down_dec1", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER_DEC1 },
+        .{ "dsv41_dec_moe_fp4_twin_down_dec2", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER_DEC2 },
     };
     inline for (specs) |sp| {
         ks[made] = try dsv41.buildKernel(sp[0], sp[1], &.{sp[2]}, sp[3], sp[4]);
         made += 1;
     }
-    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .twin_up_dec = .{ ks[6], ks[7] }, .twin_down_dec = .{ ks[8], ks[9] }, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
 }
 
 fn ci(v: usize) c_int {
@@ -427,7 +441,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", t.sx }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
+    return twinLaunch(sc, if (t.dec == 0) kern.twin_up else kern.twin_up_dec[t.dec - 1], &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", t.sx }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -435,7 +449,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
+    return twinLaunch(sc, if (t.dec == 0) kern.twin_down else kern.twin_down_dec[t.dec - 1], &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
