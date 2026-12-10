@@ -171,7 +171,7 @@ fn rowsMix(s: Shape) usize {
 
 const Gate = struct {
     /// `ec`: experts a simdgroup (`moe_fp4.Tune.gate`).
-    pub const Params = struct { ec: usize = 1 };
+    pub const Params = struct { ec: usize = 1, words: bool = false };
     const SGS = 8;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
@@ -180,6 +180,7 @@ const Gate = struct {
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("SGS", SGS);
         g.int("EC", p.ec);
+        g.int("BF", @intFromBool(p.words));
         return g;
     }
 
@@ -4922,6 +4923,14 @@ pub fn register(set: *kc.Set) !void {
         .depth = depthK,
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true }, .{
+        .name = "dsv41 gate (router logits, 4 experts a simdgroup, bf16 by words)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
     try kit.add(set, Gate, &gate_l, .{ .ec = 4 }, .{
