@@ -75,8 +75,6 @@ pub const Tune = struct {
     gate_from: u8 = 0,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
-    /// The shared expert's gate/up pass takes a lane's `cs` columns at once: a row's x is read once for them.
-    sx: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
     srg: u8 = 0,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
@@ -123,8 +121,6 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // `m2` with the twin and the gate's deal from 6 rows: a lone request's verify of 6 rows runs the twin too, and
     // its one-row steps keep the plain gate.
     .{ .name = "m3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
-    .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true } },
-    .{ .name = "plan-sdw-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .sx = true } },
     .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
     .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
 };
@@ -404,7 +400,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SX", @intFromBool(t.sx) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -940,7 +936,6 @@ const TwinUpK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
-        g.int("SX", @intFromBool(t.sx));
         g.dtype("T", adt);
         return g;
     }
