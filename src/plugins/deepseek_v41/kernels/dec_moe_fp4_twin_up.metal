@@ -10,9 +10,13 @@ const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
-  const uint u = item / CB;
-  const uint n0 = (item % CB) * uint(CS);
+// SMIX 1 takes the items in runs of V + SG: a column block's SG shared passes, then the next V routed items in entry
+// order, so the shared work spreads over the launch and its passes of a column block still run side by side.
+const uint W = V + SG;
+for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < W * CB; item += sgs) {
+  const uint b = item / W, o = item % W, j = b * V + o - SG;
+  const uint u = SMIX == 0 ? item / CB : o < SG ? o : SG + j / CB;
+  const uint n0 = (SMIX == 0 ? item % CB : o < SG ? b : j % CB) * uint(CS);
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
     for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));

@@ -11,10 +11,12 @@ const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 // MIX 1 takes the items column block by column block, every entry in turn (0: entry by entry): the same items.
+// MIX 2 takes them in runs of V + SG: a column block's SG shared passes, then the next V routed items entry by entry.
 const uint EN = V + SG;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
-  const uint u = MIX == 1 ? item % EN : item / CB;
-  const uint cb = MIX == 1 ? item / EN : item % CB;
+  const uint b = item / EN, o = item % EN, j = b * V + o - SG;
+  const uint u = MIX == 1 ? o : MIX == 2 ? (o < SG ? o : SG + j / CB) : item / CB;
+  const uint cb = MIX == 1 ? b : MIX == 2 ? (o < SG ? b : j % CB) : item % CB;
   const uint d0 = cb * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {

@@ -82,8 +82,11 @@ pub const Tune = struct {
     drg: u8 = 0,
     span: u8 = 0,
     /// The order the down pass's simdgroups take its items in: 0 entry by entry, 1 column block by column block
-    /// (every entry in turn).
+    /// (every entry in turn), 2 a column block's shared passes before each run of the routed items in entry order.
     dmix: u8 = 0,
+    /// The order the gate/up pass's simdgroups take its items in: 0 the shared expert's first, 1 a column block's
+    /// shared passes before each run of the routed items, so the shared expert's compute spreads over the launch.
+    smix: u8 = 0,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -146,6 +149,10 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // routes are.
     .{ .name = "m5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4 } },
     .{ .name = "m5-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4 } },
+    // `m4f5` with the shared expert's passes spread over the gate/up launch, a column block's passes together (`m6`),
+    // and the down's routed items entry by entry with its shared passes spread alike (`m6d2`).
+    .{ .name = "m6", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .smix = 1 } },
+    .{ .name = "m6d2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 2, .smix = 1 } },
     .{ .name = "m3-rg2-s4", .t = .{ .rg = 2, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
 };
 
@@ -439,7 +446,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "SMIX", t.smix } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -976,6 +983,7 @@ const TwinUpK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
+        g.int("SMIX", t.smix);
         g.dtype("T", adt);
         return g;
     }
@@ -1541,7 +1549,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm" };
+const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm", "m4f5", "m6", "m6d2" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1618,7 +1626,7 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    for ([_]Tune{ twin_tune, dealNamed("m4").? }) |t| {
+    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m6").?, dealNamed("m6d2").? }) |t| {
         const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
         defer gpa.free(twin);
         try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
