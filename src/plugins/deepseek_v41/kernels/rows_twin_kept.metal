@@ -1,0 +1,184 @@
+// rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with two free axes dealt another way. Each
+// tile's accumulator stays in the matrix op's destination tensor for a whole K partial (no copy in and out a fragment),
+// and a threadgroup holds SG simdgroups (8, 2 or 1), each running 8 / SG of the kernel's eight K partials one after the
+// other. The header names the deal (DSV41_KEPT_SG, DSV41_KEPT_NT tiles, DSV41_KEPT_SHORT the short dequant): a lane holds
+// exactly its tiles' tensors. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
+// summed first to last (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to
+// first: the bit test's control.
+using Frag = BaseNAXFrag;
+using Wtype = bfloat;
+constexpr int group_size = 32;
+constexpr int WK = 8;
+constexpr int BN = 32;
+constexpr int BK = 128;
+constexpr short TK = BK / 16;
+constexpr short TN = BN / 16;
+constexpr int SG = DSV41_KEPT_SG;
+constexpr int TILES = DSV41_KEPT_NT;
+constexpr int PPG = WK / SG;
+#if DSV41_KEPT_NT == 1
+#define DSV41_KEPT_TILES(X) X(0)
+#elif DSV41_KEPT_NT == 2
+#define DSV41_KEPT_TILES(X) X(0) X(1)
+#elif DSV41_KEPT_NT == 3
+#define DSV41_KEPT_TILES(X) X(0) X(1) X(2)
+#else
+#define DSV41_KEPT_TILES(X) X(0) X(1) X(2) X(3)
+#endif
+
+const int K = int(x_shape[1]);
+const int M = int(x_shape[0]);
+const int N = int(w_shape[0]);
+const uint3 tid = threadgroup_position_in_grid;
+const uint simd_gid = simdgroup_index_in_threadgroup;
+
+const short2 coord = Frag::get_coord();
+const short fm = coord.y;
+const int k_lane = 8 * coord.x;
+const int row_scales = K / group_size;
+
+const int y_col = int(tid.x) * BN;
+const int m0 = int(tid.y) * 16 * TILES;
+const device uint8_t* wl = (const device uint8_t*)w + (y_col + fm) * static_cast<int64_t>(K) + k_lane;
+const device uint8_t* sl = scales + (y_col + fm) * static_cast<int64_t>(row_scales) + k_lane / group_size;
+const device T* xl = x + (m0 + fm) * static_cast<int64_t>(K) + k_lane;
+
+// BaseNAXFrag::mma's op and operand layout (a 16-row A fragment, two 16-column B fragments transposed).
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ct_a = op.template get_left_input_cooperative_tensor<T, Wtype, float>();
+auto ct_b = op.template get_right_input_cooperative_tensor<T, Wtype, float>();
+#define DSV41_KEPT_DST(t) auto c##t = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+DSV41_KEPT_TILES(DSV41_KEPT_DST)
+#undef DSV41_KEPT_DST
+
+// Simdgroup 0's running sum of the partials, a tile; the others stage theirs.
+NAXTile<float, 1, TN> Dtile[TILES];
+threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 16 * BN];
+
+// Tile t's fragment: its rows of x against the K step's weights, into its tensor.
+#define DSV41_KEPT_STEP(t) \
+  if (m0 + 16 * t < M) { \
+    STEEL_PRAGMA_UNROLL \
+    for (short r = 0; r < 2; r++) { \
+      const int row = m0 + 16 * t + 8 * r + fm; \
+      vec<T, 4> v = vec<T, 4>(0); \
+      if (row < M) { \
+        v = *(const device vec<T, 4>*)(xl + (16 * t + 8 * r) * static_cast<int64_t>(K) + k + 4 * f); \
+      } \
+      STEEL_PRAGMA_UNROLL \
+      for (short j = 0; j < 4; j++) { \
+        ct_a[4 * r + j] = v[j]; \
+      } \
+    } \
+    op.run(ct_a, ct_b, c##t); \
+  }
+
+// Tile t's finished partial q: simdgroup 0 starts or extends its sum, another stages it (all eight keep theirs for
+// `dsv41_rows_store` where a simdgroup runs one partial).
+#define DSV41_KEPT_TAKE(t) \
+  { \
+    NAXTile<float, 1, TN> P; \
+    STEEL_PRAGMA_UNROLL \
+    for (short i = 0; i < 8; i++) { \
+      P.val_frags[0][i] = c##t[i]; \
+      P.val_frags[1][i] = c##t[8 + i]; \
+    } \
+    if (SG == 8 || (simd_gid == 0 && pp == 0)) { \
+      Dtile[t] = P; \
+    } else if (simd_gid == 0) { \
+      STEEL_PRAGMA_UNROLL \
+      for (short j = 0; j < TN; j++) { \
+        Dtile[t].val_frags[j] += P.val_frags[j]; \
+      } \
+    } else { \
+      P.template store<float, BN, 1>(Ps + ((q - PPG) * TILES + t) * 16 * BN); \
+    } \
+  }
+
+#define DSV41_KEPT_CLEAR(t) \
+  STEEL_PRAGMA_UNROLL \
+  for (short i = 0; i < 16; i++) { \
+    c##t[i] = 0.0f; \
+  }
+
+for (int pp = 0; pp < PPG; pp++) {
+  const int q = int(simd_gid) * PPG + pp;
+  const int p = PLANT ? WK - 1 - q : q;
+  DSV41_KEPT_TILES(DSV41_KEPT_CLEAR)
+  for (int k = p * BK; k < K; k += WK * BK) {
+    uint4 ws[TN][2][2];
+    uint8_t ss[TN][2];
+    STEEL_PRAGMA_UNROLL
+    for (short n = 0; n < TN; n++) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        const int row = 16 * n + 8 * r;
+        const device uint8_t* wt = wl + row * static_cast<int64_t>(K) + k;
+        ws[n][r][0] = *(const device uint4*)(wt);
+        ws[n][r][1] = *(const device uint4*)(wt + 16);
+        ss[n][r] = sl[row * static_cast<int64_t>(row_scales) + k / group_size];
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < TK; f++) {
+      STEEL_PRAGMA_UNROLL
+      for (short n = 0; n < TN; n++) {
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 2; r++) {
+#if DSV41_KEPT_SHORT
+          const vec<Wtype, 4> v = dsv41_rows_fp8_x4_short(ws[n][r][f / 4][f % 4], ss[n][r]);
+#else
+          const vec<Wtype, 4> v = dsv41_rows_fp8_x4<Wtype>(ws[n][r][f / 4][f % 4], ss[n][r]);
+#endif
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 4; j++) {
+            ct_b[8 * n + 4 * r + j] = v[j];
+          }
+        }
+      }
+      DSV41_KEPT_TILES(DSV41_KEPT_STEP)
+    }
+  }
+  DSV41_KEPT_TILES(DSV41_KEPT_TAKE)
+}
+#undef DSV41_KEPT_STEP
+#undef DSV41_KEPT_TAKE
+#undef DSV41_KEPT_CLEAR
+#undef DSV41_KEPT_TILES
+
+if (SG == 8) {
+  STEEL_PRAGMA_UNROLL
+  for (short t = 0; t < TILES; t++) {
+    if (m0 + 16 * t < M) {
+      dsv41_rows_store(Dtile[t], Ps, y + y_col, m0 + 16 * t, M, N, simd_gid);
+    }
+  }
+} else {
+  if (SG > 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (simd_gid == 0) {
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < TILES; t++) {
+      if (m0 + 16 * t < M) {
+        if (SG > 1) {
+          for (int s = 0; s < WK - PPG; s++) {
+            NAXTile<float, 1, TN> P;
+            P.template load<float, BN, 1>(Ps + (s * TILES + t) * 16 * BN);
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < TN; j++) {
+              Dtile[t].val_frags[j] += P.val_frags[j];
+            }
+          }
+        }
+        const int r0 = m0 + 16 * t;
+        Dtile[t].store_rows(y + y_col + r0 * static_cast<int64_t>(N), N, short(M - r0));
+      }
+    }
+  }
+}
+#undef DSV41_KEPT_SG
+#undef DSV41_KEPT_NT
+#undef DSV41_KEPT_SHORT
