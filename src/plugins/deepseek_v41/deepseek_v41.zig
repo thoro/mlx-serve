@@ -20936,24 +20936,31 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             p0 += dkern.max_rows;
         }
     }
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, cuts: []const SoloStage, min_rows: usize = 1 };
+    // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false };
     const arms = [_]Arm{
-        .{ .name = "default", .cuts = std.enums.values(SoloStage) },
+        .{ .name = "default", .cuts = std.enums.values(SoloStage), .whole = true },
+        .{ .name = "default", .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
+        .{ .name = "m3 from this call's rows", .m3 = true, .from = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
         .{ .name = "wo_b on the rows twin", .twin = true, .cuts = &.{ .wo_a, .wo_b }, .min_rows = solo_wo_b_from },
-        .{ .name = "m3", .m3 = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2 },
-        .{ .name = "wo_b twin and m3", .twin = true, .m3 = true, .cuts = &.{.expand}, .min_rows = 2 },
+        .{ .name = "m3", .m3 = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = solo_wo_b_from },
+        .{ .name = "wo_b twin and m3", .twin = true, .m3 = true, .cuts = &.{.expand}, .min_rows = solo_wo_b_from },
     };
     const st = &m.dec_state.?;
-    for ([_]usize{ 1, 3, dkern.max_rows }) |rows| {
+    for (1..dkern.max_rows + 1) |rows| {
         const x = try fx.stream(rows);
         defer _ = mlx.mlx_array_free(x);
         const pre0 = try fx.cpre(rows);
         defer _ = mlx.mlx_array_free(pre0);
         for (arms) |arm| {
-            if (rows < arm.min_rows) continue;
+            if (rows < arm.min_rows or rows > arm.max_rows or (arm.whole and rows != 1 and rows != dkern.max_rows)) continue;
             m.solo_wo_b = arm.twin;
             m.rows_twin = if (arm.twin) .{ .k = twin, .head = false } else built;
             m.twin_tune = if (arm.m3) m3 else tune0;
+            if (arm.from) {
+                m.twin_tune.from = @intCast(rows);
+                m.twin_tune.gate_from = @intCast(rows);
+            }
             var prev: f64 = 0;
             for (arm.cuts) |cut| {
                 var gpu: [7]f64 = undefined;
@@ -20990,7 +20997,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
         for (0..3 + served[0].len) |rep| for (0..2) |i| {
-            const on = i == 1 and rows >= 2;
+            const on = i == 1 and rows >= solo_wo_b_from;
             m.solo_wo_b = on;
             m.rows_twin = if (on) .{ .k = twin, .head = false } else built;
             m.twin_tune = if (on) m3 else tune0;
