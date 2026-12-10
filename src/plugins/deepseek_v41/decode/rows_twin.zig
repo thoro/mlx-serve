@@ -656,44 +656,53 @@ test "dsv41 rows twin kept: partials summed last to first give other words where
     }
 }
 
-test "dsv41 rows twin meter: each mxfp8 projection back to back at 17 to 64 rows, today's deal and the kept one (DSV41_DEC_UBENCH)" {
+/// A chain's step: x plus a zero made from the last step's first column, so each launch waits for the one before it
+/// (MLX runs independent launches at the same time).
+fn fedRows(b: *Bag, x: A, last: ?A) !A {
+    const y = last orelse return x;
+    const col = try b.rows(try b.op(mlx.mlx_transpose, .{y}), 0, 1);
+    const zero = try b.op(mlx.mlx_subtract, .{ col, col });
+    return b.op(mlx.mlx_add, .{ x, try b.op(mlx.mlx_transpose, .{zero}) });
+}
+
+test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launches at 17 to 64 rows, today's deal and the kept ones (DSV41_DEC_UBENCH)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
     var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true }) };
     defer for (&deals) |*r| r.deinit();
     const names = [_][]const u8{ "q_kv", "wq_b", "wo_b" };
-    // Launches an evaluation (no launch reads another's output, so MLX encodes them back to back) over `sets` weight
-    // sets in turn, as a round's layers each bring their own.
-    const launches = 24;
+    // A chain long enough (tens of ms) that the GPU leaves its slow state early in it, over `sets` weight sets in
+    // turn, as a round's layers each bring their own. Arm 0 is the feeding ops alone, taken off the others.
+    const steps = 320;
     const sets = 6;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("../../../sdk/util/io_util.zig");
     for (cases[0..3], names, 0..) |c, name, ci_| {
-        var b: Bag = .{};
-        defer b.deinit();
+        var wb: Bag = .{};
+        defer wb.deinit();
         var q: [sets][3]A = undefined;
-        for (&q, 0..) |*o, i| o.* = try c.weights(&b, 500 + 10 * ci_ + i);
-        const x = try b.normal(&.{ 64, ci(c.k) }, 1, 600 + ci_);
+        for (&q, 0..) |*o, i| o.* = try c.weights(&wb, 500 + 10 * ci_ + i);
+        const x = try wb.normal(&.{ 64, ci(c.k) }, 1, 600 + ci_);
         try mlx.check(mlx.mlx_array_eval(x));
         for ([_]usize{ 17, 32, 40, 48, 52, 58, 64 }) |width| {
-            const xw = try b.rows(x, 0, width);
+            const xw = try wb.rows(x, 0, width);
             try mlx.check(mlx.mlx_array_eval(xw));
-            var us: [deals.len]f64 = @splat(std.math.inf(f64));
-            for (0..7) |rep| for (&deals, &us) |*r, *best| {
-                var ys: [launches]A = undefined;
-                for (&ys, 0..) |*y, i| y.* = (try r.fp8(mlx.gpuStream(), xw, q[i % sets][0], q[i % sets][1])).?;
-                defer for (ys) |y| {
-                    _ = mlx.mlx_array_free(y);
-                };
-                const v = mlx.mlx_vector_array_new_data(&ys, ys.len);
-                defer _ = mlx.mlx_vector_array_free(v);
+            var us: [1 + deals.len]f64 = @splat(std.math.inf(f64));
+            for (0..4) |rep| for (&us, 0..) |*best, arm| {
+                var b: Bag = .{};
+                defer b.deinit();
+                var last: ?A = null;
+                for (0..steps) |i| {
+                    const xi = try fedRows(&b, xw, last);
+                    last = if (arm == 0) xi else try b.add((try deals[arm - 1].fp8(mlx.gpuStream(), xi, q[i % sets][0], q[i % sets][1])).?);
+                }
                 const t0 = iou.nowUsMonotonic(io);
-                try mlx.check(mlx.mlx_eval(v));
+                try mlx.check(mlx.mlx_array_eval(last.?));
                 // The first pass compiles the pipelines.
-                if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / launches);
+                if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / steps);
             };
             const d = keptDeal(width, c.n, c.k);
-            std.debug.print("[rows-kept-meter] {s} rows={d}: today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], d.sg, d.tiles, us[1], us[0] - us[1], us[2], us[0] - us[2] });
+            std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
         }
     }
 }
