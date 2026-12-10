@@ -882,16 +882,18 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     // The best decode string's `dsv41-hc-mix-decode=pad`: it reaches the draft's 17 to 64 rows too.
     m.hc_mix_decode = true;
     m.hc_mix_pad = true;
-    const Case = struct { n: usize, b: usize, join: decode.stage_attn.Join = .{}, ctx: ?usize = null, ragged: bool = false, gemm: bool = false };
+    const Case = struct { n: usize, b: usize, join: decode.stage_attn.Join = .{}, ctx: ?usize = null, ragged: bool = false, gemm: bool = false, sm: bool = false };
     const both: decode.stage_attn.Join = .{ .qk = true, .pv = true };
     defer m.stage_join = .{};
-    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 16, .b = 3, .join = .{ .qk = true } }, .{ .n = 16, .b = 3, .join = .{ .pv = true } }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 8, .b = 3, .join = both }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 16, .b = 5, .join = both }, .{ .n = 1, .b = 5 }, .{ .n = 16, .b = 3, .ctx = 24 }, .{ .n = 16, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 70 }, .{ .n = 16, .b = 3, .ctx = 70, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 48 }, .{ .n = 16, .b = 3, .ctx = 48, .ragged = true }, .{ .n = 8, .b = 3, .ctx = 24 }, .{ .n = 8, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 8, .b = 3, .gemm = true }, .{ .n = 16, .b = 5, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 24, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 70, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 48, .gemm = true } }) |c| {
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 16, .b = 3, .join = .{ .qk = true } }, .{ .n = 16, .b = 3, .join = .{ .pv = true } }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 8, .b = 3, .join = both }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 16, .b = 5, .join = both }, .{ .n = 1, .b = 5 }, .{ .n = 16, .b = 3, .ctx = 24 }, .{ .n = 16, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 70 }, .{ .n = 16, .b = 3, .ctx = 70, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 48 }, .{ .n = 16, .b = 3, .ctx = 48, .ragged = true }, .{ .n = 8, .b = 3, .ctx = 24 }, .{ .n = 8, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 8, .b = 3, .gemm = true }, .{ .n = 16, .b = 5, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 24, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 70, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 48, .gemm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 3, .ctx = 24, .gemm = true, .sm = true }, .{ .n = 16, .b = 3, .ctx = 70, .gemm = true, .sm = true }, .{ .n = 8, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 5, .gemm = true, .sm = true } }) |c| {
         m.ds_block = c.b;
         m.stage_join = c.join;
         m.stage_ragged = c.ragged or c.gemm;
         m.stage_gemm = if (c.gemm) .on else .off;
+        m.stage_softmax = if (c.sm) .on else .off;
         defer m.stage_ragged = false;
         defer m.stage_gemm = .off;
+        defer m.stage_softmax = .off;
         // `ctx`: contexts under the window, two tokens apart from it (a wave's early rounds); else full windows.
         for (ptrs[0..N], 0..) |st, k| try fx.fillWindows(st, if (c.ctx) |c0| c0 + 2 * k else at[k]);
         m.ds_group_block = 0;
@@ -914,7 +916,7 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
             freeDrafts(gpa, out[0..c.n]);
         }
         const p = &m.draft_prof.?;
-        std.debug.print("[draft-stages] ctx={d} ragged={} gemm={} states={d} block={d} rows={d} join={s}{s} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.ctx orelse 1024, c.ragged, c.gemm, c.n, c.b, c.n * c.b, if (c.join.qk) "qk" else "-", if (c.join.pv) "pv" else "-", median(&t) / 1e3, hs.build, hs.submit, hs.wait });
+        std.debug.print("[draft-stages] ctx={d} ragged={} gemm={} sm={} states={d} block={d} rows={d} join={s}{s} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.ctx orelse 1024, c.ragged, c.gemm, c.sm, c.n, c.b, c.n * c.b, if (c.join.qk) "qk" else "-", if (c.join.pv) "pv" else "-", median(&t) / 1e3, hs.build, hs.submit, hs.wait });
         var total: f64 = 0;
         for (std.enums.values(dsv41.DecodeProf.Stage)) |stage| {
             const us = p.us.get(stage);
@@ -1343,6 +1345,15 @@ test "dsv41 draft attn gemm: the products' launch gives every state its own head
                     std.debug.print("[draft-attn-gemm] tp={any} B={d} case {d} stage {d}: state {d} (n {d}) differs\n", .{ o.tp, B, case, si, k, at[k] });
                     return error.TestUnexpectedResult;
                 };
+                // The softmax's terms in one launch too.
+                m.stage_softmax = .on;
+                defer m.stage_softmax = .off;
+                const fused = try stageHeadsHost(fx, &sc, si, &ptrs, rows, true);
+                defer gpa.free(fused);
+                for (0..N) |k| if (!sameState(want, fused, N, k)) {
+                    std.debug.print("[draft-attn-gemm] softmax: tp={any} B={d} case {d} stage {d}: state {d} (n {d}) differs\n", .{ o.tp, B, case, si, k, at[k] });
+                    return error.TestUnexpectedResult;
+                };
             }
         };
     }
@@ -1382,6 +1393,8 @@ test "dsv41 draft attn gemm: 16 states' drafts through the products' launch are 
         m.stage_attn = kernels;
         m.stage_ragged = true;
         m.stage_gemm = .on;
+        m.stage_softmax = .on;
+        defer m.stage_softmax = .off;
         const calls = decode.stage_attn.gemm_calls;
         var got: [N]dsv41.DsparkDraft = undefined;
         try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &got);
@@ -1421,6 +1434,13 @@ test "dsv41 draft attn gemm control: the logits summed in one pass over K, not M
     for (0..N) |k| moved += @intFromBool(!sameState(want, got, N, k));
     std.debug.print("[draft-attn-gemm] control: {d} of {d} states' heads moved\n", .{ moved, N });
     try testing.expect(moved > 0);
+    // The softmax's control: every row's sum doubled moves every state.
+    m.stage_gemm = .on;
+    m.stage_softmax = .plant;
+    defer m.stage_softmax = .off;
+    const no_sink = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+    defer gpa.free(no_sink);
+    for (0..N) |k| try testing.expect(!sameState(want, no_sink, N, k));
 }
 
 test "dsv41 draft attn gemm switch: a load under the switch builds the launch, joins windows of several lengths and drafts the ids of a load without it" {
@@ -1440,13 +1460,14 @@ test "dsv41 draft attn gemm switch: a load under the switch builds the launch, j
     var t1s: [N]u32 = undefined;
     for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % opts.vocab);
     var ids: [2][N * 4]u32 = undefined;
-    for ([_][:0]const u8{ "", "dsv41-draft-attn-gemm" }, 0..) |diag, arm| {
+    for ([_][:0]const u8{ "", "dsv41-draft-attn-gemm=sm" }, 0..) |diag, arm| {
         const d = env.override(.MLX_SERVE_DIAG, diag);
         defer d.restore();
         const fx = try fixture.Fixture.initDraft(gpa, opts);
         defer fx.deinit();
         const m = fx.m;
         try testing.expectEqual(arm == 1, m.stage_gemm == .on);
+        try testing.expectEqual(arm == 1, m.stage_softmax == .on);
         try testing.expectEqual(arm == 1, m.stage_ragged);
         m.ds_block = 3;
         var buf: [N - 1]dsv41.State = undefined;

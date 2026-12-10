@@ -35,12 +35,16 @@ pub const GEMM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_stage_gem
 pub const gemm_body: [:0]const u8 = ggemm.sentinel(GEMM_SOURCE ++ "\n#undef kernel\n");
 pub const GEMM_INS = [_][*:0]const u8{ "a", "b", "tab", "meta" };
 pub const GEMM_OUTS = [_][*:0]const u8{"y"};
+pub const SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_stage_softmax.metal");
+pub const SM_INS = [_][*:0]const u8{ "l", "sink", "meta" };
+pub const SM_OUTS = [_][*:0]const u8{ "p", "den" };
 
 /// The copy kernel, the per-row rope and window-row kernels and the products' kernel, built when the stages load on
 /// a GPU stream.
 pub const Kernels = struct {
     rows: mlx.mlx_fast_metal_kernel,
     gemm: mlx.mlx_fast_metal_kernel,
+    sm: mlx.mlx_fast_metal_kernel,
     batch: dsv41.DecBatch,
 
     pub fn build() !Kernels {
@@ -48,12 +52,15 @@ pub const Kernels = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(rows);
         const gemm = try dsv41.buildKernel("dsv41_stage_gemm", &GEMM_INS, &GEMM_OUTS, gemm_body, ggemm.header);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(gemm);
-        return .{ .rows = rows, .gemm = gemm, .batch = try dsv41.DecBatch.build() };
+        const sm = try dsv41.buildKernel("dsv41_stage_softmax", &SM_INS, &SM_OUTS, SM_SOURCE, "");
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
+        return .{ .rows = rows, .gemm = gemm, .sm = sm, .batch = try dsv41.DecBatch.build() };
     }
 
     pub fn deinit(k: *Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(k.rows);
         _ = mlx.mlx_fast_metal_kernel_free(k.gemm);
+        _ = mlx.mlx_fast_metal_kernel_free(k.sm);
         k.batch.deinit();
     }
 };
@@ -127,7 +134,42 @@ pub fn products(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, tab: []
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// The three pipelines `heads` launches (the logits' with and without the pad, the values'), each run once over
+pub const Softmax = struct { p: A, den: A };
+
+/// Whether the fused softmax serves rows of `w` elements: the two classes whose `sum` order it copies.
+pub fn softmaxServes(w: usize) bool {
+    return w >= 1 and w <= SUM_ONE_SIMD;
+}
+
+/// The joined rows' softmax terms in one launch: `l` `[rh, w]` f32 (the scaled logits, a pad -inf) and the heads'
+/// `sink`: `p` `[rh, w]` = exp(l - m) and `den` `[rh]` = the row's sum of p plus exp(sink - m), m the larger of the
+/// row's max and its sink: the words of MLX's max, maximum, subtract, exp, sum, exp and add over the rows.
+pub fn softmax(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, l: A, sink: A, heads_n: usize) !Softmax {
+    const sh = mlx.getShape(l);
+    const rh: usize = @intCast(sh[0]);
+    const w: usize = @intCast(sh[1]);
+    std.debug.assert(softmaxServes(w) and mlx.mlx_array_dtype(l) == .float32 and mlx.mlx_array_size(sink) == heads_n);
+    const meta = [8]i32{ @intCast(w), @intCast(heads_n), 0, 0, 0, 0, 0, 0 };
+    const ins = [_]A{ l, sink, try sc.ints(&meta, &.{8}) };
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rh), ci(w) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(rh)}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, ci(rh), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SMALL", @intFromBool(w <= SUM_SMALL)));
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var p = mlx.mlx_array_new();
+    var den = mlx.mlx_array_new();
+    const pk = try sc.res(mlx.mlx_vector_array_get(&p, ov, 0), &p);
+    return .{ .p = pk, .den = try sc.res(mlx.mlx_vector_array_get(&den, ov, 1), &den) };
+}
+
+/// The pipelines `heads` launches (the logits' with and without the pad, the values', the softmax's two), each run once over
 /// zeros so MLX builds them at load: `hd` the head width, `ms` a state's rows by heads.
 pub fn warmProducts(gpa: std.mem.Allocator, s: mlx.mlx_stream, k: *const Kernels, hd: usize, ms: usize) !void {
     var sc = Scope.init(gpa, s);
@@ -138,10 +180,17 @@ pub fn warmProducts(gpa: std.mem.Allocator, s: mlx.mlx_stream, k: *const Kernels
     const p = try sc.zeros(&.{ ci(2 * ms), ci(wk) }, .float32);
     const qk = [_]i32{ 0, 0, wk, @intCast(hd), @intCast(ms), wk, wk - 1, @intCast(hd) };
     const pv = [_]i32{ 0, 0, @intCast(hd), wk, @intCast(ms), wk, @intCast(hd), wk - 1 };
+    const sink = try sc.zeros(&.{8}, .float32);
+    const small = try softmax(&sc, k.sm, p, sink, 8);
+    const wide = try softmax(&sc, k.sm, try sc.zeros(&.{ 16, SUM_SMALL + 1 }, .float32), sink, 8);
     try dsv41.evalAll(&.{
         try products(&sc, k.gemm, a, keys, &qk, ms, wk, qkDeal(hd, false)),
         try products(&sc, k.gemm, a, keys, &qk, ms, wk, qkDeal(hd, true)),
         try products(&sc, k.gemm, p, keys, &pv, ms, hd, pv_deal),
+        small.p,
+        small.den,
+        wide.p,
+        wide.den,
     });
 }
 
@@ -149,6 +198,7 @@ pub fn warmProducts(gpa: std.mem.Allocator, s: mlx.mlx_stream, k: *const Kernels
 pub var gemm_calls: usize = 0;
 
 /// `Dsv41Model.stage_gemm`: the run's products on `products` (`on`); `plant` its control (never served).
+/// `Dsv41Model.stage_softmax`: the same for `softmax`.
 pub const Gemm = enum { off, on, plant };
 
 /// Which of a run's two products run once over its states as one batched MLX call (`heads`).
@@ -329,9 +379,21 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
         break :blk try join(sc, k.rows, part[0..G], B);
     };
     const logits = try sc.mul(raw, try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
-    const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
-    const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
-    const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
+    // The softmax's terms in one launch beside the products' (`softmax`), else MLX's ops over the joined rows.
+    const fused = gemm and m.stage_softmax != .off and softmaxServes(Wk) and mlx.mlx_array_size(ly.sink) == H;
+    var p: A = undefined;
+    var denom: A = undefined;
+    if (fused) {
+        const r = try softmax(sc, k.sm, try sc.reshape(logits, &.{ ci(R * H), ci(Wk) }), ly.sink, H);
+        p = try sc.reshape(r.p, &.{ ci(R), ci(H), ci(Wk) });
+        const den = try sc.reshape(r.den, &.{ ci(R), ci(H), 1 });
+        // The control: every sum doubled.
+        denom = if (m.stage_softmax == .plant) try sc.add(den, den) else den;
+    } else {
+        const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
+        p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
+        denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
+    }
     const pvs = if (gemm) blk: {
         for (0..G) |g| tab[4 * g ..][0..4].* = .{ @intCast(g * MS), @intCast(off[g]), @intCast(hd), @intCast(wk[g]) };
         const y = try products(sc, k.gemm, try sc.reshape(p, &.{ ci(R * H), ci(Wk) }), keys_stored, tab[0 .. 4 * G], MS, hd, pv_deal);
@@ -595,7 +657,98 @@ const StageGemm = struct {
     }
 };
 
+pub const sm_decl = contract.launch("dsv41_stage_softmax", &SM_INS, &SM_OUTS, SM_SOURCE, "", 0, 1024, false);
+
+const sm_sums: kit.spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "positive exp terms: the sum cannot cancel" };
+
+fn depthSm(s: kit.Shape) usize {
+    return s.k + 1;
+}
+
+/// `rows` joined rows of `k` scaled logits over `n` heads, the last quarter of the rows padded from half their width
+/// (a run of windows of several lengths): p, then den.
+const StageSoftmax = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: kit.Shape) ?kit.metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.rows % s.n != 0 or !softmaxServes(s.k)) return null;
+        var g = kit.metal.Geometry{ .grid = .{ 32, ci(s.rows), 1 }, .tg = .{ 32, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.k) }, .float32);
+        g.out(&.{ci(s.rows)}, .float32);
+        g.int("SMALL", @as(usize, @intFromBool(s.k <= SUM_SMALL)));
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: kit.Fill, rng: std.Random) !void {
+        const R = c.shape.rows;
+        const W = c.shape.k;
+        const l = try c.add(.float32, &.{ R, W });
+        const sink = try c.add(.float32, &.{c.shape.n});
+        const meta = try c.add(.int32, &.{8});
+        kit.uniform(rng, l, -6, 6);
+        kit.uniform(rng, sink, -3, 3);
+        for (R - R / 4..R) |r| @memset(l[r * W + W / 2 ..][0 .. W - W / 2], -kit.inf);
+        @memset(meta, 0);
+        meta[0] = @floatFromInt(W);
+        meta[1] = @floatFromInt(c.shape.n);
+        if (f == .nonfinite) kit.plantRows(l, R, W);
+    }
+
+    pub fn count(_: Params, s: kit.Shape) usize {
+        return s.rows * s.k + s.rows;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: kit.Sum) !void {
+        const R = c.shape.rows;
+        const W = c.shape.k;
+        const t = try c.scratch().alloc(f64, W);
+        defer c.scratch().free(t);
+        for (0..R) |r| {
+            const row = c.in(0)[r * W ..][0..W];
+            const sk = c.in(1)[r % c.shape.n];
+            var mx = -kit.inf;
+            for (row) |v| mx = kit.maxN(mx, v);
+            const m = kit.maxN(mx, sk);
+            for (t, row, 0..) |*e, v, j| {
+                e.* = @exp(v - m);
+                out[r * W + j] = e.*;
+                mag[r * W + j] = @abs(e.*);
+            }
+            const tail = @exp(sk - m);
+            out[R * W + r] = sum.of(t) + tail;
+            var total: f64 = @abs(tail);
+            for (t) |e| total += @abs(e);
+            mag[R * W + r] = total;
+        }
+    }
+
+    /// MLX's ops over the rows, as `heads` runs them without the launch.
+    pub fn replaced(c: anytype) ![]const u8 {
+        var sc = Scope.init(c.rig.a, c.rig.stream());
+        defer sc.deinit();
+        const R = c.shape.rows;
+        const H = c.shape.n;
+        // Rows are whole blocks of heads at the shapes the contract runs: [R / H, H, W] against the sink [H, 1].
+        const l3 = try sc.reshape(c.args[0], &.{ ci(R / H), ci(H), ci(c.shape.k) });
+        const sink = try sc.reshape(c.args[1], &.{ ci(H), 1 });
+        const mx = try sc.op2(mlx.mlx_maximum, try sc.max(l3, -1, true), sink);
+        const p = try sc.op1(mlx.mlx_exp, try sc.sub(l3, mx));
+        const den = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(sink, mx)));
+        return c.rig.bytesOf(&.{ p, den });
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, StageSoftmax, &sm_decl, .{}, .{
+        .name = "dsv41 stage_softmax (a draft run's joined rows: exp terms and their sum with the sink)",
+        .accum = .f32,
+        .depth = depthSm,
+        .ops = 4,
+        .out = .f32,
+        .replaces = "MLX's max, maximum, subtract, exp, sum, exp and add",
+        .served = &.{ .{ .rows = 16 * 96, .n = 32, .k = 131 }, .{ .rows = 16 * 96, .n = 32, .k = 64 }, .{ .rows = 5 * 192, .n = 64, .k = 65 }, .{ .rows = 64, .n = 32, .k = 8 } },
+        .sums = sm_sums,
+    });
     inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| inline for (.{ false, true }) |half| {
         try kit.add(set, StageGemm, &gemm_decl, .{ .qk = qk, .ragged = ragged, .half = half }, .{
             .name = "dsv41 stage_gemm (a draft run's " ++ (if (qk) "logits" else "values") ++ (if (half) ", bf16 operands" else "") ++ (if (ragged) ", windows of several lengths)" else ")"),
@@ -673,6 +826,27 @@ test "dsv41 stage gemm: the declared launch is the wrapper's, byte for byte, log
         const got = try products(&sc, kern, cs.args[0], cs.args[1], &tab, shape.n, if (qk) shape.k else HD, StageGemm.deal(.{ .qk = qk, .ragged = ragged }));
         try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{got}));
     };
+}
+
+test "dsv41 stage softmax: the declared launch is the wrapper's, byte for byte, both sum classes" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var sc = Scope.init(a, mlx.gpuStream());
+    defer sc.deinit();
+    const kern = try dsv41.buildKernel("dsv41_stage_softmax", &SM_INS, &SM_OUTS, SM_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    inline for (.{ 131, 40 }) |w| {
+        const cs = try a.create(kit.Case(StageSoftmax));
+        defer {
+            cs.deinit();
+            a.destroy(cs);
+        }
+        cs.* = .init(a, &sm_decl, .{});
+        try testing.expect(try cs.prepare(.{ .rows = 96, .n = 32, .k = w }, .random, 7));
+        try cs.run();
+        const got = try softmax(&sc, kern, cs.args[0], cs.args[1], 32);
+        try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{ got.p, got.den }));
+    }
 }
 
 test "dsv41 stage gemm: gates 1-4 of the kernel contract hold for the registrations" {

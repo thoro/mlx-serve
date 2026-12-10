@@ -720,6 +720,9 @@ pub const Dsv41Model = struct {
     /// state's own shapes (`stage_attn.products`), where MLX runs a state's on those kernels (`gemmServes`); windows
     /// of different lengths join as with `stage_ragged`, the logits' pad written by the launch. Each rank reads its own.
     stage_gemm: dkern.stage_attn.Gemm = .off,
+    /// `dsv41-draft-attn-gemm=sm`: with `stage_gemm`, the softmax's terms over the joined rows in one launch
+    /// (`stage_attn.softmax`: MLX's statements for the max, the sink, the exps and the row sum in its order).
+    stage_softmax: dkern.stage_attn.Gemm = .off,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -2715,7 +2718,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
                 log.info("deepseek_v41: dsv41-draft-attn-gemm off: MLX does not run a state's products on the NAX kernels the launch copies here (NAX {}, TF32 {}, head width {d})\n", .{ device.naxAvailable(), device.tf32Matmul(), hd });
             } else if (dkern.stage_attn.warmProducts(gpa, s, k, hd, ms)) |_| {
                 m.stage_gemm = .on;
-                log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes)\n", .{});
+                if (std.mem.eql(u8, env.span(.DSV41_DRAFT_ATTN_GEMM) orelse "", "sm")) m.stage_softmax = .on;
+                log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes){s}\n", .{if (m.stage_softmax == .on) ", and its softmax terms as one (sm)" else ""});
             } else |e| log.warn("deepseek_v41: dsv41-draft-attn-gemm off: a warm-up launch failed ({s})\n", .{@errorName(e)});
         };
         m.stage_ragged = (env.on(.DSV41_DRAFT_ATTN_RAGGED) or m.stage_gemm == .on) and m.stage_attn != null;
