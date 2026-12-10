@@ -817,6 +817,73 @@ test "dsv41 rows twin kept: partials summed last to first give other words where
     }
 }
 
+test "dsv41 rows twin wide rb: a grouped call of 2 to 16 rows has MLX's own call's words at that width, and a moved row shows (control)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    var r = try Rows.build(.{ .wide_rb = 2 });
+    defer r.deinit();
+    const c = cases[4];
+    var b: Bag = .{};
+    defer b.deinit();
+    const q = try c.weights(&b, 700);
+    const x = try b.normal(&.{ 16, ci(c.groups * c.k) }, 1, 701);
+    var bad: usize = 0;
+    for (2..17) |width| {
+        const xw = try b.rows(x, 0, width);
+        const off = try rowsOff(&b, &.{try c.mlxCall(&b, xw, q)}, try c.twin(&r, &b, xw, q), c.groups * c.n);
+        if (off > 0) std.debug.print("[rows-twin] wide rb width={d}: {d} rows differ from MLX's call of {d} rows\n", .{ width, off, width });
+        bad += off;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    // Row 3 of an 8-row call takes row 4's input: the bar flags that row alone.
+    const parts = [_]A{ try b.rows(x, 0, 3), try b.rows(x, 4, 5), try b.rows(x, 4, 8) };
+    const pv = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(pv);
+    const moved = try b.op(mlx.mlx_concatenate_axis, .{ pv, @as(c_int, 0) });
+    try std.testing.expectEqual(@as(usize, 1), try rowsOff(&b, &.{try c.mlxCall(&b, try b.rows(x, 0, 8), q)}, try c.twin(&r, &b, moved, q), c.groups * c.n));
+}
+
+test "dsv41 rows twin meter small: wo_a at 2 to 16 rows, MLX's call against rows_twin_wide_rb in a chain of dependent launches (DSV41_DEC_UBENCH)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    var r = try Rows.build(.{ .wide_rb = 2 });
+    defer r.deinit();
+    const c = cases[4];
+    const steps = 320;
+    const sets = 6;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../../sdk/util/io_util.zig");
+    var wb: Bag = .{};
+    defer wb.deinit();
+    var q: [sets][3]A = undefined;
+    for (&q, 0..) |*o, i| o.* = try c.weights(&wb, 800 + i);
+    const x = try wb.normal(&.{ 16, ci(c.groups * c.k) }, 1, 810);
+    try mlx.check(mlx.mlx_array_eval(x));
+    for ([_]usize{ 2, 4, 6, 8, 12, 16 }) |width| {
+        const xw = try wb.rows(x, 0, width);
+        try mlx.check(mlx.mlx_array_eval(xw));
+        // Arm 0 the feeding ops alone, 1 MLX's call, 2 the twin.
+        var us: [3]f64 = @splat(std.math.inf(f64));
+        for (0..4) |rep| for (&us, 0..) |*best, arm| {
+            var b: Bag = .{};
+            defer b.deinit();
+            var last: ?A = null;
+            for (0..steps) |i| {
+                const xi = try fedRows(&b, xw, last);
+                last = switch (arm) {
+                    0 => xi,
+                    1 => try c.mlxCall(&b, xi, q[i % sets]),
+                    else => try c.twin(&r, &b, xi, q[i % sets]),
+                };
+            }
+            const t0 = iou.nowUsMonotonic(io);
+            try mlx.check(mlx.mlx_array_eval(last.?));
+            if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / steps);
+        };
+        std.debug.print("[rows-kept-meter] wo_a small rows={d}: feed {d:.1} us a step; MLX's call {d:.1} us, rb2 nv{d} {d:.1} us (saved {d:.1})\n", .{ width, us[0], us[1] - us[0], wideRbDealFor(width).nv, us[2] - us[0], us[1] - us[2] });
+    }
+}
+
 /// A chain's step: x plus a zero made from the last step's first column, so each launch waits for the one before it
 /// (MLX runs independent launches at the same time).
 fn fedRows(b: *Bag, x: A, last: ?A) !A {

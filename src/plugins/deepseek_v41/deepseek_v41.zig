@@ -10491,7 +10491,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
-    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a on rows_twin_wide_rb, two rows a lane)" else "" });
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a of 2 rows or more on rows_twin_wide_rb, two rows a lane)" else "" });
 }
 
 /// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes
@@ -10644,7 +10644,20 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
         if (try runTwin(sc, m, li, kind, args, out)) return;
         return runSlices(sc, m, li, kind, args, out);
     }
+    if (kind == .attn_out and dim(args[0], 0) >= 2) if (try attnOutRbSmall(sc, m, &m.layers[li], args[0])) |o| {
+        out[0] = o;
+        return;
+    };
     return runWhole(sc, m, li, kind, args, out);
+}
+
+/// `attnOutRoped` of 2 to `region_rows` rows with wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`), whose words are MLX's
+/// batched `fp_qmv_wide` call's at those rows, then wo_b's own call; null (nothing launched) where it is off.
+fn attnOutRbSmall(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, r: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (t.k.tune.wide_rb == 0 or !mxfp8Lin(&ly.wo_a) or m.act != .bfloat16) return null;
+    const a = try t.k.grouped(sc.s, try sc.reshape(r, &.{ ci(dim(r, 0)), -1 }), ly.wo_a.w, ly.wo_a.s) orelse return null;
+    return try ly.wo_b.apply(sc, try sc.keep(a));
 }
 
 /// `runRegion`'s q_rows or attn_out over every row on `Dsv41Model.rows_twin`; false (nothing launched) where it is off.
@@ -18203,6 +18216,21 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 if (!same) path_differ += 1;
                 const path = if (!sliced) "whole" else if (twin_arm) "twin" else "slices";
                 std.debug.print("[region-rows] layer={d} region={s} path={s} width={d}:{s}\n", .{ li, @tagName(kind), path, width, w.buffered() });
+            };
+            // attn_out of 2 to 16 rows with wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`) against the compiled region.
+            if (comptime kind == .attn_out) if (rb_k) |rk| for ([_]usize{ 2, 3, 5, 6, 8, 11, 16 }) |width| {
+                var args1: [1]A = .{try sc.slice(heads, 0, 0, width)};
+                var whole: [1]A = undefined;
+                m.rows_twin = null;
+                try compiledRegion(&sc, m, li, region, &args1, &whole);
+                m.rows_twin = .{ .k = rk, .head = built.?.head };
+                defer m.rows_twin = built;
+                var got: [1]A = undefined;
+                try runRegion(&sc, m, li, region, &args1, &got);
+                path_cells += 1;
+                const same = try fixture.sameWords(whole[0], got[0]);
+                if (!same) path_differ += 1;
+                std.debug.print("[region-rows] layer={d} region=attn_out path=rb width={d}: ao={s}\n", .{ li, width, if (same) "same" else "differs" });
             };
         }
     }
