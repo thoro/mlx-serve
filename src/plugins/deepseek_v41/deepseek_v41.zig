@@ -22016,6 +22016,43 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     }
 }
 
+test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 and 6 rows, the short picks against today (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, best_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    // Layers 2..21 hold the index sources 2, 8, 14 and 20; 20..39 hold 20, 24, 28, 32 and 36.
+    for ([_]usize{ 2, 20 }) |lo| {
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = lo + 20, .experts = 64, .ctx = 300, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+        defer fx.deinit();
+        const m = fx.m;
+        defer m.idx_short = false;
+        var p0: usize = 300;
+        for ([_]usize{ 1, 6 }) |rows| {
+            const x = try fx.stream(rows);
+            defer _ = mlx.mlx_array_free(x);
+            const pre = try fx.cpre(rows);
+            defer _ = mlx.mlx_array_free(pre);
+            var served: [2][7]f64 = undefined;
+            for (0..3 + served[0].len) |rep| for (0..2) |i| {
+                const arm = (rep + i) % 2;
+                m.idx_short = arm == 1;
+                const t0 = monoUs();
+                const out = try workerStep(m, gpa, x, pre, p0, false, false);
+                for (out) |o| _ = mlx.mlx_array_free(o);
+                if (rep >= 3) served[arm][rep - 3] = @floatFromInt(monoUs() - t0);
+                p0 += rows;
+            };
+            for (&served) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
+            std.debug.print("[verify-lone] layers {d}..{d} R={d} at ~{d} positions: today {d:.1} us a step, idx short {d:.1} ({d:.1}; medians of 7, host and GPU)\n", .{ lo, lo + 19, rows, p0, served[0][3], served[1][3], served[1][3] - served[0][3] });
+        }
+    }
+}
+
 test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
