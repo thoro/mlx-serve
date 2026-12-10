@@ -2635,7 +2635,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const deal = dkern.moe_fp4.dealNamed(name);
         if (deal) |t| m.twin_tune = t else log.warn("deepseek_v41: dsv41-twin-tune={s} names no deal; the default runs\n", .{name});
         const t = m.twin_tune;
-        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s}, plan by {s}, shared down {d} columns a lane; gate {d} experts and {d} rows a simdgroup by {s})\n", .{ if (deal != null) name else "default", t.from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts", if (t.plan) "counts" else "walk", if (t.sdw) 2 * t.dc else t.dc, t.gate, t.gate_rows, if (t.gate_words) "words" else "values" });
+        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s}, plan by {s}, shared down {d} columns a lane; gate {d} experts and {d} rows a simdgroup by {s}; down order {d} (entry order past {d} entries a thousand slots), close {d})\n", .{ if (deal != null) name else "default", t.from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts", if (t.plan) "counts" else "walk", if (t.sdw) 2 * t.dc else t.dc, t.gate, t.gate_rows, if (t.gate_words) "words" else "values", t.dmix, t.dth, t.close });
     }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
