@@ -1,11 +1,10 @@
-// rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with their free axes dealt another way. The
-// header names the deal: DSV41_KEPT_SG simdgroups a threadgroup (8, 2 or 1), each running 8 / SG of the kernel's eight
-// K partials one after the other; DSV41_KEPT_NT 16-row tiles, each with its own destination tensor for a whole
-// partial; DSV41_KEPT_SHORT the short dequant; DSV41_KEPT_PAIRS the threadgroup's two tiles in one 32 x 32 x 16 op,
-// whose operands are the two tiles' operands back to back and whose words are the 16-row op's. An output's words do
-// not move: each partial takes its K steps in the kernel's order, and the partials are summed first to last
-// (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to first: the bit
-// test's control.
+// rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with two free axes dealt another way. Each
+// tile's accumulator stays in the matrix op's destination tensor for a whole K partial (no copy in and out a fragment),
+// and a threadgroup holds SG simdgroups (8, 2 or 1), each running 8 / SG of the kernel's eight K partials one after the
+// other. The header names the deal (DSV41_KEPT_SG, DSV41_KEPT_NT tiles, DSV41_KEPT_SHORT the short dequant): a lane holds
+// exactly its tiles' tensors. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
+// summed first to last (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to
+// first: the bit test's control.
 using Frag = BaseNAXFrag;
 using Wtype = bfloat;
 constexpr int group_size = 32;
@@ -49,18 +48,9 @@ constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, tr
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
 auto ct_a = op.template get_left_input_cooperative_tensor<T, Wtype, float>();
 auto ct_b = op.template get_right_input_cooperative_tensor<T, Wtype, float>();
-#if DSV41_KEPT_PAIRS
-// Both tiles an op: lane rows fm + 8 q (q < 4) of A, the first tile's 16 C elements then the second's.
-constexpr auto desc2 = mpp::tensor_ops::matmul2d_descriptor(32, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-mpp::tensor_ops::matmul2d<desc2, metal::execution_simdgroup> op2;
-auto a2 = op2.template get_left_input_cooperative_tensor<T, Wtype, float>();
-auto b2 = op2.template get_right_input_cooperative_tensor<T, Wtype, float>();
-auto d2 = op2.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a2)>, metal::remove_addrspace_t<decltype(b2)>, float>();
-#else
 #define DSV41_KEPT_DST(t) auto c##t = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
 DSV41_KEPT_TILES(DSV41_KEPT_DST)
 #undef DSV41_KEPT_DST
-#endif
 
 // Simdgroup 0's running sum of the partials, a tile; the others stage theirs.
 NAXTile<float, 1, TN> Dtile[TILES];
@@ -115,14 +105,7 @@ threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 1
 for (int pp = 0; pp < PPG; pp++) {
   const int q = int(simd_gid) * PPG + pp;
   const int p = PLANT ? WK - 1 - q : q;
-#if DSV41_KEPT_PAIRS
-  STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < 32; i++) {
-    d2[i] = 0.0f;
-  }
-#else
   DSV41_KEPT_TILES(DSV41_KEPT_CLEAR)
-#endif
   for (int k = p * BK; k < K; k += WK * BK) {
     uint4 ws[TN][2][2];
     uint8_t ss[TN][2];
@@ -151,41 +134,13 @@ for (int pp = 0; pp < PPG; pp++) {
 #endif
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < 4; j++) {
-#if DSV41_KEPT_PAIRS
-            b2[8 * n + 4 * r + j] = v[j];
-#else
             ct_b[8 * n + 4 * r + j] = v[j];
-#endif
           }
         }
       }
-#if DSV41_KEPT_PAIRS
-      STEEL_PRAGMA_UNROLL
-      for (short r = 0; r < 4; r++) {
-        const int row = m0 + 8 * r + fm;
-        vec<T, 4> v = vec<T, 4>(0);
-        if (row < M) {
-          v = *(const device vec<T, 4>*)(xl + (8 * r) * static_cast<int64_t>(K) + k + 4 * f);
-        }
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < 4; j++) {
-          a2[4 * r + j] = v[j];
-        }
-      }
-      op2.run(a2, b2, d2);
-#else
       DSV41_KEPT_TILES(DSV41_KEPT_STEP)
-#endif
     }
   }
-#if DSV41_KEPT_PAIRS
-  float c0[16], c1[16];
-  STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < 16; i++) {
-    c0[i] = d2[i];
-    c1[i] = d2[16 + i];
-  }
-#endif
   DSV41_KEPT_TILES(DSV41_KEPT_TAKE)
 }
 #undef DSV41_KEPT_STEP
@@ -227,4 +182,3 @@ if (SG == 8) {
 #undef DSV41_KEPT_SG
 #undef DSV41_KEPT_NT
 #undef DSV41_KEPT_SHORT
-#undef DSV41_KEPT_PAIRS

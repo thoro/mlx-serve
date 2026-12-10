@@ -101,21 +101,17 @@ pub fn wideNvFor(m: usize) u32 {
     return best;
 }
 
-/// The kept kernel's deal for a call: simdgroups a threadgroup (each runs 8 / sg of the K partials in turn), 16-row
-/// tiles a threadgroup, and whether its two tiles run in one 32-row op.
-pub const Deal = struct { sg: u32, tiles: u32, pairs: bool = false };
+/// The kept kernel's deal for a call: simdgroups a threadgroup (each runs 8 / sg of the K partials in turn) and 16-row
+/// tiles a threadgroup.
+pub const Deal = struct { sg: u32, tiles: u32 };
 
-/// The measured choice on the pair at 17 to 64 rows (the kernel texts under a standalone meter at the release's
-/// shapes): a short K (wq_b) a tile pair on one simdgroup, on two up to 32 rows; few column tiles (q_kv) the 16-row
-/// kernel's eight, two tiles at 33 to 48 rows; else (wo_b) a pair on eight up to 32 rows, three tiles to 48, a pair
-/// on two past that.
+/// The measured choice on the pair at 17 to 64 rows (a standalone meter of the kernel at the release's shapes): a
+/// short K (wq_b) two tiles on one simdgroup, two up to 32 rows; few column tiles (q_kv) the 16-row kernel's eight,
+/// two tiles at 33 to 48 rows; else (wo_b) eight and the fewest tiles that hold the rows.
 pub fn keptDeal(m: usize, n: usize, k: usize) Deal {
-    if (k <= 2048) return .{ .sg = if (m <= 32) 2 else 1, .tiles = 2, .pairs = true };
+    if (k <= 2048) return .{ .sg = if (m <= 32) 2 else 1, .tiles = 2 };
     if (n / 32 < 128) return .{ .sg = 8, .tiles = if (m > 32 and m <= 48) 2 else 1 };
-    if (m <= 16) return .{ .sg = 8, .tiles = 1 };
-    if (m <= 32) return .{ .sg = 8, .tiles = 2, .pairs = true };
-    if (m <= 48) return .{ .sg = 8, .tiles = 3 };
-    return .{ .sg = 2, .tiles = 2, .pairs = true };
+    return .{ .sg = 8, .tiles = @intCast(@min(4, @max(1, (m + 15) / 16))) };
 }
 
 pub fn valid(t: Tune) bool {
@@ -174,23 +170,23 @@ pub fn naxHeader(comptime sg: u32) [:0]const u8 {
 }
 /// The kept kernel's header at deal `d`: its simdgroups and tiles are text, so a lane declares only its tiles' tensors.
 pub fn keptHeader(comptime d: Deal, comptime short: bool) [:0]const u8 {
-    return ggemm.sentinel(naxHeader(d.sg) ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal") ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n#define DSV41_KEPT_SHORT {d}\n#define DSV41_KEPT_PAIRS {d}\n", .{ d.sg, d.tiles, @intFromBool(short), @intFromBool(d.pairs) }));
+    return ggemm.sentinel(naxHeader(d.sg) ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal") ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n#define DSV41_KEPT_SHORT {d}\n", .{ d.sg, d.tiles, @intFromBool(short) }));
 }
 /// The dequant pairs test's launch: both dequants over every code, scale byte and place.
 pub const pairs_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal"));
 pub const pairs_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_pairs.metal"));
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
 /// The deals `keptDeal` hands out, each its own kernel.
-pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .sg = 2, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 3 } };
+pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2 }, .{ .sg = 2, .tiles = 2 }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 8, .tiles = 4 } };
 /// Each deal's kernel name with today's dequant, then with the short one.
 pub const kept_names = [2][kept_deals.len][*:0]const u8{
-    .{ "dsv41_rows_fp8_kept_sg1_p2", "dsv41_rows_fp8_kept_sg2_p2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_p2", "dsv41_rows_fp8_kept_sg8_t3" },
-    .{ "dsv41_rows_fp8_kept_sg1_p2_short", "dsv41_rows_fp8_kept_sg2_p2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_p2_short", "dsv41_rows_fp8_kept_sg8_t3_short" },
+    .{ "dsv41_rows_fp8_kept_sg1_t2", "dsv41_rows_fp8_kept_sg2_t2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg8_t4" },
+    .{ "dsv41_rows_fp8_kept_sg1_t2_short", "dsv41_rows_fp8_kept_sg2_t2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_t3_short", "dsv41_rows_fp8_kept_sg8_t4_short" },
 };
 
 /// `d`'s place in `kept_deals`.
 pub fn keptIndex(d: Deal) ?usize {
-    for (kept_deals, 0..) |k, i| if (k.sg == d.sg and k.tiles == d.tiles and k.pairs == d.pairs) return i;
+    for (kept_deals, 0..) |k, i| if (k.sg == d.sg and k.tiles == d.tiles) return i;
     return null;
 }
 pub const fp8_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_nax.metal") ++ "\n#undef kernel\n");
@@ -471,13 +467,11 @@ test "rows twin: the kept kernel's deal holds every row at each release shape, a
         try t.expect(groups * 16 * d.tiles >= m and (groups - 1) * 16 * d.tiles < m);
         try t.expectEqual(@as(c_int, @intCast(nk[0])), g.grid[0]);
     };
-    // As measured at 58 rows: wq_b a tile pair on one simdgroup, q_kv the 16-row kernel's deal, wo_b a pair on two.
-    try t.expectEqual(Deal{ .sg = 1, .tiles = 2, .pairs = true }, keptDeal(58, 16384, 1280));
+    // As measured at 58 rows: wq_b one simdgroup and two tiles, q_kv the 16-row kernel's deal, wo_b four tiles.
+    try t.expectEqual(Deal{ .sg = 1, .tiles = 2 }, keptDeal(58, 16384, 1280));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 1 }, keptDeal(58, 1792, 5120));
-    try t.expectEqual(Deal{ .sg = 2, .tiles = 2, .pairs = true }, keptDeal(58, 5120, 4096));
+    try t.expectEqual(Deal{ .sg = 8, .tiles = 4 }, keptDeal(58, 5120, 4096));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 3 }, keptDeal(48, 5120, 4096));
-    // A pair is two tiles: the 32-row op takes no other count.
-    for (kept_deals) |d| try t.expect(!d.pairs or d.tiles == 2);
 }
 
 test "rows twin: the kept grouped kernel's vectors a call waste few slots, and every count is one it deals" {
@@ -800,7 +794,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
                 std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
                 continue;
             }
-            std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d}{s} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, if (d.pairs) " paired" else "", us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
+            std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
         }
     }
 }

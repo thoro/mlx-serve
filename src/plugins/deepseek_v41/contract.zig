@@ -1901,7 +1901,7 @@ const RowsFp8 = struct {
 
 /// The kept mxfp8 twin at one deal (`rtwin.Deal`): RowsFp8's inputs, formula and baseline.
 const RowsFp8Kept = struct {
-    pub const Params = struct { sg: u32 = 8, tiles: u32 = 1, pairs: bool = false };
+    pub const Params = struct { sg: u32 = 8, tiles: u32 = 1 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or !rtwin.fp8Serves(true, s.k, s.n)) return null;
@@ -5537,8 +5537,8 @@ fn registerBatch(set: *kc.Set) !void {
     }
     // The kept twin at each deal `rtwin.keptDeal` hands out.
     inline for (.{ false, true }) |short| inline for (rtwin.kept_deals, 0..) |d, di| {
-        try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles, .pairs = d.pairs }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d}{s}{s} (fp_qmv_nax over 16-row tiles)", .{ d.sg, d.tiles, if (d.pairs) " paired" else "", if (short) " short" else "" }),
+        try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d}{s} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d.sg, d.tiles, if (short) " short" else "" }),
             .nax = true,
             .accum = .f32,
             .depth = depthK,
@@ -5884,7 +5884,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             // A short K: `keptDeal` hands it one simdgroup and two tiles.
             var kept = try rtwin.Rows.build(.{ .kept = true, .wide_kept = true });
             defer kept.deinit();
-            const r = try ours(RowsFp8Kept, a, &rows_kept_l[0][0], .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .rows = 40, .n = 1024, .k = 1280 });
+            const r = try ours(RowsFp8Kept, a, &rows_kept_l[0][0], .{ .sg = 1, .tiles = 2 }, .{ .rows = 40, .n = 1024, .k = 1280 });
             const y = (try kept.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
             defer _ = mlx.mlx_array_free(y);
             try Expect.same(r.c, r.bytes, &.{y});
