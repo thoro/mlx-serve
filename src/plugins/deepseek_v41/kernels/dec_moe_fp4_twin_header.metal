@@ -252,6 +252,73 @@ inline void dec_twin_down_routed(const device uint32_t* w, const device uint8_t*
       for (uint o = 16; o >= uint(NC); o >>= 1) acc[m][q] += simd_shuffle_xor(acc[m][q], o);
 }
 
+// One step of `dec_twin_down_routed` for DC 2: the codes `qa`, `qb` and scale bytes `ea`, `eb` of unit u of a lane's two
+// rows against the M slots `xr`, added to `acc` as that loop adds them.
+template <int M, int K, typename T>
+inline void dec_twin_down_step2(uint4 qa, uint4 qb, uint ea, uint eb, const device T* x, thread const uint* xr, uint u, thread float (*acc)[2]) {
+  const float f[2] = {dec_fp4_scale(ea), dec_fp4_scale(eb)};
+  const uint4 qv[2] = {qa, qb};
+  float d[M][2];
+#pragma unroll
+  for (int m = 0; m < M; ++m) d[m][0] = d[m][1] = 0.0f;
+#pragma unroll
+  for (int cc = 0; cc < 4; ++cc) {
+    float wv[2][8];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) dec_fp4_word(qv[q][cc], wv[q]);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[u * 4 + cc];
+      const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+#pragma unroll
+      for (int q = 0; q < 2; ++q)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d[m][q] = fma(xf[i], wv[q][i], d[m][q]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < 2; ++q) acc[m][q] = fma(f[q], d[m][q], acc[m][q]);
+}
+
+// `dec_twin_down_routed` for DC 2 and NC 8 with the codes loaded 4 bank rows x 128 B at a time: over a pair of steps
+// (units 4 i .. 4 i + 7) load j takes rows 4 j .. 4 j + 3, lane L row 4 j + L / 8 and unit 4 i + L % 8 (rows 8-15:
+// unit 4 i + (L % 8 ^ 4)), so a load reads whole 128-byte runs. Lane L sums the two chains of unit class g = L % 4 of
+// rows ra = L / 8 (+ 8 where lane bit 2 is set) and ra + 4, each over today's units in today's order: its own load
+// holds a chain's step i, lane L ^ 4's its step i + 1. A row's four chains end in lanes 4 h .. 4 h + 3, so xor 2 then
+// xor 1 adds them as today's xor 16 then xor 8 do.
+template <int M, int K, typename T>
+inline void dec_twin_down_routed_l(const device uint32_t* w, const device uint8_t* sc, size_t row0, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[2]) {
+  constexpr uint NU = K / 32, NS = NU / 4;
+  const uint o = lane % 8, rr = lane / 8, g = lane % 4;
+  const bool lo = o < 4;
+  const uint ra = lo ? rr : 8 + rr, rb = ra + 4;
+  const device uint4* wq = (const device uint4*)(w + row0 * (K / 8));
+  const device uint8_t* sq = sc + row0 * (K / 32);
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m][0] = acc[m][1] = 0.0f;
+  for (uint i = 0; i + 1 < NS; i += 2) {
+    const uint ul = 4 * i + o, uh = 4 * i + (o ^ 4u);
+    const uint4 a0 = wq[rr * NU + ul], a1 = wq[(4 + rr) * NU + ul], a2 = wq[(8 + rr) * NU + uh], a3 = wq[(12 + rr) * NU + uh];
+    const uint4 n1 = simd_shuffle_xor(lo ? a2 : a0, ushort(4)), n2 = simd_shuffle_xor(lo ? a3 : a1, ushort(4));
+    const uint u0 = 4 * i + g;
+    dec_twin_down_step2<M, K, T>(lo ? a0 : a2, lo ? a1 : a3, uint(sq[ra * NU + u0]), uint(sq[rb * NU + u0]), x, xr, u0, acc);
+    dec_twin_down_step2<M, K, T>(n1, n2, uint(sq[ra * NU + u0 + 4]), uint(sq[rb * NU + u0 + 4]), x, xr, u0 + 4, acc);
+  }
+  if (NS % 2 == 1) {
+    const uint u = 4 * (NS - 1) + g;
+    dec_twin_down_step2<M, K, T>(wq[ra * NU + u], wq[rb * NU + u], uint(sq[ra * NU + u]), uint(sq[rb * NU + u]), x, xr, u, acc);
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      acc[m][q] += simd_shuffle_xor(acc[m][q], ushort(2));
+      acc[m][q] += simd_shuffle_xor(acc[m][q], ushort(1));
+    }
+}
+
 // `dec_fp4_down_shared` likewise: the shared expert's down rows d0 + c + NC q (mxfp8) against the M slots `xr`.
 template <int M, int DC, int K, int NC, typename T>
 inline void dec_twin_down_shared(const device uint32_t* sw, const device uint8_t* ss, uint d0, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[DC]) {
@@ -331,7 +398,23 @@ inline void dec_twin_down_shared(const device uint32_t* sw, const device uint8_t
 // The down passes over M part rows `xr` (each an x row: slot r (TOPK + 1) + j), shared or through the expert at row0,
 // each slot's DC x NC columns from d0 written by the lanes below NC.
 template <int M, int DC, int K, int N, int NC, typename T>
-inline void dec_twin_down_pass(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane) {
+inline void dec_twin_down_pass(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane, bool ld) {
+  if constexpr (DC == 2 && NC == 8 && (K / 32) % 4 == 0) {
+    if (ld && !shared) {
+      // The routed pass with whole-line loads (`dec_twin_down_routed_l`): lanes 4 h write their rows ra and ra + 4.
+      float al[M][2];
+      dec_twin_down_routed_l<M, K, T>(w, sc, row0, x, xr, lane, al);
+      if (lane % 4 == 0) {
+        const uint ra = (lane % 8 < 4 ? 0u : 8u) + lane / 8;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          parts[size_t(xr[m]) * N + d0 + ra] = al[m][0];
+          parts[size_t(xr[m]) * N + d0 + ra + 4] = al[m][1];
+        }
+      }
+      return;
+    }
+  }
   float acc[M][DC];
   if (shared) {
     dec_twin_down_shared<M, DC, K, NC, T>(w, sc, d0, x, xr, lane, acc);
@@ -348,10 +431,10 @@ inline void dec_twin_down_pass(bool shared, const device uint32_t* w, const devi
 
 // The down pass for a runtime count m (1..M) of the part rows `xr`: the shared expert's, or the routed one's at row0.
 template <int M, int DC, int K, int N, int NC, typename T>
-inline void dec_twin_down_m(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane, uint m) {
+inline void dec_twin_down_m(bool shared, const device uint32_t* w, const device uint8_t* sc, size_t row0, uint d0, const device T* x, thread const uint* xr, device float* parts, uint lane, uint m, bool ld = false) {
   if (m == uint(M)) {
-    dec_twin_down_pass<M, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane);
+    dec_twin_down_pass<M, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane, ld);
   } else if constexpr (M > 1) {
-    dec_twin_down_m<M - 1, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane, m);
+    dec_twin_down_m<M - 1, DC, K, N, NC, T>(shared, w, sc, row0, d0, x, xr, parts, lane, m, ld);
   }
 }
