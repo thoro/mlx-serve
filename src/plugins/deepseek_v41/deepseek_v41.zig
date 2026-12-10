@@ -21442,6 +21442,64 @@ test "dsv41 prof: a profiled chunk times its index scan's scores and picks apart
     try testing.expect(prof.us.get(.idx_score) > 0 and prof.us.get(.idx_topk) > 0);
 }
 
+test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 32768-row chunk, whole and stage by stage (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Rank 0 of a pair on the plan and the prompt paths a NAX pair's load takes; layer 2 is an index source, layer 3
+    // reads its picks. The other rank's parts never arrive: a sum is this rank's part, a gather pads with zeros.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_ced = true, .tail_hide = true, .half_wide = true, .picks_hide = true, .plan = true, .tail_ride = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .hc_t = .r8, .dense_t = dense_tiles.pair });
+    defer fx.deinit();
+    const m = fx.m;
+    const rows = 32768;
+    const x = try fx.stream(rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(rows);
+    defer _ = mlx.mlx_array_free(pre);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    const reps = 5;
+    const Stage = PrefillProf.Stage;
+    var whole: [2][reps]f64 = undefined;
+    var stage_ms: std.EnumArray(Stage, [reps]f64) = .initFill(@splat(0));
+    // The arms in turn, each from position 0 on a fresh state; the first run of each warms.
+    for (0..2 * (reps + 1)) |k| {
+        const arm = k % 2;
+        var prof: PrefillProf = .{ .gpa = gpa, .t_chunk = monoUs() };
+        m.prof = if (arm == 1) &prof else null;
+        defer m.prof = null;
+        fixture.Group.begin(0);
+        const t0 = monoUs();
+        const out = try workerStep(m, gpa, x, pre, 0, false, false);
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+        for (out) |o| _ = mlx.mlx_array_free(o);
+        _ = mlx.mlx_clear_cache();
+        if (k < 2) continue;
+        const rep = k / 2 - 1;
+        whole[arm][rep] = ms;
+        if (arm == 1) for (std.enums.values(Stage)) |s| {
+            stage_ms.getPtr(s)[rep] = @as(f64, @floatFromInt(prof.us.get(s))) / 1e3;
+        };
+    }
+    for (&whole, [_][]const u8{ "whole", "profiled" }) |*t, name| {
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[flat-stages] {s}: {d:.1} ms two layers ({d:.1}-{d:.1}, n={d}), {d:.1} ms a layer\n", .{ name, t[reps / 2], t[0], t[reps - 1], reps, t[reps / 2] / 2 });
+    }
+    var sum: f64 = 0;
+    for (std.enums.values(Stage)) |s| {
+        const t = stage_ms.getPtr(s);
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        sum += t[reps / 2];
+    }
+    for (std.enums.values(Stage)) |s| {
+        const t = stage_ms.getPtr(s);
+        if (t[reps - 1] == 0) continue;
+        std.debug.print("[flat-stages] stage {s}: {d:.1} ms a layer ({d:.1}-{d:.1}), {d:.1}% of the stages\n", .{ @tagName(s), t[reps / 2] / 2, t[0] / 2, t[reps - 1] / 2, 100 * t[reps / 2] / sum });
+    }
+    std.debug.print("[flat-stages] stages {d:.1} ms a layer of the profiled {d:.1}\n", .{ sum / 2, whole[1][reps / 2] / 2 });
+}
+
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
