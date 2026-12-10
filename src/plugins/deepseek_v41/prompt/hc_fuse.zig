@@ -21,6 +21,8 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 pub const mix_norm_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_norm.metal");
 /// The FFN side's launch; the header picks where the new stream goes.
 pub const expand_norm_source = kernelSource("plugins/deepseek_v41/kernels/hc_expand_norm.metal");
+/// The FFN side's launch at fewer threads a row (`hcExpandNormTiled`): the stock threads' columns as stripes.
+pub const expand_norm_tiled_source = kernelSource("plugins/deepseek_v41/kernels/hc_expand_norm_tiled.metal");
 pub const expand_norm_fresh_header = "#define CARRIER_INIT\n#define X1_AT(i) x1[i]\n";
 pub const expand_norm_into_header = "#define CARRIER_INIT if (tid == 0 && l == 0) carrier[0] = 0;\n#define X1_AT(i) ((device T*)dst)[i]\n";
 
