@@ -2,8 +2,9 @@
 // one launch, each word the three launches' (hc_stage_tail, gate, route). Roles 0 .. MIX are hc_stage_tail's. A router
 // role (MIX + 1 ..) rebuilds the normed row with role 0's own statements (the same threads, the same reduction), keeps
 // it in threadgroup memory and runs gate.metal's lane sums, a simdgroup an expert, GE experts a threadgroup. The last
-// router threadgroup of a row to arrive takes the top-k (route.metal's scores, picks, sums and weights). Logits cross
-// threadgroups as relaxed atomics through L2: plain loads can hit another core's stale L1.
+// router threadgroup of a row to arrive takes the top-k (route.metal's scores, picks, sums and weights): `counter` is
+// the launch's own zeroed words, one a row. Logits cross threadgroups as relaxed atomics through L2: plain loads can
+// hit another core's stale L1.
 constexpr int MIX = (2 + HC) * HC;
 const bool router = role > uint(MIX);
 threadgroup T t_h[DD];
@@ -60,7 +61,7 @@ if (role == 0 || router) {
   threadgroup_barrier(metal::mem_flags::mem_device);
   if (tid == 0) {
     const uint old = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)counter + l, 1u, metal::memory_order_relaxed);
-    last = ((old + 1u) % uint(NGT)) == 0u;
+    last = (old + 1u) == uint(NGT);
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   if (!last) return;

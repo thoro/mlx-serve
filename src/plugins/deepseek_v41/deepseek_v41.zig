@@ -979,10 +979,8 @@ pub const Dec = struct {
     moe_down: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.moe_down.probe`'s output rows a threadgroup on this GPU.
     moe_down_rb: usize = 0,
-    /// `FFN_PRE_SOURCE` and its arrival counter (a word a row; it counts modulo a row's router threadgroups, so one
-    /// zeroed array serves every launch of one `Dsv41Model.ffn_pre_ge`).
+    /// `FFN_PRE_SOURCE`.
     ffn_pre: ?mlx.mlx_fast_metal_kernel = null,
-    ffn_pre_counter: A = none,
     /// `dkern.attn.FRESH_SOURCE` (`Dsv41Model.attn_fresh`); with `attn`, on the matrix units only.
     attn_fresh: ?mlx.mlx_fast_metal_kernel = null,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
@@ -991,7 +989,7 @@ pub const Dec = struct {
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter(), .attn_fresh = if (nax) try dkern.attn.buildFresh() else null, .route_one_barrier = try buildKernel("dsv41_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = if (nax) try dkern.attn.buildFresh() else null, .route_one_barrier = try buildKernel("dsv41_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
@@ -1014,7 +1012,6 @@ pub const Dec = struct {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
-        if (d.ffn_pre_counter.ctx != null) _ = mlx.mlx_array_free(d.ffn_pre_counter);
         d.* = .{};
     }
 };
@@ -2092,11 +2089,9 @@ pub const HC_STAGE_OUTS = [_][*:0]const u8{ "h_out", "z" };
 pub const FFN_PRE_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal");
 pub const FFN_PRE_INS = HC_STAGE_X_INS ++ [_][*:0]const u8{ "gw", "bias", "scal", "counter" };
 pub const FFN_PRE_OUTS = [_][*:0]const u8{ "h_out", "z", "x1", "logits", "idx", "wts" };
-/// Words of `Dec.ffn_pre_counter`: one a row.
-pub const ffn_pre_counter_words = 64;
-pub fn newFfnPreCounter() A {
-    return mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32);
-}
+/// Words of a launch's arrival counter: one a row, zeroed for every launch (so a launch never counts on another's
+/// words), and at least 8, under which MLX would hand the array to the kernel as a constant.
+pub const ffn_pre_counter_words = 8;
 pub const HC_STAGE_X_OUTS = [_][*:0]const u8{ "h_out", "z", "x1" };
 
 /// The hc split (pre = sigmoid + eps, post = 2 sigmoid, Sinkhorn comb; one simdgroup), then the stream collapsed with
@@ -3787,6 +3782,7 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
     const ng = (E + ge - 1) / ge;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const counter = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
@@ -3801,7 +3797,7 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CUT", ffn_pre_meter_cut));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, m.dec.ffn_pre_counter }, 14);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, counter }, 14);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -21166,12 +21162,6 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     return hcExpand(sc, f[0], sum, &.{ .pre = f[1], .post = f[2], .comb = f[3] });
 }
 
-/// A zeroed arrival counter for `ffnPreOne`: a test that changes `ffn_pre_ge` between launches starts its count again.
-fn freshFfnPreCounter(m: *Dsv41Model) !void {
-    if (m.dec.ffn_pre_counter.ctx != null) _ = mlx.mlx_array_free(m.dec.ffn_pre_counter);
-    m.dec.ffn_pre_counter = newFfnPreCounter();
-}
-
 /// Layers `lo..hi` of the solo cut bench cut at `cut`: built, then evaluated; medians of 7 in us a layer.
 fn soloCutUs(gpa: std.mem.Allocator, m: *Dsv41Model, st: *State, lo: usize, hi: usize, x: A, pre0: A, p0: usize, cut: SoloStage, izero: A) !struct { us: f64, least: f64, build: f64 } {
     const layers: f64 = @floatFromInt(hi - lo);
@@ -21245,7 +21235,6 @@ test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the r
         // after its expand (1), with its router threadgroups returning at once (2), without rendezvous and top-k (3).
         const Run = struct { ge: u8, mc: c_int = 0, r1b: bool = false };
         for ([_]Run{ .{ .ge = 0 }, .{ .ge = 0, .r1b = true }, .{ .ge = 8 }, .{ .ge = 16 }, .{ .ge = 32 }, .{ .ge = 8, .mc = 1 }, .{ .ge = 8, .mc = 2 }, .{ .ge = 8, .mc = 3 }, .{ .ge = 0, .r1b = true }, .{ .ge = 0 } }) |run| {
-            if (run.ge != 0) try freshFfnPreCounter(m);
             m.ffn_pre_ge = run.ge;
             m.route_one_barrier = run.r1b;
             defer m.route_one_barrier = false;
@@ -21361,11 +21350,10 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
             try runRegion(&sc, m, li, .ffn_pre, &.{ x, y, sa.pre, sa.post, sa.comb }, &want);
             m.dec.ffn_pre = kern;
             for ([_]u8{ 4, 8, 16, 32 }) |ge| {
-                try freshFfnPreCounter(m);
                 m.ffn_pre_ge = ge;
                 var got: [7]A = undefined;
                 try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &got));
-                // Twice on one counter: the count returns to a multiple of the router threadgroups.
+                // Twice: a launch starts from its own zeroed counter.
                 var again: [7]A = undefined;
                 try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &again));
                 for (want, got, again, 0..) |a, b, c, i| if (!try fixture.sameWords(a, b) or !try fixture.sameWords(a, c)) {
@@ -21384,7 +21372,6 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
                 std.debug.print("\n[route-one-barrier] layer {d} rows={d} output {d}: DIFFERS from the region\n", .{ li, rows, i });
                 return error.TestUnexpectedResult;
             };
-            try freshFfnPreCounter(m);
             m.ffn_pre_ge = 8;
             m.dec.ffn_pre = planted;
             var off: [7]A = undefined;
@@ -21424,7 +21411,6 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
             _ = mlx.mlx_array_free(a);
         };
         for (0..4) |arm| {
-            try freshFfnPreCounter(m);
             m.ffn_pre_ge = if (arm == 0) 0 else 8;
             m.ffn_pre_rows = if (arm == 3) 1 else dkern.max_rows;
             m.route_one_barrier = arm == 3;
@@ -21594,7 +21580,6 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             }
             var prev: f64 = 0;
             for (arm.cuts) |cut| {
-                if (arm.ge != 0) try freshFfnPreCounter(m);
                 m.ffn_pre_ge = arm.ge;
                 const t = try soloCutUs(gpa, m, st, lo, hi, x, pre0, p0, cut, izero);
                 const us = t.us;
@@ -21631,7 +21616,6 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         var mine: [2][9]f64 = undefined;
         for (0..3 + mine[0].len) |rep| for (0..2) |i| {
             const on = i == 1;
-            try freshFfnPreCounter(m);
             m.ffn_pre_ge = if (on) 8 else 0;
             m.ffn_pre_rows = 1;
             m.route_one_barrier = on;
