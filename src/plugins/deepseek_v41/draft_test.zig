@@ -858,7 +858,8 @@ test "dsv41 commit early ubench: a pair rank's group commit, a host gap, then th
         hooks.tp_draft = null;
         hooks.tp_commit = null;
     }
-    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true });
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true, .pair_line = true });
     defer fx.deinit();
     const m = fx.m;
     m.ds_group_block = 3;
@@ -906,13 +907,14 @@ test "dsv41 commit early ubench: a pair rank's group commit, a host gap, then th
         t.* = @intCast((k * 7919 + 13) % m.vocab);
     }
     const Arm = enum { none, today, exact, early, both };
-    const gap_us = 1000;
-    const reps = 12;
-    for ([_]Arm{ .none, .today, .exact, .early, .both, .today }) |arm| {
-        m.commit_exact = arm == .exact or arm == .both;
-        m.commit_early = arm == .early or arm == .both;
-        var t: [reps]f64 = undefined;
-        for (0..reps + 3) |rep| {
+    const arms = std.enums.values(Arm);
+    // Arms interleaved a rep at a time after a warm-up, so a clock or thermal drift falls on every arm alike.
+    for ([_]i64{ 1000, 500 }) |gap_us| {
+        const reps = 12;
+        var t: [arms.len][reps]f64 = undefined;
+        for (0..reps + 2) |rep| for (arms, 0..) |arm, ai| {
+            m.commit_exact = arm == .exact or arm == .both;
+            m.commit_early = arm == .early or arm == .both;
             if (arm != .none) for (ptrs, mhs) |st, mh| {
                 try dsv41.armVerify(st, m.n_layers);
                 st.n += @intCast(dim0(mh));
@@ -925,10 +927,10 @@ test "dsv41 commit early ubench: a pair rank's group commit, a host gap, then th
             while (nowUs() - t0 < gap_us) {}
             var out: [N]dsv41.DsparkDraft = undefined;
             try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
-            if (rep >= 3) t[rep - 3] = @floatFromInt(nowUs() - t0);
+            if (rep >= 2) t[ai][rep - 2] = @floatFromInt(nowUs() - t0);
             freeDrafts(gpa, &out);
-        }
-        std.debug.print("[commit-early-ubench] pair-rank0 states=16 rows=45 gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ gap_us, @tagName(arm), median(&t) / 1e3 });
+        };
+        for (arms, &t) |arm, *ta| std.debug.print("[commit-early-ubench] pair-rank0 states=16 rows=45 gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ gap_us, @tagName(arm), median(ta) / 1e3 });
     }
 }
 
