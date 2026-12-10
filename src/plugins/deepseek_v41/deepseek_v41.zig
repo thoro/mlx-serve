@@ -21484,6 +21484,37 @@ test "dsv41 verify idx short: a decode call whose rows reach at most 512 index k
     }
 }
 
+test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 1 to 6 rows against each row's one-row words (probe)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[20];
+    const Probe = struct { name: []const u8, l: *const Lin };
+    const probes = [_]Probe{ .{ .name = "compressor wkv", .l = &ly.comp.?.wkv }, .{ .name = "index wq_b", .l = &ly.idx.?.wq_b }, .{ .name = "index weights_proj", .l = &ly.idx.?.weights_proj }, .{ .name = "index wk", .l = &ly.idx.?.wk.? } };
+    for (probes) |pr| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const k = 32 * dim(pr.l.w, -1) / (if (pr.l.qp.bits == 0) 32 else pr.l.qp.bits);
+        const x = try sc.keep(try fx.normal(&.{ 6, ci(k) }, m.act, 0, 1));
+        var line: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        for (1..7) |rows| {
+            const xr = try sc.slice(x, 0, 0, rows);
+            const call = try pr.l.apply(&sc, xr);
+            var ones: [6]A = undefined;
+            for (&ones, 0..) |*o, r| o.* = try pr.l.apply(&sc, try sc.slice(x, 0, r, r + 1));
+            const same = try fixture.sameWords(call, try sc.concat(ones[0..rows], 0));
+            const twin = if (try oneRowWords(&sc, m, pr.l, xr)) |y| (if (try fixture.sameWords(y, call)) "=" else "x") else "-";
+            try w.print(" {d}:{s}{s}", .{ rows, if (same) "same" else "DIFF", twin });
+            if (rows == 1) try testing.expect(same);
+        }
+        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
+    }
+}
+
 /// The best decode config's switch string (COORD round 2), as the pair's load reads it.
 const best_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=all,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m4f5,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64";
 
