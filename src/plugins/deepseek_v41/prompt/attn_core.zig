@@ -67,9 +67,10 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
     return rewrite(a, stock, &pv64_subs);
 }
 
-/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|all`: which launches read a row's window keys where they
-/// lie (`qk`, `pv`), and whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`). `plant`: a
-/// test's control, the direct read one key off and the 32-head call's two column halves swapped.
+/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all`: which launches read a row's window keys where
+/// they lie (`qk`, `pv`), and whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`).
+/// `qkpv32` (the two that measured faster on a real prompt's picks) = qk + pv32. `plant`: a test's control, the direct
+/// read one key off and the 32-head call's two column halves swapped.
 pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
@@ -83,6 +84,7 @@ pub const Win = struct {
         if (std.mem.eql(u8, t, "both")) return .{ .qk = true, .pv = true };
         if (std.mem.eql(u8, t, "pv32")) return .{ .pv32 = true };
         if (std.mem.eql(u8, t, "pv32win")) return .{ .pv = true, .pv32 = true };
+        if (std.mem.eql(u8, t, "qkpv32")) return .{ .qk = true, .pv32 = true };
         if (std.mem.eql(u8, t, "all")) return .{ .qk = true, .pv = true, .pv32 = true };
         return null;
     }
@@ -310,6 +312,7 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     try testing.expectEqual([3]c_int{ 32, 1, 2 }, launchSgs(8, 256, 2).tg);
     try testing.expectEqual([3]c_int{ 256, 256, 2 }, launchSgs(8, 256, 2).grid);
     try testing.expectEqual(Win{ .qk = true, .pv = true, .pv32 = true }, Win.parse("all").?);
+    try testing.expectEqual(Win{ .qk = true, .pv32 = true }, Win.parse("qkpv32").?);
     try testing.expectEqual(Win{ .qk = true, .pv = true }, Win.parse("both").?);
     try testing.expectEqual(Win{}, Win.parse(null).?);
     try testing.expectEqual(@as(?Win, null), Win.parse("1"));
