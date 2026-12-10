@@ -56,14 +56,15 @@ pub const Tune = struct {
     wide_nv: u32 = 0,
     wide_sg: u32 = 8,
 
-    /// The kept grouped kernel's vectors a threadgroup for a call of `m` rows.
-    pub fn wideNv(t: Tune, m: usize) u32 {
-        return if (t.wide_nv != 0) t.wide_nv else wideNvFor(m);
-    }
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
     /// The kept kernel summing its K partials last to first: the bit test's control, never served.
     plant: bool = false,
+
+    /// The kept grouped kernel's vectors a threadgroup for a call of `m` rows.
+    pub fn wideNv(t: Tune, m: usize) u32 {
+        return if (t.wide_nv != 0) t.wide_nv else wideNvFor(m);
+    }
 
     /// `tiles`, or where it is 0 the measured choice on the pair at 16 to 64 rows: one tile a threadgroup for a call
     /// with few column tiles (q_kv's 56) or a short K (wq_b's 1280), else the fewest that hold the rows (wo_b, head).
