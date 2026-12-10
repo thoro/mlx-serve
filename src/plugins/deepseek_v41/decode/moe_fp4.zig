@@ -2138,6 +2138,20 @@ fn dealUs(c: *RowsCtx, dep_us: f64) !f64 {
     return t_us;
 }
 
+/// `ids.len / TOPK` rows of TOPK distinct experts of 384, expert e drawn with weight (e + 10)^-1.4: a set's union
+/// comes out near the dumped routes' (64 / 99 / 124 / 132 / 145 experts at 16 / 32 / 48 / 54 / 64 rows).
+fn synthRoutes(rng: std.Random, rows: usize, ids: []u32) void {
+    for (0..rows) |r| {
+        var key: [384]f64 = undefined;
+        for (&key, 0..) |*k, e| k.* = @log(rng.float(f64)) * std.math.pow(f64, @floatFromInt(e + 10), 1.4);
+        for (0..TOPK) |j| {
+            const e = std.mem.findMax(f64, &key);
+            ids[r * TOPK + j] = @intCast(e);
+            key[e] = -std.math.inf(f64);
+        }
+    }
+}
+
 fn bytesOf(a: A) f64 {
     if (a.ctx == null) return 0;
     return @floatFromInt(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
@@ -2162,8 +2176,8 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 << 20));
-    defer gpa.free(text);
+    const text: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 << 20)) catch null;
+    defer if (text) |t| gpa.free(t);
     const Set = struct { rows: usize, ids: []u32 };
     var sets: std.ArrayList(Set) = .empty;
     defer {
@@ -2171,12 +2185,23 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         sets.deinit(gpa);
     }
     var buf: [dsv41.batch_rows * TOPK]u32 = undefined;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "[route-dump]") == null) continue;
-        const got = (try dsv41.readRouteIds(line, &buf)) orelse continue;
-        if (got.ids.len != got.rows * TOPK) return error.TestUnexpectedResult;
-        try sets.append(gpa, .{ .rows = got.rows, .ids = try gpa.dupe(u32, got.ids) });
+    if (text) |t| {
+        var lines = std.mem.splitScalar(u8, t, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "[route-dump]") == null) continue;
+            const got = (try dsv41.readRouteIds(line, &buf)) orelse continue;
+            if (got.ids.len != got.rows * TOPK) return error.TestUnexpectedResult;
+            try sets.append(gpa, .{ .rows = got.rows, .ids = try gpa.dupe(u32, got.ids) });
+        }
+    } else {
+        // No file there: sets drawn from a popularity curve fitted to the dump's unions (`synthRoutes`).
+        std.debug.print("[route-bench] no dump at {s}: synthetic routes\n", .{path});
+        var sp = std.Random.DefaultPrng.init(0x5e7);
+        for ([_]usize{ 16, 32, 48, 54, 58, 64 }) |rows| for (0..6) |_| {
+            const ids = try gpa.alloc(u32, rows * TOPK);
+            synthRoutes(sp.random(), rows, ids);
+            try sets.append(gpa, .{ .rows = rows, .ids = ids });
+        };
     }
     if (sets.items.len == 0) return error.SkipZigTest;
     const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
