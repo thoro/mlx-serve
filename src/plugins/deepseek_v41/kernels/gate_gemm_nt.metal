@@ -64,18 +64,6 @@
     B += tn * ldb;
     D += tm * ldd + tn;
     NAXTile<float, TM, TN> Dtile;
-#ifdef DSV41_GEMM_STAGED
-    // An aligned launch whose weight tile fits stages it (f3_gemm_staged); any other keeps MLX's loop. The same words.
-    constexpr int f3_ws_n = F3_STAGED_TILES * BN * (BK + 16 / sizeof(T));
-    constexpr bool f3_staged = align_M && align_N && align_K && SN % 32 == 0 && f3_staged_same<TA, T>::value &&
-        f3_staged_same<TB, T>::value && f3_ws_n * sizeof(T) <= 32768;
-    threadgroup T f3_ws[f3_staged ? f3_ws_n : 1];
-    if constexpr (f3_staged) {
-      NAXTile<float, TM, TN> St = f3_gemm_staged<T, SM, SN, BN, BK, WM * WN * 32>(
-          A, b + c_col_long * ldb, lda, ldb, K, tn, thread_index_in_threadgroup, f3_ws);
-      St.store(D, int(ldd));
-    } else
-#endif
     dispatch_bool(align_K, [&](auto kAlignedK) {
       dispatch_bool(align_M || !is_unaligned_sm, [&](auto kAlignedM) {
         dispatch_bool(align_N || !is_unaligned_sn, [&](auto kAlignedN) {

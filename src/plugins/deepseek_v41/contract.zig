@@ -2259,7 +2259,7 @@ const CombineEpi = struct {
 /// `rows` spans of grouped heads `[groups, rs, K]` (a piece's parts) by the weight `[groups, n, K]`, stored at
 /// `[rows rs, groups n]`: each output one f32 dot over K, rounded once to bf16, as MLX's matmul a span and the regroup.
 const WoaPiece = struct {
-    /// `gy`: woa_piece.metal's `GY` (1: the group as the slow part of threadgroup y, `dsv41-dense-memfed`).
+    /// `gy`: woa_piece.metal's `GY` (1: the group as the slow part of threadgroup y, `dsv41-woa-group-y`).
     pub const Params = struct { tile: wpiece.Tile = wpiece.tile, rs: usize = 128, groups: usize = 2, gy: u32 = 0 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
@@ -5036,9 +5036,6 @@ const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "co
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
 const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "post", "comb", "cpre", "w", "eps", "dst", "after" }, &.{ "h_out", "carrier" }, hcf.expand_norm_source, hcf.expand_norm_into_header, 4 * 32, 1024, true);
 const dense_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
-/// `dsv41-dense-memfed`'s builds: full tiles on memory-fed matrix-unit calls (gate_gemm_loop.metal `f3_mma_mem`).
-const dense_memfed_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.dense_memfed_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
-const woa_piece_memfed_l = metal.Launch{ .name = "dsv41_woa_piece", .inputs = &wpiece.inputs, .outputs = &.{"y"}, .source = wpiece.body, .header = ggemm.dense_memfed_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = &.{ "a", "b", "dn", "inv" }, .outputs = &.{"y"}, .source = ggemm.combine_body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const woa_piece_l = metal.Launch{ .name = "dsv41_woa_piece", .inputs = &wpiece.inputs, .outputs = &.{"y"}, .source = wpiece.body, .header = wpiece.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
@@ -5833,15 +5830,6 @@ fn registerStreamed(set: *kc.Set) !void {
             });
         }
     }
-    try kit.add(set, GateGemm, &dense_memfed_gemm_l, .{ .tile = @import("prompt/dense_tiles.zig").Variant.ultra.tile().?, .bf16 = true }, .{
-        .name = "dsv41 dense NAX GEMM (ultra, memory-fed calls: dsv41-dense-memfed)",
-        .accum = .f32,
-        .depth = depthK,
-        .out = .bf16,
-        .nax = true,
-        .replaces = "MLX's regular NAX matmul",
-        .served = gemm_shapes,
-    });
     // The combine's tile follows the shape (MLX's Ultra pick); each has its words.
     // The release's K (1152) on a regular shape at the sums gate's 4 rows too (MLX's split-K takes K >= 3 x max(M, N)).
     const combine_shapes: []const Shape = &.{ .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 }, .{ .rows = 1100, .n = 640, .k = 1152 } };
@@ -5870,8 +5858,8 @@ fn registerStreamed(set: *kc.Set) !void {
             .served = woa_shapes,
         });
     }
-    try kit.add(set, WoaPiece, &woa_piece_memfed_l, .{ .tile = wpiece.sweep[0], .gy = 1 }, .{
-        .name = "dsv41 woa piece (group rows in threadgroup y, memory-fed calls: dsv41-dense-memfed)",
+    try kit.add(set, WoaPiece, &woa_piece_l, .{ .tile = wpiece.sweep[0], .gy = 1 }, .{
+        .name = "dsv41 woa piece (the group in threadgroup y: dsv41-woa-group-y, 64 x 128)",
         .accum = .f32,
         .depth = depthK,
         .out = .bf16,

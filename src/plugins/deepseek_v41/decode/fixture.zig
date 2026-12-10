@@ -70,9 +70,6 @@ pub const Opts = struct {
     moe_csort: bool = false,
     hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
-    /// `Dsv41Model.dense_route` (`.staged` also puts `wq_b` on the staged plan); the kernels stage or read from memory
-    /// only under `ggemm.staged` or `ggemm.memfed`.
-    dense_route: ?@import("../prompt/dense_tiles.zig").Variant = null,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
 };
@@ -84,8 +81,6 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
-    m.dense_route = if (device.naxAvailable()) opts.dense_route else null;
-    if (m.dense_route == .staged) m.dense_t.set(.wq_b, .staged);
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -2543,72 +2538,39 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
-test "dsv41 dense memfed keeps both ranks' prompt stream, mix and caches word for word; with the destination halves swapped it does not" {
+test "dsv41 woa group y keeps both ranks' prompt stream, mix and caches word for word; the planted control's next group's weight does not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const dense = @import("../prompt/dense_tiles.zig");
     const woa = @import("../prompt/woa_piece.zig");
     const gpa = std.testing.allocator;
-    const Arm = struct {
-        name: []const u8,
-        route: ?dense.Variant,
-        staged: ?ggemm.Staged = null,
-        memfed: bool = false,
-        planted: bool = false,
-
-        fn set(a: @This()) void {
-            ggemm.staged = a.staged;
-            ggemm.memfed = a.memfed;
-            ggemm.memfed_swapped = a.memfed and a.planted;
-            // `dsv41-dense-memfed` also takes the wo_a piece's group as the slow part of threadgroup y.
-            woa.group_rows = if (a.memfed) .on else .off;
-            ggemm.dropKernels();
-            woa.dropKernel();
-        }
+    defer woa.group_y = null;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .dense_t = dense.pair };
+    const rows = 8192;
+    const in = blk: {
+        const f = try Fixture.init(gpa, opts);
+        defer f.deinit();
+        break :blk try Input.of(f, rows);
     };
-    const plain: Arm = .{ .name = "plain", .route = null };
-    plain.set();
-    defer {
-        plain.set();
-        woa.group_rows = null;
-    }
-    // `dsv41-dense-memfed` and its control; the staged arm (a measured loser) keeps its launch-level words test.
-    const arms = [_]Arm{
-        .{ .name = "memfed", .route = .ultra, .memfed = true },
-        .{ .name = "memfed swapped", .route = .ultra, .memfed = true, .planted = true },
-    };
-    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .dense_t = dense.pair };
-    // 8192 rows: every launch aligned to its tile (ragged launches: `dsv41 dense staged`'s 1000-row words test).
-    for ([_]usize{8192}) |rows| {
-        const in = blk: {
-            const f = try Fixture.init(gpa, opts);
-            defer f.deinit();
-            break :blk try Input.of(f, rows);
-        };
-        defer in.deinit();
-        const scatters = splitScatters(opts, rows);
-        plain.set();
-        var reference: [][]f32 = undefined;
-        const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
-        defer _ = mlx.mlx_array_free(want);
-        defer freeF32s(gpa, reference);
-        for (arms) |arm| {
-            arm.set();
-            var o = opts;
-            o.dense_route = arm.route;
-            var caches: [][]f32 = undefined;
-            const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
-            defer _ = mlx.mlx_array_free(got);
-            defer freeF32s(gpa, caches);
-            var label: [64]u8 = undefined;
-            const same = try sameStream(gpa, try std.fmt.bufPrint(&label, "dense {s}, {d} rows", .{ arm.name, rows }), want, got);
-            if (arm.planted) {
-                // Planted: the chunk's launches took the arm's call.
-                try std.testing.expect(!same);
-                continue;
-            }
-            try std.testing.expect(same);
-            try expectSameF32s(reference, caches);
+    defer in.deinit();
+    const scatters = splitScatters(opts, rows);
+    woa.group_y = .off;
+    var reference: [][]f32 = undefined;
+    const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, reference);
+    for ([_]woa.GroupY{ .on, .planted }) |gy| {
+        woa.group_y = gy;
+        var caches: [][]f32 = undefined;
+        const got = try tpChunked(gpa, opts, in, &.{rows}, scatters, &caches);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, caches);
+        const same = try sameStream(gpa, if (gy == .on) "woa group y" else "woa group y planted", want, got);
+        if (gy == .planted) {
+            try std.testing.expect(!same);
+            continue;
         }
+        try std.testing.expect(same);
+        try expectSameF32s(reference, caches);
     }
 }
 

@@ -109,36 +109,8 @@ pub var memfed: bool = false;
 /// With `memfed`: the planted control's header.
 pub var memfed_swapped: bool = false;
 
-/// `MLX_SERVE_DIAG=dsv41-dense-staged`: a dense launch aligned to a tile whose weight tile fits in threadgroup memory
-/// stages that tile and runs memory-fed calls (gate_gemm_loop.metal `f3_gemm_staged`), single or double buffered;
-/// `swapped` is its planted control. The same words: every output's K steps in MLX's order.
-pub const Staged = enum { off, single, double, swapped };
-/// A test's or a bench's arm (`dropKernels` and `woa_piece.dropKernel` after setting it); null: the switch.
-pub var staged: ?Staged = null;
-
-pub fn stagedNow() Staged {
-    return staged orelse if (@import("../../../env.zig").on(.DSV41_DENSE_STAGED)) .single else .off;
-}
-
-const staged_header: [:0]const u8 = sentinel("#define DSV41_GEMM_STAGED 1\n" ++ dense_header);
-const staged_db_header: [:0]const u8 = sentinel("#define DSV41_GEMM_STAGED 1\n#define DSV41_GEMM_STAGED_DB 1\n" ++ dense_header);
-const staged_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_STAGED 2\n" ++ dense_header);
-
-pub const staged_tile = dense.staged_tile;
-
-/// `memfed`, or `MLX_SERVE_DIAG=dsv41-dense-memfed`.
-pub fn memfedNow() bool {
-    return memfed or (staged == null and @import("../../../env.zig").on(.DSV41_DENSE_MEMFED));
-}
-
 pub fn denseHeader() [:0]const u8 {
-    if (memfedNow()) return if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
-    return switch (stagedNow()) {
-        .off => dense_header,
-        .single => staged_header,
-        .double => staged_db_header,
-        .swapped => staged_swapped_header,
-    };
+    return if (!memfed) dense_header else if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
 }
 
 /// Frees the launches' kernels: the next launch builds them for `memfed`.

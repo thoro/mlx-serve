@@ -102,15 +102,15 @@ pub fn grid(t: Tile, rows: usize, n: usize, groups: usize, gy: bool) [3]c_int {
     return .{ @intCast(tiles_n * swz * 32), @intCast(rows_y * t.wn), @intCast(t.wm * groups) };
 }
 
-/// `MLX_SERVE_DIAG=dsv41-dense-memfed` also takes the group as the slow part of threadgroup y (`grid`): threadgroup z
-/// interleaves the groups' tiles, and a piece's launch ran 99.9 TFLOP/s against 107.3 so (standalone, job
-/// 20261210-201806-xmo-script). The same words: only where a tile runs moves. `.planted` is a test's control.
-pub const GroupRows = enum { off, on, planted };
+/// `MLX_SERVE_DIAG=dsv41-woa-group-y`: the group is the slow part of threadgroup y (`grid`). Threadgroup z interleaves
+/// the groups' tiles across the cores; a group's tiles in a row of y run together. Only where a tile runs moves, so
+/// the words are the same. `.planted` is a test's control (the next group's weight).
+pub const GroupY = enum { off, on, planted };
 /// A test's or a bench's arm; null: the switch.
-pub var group_rows: ?GroupRows = null;
+pub var group_y: ?GroupY = null;
 
-pub fn groupRowsNow() GroupRows {
-    return group_rows orelse if (@import("../../../env.zig").on(.DSV41_DENSE_MEMFED)) .on else .off;
+pub fn groupYNow() GroupY {
+    return group_y orelse if (@import("../../../env.zig").on(.DSV41_WOA_GROUP_Y)) .on else .off;
 }
 
 /// `parts`' grouped `wo_a` by `w` (`fits`): `[parts x rows, og x n]` bf16, lazy, the caller owns it.
@@ -124,12 +124,12 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const ys = [_]c_int{ @intCast(rows), @intCast(groups * n) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, .bfloat16));
-    const gr = groupRowsNow();
-    const g = grid(t, rows, n, groups, gr != .off);
+    const gy = groupYNow();
+    const g = grid(t, rows, n, groups, gy != .off);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g[0], g[1], g[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz }, .{ "GY", @intFromEnum(gr) } };
+    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz }, .{ "GY", @intFromEnum(gy) } };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
     // The inputs past the piece's parts are bound to its last one and never read.
     const meta = mlx.mlx_array_new_data(&[_]u32{@intCast(parts.len)}, &[_]c_int{1}, 1, .uint32);
