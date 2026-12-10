@@ -126,8 +126,13 @@ const staged_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_STAGED 
 
 pub const staged_tile = dense.staged_tile;
 
+/// `memfed`, or `MLX_SERVE_DIAG=dsv41-dense-memfed`.
+pub fn memfedNow() bool {
+    return memfed or (staged == null and @import("../../../env.zig").on(.DSV41_DENSE_MEMFED));
+}
+
 pub fn denseHeader() [:0]const u8 {
-    if (memfed) return if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
+    if (memfedNow()) return if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
     return switch (stagedNow()) {
         .off => dense_header,
         .single => staged_header,

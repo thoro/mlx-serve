@@ -19,11 +19,13 @@ pub const Variant = enum {
     woa4,
     wqb2,
     staged,
+    /// MLX's own pick on the Ultra (64 x 128 x 512, swizzle 2) on the in-tree loop: `dsv41-dense-memfed`'s routing.
+    ultra,
 
     pub fn op(v: Variant) Op {
         return switch (v) {
             .woa4 => .wo_a,
-            .wqb2, .staged => .wq_b,
+            .wqb2, .staged, .ultra => .wq_b,
         };
     }
 
@@ -32,6 +34,7 @@ pub const Variant = enum {
             .woa4 => null, // MLX batches independent output bands.
             .wqb2 => schedule(64, 128, 256, 0),
             .staged => staged_tile,
+            .ultra => schedule(64, 128, 512, 2),
         };
     }
 
@@ -40,7 +43,7 @@ pub const Variant = enum {
         if (m < 1024 or !mlxRegular(@intCast(m), @intCast(n), @intCast(k))) return false;
         return switch (v) {
             .wqb2 => n == 16384 and k == 1280,
-            .staged => true,
+            .staged, .ultra => true,
             else => false,
         };
     }

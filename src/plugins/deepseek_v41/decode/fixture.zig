@@ -70,8 +70,9 @@ pub const Opts = struct {
     moe_csort: bool = false,
     hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
-    /// `Dsv41Model.dense_staged` (with `wq_b` on the staged plan); the kernels stage only under `ggemm.staged`.
-    dense_staged: bool = false,
+    /// `Dsv41Model.dense_route` (`.staged` also puts `wq_b` on the staged plan); the kernels stage or read from memory
+    /// only under `ggemm.staged` or `ggemm.memfed`.
+    dense_route: ?@import("../prompt/dense_tiles.zig").Variant = null,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
 };
@@ -83,8 +84,8 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
-    m.dense_staged = opts.dense_staged and device.naxAvailable();
-    if (m.dense_staged) m.dense_t.set(.wq_b, .staged);
+    m.dense_route = if (device.naxAvailable()) opts.dense_route else null;
+    if (m.dense_route == .staged) m.dense_t.set(.wq_b, .staged);
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -2542,22 +2543,38 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
-test "dsv41 dense staged keeps both ranks' prompt stream, mix and caches word for word; with the destination halves swapped it does not" {
+test "dsv41 dense staged and memfed keep both ranks' prompt stream, mix and caches word for word; with the destination halves swapped they do not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const dense = @import("../prompt/dense_tiles.zig");
     const woa = @import("../prompt/woa_piece.zig");
     const gpa = std.testing.allocator;
-    const arm = struct {
-        fn set(st: ?ggemm.Staged) void {
-            ggemm.staged = st;
+    const Arm = struct {
+        name: []const u8,
+        route: ?dense.Variant,
+        staged: ?ggemm.Staged = null,
+        memfed: bool = false,
+        planted: bool = false,
+
+        fn set(a: @This()) void {
+            ggemm.staged = a.staged;
+            ggemm.memfed = a.memfed;
+            ggemm.memfed_swapped = a.memfed and a.planted;
             ggemm.dropKernels();
             woa.dropKernel();
         }
     };
-    arm.set(null);
-    defer arm.set(null);
+    const plain: Arm = .{ .name = "plain", .route = null };
+    plain.set();
+    defer plain.set();
+    const arms = [_]Arm{
+        .{ .name = "staged single", .route = .staged, .staged = .single },
+        .{ .name = "staged double", .route = .staged, .staged = .double },
+        .{ .name = "memfed", .route = .ultra, .memfed = true },
+        .{ .name = "staged swapped", .route = .staged, .staged = .swapped, .planted = true },
+        .{ .name = "memfed swapped", .route = .ultra, .memfed = true, .planted = true },
+    };
     const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .dense_t = dense.pair };
-    // 8192 rows: every launch aligned to the staged tile; 4091: ragged launches keep MLX's loop.
+    // 8192 rows: every launch aligned to its tile; 4091: ragged launches keep MLX's loop.
     for ([_]usize{ 8192, 4091 }) |rows| {
         const in = blk: {
             const f = try Fixture.init(gpa, opts);
@@ -2566,23 +2583,23 @@ test "dsv41 dense staged keeps both ranks' prompt stream, mix and caches word fo
         };
         defer in.deinit();
         const scatters = splitScatters(opts, rows);
-        arm.set(null);
+        plain.set();
         var reference: [][]f32 = undefined;
         const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
         defer _ = mlx.mlx_array_free(want);
         defer freeF32s(gpa, reference);
-        var o = opts;
-        o.dense_staged = true;
-        for ([_]ggemm.Staged{ .single, .double, .swapped }) |st| {
-            arm.set(st);
+        for (arms) |arm| {
+            arm.set();
+            var o = opts;
+            o.dense_route = arm.route;
             var caches: [][]f32 = undefined;
             const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
             defer _ = mlx.mlx_array_free(got);
             defer freeF32s(gpa, caches);
             var label: [64]u8 = undefined;
-            const same = try sameStream(gpa, try std.fmt.bufPrint(&label, "dense staged {s}, {d} rows", .{ @tagName(st), rows }), want, got);
-            if (st == .swapped) {
-                // Planted: the aligned chunk's launches took the staged call.
+            const same = try sameStream(gpa, try std.fmt.bufPrint(&label, "dense {s}, {d} rows", .{ arm.name, rows }), want, got);
+            if (arm.planted) {
+                // Planted: the aligned chunk's launches took the arm's call.
                 if (rows == 8192) try std.testing.expect(!same);
                 continue;
             }

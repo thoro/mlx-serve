@@ -555,9 +555,10 @@ pub const Dsv41Model = struct {
     verify_hc_reported: bool = false,
     hc_t: hc_tiles.Plan = .off,
     dense_t: dense_tiles.Plan = dense_tiles.off,
-    /// `dsv41-dense-staged` (gate_gemm.zig `Staged`): wq_b, the wo_a pieces, wo_b, q_kv, the shared gate/up and the
-    /// combine on `dense_tiles.staged_tile`. The same words.
-    dense_staged: bool = false,
+    /// wo_b, q_kv and the shared gate/up on the in-tree loop at this plan's tile instead of MLX's matmul (null: MLX's):
+    /// `.staged` under `dsv41-dense-staged` (wq_b, the wo_a pieces and the combine on its tile too), `.ultra` under
+    /// `dsv41-dense-memfed`. The same words.
+    dense_route: ?dense_tiles.Variant = null,
     /// Threads per top-k threadgroup (`probeTopkThreads`); the picks are the same at any width.
     topk_tg: usize = 1024,
     /// Bytes per indexer score block (tests narrow it to drive several).
@@ -2533,10 +2534,15 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair_line = line;
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
-    if (line and mlx.streamIsGpu(s) and device.naxAvailable() and ggemm.stagedNow() != .off) {
-        m.dense_staged = true;
-        m.dense_t.set(.wq_b, .staged);
-        log.info("deepseek_v41: dsv41-dense-staged: the prompt's wq_b, wo_a pieces, wo_b, q_kv, shared gate/up and combine stage their weight tiles ({s})\n", .{@tagName(ggemm.stagedNow())});
+    if (line and mlx.streamIsGpu(s) and device.naxAvailable()) {
+        if (ggemm.memfedNow()) {
+            m.dense_route = .ultra;
+            log.info("deepseek_v41: dsv41-dense-memfed: the prompt's wo_b, q_kv and shared gate/up on the in-tree loop; every dense launch's full tiles on memory-fed matrix-unit calls\n", .{});
+        } else if (ggemm.stagedNow() != .off) {
+            m.dense_route = .staged;
+            m.dense_t.set(.wq_b, .staged);
+            log.info("deepseek_v41: dsv41-dense-staged: the prompt's wq_b, wo_a pieces, wo_b, q_kv, shared gate/up and combine stage their weight tiles ({s})\n", .{@tagName(ggemm.stagedNow())});
+        }
     }
     m.moe_csort = line and mlx.streamIsGpu(s);
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
@@ -5041,7 +5047,7 @@ fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
 const QkvLatent = struct { kv: A, qr: A };
 
 fn qkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !QkvLatent {
-    if (ly.q_kv) |*f| return latentOf(sc, m, ly, try f.applyPlanned(sc, x, stagedPlan(m)));
+    if (ly.q_kv) |*f| return latentOf(sc, m, ly, try f.applyPlanned(sc, x, routePlan(m)));
     const qa = try ly.wq_a.apply(sc, x);
     const kv = try ly.wkv.apply(sc, x);
     return .{ .kv = kv, .qr = try sc.rms(qa, ly.q_norm, m.cfg.rms_norm_eps) };
@@ -5244,19 +5250,19 @@ fn woaPieceWeight(m: *const Dsv41Model, ly: *const Layer, dense_woa: ?A, span: u
     return if (wpiece.serves(w, span, woaTile(m)) and dim(w, 0) == m.cfg.dsv4_o_groups) w else null;
 }
 
-/// The wo_a piece launch's tile: the staged one under `Dsv41Model.dense_staged`.
+/// The wo_a piece launch's tile: the staged one under `dsv41-dense-staged`.
 fn woaTile(m: *const Dsv41Model) wpiece.Tile {
-    return if (m.dense_staged) dense_tiles.staged_tile else wpiece.tile;
+    return if (m.dense_route == .staged) dense_tiles.staged_tile else wpiece.tile;
 }
 
-/// A prompt projection's plan under `Dsv41Model.dense_staged` (null: MLX's matmul).
-fn stagedPlan(m: *const Dsv41Model) ?dense_tiles.Variant {
-    return if (m.dense_staged) .staged else null;
+/// A prompt projection's plan (`Dsv41Model.dense_route`; null: MLX's matmul).
+fn routePlan(m: *const Dsv41Model) ?dense_tiles.Variant {
+    return m.dense_route;
 }
 
-/// The combine launch's tile (`ggemm.combineTile`, the staged one under `Dsv41Model.dense_staged`).
+/// The combine launch's tile (`ggemm.combineTile`, the staged one under `dsv41-dense-staged`).
 fn combineTileOf(m: *const Dsv41Model, rows: usize, n: usize) ggemm.Tile {
-    return if (m.dense_staged) dense_tiles.staged_tile else ggemm.combineTile(rows, n);
+    return if (m.dense_route == .staged) dense_tiles.staged_tile else ggemm.combineTile(rows, n);
 }
 
 /// The most spans one piece of a split layer's attention sum holds: `TpPlan.max_seq_sum_run` of each rank's half.
@@ -6402,7 +6408,7 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
 fn sharedWideAct(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?A {
     const gu = if (ly.shared_gu) |*g| g else return null;
     if (dim(x, 0) <= region_rows or !mlx.streamIsGpu(sc.s)) return null;
-    const y = try gu.applyPlanned(sc, x, stagedPlan(m));
+    const y = try gu.applyPlanned(sc, x, routePlan(m));
     const L = dim(y, 0);
     const n = dim(y, -1) / 2;
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
@@ -10195,7 +10201,7 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
         break :blk oa;
     } else try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
     const dense = wob_dense != null and ly.wo_b.denseAt(dim(rows, 0), m.act);
-    const sent = try sc.astype(if (dense) try denseMatmul(&sc, rows, wob_dense.?, stagedPlan(m)) else try ly.wo_b.applyPlanned(&sc, rows, stagedPlan(m)), m.act);
+    const sent = try sc.astype(if (dense) try denseMatmul(&sc, rows, wob_dense.?, routePlan(m)) else try ly.wo_b.applyPlanned(&sc, rows, routePlan(m)), m.act);
     try profLap(m, .wo_b, &.{sent});
     return sc.out(sent);
 }
@@ -17586,10 +17592,12 @@ fn stagedFits(t: ggemm.Tile, arm: ggemm.Staged) bool {
     return arm != .off and (t.bn / t.wn) % 32 == 0 and bufs * t.bn * (@as(usize, t.bk) + 8) * 2 <= 32768;
 }
 
-test "dsv41 dense staged: an aligned launch on a staged tile gives MLX's matmul words at the prompt's shapes, single and double buffered; with the destination halves swapped it does not" {
+test "dsv41 dense staged: an aligned launch on a staged tile or memory-fed gives MLX's matmul words at the prompt's shapes, single and double buffered; with the destination halves swapped it does not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     defer {
         ggemm.staged = null;
+        ggemm.memfed = false;
+        ggemm.memfed_swapped = false;
         ggemm.dropKernels();
     }
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
@@ -17614,6 +17622,21 @@ test "dsv41 dense staged: an aligned launch on a staged tile gives MLX's matmul 
                 }
             }
         }
+        // The memory-fed calls at the Ultra tile and wq_b's, then their planted control: every launch has full
+        // simdgroup tiles, which take the call, so every launch moves its words.
+        ggemm.staged = .off;
+        ggemm.memfed = true;
+        for ([_]bool{ false, true }) |planted| {
+            ggemm.memfed_swapped = planted;
+            ggemm.dropKernels();
+            for ([_]dense_tiles.Variant{ .ultra, .wqb2 }) |v| {
+                const t = v.tile().?;
+                const got = try sc.keep(try ggemm.launch(sc.s, x, w, .bfloat16, t, s));
+                if (!planted) try expectBf16Words(want, got) else try testing.expect(!try @import("decode/fixture.zig").sameWords(want, got));
+            }
+        }
+        ggemm.memfed = false;
+        ggemm.memfed_swapped = false;
     }
 }
 
@@ -17654,20 +17677,27 @@ fn stagedTime(gpa: std.mem.Allocator, x: A, w: A, n: usize, mnk: [3]u32, t: ?gge
     return ms;
 }
 
-test "dsv41 dense staged ubench: a rank's prompt GEMMs a 16384-row half, MLX's matmul against the in-tree loop and the staged tiles (DSV41_DEC_UBENCH)" {
+test "dsv41 dense staged ubench: a rank's prompt GEMMs a 16384-row half, MLX's matmul against the in-tree loop, memory-fed calls and staged tiles (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     defer {
         ggemm.staged = null;
+        ggemm.memfed = false;
         ggemm.dropKernels();
     }
-    // Arms: MLX's matmul, the in-tree loop at MLX's Ultra tile (staged off), each staged tile single and double.
-    const Arm = struct { st: ggemm.Staged, t: ?ggemm.Tile };
-    var arms: std.ArrayList(Arm) = .empty;
-    defer arms.deinit(gpa);
-    try arms.append(gpa, .{ .st = .off, .t = null });
-    try arms.append(gpa, .{ .st = .off, .t = woa_mlx_tile });
-    for ([_]ggemm.Staged{ .single, .double }) |st| for (staged_sweep) |t| if (stagedFits(t, st)) try arms.append(gpa, .{ .st = st, .t = t });
+    // Arms: MLX's matmul; the in-tree loop at MLX's Ultra tile and at wq_b's; memory-fed calls at the Ultra tile and
+    // 128 x 128; the staged tiles single and double that measured best standalone (job 20261210-194854-xmo-script).
+    const Arm = struct { st: ggemm.Staged, memfed: bool = false, t: ?ggemm.Tile };
+    const ultra = dense_tiles.Variant.ultra.tile().?;
+    const arms = [_]Arm{
+        .{ .st = .off, .t = null },
+        .{ .st = .off, .t = ultra },
+        .{ .st = .off, .t = dense_tiles.Variant.wqb2.tile().? },
+        .{ .st = .off, .memfed = true, .t = ultra },
+        .{ .st = .off, .memfed = true, .t = .{ .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4, .swz = 2 } },
+        .{ .st = .single, .t = dense_tiles.staged_tile },
+        .{ .st = .double, .t = .{ .bm = 128, .bn = 64, .bk = 64, .wm = 4, .wn = 2, .swz = 2 } },
+    };
     const reps = 9;
     var top = Scope.init(gpa, mlx.gpuStream());
     defer top.deinit();
@@ -17677,40 +17707,38 @@ test "dsv41 dense staged ubench: a rank's prompt GEMMs a 16384-row half, MLX's m
         const w = try top.keep(try stagedRandom(200 + si, @intCast(n), @intCast(k)));
         const want = try top.matmul(try top.slice(x, 0, 0, m), try top.t2(w));
         try evalAll(&.{ x, w, want });
-        const ms = try gpa.alloc(f64, arms.items.len * reps);
-        defer gpa.free(ms);
-        const same = try gpa.alloc(bool, arms.items.len);
-        defer gpa.free(same);
-        // Each arm warms twice (its kernel built, its words checked), then the reps turn the order, grouped by build.
-        for (arms.items, same) |a, *sm| {
+        var ms: [arms.len * reps]f64 = undefined;
+        var same: [arms.len]bool = undefined;
+        // Each arm warms twice (its kernel built, its words checked), then the reps turn the order.
+        for (arms, &same) |a, *sm| {
             ggemm.staged = a.st;
+            ggemm.memfed = a.memfed;
             ggemm.dropKernels();
             sm.* = true;
             for (0..2) |_| _ = try stagedTime(gpa, x, w, shape.n, shape.mnk, a.t, if (a.t != null) want else null, if (a.t != null) sm else null);
         }
-        for (0..reps) |rep| for (0..arms.items.len) |j| {
-            const i = (j + rep) % arms.items.len;
-            const a = arms.items[i];
-            if (ggemm.stagedNow() != a.st) {
+        for (0..reps) |rep| for (0..arms.len) |j| {
+            const i = (j + rep) % arms.len;
+            const a = arms[i];
+            if (ggemm.stagedNow() != a.st or ggemm.memfed != a.memfed) {
                 ggemm.staged = a.st;
+                ggemm.memfed = a.memfed;
                 ggemm.dropKernels();
             }
             ms[i * reps + rep] = try stagedTime(gpa, x, w, shape.n, shape.mnk, a.t, null, null);
         };
         const flop = 2 * @as(f64, @floatFromInt(shape.n)) * @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(n)) * @as(f64, @floatFromInt(k));
         std.debug.print("[dense-staged] {s}: {d} x ({d} x {d} x {d}), {d:.1} GFLOP, median of {d} ms (min-max)\n", .{ shape.name, shape.n, m, n, k, flop / 1e9, reps });
-        for (arms.items, same, 0..) |a, sm, i| {
+        for (arms, same, 0..) |a, sm, i| {
             const v = ms[i * reps ..][0..reps];
             std.mem.sort(f64, v, {}, std.sort.asc(f64));
             var lbuf: [96]u8 = undefined;
-            const label = if (a.t) |t| try std.fmt.bufPrint(&lbuf, "{s} tile {d}x{d}x{d} wm{d} wn{d}", .{ if (a.st == .off) "in-tree loop" else @tagName(a.st), t.bm, t.bn, t.bk, t.wm, t.wn }) else "MLX matmul";
+            const kind = if (a.memfed) "memfed" else if (a.st == .off) "in-tree loop" else @tagName(a.st);
+            const label = if (a.t) |t| try std.fmt.bufPrint(&lbuf, "{s} tile {d}x{d}x{d} wm{d} wn{d} swz{d}", .{ kind, t.bm, t.bn, t.bk, t.wm, t.wn, t.swz }) else "MLX matmul";
             std.debug.print("[dense-staged]   {s}: {d:.3} ({d:.3}-{d:.3}), {d:.1} TFLOP/s{s}\n", .{ label, v[reps / 2], v[0], v[reps - 1], flop / v[reps / 2] / 1e9, if (sm) "" else ", WORDS DIFFER" });
         }
     }
 }
-
-/// MLX's own tile on the Ultra for the pieces' GEMMs (`woa_piece.tile`), the in-tree loop's arm.
-const woa_mlx_tile = wpiece.tile;
 
 test "dsv41 dense keep: the bill is the encoder layers' dense weights, and nothing without an encoder split" {
     const fixture = @import("decode/fixture.zig");
