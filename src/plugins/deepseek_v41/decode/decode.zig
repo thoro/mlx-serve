@@ -220,5 +220,6 @@ test {
     _ = @import("exact_test.zig");
     _ = @import("wide_verify_test.zig");
     _ = @import("rows_twin.zig");
+    _ = @import("gap_spin.zig");
     inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down }) |k| _ = k;
 }

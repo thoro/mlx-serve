@@ -86,6 +86,7 @@ const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 /// A batched stretch's projections past 16 rows in one launch each (`Dsv41Model.rows_twin`).
 const rtwin = @import("decode/rows_twin.zig");
+const gspin = @import("decode/gap_spin.zig");
 /// the attn_core.zig: the wide gather's pv at 64 output columns a threadgroup (its text derived at
 /// load) and its tensor-op launches three-dimensional, the same words.
 const acore = @import("prompt/attn_core.zig");
@@ -720,6 +721,9 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode`: a wide decode call's HC mix launches take `hcMixDecodeGeo`'s rows and mixes a
     /// threadgroup. The kernel's free axes: a mix's sums follow the threadgroup's lanes, which stay.
     hc_mix_decode: bool = false,
+    /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
+    /// `gapStop`). Each rank reads its own.
+    gap_spin: ?gspin.Spin = null,
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
@@ -859,6 +863,7 @@ pub const Dsv41Model = struct {
         gtwin.deinit();
         self.freeQuant();
         if (self.rows_twin) |*t| t.k.deinit();
+        if (self.gap_spin) |*g| g.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
     }
@@ -2490,6 +2495,14 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.hc_mix_decode = env.on(.DSV41_HC_MIX_DECODE) and mlx.streamIsGpu(s);
     if (m.hc_mix_decode) log.info("deepseek_v41: dsv41-hc-mix-decode: decode calls of 17 to 64 rows launch the HC mix with the rows and mixes a threadgroup measured fastest at their width\n", .{});
     m.solo_wo_b = env.on(.DSV41_SOLO_WO_B) and mlx.streamIsGpu(s);
+    const gap_us = env.int(.DSV41_GAP_SPIN, usize, 0);
+    if (gap_us > 0 and mlx.streamIsGpu(s)) {
+        m.gap_spin = gspin.Spin.init(gap_us) catch |e| blk: {
+            log.warn("deepseek_v41: dsv41-gap-spin off: {s}\n", .{@errorName(e)});
+            break :blk null;
+        };
+        if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
+    }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
@@ -6816,6 +6829,16 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
 
+/// `Dsv41Model.gap_spin`: the host has read a lone round's GPU work back and the GPU is idle until its next commit.
+fn gapStart(m: *Dsv41Model) void {
+    if (m.gap_spin) |*g| g.start();
+}
+
+/// The next work is committed.
+fn gapStop(m: *Dsv41Model) void {
+    if (m.gap_spin) |*g| g.stop();
+}
+
 /// The fewest rows MLX runs an mxfp8 linear's call on `fp_qmv_nax` (16-row tiles), the kernel the rows twin copies.
 const solo_wo_b_from = 6;
 
@@ -8572,6 +8595,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
+                gapStop(m);
             }
         }
     }
@@ -8956,6 +8980,8 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
     // A chunk with no image position reads no rows (`chunkImageRows`): rank 0 sends rows for every one that has one.
     const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (vision) .{ .rows = images orelse none, .offset = 0 } else null);
     _ = mlx.mlx_array_free(out);
+    // A lone verify's worker waits for rank 0's next draft.
+    if (verify and ids.len <= dkern.max_rows) gapStart(m);
     if (snap) {
         st.snap_at = st.n;
         try snapshotIfDue(m);
@@ -12294,8 +12320,10 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
     try asyncEvalAll(&ev);
+    gapStop(m);
     m.solo.lateFree();
     try evalAll(&ev);
+    gapStart(m);
     engramAheadDrafted(m, st, t1, ev[0], 0);
     const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
     m.solo.keepLate(m.gpa, &sc);
@@ -12431,9 +12459,11 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try asyncEvalAll(&ev);
+    gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     try evalAll(&ev);
+    if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
     if (lone) m.solo.keepLate(m.gpa, &sc);
@@ -12470,9 +12500,11 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
     try asyncEvalAll(&.{g.ids});
+    gapStop(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
     try evalAll(&.{g.ids});
+    if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
     if (lone) m.solo.keepLate(m.gpa, &sc);
 }
@@ -12813,6 +12845,8 @@ fn rollbackVerify(m: *Dsv41Model, st: *State, keep_n: usize) !void {
 pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *DsparkPending, accepted: usize, next_token: u32) !DsparkRound {
     const keep_n = accepted + 1;
     const t0 = monoUs();
+    // The engine has read the verify back: the GPU idles until the next draft is committed.
+    gapStart(m);
     try finishVerify(m, gpa, st, keep_n);
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
