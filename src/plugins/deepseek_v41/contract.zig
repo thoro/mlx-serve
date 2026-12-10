@@ -1429,6 +1429,7 @@ const HcMixNorm = struct {
         m.hc_tg = k.p.tg;
         m.hc_t = .off;
         m.hc_mix_decode = false;
+        m.hc_mix_pad = false;
         m.hc_mix_kernel = try v41.buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         m.hc_norm_kernel = try v41.buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
