@@ -21508,10 +21508,19 @@ test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 
             for (&ones, 0..) |*o, r| o.* = try pr.l.apply(&sc, try sc.slice(x, 0, r, r + 1));
             const same = try fixture.sameWords(call, try sc.concat(ones[0..rows], 0));
             const twin = if (try oneRowWords(&sc, m, pr.l, xr)) |y| (if (try fixture.sameWords(y, call)) "=" else "x") else "-";
-            try w.print(" {d}:{s}{s}", .{ rows, if (same) "same" else "DIFF", twin });
+            // Four states of `rows` rows each in one call `[4, rows, in]`: each state's slice against its own call.
+            const xs = try sc.keep(try fx.normal(&.{ 4, ci(rows), ci(k) }, m.act, 0, 1));
+            const joint = try pr.l.apply(&sc, xs);
+            var batched = true;
+            for (0..4) |b| {
+                const xb = try sc.reshape(try sc.slice(xs, 0, b, b + 1), &.{ ci(rows), ci(k) });
+                const yb = try sc.reshape(try sc.slice(joint, 0, b, b + 1), &.{ ci(rows), -1 });
+                batched = batched and try fixture.sameWords(yb, try pr.l.apply(&sc, xb));
+            }
+            try w.print(" {d}:{s}{s}{s}", .{ rows, if (same) "same" else "DIFF", twin, if (batched) "b" else "B" });
             if (rows == 1) try testing.expect(same);
         }
-        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
+        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call; b/B: a [4, rows, in] call gives each state its own call's words / not)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
     }
 }
 
