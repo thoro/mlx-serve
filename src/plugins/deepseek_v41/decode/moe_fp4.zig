@@ -77,6 +77,10 @@ pub const Tune = struct {
     /// The simdgroups take the items off a counter in the plan instead of in turn, so `groups` can be as few as the
     /// GPU runs at once.
     steal: bool = false,
+    /// The shared expert's gate/up pass reads a row's x once for its `cs` columns, its codes as uint4.
+    sx: bool = false,
+    /// The shared expert's down pass sums twice `dc` columns a lane.
+    sdw: bool = false,
 };
 pub const twin_tune: Tune = .{ .cs = 2, .split = true, .groups = 4096 };
 
@@ -101,6 +105,9 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "gate2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2 } },
     .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
     .{ .name = "gate8", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8 } },
+    .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true } },
+    .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
+    .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true, .sdw = true } },
     .{ .name = "steal-g320", .t = .{ .cs = 2, .split = true, .groups = 320, .steal = true } },
     .{ .name = "steal-g640", .t = .{ .cs = 2, .split = true, .groups = 640, .steal = true } },
     .{ .name = "steal-g1280", .t = .{ .cs = 2, .split = true, .groups = 1280, .steal = true } },
@@ -382,7 +389,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "STEAL", @intFromBool(t.steal) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "STEAL", @intFromBool(t.steal) }, .{ "SX", @intFromBool(t.sx) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -390,7 +397,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "WIDE", downWide(d.n / (d.nc * dc), t) }, .{ "STEAL", @intFromBool(t.steal) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "WIDE", downWide(d.n / (d.nc * dc), t) }, .{ "STEAL", @intFromBool(t.steal) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -918,6 +925,7 @@ const TwinUpK = struct {
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
         g.int("STEAL", 0);
+        g.int("SX", 0);
         g.dtype("T", adt);
         return g;
     }
@@ -969,6 +977,7 @@ const TwinDownK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("WIDE", downWide(s.n / (nc * dc), t));
         g.int("STEAL", 0);
+        g.int("SWIDE", 0);
         g.dtype("T", adt);
         return g;
     }

@@ -26,11 +26,18 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
   const uint d0 = (item % CB) * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {
+    // SWIDE: the shared pass's lanes take 2 DC columns each, the first half of its items two column blocks.
+    if (SWIDE != 0 && item % CB >= CB / 2) continue;
+    const uint ds = 2 * (item % CB) * uint(NC * DC);
     const uint r1 = SPLIT ? min(R, (u + 1) * RG) : R;
     for (uint r0 = u * RG; r0 < r1; r0 += RG) {
       const uint m = min(r1 - r0, uint(RG));
       for (uint i = 0; i < uint(RG); ++i) xr[i] = (r0 + min(i, m - 1)) * (TOPK + 1) + TOPK;
-      dec_twin_down_m<RG, DC, K, N, NC, T>(true, sw, sscales, 0, d0, x, xr, parts, lane, m);
+      if (SWIDE != 0) {
+        dec_twin_down_m<RG, 2 * DC, K, N, NC, T>(true, sw, sscales, 0, ds, x, xr, parts, lane, m);
+      } else {
+        dec_twin_down_m<RG, DC, K, N, NC, T>(true, sw, sscales, 0, d0, x, xr, parts, lane, m);
+      }
     }
     continue;
   }
