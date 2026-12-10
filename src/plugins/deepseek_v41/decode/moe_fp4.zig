@@ -81,15 +81,17 @@ pub const Tune = struct {
     plan: u8 = 0,
     /// Experts a simdgroup of the router's gate takes (`gateRows`), one sum a lane each.
     gate: u8 = 1,
-    /// The gate loads bf16 x and gate rows eight values a load.
-    gate_words: bool = false,
+    /// The gate loads bf16 x and gate rows eight values a load (0: one by one); 2: its experts' sums take their
+    /// products in turn.
+    gate_words: u8 = 0,
     /// From this many rows (0: never) the passes are dealt over `hi_groups` threadgroups and a down lane sums `hi_dc`
     /// columns: more rows leave more slots a pass, and those passes are bound by their x loads.
     hi_from: u8 = 0,
     hi_groups: u16 = 8192,
     hi_dc: u8 = 4,
-    /// The shared expert's gate/up pass reads a row's x once for its `cs` columns, its codes as uint4.
-    sx: bool = false,
+    /// The shared expert's gate/up pass reads a row's x once for its `cs` columns, its codes as uint4 (0: off); 2: its
+    /// sums take their products in turn.
+    sx: u8 = 0,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -127,18 +129,22 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "gate2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2 } },
     .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
     .{ .name = "gate8", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8 } },
-    .{ .name = "gate1w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = true } },
-    .{ .name = "gate2w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true } },
-    .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true } },
-    .{ .name = "gate8w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = true } },
-    .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true } },
+    .{ .name = "gate1w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = 1 } },
+    .{ .name = "gate2w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = 1 } },
+    .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = 1 } },
+    .{ .name = "gate8w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = 1 } },
+    .{ .name = "gate2i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = 2 } },
+    .{ .name = "gate4i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = 2 } },
+    .{ .name = "gate8i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = 2 } },
+    .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1 } },
+    .{ .name = "sxi", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 2 } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
-    .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true, .sdw = true } },
+    .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1, .sdw = true } },
     .{ .name = "rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 52 } },
     .{ .name = "rows40", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 40 } },
-    .{ .name = "sx-rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true, .hi_from = 52 } },
+    .{ .name = "sx-rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1, .hi_from = 52 } },
     .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52 } },
-    .{ .name = "m2-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52, .sx = true } },
+    .{ .name = "m2-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52, .sx = 1 } },
 };
 
 /// `name`'s place in `deals`.
@@ -418,7 +424,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", @intFromBool(t.sx) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", t.sx }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -954,7 +960,7 @@ const TwinUpK = struct {
         g.int("RG", t.rg);
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("SX", @intFromBool(t.sx));
+        g.int("SX", t.sx);
         g.int("SHARED", 1);
         g.dtype("T", adt);
         return g;
@@ -1532,7 +1538,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "plan2", "plan3", "plan4", "gate4", "gate1w", "gate2w", "gate4w", "gate8w", "rows52", "sx", "m2", "m2-sx" };
+const ffn_deals = [_][]const u8{ "default", "plan2", "plan3", "plan4", "gate4", "gate1w", "gate4w", "gate8w", "gate2i", "gate4i", "gate8i", "m2-sx" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1644,11 +1650,11 @@ test "dsv41 dec moe_fp4 twin: the router gate gives a row the same logits at 1, 
         defer sc.deinit();
         const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(dim) }, .bfloat16, 0, 1));
         m.twin_tune.gate = 1;
-        m.twin_tune.gate_words = false;
+        m.twin_tune.gate_words = 0;
         const want = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
         defer gpa.free(want);
         try testing.expectEqual(rows * E, want.len);
-        for ([_]bool{ false, true }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| {
+        for ([_]u8{ 0, 1, 2 }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| {
             m.twin_tune.gate = ec;
             m.twin_tune.gate_words = words;
             const got = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
@@ -2108,7 +2114,7 @@ const RowsCtx = struct {
             @constCast(c.m).twin_tune.gate = c.tune.gate;
             @constCast(c.m).twin_tune.gate_words = c.tune.gate_words;
             defer @constCast(c.m).twin_tune.gate = 1;
-            defer @constCast(c.m).twin_tune.gate_words = false;
+            defer @constCast(c.m).twin_tune.gate_words = 0;
             const r = try dsv41.routeFrom(sc, c.m, c.ly, try dsv41.gateRows(sc, c.m, c.ly, h), none);
             idx = r.idx;
             wts = r.wts;
@@ -2306,7 +2312,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         // The twin's other deals, one line each, against the same dependency op.
         for (bench_tunes[1..]) |bt| {
             // The gate is not in this chain; the older deals are measured (TW2B).
-            if (bt.t.gate != 1 or bt.t.gate_words or benchSkips(bt.name)) continue;
+            if (bt.t.gate != 1 or bt.t.gate_words != 0 or benchSkips(bt.name)) continue;
             var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = bt.t, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
             defer c.free();
             const t_us = dealUs(&c, dep_us) catch |e| {

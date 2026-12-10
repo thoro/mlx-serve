@@ -115,8 +115,9 @@ inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* 
 }
 
 // `dec_twin_up_shared` with the M rows' x read once for the CS columns and a unit's codes loaded as two uint4
-// (acc[m][2j] the gate, acc[m][2j + 1] the up of column n0 + j): `dec_up_shared`'s products in its order.
-template <int M, int CS, int K, int N, int TOPK, typename T>
+// (acc[m][2j] the gate, acc[m][2j + 1] the up of column n0 + j): `dec_up_shared`'s products in its order. IL: the
+// sums take their products in turn (a product of every sum, then the next), each sum in its own order.
+template <int M, int CS, int IL, int K, int N, int TOPK, typename T>
 inline void dec_twin_up_shared_x(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane) {
   constexpr uint KWS = K / 4, KGS = K / 32, UPL = K / 1024;
   float acc[M][2 * CS];
@@ -157,19 +158,39 @@ inline void dec_twin_up_shared_x(const device uint32_t* sw, const device uint8_t
         xf[m][6] = dec_up_bf(xq.w, 0);
         xf[m][7] = dec_up_bf(xq.w, 1);
       }
+      if (IL != 0) {
+        float4 a[2 * CS], b[2 * CS];
 #pragma unroll
-      for (int r = 0; r < 2 * CS; ++r) {
-        const float4 a = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2)]);
-        const float4 b = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2) + 1]);
+        for (int r = 0; r < 2 * CS; ++r) {
+          a[r] = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2)]);
+          b[r] = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2) + 1]);
+        }
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-          float dd = d[m][r];
+        for (int i = 0; i < 4; ++i) {
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            dd = fma(xf[m][i], a[i], dd);
-            dd = fma(xf[m][4 + i], b[i], dd);
+          for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int r = 0; r < 2 * CS; ++r) d[m][r] = fma(xf[m][i], a[r][i], d[m][r]);
+#pragma unroll
+          for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int r = 0; r < 2 * CS; ++r) d[m][r] = fma(xf[m][4 + i], b[r][i], d[m][r]);
+        }
+      } else {
+#pragma unroll
+        for (int r = 0; r < 2 * CS; ++r) {
+          const float4 a = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2)]);
+          const float4 b = dec_up_e4m3x4(q[r][c / 2][2 * (c % 2) + 1]);
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            float dd = d[m][r];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              dd = fma(xf[m][i], a[i], dd);
+              dd = fma(xf[m][4 + i], b[i], dd);
+            }
+            d[m][r] = dd;
           }
-          d[m][r] = dd;
         }
       }
     }
@@ -190,12 +211,12 @@ inline void dec_twin_up_shared_x(const device uint32_t* sw, const device uint8_t
   }
 }
 
-template <int M, int CS, int K, int N, int TOPK, typename T>
+template <int M, int CS, int IL, int K, int N, int TOPK, typename T>
 inline void dec_twin_up_shared_x_m(const device uint32_t* sw, const device uint8_t* ss, uint n0, const device T* x, uint r0, float lim, device T* out, uint lane, uint m) {
   if (m == uint(M)) {
-    dec_twin_up_shared_x<M, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane);
+    dec_twin_up_shared_x<M, CS, IL, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane);
   } else if constexpr (M > 1) {
-    dec_twin_up_shared_x_m<M - 1, CS, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane, m);
+    dec_twin_up_shared_x_m<M - 1, CS, IL, K, N, TOPK, T>(sw, ss, n0, x, r0, lim, out, lane, m);
   }
 }
 

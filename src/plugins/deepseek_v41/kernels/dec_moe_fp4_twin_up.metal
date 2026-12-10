@@ -15,10 +15,10 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * RG) : R;
-    // SX: the shared pass reads a row's x once for its CS columns.
+    // SX: the shared pass reads a row's x once for its CS columns; 2: its sums take their products in turn.
     for (uint r0 = u * RG; r0 < r1; r0 += RG) {
       if (SX != 0) {
-        dec_twin_up_shared_x_m<RG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(RG)));
+        dec_twin_up_shared_x_m<RG, CS, SX == 2, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(RG)));
       } else {
         dec_twin_up_shared_m<RG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(RG)));
       }
