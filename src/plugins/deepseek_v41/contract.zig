@@ -1493,6 +1493,7 @@ const HcMixPart = struct {
         g.int("MS", p.ms);
         g.int("RT", p.rt);
         g.int("RU", p.ru);
+        g.int("RS", 0);
         if (p.norm) {
             g.int("WG", threads);
             g.int("D", s.n);

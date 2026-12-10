@@ -14,8 +14,8 @@ pub const part_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_part.m
 pub const sum_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_sum.metal");
 
 /// A launch's shape: `ms` mixes a simdgroup (24 / ms simdgroups a threadgroup), `rt` rows a threadgroup, `ru` rows a
-/// step (a divisor of `rt`).
-pub const Geo = struct { ms: usize = 3, rt: usize = 64, ru: usize = 1 };
+/// step (a divisor of `rt`), `rs`: at 4 mixes a simdgroup their simd sums as one reduce-scatter in `simd_sum`'s tree.
+pub const Geo = struct { ms: usize = 3, rt: usize = 64, ru: usize = 1, rs: bool = false };
 
 /// Columns a stock thread adds (N = TG x NI): the release stream, 4 x 5120 at 1024 threads.
 pub const ni: usize = 20;
