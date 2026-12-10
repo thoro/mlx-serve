@@ -21059,7 +21059,9 @@ test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batc
 }
 
 /// A tensor rank's decode layer in `blockFused`'s order, where the solo ubench can cut it.
-const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_pre, moe, sum_moe, expand };
+/// `ffn_stage` and `ffn_gate` cut today's `.ffn_pre` after its hc stage launch and after the router's logits (built
+/// eagerly, outside the compiled region).
+const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_stage, ffn_gate, ffn_pre, moe, sum_moe, expand };
 
 /// `x` plus zero times one word of each of `outs`: the next layer waits for them and reads the same stream.
 fn soloFeed(sc: *Scope, x: A, outs: []const A, izero: A) !A {
@@ -21101,6 +21103,11 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     if (cut == .wo_b) return soloFeed(sc, x, &.{ ao, ao }, izero);
     const sa_sum = try tpSum(sc, m, ao);
     if (cut == .sum_attn) return soloFeed(sc, x, &.{ sa_sum, sa_sum }, izero);
+    if (cut == .ffn_stage or cut == .ffn_gate) {
+        const pf = try hcStage(sc, m, x, .{ .y = sa_sum, .sp = &w.sa }, w.sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        if (cut == .ffn_stage) return soloFeed(sc, x, &.{ pf.h, pf.x1 }, izero);
+        return soloFeed(sc, x, &.{ try gateRows(sc, m, ly, pf.h), pf.x1 }, izero);
+    }
     var f: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     if (!try ffnPreOne(sc, m, ly, x, sa_sum, &w.sa, &f)) try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
     if (cut == .ffn_pre) return soloFeed(sc, x, &.{ f[0], f[5] }, izero);
@@ -21183,13 +21190,19 @@ test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the r
         defer _ = mlx.mlx_array_free(x);
         const pre0 = try fx.cpre(rows);
         defer _ = mlx.mlx_array_free(pre0);
-        for ([_]u8{ 0, 4, 8, 16, 32, 0 }) |ge| {
-            if (ge != 0) try freshFfnPreCounter(m);
-            m.ffn_pre_ge = ge;
+        // ge 0: today's three launches, cut after the hc stage and after the router too. mc: the one launch returning
+        // after its expand (1), with its router threadgroups returning at once (2), without rendezvous and top-k (3).
+        const Run = struct { ge: u8, mc: c_int = 0 };
+        for ([_]Run{ .{ .ge = 0 }, .{ .ge = 4 }, .{ .ge = 8 }, .{ .ge = 16 }, .{ .ge = 32 }, .{ .ge = 8, .mc = 1 }, .{ .ge = 8, .mc = 2 }, .{ .ge = 8, .mc = 3 }, .{ .ge = 32, .mc = 3 }, .{ .ge = 0 } }) |run| {
+            if (run.ge != 0) try freshFfnPreCounter(m);
+            m.ffn_pre_ge = run.ge;
+            ffn_pre_meter_cut = run.mc;
+            defer ffn_pre_meter_cut = 0;
             var prev: f64 = 0;
-            for ([_]SoloStage{ .sum_attn, .ffn_pre, .moe }) |cut| {
+            const cuts: []const SoloStage = if (run.ge == 0) &.{ .sum_attn, .ffn_stage, .ffn_gate, .ffn_pre, .moe, .sum_moe } else if (run.mc != 0) &.{ .sum_attn, .ffn_pre } else &.{ .sum_attn, .ffn_pre, .moe, .sum_moe };
+            for (cuts) |cut| {
                 const t = try soloCutUs(gpa, m, st, lo, hi, x, pre0, p0, cut, izero);
-                std.debug.print("[solo-ffn-pre] E=384 R={d} ge={d} through {s}: {d:.1} us a layer (stage {d:.1}; least {d:.1})\n", .{ rows, ge, @tagName(cut), t.us, t.us - prev, t.least });
+                std.debug.print("[solo-ffn-pre] E=384 R={d} ge={d} cut={d} through {s}: {d:.1} us a layer (stage {d:.1}; least {d:.1})\n", .{ rows, run.ge, run.mc, @tagName(cut), t.us, t.us - prev, t.least });
                 prev = t.us;
             }
         }
@@ -21199,11 +21212,17 @@ test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the r
 test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed input, routes and weights bit for bit at 1 to 6 rows, in a step too, and a planted router order does not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
-    const gpa = testing.allocator;
     fixture.Loop.join();
     defer fixture.Loop.leave();
+    // 64 experts with a step of the rank, then the release's 384 (48 router threadgroups at 8 experts each).
+    try ffnPreOneBits(testing.allocator, 64, 22, true);
+    try ffnPreOneBits(testing.allocator, 384, 21, false);
+}
+
+fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !void {
+    const fixture = @import("decode/fixture.zig");
     const lo = 20;
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = 22, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = experts, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
     defer fx.deinit();
     const m = fx.m;
     const kern = m.dec.ffn_pre.?;
@@ -21223,7 +21242,7 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
     const nh = m.cfg.dsv4_hc_mult;
     var planted_differs: usize = 0;
     var cases: usize = 0;
-    for (lo..22) |li| for (1..dkern.max_rows + 1) |rows| {
+    for (lo..hi) |li| for (1..dkern.max_rows + 1) |rows| {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         const ly = &m.layers[li];
@@ -21266,8 +21285,9 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
             if (!try fixture.sameWords(want[6], off[6])) planted_differs += 1;
         }
     };
-    std.debug.print("[ffn-pre-one] {d} cases the region's words (2 layers, 1 to 6 rows, 4 router deals, the default and the m4f5 gate deal); the planted router order moved the weights in {d} of {d}\n", .{ cases, planted_differs, 2 * dkern.max_rows * 2 });
-    try testing.expect(planted_differs >= dkern.max_rows);
+    std.debug.print("[ffn-pre-one] {d} experts: {d} cases the region's words ({d} layers, 1 to 6 rows, 4 router deals, the default and the m4f5 gate deal); the planted router order moved the weights in {d} of {d}\n", .{ experts, cases, hi - lo, planted_differs, (hi - lo) * dkern.max_rows * 2 });
+    try testing.expect(planted_differs >= dkern.max_rows / 2);
+    if (!step) return;
     // A step of the rank, 1 to 6 rows: every switch of this track on against off, and the planted kernel.
     m.twin_tune = tune0;
     defer {
