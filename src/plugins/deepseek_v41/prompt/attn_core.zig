@@ -36,6 +36,10 @@ pub fn launch(grid: [2]c_int, three_d: bool) Launch {
     if (!three_d) return .{ .grid = .{ grid[0], grid[1], 1 }, .tg = .{ 128, 1, 1 } };
     return .{ .grid = .{ @divExact(grid[0], 4), grid[1], 4 }, .tg = .{ 32, 1, 4 } };
 }
+/// The 3D launch at `sgs` simdgroups a threadgroup: (32, 1, sgs) over `tgs` threadgroups a row.
+pub fn launchSgs(tgs: c_int, rows: c_int, sgs: c_int) Launch {
+    return .{ .grid = .{ 32 * tgs, rows, sgs }, .tg = .{ 32, 1, sgs } };
+}
 
 /// One statement `derivePv64` replaces and its DT-64 form.
 pub const Sub = struct { old: []const u8, new: []const u8 };
@@ -63,11 +67,13 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
     return rewrite(a, stock, &pv64_subs);
 }
 
-/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both`: which launches read a row's window keys where they lie. `plant`: a
-/// test's control, the direct read one key off.
+/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|all`: which launches read a row's window keys where they
+/// lie (`qk`, `pv`), and whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`). `plant`: a
+/// test's control, the direct read one key off and the 32-head call's two column halves swapped.
 pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
+    pv32: bool = false,
     plant: bool = false,
 
     pub fn parse(v: ?[]const u8) ?Win {
@@ -75,9 +81,35 @@ pub const Win = struct {
         if (std.mem.eql(u8, t, "qk")) return .{ .qk = true };
         if (std.mem.eql(u8, t, "pv")) return .{ .pv = true };
         if (std.mem.eql(u8, t, "both")) return .{ .qk = true, .pv = true };
+        if (std.mem.eql(u8, t, "pv32")) return .{ .pv32 = true };
+        if (std.mem.eql(u8, t, "pv32win")) return .{ .pv = true, .pv32 = true };
+        if (std.mem.eql(u8, t, "all")) return .{ .qk = true, .pv = true, .pv32 = true };
         return null;
     }
 };
+
+/// pv at 64 columns for a rank of 32 heads with all 32 in a simdgroup's call: the op 32 x 32 x 32 (launched with HS 32,
+/// NP 2), two simdgroups a threadgroup (`launchSgs` at 2), each 32 of the tile's 64 columns; a thread stages 32
+/// columns of one of the step's 32 keys. Each output word is the same contraction over the same keys in the same
+/// 32-key steps into one f32 accumulator; only the simdgroup that holds it changes. Applied to the DT-64 text.
+pub const pv32_heads = 32;
+pub const pv32_subs = [_]Sub{
+    .{ .old = "const int h0 = (NP > 1 ? int(sg) % (4 / NP) : int(sg)) * HS;\n", .new = "const int h0 = 0;\n" },
+    .{ .old = "const int n0 = NP > 1 ? int(sg) / (4 / NP) * (DT / NP) : 0;\n", .new = "const int n0 = int(sg) * (DT / NP);\n" },
+    .{
+        .old = "const int kk = int(lid >> 2);\nconst int part = int(lid & 3);\nuint4 reg[2];\n",
+        .new = "const int kk = int(lid >> 1);\nconst int part = int(lid & 1);\nuint4 reg[4];\n",
+    },
+    .{
+        .old = "  const device uint4* src = (const device uint4*)(vrow + dt * DT + part * 16);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 2; i++) reg[i] = live ? src[i] : uint4(0);\n",
+        .new = "  const device uint4* src = (const device uint4*)(vrow + dt * DT + part * 32);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 4; i++) reg[i] = live ? src[i] : uint4(0);\n",
+    },
+    .{
+        .old = "  threadgroup uint4* dst = (threadgroup uint4*)(Vs[buf] + kk * DT + part * 16);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 2; i++) dst[i] = reg[i];\n",
+        .new = "  threadgroup uint4* dst = (threadgroup uint4*)(Vs[buf] + kk * DT + part * 32);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 4; i++) dst[i] = reg[i];\n",
+    },
+};
+pub const pv32_plant = [_]Sub{.{ .old = "const int n0 = int(sg) * (DT / NP);\n", .new = "const int n0 = (1 - int(sg)) * (DT / NP);\n" }};
 
 /// attn_qk_t's staged loop behind the direct read. A tile of 64 window keys that are all there (rows `wr` to `wr + 63`
 /// of `kw`) is the tensor op's right operand straight from `kw`: the same bf16 words in the same 64-deep steps on the
@@ -263,6 +295,21 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     defer a.free(same);
     try testing.expectEqualStrings(stock_pv, same);
     try testing.expectError(error.AttnCorePvStatement, rewrite(a, pv, &win_pv_subs));
+    // the 32-head call's text from the DT-64 one, with and without the window read; its twins derive
+    const stock64 = try derivePv64(a, stock_pv);
+    defer a.free(stock64);
+    for ([_][]const u8{ pv64, stock64 }) |t64| {
+        const t32 = try rewrite(a, t64, &pv32_subs);
+        defer a.free(t32);
+        const t32p = try rewrite(a, t32, &pv32_plant);
+        defer a.free(t32p);
+        const r32 = try twins.derive(a, t32, mpp_header, &.{}, &p_io);
+        defer a.free(r32);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t32, "    device OT* dst = o + (size_t(h / hg) * L + l) * size_t(hg * D) + size_t(h % hg) * D + d;\n"));
+    }
+    try testing.expectEqual([3]c_int{ 32, 1, 2 }, launchSgs(8, 256, 2).tg);
+    try testing.expectEqual([3]c_int{ 256, 256, 2 }, launchSgs(8, 256, 2).grid);
+    try testing.expectEqual(Win{ .qk = true, .pv = true, .pv32 = true }, Win.parse("all").?);
     try testing.expectEqual(Win{ .qk = true, .pv = true }, Win.parse("both").?);
     try testing.expectEqual(Win{}, Win.parse(null).?);
     try testing.expectEqual(@as(?Win, null), Win.parse("1"));
