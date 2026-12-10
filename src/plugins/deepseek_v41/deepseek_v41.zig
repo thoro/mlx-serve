@@ -736,6 +736,10 @@ pub const Dsv41Model = struct {
     /// `dsv41-attn-psg=<8|16>`: a lone call's attention partials deal P V over that many simdgroups a threadgroup
     /// (`dkern.attn.default_psg` scores and holds the dims today). The same words, so each rank reads its own.
     attn_psg: c_int = dkern.attn.default_psg,
+    /// `dsv41-ffn-pre-one[=<experts a threadgroup>]`: a tensor rank's FFN up to its routes (`.ffn_pre`) as one launch
+    /// for a lone call of up to `dkern.max_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank
+    /// reads its own.
+    ffn_pre_ge: u8 = 0,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -961,11 +965,15 @@ pub const Dec = struct {
     moe_down: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.moe_down.probe`'s output rows a threadgroup on this GPU.
     moe_down_rb: usize = 0,
+    /// `FFN_PRE_SOURCE` and its arrival counter (a word a row; it counts modulo a row's router threadgroups, so one
+    /// zeroed array serves every launch of one `Dsv41Model.ffn_pre_ge`).
+    ffn_pre: ?mlx.mlx_fast_metal_kernel = null,
+    ffn_pre_counter: A = none,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter() };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
@@ -984,10 +992,11 @@ pub const Dec = struct {
         if (d.moe_up) |k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down }) |k| if (k) |kern| {
+        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down, d.ffn_pre }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
+        if (d.ffn_pre_counter.ctx != null) _ = mlx.mlx_array_free(d.ffn_pre_counter);
         d.* = .{};
     }
 };
@@ -2040,13 +2049,13 @@ const hc_mix_cols = [_]usize{ 6, 4, 3, 2, 1 };
 /// mixes, while threadgroups 1..MIX each take one mix's dot; the FFN side rebuilds the stream from the
 /// block output in every threadgroup and threadgroup 0 stores it. The split (`HC_SPLIT_SOURCE`) is read
 /// only later, so the next matmul runs beside it.
-const HC_STAGE_HEAD = kernelSource("plugins/deepseek_v41/kernels/hc_stage_head.metal");
+pub const HC_STAGE_HEAD = kernelSource("plugins/deepseek_v41/kernels/hc_stage_head.metal");
 
 /// The stream is `x` itself.
 const HC_STAGE_LOAD_PLAIN = kernelSource("plugins/deepseek_v41/kernels/hc_stage_load_plain.metal");
 
 /// The stream is `hcExpand(x, y, previous split)`, rounded to T where the expand rounds it.
-const HC_STAGE_LOAD_EXPAND = kernelSource("plugins/deepseek_v41/kernels/hc_stage_load_expand.metal");
+pub const HC_STAGE_LOAD_EXPAND = kernelSource("plugins/deepseek_v41/kernels/hc_stage_load_expand.metal");
 
 const HC_STAGE_TAIL = kernelSource("plugins/deepseek_v41/kernels/hc_stage_tail.metal");
 
@@ -2058,6 +2067,16 @@ pub const HC_STAGE_X_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ HC_STAGE_
 pub const HC_STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "fn", "scale", "base", "eps" };
 pub const HC_STAGE_X_INS = [_][*:0]const u8{ "x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps" };
 pub const HC_STAGE_OUTS = [_][*:0]const u8{ "h_out", "z" };
+/// `dsv41-ffn-pre-one`: the FFN's hc stage (`HC_STAGE_X_SOURCE`'s head and expand), the router's logits (`GATE_SOURCE`'s
+/// lane sums) and the top-k (`ROUTE_SOURCE`'s statements) as one launch: `ffnPreOne`.
+pub const FFN_PRE_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal");
+pub const FFN_PRE_INS = HC_STAGE_X_INS ++ [_][*:0]const u8{ "gw", "bias", "scal", "counter" };
+pub const FFN_PRE_OUTS = [_][*:0]const u8{ "h_out", "z", "x1", "logits", "idx", "wts" };
+/// Words of `Dec.ffn_pre_counter`: one a row.
+pub const ffn_pre_counter_words = 64;
+pub fn newFfnPreCounter() A {
+    return mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32);
+}
 pub const HC_STAGE_X_OUTS = [_][*:0]const u8{ "h_out", "z", "x1" };
 
 /// The hc split (pre = sigmoid + eps, post = 2 sigmoid, Sinkhorn comb; one simdgroup), then the stream collapsed with
@@ -2509,6 +2528,16 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.wo_a_deal = dkern.wo_a.Deal.parse(t);
         if (m.wo_a_deal) |d| log.info("deepseek_v41: dsv41-wo-a-deal: wo_a at 1 to 3 rows runs {d} simdgroups a threadgroup and {d} weight passes\n", .{ d.nsg, d.np }) else log.warn("deepseek_v41: dsv41-wo-a-deal={s} is not <simdgroups>x<passes>: off\n", .{t});
     }
+    m.ffn_pre_ge = switch (env.int(.DSV41_FFN_PRE_ONE, usize, 0)) {
+        0 => 0,
+        1 => 8,
+        else => |v| if (ffnPreGeOk(v)) @intCast(v) else blk: {
+            log.warn("deepseek_v41: dsv41-ffn-pre-one={d} is not 4, 8, 16 or 32 experts a threadgroup: off\n", .{v});
+            break :blk 0;
+        },
+    };
+    if (!mlx.streamIsGpu(s)) m.ffn_pre_ge = 0;
+    if (m.ffn_pre_ge > 0) log.info("deepseek_v41: dsv41-ffn-pre-one: a lone call's hc stage, router and top-k run as one launch, {d} experts a router threadgroup\n", .{m.ffn_pre_ge});
     const psg = env.int(.DSV41_ATTN_PSG, usize, dkern.attn.default_psg);
     if (dkern.attn.psgOk(psg)) m.attn_psg = @intCast(psg) else log.warn("deepseek_v41: dsv41-attn-psg={d} is not 4, 8 or 16: off\n", .{psg});
     if (m.attn_psg != dkern.attn.default_psg) log.info("deepseek_v41: dsv41-attn-psg: a lone call's attention deals P V over {d} simdgroups a threadgroup\n", .{m.attn_psg});
@@ -3697,6 +3726,65 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     };
     return s;
 }
+
+pub fn ffnPreGeOk(v: usize) bool {
+    return v == 4 or v == 8 or v == 16 or v == 32;
+}
+
+/// `Dsv41Model.ffn_pre_ge`: the `.ffn_pre` region's outputs (the new stream, the FFN's pre, post, comb, its normed
+/// input, routes and weights) from one launch of `FFN_PRE_SOURCE` and the split beside it. False (nothing launched)
+/// where it is off or the shapes are not the kernel's: the region runs.
+fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
+    const ge: usize = m.ffn_pre_ge;
+    const k = m.dec.ffn_pre orelse return false;
+    if (ge == 0 or !mlx.streamIsGpu(sc.s) or m.router_twin != null) return false;
+    const L = dim(x, 0);
+    const D = dim(x, 2);
+    const nh = m.cfg.dsv4_hc_mult;
+    const hc = &ly.hc_ffn;
+    const mix = dim(hc.fn_w, 0);
+    const E = dim(ly.gate_w, 0);
+    const K = ly.top_k;
+    const tg = m.hc_tg;
+    const dt = mlx.mlx_array_dtype(x);
+    if (L < 1 or L > dkern.max_rows or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
+    const ng = (E + ge - 1) / ge;
+    const eps = try hcEps(sc, m);
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, mlx.getShape(x).ptr, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((mix + 1 + ng) * tg), ci(L), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
+    inline for (.{ .{ "TG", tg }, .{ "HC", nh }, .{ "ND", (D + tg - 1) / tg }, .{ "DD", D }, .{ "GE", ge }, .{ "NGT", ng }, .{ "TOPK", K } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, m.dec.ffn_pre_counter }, 14);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
+    var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
+    for (&o, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, ov, i));
+        _ = try sc.keep(a.*);
+    }
+    const sp = try hcSplitWide(sc, m, o[1], eps);
+    out.* = .{ o[2], sp.pre, sp.post, sp.comb, o[0], o[4], o[5] };
+    if (!ffn_pre_one_logged) {
+        log.info("[ffn-pre-one] engaged rows={d} experts={d} router threadgroups={d}\n", .{ L, E, ng });
+        ffn_pre_one_logged = true;
+    }
+    return true;
+}
+
+var ffn_pre_one_logged = false;
 
 fn verifyHcEnabled(m: *const Dsv41Model, rows: usize) bool {
     return rows > region_rows and rows <= dec_rows and m.verify_hc_fuse;
@@ -7022,7 +7110,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
     if (m.route_dump) |*rd| rd.keep(li, p[5]);
     const lapped = if (m.dprof) |*d| d.in_ffn else false;
@@ -20975,7 +21063,7 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     const sa_sum = try tpSum(sc, m, ao);
     if (cut == .sum_attn) return soloFeed(sc, x, &.{ sa_sum, sa_sum }, izero);
     var f: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
+    if (!try ffnPreOne(sc, m, ly, x, sa_sum, &w.sa, &f)) try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
     if (cut == .ffn_pre) return soloFeed(sc, x, &.{ f[0], f[5] }, izero);
     const part = try moeFused(sc, m, ly, f[4], f[5], f[6]) orelse return error.Dsv41SoloDeclined;
     if (cut == .moe) return soloFeed(sc, x, &.{ part, f[0] }, izero);
@@ -20983,6 +21071,197 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     if (cut == .sum_moe) return soloFeed(sc, x, &.{ sum, f[0] }, izero);
     pre.* = f[1];
     return hcExpand(sc, f[0], sum, &.{ .pre = f[1], .post = f[2], .comb = f[3] });
+}
+
+/// A zeroed arrival counter for `ffnPreOne`: a test that changes `ffn_pre_ge` between launches starts its count again.
+fn freshFfnPreCounter(m: *Dsv41Model) !void {
+    if (m.dec.ffn_pre_counter.ctx != null) _ = mlx.mlx_array_free(m.dec.ffn_pre_counter);
+    m.dec.ffn_pre_counter = newFfnPreCounter();
+}
+
+/// Layers `lo..hi` of the solo cut bench cut at `cut`: built, then evaluated; medians of 7 in us a layer.
+fn soloCutUs(gpa: std.mem.Allocator, m: *Dsv41Model, st: *State, lo: usize, hi: usize, x: A, pre0: A, p0: usize, cut: SoloStage, izero: A) !struct { us: f64, least: f64, build: f64 } {
+    const layers: f64 = @floatFromInt(hi - lo);
+    var gpu: [7]f64 = undefined;
+    var build: [7]f64 = undefined;
+    for (0..3 + gpu.len) |rep| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const t0 = monoUs();
+        var xl = x;
+        var pre = pre0;
+        var sh: Shared = .{};
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        for (lo..hi) |li| {
+            xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, cut, izero);
+            try appendLayerState(gpa, &ev, &st.layers[li]);
+        }
+        try ev.appendSlice(gpa, &.{ xl, pre });
+        const t1 = monoUs();
+        try evalAll(ev.items);
+        const t2 = monoUs();
+        if (rep >= 3) {
+            build[rep - 3] = @floatFromInt(t1 - t0);
+            gpu[rep - 3] = @floatFromInt(t2 - t1);
+        }
+    }
+    std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &build, {}, std.sort.asc(f64));
+    return .{ .us = gpu[gpu.len / 2] / layers, .least = gpu[0] / layers, .build = build[build.len / 2] / layers };
+}
+
+test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the release's 384 experts, the three launches against one, 1 to 6 rows (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 24;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.ffn_pre_ge = 0;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    var p0: usize = 0;
+    {
+        const x = try fx.stream(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(pre);
+        for (0..30) |_| {
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += dkern.max_rows;
+        }
+    }
+    const st = &m.dec_state.?;
+    for ([_]usize{ 1, 2, 3, 5, 6 }) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        for ([_]u8{ 0, 4, 8, 16, 32, 0 }) |ge| {
+            if (ge != 0) try freshFfnPreCounter(m);
+            m.ffn_pre_ge = ge;
+            var prev: f64 = 0;
+            for ([_]SoloStage{ .sum_attn, .ffn_pre, .moe }) |cut| {
+                const t = try soloCutUs(gpa, m, st, lo, hi, x, pre0, p0, cut, izero);
+                std.debug.print("[solo-ffn-pre] E=384 R={d} ge={d} through {s}: {d:.1} us a layer (stage {d:.1}; least {d:.1})\n", .{ rows, ge, @tagName(cut), t.us, t.us - prev, t.least });
+                prev = t.us;
+            }
+        }
+    }
+}
+
+test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed input, routes and weights bit for bit at 1 to 6 rows, in a step too, and a planted router order does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = 22, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const kern = m.dec.ffn_pre.?;
+    // The control: the router's lane sums taken over each 8 values last to first.
+    const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, patched(FFN_PRE_SOURCE, "for (int j = 0; j < 8; ++j) {\n        const float xv", "for (int j = 7; j >= 0; --j) {\n        const float xv"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted);
+    const tune0 = m.twin_tune;
+    defer {
+        m.dec.ffn_pre = kern;
+        m.ffn_pre_ge = 0;
+        m.twin_tune = tune0;
+    }
+    const f5 = for (dkern.moe_fp4.deals) |d| {
+        if (std.mem.eql(u8, d.name, "m4f5")) break d.t;
+    } else return error.Dsv41SoloDeal;
+    const D = m.cfg.hidden_size;
+    const nh = m.cfg.dsv4_hc_mult;
+    var planted_differs: usize = 0;
+    var cases: usize = 0;
+    for (lo..22) |li| for (1..dkern.max_rows + 1) |rows| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const ly = &m.layers[li];
+        const x = try sc.keep(try fx.stream(rows));
+        const y = try sc.keep(try fx.normal(&.{ ci(rows), ci(D) }, m.act, 0, 1));
+        // A split as the stage before hands it over.
+        const sa: Split = .{
+            .pre = try sc.keep(try fx.uniform(&.{ ci(rows), ci(nh) }, 0.05, 0.45)),
+            .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(nh) }, 0.5, 1.5)),
+            .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(nh), ci(nh) }, 0.1, 0.4)),
+        };
+        for ([_]dkern.moe_fp4.Tune{ tune0, f5 }) |tune| {
+            m.twin_tune = tune;
+            m.ffn_pre_ge = 0;
+            var want: [7]A = undefined;
+            try runRegion(&sc, m, li, .ffn_pre, &.{ x, y, sa.pre, sa.post, sa.comb }, &want);
+            m.dec.ffn_pre = kern;
+            for ([_]u8{ 4, 8, 16, 32 }) |ge| {
+                try freshFfnPreCounter(m);
+                m.ffn_pre_ge = ge;
+                var got: [7]A = undefined;
+                try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &got));
+                // Twice on one counter: the count returns to a multiple of the router threadgroups.
+                var again: [7]A = undefined;
+                try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &again));
+                for (want, got, again, 0..) |a, b, c, i| if (!try fixture.sameWords(a, b) or !try fixture.sameWords(a, c)) {
+                    std.debug.print("[ffn-pre-one] layer {d} rows={d} ge={d} output {d}: DIFFERS from the region\n", .{ li, rows, ge, i });
+                    return error.TestUnexpectedResult;
+                };
+                cases += 1;
+            }
+            try freshFfnPreCounter(m);
+            m.ffn_pre_ge = 8;
+            m.dec.ffn_pre = planted;
+            var off: [7]A = undefined;
+            try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &off));
+            m.dec.ffn_pre = kern;
+            // The stream, mix and normed input do not read the router; a row's weights do.
+            for ([_]usize{ 0, 1, 2, 3, 4 }) |i| try testing.expect(try fixture.sameWords(want[i], off[i]));
+            if (!try fixture.sameWords(want[6], off[6])) planted_differs += 1;
+        }
+    };
+    std.debug.print("[ffn-pre-one] {d} cases the region's words (2 layers, 1 to 6 rows, 4 router deals, the default and the m4f5 gate deal); the planted router order moved the weights in {d} of {d}\n", .{ cases, planted_differs, 2 * dkern.max_rows * 2 });
+    try testing.expect(planted_differs >= dkern.max_rows);
+    // A step of the rank, 1 to 6 rows: every switch of this track on against off, and the planted kernel.
+    m.twin_tune = tune0;
+    defer {
+        m.wo_a_deal = null;
+        m.attn_psg = dkern.attn.default_psg;
+    }
+    for (1..dkern.max_rows + 1) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre);
+        var outs: [3][2]A = undefined;
+        var ran: usize = 0;
+        defer for (outs[0..ran]) |o| for (o) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..3) |arm| {
+            try freshFfnPreCounter(m);
+            m.ffn_pre_ge = if (arm == 0) 0 else 8;
+            m.wo_a_deal = if (arm == 0) null else .{ .nsg = 8, .np = 8 };
+            m.attn_psg = if (arm == 0) dkern.attn.default_psg else 16;
+            m.dec.ffn_pre = if (arm == 2) planted else kern;
+            outs[ran] = try workerStep(m, gpa, x, pre, 0, false, false);
+            ran += 1;
+        }
+        m.dec.ffn_pre = kern;
+        for (0..2) |i| if (!try fixture.sameWords(outs[0][i], outs[1][i])) {
+            std.debug.print("[ffn-pre-one] a step of {d} rows, output {d}: the switches DIFFER from today's step\n", .{ rows, i });
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(!try fixture.sameWords(outs[0][0], outs[2][0]));
+    }
+    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-wo-a-deal=8x8 and dsv41-attn-psg=16: today's stream and mix; the planted kernel moves the stream\n", .{});
 }
 
 test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
@@ -21011,6 +21290,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.solo_wo_b = false;
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
+        m.ffn_pre_ge = 0;
     }
     const m3 = for (dkern.moe_fp4.deals) |d| {
         if (std.mem.eql(u8, d.name, "m3")) break d.t;
@@ -21029,11 +21309,13 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0 };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
-        var out: [deals.len + 4]Arm = undefined;
+        var out: [deals.len + 4 + 5]Arm = undefined;
+        for ([_]u8{ 4, 8, 16, 32 }, 0..) |ge, i| out[deals.len + 4 + i] = .{ .name = std.fmt.comptimePrint("ffn_pre one ge={d}", .{ge}), .ge = ge, .cuts = &.{ .sum_attn, .ffn_pre, .moe } };
+        out[deals.len + 8] = .{ .name = "all three (8x8, psg 16, ge 8)", .ge = 8, .psg = 16, .deal = .{ .nsg = 8, .np = 8 }, .cuts = &.{ .picks, .attn, .wo_a, .wo_b, .sum_attn, .ffn_pre, .moe, .expand } };
         out[0] = .{ .name = "default", .cuts = &.{ .picks, .attn, .wo_a }, .min_rows = 2, .max_rows = dkern.max_rows - 1 };
         out[1] = .{ .name = "attn psg 8", .psg = 8, .cuts = &.{ .picks, .attn } };
         out[2] = .{ .name = "attn psg 16", .psg = 16, .cuts = &.{ .picks, .attn } };
@@ -21068,39 +21350,17 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             }
             var prev: f64 = 0;
             for (arm.cuts) |cut| {
-                var gpu: [7]f64 = undefined;
-                var build: [7]f64 = undefined;
-                for (0..3 + gpu.len) |rep| {
-                    var sc = Scope.init(gpa, m.s);
-                    defer sc.deinit();
-                    const t0 = monoUs();
-                    var xl = x;
-                    var pre = pre0;
-                    var sh: Shared = .{};
-                    var ev: std.ArrayList(A) = .empty;
-                    defer ev.deinit(gpa);
-                    for (lo..hi) |li| {
-                        xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, cut, izero);
-                        try appendLayerState(gpa, &ev, &st.layers[li]);
-                    }
-                    try ev.appendSlice(gpa, &.{ xl, pre });
-                    const t1 = monoUs();
-                    try evalAll(ev.items);
-                    const t2 = monoUs();
-                    if (rep >= 3) {
-                        build[rep - 3] = @floatFromInt(t1 - t0);
-                        gpu[rep - 3] = @floatFromInt(t2 - t1);
-                    }
-                }
-                std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
-                std.mem.sort(f64, &build, {}, std.sort.asc(f64));
-                const us = gpu[gpu.len / 2] / layers;
-                std.debug.print("[solo-cut] R={d} arm={s} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1}), graph built in {d:.1} us a layer\n", .{ rows, arm.name, @tagName(cut), us, us - prev, gpu[0] / layers, build[build.len / 2] / layers });
+                if (arm.ge != 0) try freshFfnPreCounter(m);
+                m.ffn_pre_ge = arm.ge;
+                const t = try soloCutUs(gpa, m, st, lo, hi, x, pre0, p0, cut, izero);
+                const us = t.us;
+                std.debug.print("[solo-cut] R={d} arm={s} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1}), graph built in {d:.1} us a layer\n", .{ rows, arm.name, @tagName(cut), us, us - prev, t.least, t.build });
                 prev = us;
             }
         }
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
+        m.ffn_pre_ge = 0;
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
         for (0..3 + served[0].len) |rep| for (0..2) |i| {
