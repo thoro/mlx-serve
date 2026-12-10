@@ -32,6 +32,46 @@ struct BaseNAXFrag {
     STEEL_PRAGMA_UNROLL
     for(short i=0;i<8;i++){Cn0[i]=c[i];Cn1[i]=c[8+i];}
   }
+#ifdef MSV_NAX_K32
+#if MSV_NAX_K32 == 2
+// A test's planted control: the second step of K first.
+#define MSV_NAX_K32_A(a,i,k0,k1) a[i]=k1[i];a[8+i]=k0[i]
+#define MSV_NAX_K32_B(b,i,n0k0,n1k0,n0k1,n1k1) b[i]=n0k1[i];b[8+i]=n1k1[i];b[16+i]=n0k0[i];b[24+i]=n1k0[i]
+#elif MSV_NAX_K32 == 3
+// A test's other order of the weight fragments.
+#define MSV_NAX_K32_A(a,i,k0,k1) a[i]=k0[i];a[8+i]=k1[i]
+#define MSV_NAX_K32_B(b,i,n0k0,n1k0,n0k1,n1k1) b[i]=n0k0[i];b[8+i]=n0k1[i];b[16+i]=n1k0[i];b[24+i]=n1k1[i]
+#else
+#define MSV_NAX_K32_A(a,i,k0,k1) a[i]=k0[i];a[8+i]=k1[i]
+#define MSV_NAX_K32_B(b,i,n0k0,n1k0,n0k1,n1k1) b[i]=n0k0[i];b[8+i]=n1k0[i];b[16+i]=n0k1[i];b[24+i]=n1k1[i]
+#endif
+  // Two consecutive 16-deep steps of K into one destination as one 32-deep call: the unit runs the same steps in
+  // the same order, so the same words, and pays a call's fixed cost once. A0, Bn0k0, Bn1k0 are the first step's.
+  template <typename CType,typename AType,typename BType>
+  inline static constexpr void mma2(
+      thread metal::vec<CType,8>& Cn0,thread metal::vec<CType,8>& Cn1,
+      const thread metal::vec<AType,8>& A0,const thread metal::vec<AType,8>& A1,
+      const thread metal::vec<BType,8>& Bn0k0,const thread metal::vec<BType,8>& Bn1k0,
+      const thread metal::vec<BType,8>& Bn0k1,const thread metal::vec<BType,8>& Bn1k1) {
+    constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor(
+        16,32,32,false,true,true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc,metal::execution_simdgroup> op;
+    auto a=op.template get_left_input_cooperative_tensor<AType,BType,CType>();
+    auto b=op.template get_right_input_cooperative_tensor<AType,BType,CType>();
+    auto c=op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,CType>();
+    STEEL_PRAGMA_UNROLL
+    for(short i=0;i<8;i++){
+      MSV_NAX_K32_A(a,i,A0,A1);
+      MSV_NAX_K32_B(b,i,Bn0k0,Bn1k0,Bn0k1,Bn1k1);
+      c[i]=Cn0[i];c[8+i]=Cn1[i];
+    }
+    op.run(a,b,c);
+    STEEL_PRAGMA_UNROLL
+    for(short i=0;i<8;i++){Cn0[i]=c[i];Cn1[i]=c[8+i];}
+  }
+#endif
 };
 template<typename T,short R,short C> struct NAXTile {
   using frag_type=metal::vec<T,8>;
@@ -112,11 +152,20 @@ void tile_matmad_nax(thread C& d,thread A& a,metal::bool_constant<ta>,thread B& 
   for(short m=0;m<C::kTileRows;m++){
     STEEL_PRAGMA_UNROLL
     for(short n=0;n<C::kTileCols;n+=2){
+#ifdef MSV_NAX_K32
+      static_assert(A::kTileCols%2==0,"32-deep calls take K steps in pairs");
+      STEEL_PRAGMA_UNROLL
+      for(short k=0;k<A::kTileCols;k+=2){
+        BaseNAXFrag::mma2(d.frag_at(m,n),d.frag_at(m,n+1),a.frag_at(m,k),a.frag_at(m,k+1),
+            b.frag_at(n,k),b.frag_at(n+1,k),b.frag_at(n,k+1),b.frag_at(n+1,k+1));
+      }
+#else
       STEEL_PRAGMA_UNROLL
       for(short k=0;k<A::kTileCols;k++){
         BaseNAXFrag::mma(d.frag_at(m,n),d.frag_at(m,n+1),a.frag_at(m,k),
             metal::bool_constant<false>{},b.frag_at(n,k),b.frag_at(n+1,k),metal::bool_constant<true>{});
       }
+#endif
     }
   }
 }
@@ -395,6 +444,11 @@ METAL_FUNC void sub_step(
         Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
+#ifdef MSV_NAX_K32
+          BaseNAXFrag::mma2(
+              Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1),
+              Btile.frag_at(nn, 0), Btile.frag_at(nn + 1, 0), Btile.frag_at(nn, 1), Btile.frag_at(nn + 1, 1));
+#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < kTK; kk++) {
             BaseNAXFrag::mma(
@@ -406,6 +460,7 @@ METAL_FUNC void sub_step(
                 Btile.frag_at(nn + 1, kk),
                 metal::bool_constant<true>{});
           }
+#endif
         }
       }
     }
@@ -615,6 +670,14 @@ METAL_FUNC void gather_db(
               Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
             }
           }
+#ifdef MSV_NAX_K32
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kTN; j += 2) {
+            BaseNAXFrag::mma2(
+                D.frag_at(i, j), D.frag_at(i, j + 1), Atile.frag_at(0, 0), Atile.frag_at(0, 1),
+                Btile.frag_at(j, 0), Btile.frag_at(j + 1, 0), Btile.frag_at(j, 1), Btile.frag_at(j + 1, 1));
+          }
+#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < 2; kk++) {
             STEEL_PRAGMA_UNROLL
@@ -629,6 +692,7 @@ METAL_FUNC void gather_db(
                   metal::bool_constant<true>{});
             }
           }
+#endif
         }
       }
     }
