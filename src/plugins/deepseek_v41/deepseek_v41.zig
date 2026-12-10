@@ -783,7 +783,6 @@ pub const Dsv41Model = struct {
     solo: SoloWait = .{},
     /// A batched decode call's Engram takes, counted (`GroupWait`).
     group_wait: GroupWait = .{},
-    host_timer: @import("decode/host_timer.zig").Timer = .{},
     /// `metersLine`'s lines.
     meters_buf: [1024]u8 = undefined,
     /// `dsv41-route-dump` on rank 0 of a tensor split (`RouteDump`), read at load.
@@ -2531,7 +2530,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
     }
     m.solo = SoloWait.fromEnv();
-    if (opts.tp == null or opts.tp.?.rank == 0) m.host_timer.every = env.int(.DSV41_HOST_TIMER, u32, 0);
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
@@ -11729,7 +11727,6 @@ fn agreed(states: []const *State) bool {
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
 fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, picks: ?HeadPicks, ablation: ?abl.Ablation) !A {
-    if (verify) m.host_timer.mark(.verify_build);
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -11848,7 +11845,6 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
-        if (li == 0 and verify) m.host_timer.mark(.verify_layer);
         // `engram_early`: the Engram layers ahead launch behind this layer's stream.
         try engramLaunchAhead(m, gpa, &sp, li);
     }
@@ -11882,7 +11878,6 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
-    if (m.n_layers == 1 and verify) m.host_timer.mark(.verify_layer);
     if (m.dprof) |*p| if (p.on) {
         try p.lap(.head, ev.items);
         p.end();
@@ -12508,22 +12503,15 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const lone = states.len == 1;
     if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
-    defer {
-        m.host_timer.mark(.free_start);
-        sc.deinit();
-        m.host_timer.mark(.free_end);
-    }
-    m.host_timer.mark(.draft_build);
+    defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try asyncEvalAll(&ev);
-    m.host_timer.mark(.draft_full);
     gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     try evalAll(&ev);
-    m.host_timer.mark(.draft_read);
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
