@@ -323,6 +323,10 @@ const Bell = struct {
 
     const msg_byte: u8 = 1;
     const pipe_byte: u8 = 2;
+    /// A message that rides the bell whole: its 8 words, its parts' byte count (u32), then the parts (`ringInline`).
+    const inline_byte: u8 = 3;
+    /// The most bytes of parts a message carries on the bell (`dsv41-tp-inline`); one with more uses the link.
+    const inline_max: usize = 16 << 10;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -415,6 +419,30 @@ const Bell = struct {
 
     fn pipe(b: Bell) !void {
         return b.ringWith(pipe_byte);
+    }
+
+    /// Rank 0: `m` and `body` (its parts' bytes in order) in one write.
+    fn ringInline(b: Bell, m: Msg, body: []const u8) !void {
+        if (body.len > inline_max) return error.DistBadMessage;
+        const head = 1 + @sizeOf(Msg) + 4;
+        var buf: [head + inline_max]u8 = undefined;
+        buf[0] = inline_byte;
+        @memcpy(buf[1..][0..@sizeOf(Msg)], std.mem.asBytes(&m));
+        std.mem.writeInt(u32, buf[1 + @sizeOf(Msg) ..][0..4], @intCast(body.len), .little);
+        @memcpy(buf[head..][0..body.len], body);
+        return b.writeAll(buf[0 .. head + body.len]);
+    }
+
+    /// A worker, once `wait` read `inline_byte`: the message, its parts' bytes into `body` and their count.
+    fn readInline(b: Bell, body: []u8) !struct { m: Msg, len: usize } {
+        var head: [@sizeOf(Msg) + 4]u8 = undefined;
+        try b.readAll(&head);
+        var m: Msg = undefined;
+        @memcpy(std.mem.asBytes(&m), head[0..@sizeOf(Msg)]);
+        const n = std.mem.readInt(u32, head[@sizeOf(Msg)..][0..4], .little);
+        if (n > body.len) return error.DistBadMessage;
+        try b.readAll(body[0..n]);
+        return .{ .m = m, .len = n };
     }
 
     fn ringWith(b: Bell, byte: u8) !void {
@@ -666,7 +694,20 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
-    if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    // A worker took every part of the message before that rode the bell (`inlineRecv`), as rank 0 sent each one.
+    if (link.rank != 0 and cluster().inline_at != cluster().inline_len) return error.DistBadMessage;
+    if (link.rank != 0) switch (try link.bells[0].wait()) {
+        Bell.pipe_byte => return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 },
+        Bell.inline_byte => {
+            const c = cluster();
+            const r = try link.bells[0].readInline(&c.inline_body);
+            c.inline_len = r.len;
+            c.inline_at = 0;
+            if (r.m[0] == OP_STOP) c.stopping.store(true, .release);
+            return r.m;
+        },
+        else => {},
+    };
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -997,10 +1038,21 @@ pub const Peer = struct {
             self.broken = true;
             log.err("[dist] a tensor message failed part way: the group is out of step; restart its servers\n", .{});
         }
+        const every = env.int(.DSV41_TP_MSG_US, u32, 0);
+        const t0 = if (every != 0) io_util.nowUsMonotonic(cluster().group.?.io) else 0;
+        // `dsv41-tp-inline`: the message and its small parts in one write on each worker's bell.
+        var body: [Bell.inline_max]u8 = undefined;
+        const inlined: ?usize = if (@TypeOf(sender) == LinkSend and env.on(.DSV41_TP_INLINE)) inlineParts(parts, &body) else null;
         for (1..self.link.size) |k| {
+            if (inlined) |n| if (self.link.bells[k].open()) {
+                cluster().tp_live = null;
+                try self.link.bells[k].ringInline(m, body[0..n]);
+                continue;
+            };
             try sender.msg(m, @intCast(k));
             for (parts) |x| try sender.now(x, @intCast(k));
         }
+        if (every != 0) noteMsg(io_util.nowUsMonotonic(cluster().group.?.io) - t0, inlined != null, every);
     }
 
     /// The worker holds its part of the copy the plan was made for: another folder of the same
@@ -1049,12 +1101,41 @@ pub const Peer = struct {
 /// deadlocks until Metal's watchdog kills it. Done here, the receive also pairs with the
 /// peer's send even when nobody reads it (a warmup that drops its output).
 fn queuedRecv(link: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
+    if (link.rank != 0) if (try inlineRecv(shape, dtype)) |a| return a;
     _ = cluster().recvs.fetchAdd(1, .acq_rel);
     defer _ = cluster().recvs.fetchSub(1, .acq_rel);
     const r = try link.recv(shape, dtype, src);
     errdefer _ = mlx.mlx_array_free(r);
     try evalOne(r);
     return r;
+}
+
+/// A worker's next part of the message that rode the bell (`Bell.readInline`), null where none is left (it comes on
+/// the link). Rank 0 puts only int32 parts there (`inlineParts`).
+fn inlineRecv(shape: []const c_int, dtype: mlx.mlx_dtype) !?mlx.mlx_array {
+    const c = cluster();
+    if (c.inline_at == c.inline_len) return null;
+    var count: usize = 1;
+    for (shape) |d| count *= std.math.cast(usize, d) orelse return error.DistBadMessage;
+    if (dtype != .int32 or c.inline_len - c.inline_at < count * 4) return error.DistBadMessage;
+    const a = mlx.mlx_array_new_data(c.inline_body[c.inline_at..].ptr, shape.ptr, @intCast(shape.len), .int32);
+    c.inline_at += count * 4;
+    return a;
+}
+
+/// `parts`' bytes end to end in `out` (their count), or null where one is not an evaluated int32 array or they do not
+/// fit: such a message goes on the link.
+fn inlineParts(parts: []const mlx.mlx_array, out: []u8) ?usize {
+    var n: usize = 0;
+    for (parts) |x| {
+        if (mlx.mlx_array_dtype(x) != .int32 or !mlx.arrayIsAvailable(x)) return null;
+        const k = mlx.mlx_array_size(x);
+        if (n + 4 * k > out.len) return null;
+        const d = mlx.mlx_array_data_int32(x) orelse return null;
+        @memcpy(out[n..][0 .. 4 * k], std.mem.sliceAsBytes(d[0..k]));
+        n += 4 * k;
+    }
+    return n;
 }
 
 /// `x` that evaluates only after `dep`.
@@ -1096,6 +1177,13 @@ const ClusterState = struct {
     tp_last: struct { p0: usize = 0, rows: usize = 0 } = .{},
     /// Rank 0: the state the workers last stepped, while no other message has reached them since (`sendMsg` clears it).
     tp_live: ?TpLive = null,
+    /// A worker: the parts of the last message that rode the bell, taken in order by `queuedRecv` (`inlineRecv`).
+    inline_body: [Bell.inline_max]u8 = undefined,
+    inline_len: usize = 0,
+    inline_at: usize = 0,
+    /// Rank 0 (`dsv41-tp-msg-us`): tensor messages since the last line, their µs in `tpSend`, the longest, and how many
+    /// rode the bell.
+    msg_timing: struct { n: u32 = 0, us: u64 = 0, max: u64 = 0, inlined: u32 = 0 } = .{},
     /// What each worker (by rank) said about the group's model when it joined: 0 has it, else NOT_FOUND or
     /// MISMATCH (-1 = not asked: no bell connection).
     copies: [max_ranks]std.atomic.Value(i32) = @splat(.init(-1)),
@@ -1728,6 +1816,19 @@ fn tpPeer() !*Peer {
 }
 
 /// A tensor message's sends over the link (`Peer.tpSend`).
+/// Rank 0 (`dsv41-tp-msg-us`): one tensor message took `us` to send; a line every `every`.
+fn noteMsg(us: i64, inlined: bool, every: u32) void {
+    const t = &cluster().msg_timing;
+    const u: u64 = @intCast(@max(us, 0));
+    t.n += 1;
+    t.us += u;
+    t.max = @max(t.max, u);
+    t.inlined += @intFromBool(inlined);
+    if (t.n < every) return;
+    log.info("[dist] tp messages: {d} sent, {d} us mean, {d} us longest, {d} on the bell\n", .{ t.n, t.us / t.n, t.max, t.inlined });
+    t.* = .{};
+}
+
 const LinkSend = struct {
     link: *const Link,
     fn msg(s: LinkSend, m: Msg, dst: u32) !void {
@@ -3888,6 +3989,81 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(host.fd);
     try std.testing.expectError(error.DistPeerGone, worker.wait());
     _ = std.c.close(worker.fd);
+}
+
+test "tensor inline message: a message and its parts ride the bell in one write, between rings and pipes, and the worker reads each back whole" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const host: Bell = .{ .fd = sv[0] };
+    const worker: Bell = .{ .fd = sv[1] };
+    defer _ = std.c.close(host.fd);
+    defer _ = std.c.close(worker.fd);
+    const m1: Msg = .{ OP_DSV41_TP_BATCH, 16, 48, 1, 0, 0, 0, 0 };
+    const m2: Msg = .{ OP_DSV41_TP_FREE, 5, 0, 0, 0, 0, 0, 0 };
+    var body: [4000]u8 = undefined;
+    for (&body, 0..) |*x, i| x.* = @truncate(i * 31 + 7);
+    try host.ringInline(m1, &body);
+    try host.pipe();
+    try host.ringInline(m2, &.{});
+    try host.ring();
+    var got: [Bell.inline_max]u8 = undefined;
+    try std.testing.expectEqual(Bell.inline_byte, try worker.wait());
+    const r1 = try worker.readInline(&got);
+    try std.testing.expectEqualSlices(i32, &m1, &r1.m);
+    try std.testing.expectEqualSlices(u8, &body, got[0..r1.len]);
+    try std.testing.expectEqual(Bell.pipe_byte, try worker.wait());
+    try std.testing.expectEqual(Bell.inline_byte, try worker.wait());
+    const r2 = try worker.readInline(&got);
+    try std.testing.expectEqualSlices(i32, &m2, &r2.m);
+    try std.testing.expectEqual(@as(usize, 0), r2.len);
+    try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+    // Parts past the cap are refused before anything is written: such a message goes on the link.
+    var big: [Bell.inline_max + 1]u8 = undefined;
+    try std.testing.expectError(error.DistBadMessage, host.ringInline(m1, &big));
+    // A worker's buffer too short for what came is a bad message, not a short read.
+    try host.ringInline(m1, body[0..64]);
+    try std.testing.expectEqual(Bell.inline_byte, try worker.wait());
+    try std.testing.expectError(error.DistBadMessage, worker.readInline(got[0..32]));
+}
+
+test "tensor inline parts: int32 parts lie end to end and a worker's receives take them back in order; another dtype or too many bytes go on the link" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const ids = [_]i32{ 3, 1, 4, 1, 5 };
+    const more = [_]i32{ 9, 2, 6 };
+    const a = mlx.mlx_array_new_data(&ids, &[_]c_int{ids.len}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    const b = mlx.mlx_array_new_data(&more, &[_]c_int{more.len}, 1, .int32);
+    defer _ = mlx.mlx_array_free(b);
+    const f = mlx.mlx_array_new_float(1.5);
+    defer _ = mlx.mlx_array_free(f);
+    var out: [64]u8 = undefined;
+    const n = inlineParts(&.{ a, b }, &out).?;
+    try std.testing.expectEqual(@as(usize, 32), n);
+    try std.testing.expectEqual(@as(?usize, null), inlineParts(&.{ a, b }, out[0..20]));
+    try std.testing.expectEqual(@as(?usize, null), inlineParts(&.{ a, f }, &out));
+    try std.testing.expectEqual(@as(?usize, 0), inlineParts(&.{}, &out));
+    const c = cluster();
+    defer {
+        c.inline_len = 0;
+        c.inline_at = 0;
+    }
+    @memcpy(c.inline_body[0..n], out[0..n]);
+    c.inline_len = n;
+    c.inline_at = 0;
+    const ra = (try inlineRecv(&.{ids.len}, .int32)).?;
+    defer _ = mlx.mlx_array_free(ra);
+    const rb = (try inlineRecv(&.{more.len}, .int32)).?;
+    defer _ = mlx.mlx_array_free(rb);
+    try std.testing.expectEqualSlices(i32, &ids, mlx.mlx_array_data_int32(ra).?[0..ids.len]);
+    try std.testing.expectEqualSlices(i32, &more, mlx.mlx_array_data_int32(rb).?[0..more.len]);
+    // Every part taken: the next comes on the link.
+    try std.testing.expectEqual(@as(?mlx.mlx_array, null), try inlineRecv(&.{1}, .int32));
+    // A part of another dtype, or longer than what is left, is a bad message.
+    c.inline_len = 8;
+    c.inline_at = 0;
+    try std.testing.expectError(error.DistBadMessage, inlineRecv(&.{1}, .float32));
+    try std.testing.expectError(error.DistBadMessage, inlineRecv(&.{3}, .int32));
 }
 
 test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {

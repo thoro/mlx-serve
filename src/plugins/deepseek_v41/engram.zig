@@ -1021,6 +1021,8 @@ pub const Prefetch = struct {
     nc: usize,
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    /// `edec.ps().decode_gcd`: a decode prefetch runs as a GCD work item, which signals this semaphore at its end.
+    gcd_end: ?*anyopaque = null,
     grid_reader: bool,
     /// A tensor pair's first grid reads a table whose sampled rows are cached whole, on one thread (`firstReader`).
     first_read: bool = false,
@@ -1122,8 +1124,19 @@ pub const Prefetch = struct {
             .first_read = prompt and specs.len != 0 and specs[0].at == 0 and edec.ps().pair_line,
             .warm_map = prompt and !across and specs.len != 0 and specs[0].at == 0 and edec.ps().pair_line,
         };
+        if (comptime builtin.os.tag.isDarwin()) if (!prompt and edec.ps().decode_gcd) if (dispatch_semaphore_create(0)) |sem| {
+            self.gcd_end = sem;
+            dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), self, runItem);
+            return self;
+        };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
+    }
+
+    fn runItem(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Prefetch = @ptrCast(@alignCast(ctx.?));
+        self.run();
+        _ = dispatch_semaphore_signal(self.gcd_end);
     }
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
@@ -1523,6 +1536,10 @@ pub const Prefetch = struct {
     pub fn finish(self: *Prefetch) void {
         self.stop.store(true, .release);
         if (self.thread) |t| t.join();
+        if (comptime builtin.os.tag.isDarwin()) if (self.gcd_end) |sem| {
+            _ = dispatch_semaphore_wait(sem, std.math.maxInt(u64));
+            dispatch_release(sem);
+        };
         for (self.grids) |*g| {
             if (self.trace) self.report(g);
             freeGrid(self.gpa, g.*);
@@ -1578,6 +1595,11 @@ fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocat
 }
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
+extern "c" fn dispatch_async_f(queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
+extern "c" fn dispatch_semaphore_create(value: isize) ?*anyopaque;
+extern "c" fn dispatch_semaphore_wait(dsema: ?*anyopaque, timeout: u64) isize;
+extern "c" fn dispatch_semaphore_signal(dsema: ?*anyopaque) isize;
+extern "c" fn dispatch_release(object: ?*anyopaque) void;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
 const PAR_ROWS_PER_THREAD = 16;
@@ -2098,6 +2120,128 @@ test "dsv41 engram: a prefetch hands each span's rows as a gather of the same id
     try mlx.check(mlx.mlx_array_eval(want));
     try mlx.check(mlx.mlx_array_eval(got));
     try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0 .. 4 * 64], mlx.mlx_array_data_float32(got).?[0 .. 4 * 64]);
+}
+
+test "dsv41 plain engram gcd: a decode prefetch run as a GCD work item hands every span the rows its own thread hands" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(gpa, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer t.close();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const gcd_was = edec.ps().decode_gcd;
+    defer edec.ps().decode_gcd = gcd_was;
+    // A lone verify's grid: 5 tokens, 2 tables, 2 columns, spans of 2 (a ragged last one).
+    var ids: [5 * 2 * 2]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 3 + 1) % 4);
+    const tables = [_]*const Table{ &t, &t };
+    var rows: [2][2 * 3 * 4 * 64]f32 = undefined;
+    for (0..2) |arm| {
+        edec.ps().decode_gcd = arm == 1;
+        var pf = try Prefetch.start(gpa, &tables, &.{.{ .at = 0, .len = 5, .ids = &ids }}, 2, 2);
+        defer pf.finish();
+        try testing.expectEqual(arm == 1, pf.gcd_end != null);
+        try testing.expectEqual(arm == 0, pf.thread != null);
+        for (0..2) |layer| for (0..3) |k| {
+            const n = (@min(5, k * 2 + 2) - k * 2) * 2;
+            const raw = try pf.take(0, layer, k);
+            defer raw.deinit(gpa);
+            const got = try t.dequant(raw, n, s);
+            defer _ = mlx.mlx_array_free(got);
+            try mlx.check(mlx.mlx_array_eval(got));
+            @memset(rows[arm][(layer * 3 + k) * 4 * 64 ..][0 .. 4 * 64], 0);
+            @memcpy(rows[arm][(layer * 3 + k) * 4 * 64 ..][0 .. n * 64], mlx.mlx_array_data_float32(got).?[0 .. n * 64]);
+        };
+    }
+    try testing.expectEqualSlices(u32, @ptrCast(&rows[0]), @ptrCast(&rows[1]));
+}
+
+fn medianUs(xs: []i64) i64 {
+    std.mem.sort(i64, xs, {}, std.sort.asc(i64));
+    return xs[xs.len / 2];
+}
+
+test "dsv41 plain engram read ubench: a 1-row decode prefetch's start to its first table's rows, against a thread's and a GCD work item's start (DSV41_DEC_UBENCH)" {
+    if (!env.on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(gpa, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer t.close();
+    // A decode step's grid: 1 token, 2 tables, 24 columns (the release's).
+    const nc = 24;
+    var ids: [2 * nc]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 4);
+    const tables = [_]*const Table{ &t, &t };
+    const n = 200;
+    var first: [n]i64 = undefined;
+    var whole: [n]i64 = undefined;
+    var first_gcd: [n]i64 = undefined;
+    const gcd_was = edec.ps().decode_gcd;
+    defer edec.ps().decode_gcd = gcd_was;
+    for (0..2 * (n + 20)) |rr| {
+        const rep = rr % (n + 20);
+        const on = rr >= n + 20;
+        edec.ps().decode_gcd = on and builtin.os.tag.isDarwin();
+        const t0 = edec.nowUs();
+        var pf = try Prefetch.start(gpa, &tables, &.{.{ .at = 0, .len = 1, .ids = &ids }}, nc, 64);
+        const r0 = try pf.take(0, 0, 0);
+        const t1 = edec.nowUs();
+        r0.deinit(gpa);
+        const r1 = try pf.take(0, 1, 0);
+        r1.deinit(gpa);
+        pf.finish();
+        const t2 = edec.nowUs();
+        if (rep >= 20 and on) first_gcd[rep - 20] = t1 - t0;
+        if (rep >= 20 and !on) {
+            first[rep - 20] = t1 - t0;
+            whole[rep - 20] = t2 - t0;
+        }
+    }
+    const Entry = struct {
+        var at = std.atomic.Value(i64).init(0);
+        fn run() void {
+            at.store(edec.nowUs(), .release);
+        }
+    };
+    var start: [n]i64 = undefined;
+    var joined: [n]i64 = undefined;
+    for (0..n + 20) |rep| {
+        const t0 = edec.nowUs();
+        const th = try std.Thread.spawn(.{}, Entry.run, .{});
+        th.join();
+        const t1 = edec.nowUs();
+        if (rep >= 20) {
+            start[rep - 20] = Entry.at.load(.acquire) - t0;
+            joined[rep - 20] = t1 - t0;
+        }
+    }
+    var gcd: [n]i64 = undefined;
+    if (comptime builtin.os.tag.isDarwin()) {
+        const Item = struct {
+            var at = std.atomic.Value(i64).init(0);
+            fn run(ctx: ?*anyopaque) callconv(.c) void {
+                at.store(edec.nowUs(), .release);
+                _ = dispatch_semaphore_signal(ctx);
+            }
+        };
+        const sem = dispatch_semaphore_create(0);
+        for (0..n + 20) |rep| {
+            const t0 = edec.nowUs();
+            dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), sem, Item.run);
+            _ = dispatch_semaphore_wait(sem, std.math.maxInt(u64));
+            if (rep >= 20) gcd[rep - 20] = Item.at.load(.acquire) - t0;
+        }
+    } else @memset(&gcd, 0);
+    std.debug.print("[engram-read] a 1-row decode prefetch (2 tables, {d} columns, rows in the LRU or page cache): start -> its first table's rows {d} us; start -> both tables taken and finished {d} us; a bare thread's start {d} us, spawn -> joined {d} us; a GCD work item's start {d} us; the prefetch as a GCD work item (dsv41-engram-gcd): start -> its first table's rows {d} us (medians of {d})\n", .{ nc, medianUs(&first), medianUs(&whole), medianUs(&start), medianUs(&joined), medianUs(&gcd), medianUs(&first_gcd), n });
 }
 
 test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call through the LRU, each state's the file's rows of its own ids" {

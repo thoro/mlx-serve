@@ -27,6 +27,8 @@ const State = struct {
     /// A tensor pair's load: the prompt's Engram reads take the pair's grid reader and first-grid reads (engram.zig's
     /// `Prefetch`).
     pair_line: bool = false,
+    /// `dsv41-engram-gcd`: a decode pass's `Prefetch` runs as a GCD work item (engram.zig), set at load.
+    decode_gcd: bool = false,
     lru: Lru = .{},
     mutex: Lock = .{},
     pool: Pool = .{},

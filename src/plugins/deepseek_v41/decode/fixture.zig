@@ -14,6 +14,8 @@ const decode = @import("decode.zig");
 const device = @import("../../../mlx/device.zig");
 const digest = @import("../prompt/digest.zig");
 const engram = @import("../engram.zig");
+const edec = @import("engram_decode.zig");
+const env = @import("../../../env.zig");
 const seq_split = @import("../prompt/seq_split.zig");
 const Shard = @import("../../../sdk/weights/shard.zig").Shard;
 
@@ -3502,6 +3504,190 @@ test "dsv41 solo wait: control: a verify's first layer committed at the attentio
     defer gpa.free(planted.logits);
     try std.testing.expectEqual(@as(u64, 1), planted.commits);
     try std.testing.expect(planted.committed > 0);
+}
+
+/// One 1-row decode pass over a fresh state of `fx`'s layers (`runLayers`), marked the first pass after a token's
+/// read-back where `plain` (`SoloWait.plain_next`), its first layer committing early at `at`: the stream and mix it
+/// leaves (caller frees), the collectives that took rows an evaluation had committed, and the plain early commits.
+fn plainStep(gpa: std.mem.Allocator, fx: *Fixture, x: A, pre: A, plain: bool, at: @TypeOf(fx.m.solo.commit)) !struct { out: []f32, mix: []f32, committed: usize, commits: u64 } {
+    const m = fx.m;
+    m.solo.commit = at;
+    defer m.solo.commit = .proj;
+    m.solo.plain_next = plain;
+    defer m.solo.plain_next = false;
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    const slots = try gpa.alloc(A, 4 + 2);
+    defer gpa.free(slots);
+    @memset(slots, none);
+    defer for (slots) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    var sp = dsv41.spansOf(slots, 1, 0, m.span, 1, 0);
+    sp.whole = slots[4..];
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    sp.xs[0] = sc.out(x);
+    sp.pres[0] = sc.out(pre);
+    Loop.calls = 0;
+    Loop.committed = 0;
+    const c0 = m.solo.plain_commits;
+    try dsv41.runLayers(m, gpa, &st, &sp, slots, m.pair.?.lo, m.pair.?.hi);
+    try std.testing.expect(Loop.calls > 0);
+    const out = try dsv41.hostF32(sp.xs[0]);
+    errdefer gpa.free(out);
+    return .{ .out = out, .mix = try dsv41.hostF32(sp.pres[0]), .committed = Loop.committed, .commits = m.solo.plain_commits - c0 };
+}
+
+test "dsv41 plain early: a tensor rank's 1-row step committed at its first layer's projections keeps its stream and mix, and no collective takes rows it committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 1, .size = 2 } });
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const x = try fx.stream(1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(1);
+    defer _ = mlx.mlx_array_free(pre);
+    const off = try plainStep(gpa, fx, x, pre, false, .proj);
+    defer gpa.free(off.out);
+    defer gpa.free(off.mix);
+    const on = try plainStep(gpa, fx, x, pre, true, .proj);
+    defer gpa.free(on.out);
+    defer gpa.free(on.mix);
+    try std.testing.expectEqualSlices(u32, @ptrCast(off.out), @ptrCast(on.out));
+    try std.testing.expectEqualSlices(u32, @ptrCast(off.mix), @ptrCast(on.mix));
+    try std.testing.expectEqual(@as(u64, 0), off.commits);
+    try std.testing.expectEqual(@as(u64, 1), on.commits);
+    try std.testing.expectEqual(@as(usize, 0), off.committed);
+    try std.testing.expectEqual(@as(usize, 0), on.committed);
+}
+
+test "dsv41 plain early: control: a 1-row step's first layer committed at the attention sum's own rows is caught" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 1, .size = 2 } });
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const x = try fx.stream(1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(1);
+    defer _ = mlx.mlx_array_free(pre);
+    const planted = try plainStep(gpa, fx, x, pre, true, .sum_rows);
+    defer gpa.free(planted.out);
+    defer gpa.free(planted.mix);
+    try std.testing.expectEqual(@as(u64, 1), planted.commits);
+    try std.testing.expect(planted.committed > 0);
+}
+
+/// `n` 1-row steps over a fresh state of `fx`'s layers, pipelined as a lone plain tick on a GPU token runs
+/// (`extendChunk`): each step's first layer is committed on the previous step's output, the host then waits for that
+/// output (the token's read-back), and builds the other layers, committing each as it is built; `plain` marks the
+/// pass after the wait (`dsv41-plain-early`). Returns the median us a step over the last `n - 3`.
+fn plainPipeUs(gpa: std.mem.Allocator, fx: *Fixture, x0: A, pre0: A, n: usize, plain: bool, eng: ?*const engram.Table) !f64 {
+    const m = fx.m;
+    const lo = m.pair.?.lo;
+    const hi = m.pair.?.hi;
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    var x = try retain(x0);
+    defer _ = mlx.mlx_array_free(x);
+    var pre = try retain(pre0);
+    defer _ = mlx.mlx_array_free(pre);
+    const times = try gpa.alloc(f64, n);
+    defer gpa.free(times);
+    var t_prev = nowUs();
+    for (0..n) |k| {
+        const slots = try gpa.alloc(A, 4 + 2);
+        defer gpa.free(slots);
+        @memset(slots, none);
+        defer for (slots) |v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v);
+        };
+        var sp = dsv41.spansOf(slots, 1, 0, m.span, 1, k);
+        sp.whole = slots[4..];
+        sp.xs[0] = try retain(x);
+        sp.pres[0] = try retain(pre);
+        try dsv41.runLayers(m, gpa, &st, &sp, slots, lo, lo + 1);
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
+        const ls = &st.layers[lo];
+        try ev.append(gpa, ls.win.buf);
+        inline for (.{ ls.comp, ls.idx_k }) |r| if (r) |ring| if (ring.buf.ctx != null) try ev.append(gpa, ring.buf);
+        try asyncEval(ev.items);
+        // The token's read-back: the previous step's output, which this step's first layer took.
+        try dsv41.evalAll(&.{ x, pre });
+        // `eng`: the host's Engram work after the read-back, as a plain tick's (a 1-row read-ahead of 2 tables at 24
+        // columns, the first table taken before the next layer is built); the rows are not used.
+        if (eng) |t| {
+            var ids: [2 * 24]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + k) % 4);
+            const pf = try engram.Prefetch.start(gpa, &.{ t, t }, &.{.{ .at = 0, .len = 1, .ids = &ids }}, 24, 64);
+            defer pf.finish();
+            const raw = try pf.take(0, 0, 0);
+            raw.deinit(gpa);
+        }
+        m.solo.plain_next = plain;
+        defer m.solo.plain_next = false;
+        try dsv41.runLayers(m, gpa, &st, &sp, slots, lo + 1, hi);
+        try asyncEval(&.{ sp.xs[0], sp.pres[0] });
+        st.n = k + 1;
+        _ = mlx.mlx_array_free(x);
+        _ = mlx.mlx_array_free(pre);
+        x = try retain(sp.xs[0]);
+        pre = try retain(sp.pres[0]);
+        const t = nowUs();
+        times[k] = @floatFromInt(t - t_prev);
+        t_prev = t;
+    }
+    try dsv41.evalAll(&.{ x, pre });
+    const tail = times[3..];
+    std.mem.sort(f64, tail, {}, std.sort.asc(f64));
+    return tail[tail.len / 2];
+}
+
+fn retain(x: A) !A {
+    var o = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&o, x));
+    return o;
+}
+
+test "dsv41 plain pipe ubench: a tensor rank's pipelined 1-row steps over 20 release-width layers, the layer after the token's wait committed whole and at its projections (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    Loop.join();
+    defer Loop.leave();
+    const fx = try Fixture.init(gpa, .{ .lo = 20, .hi = 40, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const x = try fx.stream(1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(1);
+    defer _ = mlx.mlx_array_free(pre);
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(std.testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    var table = try engram.Table.open(gpa, path[0..try td.dir.realPath(std.testing.io, &path)], 0, 1, 4, 64);
+    defer table.close();
+    const gcd_was = edec.ps().decode_gcd;
+    defer edec.ps().decode_gcd = gcd_was;
+    const Arm = struct { name: []const u8, plain: bool, eng: bool, gcd: bool };
+    const arms = [_]Arm{
+        .{ .name = "no Engram, the layer after the wait committed whole", .plain = false, .eng = false, .gcd = false },
+        .{ .name = "no Engram, at its projections (dsv41-plain-early)", .plain = true, .eng = false, .gcd = false },
+        .{ .name = "an Engram read on its own thread, committed whole", .plain = false, .eng = true, .gcd = false },
+        .{ .name = "an Engram read on its own thread, at its projections", .plain = true, .eng = true, .gcd = false },
+        .{ .name = "an Engram read as a GCD work item (dsv41-engram-gcd), at its projections", .plain = true, .eng = true, .gcd = true },
+    };
+    for (0..2) |_| for (arms) |arm| {
+        edec.ps().decode_gcd = arm.gcd and builtin.os.tag.isDarwin();
+        const us = try plainPipeUs(gpa, fx, x, pre, 40, arm.plain, if (arm.eng) &table else null);
+        std.debug.print("[plain-pipe] 20 layers, 1 row, {s}: {d:.1} us a step ({d:.1} a layer)\n", .{ arm.name, us, us / 20 });
+    };
 }
 
 test "dsv41 fence race: no collective of a split prompt chunk takes rows an evaluation had committed" {

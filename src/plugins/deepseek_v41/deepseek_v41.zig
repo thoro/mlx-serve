@@ -516,6 +516,18 @@ pub const DsparkW = struct {
 /// for the inverse rotation.
 pub const Rope = struct { fwd: A, inv: A };
 
+/// A group draft's early hand-over of its first stage projections (`draft`), and its handles let go once it is handed
+/// over (`free`).
+const RoundCuts = packed struct(u2) { draft: bool = false, free: bool = false };
+
+/// Cut `k` of `RoundCuts` (0 draft, 1 free) engaged: counted, and logged the first time on this rank.
+fn roundCutEngaged(m: *Dsv41Model, k: usize, rows: usize) void {
+    m.round_cut_n[k] += 1;
+    if (m.round_cut_n[k] != 1) return;
+    const names = [_][]const u8{ "draft-early", "draft-free" };
+    log.info("[dsv41-round-cut] {s} engaged rank={d} rows={d}\n", .{ names[k], if (m.tp) |t| t.rank else 0, rows });
+}
+
 pub const Dsv41Model = struct {
     gpa: std.mem.Allocator,
     s: S,
@@ -730,6 +742,13 @@ pub const Dsv41Model = struct {
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
+    /// `dsv41-draft-early`, `dsv41-draft-free`: where a group draft hands work to the GPU and lets go of its handles
+    /// (`RoundCuts`). Scheduling only, no collective moves, so each rank reads its own.
+    round_cuts: RoundCuts = .{},
+    /// Each cut's engagements (draft, free), for its test and its one engagement line.
+    round_cut_n: [2]u64 = @splat(0),
+    /// Tests only: an early cut also commits the rows its next collective takes, a fence race the check must catch.
+    round_cut_plant: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2389,6 +2408,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
     edec.ps().pair_line = opts.pair_line;
+    edec.ps().decode_gcd = env.on(.DSV41_ENGRAM_GCD) and builtin.os.tag.isDarwin();
+    if (edec.ps().decode_gcd) log.info("deepseek_v41: dsv41-engram-gcd: a decode pass's Engram read-ahead runs as a GCD work item\n", .{});
     // `dsv41-engram-readers`: the decode reads' pool threads, taken when the pool starts (its first read).
     if (env.get(.DSV41_ENGRAM_READERS) != null) {
         edec.ps().readers = std.math.clamp(env.int(.DSV41_ENGRAM_READERS, usize, edec.pool_threads), 1, edec.max_readers);
@@ -2508,6 +2529,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
+    if (mlx.streamIsGpu(s)) m.round_cuts = .{ .draft = env.on(.DSV41_DRAFT_EARLY), .free = env.on(.DSV41_DRAFT_FREE) };
+    if (@as(u2, @bitCast(m.round_cuts)) != 0) log.info("deepseek_v41: group draft cuts: draft_early={} draft_free={}\n", .{ m.round_cuts.draft, m.round_cuts.free });
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
         const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
@@ -2515,6 +2538,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
     }
     m.solo = SoloWait.fromEnv();
+    m.solo.plain_early = env.on(.DSV41_PLAIN_EARLY) and m.solo.commit == .proj;
+    if (m.solo.plain_early) log.info("deepseek_v41: dsv41-plain-early: a decode step on a GPU token commits its first layer after the token's read-back at its projections\n", .{});
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
@@ -7282,6 +7307,11 @@ pub const SoloWait = struct {
     /// The layer `commitEarly` commits in, while that layer is built.
     commit_li: ?usize = null,
     commits: u64 = 0,
+    /// `dsv41-plain-early`: a lone decode step on a GPU token also commits early in the first layer it builds after the
+    /// token's read-back (`extendChunk`), and `plain_next` marks that pass; `plain_commits` counts them.
+    plain_early: bool = false,
+    plain_next: bool = false,
+    plain_commits: u64 = 0,
     late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
@@ -7340,7 +7370,12 @@ pub const SoloWait = struct {
     fn commitEarly(w: *SoloWait, li: usize, at: @TypeOf(w.commit), rows: []const A) !void {
         if (w.commit_li != li or w.commit != at) return;
         try asyncEvalAll(rows);
-        w.commits += 1;
+        if (!w.plain_next) {
+            w.commits += 1;
+            return;
+        }
+        if (w.plain_commits == 0) log.info("[dsv41-plain-early] engaged: a decode step's layer {d} committed at its projections\n", .{li});
+        w.plain_commits += 1;
     }
 
     /// `sc`'s handles kept for `lateFree` (freed now where they cannot be kept or the cut is off).
@@ -8187,7 +8222,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         prefetch = try engramPrefetch(m, gpa, st, eng_tables, &.{tok}, eng_ids, span, images, eng_owned);
         sp.prefetch = prefetch;
         from = first;
+        // `dsv41-plain-early`: the layer after the token's read-back starts the GPU at its projections.
+        m.solo.plain_next = m.solo.plain_early and st.verify == null;
     }
+    defer m.solo.plain_next = false;
     if (m.pair) |p| {
         try runLayers(m, gpa, st, &sp, held, 0, p.lo);
         try exchange(m, gpa, &sp, p0, st.snap_at != null and st.snap_at.? == p0 + L, if (st.verify) |v| v.n0 == p0 else false);
@@ -8571,7 +8609,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
     };
     // A decode verify's first layer commits part of itself before the rest is built (`SoloWait.commitEarly`).
-    m.solo.commit_li = if (n_spans == 1 and sp.L <= region_rows and st.verify != null) first_layer else null;
+    m.solo.commit_li = if (n_spans == 1 and sp.L <= region_rows and (st.verify != null or m.solo.plain_next)) first_layer else null;
     defer m.solo.commit_li = null;
     for (first_layer..hi) |li| {
         // Calibration (`abl.StreamTap`): the stream entering the layer, and after the last layer the stream leaving it.
@@ -12481,6 +12519,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
+    if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&ev);
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
@@ -12522,6 +12561,7 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     gapStop(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
+    if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&.{g.ids});
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
@@ -12529,7 +12569,25 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 }
 
 /// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
-pub const BatchGraph = struct { ids: A, conf: A, logits: A };
+pub const BatchGraph = struct {
+    ids: A,
+    conf: A,
+    logits: A,
+
+    /// `dsv41-draft-free`: the draft is handed to the GPU, so `sc`'s other handles go now, under it; the outputs (which
+    /// may share a handle) stay for the read-back.
+    fn releaseTemps(g: BatchGraph, m: *Dsv41Model, sc: *Scope) void {
+        var kept: usize = 0;
+        for (sc.items.items) |x| {
+            if (x.ctx == g.ids.ctx or x.ctx == g.conf.ctx or x.ctx == g.logits.ctx) {
+                sc.items.items[kept] = x;
+                kept += 1;
+            } else _ = mlx.mlx_array_free(x);
+        }
+        roundCutEngaged(m, 1, sc.items.items.len - kept);
+        sc.items.shrinkRetainingCapacity(kept);
+    }
+};
 
 fn wantsConfidence(m: *const Dsv41Model) bool {
     return m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
@@ -12711,11 +12769,19 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
+    // `dsv41-draft-early`: the first stage's projections go to the GPU while the host builds the rest; no collective
+    // takes them (the stage's sum takes its attention output, built after).
+    const early = si == 0 and states.len > 1 and m.round_cuts.draft;
+    if (early) {
+        try asyncEvalAll(&.{ rows.q, rows.kv });
+        roundCutEngaged(m, 0, dim(pa.h, 0));
+    }
     try draftLap(m, .ds_in, &.{ rows.q, rows.kv, rows.qr });
     const heads = try stageHeads(sc, m, ly, si, states, rows, B);
     try draftLap(m, .ds_attn_graph, &.{});
     try draftLap(m, .ds_attn, &.{heads});
     const ao = try attnOutRoped(sc, m, ly, heads);
+    if (early and m.round_cut_plant) try asyncEvalAll(&.{ao});
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     try draftLap(m, .ds_out, &.{h});
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
@@ -13316,6 +13382,43 @@ test "dsv41 decode: a token still on the GPU decodes as its host id does, Engram
         for (a, b) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
     try testing.expectEqualSlices(u32, host_st.hist.items, gpu_st.hist.items);
+}
+
+test "dsv41 plain early: decode steps on a GPU token, Engram layers included, give the same logits with the first layer after the read-back committed early (DSV41_TINY)" {
+    const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var t = try Tiny.open(root, "repack", "fixture.safetensors");
+    defer t.deinit();
+    try testing.expect(t.m.engrams.len > 0 and t.m.solo.commit == .proj);
+    defer t.m.solo.plain_early = false;
+    const ids = try t.ids();
+    defer gpa.free(ids);
+    var sts: [2]State = .{ try initState(t.m, gpa), try initState(t.m, gpa) };
+    defer for (&sts) |*st| st.deinit();
+    var ls: [2]A = undefined;
+    for (&sts, &ls) |*st, *l| l.* = try extend(t.m, gpa, st, ids, .last);
+    defer for (ls) |l| {
+        _ = mlx.mlx_array_free(l);
+    };
+    const c0 = t.m.solo.plain_commits;
+    for (0..6) |_| {
+        for (&sts, &ls, 0..) |*st, *l, arm| {
+            t.m.solo.plain_early = arm == 1;
+            var g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g);
+            try mlx.check(mlx.mlx_argmax_axis(&g, l.*, -1, false, mlx.gpuStream()));
+            const n = try extendIds(t.m, gpa, st, .{ .gpu = g }, .last, null);
+            _ = mlx.mlx_array_free(l.*);
+            l.* = n;
+        }
+        const a = try hostF32(ls[0]);
+        defer gpa.free(a);
+        const b = try hostF32(ls[1]);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, @ptrCast(a), @ptrCast(b));
+    }
+    try testing.expectEqualSlices(u32, sts[0].hist.items, sts[1].hist.items);
+    std.debug.print("[plain-early] Tiny: {d} early commits over 6 steps (0 where the Tiny layers decline the fused decode kernels)\n", .{t.m.solo.plain_commits - c0});
 }
 
 test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept leave serial state (DSV41_TINY)" {
@@ -21088,6 +21191,143 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         for (&served) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[solo-cut] R={d} served step (MLX_METAL_FAST_SYNCH={s}): default {d:.1} us a layer, wo_b twin and m3 {d:.1} (medians of 9, host and GPU)\n", .{ rows, env.get(.MLX_METAL_FAST_SYNCH) orelse "unset", served[0][4] / layers, served[1][4] / layers });
     }
+}
+
+extern "c" fn open_memstream(bufp: *?[*]u8, sizep: *usize) ?*std.c.FILE;
+
+/// `[layer-ops]` lines: the primitives MLX runs to evaluate `outs`, counted by name, most first.
+fn printOpCounts(gpa: std.mem.Allocator, outs: []const A) !void {
+    var buf: ?[*]u8 = null;
+    var len: usize = 0;
+    const f = open_memstream(&buf, &len) orelse return error.NoStream;
+    const v = mlx.mlx_vector_array_new_data(outs.ptr, outs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    const namer = mlx.mlx_node_namer_new();
+    defer _ = mlx.mlx_node_namer_free(namer);
+    const rc = mlx.mlx_print_graph(f, namer, v);
+    _ = std.c.fclose(f);
+    defer if (buf) |b| std.c.free(b);
+    try mlx.check(rc);
+    const text = if (buf) |b| b[0..len] else "";
+    var counts: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    defer counts.deinit(gpa);
+    var total: u32 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "Inputs") or std.mem.startsWith(u8, line, "Outputs")) continue;
+        const end = std.mem.indexOfAny(u8, line, " (") orelse line.len;
+        const g = try counts.getOrPut(gpa, line[0..end]);
+        if (!g.found_existing) g.value_ptr.* = 0;
+        g.value_ptr.* += 1;
+        total += 1;
+    }
+    const Ctx = struct {
+        vals: []const u32,
+        pub fn lessThan(c: @This(), a_index: usize, b_index: usize) bool {
+            return c.vals[a_index] > c.vals[b_index];
+        }
+    };
+    counts.sort(Ctx{ .vals = counts.values() });
+    std.debug.print("[layer-ops] one 1-row layer: {d} primitives\n", .{total});
+    for (counts.keys(), counts.values()) |k, n| std.debug.print("[layer-ops] {d} {s}\n", .{ n, k });
+}
+
+/// This thread's CPU time, us (0 where the clock is missing).
+fn threadCpuUs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1000);
+}
+
+test "dsv41 plain host ubench: a tensor rank's lone decode step over 20 release-width layers, the host's hand-over and CPU time against the step's (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    var p0: usize = 0;
+    {
+        const x = try fx.stream(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(pre);
+        for (0..117) |_| {
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += dkern.max_rows;
+        }
+    }
+    const st = &m.dec_state.?;
+    // One 1-row layer's primitives as MLX would run them (`mlx_print_graph`: a line a primitive), counted by name.
+    {
+        const x = try fx.stream(1);
+        defer _ = mlx.mlx_array_free(x);
+        var pre = try fx.cpre(1);
+        defer _ = mlx.mlx_array_free(pre);
+        const pre_in = pre;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var sh: Shared = .{};
+        const y = try soloLayerCut(&sc, m, st, lo, x, &pre, p0, &sh, .expand, izero);
+        pre = pre_in;
+        try printOpCounts(gpa, &.{y});
+        try evalAll(&.{y});
+    }
+    // served: each layer handed to the GPU as it is built (`runLayers`' decode step); whole: built, then one evaluation.
+    for ([_]usize{ 1, 3, 6 }) |rows| for ([_]bool{ true, false }) |served| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        const reps = 9;
+        var wall: [reps]f64 = undefined;
+        var handed: [reps]f64 = undefined;
+        var cpu_build: [reps]f64 = undefined;
+        var cpu_eval: [reps]f64 = undefined;
+        for (0..3 + reps) |rep| {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const t0 = monoUs();
+            const c0 = threadCpuUs();
+            var xl = x;
+            var pre = pre0;
+            var sh: Shared = .{};
+            var ev: std.ArrayList(A) = .empty;
+            defer ev.deinit(gpa);
+            for (lo..hi) |li| {
+                xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, .expand, izero);
+                try appendLayerState(gpa, &ev, &st.layers[li]);
+                if (served) {
+                    try ev.appendSlice(gpa, &.{ xl, pre });
+                    try asyncEvalAll(ev.items);
+                    ev.clearRetainingCapacity();
+                }
+            }
+            try ev.appendSlice(gpa, &.{ xl, pre });
+            const t1 = monoUs();
+            const c1 = threadCpuUs();
+            try evalAll(ev.items);
+            const t2 = monoUs();
+            const c2 = threadCpuUs();
+            if (rep >= 3) {
+                wall[rep - 3] = @as(f64, @floatFromInt(t2 - t0)) / layers;
+                handed[rep - 3] = @as(f64, @floatFromInt(t1 - t0)) / layers;
+                cpu_build[rep - 3] = @as(f64, @floatFromInt(c1 - c0)) / layers;
+                cpu_eval[rep - 3] = @as(f64, @floatFromInt(c2 - c1)) / layers;
+            }
+        }
+        for ([_]*[reps]f64{ &wall, &handed, &cpu_build, &cpu_eval }) |t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[plain-host] R={d} {s}: {d:.1} us a layer (least {d:.1}); the host handed the last layer over at {d:.1} us a layer, its thread busy {d:.1} us a layer building and handing over, {d:.1} in the final evaluation\n", .{ rows, if (served) "served, a layer handed over as built" else "whole, one evaluation", wall[reps / 2], wall[0], handed[reps / 2], cpu_build[reps / 2], cpu_eval[reps / 2] });
+    };
 }
 
 test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {

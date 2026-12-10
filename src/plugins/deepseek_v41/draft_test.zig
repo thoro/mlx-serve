@@ -346,6 +346,60 @@ test "dsv41 draft profile: a profiled draft times each stage and drafts the unpr
     for ([_]dsv41.DecodeProf.Stage{ .ds_in, .ds_attn, .ds_out, .ds_moe, .ds_expand, .ds_head, .ds_markov }) |stage| try testing.expect(p.us.get(stage) > 0);
 }
 
+/// Rank 1 of a tensor pair (`Loop`'s collectives): 16 states' group draft at block 3, plain and with the draft cuts
+/// (`dsv41-draft-early`, `dsv41-draft-free`), each draft's ids and confidence words compared. Returns the collectives
+/// that took rows an evaluation had committed in the arm with the cuts.
+fn roundCutArms(gpa: std.mem.Allocator, plant: bool) !usize {
+    const tp: @import("../../sdk/weights/shard.zig").Shard = .{ .rank = 1, .size = 2 };
+    const N = 16;
+    const gens: [N]u64 = @splat(0);
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = tp, .experts = 8, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_group_block = 3;
+    m.ds_want_conf = true;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try moreStates(fx, &buf, &ptrs);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast(9 * k + 1);
+    var want: [N]dsv41.DsparkDraft = undefined;
+    fixture.Loop.calls = 0;
+    fixture.Loop.committed = 0;
+    try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &want);
+    defer freeDrafts(gpa, &want);
+    const calls = fixture.Loop.calls;
+    try testing.expect(calls > 0);
+    try testing.expectEqual(@as(usize, 0), fixture.Loop.committed);
+    m.round_cuts = .{ .draft = true, .free = true };
+    m.round_cut_plant = plant;
+    const n0 = m.round_cut_n;
+    var got: [N]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &got);
+    defer freeDrafts(gpa, &got);
+    for (want, got) |a, b| {
+        try testing.expectEqualSlices(u32, a.ids, b.ids);
+        try testing.expectEqualSlices(u32, @ptrCast(a.confidence), @ptrCast(b.confidence));
+    }
+    try testing.expectEqual(2 * calls, fixture.Loop.calls);
+    try testing.expectEqual(n0[0] + 1, m.round_cut_n[0]);
+    try testing.expectEqual(n0[1] + 1, m.round_cut_n[1]);
+    return fixture.Loop.committed;
+}
+
+test "dsv41 draft cuts: a tensor rank's group draft handed over early and its handles let go under it keep 16 states' drafts, and no collective takes rows they committed" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), try roundCutArms(testing.allocator, false));
+}
+
+test "dsv41 draft cuts: control: an early hand-over that also commits the rows its sum takes is caught" {
+    if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try testing.expect(try roundCutArms(testing.allocator, true) > 0);
+}
+
 test "dsv41 draft block switch: a group draft at a group block of k is the draft of a k-token block, a lone draft keeps the model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
