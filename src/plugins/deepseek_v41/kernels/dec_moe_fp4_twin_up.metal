@@ -5,8 +5,7 @@ const uint lane = thread_index_in_simdgroup;
 const uint R = x_shape[0];
 const uint S = R * TOPK;
 const uint V = plan[0];
-// SHARED 0: the shared expert's items run as their own launch (`dec_moe_fp4_twin_shared_*`).
-const uint SG = !SHARED ? 0 : SPLIT ? (R + RG - 1) / RG : 1;
+const uint SG = SPLIT ? (R + RG - 1) / RG : 1;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
