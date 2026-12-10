@@ -19526,7 +19526,7 @@ test "dsv41 tensor plan: hiding the waits uses bit seven and needs the halves" {
     try testing.expectEqual(halves.word() | (1 << 7), hide.word());
     try testing.expectEqual(hide, try TpPlan.parse(hide.word()));
     // A worker that does not know the bit refuses it as it refuses bit 30.
-    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 30)));
+    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 24)));
 }
 
 test "dsv41 tensor plan: the CED rows use bit nineteen and need the halves" {
@@ -19535,7 +19535,7 @@ test "dsv41 tensor plan: the CED rows use bit nineteen and need the halves" {
     ced.seq_ced = true;
     try testing.expectEqual(halves.word() | (1 << 19), ced.word());
     try testing.expectEqual(ced, try TpPlan.parse(ced.word()));
-    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 30)));
+    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 24)));
 }
 
 test "dsv41 tensor plan: the replayed tail rows use bit twenty and need the halves" {
@@ -19544,7 +19544,7 @@ test "dsv41 tensor plan: the replayed tail rows use bit twenty and need the halv
     tail.tail_hide = true;
     try testing.expectEqual(halves.word() | (1 << 20), tail.word());
     try testing.expectEqual(tail, try TpPlan.parse(tail.word()));
-    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 30)));
+    try testing.expectError(error.DistBadMessage, TpPlan.parse(halves.word() | (1 << 24)));
 }
 
 test "dsv41 tensor plan: wide halves use bit twenty-one and need the halves" {
@@ -19553,7 +19553,7 @@ test "dsv41 tensor plan: wide halves use bit twenty-one and need the halves" {
     wide.half_wide = true;
     try testing.expectEqual(halves.word() | (1 << 21), wide.word());
     try testing.expectEqual(wide, try TpPlan.parse(wide.word()));
-    try testing.expectError(error.DistBadMessage, TpPlan.parse(wide.word() | (1 << 30)));
+    try testing.expectError(error.DistBadMessage, TpPlan.parse(wide.word() | (1 << 24)));
     // Without the halves the bit is refused, as rank 0 never sends it.
     var bare: TpPlan = .{ .seq_split = true };
     bare.half_wide = true;
@@ -19566,7 +19566,7 @@ test "dsv41 tensor plan: hidden picks use bit twenty-two and need the halves" {
     hide.picks_hide = true;
     try testing.expectEqual(halves.word() | (1 << 22), hide.word());
     try testing.expectEqual(hide, try TpPlan.parse(hide.word()));
-    try testing.expectError(error.DistBadMessage, TpPlan.parse(hide.word() | (1 << 30)));
+    try testing.expectError(error.DistBadMessage, TpPlan.parse(hide.word() | (1 << 24)));
     var bare: TpPlan = .{ .seq_split = true };
     bare.picks_hide = true;
     try testing.expectError(error.DistBadMessage, TpPlan.parse(bare.word()));
