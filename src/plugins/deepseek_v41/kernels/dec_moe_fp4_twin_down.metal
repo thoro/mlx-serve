@@ -12,15 +12,13 @@ constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 // MIX 1 takes the items column block by column block, every entry in turn (0: entry by entry): the same items.
 // MIX 2 takes them in runs of V + SG: a column block's SG shared passes, then the next V routed items entry by entry.
-// MIX 3 takes 2 where the plan has more than TH entries a thousand slots (spread routes), else 1. MIX 4 takes 2's runs
-// with the routed items of each DB entries in turn column block by column block (an expert's passes side by side).
+// MIX 3 takes 2 where the plan has more than TH entries a thousand slots (spread routes), else 1.
 const uint MX = MIX == 3 ? (V * 1000u > S * uint(TH) ? 2u : 1u) : uint(MIX);
 const uint EN = V + SG;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
   const uint b = item / EN, o = item % EN, j = b * V + o - SG;
-  const uint blk = j / (uint(DB) * CB), bb = max(1u, min(uint(DB), V - blk * uint(DB))), rem = j - blk * uint(DB) * CB;
-  const uint u = MX == 1 ? o : MX == 2 ? (o < SG ? o : SG + j / CB) : MX == 4 ? (o < SG ? o : SG + blk * uint(DB) + rem % bb) : item / CB;
-  const uint cb = MX == 1 ? b : MX == 2 ? (o < SG ? b : j % CB) : MX == 4 ? (o < SG ? b : rem / bb) : item % CB;
+  const uint u = MX == 1 ? o : MX == 2 ? (o < SG ? o : SG + j / CB) : item / CB;
+  const uint cb = MX == 1 ? b : MX == 2 ? (o < SG ? b : j % CB) : item % CB;
   const uint d0 = cb * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {
