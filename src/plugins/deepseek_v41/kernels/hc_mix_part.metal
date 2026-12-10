@@ -76,7 +76,8 @@ for (int rr = 0; rr < RT; rr += RU) {
       const float v = l + u < L ? float(x[size_t(l + u) * N + t + TG * i]) : 0.0f;
       #pragma clang loop unroll(full)
       for (int j = 0; j < MS; ++j) d[u][j] += v * fr[j][i];
-      ss[u] += v * v;
+      // The square sums are simdgroup 0's (a uniform branch).
+      if (sg == 0) ss[u] += v * v;
     }
   }
   #pragma clang loop unroll(full)
@@ -87,7 +88,9 @@ for (int rr = 0; rr < RT; rr += RU) {
       const float v = metal::simd_sum(d[u][j]);
       if (lane == 0) part[(size_t(l + u) * MIX + m0 + j) * G + g] = v;
     }
-    const float s = metal::simd_sum(ss[u]);
-    if (sg == 0 && lane == 0) pss[size_t(l + u) * G + g] = s;
+    if (sg == 0) {
+      const float s = metal::simd_sum(ss[u]);
+      if (lane == 0) pss[size_t(l + u) * G + g] = s;
+    }
   }
 }
