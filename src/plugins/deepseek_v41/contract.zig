@@ -1828,8 +1828,10 @@ const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwi
 /// rows_twin_kept.metal at each of `rtwin.kept_deals`: no scratch on one simdgroup, four staged partials a tile on
 /// two, the 16-row kernel's seven on eight.
 const rows_kept_l = blk: {
-    var l: [rtwin.kept_deals.len]metal.Launch = undefined;
-    for (&l, rtwin.kept_deals, rtwin.kept_names) |*o, d, name| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.keptHeader(d), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else 4 * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+    var l: [2][rtwin.kept_deals.len]metal.Launch = undefined;
+    for (&l, rtwin.kept_names, .{ false, true }) |*ls, names, short| for (ls, rtwin.kept_deals, names) |*o, d, name| {
+        o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.keptHeader(d, short), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else 4 * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+    };
     const final = l;
     break :blk final;
 };
@@ -5491,9 +5493,9 @@ fn registerBatch(set: *kc.Set) !void {
         });
     }
     // The kept twin at each deal `rtwin.keptDeal` hands out.
-    inline for (rtwin.kept_deals, 0..) |d, di| {
-        try kit.add(set, RowsFp8Kept, &rows_kept_l[di], .{ .sg = d.sg, .tiles = d.tiles }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d.sg, d.tiles }),
+    inline for (.{ false, true }) |short| inline for (rtwin.kept_deals, 0..) |d, di| {
+        try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d}{s} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d.sg, d.tiles, if (short) " short" else "" }),
             .nax = true,
             .accum = .f32,
             .depth = depthK,
@@ -5502,7 +5504,7 @@ fn registerBatch(set: *kc.Set) !void {
             .tiles = .{ .{ .size = 16 * d.tiles, .min = 17 }, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
             .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
         });
-    }
+    };
     const tune: rtwin.Tune = .{};
     try kit.add(set, RowsGrouped, &rows_wide_l, .{}, .{
         .name = "dsv41 rows_wide (batched fp_qmv_wide over a call's rows, 4 groups)",
@@ -5827,7 +5829,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             // A short K: `keptDeal` hands it one simdgroup and two tiles.
             var kept = try rtwin.Rows.build(.{ .kept = true });
             defer kept.deinit();
-            const r = try ours(RowsFp8Kept, a, &rows_kept_l[0], .{ .sg = 1, .tiles = 2 }, .{ .rows = 40, .n = 1024, .k = 1280 });
+            const r = try ours(RowsFp8Kept, a, &rows_kept_l[0][0], .{ .sg = 1, .tiles = 2 }, .{ .rows = 40, .n = 1024, .k = 1280 });
             const y = (try kept.fp8(m.s, r.c.args[2], r.c.args[0], r.c.args[1])).?;
             defer _ = mlx.mlx_array_free(y);
             try Expect.same(r.c, r.bytes, &.{y});

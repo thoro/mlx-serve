@@ -50,6 +50,8 @@ pub const Tune = struct {
     rb: u32 = 1,
     /// The mxfp8 linears on rows_twin_kept.metal at the deal `keptDeal` picks a call (`tiles` then idle for them).
     kept: bool = false,
+    /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
+    short: bool = false,
     /// The kept kernel summing its K partials last to first: the bit test's control, never served.
     plant: bool = false,
 
@@ -63,7 +65,7 @@ pub const Tune = struct {
 
     /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
     pub fn name(t: Tune, buf: *[32]u8) []const u8 {
-        if (t.kept) return std.fmt.bufPrint(buf, "kept nv{d} rb{d}", .{ t.nv, t.rb }) catch unreachable;
+        if (t.kept) return std.fmt.bufPrint(buf, "kept{s} nv{d} rb{d}", .{ if (t.short) " short" else "", t.nv, t.rb }) catch unreachable;
         return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}", .{ t.nv, t.rb }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}", .{ t.tiles, t.nv, t.rb })) catch unreachable;
     }
 };
@@ -92,6 +94,7 @@ pub const tunes = [_]Tune{
     .{ .tiles = 2 },
     .{ .tiles = 1 },
     .{ .kept = true },
+    .{ .kept = true, .short = true },
 };
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
@@ -134,13 +137,20 @@ pub fn naxHeader(comptime sg: u32) [:0]const u8 {
     return ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ std.fmt.comptimePrint("\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{32 * sg}));
 }
 /// The kept kernel's header at deal `d`: its simdgroups and tiles are text, so a lane declares only its tiles' tensors.
-pub fn keptHeader(comptime d: Deal) [:0]const u8 {
-    return ggemm.sentinel(naxHeader(d.sg) ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n", .{ d.sg, d.tiles }));
+pub fn keptHeader(comptime d: Deal, comptime short: bool) [:0]const u8 {
+    return ggemm.sentinel(naxHeader(d.sg) ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal") ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n#define DSV41_KEPT_SHORT {d}\n", .{ d.sg, d.tiles, @intFromBool(short) }));
 }
+/// The dequant pairs test's launch: both dequants over every code, scale byte and place.
+pub const pairs_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal"));
+pub const pairs_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_pairs.metal"));
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
 /// The deals `keptDeal` hands out, each its own kernel.
 pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2 }, .{ .sg = 2, .tiles = 2 }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 8, .tiles = 4 } };
-pub const kept_names = [_][*:0]const u8{ "dsv41_rows_fp8_kept_sg1_t2", "dsv41_rows_fp8_kept_sg2_t2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg8_t4" };
+/// Each deal's kernel name with today's dequant, then with the short one.
+pub const kept_names = [2][kept_deals.len][*:0]const u8{
+    .{ "dsv41_rows_fp8_kept_sg1_t2", "dsv41_rows_fp8_kept_sg2_t2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg8_t4" },
+    .{ "dsv41_rows_fp8_kept_sg1_t2_short", "dsv41_rows_fp8_kept_sg2_t2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_t3_short", "dsv41_rows_fp8_kept_sg8_t4_short" },
+};
 
 /// `d`'s place in `kept_deals`.
 pub fn keptIndex(d: Deal) ?usize {
@@ -237,8 +247,8 @@ pub const Rows = struct {
         errdefer for (kept[0..made]) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
-        inline for (kept_deals, kept_names) |d, name| {
-            kept[made] = try buildKernel(name, &fp8_ins, kept_source, comptime keptHeader(d));
+        inline for (kept_deals, 0..) |d, di| {
+            kept[made] = try buildKernel(kept_names[@intFromBool(tune.short)][di], &fp8_ins, kept_source, if (tune.short) comptime keptHeader(d, true) else comptime keptHeader(d, false));
             made += 1;
         }
         return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
@@ -649,7 +659,7 @@ test "dsv41 rows twin kept: partials summed last to first give other words where
 test "dsv41 rows twin meter: each mxfp8 projection back to back at 17 to 64 rows, today's deal and the kept one (DSV41_DEC_UBENCH)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
-    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }) };
+    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true }) };
     defer for (&deals) |*r| r.deinit();
     const names = [_][]const u8{ "q_kv", "wq_b", "wo_b" };
     // Launches an evaluation (no launch reads another's output, so MLX encodes them back to back) over `sets` weight
@@ -683,7 +693,48 @@ test "dsv41 rows twin meter: each mxfp8 projection back to back at 17 to 64 rows
                 if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / launches);
             };
             const d = keptDeal(width, c.n, c.k);
-            std.debug.print("[rows-kept-meter] {s} rows={d}: today {d:.1} us, kept sg{d} t{d} {d:.1} us, saved {d:.1}\n", .{ name, width, us[0], d.sg, d.tiles, us[1], us[0] - us[1] });
+            std.debug.print("[rows-kept-meter] {s} rows={d}: today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], d.sg, d.tiles, us[1], us[0] - us[1], us[2], us[0] - us[2] });
         }
     }
+}
+
+test "dsv41 rows twin dequant pairs: the short dequant gives today's word for every code and scale byte in each place, and another at the next scale (control)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    var b: Bag = .{};
+    defer b.deinit();
+    const k = try buildKernel("dsv41_rows_pairs", &.{"x"}, pairs_source, pairs_header);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    // Three fillers for a word's other bytes: zeros, ones, this pattern.
+    const filler: [8]u32 = @splat(0xA55AC33C);
+    const x = try b.add(mlx.mlx_array_new_data(&filler, &[_]c_int{8}, 1, .uint32));
+    const threads = 3 * 4 * 256 * 256;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 3 }, 2, .uint16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, mlx.gpuStream()));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    _ = try b.add(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+    const w = (mlx.mlx_array_data_uint16(y) orelse return error.NoData)[0 .. 3 * threads];
+    var off: usize = 0;
+    var control: usize = 0;
+    for (0..threads) |i| {
+        if (w[3 * i] != w[3 * i + 1]) {
+            if (off < 8) std.debug.print("[rows-kept] dequant: code 0x{x:0>2} scale {d} place {d} filler {d}: today 0x{x:0>4}, short 0x{x:0>4}\n", .{ i & 255, (i >> 8) & 255, (i >> 16) & 3, i >> 18, w[3 * i], w[3 * i + 1] });
+            off += 1;
+        }
+        control += @intFromBool(w[3 * i] != w[3 * i + 2]);
+    }
+    std.debug.print("[rows-kept] dequant pairs: {d} of {d} words differ; the next scale byte moves {d}\n", .{ off, threads, control });
+    try std.testing.expectEqual(@as(usize, 0), off);
+    // Every finite non-zero code at two scales in range lands on another word.
+    try std.testing.expect(control > threads / 2);
 }

@@ -1,7 +1,8 @@
 // rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with two free axes dealt another way. Each
 // tile's accumulator stays in the matrix op's destination tensor for a whole K partial (no copy in and out a fragment),
 // and a threadgroup holds SG simdgroups (8, 2 or 1), each running 8 / SG of the kernel's eight K partials one after the
-// other. The header names the deal (DSV41_KEPT_SG, DSV41_KEPT_NT tiles): a lane holds exactly its tiles' tensors. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
+// other. The header names the deal (DSV41_KEPT_SG, DSV41_KEPT_NT tiles, DSV41_KEPT_SHORT the short dequant): a lane holds
+// exactly its tiles' tensors. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
 // summed first to last (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to
 // first: the bit test's control.
 using Frag = BaseNAXFrag;
@@ -126,7 +127,11 @@ for (int pp = 0; pp < PPG; pp++) {
       for (short n = 0; n < TN; n++) {
         STEEL_PRAGMA_UNROLL
         for (short r = 0; r < 2; r++) {
+#if DSV41_KEPT_SHORT
+          const vec<Wtype, 4> v = dsv41_rows_fp8_x4_short(ws[n][r][f / 4][f % 4], ss[n][r]);
+#else
           const vec<Wtype, 4> v = dsv41_rows_fp8_x4<Wtype>(ws[n][r][f / 4][f % 4], ss[n][r]);
+#endif
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < 4; j++) {
             ct_b[8 * n + 4 * r + j] = v[j];
@@ -176,3 +181,4 @@ if (SG == 8) {
 }
 #undef DSV41_KEPT_SG
 #undef DSV41_KEPT_NT
+#undef DSV41_KEPT_SHORT
