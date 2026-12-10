@@ -2,6 +2,9 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 // Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#ifdef MSV_NAX_MEMFED
+#include <metal_tensor>
+#endif
 #define STEEL_CONST static constant constexpr const
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
 #define STEEL_PRAGMA_NO_UNROLL _Pragma("clang loop unroll(disable)")
@@ -408,6 +411,36 @@ struct TileLoader {
   }
 };
 
+#ifdef MSV_NAX_MEMFED
+// One 32-deep sub-step of 16 full rows with the unit reading its operands itself: the activations from device memory
+// (rows K apart) and the weight tile from threadgroup memory (rows BKP apart). It runs the K steps two 16-deep fragment
+// calls run, in their order, so the words are the same; no fragment is loaded.
+template <typename T, typename WT, int BKP>
+METAL_FUNC void mma_mem(
+    thread metal::vec<float, 8>& c0,
+    thread metal::vec<float, 8>& c1,
+    const device T* a,
+    const int K,
+    const threadgroup WT* b) {
+  using ext_t = metal::dextents<int, 2>;
+  using str_t = metal::array<int, 2>;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  tensor<device T, ext_t, metal::tensor_inline> a_t((device T*)a, ext_t(32, 16), str_t{1, K});
+  tensor<threadgroup WT, ext_t, metal::tensor_inline> b_t((threadgroup WT*)b, ext_t(32, 32), str_t{1, BKP});
+  auto a0 = a_t.template slice<32, 16>(0, 0);
+  auto b0 = b_t.template slice<32, 32>(0, 0);
+  auto c = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c[i] = c0[i]; c[8 + i] = c1[i]; }
+  op.run(a0, b0, c);
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+}
+#endif
+
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
 // (the tensor ops of the others are the ones tile_matmad_nax issues).
@@ -420,6 +453,13 @@ METAL_FUNC void sub_step(
     const short sgp_sm) {
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
+#ifdef MSV_NAX_MEMFED
+    static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
+    STEEL_PRAGMA_UNROLL
+    for (short mm = 0; mm < kTM; mm++) {
+      mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+    }
+#else
     NAXTile<T, kTM, kTK> Atile;
 
     volatile int compiler_barrier;
@@ -435,6 +475,7 @@ METAL_FUNC void sub_step(
         metal::bool_constant<true>{});
 
     (void)compiler_barrier;
+#endif
   } else {
     Btile.template load<WT, BKP, 1>(ws);
     STEEL_PRAGMA_UNROLL
@@ -653,10 +694,20 @@ METAL_FUNC void gather_db(
     STEEL_PRAGMA_UNROLL
     for (short kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
       NAXTile<WT, kTN, 2> Btile;
+#ifdef MSV_NAX_MEMFED
+      static_assert(kTN == 2, "one 16 x 32 x 32 call a row fragment");
+      // Only a fragment short of rows still takes the weight fragments.
+      if (rows % 16 != 0)
+#endif
       Btile.template load<WT, BKP, 1>(wb + kk1);
       const int k = kb * G::kBK + kk1;
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kTM; i++) {
+#ifdef MSV_NAX_MEMFED
+        if ((i + 1) * 16 <= rows) {
+          mma_mem<T, WT, BKP>(D.frag_at(i, 0), D.frag_at(i, 1), xs + size_t(i * 16) * K + k, K, wb + kk1);
+        } else
+#endif
         if (i < m_frags) {
           NAXTile<T, 1, 2> Atile;
           STEEL_PRAGMA_UNROLL

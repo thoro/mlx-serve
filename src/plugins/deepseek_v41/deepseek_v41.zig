@@ -15283,6 +15283,23 @@ test "dsv41 prompt experts k32: 32-deep matrix-unit calls give the 16-deep calls
     try promptExpertsPlanWords(.swapped);
 }
 
+test "dsv41 prompt experts memfed: memory-fed matrix-unit calls give the fragment calls' gate/up and down words on the served call and at every swept plan" {
+    try promptExpertsPlanWords(.memfed);
+}
+
+test "dsv41 prompt experts ubench, memory-fed matrix-unit calls: the same parts under moe-nax-memfed (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn()) return error.SkipZigTest;
+    try promptExpertsPlanWords(.memfed);
+    gather_nax.calls = .memfed;
+    gather_nax.dropKernels();
+    defer {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+    }
+    std.debug.print("[moe-ubench] the lines below: the plain gathers' matrix-unit calls memory-fed (moe-nax-memfed)\n", .{});
+    try promptExpertsUbench();
+}
+
 var k32_arm: ?gather_nax.Calls = null;
 
 /// The 32-deep build whose words are the 16-deep build's: the header's operand order, or the other one.

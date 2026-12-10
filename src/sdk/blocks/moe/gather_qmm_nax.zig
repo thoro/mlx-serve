@@ -13,12 +13,14 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 /// The gathers' matrix-unit calls: `deep` takes two 16-deep steps of K a call (`MSV_NAX_K32`), the same steps in the
 /// same order, so the same words; `swapped` is a test's planted control, the second step first, and `deep_alt` a
 /// test's other operand order for the weight fragments.
-pub const Calls = enum { k16, deep, swapped, deep_alt };
+/// `memfed`: a full 16-row fragment's 32-deep sub-step is one call that reads the activations and the weight tile
+/// from memory itself (`MSV_NAX_MEMFED`, the plain gathers: a prompt's down), the same K steps in the same order.
+pub const Calls = enum { k16, deep, swapped, deep_alt, memfed };
 /// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.
 pub var calls: ?Calls = null;
 
 fn callsNow() Calls {
-    return calls orelse if (env.on(.MOE_NAX_K32)) .deep else .k16;
+    return calls orelse if (env.on(.MOE_NAX_MEMFED)) .memfed else if (env.on(.MOE_NAX_K32)) .deep else .k16;
 }
 
 fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
@@ -27,6 +29,7 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
         .deep => "#define MSV_NAX_K32 1\n" ++ NAX_HEADER ++ tail,
         .swapped => "#define MSV_NAX_K32 2\n" ++ NAX_HEADER ++ tail,
         .deep_alt => "#define MSV_NAX_K32 3\n" ++ NAX_HEADER ++ tail,
+        .memfed => "#define MSV_NAX_MEMFED 1\n" ++ NAX_HEADER ++ tail,
     };
 }
 
