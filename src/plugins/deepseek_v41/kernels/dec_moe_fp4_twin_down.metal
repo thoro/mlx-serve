@@ -13,12 +13,18 @@ const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 // The items in runs of V + SG (MIX 1-4): a column block's SG shared passes, then V routed items, column block by
 // column block over every entry (MIX 1, 4) or entry by entry (2, 3); MIX 0 takes every shared item first, then the
 // routed ones entry by entry. The same items in every order.
-const uint EN = V + SG;
+// DUS (MIX 2): the routed items dealt from DUS streams of equal length, spt items at a time from each in turn, so
+// items of DUS regions of the plan's entries run side by side; a run's routed part takes LR of them.
 constexpr bool CBM = MIX == 1 || MIX == 4, EVEN = MIX >= 3;
+const uint spt = simdgroups_per_threadgroup, RI = V * CB;
+const uint LS = (RI + DUS * spt - 1) / (DUS * spt) * spt, LR = MIX == 2 ? (DUS * LS + CB - 1) / CB : V;
+const uint EN = SG + LR;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
-  const uint b = item / EN, o = item % EN, j = b * V + o - SG;
-  const uint u = MIX == 0 ? item / CB : (o < SG || CBM) ? o : SG + j / CB;
-  const uint cb = MIX == 0 ? item % CB : (o < SG || CBM) ? b : j % CB;
+  const uint b = item / EN, o = item % EN, j = b * LR + o - SG, c = j / spt;
+  const uint ri = MIX == 2 ? (c % DUS) * LS + (c / DUS) * spt + j % spt : j;
+  if (MIX == 2 && o >= SG && (j >= DUS * LS || ri >= RI)) continue;
+  const uint u = MIX == 0 ? item / CB : (o < SG || CBM) ? o : SG + ri / CB;
+  const uint cb = MIX == 0 ? item % CB : (o < SG || CBM) ? b : ri % CB;
   const uint d0 = cb * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {

@@ -94,6 +94,8 @@ pub const Tune = struct {
     /// Streams the gate/up pass's routed items are dealt from (with `smix` 0), a threadgroup's items from one: items of
     /// as many regions of the plan's entries run side by side.
     us: u8 = 1,
+    /// Streams the down pass's routed items are dealt from (with `dmix` 2), as `us` does for gate/up.
+    dus: u8 = 1,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -469,7 +471,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix }, .{ "DUS", t.dus } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -1053,6 +1055,7 @@ const TwinDownK = struct {
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
         g.int("MIX", t.dmix);
+        g.int("DUS", t.dus);
         g.dtype("T", adt);
         return g;
     }
