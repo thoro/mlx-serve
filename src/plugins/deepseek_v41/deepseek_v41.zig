@@ -12697,7 +12697,8 @@ fn shardArgmax(sc: *Scope, p: *const HeadPart, row: A) !A {
 /// states with one window length takes one batched call (`dkern.stage_attn.heads`), the words of each state's own
 /// `dsparkHeads`; a state alone, or a run the call declines, takes its own.
 pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, states: []const *State, rows: Proj, B: usize) !A {
-    if (states.len == 1) return stateHeads(sc, m, ly, si, states[0], rows);
+    // A state alone keeps its own chain unless both of the run's launches are on (`stage_attn.heads`).
+    if (states.len == 1 and m.stage_softmax == .off) return stateHeads(sc, m, ly, si, states[0], rows);
     const parts = try m.gpa.alloc(A, states.len);
     defer m.gpa.free(parts);
     var n: usize = 0;
@@ -12717,7 +12718,7 @@ pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, state
         }
         lo = hi;
     }
-    return sc.concat(parts[0..n], 0);
+    return if (n == 1) parts[0] else sc.concat(parts[0..n], 0);
 }
 
 /// One state's `dsparkHeads` against stage `si`'s window of its committed main rows.

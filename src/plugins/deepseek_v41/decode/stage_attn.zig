@@ -108,15 +108,23 @@ pub fn gemmInts(d: Deal) [9]struct { [*:0]const u8, c_int } {
     };
 }
 
+/// The table's rows for `g` states: at least two.
+pub fn tabRows(g: usize) usize {
+    return @max(g, 2);
+}
+
 /// Every state's product in one launch: `a` `[*, lda]` and `b` `[*, ldb]` (f32 or a half type), `tab` a state's (a's first row,
 /// b's first row, N, K), `ms` rows a state, `nw` output columns: `[parts, g ms, nw]` f32, each word MLX's call's on
 /// the state alone.
 pub fn products(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, tab: []const i32, ms: usize, nw: usize, d: Deal) !A {
-    std.debug.assert(tab.len % 4 == 0 and tab.len >= 8);
+    std.debug.assert(tab.len % 4 == 0 and tab.len >= 4);
     const g = tab.len / 4;
     const geo = gemmGeometry(d, g, ms, nw);
     const meta = [8]i32{ @intCast(g), @intCast(ms), @intCast(nw), mlx.getShape(a)[1], mlx.getShape(b)[1], 0, 0, 0 };
-    const ins = [_]A{ a, b, try sc.ints(tab, &.{ ci(g), 4 }), try sc.ints(&meta, &.{8}) };
+    // One state's table still holds two rows (the second unread), so MLX binds it as it binds every other.
+    var one: [8]i32 = @splat(0);
+    if (g == 1) @memcpy(one[0..4], tab);
+    const ins = [_]A{ a, b, try sc.ints(if (g == 1) &one else tab, &.{ ci(tabRows(g)), 4 }), try sc.ints(&meta, &.{8}) };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &geo.out, 3, .float32));
@@ -296,7 +304,8 @@ pub fn joins(m: *const dsv41.Dsv41Model, a: *const dsv41.State, b: *const dsv41.
 /// nothing to the row's sum, and the values' product reads the row without its pad.
 pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv41.Layer, si: usize, states: []const *dsv41.State, rows: dsv41.Proj, B: usize) !?A {
     const G = states.len;
-    if (G < 2 or G > MAX_STATES or B == 0 or B > 16) return null;
+    // A state alone joins only with both launches on (`stage_softmax`): its own chain is as short otherwise.
+    if (G < 1 or (G < 2 and m.stage_softmax == .off) or G > MAX_STATES or B == 0 or B > 16) return null;
     const dt = mlx.mlx_array_dtype(rows.kv);
     var wk: [MAX_STATES]usize = undefined;
     var off: [MAX_STATES + 1]usize = undefined;
@@ -347,6 +356,7 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const MS = B * H;
     // The products in one launch each (`products`), where MLX runs every state's on the kernels it copies.
     const gemm = m.stage_gemm != .off and gemmServes(device.naxAvailable(), device.tf32Matmul(), MS, Wk, hd);
+    if (G < 2 and !(gemm and softmaxServes(Wk) and mlx.mlx_array_size(ly.sink) == H)) return null;
     var tab: [4 * MAX_STATES]i32 = undefined;
     const jn: Join = if (even and !gemm) m.stage_join else .{};
     // A state's keys as one batch entry: a batched product reads each state's own rows.
@@ -506,7 +516,7 @@ const StageGemm = struct {
     }
 
     pub fn geometry(p: Params, s: kit.Shape) ?kit.metal.Geometry {
-        if (s.rows < 2 or s.rows > MAX_STATES or !gemmServes(true, true, s.n, s.k, HD)) return null;
+        if (s.rows < 1 or s.rows > MAX_STATES or !gemmServes(true, true, s.n, s.k, HD)) return null;
         const d = deal(p);
         const geo = gemmGeometry(d, s.rows, s.n, if (p.qk) s.k else HD);
         var g = kit.metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
@@ -524,7 +534,8 @@ const StageGemm = struct {
         for (0..G) |g| keys += keysOf(c.p, c.shape, g);
         const a = try c.add(aType(c.p), &.{ G * MS, if (c.p.qk) HD else c.shape.k });
         const b = try c.add(bType(c.p), &.{ keys, HD });
-        const tab = try c.add(.int32, &.{ G, 4 });
+        const tab = try c.add(.int32, &.{ tabRows(G), 4 });
+        @memset(tab, 0);
         const meta = try c.add(.int32, &.{8});
         // Sixteenths with 7 significant bits: every product is exact whatever the multiplier keeps of an f32 operand.
         for (a) |*v| v.* = @as(f64, @floatFromInt(rng.intRangeAtMost(i32, -64, 64))) / 16;
@@ -757,7 +768,7 @@ pub fn register(set: *kc.Set) !void {
             .out = .f32,
             .nax = true,
             .replaces = if (qk) "MLX's matmul of each state alone (its NAX split K)" else "MLX's matmul of each state alone (its regular NAX kernel)",
-            .served = &.{ .{ .rows = 16, .n = 96, .k = 131 }, .{ .rows = 16, .n = 160, .k = 133 }, .{ .rows = 5, .n = 192, .k = 70 }, .{ .rows = 2, .n = 160, .k = 133 } },
+            .served = &.{ .{ .rows = 16, .n = 96, .k = 131 }, .{ .rows = 16, .n = 160, .k = 133 }, .{ .rows = 5, .n = 192, .k = 70 }, .{ .rows = 1, .n = 160, .k = 133 } },
         });
     };
     try kit.add(set, StageRows, &launch_decl, .{ .dt = .bfloat16 }, .{
