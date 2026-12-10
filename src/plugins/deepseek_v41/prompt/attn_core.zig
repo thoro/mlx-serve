@@ -69,8 +69,6 @@ pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
     plant: bool = false,
-    /// A ubench's model (`win_qk_run`), never served.
-    run: bool = false,
 
     pub fn parse(v: ?[]const u8) ?Win {
         const t = v orelse return .{};
@@ -144,13 +142,6 @@ pub const win_pv_subs = [_]Sub{.{
         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "}\n" ++
         "for (int ks = ws; ks < steps; ks++) {\n",
-}};
-
-/// A ubench's model of scores over a run's shared keys, on the window-read text: every row of a run of `Wk` rows
-/// reads the same `W` keys, the run's own rows of `kw` (`[runs * W, D]`), with nothing staged.
-pub const win_qk_run = [_]Sub{.{
-    .old = "const int wr = wp + l - (W - 1) + kt * KT;\nconst bool direct = (kt + 1) * KT <= W && wr >= 0 && wr + KT <= Wk;\n",
-    .new = "const int wr = (l / Wk) * W + kt * KT;\nconst bool direct = true;\n",
 }};
 
 /// The planted control's statements: the direct read starts one key late.
@@ -253,9 +244,6 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     const qk_plant = try rewrite(a, qk, &win_qk_plant);
     defer a.free(qk_plant);
     try testing.expect(!std.mem.eql(u8, qk, qk_plant));
-    const qk_run = try rewrite(a, qk, &win_qk_run);
-    defer a.free(qk_run);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, qk_run, "const bool direct = true;\n"));
     const s_io = [_]twins.Io{.{ .name = "s", .mtype = "float" }};
     const ring = try twins.derive(a, qk, mpp_header, &s_io, &.{});
     defer a.free(ring);
