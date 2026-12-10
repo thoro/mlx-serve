@@ -15,7 +15,14 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
-    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
+    // SX: the shared pass's lanes take their CS columns at once (`dec_twin_up_shared_w`).
+    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) {
+      if (SX != 0) {
+        dec_twin_up_shared_w_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
+      } else {
+        dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
+      }
+    }
     continue;
   }
   const uint s0 = plan[1 + u - SG], s1 = plan[2 + u - SG];
