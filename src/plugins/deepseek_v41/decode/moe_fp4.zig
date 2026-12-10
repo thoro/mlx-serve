@@ -75,6 +75,8 @@ pub const Tune = struct {
     sdw: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
     srg: u8 = 0,
+    /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
+    from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
     /// the difference to the whole twin is the shared expert's time.
     probe_no_shared: bool = false,
@@ -114,6 +116,8 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // Every exact change measured faster, m1's and m2's: m1's plan kernel and 3 slots a routed pass, with the shared
     // pass kept at 4 rows, its down at 4 columns a lane, and the gate at 2 experts and 4 rows a simdgroup by words.
     .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
+    // `m2` with the twin from 4 rows: a lone request's verify of 6 rows runs it too.
+    .{ .name = "m2-f4", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .from = 4 } },
     .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
     .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
 };
@@ -1493,7 +1497,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m2", "all", "m2-rg2-s4" };
+const ffn_deals = [_][]const u8{ "default", "m2" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1505,7 +1509,7 @@ fn rankFixture(gpa: std.mem.Allocator) !*fixture.Fixture {
     return fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
 }
 
-test "dsv41 dec moe_fp4 twin: each row of a call of 16 to 64 rows has its own launch's words, every deal the bench times" {
+test "dsv41 dec moe_fp4 twin: each row of a call of 1 to 64 rows has its own launch's words, every deal the bench times" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try rankFixture(gpa);
@@ -1515,7 +1519,7 @@ test "dsv41 dec moe_fp4 twin: each row of a call of 16 to 64 rows has its own la
     const dim = m.cfg.hidden_size;
     var prng = std.Random.DefaultPrng.init(0x7417);
     var bad: usize = 0;
-    for ([_]usize{ 16, 24, 32, 48, 64 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
+    for ([_]usize{ 1, 2, 3, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
         var ids: [twin_rows * TOPK]u32 = undefined;
@@ -2133,7 +2137,7 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
 
 /// Deals the routes bench no longer times.
 fn benchSkips(name: []const u8) bool {
-    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g8192", "cs2-dc4-split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g8192", "cs2-dc4-split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192", "rg2", "rg3", "rg3-s4", "plan-sdw-rg3-s4", "plan-sdw-rg2-s4" }) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
 
@@ -2204,7 +2208,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         // No file there: sets drawn from a popularity curve fitted to the dump's unions (`synthRoutes`).
         std.debug.print("[route-bench] no dump at {s}: synthetic routes\n", .{path});
         var sp = std.Random.DefaultPrng.init(0x5e7);
-        for ([_]usize{ 16, 32, 48, 54, 58, 64 }) |rows| for (0..6) |_| {
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 8, 12, 16, 32, 48, 58, 64 }) |rows| for (0..6) |_| {
             const ids = try gpa.alloc(u32, rows * TOPK);
             synthRoutes(sp.random(), rows, ids);
             try sets.append(gpa, .{ .rows = rows, .ids = ids });
