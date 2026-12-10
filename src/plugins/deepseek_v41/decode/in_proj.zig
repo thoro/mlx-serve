@@ -179,6 +179,8 @@ pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
 pub fn run(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A) !?Out {
     var p = plan(m, ly, x) orelse return null;
     p.np = passesFor(p, m.in_proj_np);
+    // With several quads a threadgroup the stream is collapsed in few threadgroups, so one launch serves more rows.
+    if (p.np > 1 and p.rows <= m.in_proj_fuse_rows) p.fuse = true;
     return try launch(sc, k, p, argsOf(ly, x, cpre, try v41.hcEps(sc, m)));
 }
 
@@ -1143,10 +1145,17 @@ test "dsv41 in_proj passes: 2, 4 and 8 quads of rows a threadgroup give the one-
             const p1 = plan(m, ly, x) orelse return error.Declined;
             const a = argsOf(ly, x, cpre, try v41.hcEps(&sc, m));
             const want = try launch(&sc, &k, p1, a);
-            for ([_]usize{ 2, 4, 8 }) |np| {
+            // 2 / 4 / 8 quads a threadgroup as the plan stands, then with the stream collapsed in the launch itself at
+            // every row count (one launch where 3 to 6 rows take two today).
+            for ([_][2]usize{ .{ 2, 0 }, .{ 4, 0 }, .{ 8, 0 }, .{ 1, 1 }, .{ 2, 1 }, .{ 4, 1 }, .{ 8, 1 } }) |v| {
+                const np = v[0];
                 var p = p1;
                 p.np = passesFor(p1, np);
                 if (p.np != np) continue;
+                if (v[1] == 1) {
+                    if (p1.fuse) continue;
+                    p.fuse = true;
+                }
                 const got = try launch(&sc, &k, p, a);
                 const off = try launch(&sc, &planted, p, a);
                 var same = true;
@@ -1156,15 +1165,15 @@ test "dsv41 in_proj passes: 2, 4 and 8 quads of rows a threadgroup give the one-
                     if (!try fixture.sameWords(w, t[2].?)) moved = true;
                 };
                 if (!same) {
-                    std.debug.print("\n[in-proj-passes] layer {d} rows={d} passes={d}: DIFFERS from one quad a threadgroup\n", .{ li, rows, np });
+                    std.debug.print("\n[in-proj-passes] layer {d} rows={d} passes={d} one-launch={d}: DIFFERS from today's launch\n", .{ li, rows, np, v[1] });
                     return error.TestUnexpectedResult;
                 }
-                try testing.expect(moved);
+                if (np > 1) try testing.expect(moved);
                 cases += 1;
             }
         };
     }
-    std.debug.print("\n[in-proj-passes] {d} cases (5 layers, 1 to 6 rows, 2 / 4 / 8 quads a threadgroup): the one-quad words; the planted row differs\n", .{cases});
+    std.debug.print("\n[in-proj-passes] {d} cases (5 layers, 1 to 6 rows, 2 / 4 / 8 quads a threadgroup, and one launch at 3 to 6 rows with 1 / 2 / 4 / 8): today's words; the planted row differs\n", .{cases});
     try testing.expect(cases > 0);
 }
 

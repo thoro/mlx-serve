@@ -750,6 +750,10 @@ pub const Dsv41Model = struct {
     /// (`dkern.in_proj.passesFor`); a free axis, each rank reads its own. The MoE launches' own axes
     /// (`dsv41-moe-up-tg`, `dsv41-moe-down-passes`) live on `Dec.moe_fp4`.
     in_proj_np: u8 = 1,
+    /// `dsv41-in-proj-fuse-rows=<rows>`: with `in_proj_np` past 1, calls of up to this many rows collapse the stream in
+    /// the in_proj launch itself (today 1 and 2 rows do) instead of a stage launch before it. The same statements, so
+    /// the same words; each rank reads its own.
+    in_proj_fuse_rows: u8 = 2,
     /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
     /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
     /// rank reads its own.
@@ -2541,7 +2545,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.solo_wo_b = env.on(.DSV41_SOLO_WO_B) and mlx.streamIsGpu(s);
     if (env.span(.DSV41_WO_A_DEAL)) |t| {
         m.wo_a_deal = dkern.wo_a.Deal.parse(t);
-        if (m.wo_a_deal) |d| log.info("deepseek_v41: dsv41-wo-a-deal: wo_a at 1 to 3 rows runs {d} simdgroups a threadgroup and {d} weight passes\n", .{ d.nsg, d.np }) else log.warn("deepseek_v41: dsv41-wo-a-deal={s} is not <simdgroups>x<passes>: off\n", .{t});
+        if (m.wo_a_deal) |d| log.info("deepseek_v41: dsv41-wo-a-deal: wo_a at 1 to 3 rows runs {d} simdgroups a threadgroup and {d} weight passes, at 4 to 6 rows {d} passes on the matrix units\n", .{ d.nsg, d.np, d.nax_np }) else log.warn("deepseek_v41: dsv41-wo-a-deal={s} is not <simdgroups>x<passes>: off\n", .{t});
     }
     m.ffn_pre_ge = switch (env.int(.DSV41_FFN_PRE_ONE, usize, 0)) {
         0 => 0,
@@ -2553,7 +2557,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     };
     if (!mlx.streamIsGpu(s)) m.ffn_pre_ge = 0;
     m.in_proj_np = @intCast(std.math.clamp(env.int(.DSV41_IN_PROJ_PASSES, usize, 1), 1, 16));
-    if (m.in_proj_np > 1) log.info("deepseek_v41: dsv41-in-proj-passes: the decode in_proj launch takes {d} quads of rows a threadgroup\n", .{m.in_proj_np});
+    m.in_proj_fuse_rows = @intCast(std.math.clamp(env.int(.DSV41_IN_PROJ_FUSE_ROWS, usize, 2), 2, dkern.max_rows));
+    if (m.in_proj_np > 1) log.info("deepseek_v41: dsv41-in-proj-passes: the decode in_proj launch takes {d} quads of rows a threadgroup, one launch up to {d} rows\n", .{ m.in_proj_np, m.in_proj_fuse_rows });
     m.route_one_barrier = env.on(.DSV41_ROUTE_ONE_BARRIER) and mlx.streamIsGpu(s);
     if (m.route_one_barrier) log.info("deepseek_v41: dsv41-route-one-barrier: a decode call of up to {d} rows takes its top-k with one barrier a pick\n", .{dkern.max_rows});
     m.attn_fresh = env.on(.DSV41_ATTN_FRESH) and mlx.streamIsGpu(s);
@@ -21483,7 +21488,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0, r1b: bool = false, one_rows: u8 = dkern.max_rows, up_tg: c_int = 64, down_np: usize = 1, in_np: u8 = 1 };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0, r1b: bool = false, one_rows: u8 = dkern.max_rows, up_tg: c_int = 64, down_np: usize = 1, in_np: u8 = 1, in_fuse: u8 = 2 };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
@@ -21518,8 +21523,19 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         const downs = [_]usize{ 4, 16, 64 };
         const both = [_][2]usize{ .{ 256, 16 }, .{ 1024, 16 }, .{ 256, 64 }, .{ 1024, 64 } };
         const ins = [_]u8{ 2, 4, 8 };
-        var out: [ups.len + downs.len + both.len + ins.len + 2]Arm = undefined;
+        var out: [ups.len + downs.len + both.len + ins.len + 2 + 6]Arm = undefined;
         var n: usize = 0;
+        // 3 to 6 rows: in_proj as one launch, wo_a's matrix-unit arm in passes.
+        for ([_]u8{ 4, 8 }) |q| {
+            out[n] = .{ .name = std.fmt.comptimePrint("in_proj passes {d}, one launch", .{q}), .in_np = q, .in_fuse = dkern.max_rows, .cuts = &.{ .feed, .in_proj, .wq_b }, .min_rows = 3 };
+            n += 1;
+        }
+        out[n] = .{ .name = "default (in_proj, wo_a)", .cuts = &.{ .feed, .in_proj, .wq_b, .picks, .attn, .wo_a }, .min_rows = 3 };
+        n += 1;
+        for ([_]u8{ 2, 4, 8 }) |q| {
+            out[n] = .{ .name = std.fmt.comptimePrint("wo_a matrix-unit passes {d}", .{q}), .deal = .{ .nax_np = q }, .cuts = &.{ .attn, .wo_a }, .min_rows = 4 };
+            n += 1;
+        }
         out[n] = .{ .name = "default (moe)", .cuts = &.{ .ffn_pre, .moe } };
         n += 1;
         for (ups) |t| {
@@ -21568,6 +21584,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             m.route_one_barrier = arm.r1b;
             m.ffn_pre_rows = arm.one_rows;
             m.in_proj_np = arm.in_np;
+            m.in_proj_fuse_rows = arm.in_fuse;
             if (m.dec.moe_fp4) |*k| {
                 k.up_tg = arm.up_tg;
                 k.down_np = arm.down_np;
@@ -21593,6 +21610,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.route_one_barrier = false;
         m.attn_fresh = false;
         m.in_proj_np = 1;
+        m.in_proj_fuse_rows = 2;
         if (m.dec.moe_fp4) |*k| {
             k.up_tg = 64;
             k.down_np = 1;

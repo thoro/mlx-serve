@@ -26,7 +26,7 @@ if constexpr (NAX) {
     rows.w[j] = (const device uint4*)w + row * (KW / 4) + hh * (D / 16) + f4;
     rows.s[j] = scales + row * KG + hh * (D / 32) + (f4 >> 1);
   }
-  const dsv41_nax_first first = dsv41_nax_head(rows);
+  dsv41_nax_first first = dsv41_nax_head(rows);
 
   // Each row's split weights and 1 / total, then the head: pairs of channels, a thread R of them.
   if (tid < R) {
@@ -60,14 +60,27 @@ if constexpr (NAX) {
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
   const bool live = int(fm) < R;
-  float acc[16];
-  for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-  dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
-  if (live) {
-    const uint col = row0 + uint(f4) * 4u;
-    for (int i = 0; i < 4; ++i) {
-      metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + i, acc[i], metal::memory_order_relaxed);
-      metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + 16 + i, acc[8 + i], metal::memory_order_relaxed);
+  // NP weight passes of NSG * NR outputs each over the one merged head.
+  #pragma clang loop unroll(disable)
+  for (int ps = 0; ps < NP; ++ps) {
+    const uint rowp = row0 + uint(ps * NSG * NR);
+    if (ps > 0) {
+      for (int j = 0; j < 4; ++j) {
+        const uint row = rowp + uint(fm) + 8u * uint(j);
+        rows.w[j] = (const device uint4*)w + row * (KW / 4) + hh * (D / 16) + f4;
+        rows.s[j] = scales + row * KG + hh * (D / 32) + (f4 >> 1);
+      }
+      first = dsv41_nax_head(rows);
+    }
+    float acc[16];
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
+    if (live) {
+      const uint col = rowp + uint(f4) * 4u;
+      for (int i = 0; i < 4; ++i) {
+        metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + i, acc[i], metal::memory_order_relaxed);
+        metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + int(fm)) * OW + col + 16 + i, acc[8 + i], metal::memory_order_relaxed);
+      }
     }
   }
 } else {

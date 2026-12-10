@@ -55,21 +55,30 @@ const NAX_NSG = 4;
 const NAX_NR = 32;
 const nax_rows = 4;
 
-/// A free axis of the vector units' arm: `nsg` simdgroups a threadgroup and `np` weight passes of `nsg * NR` outputs
-/// each, the head merged once for all of them. Every deal gives the same words (a row and head's partial is the same
-/// lane sums; the heads are added in head order); the matrix units' arm has one deal.
+/// A free axis: `nsg` simdgroups a threadgroup and `np` weight passes of `nsg * NR` outputs each on the vector units'
+/// arm (1 to 3 rows), `nax_np` passes of its 128 outputs on the matrix units' arm (4 to 6 rows), the head merged once
+/// for all of them. Every deal gives the same words (a row and head's partial is the same sums; the heads are added
+/// in head order).
 pub const Deal = struct {
     nsg: u8 = NSG,
     np: u8 = 1,
+    nax_np: u8 = 1,
     /// A meter's cut (`dsv41 solo cut ubench`), never served: the launch returns at its start (1), after the merge (2)
     /// or after the partials (3), its outputs unwritten.
     cut: u8 = 0,
 
-    /// `<simdgroups>x<passes>`; null where the text is not that.
+    /// `<simdgroups>x<passes>` or `<simdgroups>x<passes>x<matrix-unit passes>`; null where the text is not that.
     pub fn parse(t: []const u8) ?Deal {
-        const x = std.mem.indexOfScalar(u8, t, 'x') orelse return null;
-        const d: Deal = .{ .nsg = std.fmt.parseInt(u8, t[0..x], 10) catch return null, .np = std.fmt.parseInt(u8, t[x + 1 ..], 10) catch return null };
-        return if (d.nsg >= 1 and d.nsg <= 32 and d.np >= 1) d else null;
+        var it = std.mem.splitScalar(u8, t, 'x');
+        var v: [3]u8 = .{ 0, 0, 1 };
+        var n: usize = 0;
+        while (it.next()) |part| : (n += 1) {
+            if (n == 3) return null;
+            v[n] = std.fmt.parseInt(u8, part, 10) catch return null;
+        }
+        if (n < 2) return null;
+        const d: Deal = .{ .nsg = v[0], .np = v[1], .nax_np = v[2] };
+        return if (d.nsg >= 1 and d.nsg <= 32 and d.np >= 1 and d.nax_np >= 1) d else null;
     }
 };
 
@@ -96,7 +105,7 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 pub fn planDeal(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, nax: bool, deal: Deal) ?Plan {
     const nsg: c_int = if (nax) NAX_NSG else deal.nsg;
     const nr: c_int = if (nax) NAX_NR else NR;
-    const np: c_int = if (nax) 1 else deal.np;
+    const np: c_int = if (nax) deal.nax_np else deal.np;
     const nt = nsg * nr * np;
     if (nsg < 1 or nsg > 32 or np < 1) return null;
     if (rows < 1 or rows > decode.max_rows or splits < 1 or splits > 8 or dim != HD or groups < 1 or @mod(heads, groups) != 0) return null;
@@ -656,7 +665,7 @@ const sweep = [_]Deal{
     .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 },
 };
 
-test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 1 to 3 rows, on a whole model and a tensor rank, and heads added last to first do not" {
+test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 1 to 6 rows, on a whole model and a tensor rank, and heads added last to first do not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const kern = try build();
@@ -683,8 +692,11 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
         for (&periods, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
         const sinka = try sc.keep(upload(sink, &.{ 1, ci(H), 1 }));
         const per = try sc.keep(upload(&periods, &.{RD / 2}));
-        for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 1, 4 }, .{ 3, 1 } }) |rs| {
+        for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 1, 4 }, .{ 3, 1 }, .{ 4, 8 }, .{ 5, 8 }, .{ 6, 8 }, .{ 6, 4 } }) |rs| {
             const R, const S = rs;
+            // On the matrix units (4 to 6 rows) the deal is its passes.
+            const nax_sweep = [_]Deal{ .{ .nax_np = 2 }, .{ .nax_np = 4 }, .{ .nax_np = 8 } };
+            const deals: []const Deal = if (useNax(ci(R))) &nax_sweep else &sweep;
             const parts = try makeParts(gpa, 300 + R * 10 + S, R, H, S, HD);
             defer gpa.free(parts.pacc);
             defer gpa.free(parts.pm);
@@ -697,10 +709,10 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
             // In f32 (the sums themselves: the planted head order shows there) and in the served bf16.
             for ([_]mlx.mlx_dtype{ .float32, act }) |odt| {
                 const want = (try launch(&sc, kern, RD, odt, ins, counter, null)) orelse return error.Declined;
-                for (sweep) |d| {
+                for (deals) |d| {
                     const got = (try launchDeal(&sc, kern, RD, odt, ins, counter, null, d)) orelse return error.Declined;
                     if (!try fixture.sameWords(want, got)) {
-                        std.debug.print("\n[wo-a-deal] G={d} R={d} S={d} deal {d}x{d} {s}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np, @tagName(odt) });
+                        std.debug.print("\n[wo-a-deal] G={d} R={d} S={d} deal {d}x{d}x{d} {s}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np, d.nax_np, @tagName(odt) });
                         return error.TestUnexpectedResult;
                     }
                 }
@@ -711,16 +723,20 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
                     return error.TestUnexpectedResult;
                 }
                 // The planted text on a swept deal is caught too: the deal's own sum is what the test reads.
-                const off2 = (try launchDeal(&sc, planted, RD, odt, ins, counter, null, .{ .nsg = 8, .np = 8 })) orelse return error.Declined;
+                const off2 = (try launchDeal(&sc, planted, RD, odt, ins, counter, null, .{ .nsg = 8, .np = 8, .nax_np = 4 })) orelse return error.Declined;
                 try testing.expect(!try fixture.sameWords(want, off2));
             }
         }
     }
-    std.debug.print("\n[wo-a-deal] {d} deals x 2 shapes x 5 (rows, splits): the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
+    std.debug.print("\n[wo-a-deal] {d} deals at 1 to 3 rows and 2 / 4 / 8 matrix-unit passes at 4 to 6 rows, x 2 shapes: the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
 }
 
 test "dsv41 wo_a deal: a deal's text parses, and a deal that does not cut the outputs is declined" {
     try testing.expectEqual(Deal{ .nsg = 16, .np = 4 }, Deal.parse("16x4").?);
+    try testing.expectEqual(Deal{ .nsg = 8, .np = 4, .nax_np = 2 }, Deal.parse("8x4x2").?);
+    try testing.expect(Deal.parse("8x4x2x1") == null);
+    try testing.expect(planDeal(6, 32, 8, 512, 4, 1024, RD, true, .{ .nax_np = 4 }) != null);
+    try testing.expect(planDeal(6, 32, 8, 512, 4, 1024, RD, true, .{ .nax_np = 3 }) == null);
     try testing.expect(Deal.parse("16") == null);
     try testing.expect(Deal.parse("0x4") == null);
     try testing.expect(Deal.parse("8x0") == null);
