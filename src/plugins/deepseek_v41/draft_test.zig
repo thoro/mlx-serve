@@ -740,3 +740,98 @@ test "dsv41 draft attn ubench: 2, 8 and 16 states' draft with the batched stage 
         };
     }
 }
+
+/// One profiled-or-not draft split on the host's clock: the graph built, handed to the GPU, and read.
+const HostSplit = struct { build: f64, submit: f64, wait: f64 };
+
+fn draftHostSplit(fx: *fixture.Fixture, states: []const *dsv41.State, t1s: []const u32) !HostSplit {
+    const reps = 20;
+    var b: [reps]f64 = undefined;
+    var s: [reps]f64 = undefined;
+    var w: [reps]f64 = undefined;
+    for (0..reps + 3) |i| {
+        var sc = dsv41.Scope.init(fx.gpa, fx.m.s);
+        defer sc.deinit();
+        const t0 = nowUs();
+        const g = try dsv41.batchGraph(&sc, fx.m, fx.gpa, states, t1s, false);
+        const t1 = nowUs();
+        const v = mlx.mlx_vector_array_new_data(&[_]A{g.ids}, 1);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_async_eval(v));
+        const t2 = nowUs();
+        try mlx.check(mlx.mlx_eval(v));
+        const t3 = nowUs();
+        if (i >= 3) {
+            b[i - 3] = @floatFromInt(t1 - t0);
+            s[i - 3] = @floatFromInt(t2 - t1);
+            w[i - 3] = @floatFromInt(t3 - t2);
+        }
+    }
+    return .{ .build = median(&b) / 1e3, .submit = median(&s) / 1e3, .wait = median(&w) / 1e3 };
+}
+
+test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by host step, 1 to 16 states at blocks of 3 and 5 (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    const Case = struct { n: usize, b: usize };
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 1, .b = 5 } }) |c| {
+        m.ds_block = c.b;
+        m.ds_group_block = 0;
+        const states = ptrs[0..c.n];
+        var out: [N]dsv41.DsparkDraft = undefined;
+        const reps = 30;
+        var t: [reps]f64 = undefined;
+        for (0..reps + 4) |i| {
+            const t0 = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, states, gens[0..c.n], t1s[0..c.n], false, out[0..c.n]);
+            if (i >= 4) t[i - 4] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, out[0..c.n]);
+        }
+        const hs = try draftHostSplit(fx, states, t1s[0..c.n]);
+        m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
+        defer m.draft_prof = null;
+        const profiled = 12;
+        for (0..profiled) |_| {
+            try dsv41.dsparkDraftBatched(m, gpa, states, gens[0..c.n], t1s[0..c.n], false, out[0..c.n]);
+            freeDrafts(gpa, out[0..c.n]);
+        }
+        const p = &m.draft_prof.?;
+        std.debug.print("[draft-stages] states={d} block={d} rows={d} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.n, c.b, c.n * c.b, median(&t) / 1e3, hs.build, hs.submit, hs.wait });
+        var total: f64 = 0;
+        for (std.enums.values(dsv41.DecodeProf.Stage)) |stage| {
+            const us = p.us.get(stage);
+            if (us == 0 or stage == .between) continue;
+            const ms = @as(f64, @floatFromInt(us)) / 1e3 / profiled;
+            total += ms;
+            std.debug.print(" {s}={d:.3}", .{ @tagName(stage), ms });
+        }
+        std.debug.print(" total={d:.3}\n", .{total});
+    }
+}
+
