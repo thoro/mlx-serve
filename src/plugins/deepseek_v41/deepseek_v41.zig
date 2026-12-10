@@ -17761,6 +17761,75 @@ test "dsv41 dense staged ubench: a rank's prompt GEMMs a 16384-row half, MLX's m
     }
 }
 
+test "dsv41 dense memfed layers ubench: a tensor rank's two wide encoder layers over a 32768-row chunk, plain against dsv41-dense-memfed and its parts (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Rank 0 of a pair on the plan and the prompt paths a NAX pair's load takes, layers 2 (an index source) and 3; the
+    // other rank's parts never arrive (a sum is this rank's part, a gather pads with zeros). Unprofiled: the stages
+    // overlap as MLX schedules them.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_ced = true, .tail_hide = true, .half_wide = true, .picks_hide = true, .plan = true, .tail_ride = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .hc_t = .r8, .dense_t = dense_tiles.pair });
+    defer fx.deinit();
+    const m = fx.m;
+    const rows = 32768;
+    const x = try fx.stream(rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(rows);
+    defer _ = mlx.mlx_array_free(pre);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    const Arm = struct { name: []const u8, route: ?dense_tiles.Variant = null, memfed: bool = false, rows_y: bool = false };
+    const arms = [_]Arm{
+        .{ .name = "plain" },
+        .{ .name = "dsv41-dense-memfed", .route = .ultra, .memfed = true, .rows_y = true },
+        .{ .name = "memfed calls in the in-tree launches only", .memfed = true },
+        .{ .name = "woa group rows only", .rows_y = true },
+        .{ .name = "routing to the in-tree loop only", .route = .ultra },
+    };
+    defer {
+        ggemm.staged = null;
+        ggemm.memfed = false;
+        wpiece.group_rows = null;
+        m.dense_route = null;
+        ggemm.dropKernels();
+        wpiece.dropKernel();
+    }
+    const reps = 5;
+    var ms: [arms.len][reps]f64 = undefined;
+    var same: [arms.len]bool = @splat(true);
+    var want: [2]A = .{ none, none };
+    defer for (want) |w| if (w.ctx != null) {
+        _ = mlx.mlx_array_free(w);
+    };
+    // The arms in turn, each from position 0 on a fresh state; the first round warms and checks the words.
+    for (0..reps + 1) |rep| for (arms, 0..) |a, ai| {
+        ggemm.staged = .off;
+        ggemm.memfed = a.memfed;
+        wpiece.group_rows = if (a.rows_y) .on else .off;
+        m.dense_route = a.route;
+        ggemm.dropKernels();
+        wpiece.dropKernel();
+        fixture.Group.begin(0);
+        const t0 = monoUs();
+        const out = try workerStep(m, gpa, x, pre, 0, false, false);
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        const t = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+        if (rep == 0 and ai == 0) {
+            want = out;
+        } else {
+            if (rep == 0) for (want, out) |w, o| {
+                if (!try fixture.sameWords(w, o)) same[ai] = false;
+            };
+            for (out) |o| _ = mlx.mlx_array_free(o);
+        }
+        _ = mlx.mlx_clear_cache();
+        if (rep > 0) ms[ai][rep - 1] = t;
+    };
+    for (&ms) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
+    for (arms, &ms, same) |a, v, sm| std.debug.print("[dense-layers] {s}: {d:.1} ms two layers ({d:.1}-{d:.1}, n={d}), {d:.3} of plain{s}\n", .{ a.name, v[reps / 2], v[0], v[reps - 1], reps, v[reps / 2] / ms[0][reps / 2], if (sm) ", same words" else ", WORDS DIFFER" });
+    for (same) |sm| try testing.expect(sm);
+}
+
 test "dsv41 dense keep: the bill is the encoder layers' dense weights, and nothing without an encoder split" {
     const fixture = @import("decode/fixture.zig");
     var c = try fixture.releaseConfig();
