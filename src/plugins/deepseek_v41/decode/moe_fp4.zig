@@ -153,6 +153,9 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // and the down's routed items entry by entry with its shared passes spread alike (`m6d2`).
     .{ .name = "m6", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .smix = 1 } },
     .{ .name = "m6d2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 2, .smix = 1 } },
+    // Their twin parts alone (no gate change: the twin-alone bench times these on the dumped routes).
+    .{ .name = "ps-d3m-g8192-su", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .smix = 1 } },
+    .{ .name = "ps-d3-g8192-su-d2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 2, .smix = 1 } },
     .{ .name = "m3-rg2-s4", .t = .{ .rg = 2, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
 };
 
