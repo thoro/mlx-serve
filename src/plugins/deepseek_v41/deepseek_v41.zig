@@ -14423,7 +14423,7 @@ test "dsv41 plain early: decode steps on a GPU token, Engram layers included, gi
         try testing.expectEqualSlices(u32, @ptrCast(a), @ptrCast(b));
     }
     try testing.expectEqualSlices(u32, sts[0].hist.items, sts[1].hist.items);
-    std.debug.print("[plain-early] Tiny: {d} early commits over 6 steps (0 where the Tiny layers decline the fused decode kernels)\n", .{t.m.solo.plain_commits - c0});
+    std.debug.print("\n[plain-early] Tiny: {d} early commits over 6 steps (0 where the Tiny layers decline the fused decode kernels)\n", .{t.m.solo.plain_commits - c0});
 }
 
 test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept leave serial state (DSV41_TINY)" {
@@ -24298,7 +24298,7 @@ fn printOpCounts(gpa: std.mem.Allocator, outs: []const A) !void {
         }
     };
     counts.sort(Ctx{ .vals = counts.values() });
-    std.debug.print("[layer-ops] one 1-row layer: {d} primitives\n", .{total});
+    std.debug.print("\n[layer-ops] one 1-row layer: {d} primitives\n", .{total});
     for (counts.keys(), counts.values()) |k, n| std.debug.print("[layer-ops] {d} {s}\n", .{ n, k });
 }
 
