@@ -16337,6 +16337,7 @@ test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     var ly: Layer = undefined;
     ly.gate_w = try bfRandom(&sc, 982, &.{ 384, 5120 }, 0, 0.02);
     var m: Dsv41Model = undefined;
+    m.twin_tune = dkern.moe_fp4.twin_tune;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
     const twin = try buildRouterTwin();
@@ -16370,6 +16371,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     var m: Dsv41Model = undefined;
+    m.twin_tune = dkern.moe_fp4.twin_tune;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
     m.router_twin = null;
