@@ -84,20 +84,26 @@ fn ranges(rows: usize, ncols: usize) usize {
     return @min(cap, (tiles + sg_per_tg - 1) / sg_per_tg);
 }
 
+/// Whether `scores` takes these rows, weights and keys (its candidate blocks aside): read off their shapes and dtypes.
+pub fn serves(s: mlx.mlx_stream, m: *const dsv41.Dsv41Model, q: A, w: A, keys: A, ratio: usize) bool {
+    if (!mlx.streamIsGpu(s) or !nax.naxAvailable() or m.qat_off) return false;
+    const rows = dim(q, 0);
+    if (rows == 0 or rows > decode.max_rows or ratio == 0) return false;
+    const qdt = mlx.mlx_array_dtype(q);
+    if ((qdt != .float32 and qdt != .bfloat16) or mlx.mlx_array_dtype(keys) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return false;
+    if (mlx.getShape(q).len != 3 or dim(q, 1) != heads or dim(q, 2) != channels) return false;
+    if (mlx.getShape(keys).len != 2 or dim(keys, 1) != channels or dim(keys, 0) == 0) return false;
+    return mlx.getShape(w).len == 2 and dim(w, 0) == rows and dim(w, 1) == heads;
+}
+
 /// Index scores of the rows `q` `[R, 32, 128]` (f32, or bf16: the fp4 round trip's output, exact in bf16) with
 /// weights `w` `[R, 32]` bf16 at positions p0..p0 + R - 1, against `keys` `[nb, 128]` bf16 (this step's new keys
 /// included): `[R, nb]` f32. With `cand` `[R, n]` i32 (n even; each row's picked block ids ascending, -1 padded) the
 /// result is gathered: `[R, 8 n]`, slot s the key `cand[r][s / 8] * 8 + s % 8`. Null: declined (not NAX, QAT off,
 /// shapes or dtypes outside the kernel's).
 pub fn scores(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, q: A, w: A, keys: A, p0: usize, ratio: usize, cand: ?A) !?A {
-    if (!mlx.streamIsGpu(sc.s) or !nax.naxAvailable() or m.qat_off) return null;
+    if (!serves(sc.s, m, q, w, keys, ratio)) return null;
     const rows = dim(q, 0);
-    if (rows == 0 or rows > decode.max_rows or ratio == 0) return null;
-    const qdt = mlx.mlx_array_dtype(q);
-    if ((qdt != .float32 and qdt != .bfloat16) or mlx.mlx_array_dtype(keys) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
-    if (mlx.getShape(q).len != 3 or dim(q, 1) != heads or dim(q, 2) != channels) return null;
-    if (mlx.getShape(keys).len != 2 or dim(keys, 1) != channels or dim(keys, 0) == 0) return null;
-    if (mlx.getShape(w).len != 2 or dim(w, 0) != rows or dim(w, 1) != heads) return null;
     const nb = dim(keys, 0);
     var ncols = nb;
     if (cand) |c| {

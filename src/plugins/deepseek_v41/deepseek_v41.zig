@@ -735,6 +735,9 @@ pub const Dsv41Model = struct {
     verify_comp_batch: bool = false,
     /// `compressBatch` engaged once (its line logged).
     verify_comp_said: bool = false,
+    /// `dsv41-idx-short`: an index source whose rows reach at most `index_topk` keys takes its picks without scoring
+    /// them (`indexerFused`, `topk.reachPicks`). The same picks, so each rank reads its own.
+    idx_short: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2513,6 +2516,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
+    m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
+    if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
     if (m.verify_comp_batch) log.info("deepseek_v41: dsv41-verify-comp-batch: a batched round pools every state's groups at a ratio-2 KV source in one launch a step\n", .{});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
@@ -5405,6 +5410,8 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
 /// blocks then travel as ids `[L, kb]` i32, which only this path reads (the chain's are a bool mask).
+var idx_short_logged = false;
+
 fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: usize, r: usize, sh: *Shared) !?A {
     if (m.trace != null) return null;
     const ks = &(m.dec.idx_score orelse return null);
@@ -5413,6 +5420,18 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
     const made = src >= 0 and li == @as(usize, @intCast(src));
     const cand = if (src >= 0 and li > @as(usize, @intCast(src))) sh.cand else none;
     if (cand.ctx != null and mlx.mlx_array_dtype(cand) != .int32) return null;
+    // `idx_short`: every key the rows reach is a pick, so the picks are their reach whatever the scores; the queries
+    // and weights are then never evaluated.
+    if (m.idx_short and cand.ctx == null and dkern.idx_score.serves(sc.s, m, q, w, keys, r)) {
+        if (try dkern.topk.reachPicks(sc, dkern.topk.Geom.of(m), kt, dim(q, 0), dim(keys, 0), p0, r)) |picks| {
+            if (made) sh.cand = none;
+            if (!idx_short_logged) {
+                idx_short_logged = true;
+                log.info("[idx-short] engaged layer={d} rows={d} keys={d}\n", .{ li, dim(q, 0), dim(keys, 0) });
+            }
+            return picks;
+        }
+    }
     const scores = (try dkern.idx_score.scores(sc, m, ks, q, w, keys, p0, r, if (cand.ctx != null) cand else null)) orelse return null;
     const out = (try dkern.topk.select(sc, m, kt, .{ .scores = scores, .cand = cand, .p0 = p0, .ratio = r, .made = made })) orelse
         return if (cand.ctx != null) error.Dsv41CandidateIds else null;
@@ -21407,6 +21426,51 @@ test "dsv41 verify comp batch: a ratio-2 KV source pooled for every state at onc
         if (planted) try testing.expect(same < N) else try testing.expectEqual(N, same);
     }
     try testing.expect(groups > 0);
+}
+
+test "dsv41 idx short: a call whose rows reach at most 512 index keys gets the fused top-k's picks unscored, bit for bit; a planted reach moves them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // A ratio-2 KV and index source, and the ratio-1 one that is the candidate source.
+    for ([_]usize{ 2, 20 }) |li| {
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = 1030, .fused = true });
+        defer fx.deinit();
+        const m = fx.m;
+        defer m.idx_short = false;
+        const r: usize = m.ratio(li);
+        const kt = &m.dec.topk.?;
+        const keys_all = m.dec_state.?.layers[li].idx_k.?;
+        var checked: usize = 0;
+        var planted: usize = 0;
+        for ([_]usize{ 1, 2, 33, 300, 505, 506, 1017, 1018 }) |p0| for (1..dkern.max_rows + 1) |rows| {
+            const nb = (p0 + rows) / r;
+            if (nb == 0 or nb > m.cfg.dsv4_index_topk or nb > keys_all.used) continue;
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const keys = try sc.keep(try keys_all.view(nb, sc.s));
+            const q = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) }, .float32, 0, 1));
+            const w = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.dsv4_index_n_heads) }, .bfloat16, 0, 1));
+            var picks: [2]A = undefined;
+            var cands: [2]A = undefined;
+            for (0..2) |arm| {
+                m.idx_short = arm == 1;
+                var sh: Shared = .{};
+                picks[arm] = (try indexerFused(&sc, m, li, w, q, keys, p0, r, &sh)) orelse return error.TestUnexpectedResult;
+                cands[arm] = sh.cand;
+            }
+            try testing.expect(try fixture.sameWords(picks[0], picks[1]));
+            try testing.expect(cands[0].ctx == null and cands[1].ctx == null);
+            checked += 1;
+            // Planted: the rows read one position back (the last row loses its last key).
+            if (p0 < r) continue;
+            const off = (try dkern.topk.reachPicksAt(&sc, dkern.topk.Geom.of(m), kt, rows, nb, p0 - r, r)).?;
+            try testing.expect(!try fixture.sameWords(picks[0], off));
+            planted += 1;
+        };
+        std.debug.print("[idx-short] layer {d} (ratio {d}): {d} calls the fused top-k's picks unscored, {d} planted reaches moved\n", .{ li, r, checked, planted });
+        try testing.expect(checked >= 20 and planted >= 20);
+    }
 }
 
 /// The best decode config's switch string (COORD round 2), as the pair's load reads it.
