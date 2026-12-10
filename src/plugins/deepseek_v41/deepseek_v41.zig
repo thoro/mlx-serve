@@ -17919,6 +17919,96 @@ test "dsv41 router twin ubench at 16, 32, 48 and 64 rows (DSV41_DEC_UBENCH)" {
     }
 }
 
+const VerifyHcSide = enum { attention, ffn };
+
+/// A dependent chain keeps both the split and the normalized output live, as the next block does.
+fn verifyHcSideUs(m: *Dsv41Model, f: *const VerifyHcInputs, side: VerifyHcSide) !f64 {
+    const clock = @import("../../sdk/util/io_util.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sc = Scope.init(testing.allocator, m.s);
+    defer sc.deinit();
+    var x = f.x;
+    var y = f.y;
+    var sp = f.sp;
+    var ahead: [4]A = @splat(none);
+    defer for (&ahead) |*v| hold(v, none);
+    const fused = verifyHcEnabled(m, dim(x, 0));
+    const steps = 8;
+    const start = clock.nowUsMonotonic(io);
+    for (0..steps) |i| {
+        const li = i % m.layers.len;
+        const ly = &m.layers[li];
+        switch (side) {
+            .ffn => {
+                const r = try verifyFfnHc(&sc, m, x, y, &sp, &ly.hc_ffn, ly.ffn_norm);
+                x = r.x1;
+                sp = r.sp;
+                y = r.h;
+            },
+            .attention => {
+                if (fused) {
+                    x = try verifyHcTail(&sc, m, li, x, y, &sp, &ahead);
+                    sp = .{ .pre = ahead[0], .post = ahead[1], .comb = ahead[2] };
+                    y = ahead[3];
+                } else {
+                    x = try hcExpand(&sc, x, y, &sp);
+                    const r = try verifyAttnHc(&sc, m, x, sp.pre, ly);
+                    sp = r.sp;
+                    y = r.h;
+                }
+            },
+        }
+    }
+    try evalAll(&.{ x, y, sp.pre, sp.post, sp.comb });
+    return @as(f64, @floatFromInt(clock.nowUsMonotonic(io) - start)) / steps;
+}
+
+test "dsv41 verify HC ubench per side (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    defer _ = mlx.mlx_stream_free(m.s);
+    try probeHcThreads(gpa, &m);
+    try hcFuseInit(gpa, &m);
+    if (hcf_k == null) return error.SkipZigTest;
+    var layers: [2]Layer = undefined;
+    m.layers = &layers;
+    m.n_layers = layers.len;
+    m.engrams = &.{};
+    for ([_]c_int{ 16, 48, 58, 64 }) |rows| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var f = try VerifyHcInputs.init(&sc, rows, 0);
+        f.y = try sc.astype(f.y, m.act);
+        for (&layers, 0..) |*ly, li| {
+            var hc = f.hc;
+            if (li == 1) hc.fn_w = try randomNormal(&sc, 100, &.{ 24, 20480 }, .float32, 0, 0.01);
+            ly.hc_ffn = hc;
+            ly.hc_attn = hc;
+            ly.ffn_norm = f.w;
+            ly.attn_norm = f.w;
+            try evalAll(&.{ hc.fn_w, hc.scale, hc.base, f.w });
+        }
+        try evalAll(&.{ f.x, f.y, f.sp.pre, f.sp.post, f.sp.comb });
+        for ([_]VerifyHcSide{ .attention, .ffn }) |side| {
+            var samples: [2][7]f64 = undefined;
+            for (0..2 + samples[0].len) |rep| for (0..2) |j| {
+                const arm = (rep + j) % 2;
+                m.verify_hc_fuse = arm == 1;
+                const us = try verifyHcSideUs(&m, &f, side);
+                if (rep >= 2) samples[arm][rep - 2] = us;
+            };
+            for (&samples) |*times| std.mem.sort(f64, times, {}, std.sort.asc(f64));
+            const today = samples[0][3];
+            const fused = samples[1][3];
+            std.debug.print("[hc-fuse] rows={d} side={s} today_us={d:.2} fused_us={d:.2} saved_us={d:.2}\n", .{ rows, @tagName(side), today, fused, today - fused });
+        }
+    }
+}
+
 /// `ProjChain` for the head: each step's logits over `h`'s rows, fed by the last one's first `dim` columns.
 const HeadChain = struct {
     sc: *Scope,
