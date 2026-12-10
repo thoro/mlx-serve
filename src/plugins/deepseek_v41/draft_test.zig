@@ -1423,3 +1423,44 @@ test "dsv41 draft attn gemm control: the logits summed in one pass over K, not M
     try testing.expect(moved > 0);
 }
 
+test "dsv41 draft attn gemm switch: a load under the switch builds the launch, joins windows of several lengths and drafts the ids of a load without it" {
+    if (gpuUnavailable() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    const opts: fixture.DraftOpts = .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 0, .size = 2 } };
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % opts.vocab);
+    var ids: [2][N * 4]u32 = undefined;
+    for ([_][:0]const u8{ "", "dsv41-draft-attn-gemm" }, 0..) |diag, arm| {
+        const d = env.override(.MLX_SERVE_DIAG, diag);
+        defer d.restore();
+        const fx = try fixture.Fixture.initDraft(gpa, opts);
+        defer fx.deinit();
+        const m = fx.m;
+        try testing.expectEqual(arm == 1, m.stage_gemm == .on);
+        try testing.expectEqual(arm == 1, m.stage_ragged);
+        m.ds_block = 3;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        // Seeded alike in both loads: the same windows.
+        const made = try statesAt(fx, &buf, &ptrs, &ragged_spreads[2]);
+        defer for (buf[0..made]) |*st| st.deinit();
+        const calls = decode.stage_attn.gemm_calls;
+        var out: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+        defer freeDrafts(gpa, &out);
+        try testing.expectEqual(arm == 1, decode.stage_attn.gemm_calls > calls);
+        for (out, 0..) |o, k| @memcpy(ids[arm][k * 4 ..][0..4], o.ids[0..4]);
+    }
+    try testing.expectEqualSlices(u32, &ids[0], &ids[1]);
+}
+
