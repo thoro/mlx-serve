@@ -414,7 +414,7 @@ struct TileLoader {
 #ifdef MSV_NAX_MEMFED
 // One 32-deep sub-step of 16 full rows with the unit reading its operands itself: the activations from device memory
 // (rows K apart) and the weight tile from threadgroup memory (rows BKP apart). It runs the K steps two 16-deep fragment
-// calls run, in their order, so the words are the same; no fragment is loaded.
+// calls run, in their order, so the words are the same; no fragment is loaded. The seg gather's sub-steps take it.
 template <typename T, typename WT, int BKP>
 METAL_FUNC void mma_mem(
     thread metal::vec<float, 8>& c0,
@@ -436,8 +436,14 @@ METAL_FUNC void mma_mem(
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c[i] = c0[i]; c[8 + i] = c1[i]; }
   op.run(a0, b0, c);
+#if MSV_NAX_MEMFED == 2
+  // A test's planted control: the destination's halves swapped.
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c1[i] = c[i]; c0[i] = c[8 + i]; }
+#else
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+#endif
 }
 #endif
 
@@ -481,6 +487,12 @@ METAL_FUNC void sub_step(
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       if (mm * 16 < sgp_sm) {
+#ifdef MSV_NAX_MEMFED
+        if (sgp_sm - mm * 16 >= 16) {
+          mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+          continue;
+        }
+#endif
         NAXTile<T, 1, kTK> Arow;
         Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
         STEEL_PRAGMA_UNROLL
@@ -694,20 +706,10 @@ METAL_FUNC void gather_db(
     STEEL_PRAGMA_UNROLL
     for (short kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
       NAXTile<WT, kTN, 2> Btile;
-#ifdef MSV_NAX_MEMFED
-      static_assert(kTN == 2, "one 16 x 32 x 32 call a row fragment");
-      // Only a fragment short of rows still takes the weight fragments.
-      if (rows % 16 != 0)
-#endif
       Btile.template load<WT, BKP, 1>(wb + kk1);
       const int k = kb * G::kBK + kk1;
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kTM; i++) {
-#ifdef MSV_NAX_MEMFED
-        if ((i + 1) * 16 <= rows) {
-          mma_mem<T, WT, BKP>(D.frag_at(i, 0), D.frag_at(i, 1), xs + size_t(i * 16) * K + k, K, wb + kk1);
-        } else
-#endif
         if (i < m_frags) {
           NAXTile<T, 1, 2> Atile;
           STEEL_PRAGMA_UNROLL

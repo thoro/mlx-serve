@@ -15285,6 +15285,7 @@ test "dsv41 prompt experts k32: 32-deep matrix-unit calls give the 16-deep calls
 
 test "dsv41 prompt experts memfed: memory-fed matrix-unit calls give the fragment calls' gate/up and down words on the served call and at every swept plan" {
     try promptExpertsPlanWords(.memfed);
+    try promptExpertsPlanWords(.memfed_swapped);
 }
 
 test "dsv41 prompt experts ubench, memory-fed matrix-unit calls: the same parts under moe-nax-memfed (DSV41_DEC_UBENCH)" {
@@ -15373,7 +15374,7 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
-        if (calls != .swapped) {
+        if (calls != .swapped and calls != .memfed_swapped) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
         }
@@ -15381,11 +15382,14 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
     var moved: [2]usize = .{ 0, 0 };
     for (ub_gu_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else try expectBf16Words(act, got);
+        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm != .memfed_swapped) try expectBf16Words(act, got);
     }
     for (ub_dn_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else try expectBf16Words(dn, got);
+        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped) {
+            // Planted: the memory-fed call's destination halves swapped move the words of every seg plan, the only ones that take it.
+            try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(dn, got));
+        } else try expectBf16Words(dn, got);
     }
     // Planted: a 32-deep call that takes the second step of K first rounds elsewhere, at every plan.
     if (arm == .swapped) try testing.expectEqual([2]usize{ ub_gu_plans.len, ub_dn_plans.len }, moved);

@@ -15,7 +15,8 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 /// test's other operand order for the weight fragments.
 /// `memfed`: a full 16-row fragment's 32-deep sub-step is one call that reads the activations and the weight tile
 /// from memory itself (`MSV_NAX_MEMFED`, the plain gathers: a prompt's down), the same K steps in the same order.
-pub const Calls = enum { k16, deep, swapped, deep_alt, memfed };
+/// `memfed_swapped` is its planted control, the destination's halves swapped.
+pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped };
 /// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.
 pub var calls: ?Calls = null;
 
@@ -30,6 +31,7 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
         .swapped => "#define MSV_NAX_K32 2\n" ++ NAX_HEADER ++ tail,
         .deep_alt => "#define MSV_NAX_K32 3\n" ++ NAX_HEADER ++ tail,
         .memfed => "#define MSV_NAX_MEMFED 1\n" ++ NAX_HEADER ++ tail,
+        .memfed_swapped => "#define MSV_NAX_MEMFED 2\n" ++ NAX_HEADER ++ tail,
     };
 }
 
@@ -69,6 +71,8 @@ var paired_engaged_logged = false;
 pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan {
     if (@rem(k, 64) != 0 or @rem(n, 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = @divTrunc(rows, @max(experts, 1));
+    // Memory-fed calls are the seg gather's: with them its 128-row tiles pass the double-buffered ones on a plain gather.
+    if (!paired and per_expert >= 96 and (callsNow() == .memfed or callsNow() == .memfed_swapped)) return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
     // A prompt's few rows an expert (a replay's 128 rows over 384 experts): the weight reads bound it, so the
     // smallest tile wastes the least tensor work.
     if (per_expert < 4) return .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 };
