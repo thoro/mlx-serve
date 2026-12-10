@@ -21461,6 +21461,7 @@ test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 3
     const reps = 5;
     const Stage = PrefillProf.Stage;
     var whole: [2][reps]f64 = undefined;
+    var hooks: [2][2][reps]f64 = undefined;
     var stage_ms: std.EnumArray(Stage, [reps]f64) = .initFill(@splat(0));
     // The arms in turn, each from position 0 on a fresh state; the first run of each warms.
     for (0..2 * (reps + 1)) |k| {
@@ -21478,11 +21479,16 @@ test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 3
         if (k < 2) continue;
         const rep = k / 2 - 1;
         whole[arm][rep] = ms;
+        hooks[arm][0][rep] = @as(f64, @floatFromInt(fixture.Group.wait_us)) / 1e3;
+        hooks[arm][1][rep] = @as(f64, @floatFromInt(fixture.Group.meet_us)) / 1e3;
         if (arm == 1) for (std.enums.values(Stage)) |s| {
             stage_ms.getPtr(s)[rep] = @as(f64, @floatFromInt(prof.us.get(s))) / 1e3;
         };
     }
-    for (&whole, [_][]const u8{ "whole", "profiled" }) |*t, name| {
+    std.debug.print("\n", .{});
+    for (&whole, &hooks, [_][]const u8{ "whole", "profiled" }) |*t, *h, name| {
+        for (h) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
+        std.debug.print("[flat-stages] {s}: in the pair's hooks {d:.1} ms waiting for parts and {d:.1} ms meeting them, two layers\n", .{ name, h[0][reps / 2], h[1][reps / 2] });
         std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[flat-stages] {s}: {d:.1} ms two layers ({d:.1}-{d:.1}, n={d}), {d:.1} ms a layer\n", .{ name, t[reps / 2], t[0], t[reps - 1], reps, t[reps / 2] / 2 });
     }
@@ -21498,6 +21504,20 @@ test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 3
         std.debug.print("[flat-stages] stage {s}: {d:.1} ms a layer ({d:.1}-{d:.1}), {d:.1}% of the stages\n", .{ @tagName(s), t[reps / 2] / 2, t[0] / 2, t[reps - 1] / 2, 100 * t[reps / 2] / sum });
     }
     std.debug.print("[flat-stages] stages {d:.1} ms a layer of the profiled {d:.1}\n", .{ sum / 2, whole[1][reps / 2] / 2 });
+    // The last run's collectives by kind and size: what a pair puts on the wire for these two layers.
+    const Seen = struct { kind: fixture.Group.Kind, dtype: mlx.mlx_dtype, words: usize, n: usize };
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(gpa);
+    next: for (fixture.Group.issued(0)) |c| {
+        var words: usize = 1;
+        for (c.shape[0..c.ndim]) |v| words *= @intCast(v);
+        for (seen.items) |*e| if (e.kind == c.kind and e.dtype == c.dtype and e.words == words) {
+            e.n += 1;
+            continue :next;
+        };
+        try seen.append(gpa, .{ .kind = c.kind, .dtype = c.dtype, .words = words, .n = 1 });
+    }
+    for (seen.items) |e| std.debug.print("[flat-stages] collective {s}: {d} of {d} {s} words\n", .{ @tagName(e.kind), e.n, e.words, @tagName(e.dtype) });
 }
 
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {

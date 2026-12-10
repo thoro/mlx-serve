@@ -2813,8 +2813,8 @@ test "dsv41 seq split: gather of the rank slices restores every summed row" {
 /// every rank sums, so the ranks agree to the bit.
 pub const Group = struct {
     pub const max = 4;
-    const Kind = enum { sum, gather, scatter };
-    const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
+    pub const Kind = enum { sum, gather, scatter };
+    pub const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
     var rank: usize = 0;
     var size: usize = max;
     var parts: [max]std.ArrayList(A) = @splat(.empty);
@@ -2844,12 +2844,19 @@ pub const Group = struct {
         }
     }
 
+    /// The collectives rank `r` issued since its last `begin`, in order.
+    pub fn issued(r: usize) []const Call {
+        return calls[r].items;
+    }
+
     /// Rank `r` starts its program again.
     pub fn begin(r: usize) void {
         rank = r;
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
         calls[r].clearRetainingCapacity();
+        wait_us = 0;
+        meet_us = 0;
     }
 
     fn clear(l: *std.ArrayList(A)) void {
@@ -2857,8 +2864,23 @@ pub const Group = struct {
         l.clearRetainingCapacity();
     }
 
+    /// Microseconds the hooks spent since `begin`: waiting for a part (`wait_us`, the GPU work before it), and meeting
+    /// it with the other ranks' (`meet_us`: what stands in for the wire here).
+    pub var wait_us: i64 = 0;
+    pub var meet_us: i64 = 0;
+    var t_kept: i64 = 0;
+
+    fn met(o: A) !A {
+        try mlx.check(mlx.mlx_array_eval(o));
+        meet_us += nowUs() - t_kept;
+        return o;
+    }
+
     fn keep(x: A, kind: Kind) !usize {
+        const t0 = nowUs();
         try mlx.check(mlx.mlx_array_eval(x));
+        t_kept = nowUs();
+        wait_us += t_kept - t0;
         var kept = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&kept, x);
         try parts[rank].append(std.testing.allocator, kept);
@@ -2878,7 +2900,7 @@ pub const Group = struct {
     }
 
     fn sum(x: A) anyerror!A {
-        return reduce(x, .sum);
+        return met(try reduce(x, .sum));
     }
 
     fn scatter(x: A) anyerror!A {
@@ -2889,7 +2911,7 @@ pub const Group = struct {
         const all = try sc.keep(try reduce(x, .scatter));
         const rows: usize = @intCast(mlx.getShape(x)[0]);
         const width = @divExact(rows, size);
-        return sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width));
+        return met(sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width)));
     }
 
     fn reduce(x: A, kind: Kind) !A {
@@ -2929,7 +2951,7 @@ pub const Group = struct {
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
         try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu));
-        return o;
+        return met(o);
     }
 
     /// Whether no rank's part moved in the last pass.
