@@ -84,9 +84,10 @@ pub const Tune = struct {
     /// The order the down pass's simdgroups take its items in: 0 entry by entry, the shared expert's first; 1 column
     /// block by column block (every entry in turn); 2 in runs, a column block's shared passes before each run of the
     /// routed items in entry order; 3 picks 2 per call where the plan holds more than `dth` entries a thousand slots
-    /// (spread routes), else 1.
+    /// (spread routes), else 1; 4 takes 2's runs with each `dblk` entries' items in turn column block by column block.
     dmix: u8 = 0,
     dth: u16 = 0,
+    dblk: u8 = 1,
     /// How a routed gate/up pass closes its outputs (SwiGLU, weight, bf16): 0 all on lane 0 after a simd_sum each;
     /// 1 a lane each after the simd_sums; 2 a lane each after one transposed butterfly in simd_sum's own order.
     close: u8 = 0,
@@ -465,7 +466,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix }, .{ "TH", t.dth } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix }, .{ "TH", t.dth }, .{ "DB", t.dblk } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -1048,6 +1049,7 @@ const TwinDownK = struct {
         g.int("SRG", t.sharedRows());
         g.int("MIX", t.dmix);
         g.int("TH", t.dth);
+        g.int("DB", t.dblk);
         g.dtype("T", adt);
         return g;
     }
