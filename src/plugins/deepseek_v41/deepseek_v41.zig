@@ -700,6 +700,9 @@ pub const Dsv41Model = struct {
     engram_early: u8 = 0,
     /// `dsv41-engram-early-rows`: the rows one of those launches takes, a multiple of `EngramEarly.min_chunk`.
     engram_early_rows: u8 = EngramEarly.min_chunk,
+    /// `dsv41-decode-one-buffer`: decode calls lift MLX's command-buffer split while they build (`SplitLift`). The
+    /// same kernels on the same inputs in the same order; each rank reads its own.
+    decode_one_buffer: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -1032,6 +1035,42 @@ const row_qmv_shim: ?type = if (builtin.os.tag == .macos) struct {
     extern "c" fn dsv41_row_qmv(res: *A, x: A, w: A, scales: A, biases: A, group_size: c_int, bits: c_int, mode: [*:0]const u8, s: mlx.mlx_stream) c_int;
     extern "c" fn dsv41_alloc_last_error() [*:0]const u8;
 } else null;
+
+/// MLX's command-buffer split (csrc/mlx_alloc_shim.cpp), on the macOS graphs that compile the shims.
+const split_shim: ?type = if (builtin.os.tag == .macos) struct {
+    extern "c" fn dsv41_command_buffer_limits(ops: c_int, mb: c_int, prev_ops: *c_int, prev_mb: *c_int) c_int;
+} else null;
+
+/// `Dsv41Model.decode_one_buffer`: MLX's command-buffer split lifted for the length of a decode call. MLX commits a
+/// command buffer once its inputs pass 50 MB or its launches 50 (an Ultra's defaults), counting each input's whole
+/// array: a layer's expert banks pass that at every launch that reads them, so a layer is several command buffers,
+/// each a few microseconds of hand-over. Lifted, what the call hands the GPU at once (a layer, a draft) is one. A
+/// prompt chunk keeps the split: there the early commits start the GPU while the host still encodes.
+pub const SplitLift = struct {
+    /// MLX's limits before the call (launches, MB); null: not lifted.
+    prev: ?[2]c_int = null,
+
+    /// Launches and MB no decode call reaches.
+    pub const lifted: c_int = 1 << 20;
+
+    pub fn begin(m: *const Dsv41Model) SplitLift {
+        if (!m.decode_one_buffer) return .{};
+        const shim = split_shim orelse return .{};
+        var ops: c_int = 0;
+        var mb: c_int = 0;
+        if (shim.dsv41_command_buffer_limits(lifted, lifted, &ops, &mb) != 0) return .{};
+        // A call inside a lifted call leaves the outer one's restore in charge.
+        if (ops == lifted and mb == lifted) return .{};
+        return .{ .prev = .{ ops, mb } };
+    }
+
+    pub fn end(l: SplitLift) void {
+        const p = l.prev orelse return;
+        var ops: c_int = 0;
+        var mb: c_int = 0;
+        if (split_shim) |shim| _ = shim.dsv41_command_buffer_limits(p[0], p[1], &ops, &mb);
+    }
+};
 
 /// `l` over up to 16 rows `x` (`[M, K]`, or `[B, M, K]` against a grouped `[B, N, K']`) on MLX's own one-row kernel
 /// (csrc/dsv41_row_qmv.inc): every row bit-equal to `l.apply` of that row alone. Null where it does not apply (a dense
@@ -2394,6 +2433,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
+    m.decode_one_buffer = env.on(.DSV41_DECODE_ONE_BUFFER) and mlx.streamIsGpu(s) and split_shim != null;
+    if (m.decode_one_buffer) log.info("deepseek_v41: dsv41-decode-one-buffer: decode calls lift MLX's command-buffer split while they build\n", .{});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
         const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
@@ -11389,6 +11430,8 @@ fn agreed(states: []const *State) bool {
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
 fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
+    const lift = SplitLift.begin(m);
+    defer lift.end();
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -11949,6 +11992,8 @@ pub const DsparkPhases = dsv4.DsparkPhases;
 /// bigram bias chained position by position on the GPU (greedy), and the
 /// confidence head's logit per position; it truncates the block only when a threshold is set.
 pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
+    const lift = SplitLift.begin(m);
+    defer lift.end();
     const t0 = monoUs();
     defer m.ds_draft_ns = @intCast((monoUs() - t0) * 1000);
     return draftRows(m, gpa, st, t1, false);
@@ -11985,6 +12030,8 @@ pub fn draftAheadFits(m: *const Dsv41Model, st: *const State, a: *const DraftAhe
 /// GPU (`mlx_async_eval`) and not read: the draft runs while the host does other work, `dsparkDraftCollect` reads it.
 /// The same ops as `dsparkDraft`'s (`draftGraph`).
 pub fn dsparkDraftLaunch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DraftAhead {
+    const lift = SplitLift.begin(m);
+    defer lift.end();
     if (!draftAheadOk(m)) return error.DraftAheadUnsupported;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
     const t0 = monoUs();
@@ -12124,6 +12171,8 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
 /// its own window of committed main rows, and the Markov chain steps every state's row at once. `keep_logits` also
 /// copies the Markov-biased rows to the host (a sharded draft has no whole row to copy).
 pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+    const lift = SplitLift.begin(m);
+    defer lift.end();
     if (states.len == 0 or gens.len != states.len or t1s.len != states.len) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
@@ -12466,6 +12515,8 @@ test "dsv41 verify drafts: a streamed bank's verify (drafts + the committed toke
 /// the returned `vl_g` holds every position's logits, lazily. The drafts
 /// may be the stages' block or a copied continuation (`VERIFY_MAX_DRAFTS`).
 pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft) !DsparkPending {
+    const lift = SplitLift.begin(m);
+    defer lift.end();
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
@@ -19514,6 +19565,39 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
             std.debug.print("[dec-engram] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ N, R, name, t[reps / 2], t[0], t[reps - 1], reps });
         };
     }
+}
+
+test "dsv41 decode one buffer: a decode call lifts MLX's command-buffer split and hands it back, a nested call leaves it to the outer one" {
+    const shim = split_shim orelse return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var m: Dsv41Model = undefined;
+    var ops: c_int = 0;
+    var mb: c_int = 0;
+    // Below 1 keeps a value: this reads the pair.
+    try testing.expectEqual(@as(c_int, 0), shim.dsv41_command_buffer_limits(0, 0, &ops, &mb));
+    const was = [2]c_int{ ops, mb };
+    try testing.expect(was[0] > 0 and was[0] < SplitLift.lifted and was[1] > 0 and was[1] < SplitLift.lifted);
+    // Off: nothing moves.
+    m.decode_one_buffer = false;
+    const off = SplitLift.begin(&m);
+    try testing.expectEqual(@as(?[2]c_int, null), off.prev);
+    off.end();
+    try testing.expectEqual(@as(c_int, 0), shim.dsv41_command_buffer_limits(0, 0, &ops, &mb));
+    try testing.expectEqual(was, [2]c_int{ ops, mb });
+    // On: lifted inside, the nested call a no-op, the limits back after.
+    m.decode_one_buffer = true;
+    const outer = SplitLift.begin(&m);
+    try testing.expectEqual(@as(?[2]c_int, was), outer.prev);
+    try testing.expectEqual(@as(c_int, 0), shim.dsv41_command_buffer_limits(0, 0, &ops, &mb));
+    try testing.expectEqual([2]c_int{ SplitLift.lifted, SplitLift.lifted }, [2]c_int{ ops, mb });
+    const inner = SplitLift.begin(&m);
+    try testing.expectEqual(@as(?[2]c_int, null), inner.prev);
+    inner.end();
+    try testing.expectEqual(@as(c_int, 0), shim.dsv41_command_buffer_limits(0, 0, &ops, &mb));
+    try testing.expectEqual([2]c_int{ SplitLift.lifted, SplitLift.lifted }, [2]c_int{ ops, mb });
+    outer.end();
+    try testing.expectEqual(@as(c_int, 0), shim.dsv41_command_buffer_limits(0, 0, &ops, &mb));
+    try testing.expectEqual(was, [2]c_int{ ops, mb });
 }
 
 test "dsv41 dec engram early: the projection in launches of 16 rows ahead of its layer gives each row its one-row stream, bit for bit" {
