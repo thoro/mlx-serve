@@ -2408,6 +2408,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
     edec.ps().pair_line = opts.pair_line;
+    edec.ps().decode_gcd = env.on(.DSV41_ENGRAM_GCD) and builtin.os.tag.isDarwin();
+    if (edec.ps().decode_gcd) log.info("deepseek_v41: dsv41-engram-gcd: a decode pass's Engram read-ahead runs as a GCD work item\n", .{});
     // `dsv41-engram-readers`: the decode reads' pool threads, taken when the pool starts (its first read).
     if (env.get(.DSV41_ENGRAM_READERS) != null) {
         edec.ps().readers = std.math.clamp(env.int(.DSV41_ENGRAM_READERS, usize, edec.pool_threads), 1, edec.max_readers);
