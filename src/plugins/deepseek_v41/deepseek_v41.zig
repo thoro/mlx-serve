@@ -1963,7 +1963,6 @@ pub fn buildRouterTwin() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_gate_twin", &.{ "x", "w" }, &.{"logits"}, ROUTER_TWIN_SOURCE, "");
 }
 
-
 /// One row a threadgroup, one expert a thread: sqrt-softplus scores, the
 /// bias-picked top K (lowest index on ties), their scores normalized
 /// (NORM) and scaled.
@@ -5848,7 +5847,7 @@ fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
     const d = if (m.router_twin != null) dim(x, 1) else 0;
-    const twin = m.router_twin != null and L <= dec_rows and d <= 5120 and d % 8 == 0 and
+    const twin = m.router_twin != null and L > 0 and L <= dec_rows and d > 0 and d <= 5120 and d % 8 == 0 and
         mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
     if (twin) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(E * 256), 1, 1));
@@ -15992,6 +15991,7 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
 test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer _ = mlx.mlx_stream_free(sc.s);
     defer sc.deinit();
     const x = try bfRandom(&sc, 981, &.{ 64, 5120 }, 0, 1);
     var ly: Layer = undefined;
@@ -16001,12 +16001,17 @@ test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
     const twin = try buildRouterTwin();
     defer _ = mlx.mlx_fast_metal_kernel_free(twin);
+    const logged = router_twin_logged;
+    defer router_twin_logged = logged;
     for ([_]usize{ 1, 6, 16, 32, 48, 61, 64 }) |rows| {
         const input = try sc.slice(x, 0, 0, rows);
+        router_twin_logged = false;
         m.router_twin = null;
         const want = try gateRows(&sc, &m, &ly, input);
+        try testing.expect(!router_twin_logged);
         m.router_twin = twin;
         const got = try gateRows(&sc, &m, &ly, input);
+        try testing.expect(router_twin_logged);
         try @import("../../mlx/ops.zig").expectBitEqual(got, want);
         // Plant row zero in place of its neighbor, as a wrong tile offset would.
         if (rows > 1) {
@@ -17738,6 +17743,7 @@ const GateChain = struct {
 test "dsv41 router twin ubench at 16, 32, 48 and 64 rows (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer _ = mlx.mlx_stream_free(sc.s);
     defer sc.deinit();
     var layers: [22]Layer = undefined;
     var m: Dsv41Model = undefined;
