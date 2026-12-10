@@ -21957,6 +21957,10 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                         in[2 + k] = ref(sp.topks[k]);
                         in[2 + region_rows + k] = ref(sp.cands[k]);
                     }
+                    // The picks' width a state, what the users attention groups its launches by.
+                    var widths: [region_rows]c_int = undefined;
+                    for (&widths, sp.topks) |*o, t| o.* = if (t.ctx != null) mlx.getShape(t)[1] else 0;
+                    std.debug.print("[verify-layer] {s} layer {d}: the picks a state reads are {any} wide\n", .{ cx.name, tli, widths });
                 }
                 const comp_applies = m.isKvSource(tli);
                 const short_applies = m.isIndexSource(tli);
