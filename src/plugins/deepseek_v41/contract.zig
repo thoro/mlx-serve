@@ -18,6 +18,7 @@ const sx1 = @import("prompt/scratch_x1.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 const rtwin = @import("decode/rows_twin.zig");
+const mfp4 = @import("decode/moe_fp4.zig");
 const ggemm = @import("prompt/gate_gemm.zig");
 const wpiece = @import("prompt/woa_piece.zig");
 const markov = @import("spec/markov.zig");
@@ -5562,6 +5563,8 @@ const Shell = struct {
         m.idx_score_kernel = try v41.buildIdxScoreKernel();
         m.idx_tile_kernel = try b("dsv41_index_tile", &v41.IDX_INS, &.{"scores"}, v41.IDX_TILE_SOURCE, "");
         m.router_twin = null;
+        // The gate kernel reads the twin deal (experts and rows a simdgroup); a shell left undefined asks for 0.
+        m.twin_tune = mfp4.twin_tune;
         m.gate_kernel = try b("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "");
         m.topk_kernel = try b("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER);
         m.topk_tg = 1024;
