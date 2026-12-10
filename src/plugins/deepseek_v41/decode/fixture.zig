@@ -14,6 +14,7 @@ const decode = @import("decode.zig");
 const device = @import("../../../mlx/device.zig");
 const digest = @import("../prompt/digest.zig");
 const engram = @import("../engram.zig");
+const edec = @import("engram_decode.zig");
 const env = @import("../../../env.zig");
 const seq_split = @import("../prompt/seq_split.zig");
 const Shard = @import("../../../sdk/weights/shard.zig").Shard;
@@ -3585,7 +3586,7 @@ test "dsv41 plain early: control: a 1-row step's first layer committed at the at
 /// (`extendChunk`): each step's first layer is committed on the previous step's output, the host then waits for that
 /// output (the token's read-back), and builds the other layers, committing each as it is built; `plain` marks the
 /// pass after the wait (`dsv41-plain-early`). Returns the median us a step over the last `n - 3`.
-fn plainPipeUs(gpa: std.mem.Allocator, fx: *Fixture, x0: A, pre0: A, n: usize, plain: bool) !f64 {
+fn plainPipeUs(gpa: std.mem.Allocator, fx: *Fixture, x0: A, pre0: A, n: usize, plain: bool, eng: ?*const engram.Table) !f64 {
     const m = fx.m;
     const lo = m.pair.?.lo;
     const hi = m.pair.?.hi;
@@ -3619,6 +3620,16 @@ fn plainPipeUs(gpa: std.mem.Allocator, fx: *Fixture, x0: A, pre0: A, n: usize, p
         try asyncEval(ev.items);
         // The token's read-back: the previous step's output, which this step's first layer took.
         try dsv41.evalAll(&.{ x, pre });
+        // `eng`: the host's Engram work after the read-back, as a plain tick's (a 1-row read-ahead of 2 tables at 24
+        // columns, the first table taken before the next layer is built); the rows are not used.
+        if (eng) |t| {
+            var ids: [2 * 24]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + k) % 4);
+            const pf = try engram.Prefetch.start(gpa, &.{ t, t }, &.{.{ .at = 0, .len = 1, .ids = &ids }}, 24, 64);
+            defer pf.finish();
+            const raw = try pf.take(0, 0, 0);
+            raw.deinit(gpa);
+        }
         m.solo.plain_next = plain;
         defer m.solo.plain_next = false;
         try dsv41.runLayers(m, gpa, &st, &sp, slots, lo + 1, hi);
@@ -3656,9 +3667,26 @@ test "dsv41 plain pipe ubench: a tensor rank's pipelined 1-row steps over 20 rel
     defer _ = mlx.mlx_array_free(x);
     const pre = try fx.cpre(1);
     defer _ = mlx.mlx_array_free(pre);
-    for (0..2) |_| for ([_]bool{ false, true }) |plain| {
-        const us = try plainPipeUs(gpa, fx, x, pre, 40, plain);
-        std.debug.print("[plain-pipe] 20 layers, 1 row, layer after the wait {s}: {d:.1} us a step ({d:.1} a layer)\n", .{ if (plain) "committed at its projections" else "committed whole", us, us / 20 });
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(std.testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    var table = try engram.Table.open(gpa, path[0..try td.dir.realPath(std.testing.io, &path)], 0, 1, 4, 64);
+    defer table.close();
+    const gcd_was = edec.ps().decode_gcd;
+    defer edec.ps().decode_gcd = gcd_was;
+    const Arm = struct { name: []const u8, plain: bool, eng: bool, gcd: bool };
+    const arms = [_]Arm{
+        .{ .name = "no Engram, the layer after the wait committed whole", .plain = false, .eng = false, .gcd = false },
+        .{ .name = "no Engram, at its projections (dsv41-plain-early)", .plain = true, .eng = false, .gcd = false },
+        .{ .name = "an Engram read on its own thread, committed whole", .plain = false, .eng = true, .gcd = false },
+        .{ .name = "an Engram read on its own thread, at its projections", .plain = true, .eng = true, .gcd = false },
+        .{ .name = "an Engram read as a GCD work item (dsv41-engram-gcd), at its projections", .plain = true, .eng = true, .gcd = true },
+    };
+    for (0..2) |_| for (arms) |arm| {
+        edec.ps().decode_gcd = arm.gcd and builtin.os.tag.isDarwin();
+        const us = try plainPipeUs(gpa, fx, x, pre, 40, arm.plain, if (arm.eng) &table else null);
+        std.debug.print("[plain-pipe] 20 layers, 1 row, {s}: {d:.1} us a step ({d:.1} a layer)\n", .{ arm.name, us, us / 20 });
     };
 }
 
