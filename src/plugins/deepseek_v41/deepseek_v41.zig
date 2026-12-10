@@ -10063,8 +10063,10 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
     if (hl != null and !head) rtwin.say("deepseek_v41: rows twin: the head is not an affine linear `affine_qmv_nax` serves; it keeps its 16-row calls\n", .{});
     const kept_arm = env.span(.DSV41_ROWS_KEPT);
     const kept = kept_arm != null and !std.mem.eql(u8, kept_arm.?, "0");
-    const short = kept and std.mem.eql(u8, kept_arm.?, "short");
-    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .wide_kept = kept }), .head = head };
+    // `short`: the short dequant too; `all`: that and wo_a's kept kernel.
+    const all = kept and std.mem.eql(u8, kept_arm.?, "all");
+    const short = all or (kept and std.mem.eql(u8, kept_arm.?, "short"));
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .wide_kept = all }), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
         // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.
@@ -10075,7 +10077,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
-    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}\n", .{ region_rows, if (head) " and the head" else "", if (short) " (dsv41-rows-kept=short: on the kept kernels, q_kv, wq_b and wo_b with the short dequant)" else if (kept) " (dsv41-rows-kept: on the kept kernels)" else "" });
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}\n", .{ region_rows, if (head) " and the head" else "", if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "" });
 }
 
 /// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes
