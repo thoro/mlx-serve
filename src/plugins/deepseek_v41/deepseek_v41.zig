@@ -737,9 +737,15 @@ pub const Dsv41Model = struct {
     /// (`dkern.attn.default_psg` scores and holds the dims today). The same words, so each rank reads its own.
     attn_psg: c_int = dkern.attn.default_psg,
     /// `dsv41-ffn-pre-one[=<experts a threadgroup>]`: a tensor rank's FFN up to its routes (`.ffn_pre`) as one launch
-    /// for a lone call of up to `dkern.max_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank
-    /// reads its own.
+    /// for a call of up to `ffn_pre_rows` rows (`ffnPreOne`); 0 = off. The three launches' words, so each rank reads
+    /// its own.
     ffn_pre_ge: u8 = 0,
+    /// The rows `ffnPreOne` takes: the plain one-row step, where one launch is the faster (measured; from 3 rows its
+    /// 73 threadgroups a row pass the GPU's cores and the three launches win).
+    ffn_pre_rows: u8 = 1,
+    /// `dsv41-route-one-barrier`: a tensor rank's FFN up to its routes for a call of up to `dkern.max_rows` rows runs
+    /// its top-k on `ROUTE_ONE_BARRIER_SOURCE` (`ffnPreEager`). The route kernel's words, so each rank reads its own.
+    route_one_barrier: bool = false,
     /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
     /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
     /// rank reads its own.
@@ -975,11 +981,13 @@ pub const Dec = struct {
     ffn_pre_counter: A = none,
     /// `dkern.attn.FRESH_SOURCE` (`Dsv41Model.attn_fresh`); with `attn`, on the matrix units only.
     attn_fresh: ?mlx.mlx_fast_metal_kernel = null,
+    /// `ROUTE_ONE_BARRIER_SOURCE`.
+    route_one_barrier: ?mlx.mlx_fast_metal_kernel = null,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter(), .attn_fresh = if (nax) try dkern.attn.buildFresh() else null };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null, .ffn_pre = try buildKernel("dsv41_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .ffn_pre_counter = newFfnPreCounter(), .attn_fresh = if (nax) try dkern.attn.buildFresh() else null, .route_one_barrier = try buildKernel("dsv41_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
@@ -998,7 +1006,7 @@ pub const Dec = struct {
         if (d.moe_up) |k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down, d.ffn_pre, d.attn_fresh }) |k| if (k) |kern| {
+        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
@@ -2026,6 +2034,8 @@ pub fn buildRouterTwin() !mlx.mlx_fast_metal_kernel {
 /// bias-picked top K (lowest index on ties), their scores normalized
 /// (NORM) and scaled.
 pub const ROUTE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/route.metal");
+/// `ROUTE_SOURCE`'s picks, sums and weights with one barrier a pick (`Dsv41Model.route_one_barrier`).
+pub const ROUTE_ONE_BARRIER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/route_one_barrier.metal");
 
 /// `x` [L, K] f32 times dense rows `w` [N, K] (any float dtype) in f32,
 /// RPS rows a simdgroup: the product the reference computes after widening w.
@@ -2543,6 +2553,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         },
     };
     if (!mlx.streamIsGpu(s)) m.ffn_pre_ge = 0;
+    m.route_one_barrier = env.on(.DSV41_ROUTE_ONE_BARRIER) and mlx.streamIsGpu(s);
+    if (m.route_one_barrier) log.info("deepseek_v41: dsv41-route-one-barrier: a decode call of up to {d} rows takes its top-k with one barrier a pick\n", .{dkern.max_rows});
     m.attn_fresh = env.on(.DSV41_ATTN_FRESH) and mlx.streamIsGpu(s);
     if (m.attn_fresh) log.info("deepseek_v41: dsv41-attn-fresh: a lone call's attention reads its new window rows from the projection, not from the ring's write\n", .{});
     if (m.ffn_pre_ge > 0) log.info("deepseek_v41: dsv41-ffn-pre-one: a lone call's hc stage, router and top-k run as one launch, {d} experts a router threadgroup\n", .{m.ffn_pre_ge});
@@ -3759,7 +3771,7 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
     const K = ly.top_k;
     const tg = m.hc_tg;
     const dt = mlx.mlx_array_dtype(x);
-    if (L < 1 or L > dkern.max_rows or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
+    if (L < 1 or L > m.ffn_pre_rows or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
     const ng = (E + ge - 1) / ge;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
@@ -3798,6 +3810,24 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
 }
 
 var ffn_pre_one_logged = false;
+
+/// `Dsv41Model.route_one_barrier`: the `.ffn_pre` region's body, built eagerly, with its top-k on
+/// `ROUTE_ONE_BARRIER_SOURCE`. False (nothing launched) where it is off or the call is past `dkern.max_rows` rows.
+fn ffnPreEager(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
+    const k = m.dec.route_one_barrier orelse return false;
+    const L = dim(x, 0);
+    if (!m.route_one_barrier or !mlx.streamIsGpu(sc.s) or L < 1 or L > dkern.max_rows) return false;
+    const pf = try verifyFfnHc(sc, m, x, y, sa, &ly.hc_ffn, ly.ffn_norm);
+    const r = try routeFromOn(sc, m, k, ly, try gateRows(sc, m, ly, pf.h), none);
+    out.* = .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
+    if (!route_one_barrier_logged) {
+        log.info("[route-one-barrier] engaged rows={d}\n", .{L});
+        route_one_barrier_logged = true;
+    }
+    return true;
+}
+
+var route_one_barrier_logged = false;
 
 fn verifyHcEnabled(m: *const Dsv41Model, rows: usize) bool {
     return rows > region_rows and rows <= dec_rows and m.verify_hc_fuse;
@@ -6151,6 +6181,11 @@ pub fn route(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !
 }
 /// `route` from the gate's logits `[L, E]` f32.
 pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, img: A) !Routes {
+    return routeFromOn(sc, m, m.route_kernel, ly, logits, img);
+}
+
+/// `routeFrom` on `kern`: `m.route_kernel` or `Dec.route_one_barrier` (the same routes and weights).
+pub fn routeFromOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, logits: A, img: A) !Routes {
     const L = dim(logits, 0);
     const E = dim(ly.gate_w, 0);
     const K = ly.top_k;
@@ -6169,7 +6204,7 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.route_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
     var idx = mlx.mlx_array_new();
     var wts = mlx.mlx_array_new();
     return .{ .idx = try sc.res(mlx.mlx_vector_array_get(&idx, ov, 0), &idx), .wts = try sc.res(mlx.mlx_vector_array_get(&wts, ov, 1), &wts) };
@@ -7148,7 +7183,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) if (!try ffnPreEager(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
     if (m.route_dump) |*rd| rd.keep(li, p[5]);
     const lapped = if (m.dprof) |*d| d.in_ffn else false;
@@ -21109,7 +21144,7 @@ fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
         return soloFeed(sc, x, &.{ try gateRows(sc, m, ly, pf.h), pf.x1 }, izero);
     }
     var f: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    if (!try ffnPreOne(sc, m, ly, x, sa_sum, &w.sa, &f)) try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
+    if (!try ffnPreOne(sc, m, ly, x, sa_sum, &w.sa, &f)) if (!try ffnPreEager(sc, m, ly, x, sa_sum, &w.sa, &f)) try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
     if (cut == .ffn_pre) return soloFeed(sc, x, &.{ f[0], f[5] }, izero);
     const part = try moeFused(sc, m, ly, f[4], f[5], f[6]) orelse return error.Dsv41SoloDeclined;
     if (cut == .moe) return soloFeed(sc, x, &.{ part, f[0] }, izero);
@@ -21169,7 +21204,11 @@ test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the r
     const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
     defer fx.deinit();
     const m = fx.m;
-    defer m.ffn_pre_ge = 0;
+    m.ffn_pre_rows = dkern.max_rows;
+    defer {
+        m.ffn_pre_ge = 0;
+        m.ffn_pre_rows = 1;
+    }
     const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(izero);
     var p0: usize = 0;
@@ -21192,21 +21231,67 @@ test "dsv41 solo ffn_pre ubench: a tensor rank's FFN up to its routes with the r
         defer _ = mlx.mlx_array_free(pre0);
         // ge 0: today's three launches, cut after the hc stage and after the router too. mc: the one launch returning
         // after its expand (1), with its router threadgroups returning at once (2), without rendezvous and top-k (3).
-        const Run = struct { ge: u8, mc: c_int = 0 };
-        for ([_]Run{ .{ .ge = 0 }, .{ .ge = 4 }, .{ .ge = 8 }, .{ .ge = 16 }, .{ .ge = 32 }, .{ .ge = 8, .mc = 1 }, .{ .ge = 8, .mc = 2 }, .{ .ge = 8, .mc = 3 }, .{ .ge = 32, .mc = 3 }, .{ .ge = 0 } }) |run| {
+        const Run = struct { ge: u8, mc: c_int = 0, r1b: bool = false };
+        for ([_]Run{ .{ .ge = 0 }, .{ .ge = 0, .r1b = true }, .{ .ge = 8 }, .{ .ge = 16 }, .{ .ge = 32 }, .{ .ge = 8, .mc = 1 }, .{ .ge = 8, .mc = 2 }, .{ .ge = 8, .mc = 3 }, .{ .ge = 0, .r1b = true }, .{ .ge = 0 } }) |run| {
             if (run.ge != 0) try freshFfnPreCounter(m);
             m.ffn_pre_ge = run.ge;
+            m.route_one_barrier = run.r1b;
+            defer m.route_one_barrier = false;
             ffn_pre_meter_cut = run.mc;
             defer ffn_pre_meter_cut = 0;
             var prev: f64 = 0;
-            const cuts: []const SoloStage = if (run.ge == 0) &.{ .sum_attn, .ffn_stage, .ffn_gate, .ffn_pre, .moe, .sum_moe } else if (run.mc != 0) &.{ .sum_attn, .ffn_pre } else &.{ .sum_attn, .ffn_pre, .moe, .sum_moe };
+            const cuts: []const SoloStage = if (run.r1b) &.{ .sum_attn, .ffn_pre, .moe, .sum_moe } else if (run.ge == 0) &.{ .sum_attn, .ffn_stage, .ffn_gate, .ffn_pre, .moe, .sum_moe } else if (run.mc != 0) &.{ .sum_attn, .ffn_pre } else &.{ .sum_attn, .ffn_pre, .moe, .sum_moe };
             for (cuts) |cut| {
                 const t = try soloCutUs(gpa, m, st, lo, hi, x, pre0, p0, cut, izero);
-                std.debug.print("[solo-ffn-pre] E=384 R={d} ge={d} cut={d} through {s}: {d:.1} us a layer (stage {d:.1}; least {d:.1})\n", .{ rows, run.ge, run.mc, @tagName(cut), t.us, t.us - prev, t.least });
+                std.debug.print("[solo-ffn-pre] E=384 R={d} ge={d} cut={d} one-barrier={} through {s}: {d:.1} us a layer (stage {d:.1}; least {d:.1})\n", .{ rows, run.ge, run.mc, run.r1b, @tagName(cut), t.us, t.us - prev, t.least });
                 prev = t.us;
             }
         }
     }
+}
+
+test "dsv41 route one barrier: the one-barrier top-k gives the route kernel's picks and weights bit for bit, equal scores and all, at 1 to 64 rows, and a planted order among equals does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[20];
+    const E = dim(ly.gate_w, 0);
+    const kern = m.dec.route_one_barrier.?;
+    // The control: among simdgroups with the same best score, the highest index wins.
+    const planted = try buildKernel("dsv41_route_one_barrier_planted", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, comptime patched(ROUTE_ONE_BARRIER_SOURCE, "const int pick = metal::simd_min(gl == gv ? il : 0x7fffffff);", "const int pick = metal::simd_max(gl == gv ? il : -1);"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted);
+    var prng = std.Random.DefaultPrng.init(31);
+    const rnd = prng.random();
+    var cases: usize = 0;
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 16, 58, 64 }) |L| for (0..4) |kind| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const host = try gpa.alloc(f32, L * E);
+        defer gpa.free(host);
+        // Free scores; scores on a grid of quarters (many equal); every row one value; a ramp down with equal pairs.
+        for (host, 0..) |*v, i| v.* = switch (kind) {
+            0 => rnd.floatNorm(f32) * 2,
+            1 => @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -6, 6))) * 0.25,
+            2 => 0.5,
+            else => 3 - @as(f32, @floatFromInt((i % E) / 2)) * 0.125,
+        };
+        const logits = try sc.keep(mlx.mlx_array_new_data(host.ptr, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
+        const want = try routeFrom(&sc, m, ly, logits, none);
+        const got = try routeFromOn(&sc, m, kern, ly, logits, none);
+        if (!try fixture.sameWords(want.idx, got.idx) or !try fixture.sameWords(want.wts, got.wts)) {
+            std.debug.print("[route-one-barrier] rows={d} scores {d}: DIFFERS from the route kernel\n", .{ L, kind });
+            return error.TestUnexpectedResult;
+        }
+        const off = try routeFromOn(&sc, m, planted, ly, logits, none);
+        if (kind == 2) try testing.expect(!try fixture.sameWords(want.idx, off.idx));
+        cases += 1;
+    };
+    std.debug.print("[route-one-barrier] {d} cases ({d} experts, 1 to 64 rows, free, gridded, equal and ramped scores): the route kernel's picks and weights; the planted order among equals differs\n", .{ cases, E });
 }
 
 test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed input, routes and weights bit for bit at 1 to 6 rows, in a step too, and a planted router order does not" {
@@ -21230,9 +21315,12 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
     const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, comptime patched(FFN_PRE_SOURCE, "for (int j = 0; j < 8; ++j) {\n        const float xv", "for (int j = 7; j >= 0; --j) {\n        const float xv"), "");
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);
     const tune0 = m.twin_tune;
+    m.ffn_pre_rows = dkern.max_rows;
     defer {
         m.dec.ffn_pre = kern;
         m.ffn_pre_ge = 0;
+        m.ffn_pre_rows = 1;
+        m.route_one_barrier = false;
         m.twin_tune = tune0;
     }
     const f5 = for (dkern.moe_fp4.deals) |d| {
@@ -21274,6 +21362,16 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
                 };
                 cases += 1;
             }
+            // The region's body built eagerly with the one-barrier top-k.
+            m.ffn_pre_ge = 0;
+            m.route_one_barrier = true;
+            var eager: [7]A = undefined;
+            try testing.expect(try ffnPreEager(&sc, m, ly, x, y, &sa, &eager));
+            m.route_one_barrier = false;
+            for (want, eager, 0..) |a, b, i| if (!try fixture.sameWords(a, b)) {
+                std.debug.print("[route-one-barrier] layer {d} rows={d} output {d}: DIFFERS from the region\n", .{ li, rows, i });
+                return error.TestUnexpectedResult;
+            };
             try freshFfnPreCounter(m);
             m.ffn_pre_ge = 8;
             m.dec.ffn_pre = planted;
@@ -21300,14 +21398,18 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
         defer _ = mlx.mlx_array_free(x);
         const pre = try fx.cpre(rows);
         defer _ = mlx.mlx_array_free(pre);
-        var outs: [3][2]A = undefined;
+        // Arms: today; every switch of this track with the one launch at any row count; the same with the planted
+        // kernel; every switch as served (the one launch at one row, the one-barrier top-k past it).
+        var outs: [4][2]A = undefined;
         var ran: usize = 0;
         defer for (outs[0..ran]) |o| for (o) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        for (0..3) |arm| {
+        for (0..4) |arm| {
             try freshFfnPreCounter(m);
             m.ffn_pre_ge = if (arm == 0) 0 else 8;
+            m.ffn_pre_rows = if (arm == 3) 1 else dkern.max_rows;
+            m.route_one_barrier = arm == 3;
             m.wo_a_deal = if (arm == 0) null else .{ .nsg = 8, .np = 4 };
             m.attn_fresh = arm != 0;
             m.attn_psg = if (arm == 0) dkern.attn.default_psg else 16;
@@ -21316,13 +21418,14 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
             ran += 1;
         }
         m.dec.ffn_pre = kern;
-        for (0..2) |i| if (!try fixture.sameWords(outs[0][i], outs[1][i])) {
-            std.debug.print("[ffn-pre-one] a step of {d} rows, output {d}: the switches DIFFER from today's step\n", .{ rows, i });
+        m.route_one_barrier = false;
+        for ([_]usize{ 1, 3 }) |arm| for (0..2) |i| if (!try fixture.sameWords(outs[0][i], outs[arm][i])) {
+            std.debug.print("[ffn-pre-one] a step of {d} rows, arm {d}, output {d}: the switches DIFFER from today's step\n", .{ rows, arm, i });
             return error.TestUnexpectedResult;
         };
         try testing.expect(!try fixture.sameWords(outs[0][0], outs[2][0]));
     }
-    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-wo-a-deal=8x4, dsv41-attn-psg=16 and dsv41-attn-fresh: today's stream and mix; the planted kernel moves the stream\n", .{});
+    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-route-one-barrier, dsv41-wo-a-deal=8x4, dsv41-attn-psg=16 and dsv41-attn-fresh: today's stream and mix; the planted kernel moves the stream\n", .{});
 }
 
 test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
@@ -21352,6 +21455,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
         m.ffn_pre_ge = 0;
+        m.ffn_pre_rows = 1;
+        m.route_one_barrier = false;
         m.attn_fresh = false;
     }
     const m3 = for (dkern.moe_fp4.deals) |d| {
@@ -21371,14 +21476,16 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0 };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0, fresh: bool = false, ffn_cut: c_int = 0, r1b: bool = false, one_rows: u8 = dkern.max_rows };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
         // Where a launch's time goes: the kernel returning early at each of its seams (`Deal.cut`, `attn.meter_cut`).
-        const n_cut = 4 + 4 + 3 + 3 + 3 + 2;
+        const n_cut = 4 + 4 + 3 + 3 + 3 + 2 + 2;
         var out: [deals.len + 4 + 5 + n_cut]Arm = undefined;
         for (0..3) |i| out[deals.len + 23 + i] = .{ .name = std.fmt.comptimePrint("ffn_pre one ge=8 cut {d}", .{i + 1}), .ge = 8, .ffn_cut = i + 1, .cuts = &.{ .sum_attn, .ffn_pre } };
+        out[deals.len + 28] = .{ .name = "route one barrier", .r1b = true, .cuts = &.{ .sum_attn, .ffn_pre, .moe } };
+        out[deals.len + 29] = .{ .name = "as served (8x4, psg 16, fresh, one launch at 1 row, one-barrier top-k)", .ge = 8, .one_rows = 1, .r1b = true, .psg = 16, .fresh = true, .deal = .{ .nsg = 8, .np = 4 }, .cuts = &.{ .picks, .attn, .wo_a, .wo_b, .sum_attn, .ffn_pre, .moe, .expand } };
         out[deals.len + 26] = .{ .name = "attn fresh", .fresh = true, .cuts = &.{ .wq_b, .picks, .attn, .wo_a } };
         out[deals.len + 27] = .{ .name = "attn fresh psg 16", .fresh = true, .psg = 16, .cuts = &.{ .wq_b, .picks, .attn, .wo_a } };
         for (0..4) |i| {
@@ -21422,6 +21529,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             dkern.attn.meter_cut = arm.attn_cut;
             defer dkern.attn.meter_cut = 0;
             m.attn_fresh = arm.fresh;
+            m.route_one_barrier = arm.r1b;
+            m.ffn_pre_rows = arm.one_rows;
             ffn_pre_meter_cut = arm.ffn_cut;
             defer ffn_pre_meter_cut = 0;
             if (arm.from) {
@@ -21441,6 +21550,7 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.wo_a_deal = null;
         m.attn_psg = dkern.attn.default_psg;
         m.ffn_pre_ge = 0;
+        m.route_one_barrier = false;
         m.attn_fresh = false;
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
@@ -21457,6 +21567,33 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         };
         for (&served) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[solo-cut] R={d} served step (MLX_METAL_FAST_SYNCH={s}): default {d:.1} us a layer, wo_b twin and m3 {d:.1} (medians of 9, host and GPU)\n", .{ rows, env.get(.MLX_METAL_FAST_SYNCH) orelse "unset", served[0][4] / layers, served[1][4] / layers });
+        // The served step again, today's against this track's switches as they would be served.
+        var mine: [2][9]f64 = undefined;
+        for (0..3 + mine[0].len) |rep| for (0..2) |i| {
+            const on = i == 1;
+            try freshFfnPreCounter(m);
+            m.ffn_pre_ge = if (on) 8 else 0;
+            m.ffn_pre_rows = 1;
+            m.route_one_barrier = on;
+            m.attn_fresh = on;
+            m.attn_psg = if (on) 16 else dkern.attn.default_psg;
+            m.wo_a_deal = if (on) .{ .nsg = 8, .np = 4 } else null;
+            m.solo_wo_b = false;
+            m.rows_twin = built;
+            m.twin_tune = tune0;
+            const t0 = monoUs();
+            const out = try workerStep(m, gpa, x, pre0, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            if (rep >= 3) mine[i][rep - 3] = @floatFromInt(monoUs() - t0);
+            p0 += rows;
+        };
+        m.ffn_pre_ge = 0;
+        m.route_one_barrier = false;
+        m.attn_fresh = false;
+        m.attn_psg = dkern.attn.default_psg;
+        m.wo_a_deal = null;
+        for (&mine) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[solo-cut] R={d} served step, this track: default {d:.1} us a layer, one-row switches {d:.1} (medians of 9, host and GPU; least {d:.1} / {d:.1})\n", .{ rows, mine[0][4] / layers, mine[1][4] / layers, mine[0][0] / layers, mine[1][0] / layers });
     }
 }
 

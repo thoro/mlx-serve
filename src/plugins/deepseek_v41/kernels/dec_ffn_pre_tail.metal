@@ -2,13 +2,13 @@
 // one launch, each word the three launches' (hc_stage_tail, gate, route). Roles 0 .. MIX are hc_stage_tail's. A router
 // role (MIX + 1 ..) rebuilds the normed row with role 0's own statements (the same threads, the same reduction), keeps
 // it in threadgroup memory and runs gate.metal's lane sums, a simdgroup an expert, GE experts a threadgroup. The last
-// router threadgroup of a row to arrive takes the top-k with route.metal's statements. Logits cross threadgroups as
-// relaxed atomics through L2: plain loads can hit another core's stale L1.
+// router threadgroup of a row to arrive takes the top-k (route.metal's scores, picks, sums and weights). Logits cross
+// threadgroups as relaxed atomics through L2: plain loads can hit another core's stale L1.
 constexpr int MIX = (2 + HC) * HC;
 const bool router = role > uint(MIX);
 threadgroup T t_h[DD];
-threadgroup float t_s[TG], t_v[TG / 32];
-threadgroup int t_i[TG / 32], t_pick[TOPK];
+threadgroup float t_s[TG], t_v[TOPK * (TG / 32)];
+threadgroup int t_i[TOPK * (TG / 32)];
 threadgroup bool last;
 if (CUT == 1 || (CUT == 2 && router)) return;
 if (role == 0 || router) {
@@ -65,8 +65,11 @@ if (role == 0 || router) {
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   if (!last) return;
   metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-  // route.metal from here: thread e is expert e.
+  // route.metal's picks, sums and weights from here, thread e expert e, with one barrier a pick: a simdgroup puts its
+  // best biased score and its index in the pick's own slots, and behind the barrier every simdgroup reduces the slots
+  // itself (the highest score, the lowest index among equals), so no thread scans them one by one.
   const int e = int(tid);
+  const int qn = (E + 31) / 32;
   float s = 0.0f, rv = -INFINITY;
   if (e < E) {
     const float zl = metal::atomic_load_explicit((device metal::atomic_float*)logits + size_t(l) * E + e, metal::memory_order_relaxed);
@@ -76,27 +79,27 @@ if (role == 0 || router) {
     rv = s + bias[(bias_shape[0] == 1 ? 0 : l) * E + e];
     t_s[e] = s;
   }
+  int pk[TOPK];
+  #pragma clang loop unroll(full)
   for (int r = 0; r < TOPK; ++r) {
     const float bv = metal::simd_max(rv);
     const int bi = metal::simd_min(rv == bv && e < E ? e : 0x7fffffff);
-    if (lane == 0) { t_v[sg] = bv; t_i[sg] = bi; }
+    if (lane == 0) { t_v[r * (TG / 32) + sg] = bv; t_i[r * (TG / 32) + sg] = bi; }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    if (e == 0) {
-      const int nsg = TG / 32;
-      float best = t_v[0]; int at = t_i[0];
-      for (int g = 1; g < nsg; ++g) if (t_v[g] > best || (t_v[g] == best && t_i[g] < at)) { best = t_v[g]; at = t_i[g]; }
-      t_pick[r] = at;
-    }
-    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    if (e == t_pick[r]) rv = -INFINITY;
+    const float gl = int(lane) < qn ? t_v[r * (TG / 32) + lane] : -INFINITY;
+    const int il = int(lane) < qn ? t_i[r * (TG / 32) + lane] : 0x7fffffff;
+    const float gv = metal::simd_max(gl);
+    const int pick = metal::simd_min(gl == gv ? il : 0x7fffffff);
+    pk[r] = pick;
+    if (e == pick) rv = -INFINITY;
   }
   if (e == 0) {
     float sum = 0.0f;
-    for (int r = 0; r < TOPK; ++r) sum += t_s[t_pick[r]];
+    for (int r = 0; r < TOPK; ++r) sum += t_s[pk[r]];
     const float div = NORM ? sum + 1e-20f : 1.0f;
     for (int r = 0; r < TOPK; ++r) {
-      idx[l * TOPK + r] = uint(t_pick[r]);
-      wts[l * TOPK + r] = t_s[t_pick[r]] / div * scal[0];
+      idx[l * TOPK + r] = uint(pk[r]);
+      wts[l * TOPK + r] = t_s[pk[r]] / div * scal[0];
     }
   }
   return;
