@@ -6,12 +6,13 @@
 //   meta int [8]: W, H
 //   p    float [RH, W]: exp(l - m), m the larger of the row's max and its sink (NaN where the row holds one)
 //   den  float [RH]: the row's sum of p as MLX's `sum` adds it, plus exp(sink - m)
-// A simdgroup a row; lane t holds elements 4 t .. 4 t + 3 of every 128, as a thread of MLX's row reduce does for a
+// A 32-thread group a row; thread t holds elements 4 t .. 4 t + 3 of every 128, as a thread of MLX's row reduce does for a
 // row of 65 to 512 elements (`row_reduce_simple`, 32 threads). SMALL: a row of at most 64, which MLX adds one element
 // after the other (`row_reduce_small`).
 const int W = meta[0];
 const int H = meta[1];
-const uint lane = thread_index_in_simdgroup;
+// The thread's place in its 32-thread group, as MLX's reduce reads it (`lid.x`).
+const uint lane = thread_position_in_threadgroup.x;
 const uint row = thread_position_in_grid.y;
 const device float* lr = l + size_t(row) * size_t(W);
 device float* pr = p + size_t(row) * size_t(W);
