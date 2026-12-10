@@ -26,11 +26,4 @@ const bool ok = bad == 0u && nz > uint(NZ) && top - unit <= SPAN && unit >= -EMA
 const float s = as_type<float>(uint(127 - (ok ? unit : 0)) << 23);
 #pragma clang loop unroll(full)
 for (int j = 0; j < 4; ++j) codes[at + j] = ok ? int8_t(int(f[j] * s)) : int8_t(0);
-#ifdef IDX_WIDE_SPAN
-// A vector too wide for int8 by at most IDX_WIDE_SPAN binades keeps no codes; its exponent byte is its unit past the
-// coded window (idx_int8.zig `wide_bias`), which the scorer's bf16 x int8 arm reads.
-const bool wide = !ok && bad == 0u && nz > uint(NZ) && top - unit <= SPAN + IDX_WIDE_SPAN && unit >= -IDX_WIDE_EXP && unit <= IDX_WIDE_EXP;
-if (lane == 0u) exps[v] = ok ? int8_t(unit) : wide ? int8_t(unit + IDX_WIDE_BIAS) : int8_t(-128);
-#else
 if (lane == 0u) exps[v] = ok ? int8_t(unit) : int8_t(-128);
-#endif

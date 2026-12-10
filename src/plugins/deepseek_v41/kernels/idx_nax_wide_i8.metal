@@ -75,11 +75,6 @@ int lr[R_PER_SG], seen[R_PER_SG];
 float w0[R_PER_SG], w1[R_PER_SG], w2[R_PER_SG], w3[R_PER_SG];
 // sq holds four query units, or four unit-scaled weights in the factored build.
 bool r8[R_PER_SG];
-#ifdef IDX_WIDE_BIAS
-// A row with a wide head and none refused: its bf16 heads against a coded tile's int8 keys, the sums whole numbers
-// of the heads' units under 2^23, so exact in any order, and the key unit applied after the head sum as on int8 rows.
-bool rw[R_PER_SG];
-#endif
 float sq[R_PER_SG][4];
 uint mix = 0u;
 #pragma clang loop unroll(full)
@@ -88,9 +83,6 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
   lr[rr] = L;
   if (slot < bn) lr[rr] = b0 + int(tg_row[slot]);
   r8[rr] = false;
-#ifdef IDX_WIDE_BIAS
-  rw[rr] = false;
-#endif
   #pragma clang loop unroll(full)
   for (int h = 0; h < 4; ++h) sq[rr][h] = 0.0f;
   if (lr[rr] < L) {
@@ -102,19 +94,10 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
     w3[rr] = float(w[wb + fm + 24]) * sc;
     int e[4];
     uint coded = 1u;
-#ifdef IDX_WIDE_BIAS
-    uint wide = 0u;
-#endif
     #pragma clang loop unroll(full)
     for (int h = 0; h < 4; ++h) {
       e[h] = int(qe[wb + fm + 8 * h]);
       coded &= uint(e[h] != -128);
-#ifdef IDX_WIDE_BIAS
-      if (e[h] > IDX_WIDE_BIAS - IDX_WIDE_EXP - 1) {
-        e[h] -= IDX_WIDE_BIAS;
-        wide = 1u;
-      }
-#endif
     }
 #ifdef IDX_UNIT_WEIGHT_EXP
     const float weights[4] = {w0[rr], w1[rr], w2[rr], w3[rr]};
@@ -126,10 +109,6 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
     }
 #endif
     r8[rr] = metal::simd_min(coded) != 0u;
-#ifdef IDX_WIDE_BIAS
-    rw[rr] = r8[rr] && metal::simd_max(wide) != 0u;
-    r8[rr] = r8[rr] && !rw[rr];
-#endif
     if (r8[rr]) {
       #pragma clang loop unroll(full)
 #ifdef IDX_UNIT_WEIGHT_EXP
@@ -138,11 +117,7 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
       for (int h = 0; h < 4; ++h) sq[rr][h] = pow2(e[h]);
 #endif
     }
-#ifdef IDX_WIDE_BIAS
-    mix |= (r8[rr] || rw[rr]) ? 1u : 2u;
-#else
     mix |= r8[rr] ? 1u : 2u;
-#endif
   } else {
     seen[rr] = 0;
     w0[rr] = 0.0f;
@@ -166,9 +141,6 @@ constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
     32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk8_op;
-#ifdef IDX_WIDE_BIAS
-mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qkw_op;
-#endif
 
 alignas(16) threadgroup bfloat kt[2][KN * KSTR];
 alignas(16) threadgroup int8_t kt8[2][KN * KSTR];
@@ -303,16 +275,6 @@ for (int it = 0; it < it_n; ++it) {
           for (int i = 0; i < 32; ++i)
             d[i] = float(ci[i]) * sq[rr][((i >> 2) & 1) | ((i >> 4) << 1)] * sk[((i >> 3) & 1) * 4 + (i & 3)];
 #endif
-#ifdef IDX_WIDE_BIAS
-        } else if (tile8 && rw[rr]) {
-          tensor<device bfloat, ext_t, metal::tensor_inline> qw_t(
-              (device bfloat*)(q + size_t(l) * 32 * 128), ext_t(128, 32), str_t{1, 128});
-          auto qw0 = qw_t.template slice<128, 32>(0, 0);
-          auto cw = qkw_op.template get_destination_cooperative_tensor<decltype(qw0), decltype(k80), float>();
-          qkw_op.run(qw0, k80, cw);
-          #pragma clang loop unroll(full)
-          for (int i = 0; i < 32; ++i) d[i] = cw[i];
-#endif
         } else {
           tensor<device bfloat, ext_t, metal::tensor_inline> qt_t(
               (device bfloat*)(q + size_t(l) * 32 * 128), ext_t(128, 32), str_t{1, 128});
@@ -361,11 +323,7 @@ for (int it = 0; it < it_n; ++it) {
 #ifdef IDX_UNIT_WEIGHT_EXP
         // Every nonzero partial stays normal with or without the key unit. Each rounding commutes with the shift.
         const float sum = keep + metal::simd_shuffle_xor(give, ushort(16));
-#ifdef IDX_WIDE_BIAS
-        const float sv = (tile8 && (r8[rr] || rw[rr])) ? sum * output_unit : sum;
-#else
         const float sv = (tile8 && r8[rr]) ? sum * output_unit : sum;
-#endif
 #else
         const float sv = keep + metal::simd_shuffle_xor(give, ushort(16));
 #endif

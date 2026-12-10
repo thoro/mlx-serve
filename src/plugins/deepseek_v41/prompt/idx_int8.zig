@@ -30,14 +30,6 @@ pub const min_nonzero = channels / 2;
 /// A taken value is under 2^(unit + 7): at most 127 units.
 pub const span_max = 6;
 
-/// A query head past `span_max` by at most this (under 512 units) is wide: the scorer's wide build reads it as bf16
-/// against a coded tile's int8 keys. A sum is then under 128 x 511 x 127 < 2^23 units, exact in f32 in any order.
-pub const wide_span = 2;
-/// A wide head's unit is 2^e with e within this of 0.
-pub const wide_exp = 39;
-/// A wide head's exponent byte is its unit's exponent plus this: past every coded byte, short of `refused`'s.
-pub const wide_bias = 88;
-
 pub const Why = enum(u8) { taken, not_finite, sparse, range, exponent };
 
 pub const Code = struct {
@@ -74,29 +66,6 @@ pub fn encode(v: *const [channels]f32) Code {
     const s = pow2(-unit);
     for (&out.c, v) |*c, x| c.* = @intFromFloat(x * s);
     return out;
-}
-
-/// A query head's exponent byte as the wide build of `kernels/idx_i8_code.metal` writes it: `encode`'s, or a wide
-/// head's unit past the coded window.
-pub fn queryByte(v: *const [channels]f32) i8 {
-    const code = encode(v);
-    if (code.why != .range) return code.e;
-    var unit: i32 = 1000;
-    var top: i32 = -1000;
-    for (v) |x| {
-        const mag = @as(u32, @bitCast(x)) & 0x7fff_ffff;
-        if (mag == 0) continue;
-        const ex: i32 = @intCast(mag >> 23);
-        unit = @min(unit, ex - 150 + @as(i32, @ctz(mag | 0x80_0000)));
-        top = @max(top, ex - 127);
-    }
-    if (top - unit > span_max + wide_span or unit < -wide_exp or unit > wide_exp) return refused;
-    return @intCast(unit + wide_bias);
-}
-
-/// Whether an exponent byte is a wide head's, and then its unit's exponent.
-pub fn wideUnit(byte: i8) ?i32 {
-    return if (byte > exp_max) @as(i32, byte) - wide_bias else null;
 }
 
 /// 2^e as f32, e in the normal range.
@@ -808,56 +777,6 @@ test "dsv41 idx int8 proof: share of normal draws the route takes, by how far th
         std.debug.print("[idx-int8] block scale sd {d:.1} binades: vectors taken {d:.4}, groups of 32 taken {d:.4}\n", .{ sd, st.takenShare(), st.groupShare() });
         if (sd <= 0.5) try testing.expect(st.takenShare() > 0.99);
     }
-}
-
-test "dsv41 idx wide rows proof: a wide head against a coded key sums to one f32 word in every order, with the key's unit before or after; a head wider still rounds by order" {
-    var prng = std.Random.DefaultPrng.init(0x31d3);
-    const rnd = prng.random();
-    var proven: u32 = 0;
-    var by_spread: [8]u32 = @splat(0);
-    for (0..8) |spread| for (0..2500) |_| {
-        const q = drawFp4(rnd, drawExps(rnd, rnd.intRangeAtMost(i32, -12, 6), @intCast(spread)));
-        const k = drawTaken(rnd, rnd.intRangeAtMost(i32, -3, 2));
-        const kc = encode(&k);
-        const byte = queryByte(&q);
-        // A coded head keeps its byte, and no byte is both.
-        if (encode(&q).taken()) try testing.expect(byte == encode(&q).e and wideUnit(byte) == null);
-        const uq = wideUnit(byte) orelse continue;
-        try testing.expect(byte != refused and uq >= -wide_exp and uq <= wide_exp);
-        by_spread[spread] += 1;
-        proven += 1;
-        // The whole-number sum: the head in its units, the key in its codes.
-        var n: i64 = 0;
-        var keys_units: [channels]f32 = undefined;
-        for (q, kc.c, &keys_units) |x, c, *ku| {
-            const units: i64 = @intFromFloat(x * pow2(-uq));
-            try testing.expectEqual(bits(x + 0.0), bits(@as(f32, @floatFromInt(units)) * pow2(uq) + 0.0));
-            try testing.expect(@abs(units) <= 511);
-            n += units * c;
-            ku.* = @floatFromInt(c);
-        }
-        try testing.expect(@abs(n) < 1 << 23);
-        const whole = @as(f32, @floatFromInt(n)) * pow2(uq);
-        // Today's arm: bf16 head times bf16 key. The wide arm: bf16 head times the key's codes, then the key's unit.
-        try expectEveryOrder(whole * pow2(kc.e), &q, &k, rnd);
-        try expectEveryOrder(whole, &q, &keys_units, rnd);
-        if (n == 0) try testing.expectEqual(@as(u32, 0), bits(whole * pow2(kc.e)));
-    };
-    std.debug.print("[idx-wide] wide heads by block spread {any}, proven {d}\n", .{ by_spread, proven });
-    // Blocks 4 and 5 binades apart are the pair's refused heads: nearly all are coded or wide.
-    try testing.expect(proven > 2000 and by_spread[4] > 2000 and by_spread[5] > 2000);
-    // Past the wide span the bound is gone: 2^24 units beside ones is refused, and its dot moves with the order.
-    var far: [channels]f32 = @splat(1);
-    far[channels - 1] = 1 << 24;
-    const ones: [channels]f32 = @splat(127);
-    try testing.expectEqual(refused, queryByte(&far));
-    try testing.expect(bits(dotF32(&far, &ones, .scalar)) != bits(dotF32(&far, &ones, .reversed)));
-    // One binade past the span is refused; at the span it is wide.
-    var edge: [channels]f32 = @splat(1);
-    edge[5] = 256;
-    try testing.expectEqual(@as(?i32, 0), wideUnit(queryByte(&edge)));
-    edge[5] = 512;
-    try testing.expectEqual(refused, queryByte(&edge));
 }
 
 test "dsv41 idx unit scale: the exponent bounds preserve score words and reject two wrong folds" {
