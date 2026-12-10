@@ -352,6 +352,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             gens[k].sampling.draw = sp.draw;
         }
     }
+    dsv41_mod.hostRead(mdl, if (drafted) .group_verify else .group_plain);
     const verify_ms = msOf(verify_watch.read());
     cost.sample(n, rows, verify_ms);
     if (bucketed) {

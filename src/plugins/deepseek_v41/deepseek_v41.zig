@@ -87,6 +87,7 @@ const qtwin = @import("decode/qmv_twin.zig");
 /// A batched stretch's projections past 16 rows in one launch each (`Dsv41Model.rows_twin`).
 const rtwin = @import("decode/rows_twin.zig");
 const gspin = @import("decode/gap_spin.zig");
+const hgaps = @import("decode/host_gaps.zig");
 /// the attn_core.zig: the wide gather's pv at 64 output columns a threadgroup (its text derived at
 /// load) and its tensor-op launches three-dimensional, the same words.
 const acore = @import("prompt/attn_core.zig");
@@ -742,9 +743,16 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
-    /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
-    /// `gapStop`). Each rank reads its own.
+    /// `dsv41-gap-spin`: a DSpark round's host gaps keep one GPU thread spinning on a second stream (`hostRead`,
+    /// `hostCommit`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
+    /// `dsv41-host-gaps`: the host's timestamps at a decode round's commits and read-backs (`hostCommit`, `hostRead`).
+    gaps: hgaps.Gaps = .{},
+    /// `dsv41-host-early`: work handed to the GPU while the host still builds the rest of its pass (`HostEarly`).
+    early: HostEarly = .{},
+    /// `dsv41-read-cpu`: a round's read-backs reach the host through a CPU-stream view (`cpuRead`), counted.
+    read_cpu: bool = false,
+    cpu_reads: u64 = 0,
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
@@ -2538,8 +2546,14 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             log.warn("deepseek_v41: dsv41-gap-spin off: {s}\n", .{@errorName(e)});
             break :blk null;
         };
-        if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
+        if (m.gap_spin) |g| log.info("deepseek_v41: dsv41-gap-spin: a round's host gaps keep one GPU thread spinning, {d} us at most a launch (kernel form {d}, {d} ns a step)\n", .{ gap_us, g.form, g.step_ns });
     }
+    m.gaps = .{ .every = env.int(.DSV41_HOST_GAPS, u32, 0), .rank = if (opts.tp) |t| t.rank else 0 };
+    if (m.gaps.every != 0) log.info("deepseek_v41: dsv41-host-gaps: a [dsv41-host-gaps] line a pass kind every {d} decode passes\n", .{m.gaps.every});
+    m.read_cpu = env.on(.DSV41_READ_CPU) and mlx.streamIsGpu(s);
+    if (m.read_cpu) log.info("deepseek_v41: dsv41-read-cpu: a round's drafted ids, confidences and verified ids reach the host through a CPU-stream view\n", .{});
+    m.early = HostEarly.fromEnv();
+    if (m.early.draft != .off or m.early.verify) log.info("deepseek_v41: dsv41-host-early: {s}{s}\n", .{ if (m.early.draft != .off) "a draft is handed to the GPU stage by stage; " else "", if (m.early.verify) "a group verify's first layer hands its projections over before the rest is built" else "" });
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
     if (mlx.streamIsGpu(s)) m.round_cuts = .{ .draft = env.on(.DSV41_DRAFT_EARLY), .free = env.on(.DSV41_DRAFT_FREE) };
     if (@as(u2, @bitCast(m.round_cuts)) != 0) log.info("deepseek_v41: group draft cuts: draft_early={} draft_free={}\n", .{ m.round_cuts.draft, m.round_cuts.free });
@@ -6847,7 +6861,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     try ls.win.write(w.kv_row, p0, sc.s);
-    try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row });
+    if (try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row })) hostCommit(m);
     var comp_rows = none;
     var topk = none;
     if (ly.ratio > 0) {
@@ -6879,19 +6893,66 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try woBSmall(sc, m, ly, v) orelse try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
-    try m.solo.commitEarly(li, .sum_rows, &ao);
+    if (try m.solo.commitEarly(li, .sum_rows, &ao)) hostCommit(m);
     if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre, null);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
 
-/// `Dsv41Model.gap_spin`: the host has read a lone round's GPU work back and the GPU is idle until its next commit.
-fn gapStart(m: *Dsv41Model) void {
-    if (m.gap_spin) |*g| g.start();
+/// What `dsv41-host-early` hands the GPU before its pass is built whole. The words do not move: the same graph, cut
+/// where no collective takes rows an earlier evaluation committed. Each rank reads its own.
+pub const HostEarly = struct {
+    /// A draft's stages committed one by one (`batchGraph`). `.sum_rows` commits a stage's attention output, its
+    /// sum's own rows: a planted control the fence-race check must catch (tests only).
+    draft: enum { off, stages, sum_rows } = .off,
+    /// A group verify's first layer commits its projections before its attention is built (`batchedLayer`).
+    verify: bool = false,
+    /// Set while a group verify builds its first layer.
+    verify_li0: bool = false,
+    draft_commits: u64 = 0,
+    verify_commits: u64 = 0,
+
+    /// `DSV41_HOST_EARLY`: `draft`, `verify`, or `all` (the bare token).
+    fn fromEnv() HostEarly {
+        const v = env.span(.DSV41_HOST_EARLY) orelse return .{};
+        const all = std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "all");
+        return .{ .draft = if (all or std.mem.eql(u8, v, "draft")) .stages else .off, .verify = all or std.mem.eql(u8, v, "verify") };
+    }
+};
+
+/// `Dsv41Model.read_cpu`: `x` (4-byte words) as the host reads it back, the same bits and dtype through two views on the
+/// CPU stream. MLX hands a GPU result to a CPU-stream op through its fence, and the host learns of that sooner than of
+/// the command buffer's end. Build it in the evaluation that makes `x`.
+fn cpuRead(sc: *Scope, m: *Dsv41Model, x: A) !A {
+    const dt = mlx.mlx_array_dtype(x);
+    if (!m.read_cpu or (dt != .int32 and dt != .float32)) return x;
+    m.cpu_reads += 1;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var words = mlx.mlx_array_new();
+    const w = try sc.res(mlx.mlx_view(&words, x, .uint32, cpu), &words);
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_view(&o, w, dt, cpu), &o);
 }
 
-/// The next work is committed.
-fn gapStop(m: *Dsv41Model) void {
+/// The host has `kind`'s result back: its pass ends (`Dsv41Model.gaps`), and the GPU has nothing queued until the next
+/// commit (`Dsv41Model.gap_spin`; a plain step's first layer is already queued).
+pub fn hostRead(m: *Dsv41Model, kind: hgaps.Kind) void {
+    if (m.gaps.every != 0) {
+        var buf: [2048]u8 = undefined;
+        if (m.gaps.read(kind, monoUs(), &buf)) |lines| log.info("{s}", .{lines});
+    }
+    if (kind != .plain) if (m.gap_spin) |*g| g.start();
+}
+
+/// Work was handed to the GPU.
+fn hostCommit(m: *Dsv41Model) void {
+    if (m.gaps.every != 0) m.gaps.commit(monoUs());
     if (m.gap_spin) |*g| g.stop();
+}
+
+/// The plugin starts building a pass.
+fn hostEntry(m: *Dsv41Model) void {
+    if (m.gaps.every != 0) m.gaps.entry(monoUs());
 }
 
 /// The fewest rows MLX runs an mxfp8 linear's call on `fp_qmv_nax` (16-row tiles), the kernel the rows twin copies.
@@ -7379,15 +7440,16 @@ pub const SoloWait = struct {
     }
 
     /// `rows` committed now, in the layer `commit_li` names, where `commit` is `at`.
-    fn commitEarly(w: *SoloWait, li: usize, at: @TypeOf(w.commit), rows: []const A) !void {
-        if (w.commit_li != li or w.commit != at) return;
+    fn commitEarly(w: *SoloWait, li: usize, at: @TypeOf(w.commit), rows: []const A) !bool {
+        if (w.commit_li != li or w.commit != at) return false;
         try asyncEvalAll(rows);
         if (!w.plain_next) {
             w.commits += 1;
-            return;
+            return true;
         }
         if (w.plain_commits == 0) log.info("[dsv41-plain-early] engaged: a decode step's layer {d} committed at its projections\n", .{li});
         w.plain_commits += 1;
+        return true;
     }
 
     /// `sc`'s handles kept for `lateFree` (freed now where they cannot be kept or the cut is off).
@@ -8071,6 +8133,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         return error.Dsv41DecodeOnStaleState;
     }
     const p0 = st.n;
+    // A plain step that takes a host id has no read-back of its own here: the step before it ends at this entry.
+    if (given == .host and L == 1 and st.verify == null and want == .last) hostRead(m, .plain);
+    if (L <= region_rows) hostEntry(m);
     var prof: ?PrefillProf = if (given == .host and L > region_rows and want != .replay and env.on(.DSV41_PREFILL_PROFILE)) .{ .gpa = gpa, .t_chunk = monoUs() } else null;
     // digest.zig: the chunk's lines, logged at its exit.
     const digest = given == .host and L > region_rows and env.on(.DSV41_DIGEST);
@@ -8228,7 +8293,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
+        hostCommit(m);
         const tok = try hostToken(ids.gpu);
+        hostRead(m, .plain);
         eng_ids = try engramIds(m, gpa, st, &.{tok}, images);
         sp.eng_ids = eng_ids;
         prefetch = try engramPrefetch(m, gpa, st, eng_tables, &.{tok}, eng_ids, span, images, eng_owned);
@@ -8344,7 +8411,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try headIds(&sc, m, h, false, .{}, &.{}) else try headLogits(&sc, m, h, false);
+    const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try cpuRead(&sc, m, try headIds(&sc, m, h, false, .{}, &.{})) else try headLogits(&sc, m, h, false);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -8353,6 +8420,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
+    if (L <= region_rows) hostCommit(m);
     if (prof) |*p| {
         try p.lap(.final, ev.items);
         p.report(if (m.tp) |t| t.rank else 0, p0, L, if (prefetch) |pf| pf.waited_ms else null);
@@ -8663,7 +8731,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
-                gapStop(m);
+                hostCommit(m);
             }
         }
     }
@@ -9086,7 +9154,7 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
     const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (vision) .{ .rows = images orelse none, .offset = 0 } else null);
     _ = mlx.mlx_array_free(out);
     // A lone verify's worker waits for rank 0's next draft.
-    if (verify and ids.len <= dkern.max_rows) gapStart(m);
+    if (verify and ids.len <= dkern.max_rows) hostRead(m, .verify);
     if (snap) {
         st.snap_at = st.n;
         try snapshotIfDue(m);
@@ -11890,6 +11958,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
     defer for (&next_attn) |*v| hold(v, none);
     for (0..m.n_layers) |li| {
+        m.early.verify_li0 = li == 0 and verify and m.early.verify;
+        defer m.early.verify_li0 = false;
         try batchedLayer(m, gpa, states, &sp, li, ahead);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
@@ -11902,6 +11972,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
+        hostCommit(m);
         // `engram_early`: the Engram layers ahead launch behind this layer's stream.
         try engramLaunchAhead(m, gpa, &sp, li);
     }
@@ -11924,7 +11995,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
     const h = try sc.concat(rows, 0);
-    const logits = if (picks) |p| try headIds(&sc, m, h, true, p, chunks) else try headLogits(&sc, m, h, true);
+    const logits = if (picks) |p| try cpuRead(&sc, m, try headIds(&sc, m, h, true, p, chunks)) else try headLogits(&sc, m, h, true);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -11935,6 +12006,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
+    hostCommit(m);
     if (m.dprof) |*p| if (p.on) {
         try p.lap(.head, ev.items);
         p.end();
@@ -11993,6 +12065,12 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
     try dlap(m, .q_rows, &q);
+    // `HostEarly.verify`: the projections run while the host builds the states' attention. No collective is in them.
+    if (m.early.verify_li0) {
+        try asyncEvalAll(&q);
+        m.early.verify_commits += 1;
+        hostCommit(m);
+    }
     // `dec_batch`'s launches take a decode batch's rows, `dec_rows` at most; a wider verify attends state by state.
     const batch = if (sp.L <= dec_rows) if (m.dec_batch) |*b| b else null else null;
     const all_heads = if (batch) |b| try batchedHeads(&sc, m, gpa, b, states, sp, li, a[3], q) else blk: {
@@ -12511,16 +12589,17 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
         try dsparkDraftBatched(m, gpa, &.{st}, &.{m.state_gen}, &.{t1}, keep_logits, &out);
         return out[0];
     }
+    hostEntry(m);
     engramAhead(m, st, &.{t1});
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
     try asyncEvalAll(&ev);
-    gapStop(m);
+    hostCommit(m);
     m.solo.lateFree();
     try evalAll(&ev);
-    gapStart(m);
+    hostRead(m, .draft);
     engramAheadDrafted(m, st, t1, ev[0], 0);
     const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
     m.solo.keepLate(m.gpa, &sc);
@@ -12645,6 +12724,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     defer if (m.draft_prof) |*p| {
         p.on = false;
     };
+    hostEntry(m);
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     // A lone round's verify rows: its first as the draft starts, the drafted ones once read back (each rank its own). A
     // group asks for its first rows once the draft is on the GPU: the ask's host time then runs beside the draft.
@@ -12656,12 +12736,12 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try asyncEvalAll(&ev);
-    gapStop(m);
+    hostCommit(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&ev);
-    if (lone) gapStart(m);
+    hostRead(m, if (lone) .draft else .group_draft);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
     if (lone) m.solo.keepLate(m.gpa, &sc);
@@ -12693,17 +12773,18 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     const block_was = m.ds_block;
     defer m.ds_block = block_was;
     if (!lone and m.ds_group_block != 0) m.ds_block = m.ds_group_block;
+    hostEntry(m);
     if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
     try asyncEvalAll(&.{g.ids});
-    gapStop(m);
+    hostCommit(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
     if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&.{g.ids});
-    if (lone) gapStart(m);
+    hostRead(m, if (lone) .draft else .group_draft);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
     if (lone) m.solo.keepLate(m.gpa, &sc);
 }
@@ -12749,11 +12830,22 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try onehotPre(sc, m, N * B);
     try draftLap(m, .ds_embed, &.{ x, pre });
-    for (0..m.n_mtp) |si| x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
+    for (0..m.n_mtp) |si| {
+        x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
+        // `HostEarly.draft`: the stage runs while the host builds the next one. Its sums took rows of this evaluation.
+        if (m.early.draft == .stages) {
+            try asyncEvalAll(&.{ x, pre });
+            m.early.draft_commits += 1;
+            hostCommit(m);
+        }
+    }
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
     for (firsts, t1s) |*f, t| f.* = @intCast(t);
-    return draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+    const g = try draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+    if (!m.read_cpu or keep_logits) return g;
+    const read = try cpuRead(sc, m, g.ids);
+    return .{ .ids = read, .conf = if (wantsConfidence(m)) try cpuRead(sc, m, g.conf) else read, .logits = read };
 }
 
 fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
@@ -12922,6 +13014,10 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     try draftLap(m, .ds_attn, &.{heads});
     const ao = try attnOutRoped(sc, m, ly, heads);
     if (early and m.round_cut_plant) try asyncEvalAll(&.{ao});
+    if (m.early.draft == .sum_rows) {
+        try asyncEvalAll(&.{ao});
+        m.early.draft_commits += 1;
+    }
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     try draftLap(m, .ds_out, &.{h});
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
@@ -13006,6 +13102,7 @@ fn dsparkBeginOutput(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    hostEntry(m);
     var ids: [16]u32 = undefined;
     ids[0] = t1;
     @memcpy(ids[1 .. b + 1], d.ids[1 .. b + 1]);
@@ -13071,7 +13168,7 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
     const keep_n = accepted + 1;
     const t0 = monoUs();
     // The engine has read the verify back: the GPU idles until the next draft is committed.
-    gapStart(m);
+    hostRead(m, .verify);
     try finishVerify(m, gpa, st, keep_n);
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
