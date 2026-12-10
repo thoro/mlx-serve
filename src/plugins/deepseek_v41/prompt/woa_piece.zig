@@ -54,6 +54,12 @@ var cached: ?mlx.mlx_fast_metal_kernel = null;
 /// The first launch's line in the log, the engagement a pair's arm is checked by.
 var noted = false;
 
+/// Frees the launch's kernel: the next launch builds it for `ggemm.memfed`.
+pub fn dropKernel() void {
+    if (cached) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    cached = null;
+}
+
 fn kernel() !mlx.mlx_fast_metal_kernel {
     if (cached) |k| return k;
     const outs = [_][*:0]const u8{"y"};
@@ -61,7 +67,7 @@ fn kernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("dsv41_woa_piece", iv, ov, body.ptr, header.ptr, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_woa_piece", iv, ov, body.ptr, ggemm.denseHeader().ptr, true, false);
     if (k.ctx == null) return error.WoaPieceKernel;
     cached = k;
     return k;

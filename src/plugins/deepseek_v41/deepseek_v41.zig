@@ -15294,9 +15294,13 @@ test "dsv41 prompt experts ubench, memory-fed matrix-unit calls: the same parts 
     try promptExpertsPlanWords(.memfed);
     gather_nax.calls = .memfed;
     gather_nax.dropKernels();
+    ggemm.memfed = true;
+    ggemm.dropKernels();
     defer {
         gather_nax.calls = null;
         gather_nax.dropKernels();
+        ggemm.memfed = false;
+        ggemm.dropKernels();
     }
     std.debug.print("[moe-ubench] the lines below: the plain gathers' matrix-unit calls memory-fed (moe-nax-memfed)\n", .{});
     try promptExpertsUbench();
@@ -17338,6 +17342,23 @@ fn woaArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, heads: []con
 }
 
 test "dsv41 woa piece: one launch's wo_a rows are a matmul a span's regrouped words at every tile (DSV41_DEC_UBENCH times a rank's wo_a and wo_b over a 16384-row half)" {
+    try woaPieceWords();
+}
+
+test "dsv41 woa piece memfed: the same words and timings with the dense launches' full tiles on memory-fed matrix-unit calls" {
+    ggemm.memfed = true;
+    ggemm.dropKernels();
+    wpiece.dropKernel();
+    defer {
+        ggemm.memfed = false;
+        ggemm.dropKernels();
+        wpiece.dropKernel();
+    }
+    std.debug.print("[woa-piece] the lines below: the dense launches memory-fed\n", .{});
+    try woaPieceWords();
+}
+
+fn woaPieceWords() !void {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fixture = @import("decode/fixture.zig");
