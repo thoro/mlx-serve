@@ -456,9 +456,28 @@ const StageGemm = struct {
         switch (f) {
             .random => {},
             .nonfinite => kit.plantRows(a, G * MS, if (c.p.qk) HD else c.shape.k),
-            .stress => {
-                for (a) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
-                for (b) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
+            // Integer terms that cancel across the two halves of K (the logits' two partitions): exact in fp32 in any
+            // order, far past fp16.
+            .stress => if (c.p.qk) {
+                try contract.stressDot(rng, a[0..HD], b, keys, HD, 64, 64, c.scratch());
+                for (1..G * MS) |r| @memcpy(a[r * HD ..][0..HD], a[0..HD]);
+            } else {
+                const lda = c.shape.k;
+                const x = try c.scratch().alloc(f64, lda);
+                defer c.scratch().free(x);
+                const wt = try c.scratch().alloc(f64, HD * lda);
+                defer c.scratch().free(wt);
+                @memset(a, 0);
+                off = 0;
+                for (0..G) |g| {
+                    const K = keysOf(c.p, c.shape, g);
+                    try contract.stressDot(rng, x[0..K], wt[0 .. HD * K], HD, K, 64, 64, c.scratch());
+                    for (0..MS) |i| @memcpy(a[(g * MS + i) * lda ..][0..K], x[0..K]);
+                    for (0..K) |k| for (0..HD) |n| {
+                        b[(off + k) * HD + n] = wt[n * K + k];
+                    };
+                    off += K;
+                }
             },
         }
     }
@@ -625,6 +644,16 @@ test "dsv41 stage gemm: the declared launch is the wrapper's, byte for byte, log
         const got = try products(&sc, kern, cs.args[0], cs.args[1], &tab, shape.n, if (qk) shape.k else HD, StageGemm.deal(.{ .qk = qk, .ragged = ragged }));
         try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{got}));
     };
+}
+
+test "dsv41 stage gemm: gates 1-4 of the kernel contract hold for the registrations" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(testing.allocator);
+    defer set.deinit();
+    try register(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(testing.allocator, set.kernels.items, 0xc0de, &t);
+    try testing.expectEqual(@as(usize, 0), t.problems());
 }
 
 test "dsv41 stage gemm: MLX runs a state's products on the copied kernels at the release's heads and blocks, and not past them" {
