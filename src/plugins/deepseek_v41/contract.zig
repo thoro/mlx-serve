@@ -170,17 +170,18 @@ fn rowsMix(s: Shape) usize {
 // ── router logits: one simdgroup an expert, 8 inputs a lane per step ──
 
 const Gate = struct {
-    /// `ec`: experts a simdgroup (`moe_fp4.Tune.gate`).
-    pub const Params = struct { ec: usize = 1, words: bool = false };
+    /// `ec`: experts a simdgroup (`moe_fp4.Tune.gate`); `words`: bf16 by words; `rc`: rows of x a simdgroup.
+    pub const Params = struct { ec: usize = 1, words: bool = false, rc: usize = 1 };
     const SGS = 8;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > REGION or s.n == 0 or s.k == 0 or s.k % 8 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ ci((s.n + SGS * p.ec - 1) / (SGS * p.ec) * 32), ci(SGS * s.rows), 1 }, .tg = .{ 32, SGS, 1 } };
+        var g = metal.Geometry{ .grid = .{ ci((s.n + SGS * p.ec - 1) / (SGS * p.ec) * 32), ci(SGS * ((s.rows + p.rc - 1) / p.rc)), 1 }, .tg = .{ 32, SGS, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("SGS", SGS);
         g.int("EC", p.ec);
         g.int("BF", @intFromBool(p.words));
+        g.int("RC", p.rc);
         return g;
     }
 
@@ -4920,6 +4921,14 @@ fn registerGate(set: *kc.Set) !void {
         .depth = depthK,
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true, .rc = 4 }, .{
+        .name = "dsv41 gate (router logits, 4 experts and 4 rows a simdgroup, bf16 by words)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
     if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true }, .{

@@ -5778,12 +5778,15 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * L), 1));
+    const bf = m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
+    // Rows of x a simdgroup (`Tune.gate_rows`, the bf16 path's).
+    const rc: usize = if (bf) m.twin_tune.gate_rows else 1;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * ((L + rc - 1) / rc)), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EC", ci(ec)));
-    const bf = m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BF", @intFromBool(bf)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", ci(rc)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&lo, m.gate_kernel, iv, cfg, sc.s));

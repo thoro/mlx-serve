@@ -69,6 +69,8 @@ pub const Tune = struct {
     gate: u8 = 1,
     /// The gate loads bf16 x and gate rows eight values a load.
     gate_words: bool = false,
+    /// Rows of x a simdgroup of the gate takes (with `gate_words`): a gate row is read once for them.
+    gate_rows: u8 = 1,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -94,6 +96,11 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
     .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
     .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true } },
+    .{ .name = "gate4w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 2 } },
+    .{ .name = "gate4w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 4 } },
+    .{ .name = "gate2w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 4 } },
+    .{ .name = "gate2w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 2 } },
+    .{ .name = "gate1w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = true, .gate_rows = 4 } },
     .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
 };
 
@@ -1470,7 +1477,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "plan", "gate4", "gate4w", "sdw", "m2" };
+const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1586,13 +1593,15 @@ test "dsv41 dec moe_fp4 twin: the router gate gives a row the same logits at 1, 
         const want = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
         defer gpa.free(want);
         try testing.expectEqual(rows * E, want.len);
-        for ([_]bool{ false, true }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| {
+        for ([_]bool{ false, true }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| for ([_]u8{ 1, 2, 4 }) |rc| {
             m.twin_tune.gate = ec;
             m.twin_tune.gate_words = words;
+            m.twin_tune.gate_rows = rc;
             const got = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
             defer gpa.free(got);
             try testing.expectEqualSlices(u32, want, got);
         };
+        m.twin_tune.gate_rows = 1;
         if (rows == 1) continue;
         // Row 0 takes row 1's input: that row alone must differ.
         const got = try wordsOf(try dsv41.gateRows(&sc, m, ly, try sc.concat(&.{ try sc.slice(h, 0, 1, 2), try sc.slice(h, 0, 1, rows) }, 0)));
@@ -2045,8 +2054,10 @@ const RowsCtx = struct {
         if (c.routed) {
             @constCast(c.m).twin_tune.gate = c.tune.gate;
             @constCast(c.m).twin_tune.gate_words = c.tune.gate_words;
+            @constCast(c.m).twin_tune.gate_rows = c.tune.gate_rows;
             defer @constCast(c.m).twin_tune.gate = 1;
             defer @constCast(c.m).twin_tune.gate_words = false;
+            defer @constCast(c.m).twin_tune.gate_rows = 1;
             const r = try dsv41.routeFrom(sc, c.m, c.ly, try dsv41.gateRows(sc, c.m, c.ly, h), none);
             idx = r.idx;
             wts = r.wts;
