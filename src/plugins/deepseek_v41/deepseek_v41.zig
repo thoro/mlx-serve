@@ -3682,13 +3682,15 @@ fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc
 
 /// The attention side's norm `hcMixGWith` runs beside the mixes: `hcMixNormFused`'s collapse with `cpre` normed by `w`
 /// (and `w2`).
-const HcGNorm = struct { cpre: A, w: A, w2: ?A };
+pub const HcGNorm = struct { cpre: A, w: A, w2: ?A };
 const HcGOut = struct { z: A, h: A = none, h2: A = none };
 
-fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool, norm: ?HcGNorm) !HcGOut {
+/// `hcMixGWith`'s first launch: the simdgroup sums `part` [L, mix, TG / 32] and square sums `pss` [L, TG / 32] (and with
+/// `norm` the normed rows `h`, `h2`), in `.z` / `.h` order: part, pss, h, h2.
+pub fn hcMixGParts(sc: *Scope, m: *const Dsv41Model, x: A, fn_w: A, eps: A, geo: hc_mix_g.Geo, norm: ?HcGNorm) ![4]A {
     const L = dim(x, 0);
-    const mix = dim(hc.fn_w, 0);
-    const n = dim(hc.fn_w, 1);
+    const mix = dim(fn_w, 0);
+    const n = dim(fn_w, 1);
     const tg = m.hc_tg;
     const g = tg / 32;
     const threads = hc_mix_g.threads(mix, geo.ms);
@@ -3721,11 +3723,11 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(dim(x, 1))));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H2", @intFromBool(nm.w2 != null)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w, eps, nm.cpre, nm.w, nm.w2 orelse nm.w }, 6);
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, fn_w, eps, nm.cpre, nm.w, nm.w2 orelse nm.w }, 6);
             defer _ = mlx.mlx_vector_array_free(iv);
             try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(true), iv, cfg, sc.s));
         } else {
-            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w }, 2);
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, fn_w }, 2);
             defer _ = mlx.mlx_vector_array_free(iv);
             try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(false), iv, cfg, sc.s));
         }
@@ -3736,6 +3738,15 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo
         try mlx.check(mlx.mlx_vector_array_get(o, pv, i));
         _ = try sc.keep(o.*);
     }
+    return outs;
+}
+
+/// `hcMixGWith`'s second launch: the mixes `[L, mix]` from the simdgroup sums (`plant`: a test's control).
+pub fn hcMixGSum(sc: *Scope, m: *const Dsv41Model, part: A, pss: A, hc: *const Hc, eps: A, plant: bool) !A {
+    const L = dim(part, 0);
+    const mix = dim(part, 1);
+    const n = dim(hc.fn_w, 1);
+    const tg = m.hc_tg;
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);
     {
@@ -3746,13 +3757,18 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
-        const iv = mlx.mlx_vector_array_new_data(&[_]A{ outs[0], outs[1], hc.scale, hc.base, eps }, 5);
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{ part, pss, hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, try hc_mix_g.sumKernel(plant), iv, cfg, sc.s));
     }
     var z = mlx.mlx_array_new();
-    const zk = try sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
-    return .{ .z = zk, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none };
+    return sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
+}
+
+fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool, norm: ?HcGNorm) !HcGOut {
+    const outs = try hcMixGParts(sc, m, x, hc.fn_w, eps, geo, norm);
+    const z = try hcMixGSum(sc, m, outs[0], outs[1], hc, eps, plant);
+    return .{ .z = z, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none };
 }
 
 /// Metal caps a register-heavy kernel's threadgroup below 1024 on some GPUs (M1/M2): launches every hc kernel once at

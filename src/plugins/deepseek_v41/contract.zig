@@ -14,6 +14,7 @@ const qtail = @import("prompt/q_tail.zig");
 const acore = @import("prompt/attn_core.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_tiles = @import("prompt/hc_tiles.zig");
+const hc_mix_g = @import("prompt/hc_mix_g.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
@@ -164,6 +165,9 @@ pub fn depthOne(_: Shape) usize {
 }
 fn rowsN(s: Shape) usize {
     return s.rows * s.n;
+}
+fn rowsN2(s: Shape) usize {
+    return 2 * s.rows * s.n;
 }
 fn rowsMix(s: Shape) usize {
     return s.rows * MIX;
@@ -1442,6 +1446,200 @@ const HcMixNorm = struct {
         if (!k.p.h2) return k.rig.bytesOf(&.{ z, n.h });
         const n2 = try v41.hcNorm(&sc, &m, z, k.args[0], k.args[5], k.args[7], k.args[4]);
         return k.rig.bytesOf(&.{ z, n.h, n2.h });
+    }
+};
+
+// ── prompt/hc_mix_g.zig: a wide layer's mixes by the stock launch's simdgroups (`hc_tiles.Plan.g`) ──
+
+/// The stock launch's simdgroups (1024 threads).
+const HCG = 1024 / 32;
+
+/// The 640 columns stock simdgroup `g` adds a mix over: thread `32 g + lane`'s `k = t + 1024 i`.
+fn hcgColumn(g: usize, j: usize) usize {
+    return g * 32 + j % 32 + 1024 * (j / 32);
+}
+fn hcgDepth(_: Shape) usize {
+    return 32 * hc_mix_g.ni;
+}
+fn hcgPartCount(s: Shape) usize {
+    return s.rows * (MIX + 1) * HCG;
+}
+fn hcgSumDepth(_: Shape) usize {
+    return HCG;
+}
+
+/// hc_mix_part.metal: each row's simdgroup sums of the 24 mixes and of the squares (and with `norm` hc_norm's normed
+/// collapse beside them, the tiled kernel's statements).
+const HcMixPart = struct {
+    pub const Params = struct { ms: usize = 3, rt: usize = 64, ru: usize = 1, norm: bool = false, h2: bool = false };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or HC * s.n != 1024 * hc_mix_g.ni or MIX % p.ms != 0 or p.ru == 0 or p.rt % p.ru != 0) return null;
+        if (p.norm and !hc_mix_g.normFits(1024, MIX, p.ms)) return null;
+        const threads = hc_mix_g.threads(MIX, p.ms);
+        const across = HCG + if (p.norm) p.rt else 0;
+        var g = metal.Geometry{ .grid = .{ ci(across * threads), ci((s.rows + p.rt - 1) / p.rt), 1 }, .tg = .{ ci(threads), 1, 1 } };
+        g.out(&.{ ci(s.rows), MIX, HCG }, .float32);
+        g.out(&.{ ci(s.rows), HCG }, .float32);
+        if (p.norm) {
+            g.out(&.{ ci(s.rows), ci(s.n) }, act);
+            if (p.h2) g.out(&.{ ci(s.rows), ci(s.n) }, act) else {
+                g.out(&.{1}, act);
+                g.unread = 1 << 3;
+            }
+        }
+        g.int("TG", 1024);
+        g.int("NI", hc_mix_g.ni);
+        g.int("MS", p.ms);
+        g.int("RT", p.rt);
+        g.int("RU", p.ru);
+        if (p.norm) {
+            g.int("WG", threads);
+            g.int("D", s.n);
+            g.int("HC", HC);
+            g.int("H2", @intFromBool(p.h2));
+            g.dtype("T", act);
+        }
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const N = HC * k.shape.n;
+        const x = try k.add(act, &.{ L, HC, k.shape.n });
+        const fnw = try k.add(.float32, &.{ MIX, N });
+        kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, fnw, -0.02, 0.02);
+        var eps: ?[]f64 = null;
+        if (k.p.norm) {
+            const e = try k.add(.float32, &.{2});
+            e[0] = EPS_RMS;
+            e[1] = EPS_HC;
+            eps = e;
+            const cpre = try k.add(.float32, &.{ L, HC });
+            const w = try k.add(act, &.{k.shape.n});
+            const w2 = try k.add(act, &.{k.shape.n});
+            kit.uniform(rng, cpre, 0, 1);
+            kit.uniform(rng, w, 0.5, 1.5);
+            kit.uniform(rng, w2, 0.5, 1.5);
+        }
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, L, N),
+            // HcMix's stress rows: every term +32 (2^10 + o) or -32 2^10, so each simdgroup's partial sums stay
+            // multiples of 32 below 2^29, exact in fp32 in any order.
+            .stress => {
+                if (eps) |e| e[0] = 0;
+                for (x[0..N]) |*v| v.* = if (rng.boolean()) 32 else -32;
+                for (1..L) |l| @memcpy(x[l * N ..][0..N], x[0..N]);
+                const h = N / 2;
+                for (0..MIX) |m| for (0..h) |i| {
+                    const b: f64 = 0x1p10 + @as(f64, @floatFromInt(rng.intRangeAtMost(i32, 0, 8)));
+                    fnw[m * N + i] = b * x[i] / 32;
+                    fnw[m * N + h + i] = -0x1p10 * x[h + i] / 32;
+                };
+            },
+        }
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return hcgPartCount(s) + if (p.norm) s.rows * s.n * @as(usize, if (p.h2) 2 else 1) else 0;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const L = k.shape.rows;
+        const N = HC * k.shape.n;
+        const x = k.in(0);
+        const fnw = k.in(1);
+        const t = try k.scratch().alloc(f64, 32 * hc_mix_g.ni);
+        defer k.scratch().free(t);
+        for (0..L) |l| for (0..MIX + 1) |m| for (0..HCG) |g| {
+            var mg: f64 = 0;
+            for (t, 0..) |*v, j| {
+                const c = hcgColumn(g, j);
+                const xv = x[l * N + c];
+                v.* = xv * (if (m < MIX) fnw[m * N + c] else xv);
+                mg += @abs(v.*);
+            }
+            // The mixes [L, MIX, G], then the square sums [L, G].
+            const o = if (m < MIX) (l * MIX + m) * HCG + g else L * MIX * HCG + l * HCG + g;
+            out[o] = sum.of(t);
+            mag[o] = mg;
+        };
+        if (!k.p.norm) return;
+        const D = k.shape.n;
+        const a = k.scratch();
+        const buf = try a.alloc(f64, 2 * D);
+        defer a.free(buf);
+        const base = hcgPartCount(k.shape);
+        const ws = [_][]const f64{ k.in(4), k.in(5) };
+        const outs = [_][]f64{ out[base..][0 .. L * D], if (k.p.h2) out[base + L * D ..][0 .. L * D] else &.{} };
+        const mags = [_][]f64{ mag[base..][0 .. L * D], if (k.p.h2) mag[base + L * D ..][0 .. L * D] else &.{} };
+        const nh: usize = if (k.p.h2) 2 else 1;
+        for (0..L) |l| normedCollapse(x, k.in(3), ws[0..nh], spec.roundTo(.f32, k.in(2)[0]), l, D, sum, buf[0..D], buf[D..], outs[0..nh], mags[0..nh]);
+    }
+};
+
+/// hc_mix_sum.metal: each row's mixes from hc_mix_part.metal's simdgroup sums, added from g = 0 as the stock
+/// threadgroup adds its simdgroups, through hc_mix.metal's last statement.
+const HcMixSum = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0) return null;
+        var g = metal.Geometry{ .grid = .{ 32, ci(s.rows), 1 }, .tg = .{ 32, 8, 1 } };
+        g.out(&.{ ci(s.rows), MIX }, .float32);
+        g.int("TG", 1024);
+        g.int("N", HC * DIM);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const part = try k.add(.float32, &.{ L, MIX, HCG });
+        const pss = try k.add(.float32, &.{ L, HCG });
+        const scale = try k.add(.float32, &.{MIX});
+        const base = try k.add(.float32, &.{MIX});
+        const eps = try k.add(.float32, &.{2});
+        kit.uniform(rng, part, -0.5, 0.5);
+        kit.uniform(rng, pss, 50, 150);
+        kit.uniform(rng, scale, 0.5, 1.5);
+        kit.uniform(rng, base, -0.5, 0.5);
+        eps[0] = EPS_RMS;
+        eps[1] = EPS_HC;
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(part, L, MIX * HCG),
+            // Integer partials whose running sums stay exact in fp32 in any order; square sums of 20480 (an exact
+            // rsqrt), unit scale, no base.
+            .stress => {
+                eps[0] = 0;
+                @memset(scale, 1);
+                @memset(base, 0);
+                for (part) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -(1 << 18), 1 << 18));
+                for (pss) |*v| v.* = 640;
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * MIX;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const eps = spec.roundTo(.f32, k.in(4)[0]);
+        for (0..k.shape.rows) |l| {
+            const ss = sum.of(k.in(1)[l * HCG ..][0..HCG]);
+            const r = 1 / @sqrt(ss / @as(f64, HC * DIM) + eps);
+            for (0..MIX) |m| {
+                const t = k.in(0)[(l * MIX + m) * HCG ..][0..HCG];
+                const d = sum.of(t);
+                out[l * MIX + m] = d * r * k.in(2)[m] + k.in(3)[m];
+                var mg: f64 = 0;
+                for (t) |v| mg += @abs(v);
+                mag[l * MIX + m] = mg * @abs(r * k.in(2)[m]) + @abs(d * r * k.in(2)[m]) / 2;
+            }
+        }
     }
 };
 
@@ -5046,6 +5244,9 @@ const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .
 const gather_served_rank: []const Shape = &.{ .{ .rows = 3, .n = HEADS / 2, .k = 512 }, .{ .rows = 2, .n = HEADS / 2, .k = 0 }, .{ .rows = 5, .n = HEADS / 2, .k = 128 } };
 const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw", "comp", "picks", "meta", "qt" }, .outputs = &.{"s"}, .source = qtail.attn_qk_t_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
+const hcg_part_l = metal.Launch{ .name = "dsv41_hc_mix_part", .inputs = &.{ "x", "fn" }, .outputs = &.{ "part", "pss" }, .source = hc_mix_g.part_source, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const hcg_part_norm_l = metal.Launch{ .name = "dsv41_hc_mix_part_norm", .inputs = &.{ "x", "fn", "eps", "cpre", "w", "w2" }, .outputs = &.{ "part", "pss", "h_out", "h2" }, .source = hc_mix_g.part_source, .header = "#define HC_NORM 1\n", .tg_bytes = 4 * 32, .offline = false, .min_gen = 17 };
+const hcg_sum_l = metal.Launch{ .name = "dsv41_hc_mix_sum", .inputs = &.{ "part", "pss", "scale", "base", "eps" }, .outputs = &.{"z"}, .source = hc_mix_g.sum_source, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const mix_norm_tiled_l = metal.Launch{ .name = "dsv41_hc_mix_norm_tiled", .inputs = mix_norm_l.inputs, .outputs = mix_norm_l.outputs, .source = hc_tiles.source, .header = hc_tiles.norm_header, .tg_bytes = 4 * (8 * 6 + 8) * 32, .offline = false, .min_gen = 17 };
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
@@ -5900,6 +6101,39 @@ fn registerStreamed(set: *kc.Set) !void {
         .served = expand_served,
         .sums = fused_sums,
     });
+    const hcg_served: []const Shape = &.{ .{ .rows = 64, .n = DIM, .k = HC * DIM }, .{ .rows = 257, .n = DIM, .k = HC * DIM } };
+    try kit.add(set, HcMixPart, &hcg_part_l, .{}, .{
+        .name = "dsv41 hc_mix_part (the mixes by stock simdgroup, dsv41-hc-mix-g)",
+        .nax = true,
+        .accum = .f32,
+        .depth = hcgDepth,
+        .ops = 1,
+        .out = .f32,
+        .tiles = .{ .{ .size = 64 }, .{}, .{} },
+        .served = hcg_served,
+    });
+    inline for (.{ false, true }) |h2| try kit.add(set, HcMixPart, &hcg_part_norm_l, .{ .norm = true, .h2 = h2 }, .{
+        .name = "dsv41 hc_mix_part with the norm (" ++ (if (h2) "two norms)" else "one norm)"),
+        .nax = true,
+        .accum = .f32,
+        .depth = hcgDepth,
+        .ops = 1,
+        .mids = 2,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .f32, .count = hcgPartCount }, .{ .elem = .bf16, .count = if (h2) rowsN2 else rowsN } },
+        .tiles = .{ .{ .size = 64 }, .{}, .{} },
+        .served = hcg_served,
+        .sums = .{ .bf16 = 0, .exact = false, .why = "the collapse's sums are not exact on the stress rows, so the float64 bound holds them, and a bf16 miss hides under it" },
+    });
+    try kit.add(set, HcMixSum, &hcg_sum_l, .{}, .{
+        .name = "dsv41 hc_mix_sum (the mixes from the simdgroup sums, dsv41-hc-mix-g)",
+        .nax = true,
+        .accum = .f32,
+        .depth = hcgSumDepth,
+        .ops = 4,
+        .out = .f32,
+        .served = hcg_served,
+    });
     const mix_norm_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } };
     inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r8 }) |tile| inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, if (tile == .off) &mix_norm_l else &mix_norm_tiled_l, .{ .h2 = h2, .tile = tile }, .{
         .name = "dsv41 hc_mix_norm (" ++ @tagName(tile) ++ (if (h2) ", two norms)" else ", one norm)"),
@@ -6247,6 +6481,17 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const hc: v41.Hc = .{ .fn_w = r.c.args[1], .scale = r.c.args[2], .base = r.c.args[3] };
         const f = try v41.hcMixNormFused(&sc, m, r.c.args[0], r.c.args[5], &hc, r.c.args[6], if (h2) r.c.args[7] else null, r.c.args[4]);
         try Expect.same(r.c, r.bytes, if (h2) &.{ f.z, f.n.h, f.h2 } else &.{ f.z, f.n.h });
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const r = try ours(HcMixPart, a, &hcg_part_l, .{}, .{ .rows = 3, .n = DIM, .k = HC * DIM });
+        const o = try v41.hcMixGParts(&sc, m, r.c.args[0], r.c.args[1], r.c.args[1], .{}, null);
+        try Expect.same(r.c, r.bytes, &.{ o[0], o[1] });
+        const rn = try ours(HcMixPart, a, &hcg_part_norm_l, .{ .norm = true }, .{ .rows = 3, .n = DIM, .k = HC * DIM });
+        const on = try v41.hcMixGParts(&sc, m, rn.c.args[0], rn.c.args[1], rn.c.args[2], .{}, .{ .cpre = rn.c.args[3], .w = rn.c.args[4], .w2 = null });
+        try Expect.same(rn.c, rn.bytes, &.{ on[0], on[1], on[2] });
+        const rs = try ours(HcMixSum, a, &hcg_sum_l, .{}, .{ .rows = 3, .n = DIM, .k = HC * DIM });
+        const hc: v41.Hc = .{ .fn_w = try sc.zeros(&.{ MIX, HC * DIM }, .float32), .scale = rs.c.args[2], .base = rs.c.args[3] };
+        try Expect.same(rs.c, rs.bytes, &.{try v41.hcMixGSum(&sc, m, rs.c.args[0], rs.c.args[1], &hc, rs.c.args[4], false)});
     }
     {
         const r = try ours(RopeTailOnly, a, &rope_only_l, .{}, .{ .rows = 3, .n = 4, .k = HD });
