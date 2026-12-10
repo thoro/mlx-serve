@@ -601,6 +601,8 @@ pub const GroupMeasured = struct {
     /// The most rows a verify takes (`dsv41-group-cliff`: `dsv41.dec_rows`, the widest batched decode call; 0: no
     /// limit): past them it leaves the decode kernels, which costs a step the row line does not price.
     cliff: usize = 0,
+    /// The most rows a slot verifies (`dsv41-group-slot-rows`: `dsv41.dec_state_rows`; 0: no limit), its t1 included.
+    slot_rows: usize = 0,
 
     /// The rounds since the last info line: their count, those the group's backoff kept plain, and sums.
     pub const Window = struct {
@@ -649,6 +651,11 @@ pub const GroupMeasured = struct {
     pub fn underCliff(self: *const GroupMeasured, extra: []const f32, slots: usize) []const f32 {
         if (self.cliff == 0) return extra;
         return extra[0 .. @min(extra.len - 1, self.cliff -| slots) + 1];
+    }
+
+    /// A slot's drafts cut to the ones it may verify under `slot_rows`.
+    pub fn slotDrafts(self: *const GroupMeasured, p: []const f32) []const f32 {
+        return if (self.slot_rows == 0) p else p[0..@min(p.len, self.slot_rows -| 1)];
     }
 
     pub fn extraMs(self: *const GroupMeasured, x: usize) f32 {
@@ -2095,6 +2102,25 @@ test "GroupMeasured cliff: a group's draft rows stop at the cliff, all of them w
     rows = 16;
     for (b) |x| rows += x;
     try testing.expect(rows > 64);
+}
+
+test "GroupMeasured slot rows: a slot's copy is cut to the drafts a slot may verify, every draft without a limit" {
+    var gm: GroupMeasured = .{ .slot_rows = 4 };
+    const copy: [15]f32 = @splat(0.97);
+    try testing.expectEqual(@as(usize, 3), gm.slotDrafts(&copy).len);
+    try testing.expectEqual(@as(usize, 2), gm.slotDrafts(copy[0..2]).len);
+    // Four copies beside twelve stages, under both caps: every slot at most 1 + 3 rows, 64 rows in all.
+    gm.cliff = 64;
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    var p: [16][]const f32 = undefined;
+    const stage = [3]f32{ 0.9, 0.85, 0.8 };
+    for (&p, 0..) |*x, k| x.* = gm.slotDrafts(if (k < 4) &copy else &stage);
+    var b: [16]u32 = undefined;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    for (b) |x| try testing.expect(x <= 3);
+    gm.slot_rows = 0;
+    try testing.expectEqual(@as(usize, 15), gm.slotDrafts(&copy).len);
 }
 
 /// A 16-slot group on today's pair costs (window za: verify 44 + 1.21 ms a row past 16, +30 ms past 64 rows; block-3

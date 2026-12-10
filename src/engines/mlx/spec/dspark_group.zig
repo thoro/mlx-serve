@@ -281,12 +281,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     } else if (measured) {
         var extra: [dflash_policy.GroupMeasured.EXTRA + 1]f32 = undefined;
         gm.extraCosts(&extra);
-        // `dsv41-group-cliff`: no verify past the rows one batched decode call takes.
+        // `dsv41-group-cliff`: no verify past the rows one batched decode call takes; `dsv41-group-slot-rows`: no slot
+        // past the rows a state verifies in one (a copy's drafts cut there).
         gm.cliff = if (env.on(.DSV41_GROUP_CLIFF)) dsv41_mod.dec_rows else 0;
-        if (gm.cliff != 0 and !cliff_logged) {
+        gm.slot_rows = if (env.on(.DSV41_GROUP_SLOT_ROWS)) dsv41_mod.dec_state_rows else 0;
+        if ((gm.cliff != 0 or gm.slot_rows != 0) and !cliff_logged) {
             cliff_logged = true;
-            log.info("[dspark-group] cliff engaged: a group verifies at most {d} rows\n", .{gm.cliff});
+            log.info("[dspark-group] cliff engaged: a group verifies at most {d} rows, a slot at most {d} (0: no limit)\n", .{ gm.cliff, gm.slot_rows });
         }
+        for (p[0..n]) |*pk| pk.* = gm.slotDrafts(pk.*);
         expect = dflash_policy.chooseGroupRowsAt(p[0..n], gm.underCliff(&extra, n), gm.rateAt(n), rows_k[0..n]);
     } else {
         const costs = cost.costs(n);
