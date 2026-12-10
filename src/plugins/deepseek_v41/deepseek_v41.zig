@@ -734,8 +734,8 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
-    /// `DSV41_HC_MIX_G`: a wide prompt layer's HC mixes by the stock launch's simdgroups (prompt/hc_mix_g.zig).
-    hc_mix_g: bool = false,
+    /// `DSV41_ROUTER_16`: a wide router's operands to the matrix unit in their stored 16-bit types (gate_gemm.zig).
+    router16: bool = false,
     /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
     /// `gapStop`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
@@ -2682,8 +2682,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
     if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
-    m.hc_mix_g = opts.pair_line and mlx.streamIsGpu(s) and m.hc_tg == HC_TG and env.on(.DSV41_HC_MIX_G);
-    if (m.hc_mix_g) log.info("[dsv41] HC mixes of wide prompt layers by the stock launch's simdgroups (dsv41-hc-mix-g)\n", .{});
+    if (m.hc_t == .r8 and m.hc_tg == HC_TG and env.on(.DSV41_HC_MIX_G)) {
+        m.hc_t = .g;
+        log.info("[dsv41] HC mixes of wide prompt layers by the stock launch's simdgroups (dsv41-hc-mix-g)\n", .{});
+    }
+    m.router16 = opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable() and env.on(.DSV41_ROUTER_16);
+    if (m.router16) log.info("[dsv41] wide routers take bf16 rows and f16 weights on the matrix unit (dsv41-router-16)\n", .{});
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
@@ -3583,7 +3587,7 @@ pub fn hcPreNormWide(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const
 
 fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Plan {
     if (m.hc_t == .off or mixes != 24) return .off;
-    return if (m.hc_t.serves(m.hc_tg, rows, dim(x, 1), dim(x, 2), mlx.mlx_array_dtype(x))) m.hc_t else .off;
+    return m.hc_t.at(m.hc_tg, rows, dim(x, 1), dim(x, 2), mixes, mlx.mlx_array_dtype(x));
 }
 
 /// The rows and mixes a threadgroup of the stock mix kernel takes, and the row groups a launch has at least
@@ -3627,11 +3631,11 @@ const hc_mix_decode_table = [dec_rows - region_rows]u8{
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
-    if (m.hc_mix_g and hc_mix_g.serves(m.hc_tg, L, dim(x, 1), dim(x, 2), mix, mlx.mlx_array_dtype(x))) {
-        hcMixGNote(false);
+    const tile = hcMixPlan(m, x, L, mix);
+    if (tile == .g) {
+        hc_tiles.note(tile, false);
         return hcMixG(sc, m, x, hc, eps, .{}, false);
     }
-    const tile = hcMixPlan(m, x, L, mix);
     const geo: ?HcMixGeo = if (!m.hc_mix_decode or tile != .off) null else if (m.hc_mix_pad) hcMixDecodePadGeo(L, mix, m.hc_tg) else hcMixDecodeGeo(L, mix, m.hc_tg);
     return hcMixWideGeo(sc, m, x, hc, eps, tile, geo);
 }
@@ -3674,13 +3678,6 @@ fn hcMixWideGeo(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, t
 /// hc_mix_g.zig: `hcMixWide`'s mixes by the stock launch's simdgroups, two launches (the sums by g, then over g).
 fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool) !A {
     return (try hcMixGWith(sc, m, x, hc, eps, geo, plant, null)).z;
-}
-
-fn hcMixGNote(norm: bool) void {
-    const seen = if (norm) &hc_mix_g.engaged.norm else &hc_mix_g.engaged.mix;
-    if (seen.*) return;
-    seen.* = true;
-    log.info("[dsv41] HC mixes by stock simdgroup engaged for {s}\n", .{if (norm) "mix_norm" else "mix"});
 }
 
 /// The attention side's norm `hcMixGWith` runs beside the mixes: `hcMixNormFused`'s collapse with `cpre` normed by `w`
@@ -4053,16 +4050,16 @@ pub fn hcMixNormFused(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *cons
     const D = dim(x, 2);
     const nh = m.cfg.dsv4_hc_mult;
     const mix = dim(hc.fn_w, 0);
-    if (m.hc_mix_g and hc_mix_g.serves(m.hc_tg, L, nh, D, mix, mlx.mlx_array_dtype(x))) {
-        hcMixGNote(true);
-        const r = try hcMixGWith(sc, m, x, hc, eps, .{}, false, .{ .cpre = cpre, .w = norm_w, .w2 = w2 });
-        return .{ .n = .{ .sp = try hcSplitWide(sc, m, r.z, eps), .h = r.h }, .h2 = r.h2, .z = r.z };
-    }
     const tg = m.hc_tg;
     const cols = for (hc_mix_cols) |c| {
         if (mix % c == 0) break c;
     } else unreachable;
     const tile = hcMixPlan(m, x, L, mix);
+    if (tile == .g) {
+        hc_tiles.note(tile, true);
+        const r = try hcMixGWith(sc, m, x, hc, eps, .{}, false, .{ .cpre = cpre, .w = norm_w, .w2 = w2 });
+        return .{ .n = .{ .sp = try hcSplitWide(sc, m, r.z, eps), .h = r.h }, .h2 = r.h2, .z = r.z };
+    }
     const rows = tile.rows();
     const threads = tile.threads(tg);
     const dt = mlx.mlx_array_dtype(x);
@@ -6382,6 +6379,10 @@ fn combineEpiWeight(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?
     return w;
 }
 
+fn routerKind(m: *const Dsv41Model) ggemm.RouterKind {
+    return if (m.router16) .gate16 else .gate;
+}
+
 pub const Routes = struct { idx: A, wts: A };
 
 /// sqrt-softplus scores; the bias picks the top-k, the unbiased scores
@@ -6390,7 +6391,7 @@ pub const Routes = struct { idx: A, wts: A };
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     if (dim(x, 0) > region_rows) {
         // the chain as one launch where MLX runs its regular NAX kernel (the same words).
-        if (try ggemm.router(sc.s, x, ly.gate_w, device.naxAvailable())) |y| return sc.keep(y);
+        if (try ggemm.routerWith(sc.s, x, ly.gate_w, device.naxAvailable(), routerKind(m))) |y| return sc.keep(y);
         const w = try sc.astype(ly.gate_w, .float32);
         return try sc.matmul(try sc.astype(x, .float32), try sc.transpose(w, &.{ 1, 0 }));
     }
@@ -10323,7 +10324,7 @@ const SeqMoeIn = struct {
 /// the baseline GEMM over every row `all`, cut to this rank's. Null: the fallback needs `all`.
 fn seqLogits(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: seq_split.Rows, local: A, all: ?A) !?A {
     // The fallback GEMM chooses its K partitions by row count. The experts already need every input row.
-    if (try ggemm.router(sc.s, local, ly.gate_w, device.naxAvailable())) |y| return try sc.slice(try sc.keep(y), 0, 0, r.len());
+    if (try ggemm.routerWith(sc.s, local, ly.gate_w, device.naxAvailable(), routerKind(m))) |y| return try sc.slice(try sc.keep(y), 0, 0, r.len());
     const h = all orelse return null;
     return try sc.slice(try gateLogits(sc, m, ly, h), 0, r.start, r.end);
 }
@@ -17734,7 +17735,6 @@ fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_t = .off;
     m.hc_mix_decode = false;
     m.hc_mix_pad = false;
-    m.hc_mix_g = false;
     m.cfg = .{};
     m.cfg.hidden_size = 5120;
     m.cfg.dsv4_hc_mult = 4;
@@ -17820,12 +17820,55 @@ test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     }
 }
 
+test "dsv41 router mem16: bf16 rows by f16 weights straight into the unit give the f32 launch's words; swapped halves move them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    const w = try randomNormal(&sc, 71, &.{ 384, 5120 }, .float16, 0, 0.02);
+    for ([_]c_int{ 8192, 2048, 16383 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 72 + k, &.{ rows, 5120 }, 0, 1);
+        const want = (try ggemm.routerWith(s, x, w, true, .gate)).?;
+        _ = try sc.keep(want);
+        const got = (try ggemm.routerWith(s, x, w, true, .gate16)).?;
+        _ = try sc.keep(got);
+        try @import("../../mlx/ops.zig").expectBitEqual(got, want);
+        // A launch the 16-bit calls take (whole tiles) must move with the destination's halves swapped.
+        if (@rem(rows, 64) == 0) {
+            const planted = (try ggemm.routerWith(s, x, w, true, .gate16_swapped)).?;
+            _ = try sc.keep(planted);
+            try testing.expect(!try f32BitEqual(planted, want, s));
+        }
+    }
+    if (!dkern.ubenchOn()) return;
+    const x = try bfRandom(&sc, 79, &.{ 8192, 5120 }, 0, 1);
+    for ([_]ggemm.RouterKind{ .gate, .gate16, .gate, .gate16 }) |kind| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [8]A = undefined;
+            for (&outs) |*o| o.* = try bsc.keep((try ggemm.routerWith(s, x, w, true, kind)).?);
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 8;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        std.debug.print("[router-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at 8192 rows x 384 x 5120, {d:.1} T MAC/s\n", .{ @tagName(kind), ms[2], ms[0], ms[4], 8192.0 * 384 * 5120 / ms[2] / 1e9 });
+    }
+}
+
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     var m: Dsv41Model = undefined;
+    m.router16 = false;
     m.twin_tune = dkern.moe_fp4.twin_tune;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
@@ -20004,6 +20047,7 @@ test "dsv41 router twin ubench at 16, 32, 48 and 64 rows (DSV41_DEC_UBENCH)" {
     defer sc.deinit();
     var layers: [22]Layer = undefined;
     var m: Dsv41Model = undefined;
+    m.router16 = false;
     m.act = .bfloat16;
     m.layers = &layers;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");

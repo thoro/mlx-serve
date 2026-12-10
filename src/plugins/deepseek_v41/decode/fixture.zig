@@ -70,8 +70,6 @@ pub const Opts = struct {
     moe_csort: bool = false,
     hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
-    /// A wide layer's HC mixes by the stock launch's simdgroups (`Dsv41Model.hc_mix_g`).
-    hc_mix_g: bool = false,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
 };
@@ -83,7 +81,6 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
-    m.hc_mix_g = opts.hc_mix_g;
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -2482,19 +2479,20 @@ test "dsv41 hc mix g keeps a prompt layer stream, mix and caches word for word" 
     defer for (want) |v| {
         _ = mlx.mlx_array_free(v);
     };
-    const mg = @import("../prompt/hc_mix_g.zig");
-    const saved = mg.engaged;
-    defer mg.engaged = saved;
-    mg.engaged = .{};
+    const tiles = @import("../prompt/hc_tiles.zig");
+    const saved = tiles.engaged;
+    defer tiles.engaged = saved;
+    tiles.engaged = .initFill(.{});
     var o = opts;
-    o.hc_mix_g = true;
+    o.hc_t = .g;
     const trial = try Fixture.init(gpa, o);
     defer trial.deinit();
     const got = try in.step(gpa, trial.m);
     defer for (got) |v| {
         _ = mlx.mlx_array_free(v);
     };
-    try std.testing.expect(mg.engaged.mix and mg.engaged.norm);
+    const stages = tiles.engaged.get(.g);
+    try std.testing.expect(stages.mix and stages.norm);
     for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
     try expectSameCaches(base.m, trial.m);
 }

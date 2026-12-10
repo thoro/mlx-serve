@@ -2,7 +2,7 @@
 // kernels/pg2/gemm_loop.metal) verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
 // B tiles in the MMA's type T, each element static_cast to T as it loads (NAXFrag::load), SK 32, the 16 x 32 x 16 MMA,
 // k in MLX's order.
-#ifdef DSV41_GEMM_MEMFED
+#if defined(DSV41_GEMM_MEMFED) || defined(DSV41_ROUTER_MEM16)
 #include <metal_tensor>
 template <typename X, typename Y>
 struct f3_same {
@@ -94,6 +94,21 @@ auto f3_gemm_loop(
       // Full tiles of operands already in the MMA's type: no fragment is loaded.
       if constexpr (kAlignedM && kAlignedN && !transpose_a && transpose_b && SK == 32 && TN % 2 == 0 &&
                     f3_same<TA, T>::value && f3_same<TB, T>::value) {
+        STEEL_PRAGMA_UNROLL
+        for (short m = 0; m < TM; m++) {
+          STEEL_PRAGMA_UNROLL
+          for (short n = 0; n < TN; n += 2) {
+            f3_mma_mem(Dtile.frag_at(m, n), Dtile.frag_at(m, n + 1), A + kk1 + m * 16 * lda, lda, B + kk1 + n * 16 * ldb, ldb);
+          }
+        }
+        continue;
+      }
+#endif
+#ifdef DSV41_ROUTER_MEM16
+      // The router: bf16 rows by f16 weights straight into the unit, at the 16-bit operands' rate. Both are whole
+      // floats of the f32 calls' operands, so each product is exact either way and the unit adds them in its order.
+      if constexpr (kAlignedM && kAlignedN && !transpose_a && transpose_b && SK == 32 && TN % 2 == 0 &&
+                    f3_same<T, float>::value && f3_same<TA, bfloat16_t>::value && f3_same<TB, half>::value) {
         STEEL_PRAGMA_UNROLL
         for (short m = 0; m < TM; m++) {
           STEEL_PRAGMA_UNROLL

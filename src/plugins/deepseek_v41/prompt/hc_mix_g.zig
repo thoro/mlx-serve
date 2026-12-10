@@ -1,5 +1,5 @@
-//! A wide layer's 24 HC mixes by the stock launch's simdgroups (`MLX_SERVE_DIAG=dsv41-hc-mix-g`, a tensor pair's NAX
-//! load). The stock kernel (hc_mix.metal, and hc_mix_tiled.metal's rows) reads each row's stream once for every block of
+//! A wide layer's 24 HC mixes by the stock launch's simdgroups (`hc_tiles.Plan.g`: `MLX_SERVE_DIAG=dsv41-hc-mix-g` on
+//! a tensor pair's NAX load). The stock kernel (hc_mix.metal, and hc_mix_tiled.metal's rows) reads each row's stream once for every block of
 //! mixes and all 24 mixes' f32 weights (1.97 MB) once for every 4 or 8 rows. Here a threadgroup is one stock simdgroup g
 //! (its 32 threads' columns) over a run of rows, with its columns of the weights in registers: the stream is read once a
 //! row, the weights once a threadgroup. Each chain, simd sum and the sum over g are the stock kernel's statements in the
@@ -55,9 +55,6 @@ pub fn normFits(tg: usize, mixes: usize, ms: usize) bool {
     const t = threads(mixes, ms);
     return mixes % ms == 0 and tg % t == 0;
 }
-
-/// Which prompt launches took the mixes by simdgroup (logged once each).
-pub var engaged: struct { mix: bool = false, norm: bool = false } = .{};
 
 test "hc_mix_g serves the release stream at the stock 1024 threads only" {
     try std.testing.expect(normFits(1024, 24, 3) and normFits(1024, 24, 6) and !normFits(1024, 24, 4) and !normFits(1024, 24, 2));

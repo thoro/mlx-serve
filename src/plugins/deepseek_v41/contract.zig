@@ -5563,6 +5563,7 @@ const Shell = struct {
         m.idx_score_kernel = try v41.buildIdxScoreKernel();
         m.idx_tile_kernel = try b("dsv41_index_tile", &v41.IDX_INS, &.{"scores"}, v41.IDX_TILE_SOURCE, "");
         m.router_twin = null;
+        m.router16 = false;
         // The gate kernel reads the twin deal (experts and rows a simdgroup); a shell left undefined asks for 0.
         m.twin_tune = mfp4.twin_tune;
         m.gate_kernel = try b("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "");

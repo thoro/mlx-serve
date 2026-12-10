@@ -126,8 +126,13 @@ pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kerne
 pub const combine_body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ kernelSource("plugins/deepseek_v41/kernels/combine_epi.metal") ++ "\n#undef kernel\n");
 pub const combine_ins = [_][*:0]const u8{ "a", "b", "dn", "inv" };
 
-const Kind = enum { gate, dense, combine };
-var kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
+/// `Dsv41Model.router16`: the router's bf16 rows and f16 weights go to the unit in their own types
+/// (gate_gemm_loop.metal `DSV41_ROUTER_MEM16`, memory-fed 32-deep calls); the planted control swaps the halves.
+pub const gate16_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 1\n" ++ header);
+pub const gate16_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 2\n#define DSV41_ROUTER_MEM16 1\n" ++ header);
+
+const Kind = enum { gate, dense, combine, gate16, gate16_swapped };
+var kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     const slot = &kernels[@intFromEnum(kind)];
@@ -142,8 +147,16 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
         .gate => "dsv41_gate_gemm",
         .dense => "dsv41_dense_gemm",
         .combine => "dsv41_combine_epi_gemm",
+        .gate16 => "dsv41_gate16_gemm",
+        .gate16_swapped => "dsv41_gate16_swapped_gemm",
     };
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, if (kind == .gate) header.ptr else denseHeader().ptr, true, false);
+    const hdr: [*:0]const u8 = switch (kind) {
+        .gate => header.ptr,
+        .gate16 => gate16_header.ptr,
+        .gate16_swapped => gate16_swapped_header.ptr,
+        .dense, .combine => denseHeader().ptr,
+    };
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, hdr, true, false);
     if (k.ctx == null) return error.GateGemmKernel;
     slot.* = k;
     return k;
@@ -220,10 +233,22 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
 /// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (no NAX, fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
 pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
+    return routerWith(s, x, w, nax, .gate);
+}
+
+/// Router launches: `.gate` (today's), `.gate16` (`Dsv41Model.router16`) or a test's `.gate16_swapped`.
+pub const RouterKind = enum { gate, gate16, gate16_swapped };
+
+pub fn routerWith(s: mlx.mlx_stream, x: A, w: A, nax: bool, kind: RouterKind) !?A {
     if (!nax or !mlx.streamIsGpu(s)) return null;
     const mnk = shapeOf(x, w) orelse return null;
     if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
-    return try launch(s, x, w, .float32, tile, mnk);
+    const k: Kind = switch (kind) {
+        .gate => .gate,
+        .gate16 => .gate16,
+        .gate16_swapped => .gate16_swapped,
+    };
+    return try launchWith(s, try kernel(k), &.{ x, w }, .float32, tile, mnk, null);
 }
 
 test "gate_gemm tiles: MLX's own and the pick are exact by construction; SN must be N pairs, BK whole steps" {

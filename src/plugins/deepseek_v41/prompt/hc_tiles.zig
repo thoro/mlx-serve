@@ -9,9 +9,12 @@ pub const norm_header = "#define HC_NORM 1\n";
 pub const Plan = enum {
     off,
     r8,
+    /// `MLX_SERVE_DIAG=dsv41-hc-mix-g`: the r8 tiles' rows elsewhere, the mixes (and the attention side's norm) by the
+    /// stock launch's simdgroups (hc_mix_g.zig) where it serves.
+    g,
 
     pub fn rows(p: Plan) usize {
-        return if (p == .r8) 8 else 4;
+        return if (p == .off) 4 else 8;
     }
 
     pub fn threads(p: Plan, stock: usize) usize {
@@ -24,6 +27,13 @@ pub const Plan = enum {
 
     pub fn serves(p: Plan, tg: usize, n: usize, hc: usize, d: usize, dtype: mlx.mlx_dtype) bool {
         return p != .off and tg == 1024 and n >= 256 and hc == 4 and d == 5120 and dtype == .bfloat16;
+    }
+
+    /// The plan a launch of `n` rows takes: `.g` falls back to the r8 tiles where the simdgroup kernels do not serve.
+    pub fn at(p: Plan, tg: usize, n: usize, hc: usize, d: usize, mixes: usize, dtype: mlx.mlx_dtype) Plan {
+        if (!p.serves(tg, n, hc, d, dtype)) return .off;
+        if (p == .g and !@import("hc_mix_g.zig").serves(tg, n, hc, d, mixes, dtype)) return .r8;
+        return p;
     }
 };
 
@@ -49,7 +59,7 @@ pub fn note(p: Plan, comptime norm: bool) void {
 }
 
 test "dsv41 HC tiles require the stock reduction and a wide release stream" {
-    for ([_]Plan{.r8}) |p| {
+    for ([_]Plan{ .r8, .g }) |p| {
         try std.testing.expect(p.serves(1024, 257, 4, 5120, .bfloat16));
         try std.testing.expect(!p.serves(512, 2048, 4, 5120, .bfloat16));
         try std.testing.expect(!p.serves(1024, 255, 4, 5120, .bfloat16));
