@@ -1156,7 +1156,7 @@ test "dsv41 in_proj passes: 2, 4 and 8 quads of rows a threadgroup give the one-
                     if (!try fixture.sameWords(w, t[2].?)) moved = true;
                 };
                 if (!same) {
-                    std.debug.print("[in-proj-passes] layer {d} rows={d} passes={d}: DIFFERS from one quad a threadgroup\n", .{ li, rows, np });
+                    std.debug.print("\n[in-proj-passes] layer {d} rows={d} passes={d}: DIFFERS from one quad a threadgroup\n", .{ li, rows, np });
                     return error.TestUnexpectedResult;
                 }
                 try testing.expect(moved);
@@ -1164,7 +1164,7 @@ test "dsv41 in_proj passes: 2, 4 and 8 quads of rows a threadgroup give the one-
             }
         };
     }
-    std.debug.print("[in-proj-passes] {d} cases (5 layers, 1 to 6 rows, 2 / 4 / 8 quads a threadgroup): the one-quad words; the planted row differs\n", .{cases});
+    std.debug.print("\n[in-proj-passes] {d} cases (5 layers, 1 to 6 rows, 2 / 4 / 8 quads a threadgroup): the one-quad words; the planted row differs\n", .{cases});
     try testing.expect(cases > 0);
 }
 

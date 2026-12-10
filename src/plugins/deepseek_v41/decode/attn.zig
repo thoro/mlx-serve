@@ -699,7 +699,7 @@ test "dsv41 attn psg: P V dealt over 8 and 16 simdgroups gives the 4-simdgroup p
             m.attn_psg = psg;
             const got = (try partials(&sc, kern, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
             if (!try fixture.sameWords(want.acc, got.acc) or !try fixture.sameWords(want.m, got.m) or !try fixture.sameWords(want.l, got.l)) {
-                std.debug.print("[attn-psg] K={d} R={d} ctx={d} psg={d}: DIFFERS from 4 simdgroups\n", .{ k, R, ctx, psg });
+                std.debug.print("\n[attn-psg] K={d} R={d} ctx={d} psg={d}: DIFFERS from 4 simdgroups\n", .{ k, R, ctx, psg });
                 return error.TestUnexpectedResult;
             }
             const off2 = (try partials(&sc, planted, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
@@ -707,7 +707,7 @@ test "dsv41 attn psg: P V dealt over 8 and 16 simdgroups gives the 4-simdgroup p
         }
         cases += 1;
     };
-    std.debug.print("[attn-psg] {d} cases (picks 512 / 100 / 0, rows 1 to 6, two contexts): 8 and 16 simdgroups give the 4-simdgroup words; the planted order differs\n", .{cases});
+    std.debug.print("\n[attn-psg] {d} cases (picks 512 / 100 / 0, rows 1 to 6, two contexts): 8 and 16 simdgroups give the 4-simdgroup words; the planted order differs\n", .{cases});
 }
 
 /// f64 attention of each (row, head) over its window rows and picked rows, the sink in the denominator only: heads
@@ -797,7 +797,7 @@ test "dsv41 attn fresh: the call's window rows read from the projection give the
             const want = (try partials(&sc, kern, &m, rig.q, after, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
             const got = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = kv }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
             if (!try fixture.sameWords(want.acc, got.acc) or !try fixture.sameWords(want.m, got.m) or !try fixture.sameWords(want.l, got.l)) {
-                std.debug.print("[attn-fresh] K={d} R={d} p0={d} psg={d}: DIFFERS from the written ring\n", .{ k, R, ctx, psg });
+                std.debug.print("\n[attn-fresh] K={d} R={d} p0={d} psg={d}: DIFFERS from the written ring\n", .{ k, R, ctx, psg });
                 return error.TestUnexpectedResult;
             }
             const off = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = other }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
@@ -805,7 +805,7 @@ test "dsv41 attn fresh: the call's window rows read from the projection give the
         }
         cases += 1;
     };
-    std.debug.print("[attn-fresh] {d} cases (picks 512 / 100 / 0, rows 1 to 6, four positions, 4 and 16 simdgroups): the written ring's words; other rows differ\n", .{cases});
+    std.debug.print("\n[attn-fresh] {d} cases (picks 512 / 100 / 0, rows 1 to 6, four positions, 4 and 16 simdgroups): the written ring's words; other rows differ\n", .{cases});
 }
 
 test "dsv41 dec attn: rows 1, 2, 4, 6 on the fixture equal today's split and merge, no further from truth" {

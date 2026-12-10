@@ -694,22 +694,29 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
             const pl = try sc.keep(upload(parts.pl, &.{ ci(R), ci(H), ci(S) }));
             const meta = try sc.ints(&.{ 3001, @intCast(R), 512, 128, 144, 0 }, &.{6});
             const ins: [8]A = .{ pacc, pm, pl, sinka, meta, per, copies[0].w, copies[0].s };
-            const want = (try launch(&sc, kern, RD, act, ins, counter, null)) orelse return error.Declined;
-            for (sweep) |d| {
-                const got = (try launchDeal(&sc, kern, RD, act, ins, counter, null, d)) orelse return error.Declined;
-                if (!try fixture.sameWords(want, got)) {
-                    std.debug.print("[wo-a-deal] G={d} R={d} S={d} deal {d}x{d}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np });
+            // In f32 (the sums themselves: the planted head order shows there) and in the served bf16.
+            for ([_]mlx.mlx_dtype{ .float32, act }) |odt| {
+                const want = (try launch(&sc, kern, RD, odt, ins, counter, null)) orelse return error.Declined;
+                for (sweep) |d| {
+                    const got = (try launchDeal(&sc, kern, RD, odt, ins, counter, null, d)) orelse return error.Declined;
+                    if (!try fixture.sameWords(want, got)) {
+                        std.debug.print("\n[wo-a-deal] G={d} R={d} S={d} deal {d}x{d} {s}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np, @tagName(odt) });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+                if (odt != .float32) continue;
+                const off = (try launch(&sc, planted, RD, odt, ins, counter, null)) orelse return error.Declined;
+                if (try fixture.sameWords(want, off)) {
+                    std.debug.print("\n[wo-a-deal] G={d} R={d} S={d}: the planted head order did NOT move the f32 sums\n", .{ G, R, S });
                     return error.TestUnexpectedResult;
                 }
+                // The planted text on a swept deal is caught too: the deal's own sum is what the test reads.
+                const off2 = (try launchDeal(&sc, planted, RD, odt, ins, counter, null, .{ .nsg = 8, .np = 8 })) orelse return error.Declined;
+                try testing.expect(!try fixture.sameWords(want, off2));
             }
-            const off = (try launch(&sc, planted, RD, act, ins, counter, null)) orelse return error.Declined;
-            try testing.expect(!try fixture.sameWords(want, off));
-            // The planted text on a swept deal is caught too: the deal's own sum is what the test reads.
-            const off2 = (try launchDeal(&sc, planted, RD, act, ins, counter, null, .{ .nsg = 8, .np = 8 })) orelse return error.Declined;
-            try testing.expect(!try fixture.sameWords(want, off2));
         }
     }
-    std.debug.print("[wo-a-deal] {d} deals x 2 shapes x 5 (rows, splits): the default deal's words; the planted head order differs\n", .{sweep.len});
+    std.debug.print("\n[wo-a-deal] {d} deals x 2 shapes x 5 (rows, splits): the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
 }
 
 test "dsv41 wo_a deal: a deal's text parses, and a deal that does not cut the outputs is declined" {

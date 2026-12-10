@@ -1508,7 +1508,7 @@ test "dsv41 moe axes: the gate/up launch on any threadgroup size and the down la
             var kv = kern;
             kv.up_tg = tg;
             if (!try fixture.sameWords(act, (try moeUp(&sc, m, kv, ly, h2, idx, wts)).?)) {
-                std.debug.print("[moe-axes] rows={d} gate/up threadgroups of {d} threads: DIFFERS\n", .{ rows, tg });
+                std.debug.print("\n[moe-axes] rows={d} gate/up threadgroups of {d} threads: DIFFERS\n", .{ rows, tg });
                 return error.TestUnexpectedResult;
             }
         }
@@ -1516,14 +1516,14 @@ test "dsv41 moe axes: the gate/up launch on any threadgroup size and the down la
             var kv = kern;
             kv.down_np = np;
             if (!try fixture.sameWords(want, (try moeDown(&sc, kv, ly, act, idx, x1, &sp)).?)) {
-                std.debug.print("[moe-axes] rows={d} down with {d} column groups a threadgroup: DIFFERS\n", .{ rows, np });
+                std.debug.print("\n[moe-axes] rows={d} down with {d} column groups a threadgroup: DIFFERS\n", .{ rows, np });
                 return error.TestUnexpectedResult;
             }
         }
         try testing.expect(!try fixture.sameWords(want, (try moeDown(&sc, planted, ly, act, idx, x1, &sp)).?));
         cases += 1;
     };
-    std.debug.print("[moe-axes] {d} cases (1 to 6 rows, two routings): gate/up at 32 to 1024 threads a threadgroup and down at 2 to 64 column groups a threadgroup give the default words; the planted column differs\n", .{cases});
+    std.debug.print("\n[moe-axes] {d} cases (1 to 6 rows, two routings): gate/up at 32 to 1024 threads a threadgroup and down at 2 to 64 column groups a threadgroup give the default words; the planted column differs\n", .{cases});
 }
 
 test "dsv41 dec moe_fp4: one Mac takes the launches up to a verify block, its compiled chain past it" {

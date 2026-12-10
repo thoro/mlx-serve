@@ -21296,14 +21296,14 @@ test "dsv41 route one barrier: the one-barrier top-k gives the route kernel's pi
         const want = try routeFrom(&sc, m, ly, logits, none);
         const got = try routeFromOn(&sc, m, kern, ly, logits, none);
         if (!try fixture.sameWords(want.idx, got.idx) or !try fixture.sameWords(want.wts, got.wts)) {
-            std.debug.print("[route-one-barrier] rows={d} scores {d}: DIFFERS from the route kernel\n", .{ L, kind });
+            std.debug.print("\n[route-one-barrier] rows={d} scores {d}: DIFFERS from the route kernel\n", .{ L, kind });
             return error.TestUnexpectedResult;
         }
         const off = try routeFromOn(&sc, m, planted, ly, logits, none);
         if (kind == 2) try testing.expect(!try fixture.sameWords(want.idx, off.idx));
         cases += 1;
     };
-    std.debug.print("[route-one-barrier] {d} cases ({d} experts, 1 to 64 rows, free, gridded, equal and ramped scores): the route kernel's picks and weights; the planted order among equals differs\n", .{ cases, E });
+    std.debug.print("\n[route-one-barrier] {d} cases ({d} experts, 1 to 64 rows, free, gridded, equal and ramped scores): the route kernel's picks and weights; the planted order among equals differs\n", .{ cases, E });
 }
 
 test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed input, routes and weights bit for bit at 1 to 6 rows, in a step too, and a planted router order does not" {
@@ -21323,8 +21323,8 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
     defer fx.deinit();
     const m = fx.m;
     const kern = m.dec.ffn_pre.?;
-    // The control: the router's lane sums taken over each 8 values last to first.
-    const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, comptime patched(FFN_PRE_SOURCE, "for (int j = 0; j < 8; ++j) {\n        const float xv", "for (int j = 7; j >= 0; --j) {\n        const float xv"), "");
+    // The control: the router reads its normed row with neighbours swapped, so it scores and picks other experts.
+    const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, comptime patched(FFN_PRE_SOURCE, "const float xv = float(t_h[k + j]);", "const float xv = float(t_h[k + (j ^ 1)]);"), "");
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);
     const tune0 = m.twin_tune;
     m.ffn_pre_rows = dkern.max_rows;
@@ -21369,7 +21369,7 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
                 var again: [7]A = undefined;
                 try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &again));
                 for (want, got, again, 0..) |a, b, c, i| if (!try fixture.sameWords(a, b) or !try fixture.sameWords(a, c)) {
-                    std.debug.print("[ffn-pre-one] layer {d} rows={d} ge={d} output {d}: DIFFERS from the region\n", .{ li, rows, ge, i });
+                    std.debug.print("\n[ffn-pre-one] layer {d} rows={d} ge={d} output {d}: DIFFERS from the region\n", .{ li, rows, ge, i });
                     return error.TestUnexpectedResult;
                 };
                 cases += 1;
@@ -21381,7 +21381,7 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
             try testing.expect(try ffnPreEager(&sc, m, ly, x, y, &sa, &eager));
             m.route_one_barrier = false;
             for (want, eager, 0..) |a, b, i| if (!try fixture.sameWords(a, b)) {
-                std.debug.print("[route-one-barrier] layer {d} rows={d} output {d}: DIFFERS from the region\n", .{ li, rows, i });
+                std.debug.print("\n[route-one-barrier] layer {d} rows={d} output {d}: DIFFERS from the region\n", .{ li, rows, i });
                 return error.TestUnexpectedResult;
             };
             try freshFfnPreCounter(m);
@@ -21390,13 +21390,19 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
             var off: [7]A = undefined;
             try testing.expect(try ffnPreOne(&sc, m, ly, x, y, &sa, &off));
             m.dec.ffn_pre = kern;
-            // The stream, mix and normed input do not read the router; a row's weights do.
-            for ([_]usize{ 0, 1, 2, 3, 4 }) |i| try testing.expect(try fixture.sameWords(want[i], off[i]));
+            // The stream, mix and normed input do not read the router; the routes and their weights do.
+            for ([_]usize{ 0, 1, 2, 3, 4 }) |i| if (!try fixture.sameWords(want[i], off[i])) {
+                std.debug.print("\n[ffn-pre-one] layer {d} rows={d}: the planted router moved output {d}, which does not read it\n", .{ li, rows, i });
+                return error.TestUnexpectedResult;
+            };
             if (!try fixture.sameWords(want[6], off[6])) planted_differs += 1;
         }
     };
-    std.debug.print("[ffn-pre-one] {d} experts: {d} cases the region's words ({d} layers, 1 to 6 rows, 4 router deals, the default and the m4f5 gate deal); the planted router order moved the weights in {d} of {d}\n", .{ experts, cases, hi - lo, planted_differs, (hi - lo) * dkern.max_rows * 2 });
-    try testing.expect(planted_differs >= dkern.max_rows / 2);
+    std.debug.print("\n[ffn-pre-one] {d} experts: {d} cases the region's words ({d} layers, 1 to 6 rows, 4 router deals, the default and the m4f5 gate deal); the planted router order moved the weights in {d} of {d}\n", .{ experts, cases, hi - lo, planted_differs, (hi - lo) * dkern.max_rows * 2 });
+    if (planted_differs != (hi - lo) * dkern.max_rows * 2) {
+        std.debug.print("\n[ffn-pre-one] the planted router left the weights alone in some case\n", .{});
+        return error.TestUnexpectedResult;
+    }
     if (!step) return;
     // A step of the rank, 1 to 6 rows: every switch of this track on against off, and the planted kernel.
     m.twin_tune = tune0;
@@ -21432,12 +21438,15 @@ fn ffnPreOneBits(gpa: std.mem.Allocator, experts: u32, hi: usize, step: bool) !v
         m.dec.ffn_pre = kern;
         m.route_one_barrier = false;
         for ([_]usize{ 1, 3 }) |arm| for (0..2) |i| if (!try fixture.sameWords(outs[0][i], outs[arm][i])) {
-            std.debug.print("[ffn-pre-one] a step of {d} rows, arm {d}, output {d}: the switches DIFFER from today's step\n", .{ rows, arm, i });
+            std.debug.print("\n[ffn-pre-one] a step of {d} rows, arm {d}, output {d}: the switches DIFFER from today's step\n", .{ rows, arm, i });
             return error.TestUnexpectedResult;
         };
-        try testing.expect(!try fixture.sameWords(outs[0][0], outs[2][0]));
+        if (try fixture.sameWords(outs[0][0], outs[2][0])) {
+            std.debug.print("\n[ffn-pre-one] a step of {d} rows: the planted kernel did NOT move the stream\n", .{rows});
+            return error.TestUnexpectedResult;
+        }
     }
-    std.debug.print("[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-route-one-barrier, dsv41-wo-a-deal=8x4, dsv41-attn-psg=16 and dsv41-attn-fresh: today's stream and mix; the planted kernel moves the stream\n", .{});
+    std.debug.print("\n[ffn-pre-one] a rank's step of 1 to 6 rows with dsv41-ffn-pre-one, dsv41-route-one-barrier, dsv41-wo-a-deal=8x4, dsv41-attn-psg=16 and dsv41-attn-fresh: today's stream and mix; the planted kernel moves the stream\n", .{});
 }
 
 test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
