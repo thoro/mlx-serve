@@ -280,14 +280,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (rows_k[0..n], depth[0..n], p[0..n]) |*r, d, pk| r.* = @min(d, @as(u32, @intCast(pk.len)));
     } else if (measured) {
         var extra: [dflash_policy.GroupMeasured.EXTRA + 1]f32 = undefined;
-        // `dsv41-group-cliff`: a verify past the batched decode call's rows is priced with its step.
+        gm.extraCosts(&extra);
+        // `dsv41-group-cliff`: no verify past the rows one batched decode call takes.
         gm.cliff = if (env.on(.DSV41_GROUP_CLIFF)) dsv41_mod.dec_rows else 0;
         if (gm.cliff != 0 and !cliff_logged) {
             cliff_logged = true;
-            log.info("[dspark-group] cliff engaged: a verify past {d} rows priced {d:.1} ms above the row line, then measured\n", .{ gm.cliff, gm.wide });
+            log.info("[dspark-group] cliff engaged: a group verifies at most {d} rows\n", .{gm.cliff});
         }
-        gm.extraCostsAt(&extra, n);
-        expect = dflash_policy.chooseGroupRowsAt(p[0..n], &extra, gm.rateAt(n), rows_k[0..n]);
+        expect = dflash_policy.chooseGroupRowsAt(p[0..n], gm.underCliff(&extra, n), gm.rateAt(n), rows_k[0..n]);
     } else {
         const costs = cost.costs(n);
         expect = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
