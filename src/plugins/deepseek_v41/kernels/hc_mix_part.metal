@@ -67,54 +67,40 @@ for (int j = 0; j < MS; ++j) {
   #pragma clang loop unroll(full)
   for (int i = 0; i < NI; ++i) fr[j][i] = fn[size_t(m0 + j) * N + t + TG * i];
 }
-// RU rows a step, their loads issued together; each row's chains are its own.
-for (int rr = 0; rr < RT; rr += RU) {
-  const int l = r0 + rr;
-  if (l >= L) break;
-  float d[RU][MS], ss[RU];
+for (int l = r0; l < metal::min(r0 + RT, L); ++l) {
+  float d[MS], ss = 0.0f;
   #pragma clang loop unroll(full)
-  for (int u = 0; u < RU; ++u) {
-    ss[u] = 0.0f;
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < MS; ++j) d[u][j] = 0.0f;
-  }
+  for (int j = 0; j < MS; ++j) d[j] = 0.0f;
   #pragma clang loop unroll(full)
   for (int i = 0; i < NI; ++i) {
+    const float v = float(x[size_t(l) * N + t + TG * i]);
     #pragma clang loop unroll(full)
-    for (int u = 0; u < RU; ++u) {
-      const float v = l + u < L ? float(x[size_t(l + u) * N + t + TG * i]) : 0.0f;
-      #pragma clang loop unroll(full)
-      for (int j = 0; j < MS; ++j) d[u][j] += v * fr[j][i];
-      // The square sums are simdgroup 0's (a uniform branch).
-      if (sg == 0) ss[u] += v * v;
+    for (int j = 0; j < MS; ++j) d[j] += v * fr[j][i];
+    // The square sums are simdgroup 0's (a uniform branch).
+    if (sg == 0) ss += v * v;
+  }
+  if constexpr (RS != 0 && MS == 4) {
+    // The four mixes' simd sums as one reduce-scatter in metal::simd_sum's own tree (xor 1, 2, 4, 8, 16: each pair and
+    // each level the same operands): lane (b0, b1) ends with mix 2 b0 + b1's sum, lanes 0-3 store them.
+    const bool b0 = (lane & 1u) != 0, b1 = (lane & 2u) != 0;
+    float k0 = b0 ? d[2] : d[0], k1 = b0 ? d[3] : d[1];
+    k0 += metal::simd_shuffle_xor(b0 ? d[0] : d[2], 1);
+    k1 += metal::simd_shuffle_xor(b0 ? d[1] : d[3], 1);
+    float k = b1 ? k1 : k0;
+    k += metal::simd_shuffle_xor(b1 ? k0 : k1, 2);
+    k += metal::simd_shuffle_xor(k, 4);
+    k += metal::simd_shuffle_xor(k, 8);
+    k += metal::simd_shuffle_xor(k, 16);
+    if (lane < 4) part[(size_t(l) * MIX + m0 + (b0 ? 2 : 0) + (b1 ? 1 : 0)) * G + g] = k;
+  } else {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < MS; ++j) {
+      const float v = metal::simd_sum(d[j]);
+      if (lane == 0) part[(size_t(l) * MIX + m0 + j) * G + g] = v;
     }
   }
-  #pragma clang loop unroll(full)
-  for (int u = 0; u < RU; ++u) {
-    if (l + u >= L) break;
-    if constexpr (RS != 0 && MS == 4) {
-      // The four mixes' simd sums as one reduce-scatter in metal::simd_sum's own tree (xor 1, 2, 4, 8, 16: each pair
-      // and each level the same operands): lane (b0, b1) ends with mix 2 b0 + b1's sum, lanes 0-3 store them.
-      const bool b0 = (lane & 1u) != 0, b1 = (lane & 2u) != 0;
-      float k0 = b0 ? d[u][2] : d[u][0], k1 = b0 ? d[u][3] : d[u][1];
-      k0 += metal::simd_shuffle_xor(b0 ? d[u][0] : d[u][2], 1);
-      k1 += metal::simd_shuffle_xor(b0 ? d[u][1] : d[u][3], 1);
-      float k = b1 ? k1 : k0;
-      k += metal::simd_shuffle_xor(b1 ? k0 : k1, 2);
-      k += metal::simd_shuffle_xor(k, 4);
-      k += metal::simd_shuffle_xor(k, 8);
-      k += metal::simd_shuffle_xor(k, 16);
-      if (lane < 4) part[(size_t(l + u) * MIX + m0 + (b0 ? 2 : 0) + (b1 ? 1 : 0)) * G + g] = k;
-    } else {
-      #pragma clang loop unroll(full)
-      for (int j = 0; j < MS; ++j) {
-        const float v = metal::simd_sum(d[u][j]);
-        if (lane == 0) part[(size_t(l + u) * MIX + m0 + j) * G + g] = v;
-      }
-    }
-    if (sg == 0) {
-      const float s = metal::simd_sum(ss[u]);
-      if (lane == 0) pss[size_t(l + u) * G + g] = s;
-    }
+  if (sg == 0) {
+    const float s = metal::simd_sum(ss);
+    if (lane == 0) pss[size_t(l) * G + g] = s;
   }
 }

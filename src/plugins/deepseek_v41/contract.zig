@@ -1471,10 +1471,10 @@ fn hcgSumDepth(_: Shape) usize {
 /// hc_mix_part.metal: each row's simdgroup sums of the 24 mixes and of the squares (and with `norm` hc_norm's normed
 /// collapse beside them, the tiled kernel's statements).
 const HcMixPart = struct {
-    pub const Params = struct { ms: usize = 3, rt: usize = 64, ru: usize = 1, norm: bool = false, h2: bool = false };
+    pub const Params = struct { ms: usize = 4, rt: usize = 64, rs: bool = true, norm: bool = false, h2: bool = false };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or HC * s.n != 1024 * hc_mix_g.ni or MIX % p.ms != 0 or p.ru == 0 or p.rt % p.ru != 0) return null;
+        if (s.rows == 0 or HC * s.n != 1024 * hc_mix_g.ni or MIX % p.ms != 0) return null;
         if (p.norm and !hc_mix_g.normFits(1024, MIX, p.ms)) return null;
         const threads = hc_mix_g.threads(MIX, p.ms);
         const across = HCG + if (p.norm) p.rt else 0;
@@ -1492,8 +1492,7 @@ const HcMixPart = struct {
         g.int("NI", hc_mix_g.ni);
         g.int("MS", p.ms);
         g.int("RT", p.rt);
-        g.int("RU", p.ru);
-        g.int("RS", 0);
+        g.int("RS", @intFromBool(p.rs));
         if (p.norm) {
             g.int("WG", threads);
             g.int("D", s.n);
