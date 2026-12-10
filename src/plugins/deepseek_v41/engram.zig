@@ -1578,6 +1578,10 @@ fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocat
 }
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
+extern "c" fn dispatch_async_f(queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
+extern "c" fn dispatch_semaphore_create(value: isize) ?*anyopaque;
+extern "c" fn dispatch_semaphore_wait(dsema: ?*anyopaque, timeout: u64) isize;
+extern "c" fn dispatch_semaphore_signal(dsema: ?*anyopaque) isize;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
 const PAR_ROWS_PER_THREAD = 16;
@@ -2098,6 +2102,82 @@ test "dsv41 engram: a prefetch hands each span's rows as a gather of the same id
     try mlx.check(mlx.mlx_array_eval(want));
     try mlx.check(mlx.mlx_array_eval(got));
     try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0 .. 4 * 64], mlx.mlx_array_data_float32(got).?[0 .. 4 * 64]);
+}
+
+fn medianUs(xs: []i64) i64 {
+    std.mem.sort(i64, xs, {}, std.sort.asc(i64));
+    return xs[xs.len / 2];
+}
+
+test "dsv41 plain engram read ubench: a 1-row decode prefetch's start to its first table's rows, against a thread's and a GCD work item's start (DSV41_DEC_UBENCH)" {
+    if (!env.on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(gpa, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer t.close();
+    // A decode step's grid: 1 token, 2 tables, 24 columns (the release's).
+    const nc = 24;
+    var ids: [2 * nc]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 4);
+    const tables = [_]*const Table{ &t, &t };
+    const n = 200;
+    var first: [n]i64 = undefined;
+    var whole: [n]i64 = undefined;
+    for (0..n + 20) |rep| {
+        const t0 = edec.nowUs();
+        var pf = try Prefetch.start(gpa, &tables, &.{.{ .at = 0, .len = 1, .ids = &ids }}, nc, 64);
+        const r0 = try pf.take(0, 0, 0);
+        const t1 = edec.nowUs();
+        r0.deinit(gpa);
+        const r1 = try pf.take(0, 1, 0);
+        r1.deinit(gpa);
+        pf.finish();
+        const t2 = edec.nowUs();
+        if (rep >= 20) {
+            first[rep - 20] = t1 - t0;
+            whole[rep - 20] = t2 - t0;
+        }
+    }
+    const Entry = struct {
+        var at = std.atomic.Value(i64).init(0);
+        fn run() void {
+            at.store(edec.nowUs(), .release);
+        }
+    };
+    var start: [n]i64 = undefined;
+    var joined: [n]i64 = undefined;
+    for (0..n + 20) |rep| {
+        const t0 = edec.nowUs();
+        const th = try std.Thread.spawn(.{}, Entry.run, .{});
+        th.join();
+        const t1 = edec.nowUs();
+        if (rep >= 20) {
+            start[rep - 20] = Entry.at.load(.acquire) - t0;
+            joined[rep - 20] = t1 - t0;
+        }
+    }
+    var gcd: [n]i64 = undefined;
+    if (comptime builtin.os.tag.isDarwin()) {
+        const Item = struct {
+            var at = std.atomic.Value(i64).init(0);
+            fn run(ctx: ?*anyopaque) callconv(.c) void {
+                at.store(edec.nowUs(), .release);
+                _ = dispatch_semaphore_signal(ctx);
+            }
+        };
+        const sem = dispatch_semaphore_create(0);
+        for (0..n + 20) |rep| {
+            const t0 = edec.nowUs();
+            dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), sem, Item.run);
+            _ = dispatch_semaphore_wait(sem, std.math.maxInt(u64));
+            if (rep >= 20) gcd[rep - 20] = Item.at.load(.acquire) - t0;
+        }
+    } else @memset(&gcd, 0);
+    std.debug.print("[engram-read] a 1-row decode prefetch (2 tables, {d} columns, rows in the LRU or page cache): start -> its first table's rows {d} us; start -> both tables taken and finished {d} us; a bare thread's start {d} us, spawn -> joined {d} us; a GCD work item's start {d} us (medians of {d})\n", .{ nc, medianUs(&first), medianUs(&whole), medianUs(&start), medianUs(&joined), medianUs(&gcd), n });
 }
 
 test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call through the LRU, each state's the file's rows of its own ids" {
