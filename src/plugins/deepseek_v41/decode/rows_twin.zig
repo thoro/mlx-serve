@@ -48,8 +48,7 @@ pub const Tune = struct {
     /// Vectors a grouped threadgroup, and its blocks of 4 output rows.
     nv: u32 = 16,
     rb: u32 = 1,
-    /// The mxfp8 linears on rows_twin_kept.metal at the deal `keptDeal` picks a call and the affine one on
-    /// rows_twin_affine_kept.metal at `keptAffineTiles` (`tiles` then idle for them).
+    /// The mxfp8 linears on rows_twin_kept.metal at the deal `keptDeal` picks a call; the affine one keeps `tilesFor`.
     kept: bool = false,
     /// wo_a on rows_twin_wide_kept.metal at `wide_nv` vectors and `wide_sg` simdgroups a threadgroup (`nv` and `rb`
     /// then idle); follows `kept` where the model builds its twin.
@@ -88,11 +87,6 @@ pub fn keptDeal(m: usize, n: usize, k: usize) Deal {
     if (k <= 2048) return .{ .sg = if (m <= 32) 2 else 1, .tiles = 2 };
     if (n / 32 < 128) return .{ .sg = 8, .tiles = if (m > 32 and m <= 48) 2 else 1 };
     return .{ .sg = 8, .tiles = @intCast(@min(4, @max(1, (m + 15) / 16))) };
-}
-
-/// The kept affine kernel's tiles a call (the head): eight simdgroups, the fewest tiles that hold the rows.
-pub fn keptAffineTiles(m: usize) u32 {
-    return @intCast(@min(4, @max(1, (m + 15) / 16)));
 }
 
 pub fn valid(t: Tune) bool {
@@ -156,12 +150,6 @@ pub fn keptHeader(comptime d: Deal, comptime short: bool) [:0]const u8 {
 /// The dequant pairs test's launch: both dequants over every code, scale byte and place.
 pub const pairs_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept_header.metal"));
 pub const pairs_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_pairs.metal"));
-/// The kept affine kernel's header at `tiles` tiles (eight simdgroups).
-pub fn keptAffineHeader(comptime tiles: u32) [:0]const u8 {
-    return ggemm.sentinel(naxHeader(8) ++ std.fmt.comptimePrint("#define DSV41_KEPT_NT {d}\n", .{tiles}));
-}
-pub const affine_kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_affine_kept.metal") ++ "\n#undef kernel\n");
-pub const affine_kept_names = [4][*:0]const u8{ "dsv41_rows_affine_kept_t1", "dsv41_rows_affine_kept_t2", "dsv41_rows_affine_kept_t3", "dsv41_rows_affine_kept_t4" };
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
 /// The deals `keptDeal` hands out, each its own kernel.
 pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2 }, .{ .sg = 2, .tiles = 2 }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 8, .tiles = 4 } };
@@ -246,7 +234,6 @@ pub const Geometry = struct {
 /// The NAX twins' geometry for `m` rows and `n` outputs: a threadgroup of 8 simdgroups a 32-column tile and `tiles`
 /// 16-row tiles.
 pub fn naxGeometry(t: Tune, m: usize, n: usize, k: usize) Geometry {
-    if (t.kept) return keptGeometry(keptDeal(m, n, k), m, n);
     const tiles = t.tilesFor(m, n, k);
     const groups = (m + 16 * tiles - 1) / (16 * tiles);
     return .{ .grid = .{ ci(32 * (n / 32)), ci(8 * groups), 1 }, .tg = .{ 32, 8, 1 } };
@@ -276,8 +263,6 @@ pub const Rows = struct {
     wide_k: mlx.mlx_fast_metal_kernel,
     /// rows_twin_kept.metal at each of `kept_deals`.
     kept_k: [kept_deals.len]mlx.mlx_fast_metal_kernel,
-    /// rows_twin_affine_kept.metal at 1 to 4 tiles.
-    affine_kept_k: [4]mlx.mlx_fast_metal_kernel,
     /// rows_twin_wide_kept.metal at each of `wide_kept_sgs`.
     wide_kept_k: [wide_kept_sgs.len]mlx.mlx_fast_metal_kernel,
 
@@ -296,15 +281,6 @@ pub const Rows = struct {
             kept[made] = try buildKernel(kept_names[@intFromBool(tune.short)][di], &fp8_ins, kept_source, if (tune.short) comptime keptHeader(d, true) else comptime keptHeader(d, false));
             made += 1;
         }
-        var akept: [4]mlx.mlx_fast_metal_kernel = undefined;
-        var amade: usize = 0;
-        errdefer for (akept[0..amade]) |k| {
-            _ = mlx.mlx_fast_metal_kernel_free(k);
-        };
-        inline for (0..4) |ti| {
-            akept[amade] = try buildKernel(affine_kept_names[ti], &affine_ins, affine_kept_source, comptime keptAffineHeader(ti + 1));
-            amade += 1;
-        }
         var wkept: [wide_kept_sgs.len]mlx.mlx_fast_metal_kernel = undefined;
         var wmade: usize = 0;
         errdefer for (wkept[0..wmade]) |k| {
@@ -314,12 +290,11 @@ pub const Rows = struct {
             wkept[wmade] = try buildKernel(name, &wide_ins, wide_kept_source, comptime wideKeptHeader(sg));
             wmade += 1;
         }
-        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .affine_kept_k = akept, .wide_kept_k = wkept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
+        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .wide_kept_k = wkept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
     }
 
     pub fn deinit(r: *Rows) void {
         for (r.kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        for (r.affine_kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for (r.wide_kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(r.fp8_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.affine_k);
@@ -385,10 +360,6 @@ pub const Rows = struct {
         if (k % 128 != 0 or n % 32 != 0) return declined("affine: K is not a multiple of 128 or N of 32");
         if (@as(usize, @intCast(ws[1])) * 32 != k * bits or !std.mem.eql(c_int, mlx.getShape(scales), &.{ ws[0], ci(k / gs) }) or !std.mem.eql(c_int, mlx.getShape(biases), &.{ ws[0], ci(k / gs) })) return declined("affine: w, scales, biases and x do not agree on N and K");
         const m: usize = @intCast(xs[0]);
-        if (r.tune.kept) {
-            const tiles = keptAffineTiles(m);
-            return try launch(r.affine_kept_k[tiles - 1], s, keptGeometry(.{ .sg = 8, .tiles = tiles }, m, n), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) } });
-        }
         return try launch(r.affine_k, s, naxGeometry(r.tune, m, n, k), .{ ci(m), ci(n) }, &.{ w, scales, biases, x }, &.{ .{ "GS", ci(gs) }, .{ "BITS", ci(bits) }, .{ "TILES", ci(r.tune.tilesFor(m, n, k)) } });
     }
 
@@ -744,14 +715,14 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
     var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }) };
     defer for (&deals) |*r| r.deinit();
-    const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "head", "wo_a" };
+    const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "wo_a" };
     // A chain long enough (tens of ms) that the GPU leaves its slow state early in it, over `sets` weight sets in
     // turn, as a round's layers each bring their own. Arm 0 is the feeding ops alone, taken off the others.
     const steps = 320;
     const sets = 6;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("../../../sdk/util/io_util.zig");
-    for (cases[0..5], names, 0..) |c, name, ci_| {
+    for ([_]Case{ cases[0], cases[1], cases[2], cases[4] }, names, 0..) |c, name, ci_| {
         var wb: Bag = .{};
         defer wb.deinit();
         var q: [sets][3]A = undefined;
@@ -775,7 +746,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
                 // The first pass compiles the pipelines.
                 if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / steps);
             };
-            const d: Deal = if (c.kind == .affine) .{ .sg = 8, .tiles = keptAffineTiles(width) } else keptDeal(width, c.n, c.k);
+            const d = keptDeal(width, c.n, c.k);
             if (c.kind == .grouped) {
                 std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wide_nv, deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
                 continue;

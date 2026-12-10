@@ -1835,13 +1835,6 @@ const rows_kept_l = blk: {
     const final = l;
     break :blk final;
 };
-/// rows_twin_affine_kept.metal at 1 to 4 tiles.
-const rows_affine_kept_l = blk: {
-    var l: [4]metal.Launch = undefined;
-    for (&l, rtwin.affine_kept_names, 1..) |*o, name, tiles| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_kept_source, .header = rtwin.keptAffineHeader(tiles), .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
-    const final = l;
-    break :blk final;
-};
 /// rows_twin_wide_kept.metal at each of `rtwin.wide_kept_sgs`.
 const rows_wide_kept_l = blk: {
     var l: [rtwin.wide_kept_sgs.len]metal.Launch = undefined;
@@ -2027,31 +2020,6 @@ const RowsGroupedKept = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         return rowsReplaced(k, 2, none, 32, 8, "mxfp8", k.p.groups);
     }
-};
-
-/// The kept affine twin at `tiles` tiles: RowsAffine's inputs, formula and baseline.
-const RowsAffineKept = struct {
-    pub const Params = struct { bits: u32 = 8, gs: usize = 64, tiles: u32 = 1 };
-
-    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or !rtwin.affineServes(true, s.k, s.n, p.bits, @intCast(p.gs))) return null;
-        const geo = rtwin.keptGeometry(.{ .sg = 8, .tiles = p.tiles }, s.rows, s.n);
-        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
-        g.out(&.{ ci(s.rows), ci(s.n) }, act);
-        g.dtype("T", act);
-        g.int("GS", p.gs);
-        g.int("BITS", p.bits);
-        return g;
-    }
-
-    pub const fill = RowsAffine.fill;
-    pub const compute = RowsAffine.compute;
-
-    pub fn count(_: Params, s: Shape) usize {
-        return s.rows * s.n;
-    }
-
-    pub const replaced = RowsAffine.replaced;
 };
 
 /// The grouped twin (wo_a's groups): QmvTwin's inputs a group (w `[groups, N, K / 4]`) against x `[L, groups K]`, the
@@ -5567,18 +5535,6 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
         });
     }
-    inline for (1..5) |tiles| {
-        try kit.add(set, RowsAffineKept, &rows_affine_kept_l[tiles - 1], .{ .tiles = tiles }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_affine_kept t{d} (affine_qmv_nax over 16-row tiles, accumulators kept, 8 bits, groups of 64)", .{tiles}),
-            .nax = true,
-            .accum = .f32,
-            .depth = depthK,
-            .out = .bf16,
-            .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
-            .tiles = .{ .{ .size = 16 * tiles, .min = 17 }, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
-            .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
-        });
-    }
     // The kept twin at each deal `rtwin.keptDeal` hands out.
     inline for (.{ false, true }) |short| inline for (rtwin.kept_deals, 0..) |d, di| {
         try kit.add(set, RowsFp8Kept, &rows_kept_l[@intFromBool(short)][di], .{ .sg = d.sg, .tiles = d.tiles }, .{
@@ -5936,11 +5892,6 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             const yw = (try kept.grouped(m.s, rw.c.args[2], rw.c.args[0], rw.c.args[1])).?;
             defer _ = mlx.mlx_array_free(yw);
             try Expect.same(rw.c, rw.bytes, &.{yw});
-            // 40 rows: three tiles.
-            const ra = try ours(RowsAffineKept, a, &rows_affine_kept_l[2], .{ .tiles = 3 }, .{ .rows = 40, .n = 512, .k = 1280 });
-            const ya = (try kept.affine(m.s, ra.c.args[3], ra.c.args[0], ra.c.args[1], ra.c.args[2], 8, 64)).?;
-            defer _ = mlx.mlx_array_free(ya);
-            try Expect.same(ra.c, ra.bytes, &.{ya});
         }
         {
             const r = try ours(RowsAffine, a, &rows_affine_l, .{}, .{ .rows = 40, .n = 512, .k = 1280 });
