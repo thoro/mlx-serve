@@ -2241,7 +2241,8 @@ test "dsv41 plain engram read ubench: a 1-row decode prefetch's start to its fir
             if (rep >= 20) gcd[rep - 20] = Item.at.load(.acquire) - t0;
         }
     } else @memset(&gcd, 0);
-    std.debug.print("\n[engram-read] a 1-row decode prefetch (2 tables, {d} columns, rows in the LRU or page cache): start -> its first table's rows {d} us; start -> both tables taken and finished {d} us; a bare thread's start {d} us, spawn -> joined {d} us; a GCD work item's start {d} us; the prefetch as a GCD work item (dsv41-engram-gcd): start -> its first table's rows {d} us (medians of {d})\n", .{ nc, medianUs(&first), medianUs(&whole), medianUs(&start), medianUs(&joined), medianUs(&gcd), medianUs(&first_gcd), n });
+    std.debug.print("\n[engram-read] 1-row decode prefetch, 2 tables x {d} columns, medians of {d}: start -> first table's rows {d} us on its thread, {d} us as a GCD item; start -> both taken and finished {d} us\n", .{ nc, n, medianUs(&first), medianUs(&first_gcd), medianUs(&whole) });
+    std.debug.print("[engram-read] a bare thread's start {d} us, spawn -> joined {d} us; a GCD work item's start {d} us\n", .{ medianUs(&start), medianUs(&joined), medianUs(&gcd) });
 }
 
 test "dsv41 engram: a batch's prefetch reads a table's rows of every state in one call through the LRU, each state's the file's rows of its own ids" {
