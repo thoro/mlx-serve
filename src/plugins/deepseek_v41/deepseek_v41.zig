@@ -34,6 +34,7 @@ const glm5 = @import("../glm5_next/glm5_next.zig");
 const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const dsv4 = @import("../deepseek_v4/deepseek_v4.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
+pub const sum_split = @import("decode/sum_split.zig");
 const dkern = @import("decode/decode.zig");
 const device = @import("../../mlx/device.zig");
 /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
@@ -151,6 +152,18 @@ pub const Scope = struct {
         var o = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&o, x);
         return o;
+    }
+    /// Keep dependencies in the same evaluation as their consumer.
+    pub fn after(sc: *Scope, src: A, deps: []const A) !A {
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{src}, 1);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        const dv = mlx.mlx_vector_array_new_data(deps.ptr, deps.len);
+        defer _ = mlx.mlx_vector_array_free(dv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_depends(&ov, iv, dv));
+        var o = mlx.mlx_array_new();
+        return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
     }
     pub fn op1(sc: *Scope, comptime func: anytype, x: A) !A {
         var o = mlx.mlx_array_new();
@@ -622,6 +635,7 @@ pub const Dsv41Model = struct {
     tp: ?Shard = null,
     /// How the tensor sums carry their parts (`TpSumMode`): rank 0's choice on every rank.
     tp_sum: TpSumMode = .auto,
+    dec_sum_split: bool = false,
     /// Tensor parallel: a wide index layer's spans are scored in parts, each rank its own rows, and the picks gathered
     /// (`idxSplitGroup`). The same picks either way. Rank 0's choice on every rank (`TpPlan`): the ranks issue the
     /// gathers together.
@@ -2215,6 +2229,11 @@ const ClusterHooksState = struct {
     tp_load: ?*const fn (id: u64, ids: []const u32, tensors: []const A) anyerror!void = null,
     /// Tensor parallel, rank 0: a snapshot moved, appeared or went (`SnapOp`).
     tp_snap: ?*const fn (op: SnapOp, a: u64, b: u64) void = null,
+
+    pub fn allSum(self: *const ClusterHooksState, part: A) !A {
+        const sum = self.tp_sum orelse return error.DsvTpNotJoined;
+        return sum(part);
+    }
 };
 
 /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
@@ -2421,6 +2440,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     const line = opts.pair_line;
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
     m.tp_sum = opts.tensor.sum;
+    m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
     m.idx_split = opts.tp != null and opts.tensor.idx_split;
     m.seq_split = if (opts.tp) |tp| tp.size == 2 and opts.tensor.seq_split else false;
     m.engram_run = m.seq_split and mlx.streamIsGpu(s) and device.naxAvailable();
@@ -6002,17 +6022,19 @@ pub const TpPlan = struct {
     group_block: u8 = 0,
 
     head_argmax: bool = false,
+    dec_sum_split: bool = false,
 
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, _high: u5 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
     pub fn forLeader(pair: bool) !TpPlan {
         return .{
             .sum = try tpSumWanted(),
+            .dec_sum_split = pair and env.on(.DSV41_DEC_SUM_SPLIT),
             .head_argmax = pair and env.on(.DSV41_HEAD_ARGMAX_GATHER),
             .idx_split = true,
             .seq_split = pair,
@@ -6034,6 +6056,7 @@ pub const TpPlan = struct {
         return @bitCast(Word{
             .sum = @intCast(@intFromEnum(p.sum)),
             .head_argmax = p.head_argmax,
+            .dec_sum_split = p.dec_sum_split,
             .idx_split = p.idx_split,
             .seq_split = p.seq_split,
             .seq_pack = p.seq_pack,
@@ -6054,7 +6077,7 @@ pub const TpPlan = struct {
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
         if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
+        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
     }
 };
 
@@ -6083,17 +6106,27 @@ pub fn tpSumAsIs(mode: TpSumMode, size: usize) bool {
     };
 }
 
+fn tpDecodeSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    return tpSumWith(sc, m, x, m.dec_sum_split);
+}
+
 /// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once,
 /// unless `m.tp_sum` sums it as it is.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    return tpSumWith(sc, m, x, false);
+}
+
+fn tpSumWith(sc: *Scope, m: *const Dsv41Model, x: A, split: bool) !A {
     if (m.tp == null) return sc.astype(x, m.act);
-    const sum = clusterHooks().tp_sum orelse return error.DsvTpNotJoined;
     // Two ranks' bf16 parts sum as they are: one rounding of their f32 sum, as the cast back makes (JACCL rounds on the
     // CPU, so a tie can land apart). A wider part sums wider at decode width.
     const pair_rule = mlx.mlx_array_dtype(x) == m.act and m.tp.?.size == 2;
     const as_is = tpSumAsIs(m.tp_sum, m.tp.?.size) or pair_rule;
     const part = if (as_is or dim(x, 0) > region_rows) try sc.astype(x, m.act) else try sc.astype(x, .float32);
-    return sc.astype(try sc.keep(try sum(part)), m.act);
+    if (split and mlx.mlx_array_dtype(part) == .bfloat16 and sum_split.serves(dim(part, 0), dim(part, 1))) {
+        return sc.keep(try sum_split.reduce(sc.a, part, clusterHooks()));
+    }
+    return sc.astype(try sc.keep(try clusterHooks().allSum(part)), m.act);
 }
 
 fn padRows(sc: *Scope, x: A, rows: usize) !A {
@@ -6815,7 +6848,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     if (lapped) try dlap(m, .ffn_pre, &p);
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
     if (lapped) try dlap(m, .experts, &.{part});
-    const sum = try tpSum(sc, m, part);
+    const sum = try tpDecodeSum(sc, m, part);
     if (lapped) try dlap(m, .moe_sum, &.{sum});
     return hcExpand(sc, p[0], sum, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
@@ -11580,7 +11613,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     try dlap(m, .attn_out, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        const s = try tpSum(&sc, m, ao[0]);
+        const s = try tpDecodeSum(&sc, m, ao[0]);
         try dlap(m, .attn_sum, &.{s});
         if (m.dprof) |*p| p.in_ffn = true;
         defer if (m.dprof) |*p| {
@@ -11812,7 +11845,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
     try dlap(m, .attn_out, &ao);
-    const s = try tpSum(sc, m, ao[0]);
+    const s = try tpDecodeSum(sc, m, ao[0]);
     try dlap(m, .attn_sum, &.{s});
     if (m.dprof) |*p| p.in_ffn = true;
     defer if (m.dprof) |*p| {
@@ -17294,6 +17327,73 @@ test "dsv41 tensor parallel: read-ahead prompts are held per state gen; rank 0 s
     try testing.expect(host.armed.get(3) == null);
 }
 
+test "dsv41 decode sum split matches both ranks' bf16 words at the staging boundary" {
+    const Peer = struct {
+        var words: A = none;
+        var pos: usize = 0;
+        var calls: usize = 0;
+
+        fn sum(x: A) anyerror!A {
+            const cs = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(cs);
+            var sc = Scope.init(testing.allocator, cs);
+            defer sc.deinit();
+            const n = mlx.mlx_array_size(x);
+            const other = try sc.reshape(try sc.slice(words, 0, pos, pos + n), mlx.getShape(x));
+            pos += n;
+            calls += 1;
+            return sc.out(try sc.add(x, other));
+        }
+    };
+    const saved = clusterHooks().tp_sum;
+    clusterHooks().tp_sum = &Peer.sum;
+    defer clusterHooks().tp_sum = saved;
+    var m: Dsv41Model = undefined;
+    m.tp = .{ .rank = 0, .size = 2 };
+    m.tp_sum = .auto;
+    m.act = .bfloat16;
+    var rng = std.Random.DefaultPrng.init(0x512);
+    for ([_]usize{ 48, 51, 52, 53, 58, 64 }) |rows| {
+        const cs = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cs);
+        var sc = Scope.init(testing.allocator, cs);
+        defer sc.deinit();
+        const n = rows * 5120;
+        var parts: [2]A = undefined;
+        for (&parts) |*part| {
+            const words = try testing.allocator.alloc(u16, n);
+            defer testing.allocator.free(words);
+            for (words) |*v| v.* = (rng.random().int(u16) & 0x83ff) | 0x3c00;
+            part.* = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{ci(n)}, 1, .bfloat16));
+        }
+        const x = try sc.reshape(parts[0], &.{ ci(rows), 5120 });
+        Peer.words = parts[1];
+        Peer.pos = 0;
+        Peer.calls = 0;
+        const want = try tpSum(&sc, &m, x);
+        try testing.expectEqual(@as(usize, 1), Peer.calls);
+        for ([_]bool{ false, true }) |enabled| {
+            m.dec_sum_split = enabled;
+            Peer.calls = 0;
+            Peer.pos = 0;
+            const got = try tpDecodeSum(&sc, &m, x);
+            try expectBf16Words(want, got);
+            try testing.expectEqual(n, Peer.pos);
+            try testing.expectEqual(@as(usize, if (enabled and rows > 51) 2 else 1), Peer.calls);
+        }
+    }
+}
+
+test "dsv41 decode sum split follows the leader's pair plan" {
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-dec-sum-split");
+    defer diag.restore();
+    const p = try TpPlan.forLeader(true);
+    try testing.expect(p.dec_sum_split);
+    try testing.expectEqual(@as(i32, 1 << 27), (TpPlan{ .dec_sum_split = true }).word());
+    try testing.expectEqual(p, try TpPlan.parse(p.word()));
+    try testing.expect(!(try TpPlan.forLeader(false)).dec_sum_split);
+}
+
 test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at decode width wider" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     var m: Dsv41Model = undefined;
@@ -18683,7 +18783,7 @@ test "dsv41 tensor plan: the word carries every sum mode and split; a sum mode a
     try testing.expectEqual(TpPlan.max_seq_sum_run, (try TpPlan.parse((TpPlan{ .seq_split = true, .seq_sum_run = 1000 }).word())).seq_sum_run);
     // Mode 3, halves without the split, hiding, the CED rows, the tail rows or wide halves without the halves, an
     // unused bit, an unnamed high bit, the sign.
-    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 11, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 27, 1 << 30, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
+    for ([_]i32{ 3, 7, 32, 128, 128 | 8, 1 << 11, 1 << 13, 1 << 19, (1 << 19) | 8, 1 << 20, (1 << 20) | 8, 1 << 21, (1 << 21) | 8, 1 << 22, 1 << 28, 1 << 30, -1, std.math.minInt(i32) }) |raw| try testing.expectError(error.DistBadMessage, TpPlan.parse(raw));
 }
 
 test "dsv41 tensor plan: hiding the waits uses bit seven and needs the halves" {
