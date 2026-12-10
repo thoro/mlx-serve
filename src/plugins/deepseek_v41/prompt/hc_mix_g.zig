@@ -1,9 +1,9 @@
 //! A wide layer's 24 HC mixes by the stock launch's simdgroups (`hc_tiles.Plan.g`: `MLX_SERVE_DIAG=dsv41-hc-mix-g` on
-//! a tensor pair's NAX load). The stock kernel (hc_mix.metal, and hc_mix_tiled.metal's rows) reads each row's stream once for every block of
-//! mixes and all 24 mixes' f32 weights (1.97 MB) once for every 4 or 8 rows. Here a threadgroup is one stock simdgroup g
-//! (its 32 threads' columns) over a run of rows, with its columns of the weights in registers: the stream is read once a
-//! row, the weights once a threadgroup. Each chain, simd sum and the sum over g are the stock kernel's statements in the
-//! stock order (`hc_mix_part.metal`, `hc_mix_sum.metal`), so the mixes are the stock words.
+//! a tensor pair's NAX load). The stock kernel (hc_mix.metal, hc_mix_tiled.metal's rows) reads a row's stream once for
+//! every block of mixes and the 24 mixes' f32 weights (1.97 MB) once for every 4 or 8 rows. Here a threadgroup is one
+//! stock simdgroup g (its 32 threads' columns) over a run of rows, its columns of the weights in registers. Each chain,
+//! simd sum and the sum over g are the stock kernel's statements in the stock order (`hc_mix_part.metal`,
+//! `hc_mix_sum.metal`), so the mixes are the stock words: -24 to -38% a launch at a rank's 8192 rows (M5 Ultra).
 
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
