@@ -598,6 +598,11 @@ pub const GroupMeasured = struct {
     /// Whether the group drafts at all: charged what its drafted rounds kept against their whole draft and rows.
     gate: Drafting = .{},
     window: Window = .{},
+    /// The most rows a verify takes (`dsv41-group-cliff`: `dsv41.dec_rows`, the widest batched decode call; 0: no
+    /// limit): past them it leaves the decode kernels, which costs a step the row line does not price.
+    cliff: usize = 0,
+    /// The most rows a slot verifies (`dsv41-group-slot-rows`: `dsv41.dec_state_rows`; 0: no limit), its t1 included.
+    slot_rows: usize = 0,
 
     /// The rounds since the last info line: their count, those the group's backoff kept plain, and sums.
     pub const Window = struct {
@@ -640,6 +645,17 @@ pub const GroupMeasured = struct {
     pub fn extraCosts(self: *const GroupMeasured, out: []f32) void {
         out[0] = 0;
         self.extra.all(out[1..@min(out.len, EXTRA + 1)]);
+    }
+
+    /// `extra` cut to the draft rows a group of `slots` slots may verify under `cliff`.
+    pub fn underCliff(self: *const GroupMeasured, extra: []const f32, slots: usize) []const f32 {
+        if (self.cliff == 0) return extra;
+        return extra[0 .. @min(extra.len - 1, self.cliff -| slots) + 1];
+    }
+
+    /// A slot's drafts cut to the ones it may verify under `slot_rows`.
+    pub fn slotDrafts(self: *const GroupMeasured, p: []const f32) []const f32 {
+        return if (self.slot_rows == 0) p else p[0..@min(p.len, self.slot_rows -| 1)];
     }
 
     pub fn extraMs(self: *const GroupMeasured, x: usize) f32 {
@@ -2062,4 +2078,102 @@ test "GroupMeasured: by text kind at 16 users: code at forced depth 2's rate, pr
     for (mixed[8..]) |*m| m.* = PROSE3;
     const m = groupMean(.{ .means = mixed }, null);
     try testing.expect(m > forced2(mixed) and m > 1.05 * GROUP_PLAIN);
+}
+
+test "GroupMeasured cliff: a group's draft rows stop at the cliff, all of them without one" {
+    var gm: GroupMeasured = .{ .cliff = 64 };
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    try testing.expectEqual(@as(usize, 49), gm.underCliff(&extra, 16).len);
+    try testing.expectEqual(@as(usize, 51), gm.underCliff(&extra, 14).len);
+    try testing.expectEqual(@as(usize, 1), gm.underCliff(&extra, 64).len);
+    // Four slots copying 15 drafts at 97% beside twelve staging three: under the cliff 64 rows, without it past.
+    var p: [16][]const f32 = undefined;
+    const copy: [15]f32 = @splat(0.97);
+    const stage = [3]f32{ 0.9, 0.85, 0.8 };
+    for (&p, 0..) |*x, k| x.* = if (k < 4) &copy else &stage;
+    var b: [16]u32 = undefined;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    var rows: usize = 16;
+    for (b) |x| rows += x;
+    try testing.expectEqual(@as(usize, 64), rows);
+    gm.cliff = 0;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    rows = 16;
+    for (b) |x| rows += x;
+    try testing.expect(rows > 64);
+}
+
+test "GroupMeasured slot rows: a slot's copy is cut to the drafts a slot may verify, every draft without a limit" {
+    var gm: GroupMeasured = .{ .slot_rows = 4 };
+    const copy: [15]f32 = @splat(0.97);
+    try testing.expectEqual(@as(usize, 3), gm.slotDrafts(&copy).len);
+    try testing.expectEqual(@as(usize, 2), gm.slotDrafts(copy[0..2]).len);
+    // Four copies beside twelve stages, under both caps: every slot at most 1 + 3 rows, 64 rows in all.
+    gm.cliff = 64;
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    var p: [16][]const f32 = undefined;
+    const stage = [3]f32{ 0.9, 0.85, 0.8 };
+    for (&p, 0..) |*x, k| x.* = gm.slotDrafts(if (k < 4) &copy else &stage);
+    var b: [16]u32 = undefined;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    for (b) |x| try testing.expect(x <= 3);
+    gm.slot_rows = 0;
+    try testing.expectEqual(@as(usize, 15), gm.slotDrafts(&copy).len);
+}
+
+/// A 16-slot group on today's pair costs (window za: verify 44 + 1.21 ms a row past 16, +30 ms past 64 rows; block-3
+/// draft 3.3 + 0.38 ms a staged slot): slots `0..copies` hold a copy of 4 to 15 drafts kept at 93% each, the others
+/// stage CODE3 drafts drawn as in `groupTicks`. Tokens a ms over `rounds` rounds of the measured policy under `cliff`.
+fn cliffTicks(cliff: usize, copies: usize, rounds: usize, seed: u64) f32 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var gm: GroupMeasured = .{ .cliff = cliff };
+    var ms: f32 = 0;
+    var tokens: f32 = 0;
+    for (0..rounds) |_| {
+        var q: [16][MAX_DRAFTS]f32 = undefined;
+        var ps: [16][]const f32 = undefined;
+        for (0..16) |k| {
+            if (k < copies) {
+                @memset(&q[k], 0.93);
+                ps[k] = q[k][0 .. 4 + rnd.uintLessThan(usize, 12)];
+            } else {
+                for (q[k][0..3], CODE3) |*x, m| x.* = betaDraw(rnd, m * 4, (1 - m) * 4);
+                ps[k] = q[k][0..3];
+            }
+        }
+        var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+        gm.extraCosts(&extra);
+        var b: [16]u32 = undefined;
+        _ = chooseGroupRowsAt(&ps, gm.underCliff(&extra, 16), gm.rateAt(16), &b);
+        var x: usize = 0;
+        var gained: usize = 0;
+        for (0..16) |k| {
+            var a: u32 = 0;
+            while (a < b[k] and rnd.float(f32) < ps[k][a]) a += 1;
+            x += b[k];
+            gained += a;
+        }
+        const rows = 16 + x;
+        const verify = 44 + 1.21 * @as(f32, @floatFromInt(x)) + @as(f32, if (rows > 64) 30 else 0);
+        const draft = 3.3 + 0.38 * @as(f32, @floatFromInt(16 - copies));
+        _ = gm.learn(.{ .slots = 16, .staged = 16 - copies, .block = 3, .rows = rows, .drafted = x, .kept = 16 + gained, .gained = gained, .verify_ms = verify, .draft_ms = draft, .round_ms = verify + draft });
+        ms += verify + draft;
+        tokens += @floatFromInt(16 + gained);
+    }
+    return tokens / ms;
+}
+
+test "GroupMeasured cliff: a group with long copies stays under the cliff and runs faster at today's costs; a group that cannot reach it runs as before" {
+    var on: f32 = 0;
+    var off: f32 = 0;
+    for (0..4) |seed| {
+        on += cliffTicks(64, 4, 300, seed);
+        off += cliffTicks(0, 4, 300, seed);
+        // Stage drafts alone fill 64 rows at most: the same choices, the same rounds.
+        try testing.expectEqual(cliffTicks(0, 0, 200, seed), cliffTicks(64, 0, 200, seed));
+    }
+    try testing.expect(on > 1.005 * off);
 }
