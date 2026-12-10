@@ -730,10 +730,6 @@ pub const Dsv41Model = struct {
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
-    /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
-    /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
-    /// rank reads its own.
-    attn_fresh: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -750,6 +746,10 @@ pub const Dsv41Model = struct {
     tp_moe_rows: usize = tp_moe_cap,
     /// How `moeFused`'s twin deals its work (`dsv41-twin-tune`): the same words whatever this rank picks.
     twin_tune: dkern.moe_fp4.Tune = dkern.moe_fp4.twin_tune,
+    /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
+    /// from the ring as it was (`attnFresh`), so it does not wait for the ring's write. The same key words, so each
+    /// rank reads its own.
+    attn_fresh: bool = false,
     /// `dsv41-wo-a-deal=<simdgroups>x<passes>`: the fused wo_a's vector arm (1 to 3 rows) on that threadgroup deal
     /// (`dkern.wo_a.Deal`). Every deal gives the same words, so each rank reads its own.
     wo_a_deal: ?dkern.wo_a.Deal = null,
