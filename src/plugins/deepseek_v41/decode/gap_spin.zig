@@ -203,6 +203,7 @@ test "dsv41 gap spin ubench: a host round trip after a pause, the GPU idle and b
     // A trip as a lone round makes it: the host works for `pause`, commits, then waits and reads.
     for ([_]i64{ 100, 300, 1000, 2500, 5000 }) |pause| for ([_]bool{ false, true, false, true }) |beside| {
         var times: [60]f64 = undefined;
+        var starts: [60]f64 = undefined;
         var check: f32 = 0;
         for (0..5 + times.len) |rep| {
             const w0 = nowUs();
@@ -218,10 +219,14 @@ test "dsv41 gap spin ubench: a host round trip after a pause, the GPU idle and b
             try mlx.check(mlx.mlx_array_eval(y));
             check += (mlx.mlx_array_data_float32(y) orelse return error.NoData)[1];
             if (rep >= 5) times[rep - 5] = @floatFromInt(nowUs() - t0);
+            // The launch is host time inside the gap it serves.
+            const s0 = nowUs();
             if (beside) sp.start();
+            if (rep >= 5) starts[rep - 5] = @floatFromInt(nowUs() - s0);
         }
         sp.stop();
         std.mem.sort(f64, &times, {}, std.sort.asc(f64));
-        std.debug.print("[gap-spin] host round trip after a {d} us pause, {s}: median {d:.1} us, least {d:.1}, p90 {d:.1} (check {d:.0})\n", .{ pause, if (beside) "beside the spin" else "GPU idle", times[times.len / 2], times[0], times[times.len * 9 / 10], check });
+        std.mem.sort(f64, &starts, {}, std.sort.asc(f64));
+        std.debug.print("[gap-spin] host round trip after a {d} us pause, {s}: median {d:.1} us, least {d:.1}, p90 {d:.1}; the spin's launch {d:.1} us of host time (check {d:.0})\n", .{ pause, if (beside) "beside the spin" else "GPU idle", times[times.len / 2], times[0], times[times.len * 9 / 10], starts[starts.len / 2], check });
     };
 }
