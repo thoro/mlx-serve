@@ -21774,6 +21774,38 @@ test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 3
     for (seen.items) |e| std.debug.print("[flat-stages] collective {s}: {d} of {d} {s} words\n", .{ @tagName(e.kind), e.n, e.words, @tagName(e.dtype) });
 }
 
+test "dsv41 route ubench: a tensor rank's router over a half's 8192 own rows, its logits and its picks (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 384, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    const rows = 8192;
+    const x = try fx.normal(&.{ rows, ci(m.cfg.hidden_size) }, .bfloat16, 0, 1);
+    defer _ = mlx.mlx_array_free(x);
+    const reps = 15;
+    var t: [3][reps]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..3) |o| {
+        const arm = (rep + o) % 3;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const t0 = monoUs();
+        const logits = try sc.keep((try ggemm.router(sc.s, x, ly.gate_w, true)) orelse return error.TestUnexpectedResult);
+        if (arm == 0) try evalAll(&.{logits}) else {
+            const r = try routeFrom(&sc, m, ly, logits, none);
+            // The routes as the halves hand them on: both evaluated; arm 2 as their int64 / f32 pair joined for a gather.
+            if (arm == 1) try evalAll(&.{ r.idx, r.wts }) else try evalAll(&.{ try sc.astype(r.idx, .int32), r.wts, logits });
+        }
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        if (rep > 0) t[arm][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+    };
+    for (&t) |*a| std.mem.sort(f64, a, {}, std.sort.asc(f64));
+    const tflop = 2.0 * @as(f64, @floatFromInt(rows * dim(ly.gate_w, 0) * m.cfg.hidden_size)) / 1e12;
+    std.debug.print("\n[route-ub] {d} rows by {d} experts: logits {d:.3} ms ({d:.3}-{d:.3}, {d:.1} TFLOP/s), logits + picks {d:.3} ms ({d:.3}-{d:.3}), with the picks' cast and the logits kept {d:.3} ms; 40 half-layers a 32768-row chunk: {d:.0} ms\n", .{ rows, dim(ly.gate_w, 0), t[0][reps / 2], t[0][0], t[0][reps - 1], tflop / (t[0][reps / 2] / 1e3), t[1][reps / 2], t[1][0], t[1][reps - 1], t[2][reps / 2], t[1][reps / 2] * 40 });
+}
+
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
