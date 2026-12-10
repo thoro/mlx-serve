@@ -19,8 +19,9 @@ test "dist-probe sum sweep JACCL decode pair replay" {
         .{ "JACCL_MESH_REDUCE_FEWER_COPIES", "1" },
         .{ "JACCL_MESH_MULTI_WIRE_MIN_BYTES", "262144" },
         .{ "JACCL_MESH_MAX_REDUCE_CHUNK_BYTES", "262144" },
+        .{ "JACCL_MESH_MULTI_WIRE_MAX_BYTES", "1048576" },
     };
-    for (0..16) |mask| {
+    for (0..32) |mask| {
         inline for (settings, 0..) |setting, i| {
             if (mask & (1 << i) != 0) {
                 try env.put(setting[0], setting[1]);
