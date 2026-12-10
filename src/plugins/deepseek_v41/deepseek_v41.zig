@@ -86,6 +86,7 @@ const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 /// A batched stretch's projections past 16 rows in one launch each (`Dsv41Model.rows_twin`).
 const rtwin = @import("decode/rows_twin.zig");
+const gspin = @import("decode/gap_spin.zig");
 /// the attn_core.zig: the wide gather's pv at 64 output columns a threadgroup (its text derived at
 /// load) and its tensor-op launches three-dimensional, the same words.
 const acore = @import("prompt/attn_core.zig");
@@ -723,6 +724,12 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
+    /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
+    /// `gapStop`). Each rank reads its own.
+    gap_spin: ?gspin.Spin = null,
+    /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
+    /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
+    solo_wo_b: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -859,6 +866,7 @@ pub const Dsv41Model = struct {
         gtwin.deinit();
         self.freeQuant();
         if (self.rows_twin) |*t| t.k.deinit();
+        if (self.gap_spin) |*g| g.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
     }
@@ -2490,6 +2498,16 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.hc_mix_decode = env.on(.DSV41_HC_MIX_DECODE) and mlx.streamIsGpu(s);
     m.hc_mix_pad = m.hc_mix_decode and std.mem.eql(u8, env.span(.DSV41_HC_MIX_DECODE) orelse "", "pad");
     if (m.hc_mix_decode) log.info("deepseek_v41: dsv41-hc-mix-decode: decode calls of 17 to 64 rows launch the HC mix with the rows and mixes a threadgroup measured fastest at their width{s}\n", .{if (m.hc_mix_pad) ", in a grid filled to one pass (pad)" else ""});
+    m.solo_wo_b = env.on(.DSV41_SOLO_WO_B) and mlx.streamIsGpu(s);
+    const gap_us = env.int(.DSV41_GAP_SPIN, usize, 0);
+    if (gap_us > 0 and mlx.streamIsGpu(s)) {
+        m.gap_spin = gspin.Spin.init(gap_us) catch |e| blk: {
+            log.warn("deepseek_v41: dsv41-gap-spin off: {s}\n", .{@errorName(e)});
+            break :blk null;
+        };
+        if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
+    }
+    if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
         const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
@@ -6823,11 +6841,38 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
         return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
     };
     var ao: [1]A = undefined;
-    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
+    if (oa) |v| ao[0] = try woBSmall(sc, m, ly, v) orelse try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
     try m.solo.commitEarly(li, .sum_rows, &ao);
     if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre, null);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
+
+/// `Dsv41Model.gap_spin`: the host has read a lone round's GPU work back and the GPU is idle until its next commit.
+fn gapStart(m: *Dsv41Model) void {
+    if (m.gap_spin) |*g| g.start();
+}
+
+/// The next work is committed.
+fn gapStop(m: *Dsv41Model) void {
+    if (m.gap_spin) |*g| g.stop();
+}
+
+/// The fewest rows MLX runs an mxfp8 linear's call on `fp_qmv_nax` (16-row tiles), the kernel the rows twin copies.
+const solo_wo_b_from = 6;
+
+/// `Dsv41Model.solo_wo_b`: wo_b over `oa` on the rows twin, the words MLX's call of these rows gives; null (nothing
+/// launched) where it is off, the call is under `solo_wo_b_from` rows or the twin does not read wo_b.
+fn woBSmall(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, oa: A) !?A {
+    if (!m.solo_wo_b or dim(oa, 0) < solo_wo_b_from) return null;
+    const y = try rowsLinear(sc, m, &ly.wo_b, oa) orelse return null;
+    if (!solo_wo_b_logged) {
+        log.info("[solo-wo-b] engaged rows={d} kept={}\n", .{ dim(oa, 0), m.rows_twin.?.k.tune.kept });
+        solo_wo_b_logged = true;
+    }
+    return y;
+}
+
+var solo_wo_b_logged = false;
 
 /// Row `l`'s compressed rows and picks as the plain step at `p0 + l` reads them (`blockFusedRows`): none, none where it
 /// reads none.
@@ -8568,6 +8613,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
+                gapStop(m);
             }
         }
     }
@@ -8952,6 +8998,8 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
     // A chunk with no image position reads no rows (`chunkImageRows`): rank 0 sends rows for every one that has one.
     const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (vision) .{ .rows = images orelse none, .offset = 0 } else null);
     _ = mlx.mlx_array_free(out);
+    // A lone verify's worker waits for rank 0's next draft.
+    if (verify and ids.len <= dkern.max_rows) gapStart(m);
     if (snap) {
         st.snap_at = st.n;
         try snapshotIfDue(m);
@@ -12290,8 +12338,10 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
     try asyncEvalAll(&ev);
+    gapStop(m);
     m.solo.lateFree();
     try evalAll(&ev);
+    gapStart(m);
     engramAheadDrafted(m, st, t1, ev[0], 0);
     const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
     m.solo.keepLate(m.gpa, &sc);
@@ -12427,9 +12477,11 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try draftLap(m, .ds_markov, &ev);
     try asyncEvalAll(&ev);
+    gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     try evalAll(&ev);
+    if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     try readDrafts(m, gpa, g, t1s, keep_logits, out);
     if (lone) m.solo.keepLate(m.gpa, &sc);
@@ -12466,9 +12518,11 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
     try asyncEvalAll(&.{g.ids});
+    gapStop(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
     try evalAll(&.{g.ids});
+    if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
     if (lone) m.solo.keepLate(m.gpa, &sc);
 }
@@ -12809,6 +12863,8 @@ fn rollbackVerify(m: *Dsv41Model, st: *State, keep_n: usize) !void {
 pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *DsparkPending, accepted: usize, next_token: u32) !DsparkRound {
     const keep_n = accepted + 1;
     const t0 = monoUs();
+    // The engine has read the verify back: the GPU idles until the next draft is committed.
+    gapStart(m);
     try finishVerify(m, gpa, st, keep_n);
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
@@ -16300,6 +16356,7 @@ test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     var ly: Layer = undefined;
     ly.gate_w = try bfRandom(&sc, 982, &.{ 384, 5120 }, 0, 0.02);
     var m: Dsv41Model = undefined;
+    m.twin_tune = dkern.moe_fp4.twin_tune;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
     const twin = try buildRouterTwin();
@@ -16333,6 +16390,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     var m: Dsv41Model = undefined;
+    m.twin_tune = dkern.moe_fp4.twin_tune;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
     m.router_twin = null;
@@ -20859,4 +20917,234 @@ test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batc
         std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[dec-proj-ubench] states=16 dspark commit={s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ if (arm == 1) "batched" else "per-state", t[reps / 2], t[0], t[reps - 1], reps });
     }
+}
+
+/// A tensor rank's decode layer in `blockFused`'s order, where the solo ubench can cut it.
+const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_pre, moe, sum_moe, expand };
+
+/// `x` plus zero times one word of each of `outs`: the next layer waits for them and reads the same stream.
+fn soloFeed(sc: *Scope, x: A, outs: []const A, izero: A) !A {
+    var t = izero;
+    for (outs) |o| t = try sc.add(t, try sc.astype(try sc.slice(try sc.reshape(o, &.{-1}), 0, 0, 1), .int32));
+    return sc.add(x, try sc.astype(try sc.mul(t, izero), mlx.mlx_array_dtype(x)));
+}
+
+/// `blockFused` on a tensor rank through stage `cut`: the new stream at `.expand` (`pre` then the FFN's mix), else `x`
+/// fed by the cut stage's outputs.
+fn soloLayerCut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, sh: *Shared, cut: SoloStage, izero: A) !A {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const L = dim(x, 0);
+    if (cut == .feed) return soloFeed(sc, x, &.{x}, izero);
+    const kp = &(m.dec.in_proj orelse return error.Dsv41SoloDeclined);
+    const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return error.Dsv41SoloDeclined;
+    if (cut == .in_proj) return soloFeed(sc, x, &.{ a.qa, a.z }, izero);
+    const w = try dkern.wq_b.launch(sc, m, m.dec.wq_b orelse return error.Dsv41SoloDeclined, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L), dkern.wq_b.groups()) orelse return error.Dsv41SoloDeclined;
+    try ls.win.write(w.kv_row, p0, sc.s);
+    if (cut == .wq_b) return soloFeed(sc, x, &.{ w.q, w.sa.pre }, izero);
+    var comp_rows = none;
+    var topk = none;
+    if (ly.ratio > 0) {
+        const clen = (p0 + L) / ly.ratio;
+        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, a.comp.?, p0)) try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
+        if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
+        topk = sh.topk;
+        if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+    }
+    if (cut == .picks) return soloFeed(sc, x, if (topk.ctx != null) &.{ w.q, topk } else &.{ w.q, w.sa.pre }, izero);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const p = try dkern.attn.partials(sc, m.dec.attn orelse return error.Dsv41SoloDeclined, m, w.q, ls.win, comp_rows, topk, p0, scale) orelse return error.Dsv41SoloDeclined;
+    if (cut == .attn) return soloFeed(sc, x, &.{ p.acc, p.l }, izero);
+    const oa = try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a orelse return error.Dsv41SoloDeclined, m.dec.wo_a_counter, ropeFor(m, li).inv, try attnMeta(sc, m, w.q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l) orelse return error.Dsv41SoloDeclined;
+    if (cut == .wo_a) return soloFeed(sc, x, &.{ oa, oa }, izero);
+    const ao = try woBSmall(sc, m, ly, oa) orelse try ly.wo_b.apply(sc, oa);
+    if (cut == .wo_b) return soloFeed(sc, x, &.{ ao, ao }, izero);
+    const sa_sum = try tpSum(sc, m, ao);
+    if (cut == .sum_attn) return soloFeed(sc, x, &.{ sa_sum, sa_sum }, izero);
+    var f: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
+    try runRegion(sc, m, li, .ffn_pre, &.{ x, sa_sum, w.sa.pre, w.sa.post, w.sa.comb }, &f);
+    if (cut == .ffn_pre) return soloFeed(sc, x, &.{ f[0], f[5] }, izero);
+    const part = try moeFused(sc, m, ly, f[4], f[5], f[6]) orelse return error.Dsv41SoloDeclined;
+    if (cut == .moe) return soloFeed(sc, x, &.{ part, f[0] }, izero);
+    const sum = try tpDecodeSum(sc, m, part);
+    if (cut == .sum_moe) return soloFeed(sc, x, &.{ sum, f[0] }, izero);
+    pre.* = f[1];
+    return hcExpand(sc, f[0], sum, &.{ .pre = f[1], .post = f[2], .comb = f[3] });
+}
+
+test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 rows cut after each of its stages, over 20 layers of distinct weights (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // The group's fences, as a tensor pair runs its sums (MLX reads the switch at its first fence).
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    var twin = try rtwin.Rows.build(.{ .kept = true, .short = true });
+    defer twin.deinit();
+    const built = m.rows_twin;
+    const tune0 = m.twin_tune;
+    defer {
+        m.rows_twin = built;
+        m.twin_tune = tune0;
+        m.solo_wo_b = false;
+    }
+    const m3 = for (dkern.moe_fp4.deals) |d| {
+        if (std.mem.eql(u8, d.name, "m3")) break d.t;
+    } else return error.Dsv41SoloDeal;
+    // 700 positions through the served step: the windows full and 512 picks a row.
+    var p0: usize = 0;
+    {
+        const x = try fx.stream(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(pre);
+        for (0..117) |_| {
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += dkern.max_rows;
+        }
+    }
+    // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false };
+    const arms = [_]Arm{
+        .{ .name = "default", .cuts = std.enums.values(SoloStage), .whole = true },
+        .{ .name = "default", .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
+        .{ .name = "m3 from this call's rows", .m3 = true, .from = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
+        .{ .name = "wo_b on the rows twin", .twin = true, .cuts = &.{ .wo_a, .wo_b }, .min_rows = solo_wo_b_from },
+        .{ .name = "m3", .m3 = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = solo_wo_b_from },
+        .{ .name = "wo_b twin and m3", .twin = true, .m3 = true, .cuts = &.{.expand}, .min_rows = solo_wo_b_from },
+    };
+    const st = &m.dec_state.?;
+    for (1..dkern.max_rows + 1) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre0);
+        for (arms) |arm| {
+            if (rows < arm.min_rows or rows > arm.max_rows or (arm.whole and rows != 1 and rows != dkern.max_rows)) continue;
+            m.solo_wo_b = arm.twin;
+            m.rows_twin = if (arm.twin) .{ .k = twin, .head = false } else built;
+            m.twin_tune = if (arm.m3) m3 else tune0;
+            if (arm.from) {
+                m.twin_tune.from = @intCast(rows);
+                m.twin_tune.gate_from = @intCast(rows);
+            }
+            var prev: f64 = 0;
+            for (arm.cuts) |cut| {
+                var gpu: [7]f64 = undefined;
+                var build: [7]f64 = undefined;
+                for (0..3 + gpu.len) |rep| {
+                    var sc = Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    const t0 = monoUs();
+                    var xl = x;
+                    var pre = pre0;
+                    var sh: Shared = .{};
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    for (lo..hi) |li| {
+                        xl = try soloLayerCut(&sc, m, st, li, xl, &pre, p0, &sh, cut, izero);
+                        try appendLayerState(gpa, &ev, &st.layers[li]);
+                    }
+                    try ev.appendSlice(gpa, &.{ xl, pre });
+                    const t1 = monoUs();
+                    try evalAll(ev.items);
+                    const t2 = monoUs();
+                    if (rep >= 3) {
+                        build[rep - 3] = @floatFromInt(t1 - t0);
+                        gpu[rep - 3] = @floatFromInt(t2 - t1);
+                    }
+                }
+                std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+                std.mem.sort(f64, &build, {}, std.sort.asc(f64));
+                const us = gpu[gpu.len / 2] / layers;
+                std.debug.print("[solo-cut] R={d} arm={s} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1}), graph built in {d:.1} us a layer\n", .{ rows, arm.name, @tagName(cut), us, us - prev, gpu[0] / layers, build[build.len / 2] / layers });
+                prev = us;
+            }
+        }
+        // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
+        var served: [2][9]f64 = undefined;
+        for (0..3 + served[0].len) |rep| for (0..2) |i| {
+            const on = i == 1 and rows >= solo_wo_b_from;
+            m.solo_wo_b = on;
+            m.rows_twin = if (on) .{ .k = twin, .head = false } else built;
+            m.twin_tune = if (on) m3 else tune0;
+            const t0 = monoUs();
+            const out = try workerStep(m, gpa, x, pre0, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            if (rep >= 3) served[i][rep - 3] = @floatFromInt(monoUs() - t0);
+            p0 += rows;
+        };
+        for (&served) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[solo-cut] R={d} served step (MLX_METAL_FAST_SYNCH={s}): default {d:.1} us a layer, wo_b twin and m3 {d:.1} (medians of 9, host and GPU)\n", .{ rows, env.get(.MLX_METAL_FAST_SYNCH) orelse "unset", served[0][4] / layers, served[1][4] / layers });
+    }
+}
+
+test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    // Today's twin, the kept one with its short dequant, and the kept one summing its partials last to first.
+    var twins: [3]rtwin.Rows = undefined;
+    var made: usize = 0;
+    defer for (twins[0..made]) |*t| t.deinit();
+    for ([_]rtwin.Tune{ .{}, .{ .kept = true, .short = true }, .{ .kept = true, .plant = true } }) |t| {
+        twins[made] = try rtwin.Rows.build(t);
+        made += 1;
+    }
+    const built = m.rows_twin;
+    defer {
+        m.rows_twin = built;
+        m.solo_wo_b = false;
+    }
+    {
+        // The linear alone: MLX's call of 1 to 16 rows against the twins'.
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const wo = &m.layers[20].wo_b;
+        const x = try sc.keep(try fx.normal(&.{ 16, ci(4 * dim(wo.w, -1)) }, m.act, 0, 1));
+        for (1..17) |rows| {
+            const xr = try sc.slice(x, 0, 0, rows);
+            const want = try wo.apply(&sc, xr);
+            var same: [3]bool = undefined;
+            for (&twins, &same) |*t, *eq| eq.* = try fixture.sameWords(want, try sc.keep(try t.fp8(m.s, xr, wo.w, wo.s) orelse return error.RowsTwinDeclined));
+            std.debug.print("[solo-wo-b] rows={d}: MLX's call against the twin {s}, the kept twin {s}, the planted order {s}\n", .{ rows, if (same[0]) "same" else "DIFFERS", if (same[1]) "same" else "DIFFERS", if (same[2]) "same" else "differs" });
+            if (rows >= solo_wo_b_from) {
+                try testing.expect(same[0] and same[1]);
+                try testing.expect(!same[2]);
+            }
+        }
+    }
+    // A 6-row step of the rank: off, on each twin, and on the planted order.
+    const x = try fx.stream(dkern.max_rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(dkern.max_rows);
+    defer _ = mlx.mlx_array_free(pre);
+    var outs: [4][2]A = undefined;
+    var ran: usize = 0;
+    defer for (outs[0..ran]) |o| for (o) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..4) |arm| {
+        m.solo_wo_b = arm != 0;
+        m.rows_twin = if (arm == 0) built else .{ .k = twins[arm - 1], .head = false };
+        outs[ran] = try workerStep(m, gpa, x, pre, 0, false, false);
+        ran += 1;
+    }
+    for (1..3) |arm| for (0..2) |i| try testing.expect(try fixture.sameWords(outs[0][i], outs[arm][i]));
+    try testing.expect(!try fixture.sameWords(outs[0][0], outs[3][0]));
 }

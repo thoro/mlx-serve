@@ -145,9 +145,9 @@ test "dsv41 dec layers ubench: a decode step through layers 20..40, fused vs tod
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("../../../sdk/util/io_util.zig");
     // A fixture an arm: the compiled `.ffn` region keeps the MoE kernels of its first trace.
-    for ([_]bool{ true, false }) |fused| {
+    for ([_]bool{ true, false, true }, [_]bool{ false, false, true }) |fused, fp4| {
         // 64 experts a layer: 20 layers hold ~20 GB, so a step's weights come from DRAM, not the SLC.
-        const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 40, .experts = 64, .ctx = 4096, .fused = fused });
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 40, .experts = 64, .ctx = 4096, .fused = fused, .experts_fp4 = fp4 });
         defer fx.deinit();
         var p0: usize = 4096;
         for ([_]usize{ 1, max_rows }) |rows| {
@@ -164,7 +164,7 @@ test "dsv41 dec layers ubench: a decode step through layers 20..40, fused vs tod
                 p0 += rows;
             }
             std.mem.sort(f64, &times, {}, std.sort.asc(f64));
-            std.debug.print("[dec-ubench] layers 20..40 R={d} {s}: {d:.1} us a layer (median step {d:.0} us)\n", .{ rows, if (fused) "fused" else "chain", times[times.len / 2] / 20, times[times.len / 2] });
+            std.debug.print("[dec-ubench] layers 20..40 R={d} {s}: {d:.1} us a layer (median step {d:.0} us)\n", .{ rows, if (fp4) "fused, mxfp4 experts" else if (fused) "fused" else "chain", times[times.len / 2] / 20, times[times.len / 2] });
         }
     }
 }
@@ -220,5 +220,6 @@ test {
     _ = @import("exact_test.zig");
     _ = @import("wide_verify_test.zig");
     _ = @import("rows_twin.zig");
+    _ = @import("gap_spin.zig");
     inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down }) |k| _ = k;
 }
