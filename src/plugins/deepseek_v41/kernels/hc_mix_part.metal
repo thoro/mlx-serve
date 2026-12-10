@@ -1,12 +1,55 @@
-// hc_mix.metal's sums by virtual simdgroup: threadgroup x is the stock launch's simdgroup g (its threads t = 32 g + lane
-// of TG), y a run of RT rows. Each simdgroup keeps the weights of MS mixes for its t in registers (fn read once a
-// threadgroup) and walks the rows: every mix's chain over k = t, t + TG, ... and the row's square sum are the stock
-// thread's statements, the simd sums the stock simd sums. Out: the simdgroup sums `part` [L, MIX, TG / 32] and the
-// square sums `pss` [L, TG / 32]; hc_mix_sum.metal adds them over g as the stock threadgroup does.
+// hc_mix.metal's sums by virtual simdgroup: threadgroup x < TG / 32 is the stock launch's simdgroup g (its threads
+// t = 32 g + lane of TG), y a run of RT rows. Each simdgroup keeps the weights of MS mixes for its t in registers (fn read
+// once a threadgroup) and walks the rows: every mix's chain over k = t, t + TG, ... and the row's square sum are the stock
+// thread's statements, the simd sums the stock simd sums. Out: the simdgroup sums `part` [L, MIX, TG / 32] and the square
+// sums `pss` [L, TG / 32]; hc_mix_sum.metal adds them over g as the stock threadgroup does.
+// HC_NORM: threadgroup x = TG / 32 + r collapses row r of the run with `cpre` and rms-norms it with `w` (and `w2` into
+// `h2`), hc_mix_tiled.metal's norm statements at WG threads (the stock TG threads' stripes, their sums in their order).
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int g = threadgroup_position_in_grid.x, r0 = threadgroup_position_in_grid.y * RT;
 const int N = fn_shape[1], MIX = fn_shape[0], L = x_shape[0];
 constexpr int G = TG / 32;
+
+#ifdef HC_NORM
+threadgroup float squares[TG / 32][1];
+if (g >= G) {
+  const uint tid = thread_index_in_threadgroup;
+  const int l = r0 + g - G;
+  if (l >= L) return;
+  T held[(D + WG - 1) / WG];
+  #pragma clang loop unroll(full)
+  for (int stripe = 0; stripe < TG / WG; ++stripe) {
+    float ss = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int chunk = 0; chunk < (D + TG - 1) / TG; ++chunk) {
+      const int d = chunk * TG + stripe * WG + tid;
+      if (d >= D) continue;
+      float h = 0.0f;
+      for (int j = 0; j < HC; ++j) h += cpre[l * HC + j] * float(x[(size_t(l) * HC + j) * D + d]);
+      const T hb = T(h);
+      held[chunk * (TG / WG) + stripe] = hb;
+      ss += float(hb) * float(hb);
+    }
+    const float s = metal::simd_sum(ss);
+    if (lane == 0) squares[stripe * (WG / 32) + sg][0] = s;
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int gg = 0; gg < TG / 32; ++gg) tot += squares[gg][0];
+  const float inv = metal::precise::rsqrt(tot / float(D) + eps[0]);
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < (D + WG - 1) / WG; ++i) {
+    const int d = i * WG + tid;
+    if (d >= D) continue;
+    const size_t o = size_t(l) * D + d;
+    const T normed = T(float(held[i]) * inv);
+    h_out[o] = w[d] * normed;
+    if (H2 != 0) h2[o] = w2[d] * normed;
+  }
+  return;
+}
+#endif
+
 const int t = g * 32 + int(lane);
 const int m0 = int(sg) * MS;
 float fr[MS][NI];

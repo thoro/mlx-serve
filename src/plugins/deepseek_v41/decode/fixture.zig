@@ -70,6 +70,8 @@ pub const Opts = struct {
     moe_csort: bool = false,
     hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
+    /// A wide layer's HC mixes by the stock launch's simdgroups (`Dsv41Model.hc_mix_g`).
+    hc_mix_g: bool = false,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
 };
@@ -81,6 +83,7 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
+    m.hc_mix_g = opts.hc_mix_g;
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -2465,6 +2468,35 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
         try expectSameCaches(base.m, trial.m);
     }
+}
+
+test "dsv41 hc mix g keeps a prompt layer stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .hc_t = .r8 };
+    const base = try Fixture.init(gpa, opts);
+    defer base.deinit();
+    const in = try Input.of(base, 2051);
+    defer in.deinit();
+    const want = try in.step(gpa, base.m);
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const mg = @import("../prompt/hc_mix_g.zig");
+    const saved = mg.engaged;
+    defer mg.engaged = saved;
+    mg.engaged = .{};
+    var o = opts;
+    o.hc_mix_g = true;
+    const trial = try Fixture.init(gpa, o);
+    defer trial.deinit();
+    const got = try in.step(gpa, trial.m);
+    defer for (got) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    try std.testing.expect(mg.engaged.mix and mg.engaged.norm);
+    for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+    try expectSameCaches(base.m, trial.m);
 }
 
 test "dsv41 dense variants keep a prompt layer stream, mix and caches word for word" {

@@ -24,18 +24,43 @@ pub fn serves(tg: usize, rows: usize, hc: usize, d: usize, mixes: usize, dtype: 
 }
 
 var part_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var part_norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var plant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// The two launches; `plant`: a test's control whose sum over g runs from the last g (other words on data that rounds).
-pub fn kernels(plant: bool) ![2]mlx.mlx_fast_metal_kernel {
-    if (part_kernel == null) part_kernel = try dz.buildKernel("dsv41_hc_mix_part", &.{ "x", "fn" }, &.{ "part", "pss" }, part_source, "");
-    const slot = if (plant) &plant_kernel else &sum_kernel;
-    if (slot.* == null) slot.* = try dz.buildKernel(if (plant) "dsv41_hc_mix_sum_plant" else "dsv41_hc_mix_sum", &.{ "part", "pss", "scale", "base", "eps" }, &.{"z"}, sum_source, if (plant) "#define HC_MIX_G_PLANT 1\n" else "");
-    return .{ part_kernel.?, slot.*.? };
+/// The sums by g (`norm`: with the attention side's norm threadgroups).
+pub fn partKernel(norm: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = if (norm) &part_norm_kernel else &part_kernel;
+    if (slot.* == null) slot.* = if (norm)
+        try dz.buildKernel("dsv41_hc_mix_part_norm", &.{ "x", "fn", "eps", "cpre", "w", "w2" }, &.{ "part", "pss", "h_out", "h2" }, part_source, "#define HC_NORM 1\n")
+    else
+        try dz.buildKernel("dsv41_hc_mix_part", &.{ "x", "fn" }, &.{ "part", "pss" }, part_source, "");
+    return slot.*.?;
 }
 
+/// The sum over g; `plant`: a test's control that adds from the last g (other words on data that rounds).
+pub fn sumKernel(plant: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = if (plant) &plant_kernel else &sum_kernel;
+    if (slot.* == null) slot.* = try dz.buildKernel(if (plant) "dsv41_hc_mix_sum_plant" else "dsv41_hc_mix_sum", &.{ "part", "pss", "scale", "base", "eps" }, &.{"z"}, sum_source, if (plant) "#define HC_MIX_G_PLANT 1\n" else "");
+    return slot.*.?;
+}
+
+/// The threads of a part launch's threadgroup: 24 / ms simdgroups. The norm threadgroups run the tiled kernel's
+/// stripes, so with them a threadgroup's threads divide the stock 1024.
+pub fn threads(mixes: usize, ms: usize) usize {
+    return mixes / ms * 32;
+}
+
+pub fn normFits(tg: usize, mixes: usize, ms: usize) bool {
+    const t = threads(mixes, ms);
+    return mixes % ms == 0 and tg % t == 0;
+}
+
+/// Which prompt launches took the mixes by simdgroup (logged once each).
+pub var engaged: struct { mix: bool = false, norm: bool = false } = .{};
+
 test "hc_mix_g serves the release stream at the stock 1024 threads only" {
+    try std.testing.expect(normFits(1024, 24, 3) and normFits(1024, 24, 6) and !normFits(1024, 24, 4) and !normFits(1024, 24, 2));
     try std.testing.expect(serves(1024, 8192, 4, 5120, 24, .bfloat16));
     try std.testing.expect(!serves(512, 8192, 4, 5120, 24, .bfloat16));
     try std.testing.expect(!serves(1024, 128, 4, 5120, 24, .bfloat16));

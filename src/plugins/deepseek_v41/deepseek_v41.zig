@@ -734,6 +734,8 @@ pub const Dsv41Model = struct {
     /// `dsv41-hc-mix-decode=pad`: with `hc_mix_decode`, the launches' grids filled to a one-pass shape
     /// (`hcMixDecodePadGeo`). Empty threadgroups only: the same words.
     hc_mix_pad: bool = false,
+    /// `DSV41_HC_MIX_G`: a wide prompt layer's HC mixes by the stock launch's simdgroups (prompt/hc_mix_g.zig).
+    hc_mix_g: bool = false,
     /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
     /// `gapStop`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
@@ -2680,6 +2682,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
     if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
+    m.hc_mix_g = opts.pair_line and mlx.streamIsGpu(s) and m.hc_tg == HC_TG and env.on(.DSV41_HC_MIX_G);
+    if (m.hc_mix_g) log.info("[dsv41] HC mixes of wide prompt layers by the stock launch's simdgroups (dsv41-hc-mix-g)\n", .{});
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
@@ -3623,6 +3627,10 @@ const hc_mix_decode_table = [dec_rows - region_rows]u8{
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
+    if (m.hc_mix_g and hc_mix_g.serves(m.hc_tg, L, dim(x, 1), dim(x, 2), mix, mlx.mlx_array_dtype(x))) {
+        hcMixGNote(false);
+        return hcMixG(sc, m, x, hc, eps, .{}, false);
+    }
     const tile = hcMixPlan(m, x, L, mix);
     const geo: ?HcMixGeo = if (!m.hc_mix_decode or tile != .off) null else if (m.hc_mix_pad) hcMixDecodePadGeo(L, mix, m.hc_tg) else hcMixDecodeGeo(L, mix, m.hc_tg);
     return hcMixWideGeo(sc, m, x, hc, eps, tile, geo);
@@ -3665,13 +3673,31 @@ fn hcMixWideGeo(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, t
 
 /// hc_mix_g.zig: `hcMixWide`'s mixes by the stock launch's simdgroups, two launches (the sums by g, then over g).
 fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool) !A {
+    return (try hcMixGWith(sc, m, x, hc, eps, geo, plant, null)).z;
+}
+
+fn hcMixGNote(norm: bool) void {
+    const seen = if (norm) &hc_mix_g.engaged.norm else &hc_mix_g.engaged.mix;
+    if (seen.*) return;
+    seen.* = true;
+    log.info("[dsv41] HC mixes by stock simdgroup engaged for {s}\n", .{if (norm) "mix_norm" else "mix"});
+}
+
+/// The attention side's norm `hcMixGWith` runs beside the mixes: `hcMixNormFused`'s collapse with `cpre` normed by `w`
+/// (and `w2`).
+const HcGNorm = struct { cpre: A, w: A, w2: ?A };
+const HcGOut = struct { z: A, h: A = none, h2: A = none };
+
+fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool, norm: ?HcGNorm) !HcGOut {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
     const n = dim(hc.fn_w, 1);
     const tg = m.hc_tg;
     const g = tg / 32;
-    if (mix % geo.ms != 0 or n != tg * hc_mix_g.ni) return error.Dsv41HcMixGeometry;
-    const ks = try hc_mix_g.kernels(plant);
+    const threads = hc_mix_g.threads(mix, geo.ms);
+    if (mix % geo.ms != 0 or n != tg * hc_mix_g.ni or (norm != null and !hc_mix_g.normFits(tg, mix, geo.ms))) return error.Dsv41HcMixGeometry;
+    const D = dim(x, 2);
+    const dt = mlx.mlx_array_dtype(x);
     var pv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(pv);
     {
@@ -3679,19 +3705,35 @@ fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix), ci(g) }, 3, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(g) }, 2, .float32));
-        const threads = mix / geo.ms * 32;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(g * threads), ci((L + geo.rt - 1) / geo.rt), 1));
+        if (norm) |nm| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
+            if (nm.w2 != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, dt));
+        }
+        // With the norm a run's rows also take a threadgroup each, after the run's g threadgroups.
+        const across = g + if (norm != null) geo.rt else 0;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(across * threads), ci((L + geo.rt - 1) / geo.rt), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NI", ci(hc_mix_g.ni)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MS", ci(geo.ms)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RT", ci(geo.rt)));
-        const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w }, 2);
-        defer _ = mlx.mlx_vector_array_free(iv);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, ks[0], iv, cfg, sc.s));
+        if (norm) |nm| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WG", ci(threads)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(dim(x, 1))));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H2", @intFromBool(nm.w2 != null)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w, eps, nm.cpre, nm.w, nm.w2 orelse nm.w }, 6);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(true), iv, cfg, sc.s));
+        } else {
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w }, 2);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(false), iv, cfg, sc.s));
+        }
     }
-    var parts: [2]A = undefined;
-    for (&parts, 0..) |*o, i| {
+    var outs: [4]A = .{ none, none, none, none };
+    for (outs[0..if (norm != null) 4 else 2], 0..) |*o, i| {
         o.* = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(o, pv, i));
         _ = try sc.keep(o.*);
@@ -3706,12 +3748,13 @@ fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
-        const iv = mlx.mlx_vector_array_new_data(&[_]A{ parts[0], parts[1], hc.scale, hc.base, eps }, 5);
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{ outs[0], outs[1], hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, ks[1], iv, cfg, sc.s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, try hc_mix_g.sumKernel(plant), iv, cfg, sc.s));
     }
     var z = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
+    const zk = try sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
+    return .{ .z = zk, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none };
 }
 
 /// Metal caps a register-heavy kernel's threadgroup below 1024 on some GPUs (M1/M2): launches every hc kernel once at
@@ -4010,6 +4053,11 @@ pub fn hcMixNormFused(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *cons
     const D = dim(x, 2);
     const nh = m.cfg.dsv4_hc_mult;
     const mix = dim(hc.fn_w, 0);
+    if (m.hc_mix_g and hc_mix_g.serves(m.hc_tg, L, nh, D, mix, mlx.mlx_array_dtype(x))) {
+        hcMixGNote(true);
+        const r = try hcMixGWith(sc, m, x, hc, eps, .{}, false, .{ .cpre = cpre, .w = norm_w, .w2 = w2 });
+        return .{ .n = .{ .sp = try hcSplitWide(sc, m, r.z, eps), .h = r.h }, .h2 = r.h2, .z = r.z };
+    }
     const tg = m.hc_tg;
     const cols = for (hc_mix_cols) |c| {
         if (mix % c == 0) break c;
@@ -17686,6 +17734,7 @@ fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_t = .off;
     m.hc_mix_decode = false;
     m.hc_mix_pad = false;
+    m.hc_mix_g = false;
     m.cfg = .{};
     m.cfg.hidden_size = 5120;
     m.cfg.dsv4_hc_mult = 4;
@@ -17909,6 +17958,8 @@ const HcWideIn = struct {
     sp: Split,
     hc: Hc,
     w: A,
+    /// A second norm weight (the read-ahead's, `h2`).
+    y_w: A,
     eps: A,
 
     fn init(sc: *Scope, m: *const Dsv41Model, rows: c_int, seed: u64) !HcWideIn {
@@ -17926,6 +17977,7 @@ const HcWideIn = struct {
                 .base = try randomNormal(sc, seed + 7, &.{24}, .float32, 0, 0.1),
             },
             .w = try bfRandom(sc, seed + 8, &.{5120}, 1, 0.1),
+            .y_w = try bfRandom(sc, seed + 9, &.{5120}, 1, 0.1),
             .eps = try hcEps(sc, m),
         };
     }
@@ -17957,7 +18009,8 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
     try hcTestModel(&m);
     defer hcTestModelFree(&m);
     try probeHcThreads(gpa, &m);
-    if (m.hc_tg != HC_TG) return error.SkipZigTest;
+    try hcFuseInit(gpa, &m);
+    if (m.hc_tg != HC_TG or hcf_k == null) return error.SkipZigTest;
     for ([_]c_int{ 8192, 1000, 256 }, 0..) |rows, k| {
         const in = try HcWideIn.init(&sc, &m, rows, 40 + 10 * k);
         const want = try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .off, null);
@@ -17966,10 +18019,18 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
             try @import("../../mlx/ops.zig").expectBitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt }, false), want);
         };
         try testing.expect(!try f32BitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{}, true), want, sc.s));
+        // The attention side: the mixes with the collapse normed by `w` (and `w2`), against the fused stock launch.
+        const stock = try hcMixNormFused(&sc, &m, in.x, in.sp.pre, &in.hc, in.w, in.y_w, in.eps);
+        for ([_]usize{ 3, 6 }) |ms| for ([_]usize{ 32, 64 }) |rt| {
+            const got = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt }, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = in.y_w });
+            try @import("../../mlx/ops.zig").expectBitEqual(got.z, stock.z);
+            try @import("../../mlx/ops.zig").expectBitEqual(got.h, stock.n.h);
+            try @import("../../mlx/ops.zig").expectBitEqual(got.h2, stock.h2);
+        };
     }
 }
 
-const HcArm = union(enum) { stock, tiled: HcMixGeo, g: hc_mix_g.Geo, mix_norm, expand_norm, split, expand };
+const HcArm = union(enum) { stock, tiled: HcMixGeo, g: hc_mix_g.Geo, g_norm: hc_mix_g.Geo, mix_norm, expand_norm, split, expand };
 
 /// One launch of `arm` over `in` (its outputs, `none` past them).
 fn hcArmRun(sc: *Scope, m: *const Dsv41Model, arm: HcArm, in: *const HcWideIn, z: A) ![2]A {
@@ -17977,6 +18038,10 @@ fn hcArmRun(sc: *Scope, m: *const Dsv41Model, arm: HcArm, in: *const HcWideIn, z
         .stock => .{ try hcMixWideGeo(sc, m, in.x, &in.hc, in.eps, .off, null), none },
         .tiled => |geo| .{ try hcMixWideGeo(sc, m, in.x, &in.hc, in.eps, .r8, if (geo.rows == 8 and geo.cols == 6) null else geo), none },
         .g => |geo| .{ try hcMixG(sc, m, in.x, &in.hc, in.eps, geo, false), none },
+        .g_norm => |geo| blk: {
+            const r = try hcMixGWith(sc, m, in.x, &in.hc, in.eps, geo, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = null });
+            break :blk .{ r.z, r.h };
+        },
         .mix_norm => blk: {
             const r = try hcMixNormFused(sc, m, in.x, in.sp.pre, &in.hc, in.w, null, in.eps);
             break :blk .{ r.z, r.n.h };
@@ -18007,7 +18072,8 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
     const rows = 8192;
     const in = try HcWideIn.init(&sc, &m, rows, 7);
     const want = try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .r8, null);
-    try evalAll(&.{want});
+    const want_h = (try hcMixNormFused(&sc, &m, in.x, in.sp.pre, &in.hc, in.w, null, in.eps)).n.h;
+    try evalAll(&.{ want, want_h });
     const arms = [_]HcArm{
         .{ .tiled = .{ .rows = 8, .cols = 6 } }, .stock,
         .{ .tiled = .{ .rows = 8, .cols = 8 } }, .{ .tiled = .{ .rows = 8, .cols = 12 } },
@@ -18016,7 +18082,8 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         .{ .g = .{ .ms = 2, .rt = 32 } }, .{ .g = .{ .ms = 2, .rt = 64 } },
         .{ .g = .{ .ms = 3, .rt = 32 } }, .{ .g = .{ .ms = 3, .rt = 64 } }, .{ .g = .{ .ms = 3, .rt = 128 } },
         .{ .g = .{ .ms = 4, .rt = 64 } }, .{ .g = .{ .ms = 4, .rt = 128 } },
-        .mix_norm, .expand_norm, .split, .expand,
+        .mix_norm, .{ .g_norm = .{ .ms = 3, .rt = 32 } }, .{ .g_norm = .{ .ms = 3, .rt = 64 } }, .{ .g_norm = .{ .ms = 6, .rt = 64 } },
+        .expand_norm, .split, .expand,
     };
     const row_bytes: f64 = 4 * 5120 * 2;
     const fmas: f64 = @as(f64, rows) * 24 * 20480;
@@ -18029,10 +18096,12 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         // A bit check of each mix shape against the served one, then 1 + 5 timed batches of k launches.
         var ok = true;
         switch (arm) {
-            .stock, .tiled, .g => {
+            .stock, .tiled, .g, .g_norm => {
                 var csc = Scope.init(gpa, s);
                 defer csc.deinit();
-                ok = try f32BitEqual((try hcArmRun(&csc, &m, arm, &in, want))[0], want, s);
+                const o = try hcArmRun(&csc, &m, arm, &in, want);
+                ok = try f32BitEqual(o[0], want, s);
+                if (arm == .g_norm) ok = ok and try @import("../../sdk/testing/parity.zig").bf16BitEqual(o[1], want_h, s);
             },
             else => {},
         }
@@ -18055,12 +18124,13 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         const name = switch (arm) {
             .tiled => |g| try std.fmt.allocPrint(gpa, "mix tiled r{d} m{d}{s}", .{ g.rows, g.cols, @as([]const u8, if (g.rows == 8 and g.cols == 6) " (served)" else "") }),
             .g => |g| try std.fmt.allocPrint(gpa, "mix g ms{d} rt{d}", .{ g.ms, g.rt }),
+            .g_norm => |g| try std.fmt.allocPrint(gpa, "mix_norm g ms{d} rt{d}", .{ g.ms, g.rt }),
             else => try std.fmt.allocPrint(gpa, "{s}", .{@tagName(arm)}),
         };
         defer gpa.free(name);
         const med = ms[2];
         const verdict: []const u8 = switch (arm) {
-            .stock, .tiled, .g => if (ok) "= served" else "DIFFER",
+            .stock, .tiled, .g, .g_norm => if (ok) "= served" else "DIFFER",
             else => "-",
         };
         std.debug.print("[hc-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at {d} rows, {d:.0} GB/s of the stream, {d:.2} T fma/s, words {s}\n", .{ name, med, ms[0], ms[4], rows, @as(f64, rows) * row_bytes / med / 1e6, fmas / med / 1e9, verdict });
