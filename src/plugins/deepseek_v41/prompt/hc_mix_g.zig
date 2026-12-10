@@ -1,0 +1,44 @@
+//! A wide layer's 24 HC mixes by the stock launch's simdgroups (`MLX_SERVE_DIAG=dsv41-hc-mix-g`, a tensor pair's NAX
+//! load). The stock kernel (hc_mix.metal, and hc_mix_tiled.metal's rows) reads each row's stream once for every block of
+//! mixes and all 24 mixes' f32 weights (1.97 MB) once for every 4 or 8 rows. Here a threadgroup is one stock simdgroup g
+//! (its 32 threads' columns) over a run of rows, with its columns of the weights in registers: the stream is read once a
+//! row, the weights once a threadgroup. Each chain, simd sum and the sum over g are the stock kernel's statements in the
+//! stock order (`hc_mix_part.metal`, `hc_mix_sum.metal`), so the mixes are the stock words.
+
+const std = @import("std");
+const kernelSource = @import("../../../mlx/kernels.zig").source;
+const mlx = @import("../../../mlx/ffi.zig");
+const dz = @import("../deepseek_v41.zig");
+
+pub const part_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_part.metal");
+pub const sum_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_sum.metal");
+
+/// A launch's shape: `ms` mixes a simdgroup (24 / ms simdgroups a threadgroup), `rt` rows a threadgroup.
+pub const Geo = struct { ms: usize = 3, rt: usize = 64 };
+
+/// Columns a stock thread adds (N = TG x NI): the release stream, 4 x 5120 at 1024 threads.
+pub const ni: usize = 20;
+
+pub fn serves(tg: usize, rows: usize, hc: usize, d: usize, mixes: usize, dtype: mlx.mlx_dtype) bool {
+    return tg == 1024 and hc * d == tg * ni and mixes == 24 and rows >= 256 and dtype == .bfloat16;
+}
+
+var part_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var plant_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// The two launches; `plant`: a test's control whose sum over g runs from the last g (other words on data that rounds).
+pub fn kernels(plant: bool) ![2]mlx.mlx_fast_metal_kernel {
+    if (part_kernel == null) part_kernel = try dz.buildKernel("dsv41_hc_mix_part", &.{ "x", "fn" }, &.{ "part", "pss" }, part_source, "");
+    const slot = if (plant) &plant_kernel else &sum_kernel;
+    if (slot.* == null) slot.* = try dz.buildKernel(if (plant) "dsv41_hc_mix_sum_plant" else "dsv41_hc_mix_sum", &.{ "part", "pss", "scale", "base", "eps" }, &.{"z"}, sum_source, if (plant) "#define HC_MIX_G_PLANT 1\n" else "");
+    return .{ part_kernel.?, slot.*.? };
+}
+
+test "hc_mix_g serves the release stream at the stock 1024 threads only" {
+    try std.testing.expect(serves(1024, 8192, 4, 5120, 24, .bfloat16));
+    try std.testing.expect(!serves(512, 8192, 4, 5120, 24, .bfloat16));
+    try std.testing.expect(!serves(1024, 128, 4, 5120, 24, .bfloat16));
+    try std.testing.expect(!serves(1024, 8192, 4, 6144, 24, .bfloat16));
+    try std.testing.expect(!serves(1024, 8192, 4, 5120, 24, .float32));
+}
