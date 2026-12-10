@@ -1948,19 +1948,20 @@ pub const GatherAttn = struct {
         return initWin(win);
     }
 
-    /// A kernel's name by its text: the stock one, the window read (1), its planted control (2).
+    /// A kernel's name by its text: the stock one, the window read (1), its planted control (2), the run model (3).
     fn kname(comptime base: []const u8, v: u2) [*:0]const u8 {
         return switch (v) {
             0 => base ++ "",
             1 => base ++ "_win",
-            else => base ++ "_plant",
+            2 => base ++ "_plant",
+            3 => base ++ "_run",
         };
     }
 
     /// `init` with attn_core.zig's window reads as `win` names them.
     pub fn initWin(win: acore.Win) !GatherAttn {
         const pa = std.heap.page_allocator;
-        const vq: u2 = if (!win.qk) 0 else if (win.plant) 2 else 1;
+        const vq: u2 = if (!win.qk) 0 else if (win.run) 3 else if (win.plant) 2 else 1;
         const vp: u2 = if (!win.pv) 0 else if (win.plant) 2 else 1;
         const qk = try buildKernel("dsv41_attn_qk", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SOURCE, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
@@ -1968,7 +1969,7 @@ pub const GatherAttn = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
         const qkt_src = try acore.rewrite(pa, qtail.attn_qk_t_source, if (win.qk) &acore.win_qk_subs else &.{});
         defer pa.free(qkt_src);
-        const qkt_text = try acore.rewrite(pa, qkt_src, if (win.qk and win.plant) &acore.win_qk_plant else &.{});
+        const qkt_text = try acore.rewrite(pa, qkt_src, if (win.qk and win.run) &acore.win_qk_run else if (win.qk and win.plant) &acore.win_qk_plant else &.{});
         defer pa.free(qkt_text);
         const qk_t = try buildKernel(kname("dsv41_attn_qk_t", vq), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qkt_text.ptr, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_t);
@@ -17443,6 +17444,66 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
         for (&t, names, ms) |*a, name, m| {
             if (m == null) continue;
             std.debug.print("[attn-win] {s}, {s}: {d:.2} ms an {d}-row layer ({d:.2}-{d:.2}, n={d}), {d:.3}x staged, {d:.0} ms a 32768-row chunk's 18 layers\n", .{ pick_name, name, a[reps / 2], rows, a[0], a[reps - 1], reps, a[reps / 2] / t[0][reps / 2], a[reps / 2] * 4 * 18 });
+        }
+    }
+    // The scores alone, a layer's 32 spans: the staged kernel, the window read, and a model of scores over a run's
+    // shared keys (every row of a run of R rows against the run's U keys, read where they lie; U / 640 of the staged
+    // kernel's contraction). The model's keys are random rows: it sizes the launch, it serves nothing.
+    {
+        var run_m: ?Dsv41Model = attnWinModel(.{ .qk = true, .run = true }) catch null;
+        defer if (run_m) |*v| v.attn_gather.?.deinit();
+        var prng = std.Random.DefaultPrng.init(9);
+        for (ids) |*v| v.* = @intCast(prng.random().uintLessThan(usize, p0 / 2));
+        const picks = try sc.ints(ids, &.{ rows, K });
+        try evalAll(&.{picks});
+        const Arm = struct { name: []const u8, m: ?*Dsv41Model, u: usize = 0, r: usize = 0 };
+        const arms = [_]Arm{
+            .{ .name = "staged", .m = if (ms[0]) |*v| v else null },
+            .{ .name = "window read", .m = if (ms[1]) |*v| v else null },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 640, .r = 16 },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 704, .r = 16 },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 832, .r = 16 },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 960, .r = 16 },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 704, .r = 4 },
+            .{ .name = "run model", .m = if (run_m) |*v| v else null, .u = 1280, .r = 64 },
+        };
+        const reps = 9;
+        var t: [arms.len][reps]f64 = undefined;
+        const hs = [_]Tmpl{ .{ .name = "HS", .v = 16 }, .{ .name = "NP", .v = 2 } };
+        for (0..reps + 1) |rep| for (0..arms.len) |o| {
+            const ai = (rep + o) % arms.len;
+            const arm = arms[ai];
+            const g = if (arm.m) |v| v.attn_gather.? else continue;
+            var asc = Scope.init(gpa, sc.s);
+            defer asc.deinit();
+            var outs: [rows / span]A = undefined;
+            const t0 = monoUs();
+            for (&outs, 0..) |*o_k, k| {
+                const lo = k * span;
+                const q_k = try asc.slice(q, 0, lo, lo + span);
+                const qt_k = try asc.slice(qt, 0, lo, lo + span);
+                var got: [1]A = .{none};
+                if (arm.u == 0) {
+                    const meta = try asc.ints(&.{ W - 1, W, W - 1 + span, K, H, D, 0, span, 4 }, &.{9});
+                    try runKernel(&asc, g.qk_t, &.{ q_k, try asc.slice(win, 0, lo, lo + W - 1 + span), try asc.slice(comp, 0, 0, (p0 + lo + span) / 2), try asc.slice(picks, 0, lo, lo + span), meta, qt_k }, &.{.{ .shape = &.{ span, H, W + K }, .dt = .float32 }}, .{ ci((W + K) / 64 * 128), span }, &hs, &.{.{ "T", .bfloat16 }}, &got, true);
+                } else {
+                    // The span's runs' keys, U rows a run, taken from the compressed rows.
+                    const keys = try asc.slice(comp, 0, lo, lo + span / arm.r * arm.u);
+                    const meta = try asc.ints(&.{ 0, @intCast(arm.u), @intCast(arm.r), 0, H, D, 0, span, 4 }, &.{9});
+                    try runKernel(&asc, g.qk_t, &.{ q_k, keys, keys, meta, meta, qt_k }, &.{.{ .shape = &.{ span, H, ci(arm.u) }, .dt = .float32 }}, .{ ci(arm.u / 64 * 128), span }, &hs, &.{.{ "T", .bfloat16 }}, &got, true);
+                }
+                o_k.* = got[0];
+            }
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(mlx.gpuStream());
+            if (rep > 0) t[ai][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+        };
+        std.debug.print("\n", .{});
+        for (&t, arms) |*a, arm| {
+            if (arm.m == null) continue;
+            std.mem.sort(f64, a, {}, std.sort.asc(f64));
+            const tflop = 2.0 * @as(f64, @floatFromInt(rows * H * D * (if (arm.u == 0) W + K else arm.u))) / 1e12;
+            std.debug.print("[attn-win] scores alone, {s} (U {d}, R {d}): {d:.2} ms an {d}-row layer ({d:.2}-{d:.2}), {d:.1} TFLOP/s, {d:.0} ms a 32768-row chunk's 18 layers\n", .{ arm.name, arm.u, arm.r, a[reps / 2], rows, a[0], a[reps - 1], tflop / (a[reps / 2] / 1e3), a[reps / 2] * 4 * 18 });
         }
     }
 }
