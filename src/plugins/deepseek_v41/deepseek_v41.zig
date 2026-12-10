@@ -10064,7 +10064,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
     const kept_arm = env.span(.DSV41_ROWS_KEPT);
     const kept = kept_arm != null and !std.mem.eql(u8, kept_arm.?, "0");
     const short = kept and std.mem.eql(u8, kept_arm.?, "short");
-    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short }), .head = head };
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .wide_kept = kept }), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
         // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.

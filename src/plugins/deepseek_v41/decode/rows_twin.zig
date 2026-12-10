@@ -51,6 +51,11 @@ pub const Tune = struct {
     /// The mxfp8 linears on rows_twin_kept.metal at the deal `keptDeal` picks a call and the affine one on
     /// rows_twin_affine_kept.metal at `keptAffineTiles` (`tiles` then idle for them).
     kept: bool = false,
+    /// wo_a on rows_twin_wide_kept.metal at `wide_nv` vectors and `wide_sg` simdgroups a threadgroup (`nv` and `rb`
+    /// then idle); follows `kept` where the model builds its twin.
+    wide_kept: bool = false,
+    wide_nv: u32 = 8,
+    wide_sg: u32 = 8,
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
     /// The kept kernel summing its K partials last to first: the bit test's control, never served.
@@ -66,6 +71,7 @@ pub const Tune = struct {
 
     /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
     pub fn name(t: Tune, buf: *[32]u8) []const u8 {
+        if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s} wide nv{d} sg{d}", .{ if (t.short) " short" else "", t.wide_nv, t.wide_sg }) catch unreachable;
         if (t.kept) return std.fmt.bufPrint(buf, "kept{s} nv{d} rb{d}", .{ if (t.short) " short" else "", t.nv, t.rb }) catch unreachable;
         return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}", .{ t.nv, t.rb }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}", .{ t.tiles, t.nv, t.rb })) catch unreachable;
     }
@@ -90,6 +96,7 @@ pub fn keptAffineTiles(m: usize) u32 {
 }
 
 pub fn valid(t: Tune) bool {
+    if (t.wide_kept and (wideKeptIndex(t.wide_sg) == null or t.wide_nv == 0 or t.wide_nv > 16)) return false;
     return (t.tiles <= 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2);
 }
 
@@ -100,7 +107,7 @@ pub const tunes = [_]Tune{
     .{ .tiles = 2 },
     .{ .tiles = 1 },
     .{ .kept = true },
-    .{ .kept = true, .short = true },
+    .{ .kept = true, .short = true, .wide_kept = true },
 };
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
@@ -174,6 +181,22 @@ pub const affine_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/dee
 pub const wide_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(64)\n");
 pub const wide_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide.metal") ++ "\n#undef kernel\n");
 
+/// The kept grouped kernel's header at `sg` simdgroups a threadgroup: the readers, its word decode, its thread count.
+pub fn wideKeptHeader(comptime sg: u32) [:0]const u8 {
+    return ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal") ++ std.fmt.comptimePrint("\n#define DSV41_WIDE_SG {d}\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{ sg, 32 * sg }));
+}
+pub const wide_kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept.metal") ++ "\n#undef kernel\n");
+/// The simdgroup counts the kept grouped kernel is built at.
+pub const wide_kept_sgs = [_]u32{ 2, 4, 8, 16 };
+pub const wide_kept_names = [_][*:0]const u8{ "dsv41_rows_wide_kept_sg2", "dsv41_rows_wide_kept_sg4", "dsv41_rows_wide_kept_sg8", "dsv41_rows_wide_kept_sg16" };
+
+pub fn wideKeptIndex(sg: u32) ?usize {
+    return std.mem.indexOfScalar(u32, &wide_kept_sgs, sg);
+}
+/// The codes test's launch: `dsv41_qmv_e4m3` against its four-at-once form.
+pub const codes_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal"));
+pub const codes_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_codes.metal"));
+
 pub const fp8_ins = [_][*:0]const u8{ "w", "scales", "x" };
 pub const affine_ins = [_][*:0]const u8{ "w", "scales", "biases", "x" };
 pub const wide_ins = fp8_ins;
@@ -229,6 +252,12 @@ pub fn naxGeometry(t: Tune, m: usize, n: usize, k: usize) Geometry {
     return .{ .grid = .{ ci(32 * (n / 32)), ci(8 * groups), 1 }, .tg = .{ 32, 8, 1 } };
 }
 
+/// The kept grouped kernel's geometry for `m` rows, `groups` groups of `n` outputs: `nv` vectors and `2 sg` output
+/// rows a threadgroup.
+pub fn wideKeptGeometry(t: Tune, m: usize, n: usize, groups: usize) Geometry {
+    return .{ .grid = .{ ci(32 * ((m + t.wide_nv - 1) / t.wide_nv)), ci(t.wide_sg * ((n + 2 * t.wide_sg - 1) / (2 * t.wide_sg))), ci(groups) }, .tg = .{ 32, ci(t.wide_sg), 1 } };
+}
+
 /// The kept kernel's geometry at deal `d`: `sg` simdgroups a 32-column tile and `tiles` 16-row tiles.
 pub fn keptGeometry(d: Deal, m: usize, n: usize) Geometry {
     const groups = (m + 16 * d.tiles - 1) / (16 * d.tiles);
@@ -249,6 +278,8 @@ pub const Rows = struct {
     kept_k: [kept_deals.len]mlx.mlx_fast_metal_kernel,
     /// rows_twin_affine_kept.metal at 1 to 4 tiles.
     affine_kept_k: [4]mlx.mlx_fast_metal_kernel,
+    /// rows_twin_wide_kept.metal at each of `wide_kept_sgs`.
+    wide_kept_k: [wide_kept_sgs.len]mlx.mlx_fast_metal_kernel,
 
     pub fn build(tune: Tune) !Rows {
         if (!valid(tune)) return error.RowsTwinTune;
@@ -274,12 +305,22 @@ pub const Rows = struct {
             akept[amade] = try buildKernel(affine_kept_names[ti], &affine_ins, affine_kept_source, comptime keptAffineHeader(ti + 1));
             amade += 1;
         }
-        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .affine_kept_k = akept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
+        var wkept: [wide_kept_sgs.len]mlx.mlx_fast_metal_kernel = undefined;
+        var wmade: usize = 0;
+        errdefer for (wkept[0..wmade]) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
+        inline for (wide_kept_sgs, wide_kept_names) |sg, name| {
+            wkept[wmade] = try buildKernel(name, &wide_ins, wide_kept_source, comptime wideKeptHeader(sg));
+            wmade += 1;
+        }
+        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .affine_kept_k = akept, .wide_kept_k = wkept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
     }
 
     pub fn deinit(r: *Rows) void {
         for (r.kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for (r.affine_kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for (r.wide_kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(r.fp8_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.affine_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.wide_k);
@@ -367,6 +408,7 @@ pub const Rows = struct {
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
+        if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wide_nv) }});
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
     }
 };
@@ -624,7 +666,11 @@ test "dsv41 rows twin: each row of a call of 16 to 64 rows has its 16-row quanti
 test "dsv41 rows twin: the row bar catches a moved row, and MLX's own 32-row call (control)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable()) return error.SkipZigTest;
-    var r = try Rows.build(.{});
+    for ([_]Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true } }) |tune| try rowBarControl(tune);
+}
+
+fn rowBarControl(tune: Tune) !void {
+    var r = try Rows.build(tune);
     defer r.deinit();
     for (cases, 0..) |c, ci_| {
         var b: Bag = .{};
@@ -696,21 +742,21 @@ fn fedRows(b: *Bag, x: A, last: ?A) !A {
 test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launches at 17 to 64 rows, today's deal and the kept ones (DSV41_DEC_UBENCH)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
-    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true }) };
+    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }) };
     defer for (&deals) |*r| r.deinit();
-    const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "head" };
+    const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "head", "wo_a" };
     // A chain long enough (tens of ms) that the GPU leaves its slow state early in it, over `sets` weight sets in
     // turn, as a round's layers each bring their own. Arm 0 is the feeding ops alone, taken off the others.
     const steps = 320;
     const sets = 6;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("../../../sdk/util/io_util.zig");
-    for (cases[0..4], names, 0..) |c, name, ci_| {
+    for (cases[0..5], names, 0..) |c, name, ci_| {
         var wb: Bag = .{};
         defer wb.deinit();
         var q: [sets][3]A = undefined;
         for (&q, 0..) |*o, i| o.* = try c.weights(&wb, 500 + 10 * ci_ + i);
-        const x = try wb.normal(&.{ 64, ci(c.k) }, 1, 600 + ci_);
+        const x = try wb.normal(&.{ 64, ci(c.groups * c.k) }, 1, 600 + ci_);
         try mlx.check(mlx.mlx_array_eval(x));
         for ([_]usize{ 17, 32, 40, 48, 52, 58, 64 }) |width| {
             const xw = try wb.rows(x, 0, width);
@@ -730,6 +776,10 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
                 if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / steps);
             };
             const d: Deal = if (c.kind == .affine) .{ .sg = 8, .tiles = keptAffineTiles(width) } else keptDeal(width, c.n, c.k);
+            if (c.kind == .grouped) {
+                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wide_nv, deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
+                continue;
+            }
             std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept sg{d} t{d} {d:.1} us (saved {d:.1}), with the short dequant {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], d.sg, d.tiles, us[2] - us[0], us[1] - us[2], us[3] - us[0], us[1] - us[3] });
         }
     }
@@ -774,4 +824,40 @@ test "dsv41 rows twin dequant pairs: the short dequant gives today's word for ev
     try std.testing.expectEqual(@as(usize, 0), off);
     // Every finite non-zero code at two scales in range lands on another word.
     try std.testing.expect(control > threads / 2);
+}
+
+test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are the byte decode's floats, every code in each place" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var b: Bag = .{};
+    defer b.deinit();
+    const k = try buildKernel("dsv41_rows_codes", &.{"x"}, codes_source, codes_header);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    const filler: [8]u32 = @splat(0xA55AC33C);
+    const x = try b.add(mlx.mlx_array_new_data(&filler, &[_]c_int{8}, 1, .uint32));
+    const threads = 3 * 4 * 256;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 2 }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, mlx.gpuStream()));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    _ = try b.add(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+    const w = (mlx.mlx_array_data_uint32(y) orelse return error.NoData)[0 .. 2 * threads];
+    var off: usize = 0;
+    var distinct: usize = 0;
+    for (0..threads) |i| {
+        off += @intFromBool(w[2 * i] != w[2 * i + 1]);
+        // The bar is not vacuous: a code and its neighbour decode apart (but 0x7e / 0x7f and their negatives' pair rule).
+        if (i % 256 != 0) distinct += @intFromBool(w[2 * i] != w[2 * (i - 1)]);
+    }
+    std.debug.print("[rows-kept] wide codes: {d} of {d} floats differ; {d} neighbouring codes decode apart\n", .{ off, threads, distinct });
+    try std.testing.expectEqual(@as(usize, 0), off);
+    try std.testing.expect(distinct > threads * 9 / 10);
 }
