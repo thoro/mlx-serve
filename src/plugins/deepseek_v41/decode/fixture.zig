@@ -1772,16 +1772,18 @@ test "dsv41 verify comp batch and idx short: 16 states verifying 1 to 4 rows dec
     defer m.dec_batch = null;
     defer m.verify_comp_batch = false;
     defer m.idx_short = false;
-    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |arm| try compBatchArm(m, gpa, batch, arm[0], arm[1]);
+    defer m.verify_row_groups = false;
+    for ([_][3]bool{ .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, false, true }, .{ true, true, true } }) |arm| try compBatchArm(m, gpa, batch, arm[0], arm[1], arm[2]);
 }
 
-/// One arm of the comp batch / idx short test: fresh states, today's path against the arm's switches.
-fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, comp: bool, short: bool) !void {
+/// One arm of the comp batch / idx short / row groups test: fresh states, today's path against the arm's switches.
+fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, comp: bool, short: bool, groups: bool) !void {
     m.dec_batch = batch;
     var p: BatchStates = .{};
     defer p.deinit();
     try p.init(m, gpa);
     m.verify_comp_said = false;
+    m.verify_rows_said = false;
     const gens: [16]u64 = @splat(0);
     var blocks: [16][4]u32 = undefined;
     var chunks: [16][]const u32 = undefined;
@@ -1796,16 +1798,38 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
         }
         m.verify_comp_batch = false;
         m.idx_short = false;
+        m.verify_row_groups = false;
         const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(want);
         m.verify_comp_batch = comp;
         m.idx_short = short;
+        m.verify_row_groups = groups;
         const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expect(try sameWords(want, got));
         try p.finish(m, gpa, &keep);
     }
     try std.testing.expectEqual(comp, m.verify_comp_said);
+    try std.testing.expectEqual(comp and groups, m.verify_rows_said);
+    // A plain step over every state: one row each, so a ratio-1 source's rows are each state's own call's.
+    var ids: [16][1]u32 = undefined;
+    var ones: [16][]const u32 = undefined;
+    for (&ids, &ones, 0..) |*id, *ch, k| {
+        id[0] = @intCast((k * 29 + 5) % 1000);
+        ch.* = id;
+    }
+    m.verify_comp_batch = false;
+    m.idx_short = false;
+    m.verify_row_groups = false;
+    const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &ones, false);
+    defer _ = mlx.mlx_array_free(want);
+    m.verify_comp_batch = comp;
+    m.idx_short = short;
+    m.verify_row_groups = groups;
+    const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &ones, false);
+    defer _ = mlx.mlx_array_free(got);
+    try std.testing.expect(try sameWords(want, got));
+    try std.testing.expectEqual(comp, m.verify_rows_said);
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 

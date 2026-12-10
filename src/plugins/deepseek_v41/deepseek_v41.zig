@@ -733,8 +733,12 @@ pub const Dsv41Model = struct {
     /// `dsv41-verify-comp-batch`: a batched round pools its states' groups at a ratio-2 KV source at once
     /// (`compressBatch`). Each state's own words, so each rank reads its own.
     verify_comp_batch: bool = false,
-    /// `compressBatch` engaged once (its line logged).
+    /// `compressBatch` engaged once at a ratio-2 and at a ratio-1 source (its lines logged).
     verify_comp_said: bool = false,
+    verify_rows_said: bool = false,
+    /// `dsv41-verify-row-groups`: a batched round's per-state few-row projections of a KV and index source (the
+    /// ratio-1 compressor's, the index queries') as one call a row count (`stateCalls`), each state its own call's words.
+    verify_row_groups: bool = false,
     /// `dsv41-idx-short`: an index source whose rows reach at most `index_topk` keys takes its picks without scoring
     /// them (`indexerFused`, `topk.reachPicks`). The same picks, so each rank reads its own.
     idx_short: bool = false,
@@ -2516,6 +2520,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
+    m.verify_row_groups = env.on(.DSV41_VERIFY_ROW_GROUPS) and mlx.streamIsGpu(s) and m.dec_batch != null;
+    if (m.verify_row_groups) log.info("deepseek_v41: dsv41-verify-row-groups: a batched round's few-row compressor and index query projections run as one call a row count\n", .{});
     m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
     if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
@@ -5178,7 +5184,43 @@ fn compressProjected(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *con
 /// `DecBatch.rope`, then each state's rows appended. Every op is a group's or a row's own, and a pair's max and sum
 /// do not depend on order, so a state gets its own chain's words. False, no state moved, where it does not serve.
 fn compressBatch(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A) !bool {
-    return compressBatchAt(sc, m, b, states, sp, li, proj, 0);
+    return if (m.layers[li].ratio == 1) compressRowsAt(sc, m, b, states, sp, li, proj, 0) else compressBatchAt(sc, m, b, states, sp, li, proj, 0);
+}
+
+/// `compressBatch` at a ratio-1 KV source: a row is a group and there is no open group. `proj` `[R, head_dim]` is the
+/// batch's compressor rows, a state's its own call's words (`stateCalls`); rms-normed, the index keys on the gemv
+/// twin, both roped at the row's position, each state's rows appended.
+fn compressRowsAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A, shift: i32) !bool {
+    const c = &m.cfg;
+    const ly = &m.layers[li];
+    const cw = &(ly.comp orelse return false);
+    const R = sp.L;
+    if (ly.ratio != 1 or proj.ctx == null or m.trace != null or R > dec_rows or dim(proj, 0) != R or dim(proj, 1) != c.head_dim) return false;
+    var pos_v: [dec_rows]i32 = undefined;
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        for (pos_v[lo..hi], 0..) |*o, j| o.* = @as(i32, @intCast(st.n + j)) + shift;
+    }
+    const pos = try sc.ints(pos_v[0..R], &.{ci(R)});
+    var latent = try sc.rms(proj, cw.norm, c.rms_norm_eps);
+    var keys = none;
+    if (ly.idx) |*iw| if (iw.wk) |*wk| {
+        const y = if (R == 1) try wk.apply(sc, latent) else (try gemvRows(sc, wk, latent)) orelse return false;
+        keys = try ropeQatOn(sc, m, b.rope, try sc.rms(y, iw.k_norm, c.rms_norm_eps), m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, null);
+    };
+    latent = try ropeQatOn(sc, m, b.rope, latent, m.rope_yarn.fwd, pos, 1.0, .fp4_e4m3, null);
+    // No state moved before here.
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        const ls = &st.layers[li];
+        if (keys.ctx != null) try ls.idx_k.?.append(try sc.slice(keys, 0, lo, hi), sc.s);
+        try ls.comp.?.append(try sc.slice(latent, 0, lo, hi), sc.s);
+    }
+    if (!m.verify_rows_said) {
+        m.verify_rows_said = true;
+        log.info("[verify-comp-batch] engaged layer={d} states={d} rows={d} (ratio 1)\n", .{ li, states.len, R });
+    }
+    return true;
 }
 
 /// `compressBatch` with every group roped `shift` positions on: a planted control's (0 in the model).
@@ -12119,18 +12161,22 @@ fn batchProj(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, sp: *const Spans, l
             p.comp = try denseF32xRows(sc, m, &cw.wkv, try sc.astype(h, .float32));
             p.rows_comp = true;
         }
+    } else if (if (m.verify_row_groups) try stateCalls(sc, &cw.wkv, h, sp) else null) |y| {
+        p.comp = y;
+        p.rows_comp = true;
     } else if (twins) if (try oneRowWords(sc, m, &cw.wkv, h)) |y| {
         p.comp = y;
-        p.rows_comp = all;
+        p.rows_comp = all or ones == n;
     };
     if (ly.idx) |*iw| {
         p.iw = (try gemvRows(sc, &iw.weights_proj, h)) orelse none;
-        if (twins) if (try qmvRows(sc, m, &iw.wq_b, qr)) |y| {
+        const grouped = if (m.verify_row_groups) try stateCalls(sc, &iw.wq_b, qr, sp) else null;
+        if (grouped orelse if (twins) try qmvRows(sc, m, &iw.wq_b, qr) else null) |y| {
             const c = &m.cfg;
             const q = try sc.reshape(y, &.{ ci(sp.L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) });
             p.iq = try ropeQatOn(sc, m, b.rope, q, m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32);
-            p.rows_iq = all;
-        };
+            p.rows_iq = all or grouped != null;
+        }
     }
     if (!m.dec_proj_said and (p.comp.ctx != null or p.iq.ctx != null or p.iw.ctx != null)) {
         m.dec_proj_said = true;
@@ -12141,6 +12187,58 @@ fn batchProj(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, sp: *const Spans, l
 
 fn onOff(a: A) []const u8 {
     return if (a.ctx != null) "batched" else "per state";
+}
+
+/// A quantized linear `l` over every state's rows of `x` `[R, K]`, each state's rows the words of `l`'s own call over
+/// them: the states of one row count in one call `[n, M, K]` through a strided view (each state's M rows then a row of
+/// padding), which is not row-contiguous, so MLX keeps the batch axis and runs every state on the kernel of an M-row
+/// call. The rows come back in the batch's order. Null where it does not serve.
+fn stateCalls(sc: *Scope, l: *const Lin, x: A, sp: *const Spans) !?A {
+    return stateCallsAt(sc, l, x, sp, false);
+}
+
+/// `stateCalls` with each state's padding row first, so a state's call reads its rows one back (a planted control's).
+fn stateCallsAt(sc: *Scope, l: *const Lin, x: A, sp: *const Spans, pad_first: bool) !?A {
+    const R = sp.L;
+    const N = sp.xs.len;
+    if (l.ext != null or l.s.ctx == null or N < 2 or R > dec_rows or dim(x, 0) != R or l.denseAt(R, mlx.mlx_array_dtype(x))) return null;
+    var count: [VERIFY_MAX_DRAFTS + 2]usize = @splat(0);
+    for (0..N) |k| {
+        const lo, const hi = sp.bounds(k);
+        if (hi - lo >= count.len) return null;
+        count[hi - lo] += 1;
+    }
+    var gather: [dec_rows + region_rows]i32 = undefined;
+    var order: [dec_rows]i32 = undefined;
+    var parts: [count.len]A = undefined;
+    var n_parts: usize = 0;
+    var out_at: usize = 0;
+    for (count, 0..) |n, M| {
+        if (n == 0 or M == 0) continue;
+        // A state's slot of M + 1 gathered rows: its rows, then a padding row (first, planted).
+        var at: usize = 0;
+        var si: usize = 0;
+        for (0..N) |k| {
+            const lo, const hi = sp.bounds(k);
+            if (hi - lo != M) continue;
+            const first = at + @intFromBool(pad_first);
+            gather[if (pad_first) at else at + M] = @intCast(lo);
+            for (lo..hi, 0..) |r, j| {
+                gather[first + j] = @intCast(r);
+                order[r] = @intCast(out_at + si * M + j);
+            }
+            at += M + 1;
+            si += 1;
+        }
+        const g = try sc.reshape(try sc.take(x, try sc.ints(gather[0..at], &.{ci(at)}), 0), &.{ ci(n), ci(M + 1), ci(dim(x, 1)) });
+        const view = try sc.slice(g, 1, 0, M);
+        const y = try l.apply(sc, view);
+        parts[n_parts] = try sc.reshape(y, &.{ ci(n * M), -1 });
+        n_parts += 1;
+        out_at += n * M;
+    }
+    const joined = if (n_parts == 1) parts[0] else try sc.concat(parts[0..n_parts], 0);
+    return try sc.take(joined, try sc.ints(order[0..R], &.{ci(R)}), 0);
 }
 
 /// `l` over rows `x` with each row the words MLX's matmul gives it alone: a plain half-type weight on the gemv twin, an
@@ -21535,6 +21633,43 @@ test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 
     }
 }
 
+test "dsv41 verify row groups: a ratio-1 KV source's compressor rows and its index queries as one call a row count give each state its own call's words, bit for bit; a planted read moves them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[20];
+    // Rows a state: every count from 1 to 6, two states of most, in a mixed order.
+    const shapes = [_][]const usize{ &.{ 4, 4, 3, 4, 3, 1, 6, 2, 5, 4, 4, 3, 1, 2, 4, 3 }, &.{ 1, 1, 1, 1 }, &.{ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 } };
+    for (shapes) |rows| {
+        var offs: [region_rows + 1]usize = undefined;
+        offs[0] = 0;
+        for (rows, 0..) |r, k| offs[k + 1] = offs[k] + r;
+        const R = offs[rows.len];
+        var held: [4 * region_rows]A = @splat(none);
+        var sp = spansOf(held[0 .. 4 * rows.len], rows.len, 0, 1, R, 0);
+        sp.offs = offs[0 .. rows.len + 1];
+        for ([_]*const Lin{ &ly.comp.?.wkv, &ly.idx.?.wq_b }) |l| {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const k = 32 * dim(l.w, -1) / l.qp.bits;
+            const x = try sc.keep(try fx.normal(&.{ ci(R), ci(k) }, m.act, 0, 1));
+            const got = (try stateCalls(&sc, l, x, &sp)) orelse return error.TestUnexpectedResult;
+            const off = (try stateCallsAt(&sc, l, x, &sp, true)).?;
+            var own: [region_rows]A = undefined;
+            for (own[0..rows.len], 0..) |*o, s_| {
+                const lo, const hi = sp.bounds(s_);
+                o.* = try l.apply(&sc, try sc.slice(x, 0, lo, hi));
+            }
+            const want = try sc.concat(own[0..rows.len], 0);
+            try testing.expect(try fixture.sameWords(want, got));
+            try testing.expect(!try fixture.sameWords(want, off));
+        }
+    }
+}
+
 /// The best decode config's switch string (COORD round 2), as the pair's load reads it.
 const best_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=all,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m4f5,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64";
 
@@ -21700,8 +21835,8 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     const R = 58;
     const reps = 8;
     const span = 20;
-    const Arm = struct { name: []const u8, comp: bool, short: bool };
-    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "both", .comp = true, .short = true } };
+    const Arm = struct { name: []const u8, comp: bool, short: bool, groups: bool = false };
+    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "all three (+ row groups)", .comp = true, .short = true, .groups = true } };
     // Short: the 16-user windows' prompts (~34 tokens) and up to 384 new; long: 512 picks everywhere.
     const Ctx = struct { name: []const u8, lens: [region_rows]usize };
     const ctxs = [_]Ctx{
@@ -21720,6 +21855,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
         defer {
             m.verify_comp_batch = false;
             m.idx_short = false;
+            m.verify_row_groups = false;
         }
         for (ctxs) |cx| {
             var sts: [region_rows]State = undefined;
@@ -21769,6 +21905,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 for (arms) |arm| {
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
+                    m.verify_row_groups = arm.groups;
                     var t: [5]f64 = undefined;
                     for (0..3 + t.len) |rep| {
                         var sc = Scope.init(gpa, m.s);
@@ -21801,6 +21938,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 {
                     m.verify_comp_batch = false;
                     m.idx_short = false;
+                    m.verify_row_groups = false;
                     var sc = Scope.init(gpa, m.s);
                     defer sc.deinit();
                     var start: [2 + 2 * region_rows]A = @splat(none);
@@ -21820,12 +21958,13 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                         in[2 + region_rows + k] = ref(sp.cands[k]);
                     }
                 }
-                const comp_applies = m.layers[tli].ratio == 2 and m.isKvSource(tli);
+                const comp_applies = m.isKvSource(tli);
                 const short_applies = m.isIndexSource(tli);
                 for (arms) |arm| {
-                    if ((arm.comp and !comp_applies) or (arm.short and !short_applies)) continue;
+                    if ((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.groups and !comp_applies and !short_applies)) continue;
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
+                    m.verify_row_groups = arm.groups;
                     // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built.
                     var served: [5]f64 = undefined;
                     for (0..3 + served.len) |rep| {
