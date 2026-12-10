@@ -516,6 +516,18 @@ pub const DsparkW = struct {
 /// for the inverse rotation.
 pub const Rope = struct { fwd: A, inv: A };
 
+/// A group round's early hand-overs: the draft's first stage projections (`draft`), a wide verify's first layer's query
+/// rows (`verify`), and the draft's handles let go once it is handed over (`free`).
+const RoundCuts = packed struct(u3) { draft: bool = false, verify: bool = false, free: bool = false };
+
+/// Cut `k` of `RoundCuts` (0 draft, 1 verify, 2 free) engaged: counted, and logged the first time on this rank.
+fn roundCutEngaged(m: *Dsv41Model, k: usize, rows: usize) void {
+    m.round_cut_n[k] += 1;
+    if (m.round_cut_n[k] != 1) return;
+    const names = [_][]const u8{ "draft-early", "verify-early", "draft-free" };
+    log.info("[dsv41-round-cut] {s} engaged rank={d} rows={d}\n", .{ names[k], if (m.tp) |t| t.rank else 0, rows });
+}
+
 pub const Dsv41Model = struct {
     gpa: std.mem.Allocator,
     s: S,
@@ -730,6 +742,13 @@ pub const Dsv41Model = struct {
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
+    /// `dsv41-draft-early`, `dsv41-verify-early`, `dsv41-draft-free`: where a group round hands work to the GPU and lets
+    /// go of its handles (`RoundCuts`). Scheduling only, no collective moves, so each rank reads its own.
+    round_cuts: RoundCuts = .{},
+    /// Each cut's engagements (draft, verify, free), for its test and its one engagement line.
+    round_cut_n: [3]u64 = @splat(0),
+    /// Tests only: an early cut also commits the rows its next collective takes, a fence race the check must catch.
+    round_cut_plant: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2508,6 +2527,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
+    if (mlx.streamIsGpu(s)) m.round_cuts = .{ .draft = env.on(.DSV41_DRAFT_EARLY), .verify = env.on(.DSV41_VERIFY_EARLY), .free = env.on(.DSV41_DRAFT_FREE) };
+    if (@as(u3, @bitCast(m.round_cuts)) != 0) log.info("deepseek_v41: group round cuts: draft_early={} verify_early={} draft_free={}\n", .{ m.round_cuts.draft, m.round_cuts.verify, m.round_cuts.free });
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
         const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
@@ -11904,6 +11925,13 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     // state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+    // `dsv41-verify-early`: a wide verify's first layer hands these rows to the GPU while the host builds its attention
+    // and FFN; no collective takes them (the rank's first sum takes the attention output, built after).
+    const early = li == 0 and N > 1 and sp.L > dkern.max_rows and m.round_cuts.verify and states[0].verify != null;
+    if (early) {
+        try asyncEvalAll(&q);
+        roundCutEngaged(m, 1, sp.L);
+    }
     try dlap(m, .q_rows, &q);
     // `dec_batch`'s launches take a decode batch's rows, `dec_rows` at most; a wider verify attends state by state.
     const batch = if (sp.L <= dec_rows) if (m.dec_batch) |*b| b else null else null;
@@ -11926,6 +11954,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     };
     var ao: [1]A = undefined;
     try runRegion(&sc, m, li, .attn_out, &.{all_heads}, &ao);
+    if (early and m.round_cut_plant) try asyncEvalAll(&ao);
     try dlap(m, .attn_out, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
@@ -12480,6 +12509,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
+    if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&ev);
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
@@ -12521,6 +12551,7 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     gapStop(m);
     if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
     m.solo.lateFree();
+    if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&.{g.ids});
     if (lone) gapStart(m);
     if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
@@ -12528,7 +12559,25 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
 }
 
 /// The draft's lazy outputs: `ids` and `conf` `[N, B]`, `logits` `[N, B, vocab]`; each is `ids` where it was not asked for.
-pub const BatchGraph = struct { ids: A, conf: A, logits: A };
+pub const BatchGraph = struct {
+    ids: A,
+    conf: A,
+    logits: A,
+
+    /// `dsv41-draft-free`: the draft is handed to the GPU, so `sc`'s other handles go now, under it; the outputs (which
+    /// may share a handle) stay for the read-back.
+    fn releaseTemps(g: BatchGraph, m: *Dsv41Model, sc: *Scope) void {
+        var kept: usize = 0;
+        for (sc.items.items) |x| {
+            if (x.ctx == g.ids.ctx or x.ctx == g.conf.ctx or x.ctx == g.logits.ctx) {
+                sc.items.items[kept] = x;
+                kept += 1;
+            } else _ = mlx.mlx_array_free(x);
+        }
+        roundCutEngaged(m, 2, sc.items.items.len - kept);
+        sc.items.shrinkRetainingCapacity(kept);
+    }
+};
 
 fn wantsConfidence(m: *const Dsv41Model) bool {
     return m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
@@ -12710,11 +12759,19 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
+    // `dsv41-draft-early`: the first stage's projections go to the GPU while the host builds the rest; no collective
+    // takes them (the stage's sum takes its attention output, built after).
+    const early = si == 0 and states.len > 1 and m.round_cuts.draft;
+    if (early) {
+        try asyncEvalAll(&.{ rows.q, rows.kv });
+        roundCutEngaged(m, 0, dim(pa.h, 0));
+    }
     try draftLap(m, .ds_in, &.{ rows.q, rows.kv, rows.qr });
     const heads = try stageHeads(sc, m, ly, si, states, rows, B);
     try draftLap(m, .ds_attn_graph, &.{});
     try draftLap(m, .ds_attn, &.{heads});
     const ao = try attnOutRoped(sc, m, ly, heads);
+    if (early and m.round_cut_plant) try asyncEvalAll(&.{ao});
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     try draftLap(m, .ds_out, &.{h});
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);

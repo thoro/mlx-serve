@@ -346,6 +346,107 @@ test "dsv41 draft profile: a profiled draft times each stage and drafts the unpr
     for ([_]dsv41.DecodeProf.Stage{ .ds_in, .ds_attn, .ds_out, .ds_moe, .ds_expand, .ds_head, .ds_markov }) |stage| try testing.expect(p.us.get(stage) > 0);
 }
 
+/// Rank 1 of a tensor pair (`Loop`'s collectives): 16 states' group draft at block 3, plain and with `cuts`
+/// (`dsv41-draft-early`, `dsv41-draft-free`), each draft's ids and confidence words compared; then a 48-row verify of
+/// their first two drafts, plain and with `dsv41-verify-early`, its logits compared. Returns the collectives that took
+/// rows an evaluation had committed, over the arms with the cuts.
+fn roundCutArms(gpa: std.mem.Allocator, plant: bool) !usize {
+    const tp: @import("../../sdk/weights/shard.zig").Shard = .{ .rank = 1, .size = 2 };
+    const N = 16;
+    const gens: [N]u64 = @splat(0);
+    var words: [N][3]u32 = undefined;
+    var committed: usize = 0;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    {
+        const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = tp, .experts = 8, .vocab = 4096 });
+        defer fx.deinit();
+        const m = fx.m;
+        m.ds_group_block = 3;
+        m.ds_want_conf = true;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const made = try moreStates(fx, &buf, &ptrs);
+        defer for (buf[0..made]) |*st| st.deinit();
+        var t1s: [N]u32 = undefined;
+        for (&t1s, 0..) |*t, k| t.* = @intCast(9 * k + 1);
+        var want: [N]dsv41.DsparkDraft = undefined;
+        fixture.Loop.calls = 0;
+        fixture.Loop.committed = 0;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &want);
+        defer freeDrafts(gpa, &want);
+        const calls = fixture.Loop.calls;
+        try testing.expect(calls > 0);
+        try testing.expectEqual(@as(usize, 0), fixture.Loop.committed);
+        m.round_cuts = .{ .draft = true, .free = true };
+        m.round_cut_plant = plant;
+        const n0 = m.round_cut_n;
+        var got: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &got);
+        defer freeDrafts(gpa, &got);
+        for (want, got, &words) |a, b, *w| {
+            try testing.expectEqualSlices(u32, a.ids, b.ids);
+            try testing.expectEqualSlices(u32, @ptrCast(a.confidence), @ptrCast(b.confidence));
+            w.* = b.ids[0..3].*;
+        }
+        try testing.expectEqual(2 * calls, fixture.Loop.calls);
+        try testing.expectEqual(n0[0] + 1, m.round_cut_n[0]);
+        try testing.expectEqual(n0[2] + 1, m.round_cut_n[2]);
+        committed += fixture.Loop.committed;
+    }
+    const fx = try fixture.Fixture.initPairRank(gpa, tp, 8, 4096);
+    defer fx.deinit();
+    var chunks: [N][]const u32 = undefined;
+    for (&words, &chunks) |*w, *c| c.* = w;
+    var want: []f32 = &.{};
+    defer gpa.free(want);
+    var calls: usize = 0;
+    for ([_]bool{ false, true }) |early| {
+        fx.m.round_cuts.verify = early;
+        fx.m.round_cut_plant = plant and early;
+        const n0 = fx.m.round_cut_n[1];
+        var buf: [N]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        var made: usize = 0;
+        defer for (buf[0..made]) |*st| st.deinit();
+        for (&buf, &ptrs) |*st, *ptr| {
+            st.* = try dsv41.initState(fx.m, gpa);
+            made += 1;
+            ptr.* = st;
+        }
+        fixture.Loop.calls = 0;
+        fixture.Loop.committed = 0;
+        const l = try dsv41.extendBatched(fx.m, gpa, &ptrs, &gens, &chunks, true);
+        defer _ = mlx.mlx_array_free(l);
+        const logits = try dsv41.hostF32(l);
+        try testing.expectEqual(n0 + @intFromBool(early), fx.m.round_cut_n[1]);
+        if (early) {
+            defer gpa.free(logits);
+            try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(logits));
+            try testing.expectEqual(calls, fixture.Loop.calls);
+            committed += fixture.Loop.committed;
+        } else {
+            want = logits;
+            try testing.expectEqual(N * 3 * fx.m.vocab, want.len);
+            try testing.expect(std.mem.max(f32, want) > std.mem.min(f32, want));
+            calls = fixture.Loop.calls;
+            try testing.expect(calls > 0);
+            try testing.expectEqual(@as(usize, 0), fixture.Loop.committed);
+        }
+    }
+    return committed;
+}
+
+test "dsv41 round cuts: a tensor rank's group draft and wide verify handed over early, the draft's handles let go under it, keep 16 states' words, and no collective takes rows they committed" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), try roundCutArms(testing.allocator, false));
+}
+
+test "dsv41 round cuts: control: an early hand-over that also commits the rows its sum takes is caught" {
+    if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try testing.expect(try roundCutArms(testing.allocator, true) > 0);
+}
+
 test "dsv41 draft block switch: a group draft at a group block of k is the draft of a k-token block, a lone draft keeps the model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
