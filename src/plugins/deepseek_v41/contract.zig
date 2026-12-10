@@ -3971,8 +3971,14 @@ const AttnSoftmax = struct {
 /// [0, wp + L)) then its picks (absent below 0); window [wp + L, HD], compressed rows [nc, HD], picks [L, K]
 /// (a 9-int `meta` stands in at K = 0), meta (wp, W, wp + L, K, H, HD, p0, L, o_groups).
 const Gathered = struct {
-    /// `pv64`: pv's served DT-64 text (attn_core.zig) on its 3D launch, else the stock text's 128 columns.
-    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8, pv64: bool = false };
+    /// `pv64`: pv's served DT-64 text (attn_core.zig) on its 3D launch, else the stock text's 128 columns. `frag`: a
+    /// 32-head rank's fragment kernels (attn_core.zig), four simdgroups over 128 keys or columns, no HS / NP.
+    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8, pv64: bool = false, frag: bool = false };
+
+    /// Whether the fragment kernels take the shape: 32 heads, keys in whole 128s.
+    fn fragOk(s: Shape) bool {
+        return s.n == acore.frag_heads and (WINDOW + s.k) % acore.frag_tile == 0;
+    }
 
     fn ok(s: Shape) bool {
         return s.rows > 0 and (s.n == HEADS or s.n == HEADS / 2) and s.k % 64 == 0 and WINDOW + s.k <= 1024;
@@ -4016,12 +4022,13 @@ const Gathered = struct {
 const AttnQk = struct {
     pub const Params = Gathered.Params;
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (!Gathered.ok(s)) return null;
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (!Gathered.ok(s) or (p.frag and !Gathered.fragOk(s))) return null;
         const NK = WINDOW + s.k;
-        var g = metal.Geometry{ .grid = .{ ci(NK / 64 * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        const ln: acore.Launch = if (p.frag) acore.launchSgs(ci(NK / acore.frag_tile), ci(s.rows), 4) else .{ .grid = .{ ci(NK / 64 * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        var g = metal.Geometry{ .grid = ln.grid, .tg = ln.tg };
         g.out(&.{ ci(s.rows), ci(s.n), ci(NK) }, .float32);
-        Gathered.heads(&g, s);
+        if (!p.frag) Gathered.heads(&g, s);
         g.dtype("T", act);
         return g;
     }
@@ -4193,11 +4200,11 @@ const AttnPv = struct {
     pub const Params = Gathered.Params;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
-        const ln = acore.launch(.{ ci(HD / @as(usize, if (p.pv64) 64 else 128) * 128), ci(s.rows) }, p.pv64);
+        if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0) or (p.frag and !Gathered.fragOk(s))) return null;
+        const ln = if (p.frag) acore.launchSgs(ci(HD / acore.frag_tile), ci(s.rows), 4) else acore.launch(.{ ci(HD / @as(usize, if (p.pv64) 64 else 128) * 128), ci(s.rows) }, p.pv64);
         var g = metal.Geometry{ .grid = ln.grid, .tg = ln.tg };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
-        Gathered.heads(&g, s);
+        if (!p.frag) Gathered.heads(&g, s);
         g.int("GROUPED", @intFromBool(p.grouped));
         g.int("RD", RD);
         g.dtype("T", act);
@@ -5059,6 +5066,9 @@ const kv_rows_l = launch("dsv41_kv_rows", kv_l.inputs, kv_l.outputs, v41.KV_ROWS
 const merge_rows_l = launch("dsv41_attn_merge_rows", merge_l.inputs, merge_l.outputs, v41.ATTN_MERGE_ROWS_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
 const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "meta", "scal" }, &.{ "pw", "pc" }, v41.ATTN_SOFTMAX_SOURCE, "", 0, 928, false);
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
+/// attn_core.zig's fragment kernels: nothing in threadgroup memory.
+const qk_frag_l = metal.Launch{ .name = "dsv41_attn_qk_frag", .inputs = qk_t_l.inputs, .outputs = &.{"s"}, .source = acore.qk_frag_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const pv_frag_l = metal.Launch{ .name = "dsv41_attn_pv_frag", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = acore.pv_frag_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
 /// pv as the model serves it: attn_core.zig's DT-64 rewrite of the stock text (`derivePv64`, at load), made here at
@@ -5864,6 +5874,35 @@ fn registerStreamed(set: *kc.Set) !void {
         .nax = true,
         .replaces = "attn_qk over the whole roped heads",
         .served = served,
+    });
+    // attn_core.zig's fragment kernels, a tensor rank's 32 heads: the scores against attn_qk's own bytes, the heads
+    // plain and grouped.
+    try kit.add(set, AttnQkT, &qk_frag_l, .{ .frag = true }, .{
+        .name = "dsv41 attn_qk_frag (a tensor rank's 32 heads, the keys loaded as fragments)",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .nax = true,
+        .replaces = "attn_qk over the whole roped heads",
+        .served = gather_served_rank,
+    });
+    try kit.add(set, AttnPv, &pv_frag_l, .{ .frag = true }, .{
+        .name = "dsv41 attn_pv_frag (a tensor rank's 32 heads, the keys loaded as fragments)",
+        .accum = .f32,
+        .depth = depthGather,
+        .out = .bf16,
+        .nax = true,
+        .served = gather_served_rank,
+    });
+    try kit.add(set, AttnPv, &pv_frag_l, .{ .frag = true, .grouped = true, .og = 4 }, .{
+        .name = "dsv41 attn_pv_frag grouped (inverse rope, wo_a layout)",
+        .accum = .f32,
+        .depth = depthGather,
+        .ops = 4,
+        .out = .bf16,
+        .nax = true,
+        .served = gather_served_rank,
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
     });
     const expand_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC }, .{ .rows = 64, .n = DIM, .k = HC } };
     try kit.add(set, ExpandInto, &expand_into_l, .{}, .{
