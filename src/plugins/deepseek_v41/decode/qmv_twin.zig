@@ -36,7 +36,13 @@ pub fn valid(v: Variant) bool {
 pub const served_variants = [_]Variant{ .{ .nr = 4, .rps = 4 }, .{ .nr = 8, .rps = 4 }, .{ .nr = 16, .rps = 2 } };
 
 pub fn served(rows: usize) usize {
-    return if (rows <= 4) 0 else if (rows <= 8) 1 else 2;
+    return servedWith(rows, 2);
+}
+
+/// `served` with the variant calls past 8 rows take (`Twin.wide`): 2, the widest in chunks of 16 rows, or 1, 8 rows a
+/// threadgroup in chunks of 8. Every variant gives a row the same words.
+pub fn servedWith(rows: usize, wide: usize) usize {
+    return if (rows <= 4) 0 else if (rows <= 8) 1 else wide;
 }
 
 pub const source = kernelSource("plugins/deepseek_v41/kernels/qmv_twin.metal");
@@ -127,9 +133,12 @@ pub const Kernel = struct {
 /// The served kernels (`served_variants`), one a row-count band.
 pub const Twin = struct {
     kerns: [served_variants.len]Kernel,
+    /// The variant a call past 8 rows takes (`servedWith`): 2 unless the model's load picked 1.
+    wide: usize = 2,
 
     pub fn build() !Twin {
         var t: Twin = undefined;
+        t.wide = 2;
         var made: usize = 0;
         errdefer for (t.kerns[0..made]) |*k| k.deinit();
         for (served_variants) |v| {
@@ -147,7 +156,7 @@ pub const Twin = struct {
     pub fn linear(t: *const Twin, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
         const xs = mlx.getShape(x);
         if (xs.len != 2 or xs[0] < 1 or xs[0] > max_rows) return null;
-        return t.kerns[served(@intCast(xs[0]))].linear(s, x, w, scales);
+        return t.kerns[servedWith(@intCast(xs[0]), t.wide)].linear(s, x, w, scales);
     }
 
     /// One evaluated launch of every kernel on zeros against `w`, so each is compiled before a request's first
@@ -176,6 +185,15 @@ test "qmv_twin: the variant and the element type are the kernel's constants, ahe
     try t.expect(std.mem.startsWith(u8, h, head));
     try t.expectEqualStrings(helpers, h[head.len..]);
     try t.expectEqual(@as(u8, 0), buf[h.len]);
+}
+
+test "qmv_twin: the variant past 8 rows is the widest unless the load picks 8 rows a threadgroup; up to 8 rows nothing moves" {
+    const t = std.testing;
+    for (1..max_rows + 1) |rows| {
+        try t.expectEqual(served(rows), servedWith(rows, 2));
+        if (rows <= 8) try t.expectEqual(served(rows), servedWith(rows, 1)) else try t.expectEqual(@as(usize, 1), servedWith(rows, 1));
+    }
+    try t.expectEqual(Variant{ .nr = 8, .rps = 4 }, served_variants[servedWith(58, 1)]);
 }
 
 test "qmv_twin: a call of up to 16 rows is served in one chunk, a wider one in chunks of 16, by a kernel of at most 32 accumulators a thread" {

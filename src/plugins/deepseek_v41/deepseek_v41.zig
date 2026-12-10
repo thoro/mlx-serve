@@ -709,6 +709,17 @@ pub const Dsv41Model = struct {
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
     /// its own environment.
     dec_engram: bool = false,
+    /// `dsv41-engram-early` (0: off), with `dec_engram`: an Engram layer's projection leaves its layer. It reads the
+    /// table rows and its weight, never the stream, so it runs in launches of `engram_early_rows` rows handed to the
+    /// GPU ahead of the layer: this many behind each earlier layer once the reader has the rows (`engramLaunchAhead`), the
+    /// rest as the layer is built (`engramBatch`). The same kernel on the same rows, so the same words; no collective
+    /// changes, so each rank reads its own.
+    engram_early: u8 = 0,
+    /// `dsv41-engram-early-rows`: the rows one of those launches takes, a multiple of `EngramEarly.min_chunk`.
+    engram_early_rows: u8 = EngramEarly.min_chunk,
+    /// `dsv41-hc-mix-decode`: a wide decode call's HC mix launches take `hcMixDecodeGeo`'s rows and mixes a
+    /// threadgroup. The kernel's free axes: a mix's sums follow the threadgroup's lanes, which stay.
+    hc_mix_decode: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2473,6 +2484,14 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
+    m.hc_mix_decode = env.on(.DSV41_HC_MIX_DECODE) and mlx.streamIsGpu(s);
+    if (m.hc_mix_decode) log.info("deepseek_v41: dsv41-hc-mix-decode: decode calls of 17 to 64 rows launch the HC mix with the rows and mixes a threadgroup measured fastest at their width\n", .{});
+    if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
+    if (m.engram_early > 0) {
+        const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
+        m.engram_early_rows = @intCast(rows - rows % EngramEarly.min_chunk);
+        log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
+    }
     m.solo = SoloWait.fromEnv();
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
@@ -2730,6 +2749,11 @@ fn warmQmvTwin(m: *Dsv41Model) !void {
         log.info("deepseek_v41: decode batch: the mxfp8 twin does not take this pack's index wq_b on this GPU; each state projects its own index queries\n", .{});
         return;
     };
+    // `dsv41-qmv-twin-r8`: calls past 8 rows at 8 rows a threadgroup, 4 outputs a simdgroup. The same words.
+    if (env.on(.DSV41_QMV_TWIN_R8)) {
+        t.wide = 1;
+        log.info("deepseek_v41: dsv41-qmv-twin-r8: the mxfp8 twin runs calls past 8 rows at 8 rows a threadgroup and 4 outputs a simdgroup\n", .{});
+    }
     m.qmv_twin = t;
 }
 /// Whether `l` is an mxfp8 weight as MLX packs it: 8-bit codes, an e8m0 scale per 32 columns, no biases.
@@ -3438,16 +3462,52 @@ fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Pla
     return if (m.hc_t.serves(m.hc_tg, rows, dim(x, 1), dim(x, 2), mlx.mlx_array_dtype(x))) m.hc_t else .off;
 }
 
+/// The rows and mixes a threadgroup of the stock mix kernel takes.
+pub const HcMixGeo = struct { rows: usize, cols: usize };
+
+/// `Dsv41Model.hc_mix_decode`: the geometry measured fastest for a decode call of `L` rows of a 24-mix stream at 1024
+/// threads a threadgroup on an M5 Ultra (swarm/reports/h3/e8f: the kernel alone, GPU warm); null outside 17 to 64
+/// rows, another mix count or thread count. The time moves in steps with the threadgroup count against the GPU's 80
+/// cores and with the sums a thread holds, so the table is by row count, not a formula.
+pub fn hcMixDecodeGeo(L: usize, mix: usize, tg: usize) ?HcMixGeo {
+    if (mix != 24 or tg != 1024 or L < hc_mix_decode_from or L > dec_rows) return null;
+    const code = hc_mix_decode_table[L - hc_mix_decode_from];
+    return .{ .rows = code >> 4, .cols = code & 15 };
+}
+const hc_mix_decode_from = region_rows + 1;
+/// `rows << 4 | mixes` for 17 to 64 rows: at each row count the fastest of ten geometries, kept only where it beats
+/// 4 x 6 by 15%. From 61 rows 4 x 6 itself ran at two speeds between runs (21.7 and 31 us), so the steadier 4 x 8
+/// (24.7 us) stands there.
+const hc_mix_decode_table = [dec_rows - region_rows]u8{
+    0x23, 0x23, 0x23, 0x23, 0x24, 0x18, 0x24, 0x24, // 17-24
+    0x18, 0x43, 0x43, 0x43, 0x23, 0x23, 0x26, 0x23, // 25-32
+    0x43, 0x43, 0x26, 0x26, 0x43, 0x43, 0x43, 0x43, // 33-40
+    0x44, 0x28, 0x44, 0x28, 0x44, 0x44, 0x28, 0x28, // 41-48
+    0x28, 0x28, 0x24, 0x24, 0x48, 0x48, 0x48, 0x48, // 49-56
+    0x48, 0x48, 0x48, 0x48, 0x48, 0x48, 0x48, 0x48, // 57-64
+};
+
 /// `hcPreNormWide`'s mix kernel: `x`'s mix logits `[L, mix]` f32, which `hcNorm` turns into the split.
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
+    const tile = hcMixPlan(m, x, L, mix);
+    const geo: ?HcMixGeo = if (m.hc_mix_decode and tile == .off) hcMixDecodeGeo(L, mix, m.hc_tg) else null;
+    return hcMixWideGeo(sc, m, x, hc, eps, tile, geo);
+}
+
+/// `hcMixWide` at a named geometry (`geo`; null: the tile's rows and the first of `hc_mix_cols` that divides the
+/// mixes). Every geometry gives the same mixes: lane t of a threadgroup adds columns t, t + TG, ... whatever rows and
+/// mixes share the threadgroup.
+fn hcMixWideGeo(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, tile: hc_tiles.Plan, geo: ?HcMixGeo) !A {
+    const L = dim(x, 0);
+    const mix = dim(hc.fn_w, 0);
     const tg = m.hc_tg;
-    const cols = for (hc_mix_cols) |c| {
+    const cols = if (geo) |g| g.cols else for (hc_mix_cols) |c| {
         if (mix % c == 0) break c;
     } else unreachable;
-    const tile = hcMixPlan(m, x, L, mix);
-    const rows = tile.rows();
+    if (mix % cols != 0) return error.Dsv41HcMixGeometry;
+    const rows = if (geo) |g| g.rows else tile.rows();
     const threads = tile.threads(tg);
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);
@@ -9908,6 +9968,8 @@ pub const Spans = struct {
     whole: []A = &.{},
     /// A batch of states (`extendBatched`): span k is rows [offs[k], offs[k + 1]), each its own width.
     offs: []const usize = &.{},
+    /// `Dsv41Model.engram_early`: the batch's Engram projections launched ahead of their layers.
+    early: ?*EngramEarly = null,
     /// An encode pass under `Dsv41Model.seq_ced`: where its halves put CED's compressor rows of every span
     /// (`cedHalf`), gathered in place of the stream. Left none when the halves did not run.
     ced: ?*A = null,
@@ -10111,30 +10173,37 @@ fn holdMain(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, li: usize, k: us
     };
 }
 
-/// `batchedLayer`'s Engram write under `Dsv41Model.dec_engram`: every state's rows at once (`engramBatch`), a verify
-/// state's included, each row the words a one-row state of its own gets. Fills `parts` and returns the batch's stream
-/// (none where each state ran its own launch). Null where it does not serve, with no row taken off the prefetch.
-fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A) !?A {
-    if (!m.dec_engram or m.ablation != null or m.trace != null or sp.img.ctx != null or sp.offs.len == 0 or sp.L < 2 or sp.L > dec_rows) return null;
-    const pf = sp.prefetch orelse return null;
+/// Whether `batchedEngram` joins the batch `sp`'s rows at an Engram layer (`engramBatch`).
+fn engramJoins(m: *const Dsv41Model, sp: *const Spans) bool {
+    return m.dec_engram and m.ablation == null and m.trace == null and sp.img.ctx == null and sp.offs.len != 0 and sp.L >= 2 and sp.L <= dec_rows and sp.prefetch != null;
+}
+
+/// The Engram layer writing at trunk layer `li`, where it is the only one there.
+fn engramAt(m: *const Dsv41Model, li: usize) ?usize {
     var layer: ?usize = null;
     for (m.engrams, 0..) |e, ek| if (e.layer == li) {
         if (layer != null) return null;
         layer = ek;
     };
-    const ek = layer orelse return null;
-    const y = try engramBatch(sc, m, gpa, sp, pf, ek, parts);
+    return layer;
+}
+
+/// `batchedLayer`'s Engram write under `Dsv41Model.dec_engram`: every state's rows at once (`engramBatch`), a verify
+/// state's included, each row the words a one-row state of its own gets. Fills `parts` and returns the batch's stream
+/// (none where each state ran its own launch). Null where it does not serve, with no row taken off the prefetch.
+fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A) !?A {
+    if (!engramJoins(m, sp)) return null;
+    const ek = engramAt(m, li) orelse return null;
+    const y = try engramBatch(sc, m, gpa, sp, sp.prefetch.?, ek, parts);
     for (parts, 0..) |p, k| try holdMain(sc, m, sp, li, k, p);
     return y;
 }
 
-/// Engram layer `ek`'s write over every state of a batch at once, each state's rows into its slot of `parts`: one
-/// dequantize of their table rows end to end, one projection of one-row words over every row (`qmvRows`, else
-/// `rowQmvRows`) and one gate. Returns the rows as one array; none where neither projection serves and each state
-/// runs its own.
-fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, pf: *engram.Prefetch, ek: usize, parts: []A) !A {
+/// Engram layer `ek`'s table rows over every state of the batch, end to end: each state's taken off the prefetch
+/// (a wait where the reader has not read them), one dequantize, `[L, cols * head_dim]` in the activation type.
+fn engramBatchRows(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, pf: *engram.Prefetch, ek: usize) !A {
     const e = &m.engrams[ek];
-    const n = parts.len;
+    const n = sp.xs.len;
     var raws: [region_rows]engram.Table.Raw = undefined;
     var counts: [region_rows]usize = undefined;
     var taken: usize = 0;
@@ -10147,8 +10216,111 @@ fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *co
     }
     const all = try e.table.join(gpa, raws[0..n], counts[0..n]);
     defer all.deinit(gpa);
-    const rows = try sc.astype(try sc.reshape(try sc.keep(try e.table.dequant(all, sp.L * sp.ncols, sc.s)), &.{ ci(sp.L), -1 }), m.act);
-    const kv = (try qmvRows(sc, m, &e.wkv, rows)) orelse (try rowQmvRows(sc, &e.wkv, rows)) orelse {
+    return sc.astype(try sc.reshape(try sc.keep(try e.table.dequant(all, sp.L * sp.ncols, sc.s)), &.{ ci(sp.L), -1 }), m.act);
+}
+
+/// `Dsv41Model.engram_early`: a batched decode call's Engram projections, launched ahead of their layers. A layer's
+/// projection goes to the GPU in launches of `chunk` rows, each its own evaluation, so its own command buffer: no
+/// kernel of the layers before it reads what it writes, and it runs beside them (their cross-rank sums, their small
+/// kernels). A row's words do not depend on the rows launched with it (qmv_twin.zig), so the launches joined are the
+/// one projection's words.
+pub const EngramEarly = struct {
+    pub const min_chunk = 16;
+    pub const max_chunks = dec_rows / min_chunk;
+    /// The rows a launch takes (`Dsv41Model.engram_early_rows`).
+    chunk: usize = min_chunk,
+    /// Engram layer `ek`'s table rows over the batch (`engramBatchRows`); none: still on the prefetch.
+    rows: [edec.max_tables]A = @splat(none),
+    /// Its projection a launch: `n` of them (0: the twin does not take the weight), the first `issued` handed to the GPU.
+    kv: [edec.max_tables][max_chunks]A = @splat(@splat(none)),
+    n: [edec.max_tables]usize = @splat(0),
+    issued: [edec.max_tables]usize = @splat(0),
+    /// How many of them went ahead of the layer's own turn (`engramLaunchAhead`); the tests' count.
+    ahead: [edec.max_tables]usize = @splat(0),
+
+    pub fn deinit(ee: *EngramEarly) void {
+        for (ee.rows) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        for (ee.kv) |layer| for (layer) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+    }
+};
+
+/// `EngramEarly`: Engram layer `ek`'s rows taken off the prefetch and held, and its launches counted.
+fn engramEarlyRows(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, ee: *EngramEarly, pf: *engram.Prefetch, ek: usize) !void {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    ee.rows[ek] = sc.out(try engramBatchRows(&sc, m, gpa, sp, pf, ek));
+    ee.n[ek] = if (m.qmv_twin != null and mxfp8Lin(&m.engrams[ek].wkv)) (sp.L + ee.chunk - 1) / ee.chunk else 0;
+}
+
+/// `x`'s words in an array the GPU writes once `after` is written: one element of `after` compared with itself picks
+/// `x` or `x`. A launch that reads it starts behind the layer that wrote `after`.
+fn engramBehind(sc: *Scope, after: A, x: A) !A {
+    const one = try sc.slice(try sc.reshape(after, &.{-1}), 0, 0, 1);
+    return sc.where(try sc.reshape(try sc.op2(mlx.mlx_equal, one, one), &.{ 1, 1 }), x, x);
+}
+
+/// Hands Engram layer `ek`'s next launches to the GPU, `count` at most, each its own evaluation; behind the layer
+/// that wrote `after` where one is named, else at once. Returns how many it handed over.
+fn engramEarlyIssue(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, ee: *EngramEarly, ek: usize, count: usize, after: ?A) !usize {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var took: usize = 0;
+    while (took < count and ee.issued[ek] < ee.n[ek]) : (took += 1) {
+        const c = ee.issued[ek];
+        const rows = try sc.slice(ee.rows[ek], 0, c * ee.chunk, @min(sp.L, (c + 1) * ee.chunk));
+        const kv = (try qmvRows(&sc, m, &m.engrams[ek].wkv, if (after) |a| try engramBehind(&sc, a, rows) else rows)) orelse {
+            // The twin declines these rows: the layer's own turn projects them whole, as without the switch.
+            if (c != 0) return error.Dsv41EngramEarly;
+            ee.n[ek] = 0;
+            return took;
+        };
+        ee.kv[ek][c] = sc.out(kv);
+        try asyncEval(kv);
+        ee.issued[ek] = c + 1;
+    }
+    return took;
+}
+
+/// `Dsv41Model.engram_early`, with layer `li` handed to the GPU: each Engram layer past the next one whose rows the
+/// reader has read gets `engram_early` launches in all behind layer `li`'s stream. They run under the layers that
+/// follow `li`, ahead of their own. A layer whose rows are not read yet waits for a later call or its own turn.
+fn engramLaunchAhead(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize) !void {
+    const ee = sp.early orelse return;
+    if (!engramJoins(m, sp)) return;
+    const pf = sp.prefetch.?;
+    const after = if (sp.whole.len == 2 and sp.whole[0].ctx != null) sp.whole[0] else sp.xs[0];
+    var budget: usize = m.engram_early;
+    for (m.engrams, 0..) |*e, ek| {
+        if (budget == 0) return;
+        if (e.layer <= li + 1 or engramAt(m, e.layer) == null) continue;
+        if (ee.rows[ek].ctx == null) {
+            for (0..sp.xs.len) |k| if (!pf.ready(k, ek, 0)) return;
+            try engramEarlyRows(m, gpa, sp, ee, pf, ek);
+        }
+        const took = try engramEarlyIssue(m, gpa, sp, ee, ek, budget, after);
+        ee.ahead[ek] += took;
+        budget -= took;
+    }
+}
+
+/// Engram layer `ek`'s write over every state of a batch at once, each state's rows into its slot of `parts`: one
+/// dequantize of their table rows end to end, one projection of one-row words over every row (`qmvRows`, else
+/// `rowQmvRows`) and one gate. Returns the rows as one array; none where neither projection serves and each state
+/// runs its own. Under `Dsv41Model.engram_early` the projection is its launches joined (`EngramEarly`), the ones not
+/// yet handed to the GPU handed over first.
+fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, pf: *engram.Prefetch, ek: usize, parts: []A) !A {
+    const e = &m.engrams[ek];
+    if (sp.early) |ee| if (ee.rows[ek].ctx == null) try engramEarlyRows(m, gpa, sp, ee, pf, ek);
+    const rows = if (sp.early) |ee| ee.rows[ek] else try engramBatchRows(sc, m, gpa, sp, pf, ek);
+    const launched: ?A = if (sp.early) |ee| blk: {
+        _ = try engramEarlyIssue(m, gpa, sp, ee, ek, EngramEarly.max_chunks, null);
+        break :blk if (ee.n[ek] > 0) try sc.concat(ee.kv[ek][0..ee.n[ek]], 0) else null;
+    } else null;
+    const kv = launched orelse (try qmvRows(sc, m, &e.wkv, rows)) orelse (try rowQmvRows(sc, &e.wkv, rows)) orelse {
         for (parts, 0..) |*p, k| {
             const lo, const hi = sp.bounds(k);
             p.* = try engramApply(sc, m, e, sp.xs[k], try sc.slice(rows, 0, lo, hi));
@@ -11541,6 +11713,9 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     sp.eng_ids = eng_ids;
     sp.ncols = ncols;
     sp.prefetch = prefetch;
+    var early: EngramEarly = .{ .chunk = m.engram_early_rows };
+    defer early.deinit();
+    if (m.engram_early > 0 and m.engrams.len <= edec.max_tables) sp.early = &early;
     {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
@@ -11571,6 +11746,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
+        // `engram_early`: the Engram layers ahead launch behind this layer's stream.
+        try engramLaunchAhead(m, gpa, &sp, li);
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -16044,6 +16221,7 @@ test "dsv41 bench: one hyper-connection stage as a dependent chain (DSV41_BENCH_
 /// A model with only the hc kernels built, at the release's widths.
 fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_t = .off;
+    m.hc_mix_decode = false;
     m.cfg = .{};
     m.cfg.hidden_size = 5120;
     m.cfg.dsv4_hc_mult = 4;
@@ -16411,6 +16589,85 @@ test "dsv41 hc: a decode-width stage gives the wide path's mixes, split, norm an
                 try mlx.check(mlx.mlx_array_item_bool(&same, eq));
                 try testing.expect(same);
             }
+        }
+    }
+}
+
+test "dsv41 hc mix decode: every row count from 17 to 64 has a geometry, and each divides the mixes within the threadgroup" {
+    for (hc_mix_decode_from..dec_rows + 1) |L| {
+        const g = hcMixDecodeGeo(L, 24, 1024).?;
+        try testing.expect(g.rows >= 1 and g.rows <= 8 and g.cols >= 1 and 24 % g.cols == 0);
+        // The kernel's last step runs on `rows * cols` threads of the threadgroup.
+        try testing.expect(g.rows * g.cols <= 1024);
+    }
+    try testing.expect(hcMixDecodeGeo(16, 24, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(65, 24, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(58, 20, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(58, 24, 512) == null);
+}
+
+test "dsv41 hc mix decode: the table's geometry and five others give the stock launch's mixes at 17 to 64 rows, bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    m.hc_mix_decode = false;
+    try probeHcThreads(gpa, &m);
+    if (m.hc_tg != 1024) return error.SkipZigTest;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 19));
+    const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else 0;
+    const others = [_]HcMixGeo{ .{ .rows = 2, .cols = 6 }, .{ .rows = 2, .cols = 8 }, .{ .rows = 4, .cols = 8 }, .{ .rows = 4, .cols = 3 }, .{ .rows = 1, .cols = 12 } };
+    for (hc_mix_decode_from..dec_rows + 1) |L| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var t: [3]A = undefined;
+        for ([_][]const c_int{ &.{ ci(L), 4, 5120 }, &.{ 24, 20480 }, &.{24} }, &t, 0..) |sh, *o, i| {
+            var r = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, if (i == 0) .bfloat16 else .float32, 0, if (i == 1) 0.01 else 1, key, sc.s));
+            o.* = try sc.keep(r);
+        }
+        const hc: Hc = .{ .fn_w = t[1], .scale = t[2], .base = t[2] };
+        const eps = try hcEps(&sc, &m);
+        const want = try hcMixWide(&sc, &m, t[0], &hc, eps);
+        m.hc_mix_decode = true;
+        const got = try hcMixWide(&sc, &m, t[0], &hc, eps);
+        m.hc_mix_decode = false;
+        try testing.expect(try @import("decode/fixture.zig").sameWords(want, got));
+        for (others) |g| try testing.expect(try @import("decode/fixture.zig").sameWords(want, try hcMixWideGeo(&sc, &m, t[0], &hc, eps, .off, g)));
+        // Planted control: fewer lanes a threadgroup add each mix's columns in another order. The mixes must move.
+        if (L % 8 == 1) {
+            m.hc_tg = 512;
+            const moved = try hcMixWideGeo(&sc, &m, t[0], &hc, eps, .off, null);
+            m.hc_tg = 1024;
+            try testing.expect(!(try @import("decode/fixture.zig").sameWords(want, moved)));
+        }
+        // Timing (DSV41_BENCH_DEC_ENGRAM=n): chains of 64 launches, each fed by the one before through one scalar.
+        if (reps > 0 and (L == 32 or L == 48 or L == 54 or L == 58 or L == 64)) {
+            var best: [2]f64 = @splat(std.math.inf(f64));
+            for (0..reps + 2) |rep| for (0..2) |arm| {
+                var csc = Scope.init(gpa, mlx.gpuStream());
+                defer csc.deinit();
+                m.hc_mix_decode = arm == 1;
+                var x = t[0];
+                var z: A = none;
+                for (0..64) |_| {
+                    z = try hcMixWide(&csc, &m, x, &hc, eps);
+                    const zero = try csc.astype(try csc.mul(try csc.slice(try csc.reshape(z, &.{-1}), 0, 0, 1), try csc.f(0)), .bfloat16);
+                    x = try csc.add(t[0], zero);
+                }
+                m.hc_mix_decode = false;
+                const t0 = monoUs();
+                try evalAll(&.{z});
+                const us = @as(f64, @floatFromInt(monoUs() - t0)) / 64;
+                if (rep >= 2) best[arm] = @min(best[arm], us);
+            };
+            const g = hcMixDecodeGeo(L, 24, 1024).?;
+            std.debug.print("[hc-mix-decode] rows={d}: a launch and its feeding add, 4 rows x 6 mixes a threadgroup {d:.1} us, {d} x {d} {d:.1} us ({d:.1} us)\n", .{ L, best[0], g.rows, g.cols, best[1], best[1] - best[0] });
         }
     }
 }
@@ -19833,14 +20090,51 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
     }
 }
 
-/// What `engramArm` ran: the batch's rows after the write, whether `batchedEngram` joined them, and the ms from
-/// building the write to its evaluated rows.
-const EngramArm = struct { x: A, joined: bool, ms: f64 };
+/// What `engramArm` ran: the batch's rows after the write, whether `batchedEngram` joined them, the ms from
+/// building the write to its evaluated rows, and under `engram_early` the projection's launches and how many of them
+/// went ahead of the layer.
+const EngramArm = struct { x: A, joined: bool, ms: f64, launches: usize = 0, ahead: usize = 0 };
 
-/// The dec engram test's write of layer 1 over `stream`'s rows as states of `widths` rows (`ids`: `nc` table rows a
-/// row): with `batched` on `batchedEngram` (`held`: over the stream the layer before held whole), else a launch a
-/// state (`spanIn`). The rows are evaluated and handed to `out`.
-fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const engram.Table, stream: A, ids: []const u32, nc: usize, widths: []const usize, batched: bool, held_stream: bool) !EngramArm {
+/// `engramArm` under `Dsv41Model.engram_early`: `n` launches behind each earlier layer (0: the switch off) of `rows`
+/// rows; `swap` trades the first two launches' rows before the layer reads them (a planted control); `work`: the
+/// layers before the Engram layer as stand-ins that run (`EarlyWork`), else two that hand over nothing but launches.
+const EarlyArm = struct { n: u8 = 0, rows: usize = EngramEarly.min_chunk, swap: bool = false, work: ?*const EarlyWork = null };
+
+/// Stand-in layers for the early Engram bench: each runs `gemms` small dependent GEMM pairs over the stream on the
+/// GPU, then waits for the CPU stream (a sum over `big` that starts once the GEMMs wrote their rows), as a trunk
+/// layer waits for a cross-rank sum. `layers` of them come before the Engram layer.
+const EarlyWork = struct {
+    layers: usize,
+    gemms: usize,
+    /// bf16 `[D, 256]` and `[256, D]`.
+    down: A,
+    up: A,
+    /// f32 on the CPU stream: its length sets the wait.
+    big: A,
+    cpu: S,
+
+    /// The stream after one stand-in layer over `x` `[R, hc, D]`, unevaluated.
+    fn layer(w: *const EarlyWork, sc: *Scope, x: A) !A {
+        const R = dim(x, 0);
+        const d = dim(x, -1);
+        var y = try sc.reshape(x, &.{ -1, ci(d) });
+        for (0..w.gemms) |_| y = try sc.matmul(try sc.matmul(y, w.down), w.up);
+        var cs = Scope.init(sc.a, w.cpu);
+        defer cs.deinit();
+        // The CPU's work reads one element the GPU wrote, so it starts behind the GEMMs; the GPU then reads its zero.
+        const y0 = try cs.astype(try cs.slice(try cs.reshape(y, &.{-1}), 0, 0, 1), .float32);
+        const zero = try cs.mul(try cs.sum(try cs.mul(w.big, y0), 0, false), try cs.f(0));
+        const waited = try sc.add(y, try sc.astype(zero, mlx.mlx_array_dtype(y)));
+        return sc.reshape(waited, &.{ ci(R), -1, ci(d) });
+    }
+};
+
+/// The dec engram tests' write of the model's Engram layer over `stream`'s rows as states of `widths` rows (`ids`:
+/// `nc` table rows a row): with `batched` on `batchedEngram` (`held`: over the stream the layer before held whole),
+/// else a launch a state (`spanIn`). `early` is the write's `Dsv41Model.engram_early` (`EarlyArm`): as
+/// `extendBatched` after the layers before the Engram layer, its launches behind each, the rest at the layer. The
+/// rows are evaluated and handed to `out`.
+fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const engram.Table, stream: A, ids: []const u32, nc: usize, widths: []const usize, batched: bool, held_stream: bool, early: EarlyArm) !EngramArm {
     const N = widths.len;
     const offs = try gpa.alloc(usize, N + 1);
     defer gpa.free(offs);
@@ -19880,19 +20174,38 @@ fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const 
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
     m.dec_engram = batched;
+    const li = m.engrams[0].layer;
+    var ee: EngramEarly = .{ .chunk = early.rows };
+    defer ee.deinit();
+    const early_was = m.engram_early;
+    defer m.engram_early = early_was;
+    m.engram_early = early.n;
+    if (early.n > 0 and batched) sp.early = &ee;
     const t0 = monoUs();
+    if (early.work) |w| {
+        // The stand-in layers, each handed to the GPU as `extendBatched` hands a layer, the launches behind it.
+        for (0..w.layers) |before| {
+            const x = try w.layer(&sc, sp.whole[0]);
+            try asyncEval(x);
+            hold(&sp.whole[0], x);
+            try engramLaunchAhead(m, gpa, &sp, before);
+        }
+    } else if (sp.early != null) {
+        for (0..2) |before| try engramLaunchAhead(m, gpa, &sp, before);
+        if (early.swap and ee.issued[0] >= 2) std.mem.swap(A, &ee.kv[0][0], &ee.kv[0][1]);
+    }
     var joined = false;
-    const x = if (try batchedEngram(&sc, m, gpa, &sp, 1, parts)) |y| blk: {
+    const x = if (try batchedEngram(&sc, m, gpa, &sp, li, parts)) |y| blk: {
         joined = y.ctx != null;
         break :blk if (joined) y else try sc.concat(parts, 0);
     } else blk: {
-        for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, &sp, 1, k);
+        for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, &sp, li, k);
         break :blk try sc.concat(parts, 0);
     };
     try evalAll(&.{x});
     const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
     if (joined) try testing.expect(try @import("decode/fixture.zig").sameWords(x, try sc.concat(parts, 0)));
-    return .{ .x = try out.keep(sc.out(x)), .joined = joined, .ms = ms };
+    return .{ .x = try out.keep(sc.out(x)), .joined = joined, .ms = ms, .launches = ee.issued[0], .ahead = ee.ahead[0] };
 }
 
 test "dsv41 dec engram: one-row and verify states up to 64 rows in one projection and one gate launch get each row's one-row stream, bit for bit" {
@@ -19944,7 +20257,7 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
         const stream = try outer.keep(try fx.stream(R));
         // Each row as its own one-row state: plain decode's words for the row.
         m.qmv_twin = null;
-        const want = (try engramArm(&outer, m, gpa, &layers[0].table, stream, ids, nc, one[0..R], false, false)).x;
+        const want = (try engramArm(&outer, m, gpa, &layers[0].table, stream, ids, nc, one[0..R], false, false, .{})).x;
         try testing.expect(!(try fixture.sameWords(stream, want)));
         var times: [arms.len][32]f64 = undefined;
         for (0..reps + 1) |rep| for (0..arms.len) |i| {
@@ -19954,7 +20267,7 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
             m.qmv_twin = if (arm > 1) twin else null;
             var arm_sc = Scope.init(gpa, m.s);
             defer arm_sc.deinit();
-            const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, widths, arm > 0, arm == 3);
+            const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, widths, arm > 0, arm == 3, .{});
             if (rep > 0) {
                 times[arm][rep - 1] = got.ms;
                 continue;
@@ -19972,7 +20285,7 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
             m.qmv_twin = twin;
             var csc = Scope.init(gpa, m.s);
             defer csc.deinit();
-            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, planted, nc, widths, true, false);
+            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, planted, nc, widths, true, false, .{});
             try testing.expect(got.joined);
             try testing.expect(try fixture.sameWords(try csc.slice(want, 0, 0, R - 1), try csc.slice(got.x, 0, 0, R - 1)));
             try testing.expect(!(try fixture.sameWords(try csc.slice(want, 0, R - 1, R), try csc.slice(got.x, 0, R - 1, R))));
@@ -19981,6 +20294,222 @@ test "dsv41 dec engram: one-row and verify states up to 64 rows in one projectio
             std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
             std.debug.print("[dec-engram] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ N, R, name, t[reps / 2], t[0], t[reps - 1], reps });
         };
+    }
+}
+
+test "dsv41 dec engram early: the projection in launches of 16 rows ahead of its layer gives each row its one-row stream, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else 0;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    // The Engram layer writes at layer 3: layers 0 and 1 are past the next one, so launches go behind them.
+    var layers = [_]EngramLayer{try fixture.makeEngramLayer(fx, &sc, dir, 3)};
+    defer layers[0].table.close();
+    m.engrams = &layers;
+    defer m.engrams = &.{};
+    const was = m.dec_engram;
+    defer m.dec_engram = was;
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    try testing.expect(try twin.warm(m.s, layers[0].wkv.w, layers[0].wkv.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    const nc = 6144 / 64;
+    // 2, 16, 17, 40, 58 and 64 rows: one launch, a whole one, a row past one, and three to four launches.
+    const one: [dec_rows]usize = @splat(1);
+    const four: [region_rows]usize = @splat(4);
+    var mixed: [region_rows]usize = undefined;
+    for (&mixed, 0..) |*w, k| w.* = 1 + k % 4;
+    var wide: [region_rows]usize = @splat(4);
+    for (wide[10..]) |*w| w.* = 3;
+    var past: [region_rows]usize = @splat(1);
+    past[0] = 2;
+    const batches = [_][]const usize{ &.{2}, one[0..16], &past, &mixed, &wide, &four };
+    const arms = [_][]const u8{ "one launch at the layer", "launches of 16 rows, 1 behind each earlier layer", "launches of 16 rows, all behind the first layer", "launches of 32 rows, 1 behind each earlier layer" };
+    const earlies = [_]EarlyArm{ .{}, .{ .n = 1 }, .{ .n = EngramEarly.max_chunks }, .{ .n = 1, .rows = 32 } };
+    for (batches, 0..) |widths, bi| {
+        var R: usize = 0;
+        for (widths) |w| R += w;
+        const launches = (R + EngramEarly.min_chunk - 1) / EngramEarly.min_chunk;
+        const ids = try gpa.alloc(u32, R * nc);
+        defer gpa.free(ids);
+        var rng = std.Random.DefaultPrng.init(177 + bi);
+        for (ids) |*id| id.* = rng.random().uintLessThan(u32, 4);
+        var outer = Scope.init(gpa, m.s);
+        defer outer.deinit();
+        const stream = try outer.keep(try fx.stream(R));
+        // Each row as its own one-row state on MLX's one-row kernel: plain decode's words for the row.
+        m.qmv_twin = null;
+        const want = (try engramArm(&outer, m, gpa, &layers[0].table, stream, ids, nc, one[0..R], false, false, .{})).x;
+        try testing.expect(!(try fixture.sameWords(stream, want)));
+        m.qmv_twin = twin;
+        var times: [arms.len][32]f64 = undefined;
+        for (0..reps + 1) |rep| for (0..arms.len) |i| {
+            const arm = (rep + i) % arms.len;
+            for ([_]bool{ false, true }) |held| {
+                var arm_sc = Scope.init(gpa, m.s);
+                defer arm_sc.deinit();
+                const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, widths, true, held, earlies[arm]);
+                if (rep > 0) {
+                    if (!held) times[arm][rep - 1] = got.ms;
+                    continue;
+                }
+                try testing.expect(got.joined);
+                try testing.expect(try fixture.sameWords(want, got.x));
+                // Engaged: every launch went to the GPU, the switch's share of them behind the two earlier layers.
+                const of_arm = (R + earlies[arm].rows - 1) / earlies[arm].rows;
+                try testing.expectEqual(if (arm == 0) 0 else of_arm, got.launches);
+                try testing.expectEqual(@min(of_arm, 2 * @as(usize, earlies[arm].n)), got.ahead);
+            }
+        };
+        // Planted control: the first two launches' rows traded. The rows they cover must differ, so the comparison
+        // sees which launch a row came from.
+        if (launches >= 2) {
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, ids, nc, widths, true, false, .{ .n = EngramEarly.max_chunks, .swap = true });
+            try testing.expect(got.joined);
+            try testing.expect(!(try fixture.sameWords(want, got.x)));
+        }
+        // Planted control: one table id of the last row changed. That row alone must differ.
+        {
+            const planted = try gpa.dupe(u32, ids);
+            defer gpa.free(planted);
+            planted[(R - 1) * nc] = (planted[(R - 1) * nc] + 1) % 4;
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, planted, nc, widths, true, false, .{ .n = 1 });
+            try testing.expect(try fixture.sameWords(try csc.slice(want, 0, 0, R - 1), try csc.slice(got.x, 0, 0, R - 1)));
+            try testing.expect(!(try fixture.sameWords(try csc.slice(want, 0, R - 1, R), try csc.slice(got.x, 0, R - 1, R))));
+        }
+        if (reps > 0) for (&times, arms) |*t, name| {
+            std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
+            std.debug.print("[dec-engram-early] {d} states, {d} rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ widths.len, R, name, t[reps / 2], t[0], t[reps - 1], reps });
+        };
+    }
+}
+
+test "dsv41 engram early proxy: the launches run under stand-in layers that wait on the CPU stream, the same words (DSV41_BENCH_DEC_ENGRAM)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    // 14 stand-in layers, then the Engram layer: as the trunk's second Engram layer (layer 14) sees the round.
+    const before = 14;
+    var layers = [_]EngramLayer{try fixture.makeEngramLayer(fx, &sc, dir, before + 1)};
+    defer layers[0].table.close();
+    m.engrams = &layers;
+    defer m.engrams = &.{};
+    const was = m.dec_engram;
+    defer m.dec_engram = was;
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    try testing.expect(try twin.warm(m.s, layers[0].wkv.w, layers[0].wkv.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    m.qmv_twin = twin;
+    const nc = 6144 / 64;
+    // 16 states, 58 rows: the 16-user round DEC-FLOORS2 measured.
+    var widths: [region_rows]usize = @splat(4);
+    for (widths[10..]) |*w| w.* = 3;
+    const R = 58;
+    const ids = try gpa.alloc(u32, R * nc);
+    defer gpa.free(ids);
+    var rng = std.Random.DefaultPrng.init(277);
+    for (ids) |*id| id.* = rng.random().uintLessThan(u32, 4);
+    const stream = try sc.keep(try fx.stream(R));
+    const d: c_int = @intCast(m.cfg.hidden_size);
+    // GEMM pairs that keep the stream's size: [D, 256] of std 1/16, [256, D] of std 1/sqrt(D).
+    const down = try sc.keep(try fx.normal(&.{ d, 256 }, m.act, 0, 0.0625));
+    const up = try sc.keep(try fx.normal(&.{ 256, d }, m.act, 0, 1.0 / @sqrt(@as(f32, @floatFromInt(d)))));
+    const dev = mlx.mlx_device_new_type(.cpu, 0);
+    defer _ = mlx.mlx_device_free(dev);
+    const cpu = mlx.mlx_stream_new_device(dev);
+    defer _ = mlx.mlx_stream_free(cpu);
+    var cs = Scope.init(gpa, cpu);
+    defer cs.deinit();
+    // The CPU stream's wait by the length of `big`: timed at 2^20 elements, then cut to the wait asked for.
+    const probe_n: usize = 1 << 20;
+    var ones = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{@intCast(probe_n)}, 1, .float32, cpu));
+    _ = try cs.keep(ones);
+    try evalAll(&.{ones});
+    var probe_us: [5]i64 = undefined;
+    for (&probe_us) |*t| {
+        const t0 = monoUs();
+        try evalAll(&.{try cs.sum(try cs.mul(ones, try cs.f(1)), 0, false)});
+        t.* = monoUs() - t0;
+    }
+    std.mem.sort(i64, &probe_us, {}, std.sort.asc(i64));
+    const arms = [_]EarlyArm{ .{}, .{ .n = 1 }, .{ .n = 2 }, .{ .n = 1, .rows = 32 }, .{ .n = 1, .rows = 64 } };
+    const names = [_][]const u8{ "one launch at the layer", "16-row launches, 1 behind each layer", "16-row launches, 2 behind each layer", "32-row launches, 1 behind each layer", "one 64-row launch behind the first layer" };
+    for ([_]usize{ 150, 90 }) |wait_us| {
+        const big_n = @max(1024, probe_n * wait_us / @as(usize, @intCast(@max(1, probe_us[2]))));
+        const big = try cs.slice(ones, 0, 0, @min(probe_n, big_n));
+        try evalAll(&.{big});
+        var work: EarlyWork = .{ .layers = before, .gemms = 8, .down = down, .up = up, .big = big, .cpu = cpu };
+        var times: [arms.len][32]f64 = undefined;
+        var want: A = none;
+        var outer = Scope.init(gpa, m.s);
+        defer outer.deinit();
+        // Two untimed passes over the arms first: the GPU's clock needs ~20 ms of load to reach its top state.
+        for (0..reps + 2) |rep| for (0..arms.len) |i| {
+            const arm = (rep + i) % arms.len;
+            var e = arms[arm];
+            e.work = &work;
+            var arm_sc = Scope.init(gpa, m.s);
+            defer arm_sc.deinit();
+            const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, &widths, true, true, e);
+            if (rep >= 2) times[arm][rep - 2] = got.ms;
+            if (rep != 0) continue;
+            // The same words whichever way the projection was launched.
+            try testing.expect(got.joined);
+            if (arm == 0) want = try outer.keep(sc.out(got.x)) else try testing.expect(try fixture.sameWords(want, got.x));
+            try testing.expectEqual(if (arm == 0) 0 else (R + e.rows - 1) / e.rows, got.launches);
+        };
+        // The stand-in layers alone: no Engram layer after them.
+        work.layers = before;
+        var alone: [32]f64 = undefined;
+        for (alone[0..reps]) |*t| {
+            var lsc = Scope.init(gpa, m.s);
+            defer lsc.deinit();
+            const t0 = monoUs();
+            var x = stream;
+            for (0..before) |_| {
+                x = try work.layer(&lsc, x);
+                try asyncEval(x);
+            }
+            try evalAll(&.{x});
+            t.* = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+        }
+        std.mem.sort(f64, alone[0..reps], {}, std.sort.asc(f64));
+        std.debug.print("[engram-early-proxy] wait asked {d} us (CPU sum over {d} floats; 2^20 took {d} us), {d} stand-in layers alone: {d:.3} ms ({d:.3} a layer)\n", .{ wait_us, @min(probe_n, big_n), probe_us[2], before, alone[reps / 2], alone[reps / 2] / before });
+        var off: f64 = 0;
+        for (&times, names, 0..) |*t, name, i| {
+            std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
+            if (i == 0) off = t[reps / 2];
+            std.debug.print("[engram-early-proxy] wait {d} us, 58 rows, {s}: {d:.3} ms ({d:.3}-{d:.3}, n={d}), against the one launch {d:.3} ms\n", .{ wait_us, name, t[reps / 2], t[0], t[reps - 1], reps, t[reps / 2] - off });
+        }
     }
 }
 

@@ -1465,6 +1465,14 @@ pub const Prefetch = struct {
         return false;
     }
 
+    /// Whether `take` of the same span would return without waiting: its rows are read, or its read failed.
+    pub fn ready(self: *const Prefetch, at: usize, layer: usize, k: usize) bool {
+        for (self.grids) |*g| if (g.at == at) {
+            return g.items[layer * (g.items.len / self.tables.len) + k].state.load(.acquire) != pending;
+        };
+        return true;
+    }
+
     /// The rows of `layer`'s span `k` of the grid at `at`, once read (the caller frees them).
     pub fn take(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Raw {
         for (self.grids) |*g| if (g.at == at) {
