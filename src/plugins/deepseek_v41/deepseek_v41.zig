@@ -730,6 +730,12 @@ pub const Dsv41Model = struct {
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
+    /// `dsv41-wo-a-deal=<simdgroups>x<passes>`: the fused wo_a's vector arm (1 to 3 rows) on that threadgroup deal
+    /// (`dkern.wo_a.Deal`). Every deal gives the same words, so each rank reads its own.
+    wo_a_deal: ?dkern.wo_a.Deal = null,
+    /// `dsv41-attn-psg=<8|16>`: a lone call's attention partials deal P V over that many simdgroups a threadgroup
+    /// (`dkern.attn.default_psg` scores and holds the dims today). The same words, so each rank reads its own.
+    attn_psg: c_int = dkern.attn.default_psg,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2499,6 +2505,13 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.hc_mix_pad = m.hc_mix_decode and std.mem.eql(u8, env.span(.DSV41_HC_MIX_DECODE) orelse "", "pad");
     if (m.hc_mix_decode) log.info("deepseek_v41: dsv41-hc-mix-decode: decode calls of 17 to 64 rows launch the HC mix with the rows and mixes a threadgroup measured fastest at their width{s}\n", .{if (m.hc_mix_pad) ", in a grid filled to one pass (pad)" else ""});
     m.solo_wo_b = env.on(.DSV41_SOLO_WO_B) and mlx.streamIsGpu(s);
+    if (env.span(.DSV41_WO_A_DEAL)) |t| {
+        m.wo_a_deal = dkern.wo_a.Deal.parse(t);
+        if (m.wo_a_deal) |d| log.info("deepseek_v41: dsv41-wo-a-deal: wo_a at 1 to 3 rows runs {d} simdgroups a threadgroup and {d} weight passes\n", .{ d.nsg, d.np }) else log.warn("deepseek_v41: dsv41-wo-a-deal={s} is not <simdgroups>x<passes>: off\n", .{t});
+    }
+    const psg = env.int(.DSV41_ATTN_PSG, usize, dkern.attn.default_psg);
+    if (dkern.attn.psgOk(psg)) m.attn_psg = @intCast(psg) else log.warn("deepseek_v41: dsv41-attn-psg={d} is not 4, 8 or 16: off\n", .{psg});
+    if (m.attn_psg != dkern.attn.default_psg) log.info("deepseek_v41: dsv41-attn-psg: a lone call's attention deals P V over {d} simdgroups a threadgroup\n", .{m.attn_psg});
     const gap_us = env.int(.DSV41_GAP_SPIN, usize, 0);
     if (gap_us > 0 and mlx.streamIsGpu(s)) {
         m.gap_spin = gspin.Spin.init(gap_us) catch |e| blk: {
@@ -20996,6 +21009,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         m.rows_twin = built;
         m.twin_tune = tune0;
         m.solo_wo_b = false;
+        m.wo_a_deal = null;
+        m.attn_psg = dkern.attn.default_psg;
     }
     const m3 = for (dkern.moe_fp4.deals) |d| {
         if (std.mem.eql(u8, d.name, "m3")) break d.t;
@@ -21014,11 +21029,22 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false };
-    const arms = [_]Arm{
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg };
+    // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
+    const lever_arms = comptime blk: {
+        const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
+        var out: [deals.len + 4]Arm = undefined;
+        out[0] = .{ .name = "default", .cuts = &.{ .picks, .attn, .wo_a }, .min_rows = 2, .max_rows = dkern.max_rows - 1 };
+        out[1] = .{ .name = "attn psg 8", .psg = 8, .cuts = &.{ .picks, .attn } };
+        out[2] = .{ .name = "attn psg 16", .psg = 16, .cuts = &.{ .picks, .attn } };
+        for (deals, 0..) |d, i| out[3 + i] = .{ .name = std.fmt.comptimePrint("wo_a deal {d}x{d}", .{ d.nsg, d.np }), .deal = d, .cuts = &.{ .attn, .wo_a }, .max_rows = 3 };
+        out[3 + deals.len] = .{ .name = "default again", .cuts = &.{ .picks, .attn, .wo_a }, .max_rows = 3 };
+        break :blk out;
+    };
+    const arms = lever_arms ++ [_]Arm{
         .{ .name = "default", .cuts = std.enums.values(SoloStage), .whole = true },
         .{ .name = "default", .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
-        .{ .name = "m3 from this call's rows", .m3 = true, .from = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 2, .max_rows = dkern.max_rows - 1 },
+        .{ .name = "m3 from this call's rows", .m3 = true, .from = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = 3, .max_rows = dkern.max_rows - 1 },
         .{ .name = "wo_b on the rows twin", .twin = true, .cuts = &.{ .wo_a, .wo_b }, .min_rows = solo_wo_b_from },
         .{ .name = "m3", .m3 = true, .cuts = &.{ .ffn_pre, .moe }, .min_rows = solo_wo_b_from },
         .{ .name = "wo_b twin and m3", .twin = true, .m3 = true, .cuts = &.{.expand}, .min_rows = solo_wo_b_from },
@@ -21034,6 +21060,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             m.solo_wo_b = arm.twin;
             m.rows_twin = if (arm.twin) .{ .k = twin, .head = false } else built;
             m.twin_tune = if (arm.m3) m3 else tune0;
+            m.wo_a_deal = arm.deal;
+            m.attn_psg = arm.psg;
             if (arm.from) {
                 m.twin_tune.from = @intCast(rows);
                 m.twin_tune.gate_from = @intCast(rows);
@@ -21071,6 +21099,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
                 prev = us;
             }
         }
+        m.wo_a_deal = null;
+        m.attn_psg = dkern.attn.default_psg;
         // The served step (host and GPU, a layer handed over as it is built), each arm in turn.
         var served: [2][9]f64 = undefined;
         for (0..3 + served[0].len) |rep| for (0..2) |i| {

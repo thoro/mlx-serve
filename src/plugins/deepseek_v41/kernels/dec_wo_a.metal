@@ -7,7 +7,7 @@ const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup
 const int tid = int(thread_position_in_threadgroup.x);
 const int h = int(threadgroup_position_in_grid.y), g = h / HPG, hh = h % HPG;
 const int tile = int(threadgroup_position_in_grid.x);
-constexpr int NT = NSG * NR, NTHR = NSG * 32, TILES = OL / NT, KW = HPG * D / 4, KG = HPG * D / 32, D4 = D / 4;
+constexpr int NT = NSG * NR * NP, NTHR = NSG * 32, TILES = OL / NT, KW = HPG * D / 4, KG = HPG * D / 32, D4 = D / 4;
 // A merged row of the matrix units' tile, padded apart in the banks.
 constexpr int PITCH = D + 8;
 const uint row0 = uint(g) * OL + uint(tile * NT) + sg * NR;
@@ -104,6 +104,11 @@ if constexpr (NAX) {
   // Past three rows the heads go through registers two rows at a time and the weights decode again per pass: four rows
   // at once leave a pipeline M1/M2 cap below this threadgroup.
   constexpr int MB = R <= 3 ? R : 2;
+  // NP weight passes of NSG * NR outputs each: the head is merged once for all of them.
+  #pragma clang loop unroll(disable)
+  for (int ps = 0; ps < NP; ++ps) {
+  const uint rowp = row0 + uint(ps * NSG * NR);
+  if (ps > 0) for (int r = 0; r < NR; ++r) { cq[r] = w4[(ps * NSG * NR + r) * (KW / 4)]; ce[r] = uint(s0[(ps * NSG * NR + r) * KG]); }
   for (int m0 = 0; m0 < R; m0 += MB) {
     float4 xr[MB][4];
     #pragma clang loop unroll(full)
@@ -120,10 +125,11 @@ if constexpr (NAX) {
         if (m0 + mm < R) {
           const int m = m0 + mm;
           const float v = metal::simd_sum(sc * (metal::dot(xr[mm][0], w0) + metal::dot(xr[mm][1], w1) + metal::dot(xr[mm][2], w2) + metal::dot(xr[mm][3], w3)));
-          if (lane == uint(r * R + m) % 32u) metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + m) * OW + row0 + r, v, metal::memory_order_relaxed);
+          if (lane == uint(r * R + m) % 32u) metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + m) * OW + rowp + r, v, metal::memory_order_relaxed);
         }
       }
     }
+  }
   }
 }
 

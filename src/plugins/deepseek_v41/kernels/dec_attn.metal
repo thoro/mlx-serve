@@ -1,10 +1,13 @@
 // dec_attn: decode attention partials on the tensor units. A threadgroup is one query row, one split and 16 heads: the
-// split's keys are the row's window slots, then its picks, cut into S runs of at most BK. Simdgroup j scores key
-// quarter j, then owns dims 128 j .. 128 j + 127 of P V. pacc is a run's unnormalised weighted keys, pm its max score
+// split's keys are the row's window slots, then its picks, cut into S runs of at most BK. Simdgroup j < 4 scores key
+// quarter j; each of the PSG simdgroups then owns 512 / PSG dims of P V (a dim's sum over the key blocks is the same
+// chain on any PSG). pacc is a run's unnormalised weighted keys, pm its max score
 // (-inf: no key counted) and pl its weight sum, the partials `attn_merge` combines.
 constexpr int D = 512;
 constexpr int BK = 128;
 constexpr int RING = 1 << 24;
+// The 32-dim tiles of P V a simdgroup owns.
+constexpr int NPQ = 16 / PSG;
 
 const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];
 const int qi = int(threadgroup_position_in_grid.y);
@@ -23,7 +26,7 @@ const int t_lo = sp * chunk;
 const int tile_keys = metal::max(0, metal::min(total, t_lo + chunk) - t_lo);
 
 if (tile_keys == 0) {
-  for (int idx = int(tid); idx < 16 * D; idx += 128)
+  for (int idx = int(tid); idx < 16 * D; idx += 32 * PSG)
     pacc[((size_t(qi) * H + head0 + idx / D) * S + sp) * D + idx % D] = 0.0f;
   if (tid < 16) {
     const size_t at = (size_t(qi) * H + head0 + int(tid)) * S + sp;
@@ -112,9 +115,10 @@ if (int(sg) * 32 < tile_keys) {
     qk_op.run(qa, kb, sc);
   }
 }
+const bool scorer = sg < 4u;
 bool ok[2][4];
 for (short tn = 0; tn < 2; ++tn)
-  for (short j = 0; j < 4; ++j) ok[tn][j] = sel[sg * 32 + tn * 16 + fn + j] >= 0;
+  for (short j = 0; j < 4; ++j) ok[tn][j] = scorer && sel[sg * 32 + tn * 16 + fn + j] >= 0;
 
 float pmx[2];
 for (short i = 0; i < 2; ++i) {
@@ -125,7 +129,7 @@ for (short i = 0; i < 2; ++i) {
   m = metal::max(m, metal::simd_shuffle_xor(m, ushort(8)));
   pmx[i] = m;
 }
-if (row_writer) {
+if (row_writer && scorer) {
   red_max[sg][fm] = pmx[0];
   red_max[sg][fm + 8] = pmx[1];
 }
@@ -139,7 +143,7 @@ for (short i = 0; i < 2; ++i) {
   mn[i] = m == -FLT_MAX ? -FLT_MAX : m * scale;
 }
 float rs[2] = {0.0f, 0.0f};
-for (short tn = 0; tn < 2; ++tn) {
+if (scorer) for (short tn = 0; tn < 2; ++tn) {
   metal::vec<half, 8> h, l;
   for (short i = 0; i < 2; ++i) {
     for (short j = 0; j < 4; ++j) {
@@ -158,13 +162,13 @@ for (short i = 0; i < 2; ++i) {
   rs[i] += metal::simd_shuffle_xor(rs[i], ushort(1));
   rs[i] += metal::simd_shuffle_xor(rs[i], ushort(8));
 }
-if (row_writer) {
+if (row_writer && scorer) {
   red_sum[sg][fm] = rs[0];
   red_sum[sg][fm + 8] = rs[1];
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-// ---- O = P V for dim quarter sg over the whole tile
+// ---- O = P V for this simdgroup's dims over the whole tile
 const int n_ks = (tile_keys + 15) / 16;
 for (short ks = 0; ks < n_ks; ++ks) {
   const metal::vec<half, 8> h = *(const threadgroup metal::vec<half, 8>*)(&p_hi[ks][lane * 8]);
@@ -173,9 +177,9 @@ for (short ks = 0; ks < n_ks; ++ks) {
     pa[e] = h[e];
     pm_[e] = l[e];
   }
-  const device T* v0 = krow(sel[ks * 16 + fm]) + sg * 128 + fn;
-  const device T* v1 = krow(sel[ks * 16 + fm + 8]) + sg * 128 + fn;
-  for (short np = 0; np < 4; ++np) {
+  const device T* v0 = krow(sel[ks * 16 + fm]) + sg * (NPQ * 32) + fn;
+  const device T* v1 = krow(sel[ks * 16 + fm + 8]) + sg * (NPQ * 32) + fn;
+  for (short np = 0; np < NPQ; ++np) {
     for (short tn = 0; tn < 2; ++tn) {
       for (short j = 0; j < 4; ++j) {
         pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
@@ -201,13 +205,15 @@ for (short ks = 0; ks < n_ks; ++ks) {
 for (short i = 0; i < 2; ++i) {
   const int r = fm + i * 8;
   const size_t at = (size_t(qi) * H + head0 + r) * S + sp;
-  device float* orow = pacc + at * D + sg * 128 + fn;
+  device float* orow = pacc + at * D + sg * (NPQ * 32) + fn;
   for (short tn = 0; tn < 2; ++tn) {
     const short e = tn * 8 + i * 4;
     *(device float4*)(orow + tn * 16) = float4(o0[e], o0[e + 1], o0[e + 2], o0[e + 3]);
-    *(device float4*)(orow + 32 + tn * 16) = float4(o1[e], o1[e + 1], o1[e + 2], o1[e + 3]);
-    *(device float4*)(orow + 64 + tn * 16) = float4(o2[e], o2[e + 1], o2[e + 2], o2[e + 3]);
-    *(device float4*)(orow + 96 + tn * 16) = float4(o3[e], o3[e + 1], o3[e + 2], o3[e + 3]);
+    if constexpr (NPQ > 1) *(device float4*)(orow + 32 + tn * 16) = float4(o1[e], o1[e + 1], o1[e + 2], o1[e + 3]);
+    if constexpr (NPQ > 2) {
+      *(device float4*)(orow + 64 + tn * 16) = float4(o2[e], o2[e + 1], o2[e + 2], o2[e + 3]);
+      *(device float4*)(orow + 96 + tn * 16) = float4(o3[e], o3[e + 1], o3[e + 2], o3[e + 3]);
+    }
   }
   if (sg == 0 && row_writer) {
     const float l = ((red_sum[0][r] + red_sum[1][r]) + red_sum[2][r]) + red_sum[3][r];

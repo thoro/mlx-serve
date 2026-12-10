@@ -55,6 +55,21 @@ const NAX_NSG = 4;
 const NAX_NR = 32;
 const nax_rows = 4;
 
+/// A free axis of the vector units' arm: `nsg` simdgroups a threadgroup and `np` weight passes of `nsg * NR` outputs
+/// each, the head merged once for all of them. Every deal gives the same words (a row and head's partial is the same
+/// lane sums; the heads are added in head order); the matrix units' arm has one deal.
+pub const Deal = struct {
+    nsg: u8 = NSG,
+    np: u8 = 1,
+
+    /// `<simdgroups>x<passes>`; null where the text is not that.
+    pub fn parse(t: []const u8) ?Deal {
+        const x = std.mem.indexOfScalar(u8, t, 'x') orelse return null;
+        const d: Deal = .{ .nsg = std.fmt.parseInt(u8, t[0..x], 10) catch return null, .np = std.fmt.parseInt(u8, t[x + 1 ..], 10) catch return null };
+        return if (d.nsg >= 1 and d.nsg <= 32 and d.np >= 1) d else null;
+    }
+};
+
 fn useNax(rows: c_int) bool {
     return rows >= nax_rows and device.naxAvailable();
 }
@@ -66,15 +81,21 @@ pub const Plan = struct {
     tg: [3]c_int,
     out: [2]c_int,
     parts: [3]c_int,
-    ints: [11]Int,
+    ints: [12]Int,
 
     pub const Int = struct { name: [*:0]const u8, v: c_int };
 };
 
 pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, nax: bool) ?Plan {
-    const nsg: c_int = if (nax) NAX_NSG else NSG;
+    return planDeal(rows, heads, splits, dim, groups, out_rank, rd, nax, .{});
+}
+
+pub fn planDeal(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, nax: bool, deal: Deal) ?Plan {
+    const nsg: c_int = if (nax) NAX_NSG else deal.nsg;
     const nr: c_int = if (nax) NAX_NR else NR;
-    const nt = nsg * nr;
+    const np: c_int = if (nax) 1 else deal.np;
+    const nt = nsg * nr * np;
+    if (nsg < 1 or nsg > 32 or np < 1) return null;
     if (rows < 1 or rows > decode.max_rows or splits < 1 or splits > 8 or dim != HD or groups < 1 or @mod(heads, groups) != 0) return null;
     if (out_rank < nt or @mod(out_rank, nt) != 0 or groups * @divExact(out_rank, nt) > counter_words) return null;
     const tg = nsg * 32;
@@ -90,6 +111,7 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
             .{ .name = "OL", .v = out_rank }, .{ .name = "OW", .v = groups * out_rank },
             .{ .name = "NSG", .v = nsg },     .{ .name = "NR", .v = nr },
             .{ .name = "NAX", .v = @intFromBool(nax) },
+            .{ .name = "NP", .v = np },
         },
     };
 }
@@ -99,12 +121,17 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 /// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]; `extra` is an input the kernel never reads (a
 /// chain's dependency). Null where the shapes or formats are not the kernel's.
 pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, counter: A, extra: ?A) !?A {
+    return launchDeal(sc, kern, rd, odt, ins, counter, extra, .{});
+}
+
+/// `launch` on `deal` (the same words on any deal the shapes take; null where they do not).
+pub fn launchDeal(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, counter: A, extra: ?A, deal: Deal) !?A {
     const ps = mlx.getShape(ins[0]);
     const ws = mlx.getShape(ins[6]);
     if (ps.len != 4 or ws.len != 3) return null;
     const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
     for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
-    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0])) orelse return null;
+    const p = planDeal(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0]), deal) orelse return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -133,7 +160,9 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
 pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, counter: A, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
     const wo = &ly.wo_a;
     if (!mlx.streamIsGpu(sc.s) or wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
-    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s }, counter, null);
+    const ins: [8]A = .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
+    if (m.wo_a_deal) |d| if (try launchDeal(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, counter, null, d)) |y| return y;
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, counter, null);
 }
 
 // ── the kernel contract ──
@@ -615,6 +644,126 @@ test "dsv41 dec wo_a: the declared launches are the wrapper's, byte for byte" {
     }
 }
 
+/// The deals the bit test and the meter sweep: simdgroups a threadgroup x weight passes.
+const sweep = [_]Deal{
+    .{ .nsg = 8, .np = 2 },  .{ .nsg = 8, .np = 4 },  .{ .nsg = 8, .np = 8 },  .{ .nsg = 8, .np = 16 },
+    .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 },
+    .{ .nsg = 4, .np = 2 },  .{ .nsg = 4, .np = 4 },  .{ .nsg = 4, .np = 8 },  .{ .nsg = 4, .np = 16 },
+    .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 },
+};
+
+test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 1 to 3 rows, on a whole model and a tensor rank, and heads added last to first do not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    // The control: the same text with a tile's heads added last to first.
+    const planted = try dsv41.buildKernel("dsv41_dec_wo_a_planted", &INS, &OUTS, dsv41.patched(SOURCE, "parts + k * R * OW + o", "parts + (HPG - 1 - k) * R * OW + o"), HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const counter = try sc.keep(newCounter());
+    var prng = std.Random.DefaultPrng.init(11);
+    for ([_][2]usize{ .{ 8, 64 }, .{ 4, 32 } }) |gh| {
+        const G, const H = gh;
+        const copies = try randomCopies(gpa, 1, G, 1024);
+        defer {
+            _ = mlx.mlx_array_free(copies[0].w);
+            _ = mlx.mlx_array_free(copies[0].s);
+            gpa.free(copies);
+        }
+        const sink = try gpa.alloc(f32, H);
+        defer gpa.free(sink);
+        for (sink) |*v| v.* = prng.random().floatNorm(f32);
+        var periods: [RD / 2]f32 = undefined;
+        for (&periods, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
+        const sinka = try sc.keep(upload(sink, &.{ 1, ci(H), 1 }));
+        const per = try sc.keep(upload(&periods, &.{RD / 2}));
+        for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 1, 4 }, .{ 3, 1 } }) |rs| {
+            const R, const S = rs;
+            const parts = try makeParts(gpa, 300 + R * 10 + S, R, H, S, HD);
+            defer gpa.free(parts.pacc);
+            defer gpa.free(parts.pm);
+            defer gpa.free(parts.pl);
+            const pacc = try sc.keep(upload(parts.pacc, &.{ ci(R), ci(H), ci(S), HD }));
+            const pm = try sc.keep(upload(parts.pm, &.{ ci(R), ci(H), ci(S) }));
+            const pl = try sc.keep(upload(parts.pl, &.{ ci(R), ci(H), ci(S) }));
+            const meta = try sc.ints(&.{ 3001, @intCast(R), 512, 128, 144, 0 }, &.{6});
+            const ins: [8]A = .{ pacc, pm, pl, sinka, meta, per, copies[0].w, copies[0].s };
+            const want = (try launch(&sc, kern, RD, act, ins, counter, null)) orelse return error.Declined;
+            for (sweep) |d| {
+                const got = (try launchDeal(&sc, kern, RD, act, ins, counter, null, d)) orelse return error.Declined;
+                if (!try fixture.sameWords(want, got)) {
+                    std.debug.print("[wo-a-deal] G={d} R={d} S={d} deal {d}x{d}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            const off = (try launch(&sc, planted, RD, act, ins, counter, null)) orelse return error.Declined;
+            try testing.expect(!try fixture.sameWords(want, off));
+            // The planted text on a swept deal is caught too: the deal's own sum is what the test reads.
+            const off2 = (try launchDeal(&sc, planted, RD, act, ins, counter, null, .{ .nsg = 8, .np = 8 })) orelse return error.Declined;
+            try testing.expect(!try fixture.sameWords(want, off2));
+        }
+    }
+    std.debug.print("[wo-a-deal] {d} deals x 2 shapes x 5 (rows, splits): the default deal's words; the planted head order differs\n", .{sweep.len});
+}
+
+test "dsv41 wo_a deal: a deal's text parses, and a deal that does not cut the outputs is declined" {
+    try testing.expectEqual(Deal{ .nsg = 16, .np = 4 }, Deal.parse("16x4").?);
+    try testing.expect(Deal.parse("16") == null);
+    try testing.expect(Deal.parse("0x4") == null);
+    try testing.expect(Deal.parse("8x0") == null);
+    try testing.expect(planDeal(1, 32, 8, 512, 4, 1024, RD, false, .{ .nsg = 8, .np = 8 }) != null);
+    try testing.expect(planDeal(1, 32, 8, 512, 4, 1024, RD, false, .{ .nsg = 8, .np = 3 }) == null);
+    try testing.expect(planDeal(1, 32, 8, 512, 4, 1024, RD, false, .{ .nsg = 8, .np = 32 }) == null);
+}
+
+test "dsv41 wo_a deal ubench: a tensor rank's wo_a at 1 to 3 rows on each deal (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const G = 4;
+    const H = 32;
+    const KW = 1024;
+    const S = 8;
+    const copies = try randomCopies(gpa, 64, G, KW);
+    defer {
+        for (copies) |c| {
+            _ = mlx.mlx_array_free(c.w);
+            _ = mlx.mlx_array_free(c.s);
+        }
+        gpa.free(copies);
+    }
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const kern = try dsv41.buildKernel("dsv41_dec_wo_a_dep", &(INS ++ [_][*:0]const u8{"dep"}), &OUTS, SOURCE, HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    const counter = try sc.keep(newCounter());
+    var prng = std.Random.DefaultPrng.init(9);
+    var sink: [H]f32 = undefined;
+    for (&sink) |*v| v.* = prng.random().floatNorm(f32);
+    var periods: [RD / 2]f32 = undefined;
+    for (&periods, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
+    const sinka = try sc.keep(upload(&sink, &.{ 1, H, 1 }));
+    const per = try sc.keep(upload(&periods, &.{RD / 2}));
+    const seed = try sc.keep(upload(&sink, &.{H}));
+    for ([_]usize{ 1, 2, 3 }) |R| {
+        const parts = try makeParts(gpa, 5, R, H, S, HD);
+        defer gpa.free(parts.pacc);
+        defer gpa.free(parts.pm);
+        defer gpa.free(parts.pl);
+        const pacc = try sc.keep(upload(parts.pacc, &.{ ci(R), H, S, HD }));
+        const pm = try sc.keep(upload(parts.pm, &.{ ci(R), H, S }));
+        const pl = try sc.keep(upload(parts.pl, &.{ ci(R), H, S }));
+        const meta = try sc.ints(&.{ 3001, @intCast(R), 512, 128, 144, 0 }, &.{6});
+        var b: Bench = .{ .sc = &sc, .kern = kern, .merge = kern, .counter = counter, .old = false, .copies = copies, .common = .{ pacc, pm, pl, sinka, meta, per }, .seed = seed };
+        // The default deal first, last and between: the drift of the meter itself.
+        for ([_]Deal{.{}} ++ sweep ++ [_]Deal{.{}}) |d| {
+            b.deal = d;
+            std.debug.print("[wo-a-deal] rank R={d} deal {d}x{d} ({d} threadgroups of {d} threads): {d:.1} us a launch evaluated, {d:.1} with its graph\n", .{ R, d.nsg, d.np, G * OL / (@as(usize, d.nsg) * NR * d.np) * H / G, @as(usize, d.nsg) * 32, try evalUs(&b, copies.len), try decode.chainUs(&b, copies.len) });
+        }
+    }
+}
+
 // ── ubench ──
 
 const Copy = struct { w: A, s: A };
@@ -646,6 +795,7 @@ const Bench = struct {
     copies: []const Copy,
     common: [6]A,
     seed: A,
+    deal: Deal = .{},
     prev: A = undefined,
 
     pub fn step(self: *Bench, i: usize) !A {
@@ -654,7 +804,7 @@ const Bench = struct {
         self.prev = if (self.old) blk: {
             const heads = try chainMerge(self.sc, self.merge, RD, self.common, dep);
             break :blk try chainWoA(self.sc, heads, c.w, c.s);
-        } else (try launch(self.sc, self.kern, RD, act, .{ self.common[0], self.common[1], self.common[2], self.common[3], self.common[4], self.common[5], c.w, c.s }, self.counter, dep)) orelse return error.Declined;
+        } else (try launchDeal(self.sc, self.kern, RD, act, .{ self.common[0], self.common[1], self.common[2], self.common[3], self.common[4], self.common[5], c.w, c.s }, self.counter, dep, self.deal)) orelse return error.Declined;
         return self.prev;
     }
 };
