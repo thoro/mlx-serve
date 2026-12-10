@@ -2559,13 +2559,18 @@ test "dsv41 dense staged and memfed keep both ranks' prompt stream, mix and cach
             ggemm.staged = a.staged;
             ggemm.memfed = a.memfed;
             ggemm.memfed_swapped = a.memfed and a.planted;
+            // `dsv41-dense-memfed` also takes the wo_a piece's group as the slow part of threadgroup y.
+            woa.group_rows = if (a.memfed) .on else .off;
             ggemm.dropKernels();
             woa.dropKernel();
         }
     };
     const plain: Arm = .{ .name = "plain", .route = null };
     plain.set();
-    defer plain.set();
+    defer {
+        plain.set();
+        woa.group_rows = null;
+    }
     const arms = [_]Arm{
         .{ .name = "staged single", .route = .staged, .staged = .single },
         .{ .name = "staged double", .route = .staged, .staged = .double },

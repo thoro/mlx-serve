@@ -17640,6 +17640,27 @@ test "dsv41 dense staged: an aligned launch on a staged tile or memory-fed gives
     }
 }
 
+test "dsv41 woa piece group rows: the group as the slow part of threadgroup y gives the span matmuls' words at every tile, with fragments and memory-fed; the planted control's next group does not" {
+    defer {
+        wpiece.group_rows = null;
+        ggemm.memfed = false;
+        ggemm.dropKernels();
+        wpiece.dropKernel();
+    }
+    wpiece.group_rows = .on;
+    std.debug.print("[woa-piece] the lines below: the group as the slow part of threadgroup y\n", .{});
+    try woaPieceWords(&wpiece.sweep);
+    ggemm.memfed = true;
+    ggemm.dropKernels();
+    wpiece.dropKernel();
+    std.debug.print("[woa-piece] the lines below: the group as the slow part of threadgroup y, memory-fed (dsv41-dense-memfed)\n", .{});
+    try woaPieceWords(&wpiece.sweep);
+    wpiece.group_rows = .planted;
+    const planted = woaPieceWords(&wpiece.sweep);
+    std.debug.print("[woa-piece] planted control (the next group's weight): {s}\n", .{if (planted) |_| "the words did NOT move" else |err| @errorName(err)});
+    if (planted) |_| return error.GroupRowsNotTaken else |err| if (err == error.SkipZigTest) return err;
+}
+
 test "dsv41 woa piece staged: the piece launch on staged tiles gives the span matmuls' words, single and double buffered; with the destination halves swapped it does not" {
     defer {
         ggemm.staged = null;

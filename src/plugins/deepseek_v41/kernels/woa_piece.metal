@@ -1,8 +1,9 @@
     // A full piece's grouped wo_a (prompt/woa_piece.zig) as one launch of MLX's fused NAX GEMM body
     // (gate_gemm_nt.metal's statements at transpose_a false, transpose_b true, M, N and K aligned to the tile):
     // part p's grouped heads x_p [G, RS, K] by group g's weight w [G, N, K], stored at y [P RS, G N], row p RS + r,
-    // columns g N + j: the rows regroupRows joins from the per-span matmuls. Threadgroup z is the group. P (meta[0])
-    // of the eight inputs are read; the launch binds the rest to the last part.
+    // columns g N + j: the rows regroupRows joins from the per-span matmuls. Threadgroup z is the group; with GY 1 the
+    // group is the slow part of threadgroup y, so a group's tiles run together (GY 2: a test's planted control, the
+    // next group's weight). P (meta[0]) of the eight inputs are read; the launch binds the rest to the last part.
     const device T* parts[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
     const int P = int(meta[0]);
     const int G_ = int(w_shape[0]);
@@ -19,14 +20,15 @@
     const uint3 tid = threadgroup_position_in_grid;
     const uint simd_group_id = simdgroup_index_in_threadgroup;
     // Find block
-    const int tid_y = ((tid.y) << swizzle_log) +
+    const int rows_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
+    const int tid_y = ((GY != 0 ? int(tid.y) % rows_y : int(tid.y)) << swizzle_log) +
         ((tid.x) & ((1 << swizzle_log) - 1));
     const int tid_x = (tid.x) >> swizzle_log;
     // Exit early if out of bounds
     if (tiles_n <= tid_x || tiles_m <= tid_y) {
       return;
     }
-    const int g = int(tid.z);
+    const int g = GY == 0 ? int(tid.z) : GY == 1 ? int(tid.y) / rows_y : (int(tid.y) / rows_y + 1) % G_;
     // Prepare threadgroup memory
     threadgroup_barrier(mem_flags::mem_none);
     // Find block in A, B, D: the part holding the tile's rows (BM divides RS), the group's weight rows.

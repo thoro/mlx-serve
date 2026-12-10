@@ -2264,7 +2264,7 @@ const WoaPiece = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const t = p.tile;
         if (s.rows == 0 or s.rows > wpiece.max_parts or p.rs % t.bm != 0 or s.n == 0 or s.n % t.bn != 0 or s.k == 0 or s.k % t.bk != 0) return null;
-        var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
+        var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups, false), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
         g.out(&.{ ci(s.rows * p.rs), ci(p.groups * s.n) }, act);
         g.dtype("T", act);
         g.int("BM", t.bm);
@@ -2273,6 +2273,7 @@ const WoaPiece = struct {
         g.int("WM", t.wm);
         g.int("WN", t.wn);
         g.int("SWZ", t.swz);
+        g.int("GY", 0);
         return g;
     }
 
