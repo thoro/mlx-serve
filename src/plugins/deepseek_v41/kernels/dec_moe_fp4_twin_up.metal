@@ -48,7 +48,7 @@ for (uint item = first; item < total; item += stride) {
   }
   if (u < SG) {
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
-    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)), PE != 0);
+    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
     continue;
   }
   const uint s0 = plan[1 + u - SG], s1 = plan[2 + u - SG];
@@ -61,6 +61,6 @@ for (uint item = first; item < total; item += stride) {
       sl[i] = plan[2 + S + s + min(i, m - 1)];
       wt[i] = wts[sl[i]];
     }
-    dec_twin_up_slots_m<RG, CS, K, N, TOPK, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE != 0);
+    dec_twin_up_slots_m<RG, CS, K, N, TOPK, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE == 1, PE == 2);
   }
 }
