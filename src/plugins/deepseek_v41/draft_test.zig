@@ -11,6 +11,8 @@ const fixture = @import("decode/fixture.zig");
 const dsv41 = @import("deepseek_v41.zig");
 const device = @import("../../mlx/device.zig");
 const env = @import("../../env.zig");
+const qtwin = @import("decode/qmv_twin.zig");
+const rtwin = @import("decode/rows_twin.zig");
 
 const A = mlx.mlx_array;
 const testing = std.testing;
@@ -261,6 +263,107 @@ test "dsv41 draft shard: four ranks draft the unsharded draft's ids, one state a
         }
         try expectSameWindows(gpa, &seconds[0], worker_second[0]);
         for (1..ranks) |r| try expectSameWindows(gpa, worker_second[0], worker_second[r]);
+        for (fxs) |fx| fx.state().n += 1;
+        seconds[0].n += 1;
+        for (worker_second) |st| st.n += 1;
+    }
+}
+
+/// What rank 0 tells the workers when a group round accepts (`ClusterHooksState.tp_commit`).
+const Committed = struct {
+    var gens: [dsv41.region_rows]u64 = undefined;
+    var p0s: [dsv41.region_rows]usize = undefined;
+    var n: usize = 0;
+    var sends: usize = 0;
+
+    fn send(gens_: []const u64, p0s_: []const usize) anyerror!void {
+        n = gens_.len;
+        @memcpy(gens[0..n], gens_);
+        @memcpy(p0s[0..n], p0s_);
+        sends += 1;
+    }
+};
+
+fn sameWindows(gpa: std.mem.Allocator, a: *const dsv41.State, b: *const dsv41.State) !bool {
+    if (a.n != b.n) return false;
+    for (a.ds, b.ds) |x, y| {
+        const u = try dsv41.hostF32(x.buf);
+        defer gpa.free(u);
+        const v = try dsv41.hostF32(y.buf);
+        defer gpa.free(v);
+        if (!std.mem.eql(u32, @ptrCast(u), @ptrCast(v))) return false;
+    }
+    return true;
+}
+
+test "dsv41 commit early: the workers follow rank 0's group commit when it accepts; their windows are rank 0's and the next drafts the whole model's" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{});
+    defer ms.deinit();
+    const fxs = ms.all();
+    var seconds: [ranks + 1]dsv41.State = undefined;
+    var made: usize = 0;
+    defer for (seconds[0..made]) |*st| st.deinit();
+    for (fxs, &seconds) |fx, *st| {
+        fx.m.ds_want_conf = fx == ms.whole or fx == ms.rank[0];
+        st.* = try dsv41.initState(fx.m, gpa);
+        made += 1;
+        try fx.fillWindows(st, 40);
+    }
+    const second_gen: u64 = 7;
+    var parked: [ranks]dsv41.Parked = undefined;
+    for (&parked) |*p| p.* = .init(gpa);
+    defer for (&parked, 0..) |*p, r| if (r == 0) p.deinit() else dsv41.dropParked(p);
+    for (1..ranks) |r| try parked[r].put(second_gen, seconds[r + 1]);
+    made = 2;
+    var worker_second: [ranks]*dsv41.State = undefined;
+    worker_second[0] = &seconds[1];
+    for (1..ranks) |r| worker_second[r] = parked[r].getPtr(second_gen).?;
+    const first_gen = ms.rank[0].m.state_gen;
+    const gens = [_]u64{ first_gen, second_gen };
+    const r0 = ms.rank[0].m;
+    r0.commit_early = true;
+    defer r0.commit_early = false;
+    dsv41.clusterHooks().tp_commit = &Committed.send;
+    defer dsv41.clusterHooks().tp_commit = null;
+    // Round 0 keeps 3 of 4 rows on the first state and 2 on the second; round 1 keeps 1 and 4, and worker 1 is told
+    // one row less on the first state (the control: its windows then differ from rank 0's).
+    const rounds = [_][2]usize{ .{ 3, 2 }, .{ 1, 4 } };
+    for (rounds, 0..) |keeps, round| {
+        for (fxs, 0..) |fx, i| {
+            const pair = [_]*dsv41.State{ fx.state(), if (i == 0) &seconds[0] else worker_second[i - 1] };
+            for (pair) |st| try openVerify(fx, st, 4);
+        }
+        for ([_]*dsv41.State{ ms.whole.state(), &seconds[0] }, keeps) |st, keep_n| try dsv41.finishVerify(ms.whole.m, gpa, st, keep_n);
+        Committed.sends = 0;
+        try dsv41.finishVerifyGroup(r0, gpa, &.{ ms.rank[0].state(), worker_second[0] }, &gens, &keeps);
+        try testing.expectEqual(@as(usize, 1), Committed.sends);
+        try testing.expectEqualSlices(u64, &gens, Committed.gens[0..Committed.n]);
+        for (1..ranks) |r| {
+            var p0s: [2]usize = Committed.p0s[0..2].*;
+            const planted = round == 1 and r == 1;
+            if (planted) p0s[0] -= 1;
+            try dsv41.tpWorkerCommit(ms.rank[r].m, gpa, &parked[r], &gens, &p0s);
+            try testing.expectEqual(!planted, try sameWindows(gpa, ms.rank[0].state(), ms.rank[r].state()));
+            try testing.expect(try sameWindows(gpa, worker_second[0], worker_second[r]));
+        }
+        if (round == 1) break;
+        // The next drafts: the workers find their verifies followed, and draft the whole model's ids.
+        const t1s = [_]u32{ 7, 1000 };
+        var want: [2]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(ms.whole.m, gpa, &.{ ms.whole.state(), &seconds[0] }, &.{ 0, 0 }, &t1s, false, &want);
+        defer freeDrafts(gpa, &want);
+        var states: [ranks][]const *dsv41.State = undefined;
+        var lists: [ranks][2]*dsv41.State = undefined;
+        for (&lists, &states, 0..) |*l, *st, r| {
+            l.* = .{ ms.rank[r].state(), worker_second[r] };
+            st.* = l[0..2];
+        }
+        var got: [2]dsv41.DsparkDraft = undefined;
+        try groupDraft(gpa, &ms, states, &parked, &gens, &t1s, &got);
+        defer freeDrafts(gpa, &got);
+        try expectSameIds(&want, &got);
         for (fxs) |fx| fx.state().n += 1;
         seconds[0].n += 1;
         for (worker_second) |st| st.n += 1;
@@ -793,4 +896,98 @@ test "dsv41 draft attn ubench: 2, 8 and 16 states' draft with the batched stage 
             std.debug.print("[draft-attn-ubench] {s} states={d} attn={s} ms_per_draft={d:.3} ds_attn_profiled_ms={d:.3}\n", .{ if (rank != null) "pair-rank0" else "whole", n, if (batched) "batched" else "per-state", ms[0], ms[1] });
         };
     }
+}
+
+test "dsv41 commit early ubench: a pair rank's group commit, a host gap, then the 16-state draft: today, exact, early, both (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    hooks.tp_commit = &Committed.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+        hooks.tp_commit = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_group_block = 3;
+    const was_q = m.qmv_twin;
+    const was_r = m.rows_twin;
+    const was_b = m.dec_batch;
+    var qt = try qtwin.Twin.build();
+    defer qt.deinit();
+    var rt = try rtwin.Rows.build(.{ .kept = true, .short = true, .wide_kept = true });
+    defer rt.deinit();
+    m.dec_batch = try dsv41.DecBatch.build();
+    m.qmv_twin = qt;
+    m.rows_twin = .{ .k = rt, .head = false };
+    defer {
+        m.dec_batch.?.deinit();
+        m.dec_batch = was_b;
+        m.qmv_twin = was_q;
+        m.rows_twin = was_r;
+        m.commit_exact = false;
+        m.commit_early = false;
+        m.ds_group_block = 0;
+    }
+    const N = 16;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const keeps = [N]usize{ 1, 3, 4, 2, 4, 3, 1, 4, 2, 3, 4, 4, 2, 3, 1, 4 };
+    var mhs: [N]A = undefined;
+    var mh_made: usize = 0;
+    defer for (mhs[0..mh_made]) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    const width: c_int = @intCast(m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size);
+    for (&mhs, keeps) |*mh, keep_n| {
+        mh.* = try fx.normal(&.{ @intCast(keep_n), width }, m.act, 0, 1);
+        mh_made += 1;
+    }
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    const Arm = enum { none, today, exact, early, both };
+    const arms = std.enums.values(Arm);
+    // Arms interleaved a rep at a time after a warm-up, so a clock or thermal drift falls on every arm alike.
+    for ([_]i64{ 1000, 500 }) |gap_us| {
+        const reps = 12;
+        var t: [arms.len][reps]f64 = undefined;
+        for (0..reps + 2) |rep| for (arms, 0..) |arm, ai| {
+            m.commit_exact = arm == .exact or arm == .both;
+            m.commit_early = arm == .early or arm == .both;
+            if (arm != .none) for (ptrs, mhs) |st, mh| {
+                try dsv41.armVerify(st, m.n_layers);
+                st.n += @intCast(dim0(mh));
+                var h = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&h, mh);
+                st.verify.?.mh = h;
+            };
+            const t0 = nowUs();
+            if (arm != .none) try dsv41.finishVerifyGroup(m, gpa, &ptrs, &gens, &keeps);
+            while (nowUs() - t0 < gap_us) {}
+            var out: [N]dsv41.DsparkDraft = undefined;
+            try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+            if (rep >= 2) t[ai][rep - 2] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, &out);
+        };
+        for (arms, &t) |arm, *ta| std.debug.print("[commit-early-ubench] pair-rank0 states=16 rows=45 gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ gap_us, @tagName(arm), median(ta) / 1e3 });
+    }
+}
+
+fn dim0(x: A) usize {
+    return @intCast(mlx.getShape(x)[0]);
 }
