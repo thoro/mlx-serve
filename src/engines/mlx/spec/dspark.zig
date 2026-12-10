@@ -117,7 +117,7 @@ fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
     const c = &self.xfm.dspark_solo_cost;
     if (!solo_logged) {
         solo_logged = true;
-        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, then measured; rows priced at the request's own rate\n", .{ c.verifyMs(1), c.verifyMs(6), c.draftMs() });
+        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, then measured; rows priced at the request's own rate; measured acceptance floors {s}\n", .{ c.verifyMs(1), c.verifyMs(6), c.draftMs(), if (env.on(.DSV41_SOLO_PRIOR_FLOOR)) "a confidence bin's prior (dsv41-solo-prior-floor)" else "a draft's estimate" });
     }
     return c.costs();
 }
@@ -711,6 +711,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
     const draft_ms = msSince(&watch);
+    const drafted = d.len;
     const costs = verifyCosts(self, pol.plain.ms);
     // The tokens the row choice expects of the rows it picked (none under a forced or pinned depth).
     var expect: ?f32 = null;
@@ -730,6 +731,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
     log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms rate={d:.0}\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms, 1000 * (rate orelse 0) });
+    if (env.on(.DSPARK_CONF_TRACE)) logConf(0, d.confidence[0..drafted], d.len, round.accepted);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
@@ -753,6 +755,14 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     return self.commitDsparkRound(allocator, round, st.n);
 }
 
+/// `dspark-conf-trace`: slot `slot`'s draft confidences (logits) in a round, the drafts it verified and those kept.
+pub fn logConf(slot: usize, conf: []const f32, verified: usize, accepted: u32) void {
+    var buf: [160]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    for (conf, 0..) |c, k| w.print("{s}{d:.2}", .{ if (k == 0) "" else "/", c }) catch break;
+    log.debug("[dspark-conf] slot={d} verified={d} kept={d} conf={s}\n", .{ slot, verified, accepted, w.buffered() });
+}
+
 pub fn sigmoid(x: f32) f32 {
     return 1 / (1 + @exp(-x));
 }
@@ -771,7 +781,13 @@ fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Cali
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
     const r = rate orelse return dflash_policy.chooseRows(p[0..n], costs);
-    if (acc) |a| dflash_policy.floorMeasured(a, p[0..n]);
+    if (acc) |a| {
+        if (env.on(.DSV41_SOLO_PRIOR_FLOOR)) {
+            var conf: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+            for (conf_logits[0..n], conf[0..n]) |c, *o| o.* = sigmoid(c);
+            dflash_policy.priorFloored(calib, a, conf[0..n], p[0..n]);
+        } else dflash_policy.floorMeasured(a, p[0..n]);
+    }
     return dflash_policy.chooseRowsAt(p[0..n], costs, r);
 }
 

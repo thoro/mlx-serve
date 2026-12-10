@@ -194,6 +194,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
     // `dsv41-group-costs`: the rows priced on the round costs this process measures, at the group's own rate.
     const measured = force == null and !bucketed and env.on(.DSV41_GROUP_COSTS);
+    // `dsv41-group-gate-plain`: the group's backoff weighs a drafted round against the plain step at its slots, and a
+    // slot with no token left for a draft does not stage.
+    const gate_plain = measured and env.on(.DSV41_GROUP_GATE_PLAIN);
+    const conf_trace = env.on(.DSPARK_CONF_TRACE);
+    const prior_floor = measured and env.on(.DSV41_GROUP_PRIOR_FLOOR);
     const gm = &xfm.dspark_group_measured;
     const block = dsv41_mod.groupBlock(mdl);
     // Measured: a slot's own backoff decides whether it would draft, the group's whether any slot does this round.
@@ -204,7 +209,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const idx = try gen.mtpLookupIndex(allocs[k]);
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
         const copy = if (force == 0) 0 else dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
-        const stage = copy == 0 and (if (gen.dspark_pol) |*pol| pol.drafting.groupStages(force, bucketed) else force != 0) and group_drafts;
+        const spent = gate_plain and caps[k] == 0;
+        const stage = copy == 0 and !spent and (if (gen.dspark_pol) |*pol| pol.drafting.groupStages(force, bucketed) else force != 0) and group_drafts;
         kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
         const ids_k = try gpa.alloc(u32, copy + 1);
         ids_k[0] = t1;
@@ -269,7 +275,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             .plain => unreachable,
         };
         // Measured: a drafted slot's draft is priced at no less than its own measured acceptance at its place.
-        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
+        // `dsv41-group-prior-floor`: the measured acceptance floors its confidence bin's prior instead.
+        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| {
+            if (prior_floor) {
+                var conf: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+                for (conf[0..avail], d.confidence[0..avail]) |*o, c| o.* = dspark.sigmoid(c);
+                dflash_policy.priorFloored(&pol.calib, &pol.acc, conf[0..avail], probs[k][0..avail]);
+            } else dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
+        };
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
@@ -391,6 +404,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         shareAllocatorClear(gens, k);
         switch (kind) {
             .stage => {
+                if (conf_trace) dspark.logConf(k, d.confidence[0..@min(d.confidence.len, block)], d.len, accepted[k]);
                 if (gen.dspark_pol) |*pol| for (d.confidence[0..d.len], 0..) |c, j| {
                     if (j > accepted[k]) break;
                     pol.calib.observe(dspark.sigmoid(c), j < accepted[k]);
@@ -418,7 +432,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
     if (measured) {
         // The table, the rate and the group's backoff learn the round; each staged slot's backoff is charged its drafts.
-        var r: dflash_policy.GroupMeasured.Round = .{ .slots = n, .staged = n_stage, .block = block, .rows = rows, .kept = kept, .held = !group_drafts, .verify_ms = verify_ms, .draft_ms = draft_ms, .round_ms = msOf(round_watch.read()) };
+        var r: dflash_policy.GroupMeasured.Round = .{ .slots = n, .staged = n_stage, .block = block, .rows = rows, .kept = kept, .held = !group_drafts, .gate_plain = gate_plain, .verify_ms = verify_ms, .draft_ms = draft_ms, .round_ms = msOf(round_watch.read()) };
         for (kinds[0..n], rows_k[0..n], accepted[0..n]) |kind, b, a| if (kind == .stage) {
             r.drafted += b;
             r.gained += a;

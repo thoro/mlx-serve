@@ -2744,6 +2744,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             log.info("deepseek_v41: dspark-group-block: a group round drafts {d} of the block's {d} tokens (rank 0's plan)\n", .{ m.ds_group_block, m.ds_block });
         }
         if (!worker and env.on(.DSV41_GROUP_COSTS)) log.info("deepseek_v41: dsv41-group-costs: group DSpark rounds price their rows on the round costs this process measures (seeded from the pair's 16-user rounds) at the group's rate, unless a forced depth or MLX_SERVE_DSV41_GROUP_BUCKETS decides; a [dspark-group] measured costs line every 64 rounds\n", .{});
+        if (!worker and env.on(.DSV41_GROUP_COSTS) and env.on(.DSV41_GROUP_PRIOR_FLOOR)) log.info("deepseek_v41: dsv41-group-prior-floor: a slot's measured acceptance floors a confidence bin's prior, not a draft's estimate\n", .{});
+        if (!worker and env.on(.DSV41_GROUP_COSTS) and env.on(.DSV41_GROUP_GATE_PLAIN)) log.info("deepseek_v41: dsv41-group-gate-plain: the group's backoff weighs a drafted round against the plain step at its slots; a slot with no token left for a draft does not stage\n", .{});
     }
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     {

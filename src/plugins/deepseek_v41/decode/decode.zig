@@ -219,6 +219,7 @@ test {
     _ = fixture;
     _ = @import("exact_test.zig");
     _ = @import("wide_verify_test.zig");
+    _ = @import("lone_verify_test.zig");
     _ = @import("rows_twin.zig");
     _ = @import("gap_spin.zig");
     _ = @import("host_gaps.zig");
