@@ -138,6 +138,7 @@ pub const Twin = struct {
 
     pub fn build() !Twin {
         var t: Twin = undefined;
+        t.wide = 2;
         var made: usize = 0;
         errdefer for (t.kerns[0..made]) |*k| k.deinit();
         for (served_variants) |v| {
