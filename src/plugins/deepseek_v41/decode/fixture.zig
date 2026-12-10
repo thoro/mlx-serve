@@ -2543,7 +2543,7 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
-test "dsv41 dense staged and memfed keep both ranks' prompt stream, mix and caches word for word; with the destination halves swapped they do not" {
+test "dsv41 dense memfed keeps both ranks' prompt stream, mix and caches word for word; with the destination halves swapped it does not" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const dense = @import("../prompt/dense_tiles.zig");
     const woa = @import("../prompt/woa_piece.zig");
@@ -2571,16 +2571,14 @@ test "dsv41 dense staged and memfed keep both ranks' prompt stream, mix and cach
         plain.set();
         woa.group_rows = null;
     }
+    // `dsv41-dense-memfed` and its control; the staged arm (a measured loser) keeps its launch-level words test.
     const arms = [_]Arm{
-        .{ .name = "staged single", .route = .staged, .staged = .single },
-        .{ .name = "staged double", .route = .staged, .staged = .double },
         .{ .name = "memfed", .route = .ultra, .memfed = true },
-        .{ .name = "staged swapped", .route = .staged, .staged = .swapped, .planted = true },
         .{ .name = "memfed swapped", .route = .ultra, .memfed = true, .planted = true },
     };
     const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .dense_t = dense.pair };
-    // 8192 rows: every launch aligned to its tile; 4091: ragged launches keep MLX's loop.
-    for ([_]usize{ 8192, 4091 }) |rows| {
+    // 8192 rows: every launch aligned to its tile (ragged launches: `dsv41 dense staged`'s 1000-row words test).
+    for ([_]usize{8192}) |rows| {
         const in = blk: {
             const f = try Fixture.init(gpa, opts);
             defer f.deinit();
@@ -2604,8 +2602,8 @@ test "dsv41 dense staged and memfed keep both ranks' prompt stream, mix and cach
             var label: [64]u8 = undefined;
             const same = try sameStream(gpa, try std.fmt.bufPrint(&label, "dense {s}, {d} rows", .{ arm.name, rows }), want, got);
             if (arm.planted) {
-                // Planted: the aligned chunk's launches took the arm's call.
-                if (rows == 8192) try std.testing.expect(!same);
+                // Planted: the chunk's launches took the arm's call.
+                try std.testing.expect(!same);
                 continue;
             }
             try std.testing.expect(same);
