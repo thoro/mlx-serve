@@ -3,7 +3,8 @@
 // plan[1 + v] (v = 0..V) the first slot of entry v, then S, zeros past it up to plan[1 + S]; plan[2 + S + i] the slots
 // (r * TOPK + j), expert by expert, each in slot order. FAST: a slot's thread counts its expert and marks its row in
 // the expert's bits, so a slot's place is a popcount and no thread walks every slot (an expert a row routes to twice
-// keeps the walk); 0: a thread an expert walks the slots.
+// keeps the walk); 0: a thread an expert walks the slots. ONE: an expert of at most ONE slots is one entry (0: none).
+// EVEN: an expert's entries are near-equal (the first ones a slot larger), not runs of SPAN and a rest.
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -43,7 +44,7 @@ for (uint base = 0; base < uint(E); base += TPG) {
       for (uint i = 0; i < n; ++i) c += uint(keys[i] == e);
     }
   }
-  const uint2 v = uint2(c, (c + SPAN - 1) / SPAN);
+  const uint2 v = uint2(c, ONE != 0 && c <= uint(ONE) ? min(c, 1u) : (c + SPAN - 1) / SPAN);
   const uint2 pre = uint2(simd_prefix_exclusive_sum(v.x), simd_prefix_exclusive_sum(v.y));
   const uint2 tot = uint2(simd_sum(v.x), simd_sum(v.y));
   if (lane == 0) sums[sg] = tot;
@@ -55,7 +56,7 @@ for (uint base = 0; base < uint(E); base += TPG) {
   }
   if (e < uint(E)) {
     first[e] = at.x;
-    for (uint j = 0; j < v.y; ++j) plan[1 + at.y + j] = at.x + j * SPAN;
+    for (uint j = 0; j < v.y; ++j) plan[1 + at.y + j] = at.x + (EVEN != 0 ? j * (c / v.y) + min(j, c % v.y) : j * SPAN);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }

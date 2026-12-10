@@ -84,6 +84,12 @@ pub const Tune = struct {
     /// The order the down pass's simdgroups take its items in: 0 entry by entry, 1 column block by column block
     /// (every entry in turn).
     dmix: u8 = 0,
+    /// An expert's plan entries are near-equal (5 slots: 3 + 2), not runs of `span` and a rest (4 + 1).
+    even: bool = false,
+    /// An expert of at most `one` slots is one plan entry whatever `span` is (0: none): no second pass over it.
+    one: u8 = 0,
+    /// Rows a shared pass of the down launch takes (0: `sharedRows`).
+    dsrg: u8 = 0,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -139,6 +145,17 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     // `m4` with the twin and the gate's deal from 5 rows (s1: a lone 5-row verify -18 us a layer; from 4 or 3 rows it loses).
     .{ .name = "m4f5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1 } },
+    // `m4f5` with the plan's cut of an expert's slots changed (the same slots, each in one pass): near-equal entries
+    // of at most 4 or 3 (`e4`, `e3`), runs of 2 (`s2`), one entry up to 4 slots and near-equal entries of 3 or 2 or
+    // runs of 3 past it (`o4e3`, `o4e2`, `o4s3`); `ds8`: shared down passes of 8 rows.
+    .{ .name = "m4f5-e4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .even = true } },
+    .{ .name = "m4f5-e3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 3, .dmix = 1, .even = true } },
+    .{ .name = "m4f5-s2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1 } },
+    .{ .name = "m4f5-o4e3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 3, .dmix = 1, .even = true, .one = 4 } },
+    .{ .name = "m4f5-o4e2", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4 } },
+    .{ .name = "m4f5-o4s3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 3, .dmix = 1, .one = 4 } },
+    .{ .name = "m4f5-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dsrg = 8 } },
+    .{ .name = "m4f5-o4e2-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .even = true, .one = 4, .dsrg = 8 } },
     .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
     .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
@@ -388,9 +405,13 @@ pub fn planWords(rows: usize, topk: usize) usize {
     return 2 + 2 * rows * topk;
 }
 
-/// Slots a plan entry holds: a pass's with `split`, else an expert's.
-fn planSpan(topk: usize, t: Tune) usize {
-    return if (t.split) spanOf(t) else twin_rows * topk;
+/// How the plan cuts an expert's slots into entries: runs of `span`, or with `even` near-equal entries of at most
+/// `span`; an expert of at most `one` slots is one entry.
+pub const Cut = struct { span: usize, even: bool = false, one: usize = 0 };
+
+/// A deal's cut: a pass's slots an entry with `split`, else an expert's.
+fn planCut(topk: usize, t: Tune) Cut {
+    return if (t.split) .{ .span = spanOf(t), .even = t.even, .one = t.one } else .{ .span = twin_rows * topk };
 }
 
 fn spanOf(t: Tune) usize {
@@ -400,11 +421,9 @@ fn spanOf(t: Tune) usize {
 /// `t` as the down pass reads it: its own slots a pass over the plan's entries, the shared passes as the deal says.
 fn downTune(t: Tune) Tune {
     var d = t;
-    if (t.drg != 0) {
-        d.span = @intCast(spanOf(t));
-        d.srg = @intCast(t.sharedRows());
-        d.rg = t.drg;
-    }
+    d.span = @intCast(spanOf(t));
+    d.srg = if (t.dsrg != 0) t.dsrg else @intCast(t.sharedRows());
+    if (t.drg != 0) d.rg = t.drg;
     return d;
 }
 
@@ -431,7 +450,8 @@ fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 /// The twin's plan of `idx` `[rows, topk]` (ids below `experts`): `planWords` u32.
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, rows: usize, topk: usize, experts: usize, t: Tune) !A {
     const shape = [_]c_int{ci(planWords(rows, topk))};
-    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ plan_threads, 1 }, plan_threads, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", plan_threads }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", @intFromBool(t.plan) } }, false);
+    const cut = planCut(topk, t);
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ plan_threads, 1 }, plan_threads, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", plan_threads }, .{ "SPAN", cut.span }, .{ "FAST", @intFromBool(t.plan) }, .{ "ONE", cut.one }, .{ "EVEN", @intFromBool(cut.even) } }, false);
 }
 
 /// The twin's gate/up over a call `upArgs` checked: `moeUp`'s output.
@@ -457,19 +477,21 @@ pub fn runTwinSum(sc: *dsv41.Scope, kern: Kernels, rows: usize, topk: usize, n: 
     return twinLaunch(sc, kern.twin_sum, &.{ parts, x1, post, comb }, &shape, .bfloat16, .{ n, rows }, @min(twin_threads, n), &.{ .{ "N", n }, .{ "TOPK", topk }, .{ "HC", hc } }, true);
 }
 
-/// The plan `dec_moe_fp4_twin_plan` writes for `ids` (`[R, topk]` row-major, each below `experts`), entries of up to
-/// `span` slots, into `out` (`planWords`): the host's copy the contract and the tests read.
-pub fn planOf(ids: []const u32, experts: usize, span: usize, out: []u32) void {
+/// The plan `dec_moe_fp4_twin_plan` writes for `ids` (`[R, topk]` row-major, each below `experts`), an expert's slots
+/// cut into entries as `cut` says, into `out` (`planWords`): the host's copy the contract and the tests read.
+pub fn planOf(ids: []const u32, experts: usize, cut: Cut, out: []u32) void {
     @memset(out, 0);
     var n: u32 = 0;
     var at: u32 = 0;
     for (0..experts) |e| {
-        const first = at;
+        const c: u32 = @intCast(std.mem.count(u32, ids, &[_]u32{@intCast(e)}));
+        const entries: u32 = if (c <= cut.one) @min(c, 1) else @intCast((c + cut.span - 1) / cut.span);
+        for (0..entries) |j| {
+            const k: u32 = @intCast(j);
+            out[1 + n] = at + if (cut.even) k * (c / entries) + @min(k, c % entries) else k * @as(u32, @intCast(cut.span));
+            n += 1;
+        }
         for (ids, 0..) |id, i| if (id == e) {
-            if ((at - first) % span == 0) {
-                out[1 + n] = at;
-                n += 1;
-            }
             out[2 + ids.len + at] = @intCast(i);
             at += 1;
         };
@@ -900,17 +922,17 @@ fn addPlan(k: anytype, experts: usize) !void {
     for (ids, k.in(5)) |*id, v| id.* = @intFromFloat(v);
     const words = try k.scratch().alloc(u32, planWords(R, TOPK));
     defer k.scratch().free(words);
-    planOf(ids, experts, planSpan(TOPK, twin_tune), words);
+    planOf(ids, experts, planCut(TOPK, twin_tune), words);
     for (try k.add(.uint32, &.{words.len}), words) |*o, w| o.* = @floatFromInt(w);
 }
 
 /// The plan: shape rows = R, n = experts, k = picks a row; entries of `Params.span` slots (0: an expert's); exact
 /// against `planOf`.
 const TwinPlanK = struct {
-    pub const Params = struct { span: usize = 0, fast: bool = false };
+    pub const Params = struct { span: usize = 0, fast: bool = false, even: bool = false, one: usize = 0 };
 
-    fn span(p: Params, s: Shape) usize {
-        return if (p.span == 0) twin_rows * s.k else p.span;
+    fn cut(p: Params, s: Shape) Cut {
+        return .{ .span = if (p.span == 0) twin_rows * s.k else p.span, .even = p.even, .one = p.one };
     }
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
@@ -921,8 +943,10 @@ const TwinPlanK = struct {
         g.int("TOPK", s.k);
         g.int("NMAX", twin_rows * s.k);
         g.int("TPG", plan_threads);
-        g.int("SPAN", span(p, s));
+        g.int("SPAN", cut(p, s).span);
         g.int("FAST", @intFromBool(p.fast));
+        g.int("ONE", p.one);
+        g.int("EVEN", @intFromBool(p.even));
         return g;
     }
 
@@ -942,7 +966,7 @@ const TwinPlanK = struct {
         for (ids, k.in(0)) |*id, v| id.* = @intFromFloat(v);
         const words = try k.scratch().alloc(u32, out.len);
         defer k.scratch().free(words);
-        planOf(ids, k.shape.n, span(k.p, k.shape), words);
+        planOf(ids, k.shape.n, cut(k.p, k.shape), words);
         for (out, words) |*o, w| o.* = @floatFromInt(w);
     }
 
@@ -1183,6 +1207,14 @@ pub fn register(set: *kc.Set) !void {
         .out = .u32,
         .nan = .{ .stated = "integer routes in, integer plan out" },
         .served = &.{ .{ .rows = 16, .n = 384, .k = TOPK }, .{ .rows = 1, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 8, .k = TOPK }, .{ .rows = 5, .n = twin_experts, .k = 16 }, .{ .rows = twin_rows, .n = twin_experts, .k = 16 } },
+    });
+    inline for (.{ .{ 4, true, 0, "dsv41 dec moe_fp4 twin plan (counts and row bits, near-equal entries of at most 4 slots)" }, .{ 3, true, 0, "dsv41 dec moe_fp4 twin plan (counts and row bits, near-equal entries of at most 3 slots)" }, .{ 2, true, 4, "dsv41 dec moe_fp4 twin plan (counts and row bits, one entry up to 4 slots, near-equal entries of 2 past it)" }, .{ 3, false, 4, "dsv41 dec moe_fp4 twin plan (counts and row bits, one entry up to 4 slots, runs of 3 past it)" } }) |f| try kit.add(set, TwinPlanK, &plan_l, .{ .span = f[0], .fast = true, .even = f[1], .one = f[2] }, .{
+        .name = f[3],
+        .accum = .none,
+        .depth = noDepth,
+        .out = .u32,
+        .nan = .{ .stated = "integer routes in, integer plan out" },
+        .served = &.{ .{ .rows = 16, .n = 384, .k = TOPK }, .{ .rows = 1, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 8, .k = TOPK } },
     });
     // The twin's rows: 1 to `twin_rows` over 8 experts, so most experts take several passes of `twin_tune.rg` slots.
     const rows_tile: spec.Tile = .{ .size = twin_tune.rg, .step = 1, .min = 1 };
@@ -1541,7 +1573,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm" };
+const ffn_deals = [_][]const u8{ "default", "m4f5", "m4f5-e4", "m4f5-e3", "m4f5-s2", "m4f5-o4e3", "m4f5-o4e2", "m4f5-o4s3", "m4f5-ds8", "m4f5-o4e2-ds8", "m5" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1618,7 +1650,7 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    for ([_]Tune{ twin_tune, dealNamed("m4").? }) |t| {
+    for ([_]Tune{ twin_tune, dealNamed("m4").?, dealNamed("m4f5-e4").?, dealNamed("m4f5-o4e2-ds8").? }) |t| {
         const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
         defer gpa.free(twin);
         try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
@@ -1701,13 +1733,26 @@ test "dsv41 dec moe_fp4 twin: a tensor rank's load takes the deal dsv41-twin-tun
 test "dsv41 dec moe_fp4 twin: the host plan lists the union in expert order, each expert's slots in slot order" {
     const ids = [_]u32{ 3, 0, 3, 3, 2, 0 };
     var out: [planWords(1, 6)]u32 = undefined;
-    planOf(&ids, 4, 64, &out);
+    planOf(&ids, 4, .{ .span = 64 }, &out);
     // 3 entries (experts 0, 2, 3) from slots 0, 2, 3 of 6, zeros to word 7; the slots: expert 0's 1 and 5, 2's 4, 3's
     // 0, 2, 3.
     try testing.expectEqualSlices(u32, &.{ 3, 0, 2, 3, 6, 0, 0, 0, 1, 5, 4, 0, 2, 3 }, &out);
     // Runs of 2 slots: expert 3's three slots are two entries.
-    planOf(&ids, 4, 2, &out);
+    planOf(&ids, 4, .{ .span = 2 }, &out);
     try testing.expectEqualSlices(u32, &.{ 4, 0, 2, 3, 5, 6, 0, 0, 1, 5, 4, 0, 2, 3 }, &out);
+    // One entry up to 3 slots: expert 3's three slots stay one entry at runs of 2.
+    planOf(&ids, 4, .{ .span = 2, .one = 3 }, &out);
+    try testing.expectEqualSlices(u32, &.{ 3, 0, 2, 3, 6, 0, 0, 0, 1, 5, 4, 0, 2, 3 }, &out);
+    // Near-equal entries: 5 slots of one expert at most 4 an entry are 3 + 2 (runs: 4 + 1), 9 at most 4 are 3 + 3 + 3.
+    const five = [_]u32{ 1, 1, 1, 1, 1, 0 };
+    planOf(&five, 4, .{ .span = 4, .even = true }, &out);
+    try testing.expectEqualSlices(u32, &.{ 3, 0, 1, 4, 6, 0, 0, 0, 5, 0, 1, 2, 3, 4 }, &out);
+    planOf(&five, 4, .{ .span = 4 }, &out);
+    try testing.expectEqualSlices(u32, &.{ 3, 0, 1, 5, 6, 0, 0, 0, 5, 0, 1, 2, 3, 4 }, &out);
+    const nine = [_]u32{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0 };
+    var out2: [planWords(2, 6)]u32 = undefined;
+    planOf(&nine, 4, .{ .span = 4, .even = true }, &out2);
+    try testing.expectEqualSlices(u32, &.{ 4, 0, 3, 6, 9, 12 }, out2[0..6]);
     try testing.expectEqual(@as(usize, 4), twinCols(64, 8, 2) * twinCols(32, 8, 2));
     try testing.expectEqual(@as(usize, 1), twinCols(24, 8, 2));
     // The grid covers the plan's items (at most one entry an expert, plus the shared) up to its cap.
@@ -1780,6 +1825,18 @@ fn twinDrift(a: std.mem.Allocator, kern: Kernels, rows: usize) !void {
             var t = twin_tune;
             t.plan = fast;
             try testing.expectEqualSlices(u8, host, try c.rig.bytesOf(&.{try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, t)}));
+            // Each cut of an expert's slots against the host's plan of the same routes.
+            for ([_]Tune{ .{ .split = true, .span = 4, .even = true }, .{ .split = true, .span = 3, .even = true }, .{ .split = true, .span = 2, .even = true, .one = 4 }, .{ .split = true, .span = 3, .one = 4 } }) |cut_t| {
+                var ct = cut_t;
+                ct.plan = fast;
+                const ids = try a.alloc(u32, rows * TOPK);
+                defer a.free(ids);
+                @memcpy(std.mem.sliceAsBytes(ids), try c.rig.bytesOf(&.{c.args[5]}));
+                const want = try a.alloc(u32, planWords(rows, TOPK));
+                defer a.free(want);
+                planOf(ids, 8, planCut(TOPK, ct), want);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), try c.rig.bytesOf(&.{try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, ct)}));
+            }
         }
         var g = none_up;
         g.k = 2048;
@@ -2323,8 +2380,9 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         std.debug.print("[route-bench] rows={d} sets={d} experts={d:.1} (+1 shared, {d:.2} MB an expert on this rank) floor={d:.1} us: twin {d:.1} us ({d:.0}% of floor), launches in 16-row slices {d:.1} us ({d:.0}% of floor), sorted experts {d:.1} us ({d:.0}% of floor)\n", .{ rows, n, experts, per[0] / 1e6, floor_us, us[0], 100 * floor_us / us[0], us[1], 100 * floor_us / us[1], us[2], 100 * floor_us / us[2] });
         // The twin's other deals, one line each, against the same dependency op.
         for (bench_tunes[1..]) |bt| {
-            // The gate is not in this chain; the older deals are measured (TW2B).
-            if (bt.t.gate != 1 or benchSkips(bt.name)) continue;
+            // The gate is not in this chain, so a deal that differs by its gate alone is skipped (the `m4f5` family
+            // is timed whole: its twin part is what differs); the older deals are measured (TW2B).
+            if ((bt.t.gate != 1 and !std.mem.startsWith(u8, bt.name, "m4f5")) or benchSkips(bt.name)) continue;
             var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = bt.t, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
             defer c.free();
             const t_us = dealUs(&c, dep_us) catch |e| {
