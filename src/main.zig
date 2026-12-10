@@ -160,7 +160,7 @@ fn printUsage(io: std.Io) void {
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
-        \\                      [--ring] [--soak N | --soak-secs S] [--chain]
+        \\                      [--ring] [--soak N | --soak-secs S] [--chain] [--sum-sweep]
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the

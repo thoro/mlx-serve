@@ -3189,6 +3189,7 @@ pub const ring_steps = [_]RingStep{
 
 pub const ProbeMode = enum {
     standard,
+    sum_sweep,
     chain,
     pair_soak,
     ring,
@@ -3210,6 +3211,7 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     var soak_secs: u64 = 0;
     var chain = false;
     var ring = false;
+    var sum_sweep = false;
     var rest: [16][]const u8 = undefined;
     var n_rest: usize = 0;
     var ai: usize = 0;
@@ -3224,6 +3226,8 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             soak_secs = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
             if (soak_secs == 0) return error.InvalidArgs;
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--sum-sweep")) {
+            sum_sweep = true;
         } else if (std.mem.eql(u8, args[ai], "--chain")) {
             chain = true;
         } else if (std.mem.eql(u8, args[ai], "--ring")) {
@@ -3234,9 +3238,12 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             n_rest += 1;
         }
     }
-    if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
+    if ((chain or sum_sweep) and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
-    const mode: ProbeMode = if (chain)
+    if (sum_sweep and (chain or cfg.size != 2)) return error.InvalidArgs;
+    const mode: ProbeMode = if (sum_sweep)
+        .sum_sweep
+    else if (chain)
         .chain
     else if (ring)
         (if (soak > 0 or soak_secs > 0) .ring_soak else .ring)
@@ -3368,7 +3375,62 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
     log.info("[dist-probe] ring soak rank {d}/{d}: {d} laps clean\n", .{ link.rank, link.size, laps });
 }
 
-/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
+/// Compare the complete result before timing. Distinct rank inputs expose a dropped or misplaced piece.
+fn sumSweep(io: std.Io, link: *const Link) !void {
+    const gpa = std.heap.c_allocator;
+    var rng = std.Random.DefaultPrng.init(512 + link.rank);
+    const iters = 200;
+    for ([_]usize{ 64, 256, 448, 480, 512, 520, 545, 600, 768, 1024, 2048, 4096 }) |kib| {
+        const bytes = kib * 1024;
+        const n = bytes / @sizeOf(u16);
+        const words = try gpa.alloc(u16, n);
+        defer gpa.free(words);
+        for (words) |*w| w.* = (rng.random().int(u16) & 0x83ff) | 0x3c00;
+        const x = mlx.mlx_array_new_data(words.ptr, &.{@intCast(n)}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const baseline = try link.allSum(x);
+        defer _ = mlx.mlx_array_free(baseline);
+        try evalOne(baseline);
+        const split = try dsv41_mod.sum_split.reduce(gpa, x, link);
+        defer _ = mlx.mlx_array_free(split);
+        try evalOne(split);
+        const same = std.mem.eql(u16, mlx.mlx_array_data_bfloat16(baseline).?[0..n], mlx.mlx_array_data_bfloat16(split).?[0..n]);
+        const mismatch = mlx.mlx_array_new_int(@intFromBool(!same));
+        defer _ = mlx.mlx_array_free(mismatch);
+        const mismatches = try link.allSum(mismatch);
+        defer _ = mlx.mlx_array_free(mismatches);
+        var count: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&count, mismatches));
+        if (count != 0) {
+            log.err("[dist-probe] split sum differs at {d} B on {d} ranks\n", .{ bytes, count });
+            return error.DistSumMismatch;
+        }
+
+        var total = [2]u64{ 0, 0 };
+        var best: [2]u64 = @splat(std.math.maxInt(u64));
+        for (0..iters + 6) |i| {
+            for (0..2) |j| {
+                const arm = (i + j) % 2;
+                var sw = io_util.Stopwatch.init(io);
+                const result = if (arm == 0) try link.allSum(x) else try dsv41_mod.sum_split.reduce(gpa, x, link);
+                defer _ = mlx.mlx_array_free(result);
+                try evalOne(result);
+                const ns = sw.read();
+                if (i >= 6) {
+                    total[arm] += ns;
+                    best[arm] = @min(best[arm], ns);
+                }
+            }
+        }
+        for ([_][]const u8{ "all_sum", "all_sum_split" }, total, best) |arm, sum, min| {
+            log.info("[dist-probe] {s} {d} B: mean {d:.1} us, best {d:.1} us\n", .{
+                arm, bytes, @as(f64, @floatFromInt(sum)) / (iters * 1000), @as(f64, @floatFromInt(min)) / 1000,
+            });
+        }
+    }
+}
+
+/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain] [--sum-sweep]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     const probe = try parseProbeArgs(args);
@@ -3379,6 +3441,7 @@ pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     switch (probe.mode) {
         .pair_soak => return soakLink(io, &link, probe.next, probe.soak_iters, s),
         .chain => return chainProbe(io, &link, s),
+        .sum_sweep => return sumSweep(io, &link),
         .ring => return ringProbe(io, &link, probe.steps, s),
         .ring_soak => return soakRing(io, &link, probe.soak_iters, probe.soak_secs, s),
         .standard => {},
@@ -4471,6 +4534,17 @@ test "dist N-rank: chooseSplits partitions layers contiguously with non-empty sp
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(8, 4, &.{ 100, 100, 100, 100 }, null, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 10, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 40, &buf));
+}
+
+test "dist-probe sum sweep accepts the pair and rejects competing modes" {
+    const pair = .{ "--rank", "1", "--coordinator", "192.168.0.1:49180", "--device", "rdma_en3+rdma_en4" };
+    const sweep = try parseProbeArgs(&(.{"--sum-sweep"} ++ pair));
+    try std.testing.expectEqual(ProbeMode.sum_sweep, sweep.mode);
+    try std.testing.expectEqual(@as(u32, 1), sweep.cfg.rank);
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--chain" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--ring", "--sum-sweep" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--soak", "10" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--size", "3" })));
 }
 
 test "dist N-rank: dist-probe ring CLI parsing and plan generation for N = 2..8" {
