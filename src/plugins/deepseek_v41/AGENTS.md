@@ -20,11 +20,12 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `fixtures/`: proof tapes recorded from the legacy forward (`fixtures/MANIFEST.md`).
 - `contract.zig`: kernel contract registrations of `kernels/*.metal`.
 - `decode/`: the fused decode kernels (`kernels/dec_*.metal`, one file a stage) a step or verify of up to `max_rows`
-  rows runs through `blockFused`; `decode/fixture.zig` builds release-shape layers on random weights for their
-  equivalence tests and the `DSV41_DEC_UBENCH` meters.
+  rows runs through `blockFused`, the top-k's also a tensor pair's wide index picks (`topk.selectWide`);
+  `decode/fixture.zig` builds release-shape layers on random weights for their tests and the `DSV41_DEC_UBENCH` meters.
 - `prompt/`: the wide prompt layers' exact rewrites (each file's header names its change and gain): the gather's
   kernels (`attn_core`, `q_tail`, `scratch_attn` regions and ring), the hc and router fusions (`hc_fuse`, `gate_gemm`),
-  span grouping (`idx_group`), a chunk's lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
+  span grouping (`idx_group`), a NAX pair's int8 index scorer (`idx_int8`), a full piece's `wo_a` as one launch
+  (`woa_piece`), a chunk's lead and half cut (`chunk_plan`), buffers kept or reused (`transient_keep`,
   `scratch_x1` on `scratch`), Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own
   pieces (`wide_early`, `woa_rows`, `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/stage_attn.zig` a batched draft's stage

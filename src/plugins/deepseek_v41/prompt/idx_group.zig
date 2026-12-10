@@ -83,6 +83,32 @@ pub fn partRows(rows: usize, nb: usize, topk: usize, ranks: usize) usize {
     return rows / ranks;
 }
 
+/// A tensor pair's split span that sees fewer keys than this keeps its own count: its score matrix is a few megabytes,
+/// and the step past a class would be a larger share of it.
+pub const pad_min_keys: usize = 8192;
+/// The scorers' key tile. A padded count is an odd number of them.
+pub const tile_keys: usize = 32;
+
+/// The keys a tensor pair's split span's scores are made over: `nb` (what its last row sees) rounded up to its class
+/// (an eighth of the power of two at or below it) plus a key tile, else the last odd count of tiles in `present`. A
+/// chunk asks for few sizes, which MLX's pool hands back; an odd count keeps rows off one cache index.
+pub fn padKeys(nb: usize, present: usize) usize {
+    if (nb < pad_min_keys or present <= nb) return nb;
+    const class = std.math.floorPowerOfTwo(usize, nb) / 8;
+    const up = (nb + class - 1) / class * class + tile_keys;
+    if (up <= present) return up;
+    const last = ((present / tile_keys - 1) | 1) * tile_keys;
+    return if (last >= nb) last else nb;
+}
+
+/// The padded count `padKeys` would give without its step off the class: a multiple of the class, or `present`. The
+/// bench runs it beside `padKeys` to show what the row stride costs.
+pub fn padKeysAligned(nb: usize, present: usize) usize {
+    if (nb < pad_min_keys or present <= nb) return nb;
+    const class = std.math.floorPowerOfTwo(usize, nb) / 8;
+    return @min(present, (nb + class - 1) / class * class);
+}
+
 // ── tests ──
 const testing = std.testing;
 
@@ -278,6 +304,62 @@ test "idx_group: a span splits into whole score tiles, one part a rank, or not a
     try testing.expectEqual(@as(usize, 0), partRows(256, 511, 512, 2));
     try testing.expectEqual(@as(usize, 0), partRows(256, 4096, 512, 1));
     try testing.expectEqual(@as(usize, 0), partRows(256, 4096, 512, 0));
+}
+
+test "idx_group: a chunk's spans share a few padded key counts, each an odd count of key tiles within the keys present" {
+    // A 32768-row chunk ending at 262144 keys (ratio 2): each span sees 128 keys more. The class is past the keys
+    // present, so every span but the last takes the last odd count of key tiles; the last sees every key.
+    for (0..127) |k| try testing.expectEqual(@as(usize, 262144 - 32), padKeys(262144 - 16384 + (k + 1) * 128, 262144));
+    try testing.expectEqual(@as(usize, 262144), padKeys(262144, 262144));
+    // A short position: a class boundary plus a tile while it fits, then the last odd count.
+    try testing.expectEqual(@as(usize, 53248 + 32), padKeys(49280, 65536));
+    try testing.expectEqual(@as(usize, 61440 + 32), padKeys(61440, 65536));
+    try testing.expectEqual(@as(usize, 65536 - 32), padKeys(61568, 65536));
+    // Nothing to pad into, or a span under the least count: its own keys.
+    try testing.expectEqual(@as(usize, 16000), padKeys(16000, 16000));
+    try testing.expectEqual(@as(usize, 16000), padKeys(16000, 100));
+    try testing.expectEqual(@as(usize, 16000), padKeys(16000, 16016));
+    try testing.expectEqual(@as(usize, 8064), padKeys(8064, 1 << 20));
+    try testing.expectEqual(@as(usize, 0), padKeys(0, 4096));
+    // The aligned count is the class boundary itself, or the keys present.
+    try testing.expectEqual(@as(usize, 262144), padKeysAligned(250000, 262144));
+    try testing.expectEqual(@as(usize, 53248), padKeysAligned(49280, 65536));
+}
+
+test "idx_group: at every chunk position a padded count holds its span, steps rows off one cache index, and a chunk pays under 13% more cells" {
+    const chunk_keys = 16384;
+    const span_keys = 128;
+    var end: usize = chunk_keys;
+    while (end <= 1 << 20) : (end += chunk_keys / 2) {
+        var real: usize = 0;
+        var padded: usize = 0;
+        var sizes: usize = 0;
+        var last: usize = 0;
+        for (0..chunk_keys / span_keys) |k| {
+            const nb = end - chunk_keys + (k + 1) * span_keys;
+            const w = padKeys(nb, end);
+            try testing.expect(w >= nb and w <= end);
+            // A span's own share: at most an eighth and a tile more.
+            try testing.expect((w - nb) * 8 <= nb + 8 * tile_keys);
+            if (w != nb) try testing.expect(w % tile_keys == 0 and (w / tile_keys) % 2 == 1);
+            real += nb;
+            padded += w;
+            sizes += @intFromBool(w != last);
+            last = w;
+        }
+        try testing.expect(padded * 100 <= real * 113);
+        // Past the least count a chunk's 128 spans take a few sizes; from 131072 keys at most three (a class, the
+        // last odd count, the last span's own), and two where the chunk ends on a multiple of its keys.
+        if (end - chunk_keys >= pad_min_keys) try testing.expect(sizes <= 16);
+        if (end >= 131072) try testing.expect(sizes <= 3);
+        if (end >= 147456 and end % chunk_keys == 0) try testing.expectEqual(@as(usize, 2), sizes);
+    }
+    // Keys present far past the span, any count: still an odd count of tiles, under 13% more.
+    var nb: usize = pad_min_keys;
+    while (nb < 1 << 20) : (nb += 1000 + nb / 7) {
+        const w = padKeys(nb, 1 << 21);
+        try testing.expect(w > nb and w * 100 <= nb * 113 and w % tile_keys == 0 and (w / tile_keys) % 2 == 1);
+    }
 }
 
 // The split on a synthetic case: a CPU model of an index layer without candidate blocks (an encoder source), each row's

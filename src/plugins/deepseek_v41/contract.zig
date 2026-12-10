@@ -19,6 +19,7 @@ const gtwin = @import("decode/gemv_twin.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 const rtwin = @import("decode/rows_twin.zig");
 const ggemm = @import("prompt/gate_gemm.zig");
+const wpiece = @import("prompt/woa_piece.zig");
 const markov = @import("spec/markov.zig");
 const mplan = @import("spec/markov_plan.zig");
 const fa = @import("prompt/flash_attn.zig");
@@ -984,7 +985,7 @@ fn idxFillWide(k: anytype, f: Fill, rng: std.Random, it: usize) !void {
     }
 }
 
-const IdxNaxWide = struct {
+pub const IdxNaxWide = struct {
     pub const Params = struct { ih: usize = IH };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
@@ -2249,6 +2250,90 @@ const CombineEpi = struct {
         const M = k.shape.rows;
         const N = k.shape.n;
         return k.rig.bytesOf(&.{try v41.flatKernel(&sc, kern, &.{ k.args[2], k.args[3], sh }, &.{ ci(M), ci(N) }, act, M * N, &.{ .{ .name = "D", .v = ci(N) }, .{ .name = "K", .v = TOPK } })});
+    }
+};
+
+// ── prompt/woa_piece.zig: a full piece's grouped wo_a as one launch, stored as wo_b's rows ──
+
+/// `rows` spans of grouped heads `[groups, rs, K]` (a piece's parts) by the weight `[groups, n, K]`, stored at
+/// `[rows rs, groups n]`: each output one f32 dot over K, rounded once to bf16, as MLX's matmul a span and the regroup.
+const WoaPiece = struct {
+    pub const Params = struct { tile: wpiece.Tile = wpiece.tile, rs: usize = 128, groups: usize = 2 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const t = p.tile;
+        if (s.rows == 0 or s.rows > wpiece.max_parts or p.rs % t.bm != 0 or s.n == 0 or s.n % t.bn != 0 or s.k == 0 or s.k % t.bk != 0) return null;
+        var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
+        g.out(&.{ ci(s.rows * p.rs), ci(p.groups * s.n) }, act);
+        g.dtype("T", act);
+        g.int("BM", t.bm);
+        g.int("BN", t.bn);
+        g.int("BK", t.bk);
+        g.int("WM", t.wm);
+        g.int("WN", t.wn);
+        g.int("SWZ", t.swz);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const P = k.shape.rows;
+        const G = k.p.groups;
+        const RS = k.p.rs;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        var xs: [wpiece.max_parts][]f64 = undefined;
+        for (xs[0..P]) |*x| x.* = try k.add(act, &.{ G, RS, K });
+        // The inputs past the parts, never read (the launch binds them to the last part). Eight elements: MLX passes
+        // a smaller input in the constant address space, which the kernel's device pointers cannot take.
+        for (P..wpiece.max_parts) |_| _ = try k.add(act, &.{8});
+        const w = try k.add(act, &.{ G, N, K });
+        (try k.add(.uint32, &.{1}))[0] = @floatFromInt(P);
+        for (xs[0..P]) |x| kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, w, -2, 2);
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(xs[0], G * RS, K),
+            // GateGemm's rows (a short row's larger terms push fp16's partial sums out of range) in every part and group.
+            .stress => {
+                try stressDot(rng, xs[0][0..K], w[0 .. N * K], N, K, 64, if (K <= 1024) 64 else 7, k.scratch());
+                for (xs[0..P], 0..) |x, i| for (0..G * RS) |r| if (i > 0 or r > 0) @memcpy(x[r * K ..][0..K], xs[0][0..K]);
+                for (1..G) |g| @memcpy(w[g * N * K ..][0 .. N * K], w[0 .. N * K]);
+            },
+        }
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * p.rs * p.groups * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const G = k.p.groups;
+        const RS = k.p.rs;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const w = k.in(wpiece.max_parts);
+        const t = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(t);
+        for (0..k.shape.rows) |part| for (0..G) |g| for (0..RS) |r| for (0..N) |j| {
+            var m: f64 = 0;
+            for (t, k.in(part)[(g * RS + r) * K ..][0..K], w[(g * N + j) * K ..][0..K]) |*v, a, b| {
+                v.* = a * b;
+                m += @abs(v.*);
+            }
+            const at = (part * RS + r) * G * N + g * N + j;
+            out[at] = sum.of(t);
+            mag[at] = m;
+        };
+    }
+
+    /// MLX's matmul a span (its regular NAX kernel over the groups), then the regroup's copy into the rows.
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        const wt = try sc.transpose(k.args[wpiece.max_parts], &.{ 0, 2, 1 });
+        var oas: [wpiece.max_parts]A = undefined;
+        for (oas[0..k.shape.rows], 0..) |*o, i| o.* = try sc.matmul(k.args[i], wt);
+        return k.rig.bytesOf(&.{try v41.regroupRows(&sc, oas[0..k.shape.rows], true)});
     }
 };
 
@@ -4899,7 +4984,7 @@ const MoeDnGguf = struct {
 fn depthHc(_: Shape) usize {
     return HC;
 }
-fn depthIdx(s: Shape) usize {
+pub fn depthIdx(s: Shape) usize {
     return s.k + IH;
 }
 fn depthSoftmax(s: Shape) usize {
@@ -4941,7 +5026,7 @@ const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "
 const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * IH * IHD, 416, false);
 const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_TILE_SOURCE, "", 2 * IdxTile.KT * IHD + 4 * IH + 4 * 4 * 64, 1024, false);
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
-const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
+pub const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
@@ -4949,6 +5034,7 @@ const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "co
 const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "post", "comb", "cpre", "w", "eps", "dst", "after" }, &.{ "h_out", "carrier" }, hcf.expand_norm_source, hcf.expand_norm_into_header, 4 * 32, 1024, true);
 const dense_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = &.{ "a", "b", "dn", "inv" }, .outputs = &.{"y"}, .source = ggemm.combine_body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const woa_piece_l = metal.Launch{ .name = "dsv41_woa_piece", .inputs = &wpiece.inputs, .outputs = &.{"y"}, .source = wpiece.body, .header = wpiece.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
@@ -5061,6 +5147,7 @@ test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" 
 
 pub fn register(set: *kc.Set) !void {
     try @import("prompt/moe_csort_contract.zig").register(set);
+    try @import("prompt/idx_int8_contract.zig").register(set);
     try @import("decode/decode.zig").register(set);
     try registerStreamed(set);
     try registerBatch(set);
@@ -5753,6 +5840,19 @@ fn registerStreamed(set: *kc.Set) !void {
             .served = combine_shapes,
         });
     }
+    // Two, four and eight spans; the words do not depend on the tile.
+    const woa_shapes: []const Shape = &.{ .{ .rows = 4, .n = 128, .k = 512 }, .{ .rows = 2, .n = 256, .k = 1024 }, .{ .rows = 8, .n = 128, .k = 512 } };
+    inline for (.{ wpiece.sweep[0], wpiece.sweep[1] }, .{ "64 x 128", "128 x 64" }) |t, label| {
+        try kit.add(set, WoaPiece, &woa_piece_l, .{ .tile = t }, .{
+            .name = "dsv41 woa piece (a piece's grouped wo_a as wo_b's rows, " ++ label ++ ")",
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .nax = true,
+            .replaces = "MLX's regular NAX matmul a span, then the regroup",
+            .served = woa_shapes,
+        });
+    }
     inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }) |served, at| try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
         .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail" ++ at ++ ")",
         .accum = .f32,
@@ -6023,6 +6123,12 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const t = @import("prompt/dense_tiles.zig").Variant.wqb2.tile().?;
         const r = try ours(GateGemm, a, &dense_gemm_l, .{ .tile = t, .bf16 = true }, .{ .rows = 100, .n = 384, .k = 768 });
         const y = try ggemm.launch(m.s, r.c.args[0], r.c.args[1], act, t, .{ 100, 384, 768 });
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const r = try ours(WoaPiece, a, &woa_piece_l, .{}, .{ .rows = 4, .n = 128, .k = 512 });
+        const y = try wpiece.launch(m.s, r.c.args[0..4], r.c.args[wpiece.max_parts], wpiece.tile);
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
     }

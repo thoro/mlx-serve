@@ -100,6 +100,26 @@ pub fn sentinel(comptime s: []const u8) [:0]const u8 {
 /// undefines the macro, so the explicit instantiation MLX appends keeps its plain `[[kernel]]`.
 pub const header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ kernelSource("plugins/deepseek_v41/kernels/gate_gemm_loop.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(WM * WN * 32)\n");
 pub const dense_header: [:0]const u8 = sentinel("#define DSV41_DENSE_BF16 1\n" ++ header);
+/// `dense_header` whose full tiles run memory-fed matrix-unit calls (gate_gemm_loop.metal `f3_mma_mem`): the same words.
+pub const dense_memfed_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 1\n" ++ dense_header);
+/// The planted control: `f3_mma_mem` hands back the destination's halves swapped.
+pub const dense_memfed_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 2\n" ++ dense_header);
+/// A test's or a bench's arm (`dropKernels` after setting it): the dense launches take `dense_memfed_header`.
+pub var memfed: bool = false;
+/// With `memfed`: the planted control's header.
+pub var memfed_swapped: bool = false;
+
+pub fn denseHeader() [:0]const u8 {
+    return if (!memfed) dense_header else if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
+}
+
+/// Frees the launches' kernels: the next launch builds them for `memfed`.
+pub fn dropKernels() void {
+    for (&kernels) |*slot| {
+        if (slot.*) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        slot.* = null;
+    }
+}
 pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ "\n#undef kernel\n");
 /// `Dsv41Model.combine_epi`: the dense launch's body with the prompt MoE's combine after its store
 /// (kernels/combine_epi.metal), over `a`, `b`, the routed rows `dn` and their order `inv` (template `TOPK`).
@@ -123,7 +143,7 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
         .dense => "dsv41_dense_gemm",
         .combine => "dsv41_combine_epi_gemm",
     };
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, if (kind == .gate) header.ptr else dense_header.ptr, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, if (kind == .gate) header.ptr else denseHeader().ptr, true, false);
     if (k.ctx == null) return error.GateGemmKernel;
     slot.* = k;
     return k;

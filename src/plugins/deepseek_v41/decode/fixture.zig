@@ -2128,6 +2128,20 @@ const Input = struct {
         return .{ .x = x, .pre = pre };
     }
 
+    /// The same rows with every stream word from row `at` on negated (caller frees).
+    fn negatedFrom(in: Input, at: usize) !Input {
+        var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        const rows: usize = @intCast(mlx.getShape(in.x)[0]);
+        const tail = try sc.op1(mlx.mlx_negative, try sc.slice(in.x, 0, at, rows));
+        const x = sc.out(try sc.concat(&.{ try sc.slice(in.x, 0, 0, at), tail }, 0));
+        errdefer _ = mlx.mlx_array_free(x);
+        try dsv41.evalAll(&.{x});
+        var pre = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&pre, in.pre));
+        return .{ .x = x, .pre = pre };
+    }
+
     /// One step of `m` over these rows, the stream in `m`'s activation dtype (caller frees both).
     fn step(in: Input, gpa: std.mem.Allocator, m: *dsv41.Dsv41Model) ![2]A {
         var x = mlx.mlx_array_new();
@@ -3339,6 +3353,50 @@ test "dsv41 joined prefill: both switches preserve two ranks' streams and caches
     try expectSameF32s(baseline, caches);
 }
 
+/// A split prompt of `ends.len` passes whose layers all run in halves (layers 2 and 3: no replay follows them).
+const pass_rows: usize = 7168;
+const pass_ends = [_][]const usize{ &.{ pass_rows, 2 * pass_rows }, &.{ pass_rows, 2 * pass_rows, 3 * pass_rows } };
+
+test "dsv41 pass end: two and three passes of a split prompt keep two ranks' stream and caches whether each pass's last layer is waited for or committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    const was = dsv41.test_pass_waits;
+    defer dsv41.test_pass_waits = was;
+    const cut = seq_split.halfCut(pass_rows, dsv41.SPAN).?;
+    for (pass_ends) |ends| {
+        const in = try Input.of(source, ends[ends.len - 1]);
+        defer in.deinit();
+        const scatters = ends.len * (splitScatters(o, cut) + splitScatters(o, pass_rows - cut));
+        dsv41.test_pass_waits = true;
+        var waited: [][]f32 = undefined;
+        const want = try tpChunked(gpa, o, in, ends, scatters, &waited);
+        defer _ = mlx.mlx_array_free(want);
+        defer freeF32s(gpa, waited);
+        dsv41.test_pass_waits = false;
+        const before = dsv41.passes_committed;
+        var committed: [][]f32 = undefined;
+        const got = try tpChunked(gpa, o, in, ends, scatters, &committed);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, committed);
+        // Each rank ran the prompt at least once: every one of its passes ended committed.
+        try std.testing.expect(dsv41.passes_committed - before >= 2 * ends.len);
+        var label: [80]u8 = undefined;
+        try std.testing.expect(try sameStream(gpa, try std.fmt.bufPrint(&label, "{d} passes, each last layer committed against waited for", .{ends.len}), want, got));
+        try expectSameF32s(waited, committed);
+        // Planted control: the last pass's rows negated move the stream, or the comparison above proves nothing.
+        const ctl = try in.negatedFrom(ends[ends.len - 2]);
+        defer ctl.deinit();
+        var ctl_caches: [][]f32 = undefined;
+        const moved = try tpChunked(gpa, o, ctl, ends, scatters, &ctl_caches);
+        defer _ = mlx.mlx_array_free(moved);
+        defer freeF32s(gpa, ctl_caches);
+        try std.testing.expect(!try sameWords(want, moved));
+    }
+}
+
 /// The plugin shim's probe (csrc/mlx_alloc_shim.cpp), on the macOS graphs that compile the shims.
 const sched_shim: ?type = if (builtin.os.tag == .macos) struct {
     extern "c" fn dsv41_array_scheduled(a: A) c_int;
@@ -3516,5 +3574,43 @@ test "dsv41 fence race: no collective of a split prompt chunk takes rows an eval
         if (Loop.committed != 0) std.debug.print("[fence-race] {d} rows over layers {d}..{d}, sum run {d}, piece {}: {d} of {d} collectives took rows an evaluation had committed\n", .{ arm.rows, arm.lo, arm.lo + 2, arm.sum_run, arm.piece, Loop.committed, Loop.calls });
         try std.testing.expect(Loop.calls > 0);
         try std.testing.expectEqual(@as(usize, 0), Loop.committed);
+    }
+}
+
+test "dsv41 fence race: a split prompt's later passes take no more committed rows with each pass's last layer committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var o: Opts = .{ .lo = 2, .hi = 4, .experts = 8, .ctx = 0, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    o.tp = .{ .rank = 0, .size = 2 };
+    const rank = try Fixture.init(gpa, o);
+    defer rank.deinit();
+    const was = dsv41.test_pass_waits;
+    defer dsv41.test_pass_waits = was;
+    for (pass_ends) |ends| {
+        const in = try Input.of(source, ends[ends.len - 1]);
+        defer in.deinit();
+        // Arm 0 waits for each pass's last layer, arm 1 commits it; the looped rank's collectives are its own.
+        var streams: [2]A = .{ none, none };
+        defer for (streams) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        var taken: [2]usize = undefined;
+        var issued: [2]usize = undefined;
+        for (0..2) |arm| {
+            dsv41.test_pass_waits = arm == 0;
+            Loop.join();
+            defer Loop.leave();
+            const out = try in.steps(gpa, rank.m, ends);
+            _ = mlx.mlx_array_free(out[1]);
+            streams[arm] = out[0];
+            taken[arm] = Loop.committed;
+            issued[arm] = Loop.calls;
+        }
+        std.debug.print("[fence-race] {d} passes: {d} / {d} of {d} / {d} collectives took rows an evaluation had committed (last layers waited for / committed)\n", .{ ends.len, taken[0], taken[1], issued[0], issued[1] });
+        try std.testing.expectEqual(issued[0], issued[1]);
+        try std.testing.expectEqual(taken[0], taken[1]);
+        try std.testing.expect(try sameWords(streams[0], streams[1]));
     }
 }

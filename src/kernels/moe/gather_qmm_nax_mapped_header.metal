@@ -34,6 +34,14 @@ METAL_FUNC void sub_step_map(
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
     NAXTile<T, kTM, kTK> Atile;
+#ifdef MSV_NAX_MEMFED
+    static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
+    load_a_map<T, kTM>(Atile, xk, a_off, 0);
+    STEEL_PRAGMA_UNROLL
+    for (short mm = 0; mm < kTM; mm++) {
+      mma_half<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), Atile.frag_at(mm, 0), Atile.frag_at(mm, 1), ws);
+    }
+#else
 
     volatile int compiler_barrier;
 
@@ -48,6 +56,7 @@ METAL_FUNC void sub_step_map(
         metal::bool_constant<true>{});
 
     (void)compiler_barrier;
+#endif
   } else {
     const short2 sc = BaseNAXFrag::get_coord();
     Btile.template load<WT, BKP, 1>(ws);
@@ -70,6 +79,13 @@ METAL_FUNC void sub_step_map(
         }
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
+#if defined(MSV_NAX_MEMFED)
+          mma_half<T, WT, BKP>(Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1), ws);
+#elif defined(MSV_NAX_K32)
+          BaseNAXFrag::mma2(
+              Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1),
+              Btile.frag_at(nn, 0), Btile.frag_at(nn + 1, 0), Btile.frag_at(nn, 1), Btile.frag_at(nn + 1, 1));
+#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < kTK; kk++) {
             BaseNAXFrag::mma(
@@ -81,6 +97,7 @@ METAL_FUNC void sub_step_map(
                 Btile.frag_at(nn + 1, kk),
                 metal::bool_constant<true>{});
           }
+#endif
         }
       }
     }
@@ -378,6 +395,14 @@ METAL_FUNC void gather_mapped_db(
               Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
             }
           }
+#ifdef MSV_NAX_K32
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kTN; j += 2) {
+            BaseNAXFrag::mma2(
+                D.frag_at(i, j), D.frag_at(i, j + 1), Atile.frag_at(0, 0), Atile.frag_at(0, 1),
+                Btile.frag_at(j, 0), Btile.frag_at(j + 1, 0), Btile.frag_at(j, 1), Btile.frag_at(j + 1, 1));
+          }
+#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < 2; kk++) {
             STEEL_PRAGMA_UNROLL
@@ -392,6 +417,7 @@ METAL_FUNC void gather_mapped_db(
                   metal::bool_constant<true>{});
             }
           }
+#endif
         }
       }
     }

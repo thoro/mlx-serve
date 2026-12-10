@@ -70,9 +70,12 @@ const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
 const ggemm = @import("prompt/gate_gemm.zig");
+/// woa_piece.zig: a split layer's full piece's grouped `wo_a` as one launch, stored as `wo_b`'s rows.
+const wpiece = @import("prompt/woa_piece.zig");
 /// the indexer span groups (idx_group.zig): a wide index layer's spans evaluated a group at a time past
 /// the bound, and the rows of a span each tensor rank scores.
 const igroup = @import("prompt/idx_group.zig");
+const idx8 = @import("prompt/idx_int8.zig");
 /// digest.zig: hashes of what a prompt chunk leaves behind, to find where two runs of one prompt part.
 const dgst = @import("prompt/digest.zig");
 /// the fused Markov chain (markov.zig): the draft's chain in B + 1 launches.
@@ -595,6 +598,12 @@ pub const Dsv41Model = struct {
     idx_nax_wide_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
     idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// The wide NAX scorer with coded rows and key tiles on the int8 matrix unit (`IDX_NAX_WIDE_I8_SOURCE`) and the
+    /// coders (`IDX_I8_CODE_SOURCE`): a load on the pair's line (`Line.pair`, `InitOpts.pair_line`), null elsewhere.
+    /// The same score words.
+    idx_nax_wide_i8_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    idx_i8_code_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    idx_i8_code_q_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -733,6 +742,9 @@ pub const Dsv41Model = struct {
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
+    /// A full piece's grouped `wo_a` runs as one launch over its spans' heads, written as `wo_b`'s rows
+    /// (`wpiece.launch`). The same words.
+    woa_piece: bool = false,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: ?HeadPart = null,
@@ -762,6 +774,8 @@ pub const Dsv41Model = struct {
     ds_prof_comp_sync_ns: u64 = 0,
     /// The prompt chunk whose encoder layers `DSV41_PREFILL_PROFILE` is timing (`profLap`); null otherwise.
     prof: ?*PrefillProf = null,
+    /// The profiled chunk whose index keys and queries `DSV41_IDX8_STATS` is counting; null otherwise.
+    idx8_stats: ?*Idx8Stats = null,
     /// The last draft's time, host sync included (`DsparkProfile`).
     ds_draft_ns: u64 = 0,
     /// A lone DSpark round's waits cut (`SoloWait`), and its counts.
@@ -840,6 +854,9 @@ pub const Dsv41Model = struct {
         if (self.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
         if (self.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
@@ -1992,6 +2009,18 @@ pub const IDX_NAX_WIDE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_n
 /// zero threadgroup memory, scoring only each query's `blocks` (`KB * BS` keys) via `matmul2d(16, 32, 32)`.
 pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_gather.metal");
 
+/// `IDX_NAX_WIDE_SOURCE` taking a query row and a 32-key tile on the int8 matrix unit when every head of the row and
+/// every key of the tile is coded (prompt/idx_int8.zig), on the bf16 unit otherwise: the same score words. Its rows
+/// are taken in an order it makes itself, refused rows first within every 144. Its head sum runs by halves over the
+/// lanes, the wide scorer's additions in fewer instructions, and a lane stores one score.
+pub const IDX_NAX_WIDE_I8_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_i8.metal");
+
+/// A simdgroup a 128-channel vector: its int8 codes and unit exponent as `idx8.encode` makes them, -128 where refused.
+pub const IDX_I8_CODE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_i8_code.metal");
+/// `IDX_I8_CODE_SOURCE` that also writes the vectors as bf16: a launch's query rows, coded where the wide scorer
+/// casts them.
+pub const IDX_I8_CODE_Q_SOURCE = IDX_I8_CODE_SOURCE ++ kernelSource("plugins/deepseek_v41/kernels/idx_i8_code_xb.metal");
+
 /// Router logits `[L, E]` in f32 from bf16 rows: one simdgroup an expert,
 /// 8 inputs a lane per step.
 pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
@@ -2185,6 +2214,8 @@ pub fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []cons
 
 pub const IDX_INS = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
 pub const IDX_GATHER_INS = IDX_INS ++ [_][*:0]const u8{"blocks"};
+/// `after` is not read: the scores of the launch before, which make this launch wait for that one (`Shared.idx_chain`).
+pub const IDX_I8_INS = IDX_INS ++ [_][*:0]const u8{ "q8", "qe", "k8", "ke", "after" };
 
 pub fn buildIdxScoreKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_scores", &IDX_INS, &.{"scores"}, IDX_SCORE_SOURCE, "");
@@ -2200,6 +2231,24 @@ pub fn buildIdxNaxWideKernel() !mlx.mlx_fast_metal_kernel {
 
 pub fn buildIdxNaxWideGatherKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_gather", &IDX_GATHER_INS, &.{"scores"}, IDX_NAX_WIDE_GATHER_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxNaxWideI8Kernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, dkern.attn.HEADER);
+}
+
+pub const IDX_UNIT_HEADER = dkern.attn.HEADER ++ std.fmt.comptimePrint("\n#define IDX_UNIT_WEIGHT_EXP {d}\n", .{idx8.unit_weight_exp});
+
+pub fn buildIdxUnitKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8_unit", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER);
+}
+
+pub fn buildIdxI8CodeKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_i8_code", &.{"x"}, &.{ "codes", "exps" }, IDX_I8_CODE_SOURCE, "");
+}
+
+pub fn buildIdxI8CodeQKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_i8_code_q", &.{"x"}, &.{ "codes", "exps", "xb" }, IDX_I8_CODE_Q_SOURCE, "");
 }
 
 pub const ATTN_INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "sink", "meta", "scal" };
@@ -2516,6 +2565,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.solo = SoloWait.fromEnv();
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
+    m.woa_piece = line and mlx.streamIsGpu(s) and device.naxAvailable();
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -2551,6 +2601,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
         if (m.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
@@ -2575,6 +2628,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
+        if (opts.pair_line) {
+            m.idx_nax_wide_i8_kernel = if (env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
+            m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
+            m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
+        }
     }
     if (worker) {
         m.embed = .{ .w = none };
@@ -2719,7 +2777,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (m.idx_split) "in parts, one gather an index group" else "whole on every rank" });
+    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
+    if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
 
@@ -3240,6 +3299,8 @@ pub const LState = struct {
     /// Ratio > 1 compressors: the open group's kv and gate rows, f32.
     pend_kv: A = none,
     pend_gate: A = none,
+    /// An index layer's int8 scoring from one prompt chunk to the next (`idxPlan`); never part of a snapshot.
+    idx8: IdxShare = .{},
 
     fn deinit(self: *LState) void {
         self.win.deinit();
@@ -3247,6 +3308,42 @@ pub const LState = struct {
         if (self.idx_k) |*r| r.deinit();
         if (self.pend_kv.ctx != null) _ = mlx.mlx_array_free(self.pend_kv);
         if (self.pend_gate.ctx != null) _ = mlx.mlx_array_free(self.pend_gate);
+        self.idx8.deinit();
+    }
+};
+
+/// What the int8 index scorer met in a layer's prompt chunks. A chunk keeps the exponents of its keys and of one
+/// launch in eight's query rows; the next chunk counts the coded rows and tiles in them on the host and picks its
+/// scorer (`idx8.worth`). The launches that read them evaluate them, so the tally adds no step to a launch, and the
+/// choice moves no word: both scorers give the same scores.
+pub const IdxShare = struct {
+    /// The kept launches' query exponents `[L, 32]` int8.
+    qe: [32]A = @splat(none),
+    n_qe: usize = 0,
+    /// The layer's key exponents and the keys they cover.
+    ke: A = none,
+    keys: usize = 0,
+    /// Where the chunk that kept them ended: only the chunk that starts there reads them.
+    end: usize = 0,
+    /// The chunk being scored (its first position) and whether its launches take the int8 scorer.
+    chunk: ?usize = null,
+    use8: bool = false,
+
+    fn deinit(self: *IdxShare) void {
+        for (&self.qe) |*e| holdOwned(e, none);
+        holdOwned(&self.ke, none);
+        self.n_qe = 0;
+    }
+
+    /// `[rows, rows coded, tiles, tiles coded]` of what was kept.
+    fn counts(self: *const IdxShare) ![4]u64 {
+        var c: [4]u64 = .{ 0, 0, self.keys / 32, try codedGroups(self.ke, self.keys / 32) };
+        for (self.qe[0..self.n_qe]) |e| {
+            const rows = mlx.mlx_array_size(e) / 32;
+            c[0] += rows;
+            c[1] += try codedGroups(e, rows);
+        }
+        return c;
     }
 };
 
@@ -4022,6 +4119,12 @@ pub const Shared = struct {
     comp16: A = none,
     /// Sequence-parallel head weights for this span, projected before gathering.
     idx_weights: A = none,
+    /// `wideLayer`'s int8 scoring of the layer's spans in this chunk (`idxPlan`); null: none.
+    idx8: ?*IdxPlan = null,
+    /// An index group's chain (`idxSplitGroup`): the scores of the group's launch before this one (none at its first),
+    /// and this launch's once made. A chained scorer waits for the one before, so a group's launches run one after
+    /// another. Null: the launch stands alone.
+    idx_chain: ?*A = null,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -4482,8 +4585,15 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
 /// a wide block takes the release wide NAX scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresCoded(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio);
+}
+
+/// `indexScores` given the keys' int8 codes (`indexCodes`; null: none) and, where the caller made them, the queries'
+/// (`queryCodes`), and the scores `after` which the launch is to run (null: no order).
+/// The wide NAX scorer then runs its coded rows and key tiles on the int8 matrix unit: the same words.
+pub fn indexScoresCoded(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     if (useIndexNaxWide(m, sc.s, q, keys))
-        return indexScoresWideNax(sc, m, q, keys, weights, wscale, p0, ratio);
+        return indexScoresWide(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio);
     if (useIndexNax(m, sc.s, q, keys))
         return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
@@ -4509,6 +4619,13 @@ pub fn idxNaxWideGeom(L: usize, nb: usize) struct { it: usize, gx: usize, gy: us
 }
 
 pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWide(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio);
+}
+
+/// The wide NAX scorer; with the keys' codes `kc` and the int8 kernel built, `IDX_NAX_WIDE_I8_SOURCE` over them and
+/// the queries' codes (`qc`, made here when null). The int8 scorer binds `after`, another launch's scores, without
+/// reading it: MLX then runs it after that launch, where two int8 launches side by side slow each other.
+pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     const geom = idxNaxWideGeom(L, nb);
@@ -4518,15 +4635,147 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const q_in = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
-    const inputs = [_]A{ q_in, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)) };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    var q_in = q;
+    var inputs = [_]A{ none, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)), none, none, none, none, none };
+    var n_in: usize = IDX_INS.len;
+    var kernel = m.idx_nax_wide_kernel.?;
+    if (kc) |k| if (m.idx_nax_wide_i8_kernel) |k8| {
+        // The codes are of the bf16 rows the kernel's other arm reads: the query coder makes both, in the cast's place.
+        const qk = qc orelse try queryCodes(sc, m, q);
+        if (qk.x.ctx != null) q_in = qk.x;
+        // A group's first launch waits for nothing: eight f32 stand in, so the kernel is the same one.
+        const head: [8]f32 = @splat(0);
+        inputs[n_in..][0..5].* = .{ qk.c, qk.e, k.c, k.e, after orelse try sc.keep(mlx.mlx_array_new_data(&head, &[_]c_int{8}, 1, .float32)) };
+        n_in = IDX_I8_INS.len;
+        kernel = k8;
+    };
+    inputs[0] = if (mlx.mlx_array_dtype(q_in) == .bfloat16) q_in else try sc.astype(q_in, .bfloat16);
+    const iv = mlx.mlx_vector_array_new_data(&inputs, n_in);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// Int8 codes of 128-channel vectors (`c`, shaped like the vectors) and each vector's unit exponent (`e`), -128 where
+/// the integer route leaves the vector to the bf16 scorer (prompt/idx_int8.zig `encode`). `n`: the leading vectors
+/// the codes stand for. `x`: the vectors as bf16, where `queryCodes` made them.
+pub const IdxCodes = struct { c: A, e: A, n: usize, x: A = none };
+
+/// `x`'s vectors coded on the GPU (`IDX_I8_CODE_SOURCE`); `x` is `[.., 128]`.
+pub fn indexCodes(sc: *Scope, m: *const Dsv41Model, x: A) !IdxCodes {
+    return codeVectors(sc, m.idx_i8_code_kernel.?, x, false);
+}
+
+/// A launch's query rows `q` `[L, 32, 128]` coded, with the rows as bf16 (`IDX_I8_CODE_Q_SOURCE`): one kernel where the
+/// wide scorer casts them, so the int8 scorer's launch has no step the wide scorer's lacks.
+pub fn queryCodes(sc: *Scope, m: *const Dsv41Model, q: A) !IdxCodes {
+    return codeVectors(sc, m.idx_i8_code_q_kernel.?, q, true);
+}
+
+fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool) !IdxCodes {
+    const sh = mlx.getShape(x);
+    const n = mlx.mlx_array_size(x) / idx8.channels;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len - 1, .int8));
+    if (cast) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(n * 32, 256)), 1, 1));
+    inline for (.{ .{ "NZ", idx8.min_nonzero }, .{ "SPAN", idx8.span_max }, .{ "EMAX", idx8.exp_max } }) |kv| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    }
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
+    var c = mlx.mlx_array_new();
+    const codes = try sc.res(mlx.mlx_vector_array_get(&c, ov, 0), &c);
+    var e = mlx.mlx_array_new();
+    var codes_of: IdxCodes = .{ .c = codes, .e = try sc.res(mlx.mlx_vector_array_get(&e, ov, 1), &e), .n = n };
+    if (cast) {
+        var xb = mlx.mlx_array_new();
+        codes_of.x = try sc.res(mlx.mlx_vector_array_get(&xb, ov, 2), &xb);
+    }
+    return codes_of;
+}
+
+/// The codes of the index keys layer `li` reads, made once for a chunk's spans; null with the int8 scorer off. The
+/// whole key buffer is coded, rows past the used ones too, so a prompt's chunks ask the pool for one size.
+fn keyCodes(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize) !?IdxCodes {
+    if (m.idx_nax_wide_i8_kernel == null or !mlx.streamIsGpu(sc.s)) return null;
+    const rows = &st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?;
+    if (rows.used == 0 or rows.width != idx8.channels or rows.dtype != .bfloat16) return null;
+    var codes = try indexCodes(sc, m, rows.buf);
+    codes.n = rows.used;
+    return codes;
+}
+
+/// How many of the leading `groups` groups of 32 vectors (a query row's heads, a key tile) have every exponent coded,
+/// read on the host from exponents their own launch evaluated.
+fn codedGroups(exps: A, groups: usize) !u64 {
+    try mlx.check(mlx.mlx_array_eval(exps));
+    if (groups * 32 > mlx.mlx_array_size(exps)) return error.NoData;
+    const e = (mlx.mlx_array_data_uint8(exps) orelse return error.NoData)[0 .. groups * 32];
+    const refused: u8 = @bitCast(idx8.refused);
+    var coded: u64 = 0;
+    var g: usize = 0;
+    while (g < e.len) : (g += 32) coded += @intFromBool(std.mem.indexOfScalar(u8, e[g..][0..32], refused) == null);
+    return coded;
+}
+
+/// Every `idx_tally_every`-th launch of a wide layer's spans keeps its query exponents for the next chunk's choice.
+const idx_tally_every = 8;
+
+/// A wide encoder index layer's int8 scoring for one call over a chunk's spans: the keys' codes, the layer's share
+/// (the chunk's choice and tally), and the launches made so far.
+const IdxPlan = struct {
+    keys: IdxCodes,
+    share: *IdxShare,
+    launches: usize = 0,
+
+    /// A launch's query exponents are kept for the next chunk's count, while there is room.
+    fn tally(plan: *IdxPlan, qc: IdxCodes) void {
+        const share = plan.share;
+        if (share.n_qe == share.qe.len) return;
+        hold(&share.qe[share.n_qe], qc.e);
+        share.n_qe += 1;
+    }
+
+    /// The chunk's key exponents are kept beside its launches': the chunk that starts at `end` reads them.
+    fn finish(plan: *IdxPlan, end: usize) void {
+        hold(&plan.share.ke, plan.keys.e);
+        plan.share.keys = plan.keys.n;
+        plan.share.end = end;
+    }
+};
+
+/// The plan for layer `li` over `sp`, or null: the int8 scorer is off, or the layer does not score every key (a
+/// replay, the candidate source and the layers after it). A chunk decides once, at its first call: its halves share
+/// the choice, and it reads only counts an earlier chunk's evaluation made.
+fn idxPlan(sc: *Scope, m: *const Dsv41Model, st: *State, li: usize, sp: *const Spans) !?IdxPlan {
+    const src = m.cfg.dsv41_candidate_source;
+    if (m.idx_nax_wide_i8_kernel == null or sp.floor != null or m.layers[li].idx == null or m.ratio(li) == 0) return null;
+    if (src >= 0 and li >= @as(usize, @intCast(src))) return null;
+    const keys = (try keyCodes(sc, m, st, li)) orelse return null;
+    const share = &st.layers[li].idx8;
+    if (share.chunk == null or share.chunk.? != st.n) {
+        var use8 = false;
+        // The last chunk's rows counted and coded, tiles and coded; zeros where no chunk ended here.
+        var c: [4]u64 = @splat(0);
+        if (share.ke.ctx != null and share.end == st.n) {
+            c = try share.counts();
+            use8 = idx8.worth(c[0], c[1], c[2], c[3]);
+        }
+        share.deinit();
+        share.* = .{ .chunk = st.n, .use8 = use8 };
+        if (env.one(.PREFILL_TRACE)) log.info("[dsv41] index layer {d} at {d}: {s} scorer, last chunk {d} of {d} rows and {d} of {d} tiles coded\n", .{ li, st.n, if (use8) "int8" else "wide", c[1], c[0], c[3], c[2] });
+    }
+    return .{ .keys = keys, .share = share };
 }
 
 /// Dispatch geometry for `IDX_NAX_WIDE_GATHER_SOURCE` (`8` rows/TG, `KN = 32` candidate keys/tile).
@@ -4978,6 +5227,15 @@ pub fn attnOutGrouped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense
     return sc.res(mlx.mlx_quantized_matmul(&ro, ob, ly.wo_a.w, ly.wo_a.s, ly.wo_a.b, true, mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.group_size)), mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.bits)), ly.wo_a.qp.mode.cstr(), sc.s), &ro);
 }
 
+/// woa_piece.zig: the weight a split layer's full pieces run their grouped `wo_a` launch on, the one each span's matmul
+/// reads (`attnOutGrouped`: the chunk's dense `wo_a`, or a dense one as loaded); null where a span keeps its matmul (a
+/// quantized one under `DENSE_ROWS`, an outside plugin's, a type or shape the launch does not take).
+fn woaPieceWeight(m: *const Dsv41Model, ly: *const Layer, dense_woa: ?A, span: usize) ?A {
+    if (m.act != .bfloat16 or ly.wo_a.ext != null) return null;
+    const w = dense_woa orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else return null;
+    return if (wpiece.serves(w, span, wpiece.tile) and dim(w, 0) == m.cfg.dsv4_o_groups) w else null;
+}
+
 /// The most spans one piece of a split layer's attention sum holds: `TpPlan.max_seq_sum_run` of each rank's half.
 const max_piece_spans = 2 * TpPlan.max_seq_sum_run;
 
@@ -5191,7 +5449,8 @@ pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx
 fn indexerWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
     const q = try indexHeads(sc, m, iw, qr, p0);
     const w = if (sh.idx_weights.ctx != null) sh.idx_weights else try rowLinear(sc, &iw.weights_proj, x);
-    return indexerRows(sc, m, st, li, w, q, p0, nb_override orelse (p0 + dim(q, 0)) / m.ratio(li), sh);
+    const nb = nb_override orelse (p0 + dim(q, 0)) / m.ratio(li);
+    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
 }
 
 fn indexHeads(sc: *Scope, m: *Dsv41Model, iw: *const Idx, qr: A, p0: usize) !A {
@@ -5215,20 +5474,22 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
 
 /// `indexer` from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads].
 fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared) !A {
-    return indexerRows(sc, m, st, li, w, q, p0, (p0 + dim(q, 0)) / m.ratio(li), sh);
+    const nb = (p0 + dim(q, 0)) / m.ratio(li);
+    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
 }
 
 /// `indexerQ` over a run of a span's rows at [p0, p0 + L): `nb` is the groups the span's last row sees, so the rows
 /// score the span's keys and keep the span's picks a row. Every step is row by row, so a part of a span gets the picks
-/// its rows get in the whole span's call (`idxSplitGroup`); `sh.cand` is then those rows'.
-fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, nb: usize, sh: *Shared) !A {
+/// its rows get in the whole span's call (`idxSplitGroup`); `sh.cand` is then those rows'. `width` keys are scored
+/// (`idxWidth`): no row sees one past `nb`, so those score -inf and no pick moves.
+fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, nb: usize, width: usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(q, 0);
     const r: usize = m.ratio(li);
     const ih = c.dsv4_index_n_heads;
     const ihd = c.dsv4_index_head_dim;
     const owner = m.latest(li, Dsv41Model.isOwner);
-    const keys = try sc.keep(try st.layers[owner].idx_k.?.view(nb, sc.s));
+    const keys = try sc.keep(try st.layers[owner].idx_k.?.view(width, sc.s));
     if (try indexerFused(sc, m, li, w, q, keys, p0, r, sh)) |picks| return picks;
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     const lens_h = try sc.a.alloc(i32, L);
@@ -5249,6 +5510,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const ckb = dim(sh.cand, 1);
         if (!useIndexNaxWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
         const g_scores = try indexScoresWideGatherNax(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
+        try profScores(m, L, dim(g_scores, 1), g_scores);
         const local_idx = try topkRows(sc, m, g_scores, @min(k, dim(g_scores, 1)));
         const bs_i = try sc.i(ci(bs));
         const blk_slot = try sc.op2(mlx.mlx_floor_divide, local_idx, bs_i);
@@ -5257,6 +5519,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const raw = try sc.add(try sc.mul(blk, bs_i), off);
         const valid = try sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_greater_equal, blk, try sc.i(0)), try sc.op2(mlx.mlx_less, raw, lens_i));
         const picked = try sc.where(valid, raw, try sc.i(-1));
+        try profLap(m, .idx_topk, &.{picked});
         if (m.trace) |t| {
             var o = mlx.mlx_array_new();
             try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
@@ -5265,7 +5528,25 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
     }
 
     // A query sees the groups that end at or before it.
-    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, nb]
+    var kc: ?IdxCodes = null;
+    var qc: ?IdxCodes = null;
+    var q_in = q;
+    // Codes made before a later append do not cover its keys.
+    if (sh.idx8) |plan| if (plan.keys.n >= width and useIndexNaxWide(m, sc.s, q, keys)) {
+        const counted = plan.launches % idx_tally_every == 0;
+        plan.launches += 1;
+        if (plan.share.use8 or counted) {
+            qc = try queryCodes(sc, m, q);
+            q_in = qc.?.x;
+        }
+        if (counted) plan.tally(qc.?);
+        if (plan.share.use8) kc = .{ .c = try sc.slice(plan.keys.c, 0, 0, width), .e = try sc.slice(plan.keys.e, 0, 0, width), .n = width };
+    };
+    const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
+    var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
+    if (sh.idx_chain) |last| last.* = scores;
+    try profScores(m, L, nb, scores);
+    if (m.idx8_stats) |stats| try Idx8Stats.add(&stats.heads[li], q, sc.s);
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
         // Every block is kept; the ones it would mask are all -inf in the later sources too (same ratio).
         sh.cand = none;
@@ -5291,14 +5572,35 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const rep = try sc.res(mlx.mlx_repeat_axis(&o, sh.cand, ci(bs), -1, sc.s), &o);
         scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, ninf);
     }
-    const idx = try topkRows(sc, m, scores, k);
-    // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
-    const picked = if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
+    const picked = (try blockPicks(sc, m, li, scores, p0, r, k)) orelse blk: {
+        const idx = try topkRows(sc, m, scores, k);
+        // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
+        break :blk if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
+    };
+    // A profiled chunk picks before the next rows are scored, so the two stages do not run under each other.
+    try profLap(m, .idx_topk, &.{ picked, sh.cand });
     if (m.trace) |t| {
         var o = mlx.mlx_array_new();
         try t.put("topk_{d}", .{li}, try sc.res(mlx.mlx_sort_axis(&o, picked, -1, sc.s), &o));
     }
     return picked;
+}
+
+/// Whether a wide call of `rows` rows at layer `li`, keeping `k` picks a row, takes them from `blockPicks`: on a
+/// tensor pair, a layer before the candidate source (its scores are neither cut to blocks nor masked) whose rows keep
+/// every pick.
+fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
+    const src = m.cfg.dsv41_candidate_source;
+    return m.pair_line and m.dec.topk != null and m.trace == null and rows > region_rows and
+        k == m.cfg.dsv4_index_topk and (src < 0 or li < @as(usize, @intCast(src)));
+}
+
+/// A wide call's picks from its scores `[L, width]` on the decode top-k's block pipeline (`dkern.topk.selectWide`),
+/// one read of a score where `topkRows` makes six. The ids are `topkRows` and its mask's: the pipeline drops a block
+/// whose scores are all -inf, and every key a row sees scores above -inf. Null: `topkRows`.
+fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize, r: usize, k: usize) !?A {
+    if (!blockPicksOn(m, li, dim(scores, 0), k)) return null;
+    return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
 }
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
@@ -5318,10 +5620,19 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
     return out.picks;
 }
 
+/// The keys a split span's scores are made over: on a tensor pair its padded count (`igroup.padKeys`) within the keys
+/// layer `li`'s key cache holds, so a chunk's spans reuse the pool's score buffers; else `nb`. A layer that makes or
+/// reads candidate blocks cuts its scores by `nb`, so it keeps `nb`.
+fn idxWidth(m: *const Dsv41Model, st: *const State, li: usize, nb: usize) usize {
+    const src = m.cfg.dsv41_candidate_source;
+    if (!m.pair_line or (src >= 0 and li >= @as(usize, @intCast(src)))) return nb;
+    return igroup.padKeys(nb, st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?.used);
+}
+
 /// Project the span at its original width, then score this rank's rows so the query GEMM keeps its K reduction.
 /// One gather restores every span's picks in row order. Candidate blocks stay local for the same rows at later layers.
 /// Returns this rank's picks before the gather (caller frees; none where no span is scored in parts).
-fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, k0: usize, k1: usize, h: A, qr: A, weights: A, done: []bool) !A {
+fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, k0: usize, k1: usize, h: A, qr: A, weights: A, plan: ?*IdxPlan, done: []bool) !A {
     const t = m.tp.?;
     const iw = &m.layers[li].idx.?;
     const r = m.ratio(li);
@@ -5333,6 +5644,8 @@ fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     defer gpa.free(parts);
     var n: usize = 0;
     var total: usize = 0;
+    // The scores of the group's last launch, kept in `sc` (`Shared.idx_chain`).
+    var chain: A = none;
     for (k0..k1, parts) |j, *part| {
         const lo, const hi = sp.bounds(j);
         const nb = (sp.p0 + hi) / r;
@@ -5343,8 +5656,8 @@ fn idxSplitGroup(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         const b = a + part.*;
         const q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, lo, hi), p0);
         const w = if (weights.ctx != null) try sc.slice(weights, 0, lo, hi) else try rowLinear(&sc, &iw.weights_proj, try sc.slice(h, 0, lo, hi));
-        var sh: Shared = .{ .cand = sp.cands[j] };
-        mine[n] = try indexerRows(&sc, m, st, li, try sc.slice(w, 0, a, b), try sc.slice(q, 0, a, b), p0 + a, nb, &sh);
+        var sh: Shared = .{ .cand = sp.cands[j], .idx8 = plan, .idx_chain = &chain };
+        mine[n] = try indexerRows(&sc, m, st, li, try sc.slice(w, 0, a, b), try sc.slice(q, 0, a, b), p0 + a, nb, idxWidth(m, st, li, nb), &sh);
         hold(&sp.cands[j], sh.cand);
         n += 1;
         total += part.*;
@@ -8025,6 +8338,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     }
     const p0 = st.n;
     var prof: ?PrefillProf = if (given == .host and L > region_rows and want != .replay and env.on(.DSV41_PREFILL_PROFILE)) .{ .gpa = gpa, .t_chunk = monoUs() } else null;
+    var idx8_stats: ?Idx8Stats = if (prof != null and env.on(.DSV41_IDX8_STATS)) try Idx8Stats.init(gpa, m.n_layers) else null;
+    defer if (idx8_stats) |*stats| stats.deinit();
     // digest.zig: the chunk's lines, logged at its exit.
     const digest = given == .host and L > region_rows and env.on(.DSV41_DIGEST);
     var dg: std.ArrayList(dgst.Entry) = .empty;
@@ -8207,8 +8522,11 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     {
         m.prof = if (prof) |*p| p else null;
         defer m.prof = null;
+        m.idx8_stats = if (idx8_stats) |*stats| stats else null;
+        defer m.idx8_stats = null;
         try runLayers(m, gpa, st, &sp, held, from, enc_hi);
     }
+    if (idx8_stats) |*stats| stats.print(if (m.tp) |t| t.rank else 0, p0);
     if (prof) |*p| try p.lapState(.encoder, st, held);
     if (enc_hi < m.n_layers) if (prefetch) |pf| chunkWaitLog(m, pf, p0, L);
     if (want == .encode) {
@@ -8326,10 +8644,13 @@ fn monoUs() i64 {
 const PrefillProf = struct {
     /// The chunk's stages, then a wide layer's (summed over the encoder's wide layers, inside `encoder`).
     const Stage = enum {
-        setup, encoder, ced_comp, replay, final, engram, hc_qkv, compress, idx_topk, attn, wo_a, wo_b, span_sums, hc_ffn, route, experts, moe_sum, hc_expand,
+        setup, encoder, ced_comp, replay, final, engram, hc_qkv, compress, idx_score, idx_topk, attn, wo_a, wo_b, span_sums, hc_ffn, route, experts, moe_sum, hc_expand,
     };
     gpa: std.mem.Allocator,
     us: std.EnumArray(Stage, i64) = .initFill(0),
+    /// The scores the wide layers' index scans made (`indexerRows`): rows times keys, summed over calls. `idx_score`
+    /// is the time to make them and `idx_topk` the time to pick from them, so the two rates can be read apart.
+    idx_cells: u64 = 0,
     /// The end of the chunk's last stage, and of the wide layer's last stage (null outside a wide layer: a layer that
     /// runs span by span is timed only whole, inside `encoder`).
     t_chunk: i64,
@@ -8370,13 +8691,75 @@ const PrefillProf = struct {
             w.print(" {s}={d:.1}", .{ @tagName(s), @as(f64, @floatFromInt(v)) / 1000.0 }) catch {};
         }
         other += p.us.get(.encoder);
-        log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait });
+        log.info("[dsv41-prof] rank={d} pos={d} rows={d} total={d:.1}{s} other={d:.1} engram_wait={?d} idx_cells={d}\n", .{ rank, p0, L, @as(f64, @floatFromInt(total)) / 1000.0, w.buffered(), @as(f64, @floatFromInt(other)) / 1000.0, engram_wait, p.idx_cells });
+    }
+};
+
+/// `DSV41_IDX8_STATS`: for each index layer of a profiled prompt chunk, how many of the chunk's new keys and of its
+/// queries' heads the int8 scorer takes (prompt/idx_int8.zig), counted on the host from arrays the profile waited for.
+const Idx8Stats = struct {
+    gpa: std.mem.Allocator,
+    keys: []idx8.Stats,
+    heads: []idx8.Stats,
+
+    fn init(gpa: std.mem.Allocator, n_layers: usize) !Idx8Stats {
+        const keys = try gpa.alloc(idx8.Stats, n_layers);
+        errdefer gpa.free(keys);
+        const heads = try gpa.alloc(idx8.Stats, n_layers);
+        @memset(keys, .{});
+        @memset(heads, .{});
+        return .{ .gpa = gpa, .keys = keys, .heads = heads };
+    }
+
+    fn deinit(d: *Idx8Stats) void {
+        d.gpa.free(d.keys);
+        d.gpa.free(d.heads);
+    }
+
+    /// `x`'s 128-channel vectors counted into `into`, in groups of 32: a query row's heads, a key tile.
+    fn add(into: *idx8.Stats, x: A, s: S) !void {
+        var c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, c, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        const p = mlx.mlx_array_data_float32(f) orelse return error.NoData;
+        into.add(p[0..mlx.mlx_array_size(f)], 32);
+    }
+
+    /// Owner layer `li`'s keys from `first` on (the chunk's own), from the tile `first` lies in.
+    fn addKeys(d: *Idx8Stats, sc: *Scope, st: *const State, li: usize, first: usize) !void {
+        const rows = &st.layers[li].idx_k.?;
+        const lo = @min(rows.used, first) / 32 * 32;
+        if (lo == rows.used or rows.width != idx8.channels) return;
+        try add(&d.keys[li], try sc.slice(try sc.keep(try rows.view(rows.used, sc.s)), 0, lo, rows.used), sc.s);
+    }
+
+    /// One line a layer for its keys and one for its queries' heads; `groups` are key tiles and query rows.
+    fn print(d: *const Idx8Stats, rank: usize, p0: usize) void {
+        for (d.keys, d.heads, 0..) |*k, *h, li| for ([_]*const idx8.Stats{ k, h }, [_][]const u8{ "keys", "heads" }) |st, what| {
+            if (st.vectors == 0) continue;
+            var mean: [st.block_exp.len]f64 = undefined;
+            for (&mean, st.block_exp, st.block_n) |*x, sum, n| x.* = if (n == 0) 0 else @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(n));
+            log.info("[dsv41-idx8] rank={d} pos={d} layer={d} {s} n={d} taken={d} groups={d} groups_taken={d} share={d:.5} group_share={d:.5} refused not_finite={d} sparse={d} range={d} exponent={d} spread={any} block_exp={any}\n", .{ rank, p0, li, what, st.vectors, st.why[0], st.groups, st.groups_taken, st.takenShare(), st.groupShare(), st.why[1], st.why[2], st.why[3], st.why[4], st.spread, mean });
+        };
     }
 };
 
 /// A wide layer's stage of a profiled chunk (`PrefillProf.lap`); nothing otherwise.
 fn profLap(m: *const Dsv41Model, stage: PrefillProf.Stage, xs: []const A) !void {
     if (m.prof) |p| try p.lap(stage, xs);
+}
+
+/// A profiled chunk's index scan of `rows` rows over `keys` keys, with its scores evaluated (`PrefillProf.idx_cells`,
+/// the `idx_score` stage); nothing otherwise, and nothing outside a wide layer.
+fn profScores(m: *const Dsv41Model, rows: usize, keys: usize, scores: A) !void {
+    const p = m.prof orelse return;
+    if (p.t_layer == null) return;
+    p.idx_cells += @as(u64, rows) * keys;
+    try p.lap(.idx_score, &.{scores});
 }
 
 /// digest.zig: the hash of `x`'s bytes in row order. `x` is waited for, never built: the chunk has issued it.
@@ -9160,12 +9543,25 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         var ev: std.ArrayList(A) = .empty;
         defer ev.deinit(gpa);
         try appendLayerState(gpa, &ev, &st.layers[li]);
-        // A replaying chunk's host builds the replay while the GPU runs this layer.
-        if (last) {
-            for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
-            if (sp.replay != null) try asyncEvalAll(ev.items) else try evalAll(ev.items);
-        } else try asyncEvalAll(ev.items);
+        if (last) for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
+        // The pass's last layer is committed, not waited for, as every other: the host builds what follows (the replay,
+        // CED's pooling, the next pass up to its first commit) while the GPU runs it, and MLX orders every reader of
+        // its arrays behind it.
+        const ends_pass = last and sp.replay == null;
+        if (ends_pass and test_pass_waits) try evalAll(ev.items) else try asyncEvalAll(ev.items);
+        if (ends_pass and !test_pass_waits) notePassCommitted(m);
     }
+}
+
+/// Tests: a prompt pass's last layer waited for where no replay follows it (`runHalfLayers`), as before passes ended
+/// committed.
+pub var test_pass_waits = false;
+/// Prompt passes that ended committed (`runHalfLayers`); the first is logged, the engagement line.
+pub var passes_committed: usize = 0;
+
+fn notePassCommitted(m: *const Dsv41Model) void {
+    if (passes_committed == 0) log.info("[dsv41] prompt passes end committed: the next pass is built under the last layer (rank {d})\n", .{if (m.tp) |t| t.rank else 0});
+    passes_committed += 1;
 }
 
 const WideInput = struct { x: A, pa: Normed, src: SeqAttnIn };
@@ -9323,7 +9719,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     var n_heads: usize = 0;
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
-    var woa_dense = none;
+    const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
     const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
@@ -9339,6 +9735,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // The layer's full pieces share one dequantized `wo_b` where a piece has the rows `Lin.apply` goes dense at (lazy: a
     // chunk with no such piece never evaluates it). Built here, it runs with the first piece's `wo_b`: that stage's.
     const wob_dense: ?A = if (piece_join and ly.wo_b.denseAt(2 * m.seq_sum_run * sp.span, m.act)) try ly.wo_b.dense(sc, m.act) else null;
+    // woa_piece.zig: a full piece's spans hand back their grouped heads, and the piece runs their `wo_a` as one launch
+    // on the weight their matmuls would read (`attnOutGrouped`).
+    const piece_woa: ?A = if (piece_join and m.woa_piece and 2 * m.seq_sum_run <= wpiece.max_parts) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
+    // Their heads are owned here until the piece's launch takes them; on an error, those it had not taken.
+    defer if (piece_woa != null) for (heads[0..n_heads], 0..) |*h, j| if (pieces.?.full(pieces.?.pieceOf(j), sp.L)) holdOwned(h, none);
     const run_heads = try gpa.alloc(A, run);
     defer gpa.free(run_heads);
     var in_run: usize = 0;
@@ -9380,6 +9781,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         break :blk try seqSpanProjection(sc, m, li, sp, seq.?, pa.h, .index_weights);
     } else none;
     if (m.prof) |p| try p.lapState(.compress, st, &.{});
+    if (m.idx8_stats) |stats| if (m.isOwner(li)) try stats.addKeys(sc, st, li, sp.p0 / ly.ratio);
+    // The layer's int8 scoring, where its spans are scored in split groups, whose launches wait for one another: its
+    // keys coded once for all its spans, and the scorer its last chunk's counts chose.
+    var idx_plan = if (ig_parts) try idxPlan(sc, m, st, li, sp) else null;
+    const plan: ?*IdxPlan = if (idx_plan) |*p| p else null;
     // The f16 core's picks come from one cast of the layer's compressed rows: every span reads a prefix of the buffer
     // finished above (lazy, so unread where every span takes the gather). Sound only while no span compresses in the
     // loop below (`compressed` skips it: `sh.compressed`, a replay's `floor`, no `ly.comp`).
@@ -9408,7 +9814,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         if (ig_parts and k == ig_start) {
             // The group's picks and their gather are the indexer's stage, as a span's own indexer is (`compressed`).
             // Hidden, a later group's picks went out while the group before it was built.
-            if (!hide or k == 0) holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, k, @min(n_spans, k + ig_g), attn_h, pj.qr, idx_weights, ig_split));
+            if (!hide or k == 0) holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, k, @min(n_spans, k + ig_g), attn_h, pj.qr, idx_weights, plan, ig_split));
             if (hide) {
                 if (k == 0) if (under) |u| try u.run();
                 const next = k + ig_g;
@@ -9419,7 +9825,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                     if (ig_local.ctx != null) try spent.append(gpa, ig_local);
                     for (sp.cands[k..next]) |c| if (c.ctx != null) try spent.append(gpa, c);
                     try evalAll(spent.items);
-                    holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, next, @min(n_spans, next + ig_g), attn_h, pj.qr, idx_weights, ig_split));
+                    holdOwned(&ig_local, try idxSplitGroup(m, gpa, st, sp, li, next, @min(n_spans, next + ig_g), attn_h, pj.qr, idx_weights, plan, ig_split));
                 }
             }
         }
@@ -9440,8 +9846,6 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // joined. Heads the core handed back plain are roped and grouped here.
         if (!sh.grouped) o_k = try ssc.transpose(try ssc.reshape(try ropeTail(&ssc, m, o_k, ropeFor(m, li).inv, try ssc.i(ci(sp.p0 + lo)), 1.0), &.{ ci(hi - lo), og, -1 }), &.{ 1, 0, 2 });
         try profLap(m, .attn, &.{o_k});
-        if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) woa_dense = try ly.wo_a.dense(sc, m.act);
-        const dense_woa: ?A = if (woa_dense.ctx != null) woa_dense else null;
         if (run > 1) {
             if (run_scope == null) run_scope = Scope.init(gpa, m.s);
             run_heads[in_run] = try run_scope.?.keep(ssc.out(o_k));
@@ -9462,9 +9866,12 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 run_scope = null;
             }
         } else if (piece_join and pieces.?.full(pieces.?.pieceOf(k), sp.L)) {
-            // A full piece's span hands back its grouped `wo_a` rows: the piece regroups, joins and projects them.
-            heads[n_heads] = try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa)));
-            try profLap(m, .wo_a, &.{heads[n_heads]});
+            // A full piece's span hands back its grouped `wo_a` rows, or with `piece_woa` its grouped heads: the piece
+            // joins and projects them.
+            if (piece_woa == null) {
+                heads[n_heads] = try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa)));
+                try profLap(m, .wo_a, &.{heads[n_heads]});
+            } else heads[n_heads] = ssc.out(o_k);
             n_heads += 1;
         } else {
             heads[n_heads] = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
@@ -9472,10 +9879,16 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         }
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
-            sums[n_sums] = try seqSumCross(sc, try sc.keep(if (piece_join and pc.full(n_sums, sp.L))
-                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense)
+            const joined = piece_join and pc.full(n_sums, sp.L);
+            sums[n_sums] = try seqSumCross(sc, try sc.keep(if (joined)
+                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
                 try seqSumInput(m, gpa, pc, n_sums, heads[0..n_heads])));
+            // The piece's launch holds its heads now.
+            if (joined and piece_woa != null) for (0..2) |rank| {
+                const first, const end = pc.spansOf(n_sums, rank);
+                for (heads[first..end]) |*h| holdOwned(h, none);
+            };
         };
         if (!sp_picked) {
             hold(&sp.topks[k], sh.topk);
@@ -9495,6 +9908,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             }
         }
     }
+    if (plan) |p| p.finish(sp.p0 + sp.L);
     // The split's pieces hold these rows summed already: nothing joins them here.
     const y = if (pieces != null) none else try abl.ablate(sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(sc, try sc.concat(heads[0..n_heads], 0)));
     try profLap(m, .wo_b, &.{y});
@@ -9740,8 +10154,9 @@ fn seqSumInput(m: *Dsv41Model, gpa: std.mem.Allocator, pc: seq_split.Pieces, i: 
 
 /// `seqSumInput` of a full piece (`seq_split.Pieces.full`) from its spans' grouped `wo_a` rows `oas[k]`: joined in one
 /// copy (`regroupRows`), then one `wo_b` over the piece's rows, dense from `DENSE_ROWS` rows (`wob_dense`). Each row
-/// meets its span's own `wo_b` operands in the same order, so it gets the same words.
-pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A) !A {
+/// meets its span's own `wo_b` operands in the same order, so it gets the same words. With `woa_w` (`woaPieceWeight`)
+/// `oas[k]` are the spans' grouped heads, and one launch writes their `wo_a` rows (woa_piece.zig).
+pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A, woa_w: ?A) !A {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: [max_piece_spans]A = undefined;
@@ -9751,7 +10166,11 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
         @memcpy(parts[n..][0 .. hi - lo], oas[lo..hi]);
         n += hi - lo;
     }
-    const rows = try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
+    const rows = if (woa_w) |w| blk: {
+        const oa = try sc.keep(try wpiece.launch(sc.s, parts[0..n], w, wpiece.tile));
+        try profLap(m, .wo_a, &.{oa});
+        break :blk oa;
+    } else try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
     const dense = wob_dense != null and ly.wo_b.denseAt(dim(rows, 0), m.act);
     const sent = try sc.astype(if (dense) try denseMatmul(&sc, rows, wob_dense.?, null) else try ly.wo_b.apply(&sc, rows), m.act);
     try profLap(m, .wo_b, &.{sent});
@@ -10804,6 +11223,8 @@ fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LS
     try ev.append(gpa, ls.win.buf);
     if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
     if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    // A chunk on the wide scorer has no launch that reads its key exponents, so they are made here.
+    if (ls.idx8.ke.ctx != null) try ev.append(gpa, ls.idx8.ke);
     if (ls.pend_kv.ctx != null) try ev.append(gpa, ls.pend_kv);
     if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
@@ -14556,6 +14977,515 @@ test "dsv41 bench: a tensor rank's MXFP4 experts over an 8192-row prompt chunk, 
     std.debug.print("[dsv41-moep] rank MoE, 8192 rows x 6 of 384 experts, inter 1152: split {d:.2} ms, paired {d:.2} ms (medians of {d}), paired/split ratio median {d:.3} [{d:.3}, {d:.3}]; outputs bit-equal\n", .{ t[0][reps / 2], t[1][reps / 2], reps, ratio[reps / 2], ratio[0], ratio[reps - 1] });
 }
 
+/// The expert loads of the prompt experts ubench, fixed seed. `uniform`: every expert the same pairs. `lognormal`: an
+/// expert's weight exp(0.6 N(0, 1)), the draw of the earlier MoE benches. `zipf`: 1 / (rank + 11) over a shuffled
+/// expert order, the hottest expert about 9 times the mean. No prompt route dump exists to replay.
+const UbLoad = enum { uniform, lognormal, zipf };
+
+/// `ids`, `L` rows of `k` distinct experts of `E` under `load`, and their routing weights `ws`.
+fn ubRoutes(gpa: std.mem.Allocator, load: UbLoad, L: usize, k: usize, E: usize, ids: []u32, ws: []f32) !void {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    for (ws) |*w| w.* = 0.05 + rnd.float(f32);
+    if (load == .uniform) {
+        // Row l's pairs are 6l to 6l + 5 modulo E: distinct, and each expert takes L k / E of them.
+        for (ids, 0..) |*id, i| id.* = @intCast(i % E);
+        return;
+    }
+    const cum = try gpa.alloc(f64, E);
+    defer gpa.free(cum);
+    const rank = try gpa.alloc(usize, E);
+    defer gpa.free(rank);
+    for (rank, 0..) |*r, i| r.* = i;
+    if (load == .zipf) rnd.shuffle(usize, rank);
+    var tot: f64 = 0;
+    for (cum, rank) |*c, r| {
+        tot += if (load == .lognormal) @exp(0.6 * rnd.floatNorm(f64)) else 1 / @as(f64, @floatFromInt(r + 11));
+        c.* = tot;
+    }
+    for (0..L) |l| {
+        var j: usize = 0;
+        pick: while (j < k) {
+            const t = rnd.float(f64) * tot;
+            var lo: usize = 0;
+            var hi: usize = E - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (cum[mid] < t) lo = mid + 1 else hi = mid;
+            }
+            for (ids[l * k ..][0..j]) |p| if (p == lo) continue :pick;
+            ids[l * k + j] = @intCast(lo);
+            j += 1;
+        }
+    }
+}
+
+/// The swept gate/up and down plans, the served plan first. Every plan keeps the words (one f32 accumulator a
+/// product, the same MMAs over K in the same order, the same dequantized values); a plan only moves work.
+const ub_gu_plans = [_]gather_nax.Plan{
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 },
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 64, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 192, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 256, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 },
+};
+const ub_dn_plans = [_]gather_nax.Plan{
+    .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .db, .bm = 192, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 64, .bk = 128, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 128, .bk = 64, .gx = 32, .pad = 0 },
+    .{ .sched = .seg, .bm = 192, .bk = 128, .gx = 32, .pad = 0 },
+};
+
+/// A part of a prompt MoE call as a NAX pair's rank runs it (`moePartialHeads` under `combine_epi`), an unfused
+/// alternative, a swept plan, or MLX over one expert's weights at the call's shape (perfect tiles, the weights hot).
+const UbPart = enum { whole, router, sort, take, gate_up, gate_up_gemm, act, down, shared_gu, shared_down, combine, combine_epi, plan_gu, plan_dn, ref_gu_bf16, ref_gu_q, ref_dn_bf16, ref_dn_q };
+
+/// `inner` copies of a short part evaluated together: its time is a copy's.
+const UbArm = struct { part: UbPart, plan: gather_nax.Plan = undefined, inner: usize = 1 };
+
+/// A part's words against its twin's (a swept plan against the served plan, an unfused part against the fused one).
+const UbWords = enum { unchecked, same, differ, declined };
+
+/// What the parts read: the call's rows `x` and routes, this rank's router rows `xl`, the served parts' outputs (`r`
+/// the sorted routes, `gu` the gate/up GEMM alone, `act`, `dn`, the shared expert's `sh_act` and `sh_y`, its kept down
+/// weight `sh_w`), and the references' inputs.
+const UbIn = struct { x: A, xl: A, idx: A, wts: A, r: Sorted, gu: A, act: A, dn: A, sh_act: A, sh_y: A, sh_w: A, sigtab: A, xq_gu: A, xq_dn: A, gu1: Bank, dn1: Bank, gu1_bf16: A, dn1_bf16: A };
+
+/// Builds `arm`'s part, its arrays added to `outs` (the part's result last); false where a swept plan's canary fails.
+fn ubLaunch(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, in: *const UbIn, arm: UbArm, outs: *std.ArrayList(A)) !bool {
+    const e = &ly.experts;
+    const gu = e.gu.?;
+    const L = dim(in.x, 0);
+    const d = dim(in.x, 1);
+    const n = dim(in.r.sidx, 0);
+    const inter = dim(gu.w, 1) / 2;
+    const y: A = switch (arm.part) {
+        .whole => try moePartialHeads(sc, m, ly, in.x, in.idx, in.wts, null),
+        .router => blk: {
+            const rt = try route(sc, m, ly, in.xl, none);
+            try outs.append(sc.a, rt.idx);
+            break :blk rt.wts;
+        },
+        .sort => blk: {
+            const r = try promptRoutes(sc, m, e, in.x, in.idx, in.wts);
+            const gt = r.gate_tiles orelse return error.SortedWithoutTiles;
+            const dt = r.down_tiles orelse return error.SortedWithoutTiles;
+            for ([_]A{ r.rows, r.sidx, r.inv, gt.tiles, gt.count, dt.tiles, dt.count }) |a| try outs.append(sc.a, a);
+            break :blk r.w_sorted;
+        },
+        .take => try sc.take(in.r.x3, in.r.rows, 0),
+        .gate_up => (try gateUpPaired(sc, m, e, in.r)) orelse return error.PairedDeclined,
+        .gate_up_gemm => try sortedBank(sc, in.r.x3, in.r.rows, &gu, in.r.sidx, in.r.gate_tiles, m.pair_line),
+        .act => blk: {
+            const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+            break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(in.gu, &.{ ci(n), ci(2 * inter) }), in.r.w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, .bfloat16, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
+        },
+        .down => try sortedBank(sc, in.act, null, &e.down, in.r.sidx, in.r.down_tiles, false),
+        .shared_gu => (try sharedWideAct(sc, m, ly, in.x)) orelse return error.SharedActDeclined,
+        .shared_down => try ly.shared[2].apply(sc, in.sh_act),
+        .combine => try flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(in.dn, &.{ ci(n), ci(d) }), in.r.inv, in.sh_y }, &.{ ci(L), ci(d) }, .bfloat16, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(in.r.k) } }),
+        .combine_epi => try sc.keep(try ggemm.launchCombine(sc.s, in.sh_act, in.sh_w, try sc.reshape(in.dn, &.{ ci(n), ci(d) }), in.r.inv, ggemm.combineTile(L, d), .{ @intCast(L), @intCast(d), @intCast(dim(in.sh_act, 1)) }, @intCast(in.r.k))),
+        .plan_gu => try sc.keep((try gather_nax.sortedGateUpFusedPlanned(in.r.x3, in.r.rows, gu.w, gu.s, gu.b, in.r.sidx, m.pair_line, in.sigtab, in.r.w_sorted, @intFromFloat(m.cfg.dsv4_swiglu_limit), .f32, gu.qp.bits, gu.qp.group_size, gu.qp.mode.isFp4(), arm.plan, sc.s)) orelse return false),
+        .plan_dn => try sc.keep((try gather_nax.sortedGatherPromptPlanned(in.act, e.down.w, e.down.s, e.down.b, in.r.sidx, e.down.qp.bits, e.down.qp.group_size, e.down.qp.mode.isFp4(), arm.plan, sc.s)) orelse return false),
+        .ref_gu_bf16 => try sc.matmul(in.xq_gu, try sc.t2(in.gu1_bf16)),
+        .ref_dn_bf16 => try sc.matmul(in.xq_dn, try sc.t2(in.dn1_bf16)),
+        .ref_gu_q, .ref_dn_q => blk: {
+            const b = if (arm.part == .ref_gu_q) in.gu1 else in.dn1;
+            var o = mlx.mlx_array_new();
+            break :blk try sc.res(mlx.mlx_quantized_matmul(&o, if (arm.part == .ref_gu_q) in.xq_gu else in.xq_dn, b.w, b.s, none, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), sc.s), &o);
+        },
+    };
+    try outs.append(sc.a, y);
+    return true;
+}
+
+/// One arm's time a copy (ms), null where it declines; with `want`, whether its result has `want`'s words.
+fn ubTime(gpa: std.mem.Allocator, m: *const Dsv41Model, ly: *const Layer, in: *const UbIn, arm: UbArm, want: ?A, same: ?*bool) !?f64 {
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var outs: std.ArrayList(A) = .empty;
+    defer outs.deinit(gpa);
+    const t0 = monoUs();
+    for (0..arm.inner) |_| if (!try ubLaunch(&sc, m, ly, in, arm, &outs)) return null;
+    try evalAll(outs.items);
+    const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000 / @as(f64, @floatFromInt(arm.inner));
+    if (want) |w| same.?.* = try @import("decode/fixture.zig").sameWords(w, outs.items[outs.items.len - 1]);
+    return ms;
+}
+
+/// A part's useful work: FLOPs (GEMMs) and the bytes it must move; its floor is the larger of the two times at the
+/// M5 Ultra's 125 TFLOP/s bf16 and 1.1 TB/s.
+const UbWork = struct {
+    flop: f64 = 0,
+    bytes: f64 = 0,
+
+    fn floorMs(w: UbWork) f64 {
+        return @max(w.flop / 125e9, w.bytes / 1.1e9);
+    }
+
+    fn of(part: UbPart, L: usize, k: usize, E: usize, d: usize, inter: usize) UbWork {
+        const f = struct {
+            fn v(x: usize) f64 {
+                return @floatFromInt(x);
+            }
+        }.v;
+        const n = L * k;
+        const gu = 2 * f(n) * f(d) * f(2 * inter);
+        const dn = 2 * f(n) * f(inter) * f(d);
+        const sgu = 2 * f(L) * f(d) * f(2 * inter);
+        const sdn = 2 * f(L) * f(inter) * f(d);
+        return switch (part) {
+            .whole => .{ .flop = gu + dn + sgu + sdn },
+            .router => .{ .flop = 2 * f(L / 2) * f(d) * f(E) },
+            // Ids and weights read twice, the four sorted arrays written.
+            .sort => .{ .bytes = f(n) * (8 * 2 + 16) },
+            .take => .{ .bytes = 2 * f(n) * f(d) * 2 },
+            .gate_up, .gate_up_gemm, .plan_gu, .ref_gu_bf16, .ref_gu_q => .{ .flop = gu },
+            .act => .{ .bytes = f(n) * (f(2 * inter) * 2 + 4 + f(inter) * 2) },
+            .down, .plan_dn, .ref_dn_bf16, .ref_dn_q => .{ .flop = dn },
+            .shared_gu => .{ .flop = sgu },
+            .shared_down => .{ .flop = sdn },
+            .combine => .{ .bytes = f(n) * (f(d) * 2 + 4) + 2 * f(L) * f(d) * 2 },
+            .combine_epi => .{ .flop = sdn, .bytes = f(n) * (f(d) * 2 + 4) + f(L) * f(d) * 2 },
+        };
+    }
+};
+
+fn ubLabel(arm: UbArm, buf: []u8) ![]const u8 {
+    return switch (arm.part) {
+        .plan_gu, .plan_dn => std.fmt.bufPrint(buf, "{s} plan {s} bm{d} bk{d} gx{d} pad{d}", .{ if (arm.part == .plan_gu) "gate/up" else "down", @tagName(arm.plan.sched), arm.plan.bm, arm.plan.bk, arm.plan.gx, arm.plan.pad }),
+        else => @tagName(arm.part),
+    };
+}
+
+test "dsv41 prompt experts ubench: one layer's experts on a tensor rank over a 32768-row chunk's half, part by part, with swept tile plans and MLX one-expert references (DSV41_DEC_UBENCH)" {
+    try promptExpertsUbench();
+}
+
+test "dsv41 prompt experts ubench, 32-deep matrix-unit calls: the same parts under moe-nax-k32 (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn()) return error.SkipZigTest;
+    gather_nax.calls = try k32Arm();
+    gather_nax.dropKernels();
+    defer {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+    }
+    std.debug.print("[moe-ubench] the lines below: the gathers' matrix-unit calls 32 deep (moe-nax-k32)\n", .{});
+    try promptExpertsUbench();
+}
+
+fn promptExpertsUbench() !void {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths and formats, an encoder layer, with the paths a NAX pair's load
+    // takes: mxfp4 experts (each rank 1152 of an expert's 2304 rows), the counting sort, the paired gate/up kernel, the
+    // shared expert's dense weights and the combine in its down GEMM's store.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 384, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true, .combine_epi = true, .moe_csort = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.pair_line = true;
+    const ly = fx.layer(2);
+    const e = &ly.experts;
+    const gu = e.gu orelse return error.NoFusedBank;
+    // A 32768-row chunk runs two halves of 16384 rows, one expert call each; each rank routes its own 8192 rows of a half.
+    const L: usize = 16384;
+    const k: usize = ly.top_k;
+    const E: usize = dim(gu.w, 0);
+    const d: usize = m.cfg.hidden_size;
+    const inter = dim(gu.w, 1) / 2;
+    const n = L * k;
+    var top = Scope.init(gpa, mlx.gpuStream());
+    defer top.deinit();
+    const x = try top.keep(try fx.normal(&.{ ci(L), ci(d) }, .bfloat16, 0, 1));
+    const xl = try top.slice(x, 0, 0, L / 2);
+    const xq_gu = try top.keep(try fx.normal(&.{ ci(n), ci(d) }, .bfloat16, 0, 1));
+    const xq_dn = try top.keep(try fx.normal(&.{ ci(n), ci(inter) }, .bfloat16, 0, 1));
+    const gu1: Bank = .{ .w = try top.reshape(try top.slice(gu.w, 0, 0, 1), &.{ ci(2 * inter), -1 }), .s = try top.reshape(try top.slice(gu.s, 0, 0, 1), &.{ ci(2 * inter), -1 }), .qp = gu.qp };
+    const dn1: Bank = .{ .w = try top.reshape(try top.slice(e.down.w, 0, 0, 1), &.{ ci(d), -1 }), .s = try top.reshape(try top.slice(e.down.s, 0, 0, 1), &.{ ci(d), -1 }), .qp = e.down.qp };
+    var dense: [2]A = undefined;
+    for ([_]Bank{ gu1, dn1 }, &dense) |b, *o| {
+        var w = mlx.mlx_array_new();
+        o.* = try top.res(mlx.mlx_dequantize(&w, b.w, b.s, none, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), none, .{ .value = .bfloat16, .has_value = true }, top.s), &w);
+    }
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(top.s);
+    const sh_w = (try combineEpiWeight(&top, m, ly, x)) orelse return error.CombineEpiDeclined;
+    const sh_act = (try sharedWideAct(&top, m, ly, x)) orelse return error.SharedActDeclined;
+    const sh_y = try ly.shared[2].apply(&top, sh_act);
+    try evalAll(&.{ x, xl, xq_gu, xq_dn, gu1.w, gu1.s, dn1.w, dn1.s, dense[0], dense[1], sigtab, sh_w, sh_act, sh_y });
+    const served_gu = gather_nax.plan(ci(n), ci(E), ci(d), ci(inter), true);
+    const served_dn = gather_nax.plan(ci(n), ci(E), ci(inter), ci(d), false);
+    try testing.expectEqualDeep(ub_gu_plans[0], served_gu);
+    // A build arm (`gather_nax.calls`) may serve another down plan.
+    if (gather_nax.calls == null) try testing.expectEqualDeep(ub_dn_plans[0], served_dn);
+    std.debug.print("[moe-ubench] rank 0 of 2, layer 2: a {d}-row expert call (a 32768-row chunk's half) x {d} of {d} experts, d {d}, inter {d} a rank, {s} g{d}; router over this rank's {d} rows; floors at 125 TFLOP/s and 1.1 TB/s; median of 9 ms (min-max)\n", .{ L, k, E, d, inter, @tagName(gu.qp.mode), gu.qp.group_size, L / 2 });
+    const ids = try gpa.alloc(u32, n);
+    defer gpa.free(ids);
+    const ws = try gpa.alloc(f32, n);
+    defer gpa.free(ws);
+    const counts = try gpa.alloc(u32, E);
+    defer gpa.free(counts);
+    const reps = 9;
+    for (std.enums.values(UbLoad), 0..) |load, li| {
+        try ubRoutes(gpa, load, L, k, E, ids, ws);
+        @memset(counts, 0);
+        for (ids) |id| counts[id] += 1;
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const idx = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ ci(L), ci(k) }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ ci(L), ci(k) }, 2, .float32));
+        var in: UbIn = .{ .x = x, .xl = xl, .idx = idx, .wts = wts, .r = try promptRoutes(&sc, m, e, x, idx, wts), .gu = none, .act = none, .dn = none, .sh_act = sh_act, .sh_y = sh_y, .sh_w = sh_w, .sigtab = sigtab, .xq_gu = xq_gu, .xq_dn = xq_dn, .gu1 = gu1, .dn1 = dn1, .gu1_bf16 = dense[0], .dn1_bf16 = dense[1] };
+        in.gu = try sortedBank(&sc, in.r.x3, in.r.rows, &gu, in.r.sidx, in.r.gate_tiles, m.pair_line);
+        in.act = (try gateUpPaired(&sc, m, e, in.r)) orelse return error.PairedDeclined;
+        in.dn = try sortedBank(&sc, in.act, null, &e.down, in.r.sidx, in.r.down_tiles, false);
+        try evalAll(&.{ in.r.rows, in.r.sidx, in.r.w_sorted, in.r.inv, in.gu, in.act, in.dn });
+        var arms: std.ArrayList(UbArm) = .empty;
+        defer arms.deinit(gpa);
+        try arms.appendSlice(gpa, &.{
+            .{ .part = .whole },     .{ .part = .router, .inner = 4 }, .{ .part = .sort, .inner = 8 },  .{ .part = .take, .inner = 2 },
+            .{ .part = .gate_up },   .{ .part = .gate_up_gemm },       .{ .part = .act, .inner = 4 },   .{ .part = .down },
+            .{ .part = .shared_gu }, .{ .part = .shared_down },        .{ .part = .combine, .inner = 2 }, .{ .part = .combine_epi },
+        });
+        for (ub_gu_plans) |p| try arms.append(gpa, .{ .part = .plan_gu, .plan = p });
+        for (ub_dn_plans) |p| try arms.append(gpa, .{ .part = .plan_dn, .plan = p });
+        // The references read no routes: the first load runs them.
+        if (li == 0) try arms.appendSlice(gpa, &.{ .{ .part = .ref_gu_bf16 }, .{ .part = .ref_gu_q }, .{ .part = .ref_dn_bf16 }, .{ .part = .ref_dn_q } });
+        const na = arms.items.len;
+        const t = try gpa.alloc(f64, na * reps);
+        defer gpa.free(t);
+        const words = try gpa.alloc(UbWords, na);
+        defer gpa.free(words);
+        // Two warm-up runs an arm (kernel builds, canaries); the second checks words where a part has a twin to match:
+        // a swept plan the served plan's, the unfused activation the paired kernel's, the combine pass the epilogue's.
+        var epi_out: A = none;
+        for (arms.items, words) |arm, *wd| {
+            const want: ?A = switch (arm.part) {
+                .plan_gu, .act => in.act,
+                .plan_dn => in.dn,
+                else => null,
+            };
+            var same = false;
+            var declined = false;
+            for (0..2) |_| declined = (try ubTime(gpa, m, ly, &in, arm, want, if (want != null) &same else null)) == null;
+            wd.* = if (declined) .declined else if (want == null) .unchecked else if (same) .same else .differ;
+            if (!declined and arm.part == .combine_epi) {
+                var outs: std.ArrayList(A) = .empty;
+                defer outs.deinit(gpa);
+                _ = try ubLaunch(&sc, m, ly, &in, arm, &outs);
+                epi_out = outs.items[outs.items.len - 1];
+                try evalAll(&.{epi_out});
+            }
+        }
+        for (arms.items, words) |arm, *wd| if (arm.part == .combine) {
+            var same = false;
+            _ = try ubTime(gpa, m, ly, &in, arm, epi_out, &same);
+            wd.* = if (same) .same else .differ;
+        };
+        for (0..reps) |rep| for (0..na) |i| {
+            const a = (rep + i) % na;
+            t[a * reps + rep] = (try ubTime(gpa, m, ly, &in, arms.items[a], null, null)) orelse std.math.nan(f64);
+        };
+        var cmin: u32 = std.math.maxInt(u32);
+        var cmax: u32 = 0;
+        var empty: usize = 0;
+        var gt: usize = 0;
+        var dt: usize = 0;
+        for (counts) |c| {
+            cmin = @min(cmin, c);
+            cmax = @max(cmax, c);
+            empty += @intFromBool(c == 0);
+            gt += (c + @as(u32, @intCast(served_gu.bm)) - 1) / @as(u32, @intCast(served_gu.bm));
+            dt += (c + @as(u32, @intCast(served_dn.bm)) - 1) / @as(u32, @intCast(served_dn.bm));
+        }
+        std.debug.print("[moe-ubench] {s}: rows an expert min {d} mean {d} max {d}, {d} empty; gate/up tiles {d} (bm{d}, {d:.2} full), down tiles {d} (bm{d}, {d:.2} full)\n", .{ @tagName(load), cmin, n / E, cmax, empty, gt, served_gu.bm, @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(gt * @as(usize, @intCast(served_gu.bm)))), dt, served_dn.bm, @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(dt * @as(usize, @intCast(served_dn.bm)))) });
+        const med = try gpa.alloc(f64, na);
+        defer gpa.free(med);
+        for (arms.items, words, med, 0..) |arm, wd, *md, ai| {
+            const v = t[ai * reps ..][0..reps];
+            std.mem.sort(f64, v, {}, std.sort.asc(f64));
+            md.* = v[reps / 2];
+            const w = UbWork.of(arm.part, L, k, E, d, inter);
+            const fl = w.floorMs();
+            var lbuf: [64]u8 = undefined;
+            var rbuf: [48]u8 = undefined;
+            const rate = if (w.flop > 0) try std.fmt.bufPrint(&rbuf, "{d:.1} TFLOP/s", .{w.flop / md.* / 1e9}) else try std.fmt.bufPrint(&rbuf, "{d:.0} GB/s", .{w.bytes / md.* / 1e6});
+            const wtag: []const u8 = switch (wd) {
+                .unchecked => "",
+                .same => ", same words",
+                .differ => ", WORDS DIFFER",
+                .declined => ", declined (canary)",
+            };
+            std.debug.print("[moe-ubench] {s}:   {s}: {d:.3} ({d:.3}-{d:.3}) ms, {s}, floor {d:.3} ms ({d:.0}% of the time){s}\n", .{ @tagName(load), try ubLabel(arm, &lbuf), md.*, v[0], v[reps - 1], rate, fl, 100 * fl / md.*, wtag });
+        }
+        const at = struct {
+            fn f(items: []const UbArm, ms: []const f64, part: UbPart) f64 {
+                for (items, ms) |a, v| if (a.part == part) return v;
+                return std.math.nan(f64);
+            }
+        }.f;
+        const whole = at(arms.items, med, .whole);
+        const served = at(arms.items, med, .sort) + at(arms.items, med, .gate_up) + at(arms.items, med, .down) + at(arms.items, med, .shared_gu) + at(arms.items, med, .combine_epi);
+        std.debug.print("[moe-ubench] {s}: the call as served {d:.2} ms; its parts sort + gate/up + down + shared gate/up + combine epi {d:.2} ms; unfused: gate/up GEMM + act {d:.2} vs gate/up {d:.2}, shared down + combine {d:.2} vs combine epi {d:.2}, an explicit row gather {d:.2} (the row map reads x in place)\n", .{ @tagName(load), whole, served, at(arms.items, med, .gate_up_gemm) + at(arms.items, med, .act), at(arms.items, med, .gate_up), at(arms.items, med, .shared_down) + at(arms.items, med, .combine), at(arms.items, med, .combine_epi), at(arms.items, med, .take) });
+        const wf = UbWork.of(.whole, L, k, E, d, inter);
+        // 20 encoder layers, two halves each.
+        std.debug.print("[moe-ubench] {s}: a 32768-row chunk (20 layers x 2 halves): experts {d:.0} ms + router {d:.0} ms; floor {d:.0} ms; GEMM time past the floor a chunk: gate/up {d:.0}, down {d:.0}, shared {d:.0} ms\n", .{ @tagName(load), 40 * whole, 40 * at(arms.items, med, .router), 40 * wf.floorMs(), 40 * (at(arms.items, med, .gate_up) - UbWork.of(.gate_up, L, k, E, d, inter).floorMs()), 40 * (at(arms.items, med, .down) - UbWork.of(.down, L, k, E, d, inter).floorMs()), 40 * (at(arms.items, med, .shared_gu) + at(arms.items, med, .combine_epi) - UbWork.of(.shared_gu, L, k, E, d, inter).floorMs() - UbWork.of(.shared_down, L, k, E, d, inter).floorMs()) });
+        // Each plan arm scans its own tiles; the served plan's arm is their baseline.
+        for ([_]UbPart{ .plan_gu, .plan_dn }) |pp| {
+            var base: f64 = std.math.nan(f64);
+            var best: f64 = std.math.inf(f64);
+            var best_i: usize = 0;
+            for (arms.items, med, 0..) |a, v, i| if (a.part == pp) {
+                if (std.math.isNan(base)) base = v;
+                if (v < best and words[i] == .same) {
+                    best = v;
+                    best_i = i;
+                }
+            };
+            var lbuf: [64]u8 = undefined;
+            std.debug.print("[moe-ubench] {s}: best {s} {d:.3} ms vs the served plan's {d:.3} ms (ratio {d:.3}, {d:.0} ms a chunk)\n", .{ @tagName(load), try ubLabel(arms.items[best_i], &lbuf), best, base, best / base, 40 * (best - base) });
+        }
+    }
+}
+
+test "dsv41 prompt experts: every swept tile plan gives the served plans' words at a rank's widths, with experts of 0, 1, a partial tile's and a hot run's rows" {
+    try promptExpertsPlanWords(null);
+}
+
+test "dsv41 prompt experts k32: 32-deep matrix-unit calls give the 16-deep calls' gate/up and down words at every swept plan; with the K steps swapped they do not" {
+    _ = try k32Arm();
+    try promptExpertsPlanWords(.swapped);
+}
+
+test "dsv41 prompt experts memfed: memory-fed matrix-unit calls give the fragment calls' gate/up and down words on the served call and at every swept plan" {
+    try promptExpertsPlanWords(.memfed);
+    try promptExpertsPlanWords(.memfed_swapped);
+}
+
+test "dsv41 prompt experts ubench, memory-fed matrix-unit calls: the same parts under moe-nax-memfed (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn()) return error.SkipZigTest;
+    try promptExpertsPlanWords(.memfed);
+    gather_nax.calls = .memfed;
+    gather_nax.dropKernels();
+    ggemm.memfed = true;
+    ggemm.dropKernels();
+    defer {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+        ggemm.memfed = false;
+        ggemm.dropKernels();
+    }
+    std.debug.print("[moe-ubench] the lines below: the plain gathers' matrix-unit calls memory-fed (moe-nax-memfed)\n", .{});
+    try promptExpertsUbench();
+}
+
+var k32_arm: ?gather_nax.Calls = null;
+
+/// The 32-deep build whose words are the 16-deep build's: the header's operand order, or the other one.
+fn k32Arm() !gather_nax.Calls {
+    if (k32_arm) |arm| return arm;
+    for ([_]gather_nax.Calls{ .deep, .deep_alt }) |arm| {
+        promptExpertsPlanWords(arm) catch |err| {
+            if (err == error.SkipZigTest) return err;
+            std.debug.print("[moe-k32] {s}: {s}\n", .{ @tagName(arm), @errorName(err) });
+            continue;
+        };
+        std.debug.print("[moe-k32] the 32-deep call's words are the 16-deep calls' with operand order {s}\n", .{@tagName(arm)});
+        k32_arm = arm;
+        return arm;
+    }
+    return error.NoK32OperandOrder;
+}
+
+/// `arm`: the swept plans (and the served call again) run on that build of the gather kernels, against the words the
+/// 16-deep build served; `.swapped` must move some.
+fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths (K 5120 gate/up, 1152 down), 16 mxfp4 experts.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 16, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .moe_csort = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.pair_line = true;
+    const ly = fx.layer(2);
+    const e = &ly.experts;
+    const gu = e.gu orelse return error.NoFusedBank;
+    const L: usize = 1024;
+    const k: usize = ly.top_k;
+    const d: usize = m.cfg.hidden_size;
+    // Pairs an expert: none, one, tiles' edges at 96 and 128 rows, a run as long as the rows, and others.
+    const counts = [16]u32{ 0, 1, 127, 129, 1024, 255, 257, 96, 97, 640, 31, 33, 700, 800, 1000, 954 };
+    var ids: [L * 6]u32 = undefined;
+    var ws: [L * 6]f32 = undefined;
+    try testing.expectEqual(@as(usize, 6), k);
+    // The p-th pair in expert order goes to row p % L, slot p / L: a run of at most L pairs takes distinct rows.
+    var p: usize = 0;
+    for (counts, 0..) |c, ex| for (0..c) |_| {
+        ids[(p % L) * k + p / L] = @intCast(ex);
+        ws[(p % L) * k + p / L] = 0.05 + @as(f32, @floatFromInt((p * 37) % 101)) / 101;
+        p += 1;
+    };
+    try testing.expectEqual(ids.len, p);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ ci(L), ci(d) }, .bfloat16, 0, 1));
+    const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(L), ci(k) }, 2, .uint32));
+    const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(L), ci(k) }, 2, .float32));
+    const r = try promptRoutes(&sc, m, e, x, idx, wts);
+    try testing.expect(r.gate_tiles != null);
+    const act = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
+    const dn = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const lim: u32 = @intFromFloat(m.cfg.dsv4_swiglu_limit);
+    const n = ci(L * k);
+    try testing.expectEqualDeep(ub_gu_plans[0], gather_nax.plan(n, 16, ci(d), ci(dim(gu.w, 1) / 2), true));
+    try testing.expectEqualDeep(ub_dn_plans[0], gather_nax.plan(n, 16, ci(dim(gu.w, 1) / 2), ci(d), false));
+    defer if (arm != null) {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+    };
+    if (arm) |calls| {
+        // The 16-deep build's words are made before its kernels go.
+        try evalAll(&.{ act, dn });
+        gather_nax.calls = calls;
+        gather_nax.dropKernels();
+        const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
+        const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
+        if (calls != .swapped and calls != .memfed_swapped) {
+            try expectBf16Words(act, act2);
+            try expectBf16Words(dn, dn2);
+        }
+    }
+    var moved: [2]usize = .{ 0, 0 };
+    for (ub_gu_plans) |pl| {
+        const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
+        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped) {
+            try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(act, got));
+        } else try expectBf16Words(act, got);
+    }
+    for (ub_dn_plans) |pl| {
+        const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
+        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped) {
+            // Planted: the memory-fed call's destination halves swapped move the words of every seg plan, the only ones that take it.
+            try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(dn, got));
+        } else try expectBf16Words(dn, got);
+    }
+    // Planted: a 32-deep call that takes the second step of K first rounds elsewhere, at every plan.
+    if (arm == .swapped) try testing.expectEqual([2]usize{ ub_gu_plans.len, ub_dn_plans.len }, moved);
+    // Planted: the one-pair expert's routing weight doubled must move its words, so the check above can fail.
+    const w2 = try sc.concat(&.{ try sc.mul(try sc.slice(r.w_sorted, 0, 0, 1), try sc.f(2)), try sc.slice(r.w_sorted, 0, 1, L * k) }, 0);
+    const planted = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, w2, lim, .f32, gu.qp.bits, gu.qp.group_size, true, ub_gu_plans[1], sc.s)) orelse return error.PlanDeclined;
+    try testing.expect(!try fixture.sameWords(act, try sc.keep(planted)));
+}
+
 test "dsv41 ffn prefill, GGUF experts: the matrix units' fused gate+up and down stay within twice the per-pair gathers' distance from f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -15559,7 +16489,7 @@ test "dsv41 idx split: two ranks' parts of every index group, gathered, are the 
                 var done: [n_spans]bool = @splat(false);
                 var k0: usize = 0;
                 while (k0 < n_spans) : (k0 += g) {
-                    const local = try idxSplitGroup(m, gpa, st, &sp, li, k0, @min(n_spans, k0 + g), h, qr, none, &done);
+                    const local = try idxSplitGroup(m, gpa, st, &sp, li, k0, @min(n_spans, k0 + g), h, qr, none, null, &done);
                     if (local.ctx != null) _ = mlx.mlx_array_free(local);
                 }
                 // The whole spans are made in parts; the short one is left to `indexer`.
@@ -15573,6 +16503,251 @@ test "dsv41 idx split: two ranks' parts of every index group, gathered, are the 
         };
         try fixture.Group.expectSettled();
     }
+}
+
+test "dsv41 idx pad: an encoder index layer's split spans scored over padded key counts give the indexer's own picks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 is an encoder index source (ratio 2, no candidate blocks). 10208 keys: past the least count that pads,
+    // and an odd count of key tiles, so the span that ends 20 keys short of them pads too.
+    const ctx = 20416;
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = ctx });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    try testing.expect(m.layers[li].idx != null and m.ratio(li) == 2 and m.cfg.dsv41_candidate_source > li);
+    // Three whole spans and a short one, ending where the keys end.
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    const p0 = ctx - L;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    // Today's picks: each span whole through `indexer`.
+    var want: [n_spans][]i32 = @splat(&.{});
+    defer for (want) |w| gpa.free(w);
+    for (0..n_spans) |j| {
+        const lo = j * SPAN;
+        const hi = @min(L, lo + SPAN);
+        var sh: Shared = .{};
+        want[j] = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+    }
+    // Every whole span pads: its own keys are fewer than the keys present, and its class holds more.
+    for (0..n_spans - 1) |j| try testing.expect(igroup.padKeys((p0 + (j + 1) * SPAN) / 2, ctx / 2) > (p0 + (j + 1) * SPAN) / 2);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    for ([_]bool{ false, true }) |line| {
+        m.pair_line = line;
+        try testing.expectEqual(line, idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, null, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+        };
+        try fixture.Group.expectSettled();
+    }
+}
+
+test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the indexer's own picks, whole and as padded parts" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 is an encoder index source (ratio 2, no candidate blocks). The fused kernels bring the block top-k.
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = 0, .fused = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    const topk: usize = m.cfg.dsv4_index_topk;
+    try testing.expect(m.dec.topk != null and m.layers[li].idx != null and m.ratio(li) == 2 and m.cfg.dsv41_candidate_source > li);
+    // Three whole spans and a short one, ending where the keys end.
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    // The cache's index keys are random rows: the indexer reads nothing else of the state. At 18432 keys a row's
+    // blocks fill one threadgroup, at 33792 they take chunks and a merge.
+    const cache = &st.layers[li].idx_k.?;
+    for ([_]usize{ 18432, 33792 }) |keys| {
+        try cache.append(try sc.keep(try fx.normal(&.{ ci(keys - cache.used), ci(cache.width) }, .bfloat16, 0, 1)), m.s);
+        const p0 = 2 * keys - L;
+        // Each span whole through `indexer`: first on `topkRows` and its mask, then as a pair picks, by blocks.
+        m.tp = null;
+        var want: [n_spans][]i32 = @splat(&.{});
+        defer for (want) |w| gpa.free(w);
+        for ([_]bool{ false, true }) |line| {
+            m.pair_line = line;
+            for (0..n_spans) |j| {
+                const lo = j * SPAN;
+                const hi = @min(L, lo + SPAN);
+                try testing.expectEqual(line, blockPicksOn(m, li, hi - lo, topk));
+                var sh: Shared = .{};
+                const got = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+                if (!line) {
+                    want[j] = got;
+                    continue;
+                }
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            }
+        }
+        // The pair's parts: each rank's 128 rows of a span over the padded key count, past a row in registers.
+        try testing.expect(blockPicksOn(m, li, SPAN / 2, topk) and idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
+        try testing.expect((p0 + SPAN) / 2 > 16384);
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, null, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+        };
+        try fixture.Group.expectSettled();
+    }
+}
+
+test "dsv41 idx int8 picks: an encoder index layer's split spans scored with coded keys give the indexer's own picks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Layer 2 as the pad test takes it: an encoder index source, its spans padded under a pair's load.
+    const ctx = 20416;
+    const li = 2;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = li, .hi = li + 1, .experts = 8, .ctx = ctx });
+    defer fx.deinit();
+    const m = fx.m;
+    const st = fx.state();
+    const n_spans = 4;
+    const L = 3 * SPAN + 40;
+    const p0 = ctx - L;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const h = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+    const qr = try sc.keep(try fx.normal(&.{ ci(L), ci(m.cfg.dsv4_q_lora_rank) }, .bfloat16, 0, 1));
+    // Today's picks: each span whole through `indexer`, which hands the scorer no codes.
+    var want: [n_spans][]i32 = @splat(&.{});
+    defer for (want) |w| gpa.free(w);
+    for (0..n_spans) |j| {
+        const lo = j * SPAN;
+        const hi = @min(L, lo + SPAN);
+        var sh: Shared = .{};
+        want[j] = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
+    }
+    // The model's `deinit` frees the two kernels.
+    if (m.idx_nax_wide_i8_kernel == null) {
+        m.idx_nax_wide_i8_kernel = try buildIdxNaxWideI8Kernel();
+        m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
+        m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
+    }
+    const codes = (try keyCodes(&sc, m, st, li)).?;
+    const key_exps = try hostI32(try sc.astype(codes.e, .int32));
+    defer gpa.free(key_exps);
+    var tiles_coded: u64 = 0;
+    for (0..ctx / 2 / 32) |t| tiles_coded += @intFromBool(std.mem.indexOfScalar(i32, key_exps[t * 32 ..][0..32], idx8.refused) == null);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    defer m.tp = null;
+    defer m.pair_line = false;
+    // The int8 scorer on every launch, then the wide scorer with the tally alone: the same picks.
+    for ([_]bool{ true, false }) |use8| for ([_]bool{ false, true }) |line| {
+        m.pair_line = line;
+        var held: [2][4 * n_spans]A = @splat(@splat(none));
+        defer for (&held) |*slots| for (slots) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        // A rank's parts never depend on the other's, so the second pass meets every part.
+        for (0..2) |pass| for (0..2) |rank| {
+            fixture.Group.begin(rank);
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            for (&held[rank]) |*slot| hold(slot, none);
+            const sp = spansOf(&held[rank], n_spans, 0, SPAN, L, p0);
+            var share: IdxShare = .{ .chunk = p0, .use8 = use8 };
+            defer share.deinit();
+            var plan: IdxPlan = .{ .keys = codes, .share = &share };
+            var done: [n_spans]bool = @splat(false);
+            const local = try idxSplitGroup(m, gpa, st, &sp, li, 0, n_spans, h, qr, none, &plan, &done);
+            if (local.ctx != null) _ = mlx.mlx_array_free(local);
+            try testing.expectEqualSlices(bool, &.{ true, true, true, false }, &done);
+            if (pass == 1) for (0..n_spans - 1) |j| {
+                const got = try hostI32Rows(sp.topks[j]);
+                defer gpa.free(got);
+                try testing.expectEqualSlices(i32, want[j], got);
+            };
+            // The first launch's rows are counted, every key tile is, and the fixture's own vectors are mostly coded.
+            plan.finish(p0 + L);
+            const counts = try share.counts();
+            try testing.expectEqual(@as(u64, SPAN / 2), counts[0]);
+            try testing.expect(counts[1] > SPAN / 4 and counts[1] <= counts[0]);
+            try testing.expectEqualSlices(u64, &.{ ctx / 2 / 32, tiles_coded }, counts[2..4]);
+            try testing.expect(2 * tiles_coded > ctx / 2 / 32);
+        };
+        try fixture.Group.expectSettled();
+    };
+}
+
+test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
+    try @import("prompt/idx_int8_bench.zig").unitParity();
+}
+
+test "dsv41 idx unit bench: one tensor rank at 520 and 928 Ki tokens" {
+    try @import("prompt/idx_pad_bench.zig").unitBench();
+}
+
+test "dsv41 idx pad bench: a rank's index stage with a score size a span against padded sizes, under named pool caps (DSV41_BENCH_IDX_PAD)" {
+    try @import("prompt/idx_pad_bench.zig").run();
+}
+
+test "dsv41 idx int8 exactness: today's scorers keep a taken pair's sum exact, and a cancelled zero is +0" {
+    try @import("prompt/idx_int8_bench.zig").exactness();
+}
+
+test "dsv41 idx int8 parity: the int8 scorer's words and picks are the wide NAX scorer's, and the coder's bytes the host's" {
+    try @import("prompt/idx_int8_bench.zig").parity();
+}
+
+test "dsv41 idx int8 bench: a rank's rows of a span scored by the wide NAX scorer and the int8 one (DSV41_BENCH_IDX_INT8)" {
+    try @import("prompt/idx_int8_bench.zig").bench();
 }
 
 test "dsv41 idx split ubench: a chunk's index spans scored whole and as one rank's half of every span (DSV41_DEC_UBENCH)" {
@@ -16062,14 +17237,18 @@ test "dsv41 bench: a tensor rank's 32-head attention core per 8192-row chunk, th
     };
 }
 
+/// A piece test's arm: span by span (`seqSumInput`), one `wo_b` a full piece (`seqSumInputJoined`), or that with the
+/// piece's `wo_a` as one launch (woa_piece.zig, `wideAttention`'s `piece_woa`).
+const OutArm = enum { span, piece, launch };
+
 /// One arm of the piece test: what a tensor rank sends of every piece of a split layer's attention sum (`pc`) from its
-/// spans' grouped heads, span by span (`seqSumInput`) or, with `piece`, `seqSumInputJoined` for the full pieces. Its
-/// wall time; the pieces' rows on the host when `out` is given (caller frees).
-fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: []const A, pc: seq_split.Pieces, piece: bool, out: ?*[]f32) !f64 {
+/// spans' grouped heads. Its wall time; the pieces' rows on the host when `out` is given (caller frees).
+fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: []const A, pc: seq_split.Pieces, arm: OutArm, out: ?*[]f32) !f64 {
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const span = dim(spans[0], 1);
     const L = spans.len * span;
+    const piece = arm != .span;
     const was = m.out_piece;
     defer m.out_piece = was;
     m.out_piece = piece;
@@ -16080,13 +17259,18 @@ fn outPieceArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, spans: 
     const t0 = monoUs();
     const woa_dense: ?A = if (ly.wo_a.s.ctx != null and L >= DENSE_ROWS) try ly.wo_a.dense(&sc, m.act) else null;
     const wob_dense: ?A = if (piece and ly.wo_b.denseAt(2 * pc.run * span, m.act)) try ly.wo_b.dense(&sc, m.act) else null;
+    const piece_woa: ?A = if (arm == .launch and 2 * pc.run <= wpiece.max_parts) woaPieceWeight(m, ly, woa_dense, span) else null;
+    if (arm == .launch and 2 * pc.run <= wpiece.max_parts and piece_woa == null) return error.WoaPieceDeclined;
     var n: usize = 0;
     for (spans, heads, 0..) |ob, *h, k| {
         var ssc = Scope.init(gpa, sc.s);
         defer ssc.deinit();
-        h.* = try sc.keep(if (piece and pc.full(pc.pieceOf(k), L)) ssc.out(try attnOutGrouped(&ssc, m, ly, ob, woa_dense)) else try wideOut(&ssc, m, ly, ob, woa_dense, false));
+        h.* = if (piece and pc.full(pc.pieceOf(k), L))
+            (if (piece_woa != null) ob else try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, ob, woa_dense))))
+        else
+            try sc.keep(try wideOut(&ssc, m, ly, ob, woa_dense, false));
         while (n < pc.readyAfter(k)) : (n += 1) {
-            sent[n] = try sc.keep(if (piece and pc.full(n, L)) try seqSumInputJoined(m, gpa, ly, pc, n, heads[0 .. k + 1], wob_dense) else try seqSumInput(m, gpa, pc, n, heads[0 .. k + 1]));
+            sent[n] = try sc.keep(if (piece and pc.full(n, L)) try seqSumInputJoined(m, gpa, ly, pc, n, heads[0 .. k + 1], wob_dense, piece_woa) else try seqSumInput(m, gpa, pc, n, heads[0 .. k + 1]));
             // Committed as built, as the piece's scatter commits it.
             try asyncEvalAll(&.{sent[n]});
         }
@@ -16121,6 +17305,11 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
     const og: usize = m.cfg.dsv4_o_groups;
     const in: usize = @as(usize, m.cfg.num_attention_heads) / og * m.cfg.head_dim;
     try testing.expect(og == 4 and in == 4096 and ly.wo_a.s.ctx != null and ly.wo_b.qp.mode == .mxfp8);
+    // A NAX pair's tiles (`wo_a` in column bands); the launch arm needs the matrix units.
+    const t_was = m.dense_t;
+    defer m.dense_t = t_was;
+    if (device.naxAvailable()) m.dense_t = dense_tiles.pair;
+    const arms: []const OutArm = if (device.naxAvailable()) &.{ .span, .piece, .launch } else &.{ .span, .piece };
     // DSV41_BENCH_OUT_PIECE = reps: a layer's 32 spans (an 8192-row chunk), each arm timed; unset, 16 spans, words only.
     const reps: usize = if (env.get(.DSV41_BENCH_OUT_PIECE)) |v| std.math.clamp(try std.fmt.parseInt(usize, std.mem.span(v), 10), 1, 32) else 0;
     const n_spans: usize = if (reps > 0) 32 else 16;
@@ -16144,35 +17333,42 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
         const pc = seq_split.Pieces.init(ns * SPAN, SPAN, (ns + 1) / 2 * SPAN, run);
         var want: []f32 = &.{};
         defer gpa.free(want);
-        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, false, &want);
-        var got: []f32 = &.{};
-        defer gpa.free(got);
-        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, true, &got);
-        var moved: usize = 0;
-        var worst: u32 = 0;
-        for (want, got) |u, v| {
-            const d = fixture.bf16Ulps(u, v);
-            moved += @intFromBool(d != 0);
-            worst = @max(worst, d);
+        _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, .span, &want);
+        for (arms[1..]) |arm| {
+            var got: []f32 = &.{};
+            defer gpa.free(got);
+            _ = try outPieceArm(gpa, m, ly, spans[0..ns], pc, arm, &got);
+            var moved: usize = 0;
+            var worst: u32 = 0;
+            for (want, got) |u, v| {
+                const d = fixture.bf16Ulps(u, v);
+                moved += @intFromBool(d != 0);
+                worst = @max(worst, d);
+            }
+            std.debug.print("[out-piece] {d} spans, {d} a rank a piece, {s} against span by span: {d} of {d} words moved, at most {d} bf16 steps\n", .{ ns, run, @tagName(arm), moved, want.len, worst });
+            try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
         }
-        std.debug.print("[out-piece] {d} spans, {d} a rank a piece, against span by span: {d} of {d} words moved, at most {d} bf16 steps\n", .{ ns, run, moved, want.len, worst });
-        try testing.expect(std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
     };
     if (reps == 0) return;
-    // One pass of every arm a rep, the order turned each rep; the first rep warms. Arm 2 r is span by span under runs[r],
-    // arm 2 r + 1 the pieces.
-    var ms: [2 * runs.len][32]f64 = undefined;
-    for (0..reps + 1) |rep| for (0..2 * runs.len) |i| {
-        const a = (rep + i) % (2 * runs.len);
-        const t = try outPieceArm(gpa, m, ly, spans[0..n_spans], seq_split.Pieces.init(L, SPAN, L / 2, runs[a / 2]), a % 2 == 1, null);
+    // One pass of every arm a rep, the order turned each rep; the first rep warms. Arm na r + j is arms[j] under runs[r].
+    const na = arms.len;
+    var ms: [3 * runs.len][32]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..na * runs.len) |i| {
+        const a = (rep + i) % (na * runs.len);
+        const t = try outPieceArm(gpa, m, ly, spans[0..n_spans], seq_split.Pieces.init(L, SPAN, L / 2, runs[a / na]), arms[a % na], null);
         if (rep > 0) ms[a][rep - 1] = t;
     };
     // A layer's `wo_a` and `wo_b` multiply-adds over the chunk, in TFLOP.
     const tflop = 2 * @as(f64, @floatFromInt(L * og * m.cfg.dsv4_o_lora_rank)) * @as(f64, @floatFromInt(in + m.cfg.hidden_size)) / 1e12;
-    for (&ms, 0..) |*a, i| {
+    for (ms[0 .. na * runs.len], 0..) |*a, i| {
         std.mem.sort(f64, a[0..reps], {}, std.sort.asc(f64));
         const med = a[reps / 2];
-        std.debug.print("[out-piece] rank wo_a + wo_b and the pieces' joins, {d} rows, {d} spans a rank a piece, {s}: median {d:.2} ms of {d} ({d:.2}-{d:.2}), {d:.0} TFLOPS\n", .{ L, runs[i / 2], if (i % 2 == 1) "one wo_b a piece" else "span by span", med, reps, a[0], a[reps - 1], tflop * 1000 / med });
+        const label = switch (arms[i % na]) {
+            .span => "span by span",
+            .piece => "one wo_b a piece",
+            .launch => "one wo_a launch and one wo_b a piece",
+        };
+        std.debug.print("[out-piece] rank wo_a + wo_b and the pieces' joins, {d} rows, {d} spans a rank a piece, {s}: median {d:.2} ms of {d} ({d:.2}-{d:.2}), {d:.0} TFLOPS\n", .{ L, runs[i / na], label, med, reps, a[0], a[reps - 1], tflop * 1000 / med });
     }
     // What keeping the dense weights from the load (`keepDense`) saves a layer of every chunk: their dequantization.
     var dq: [32]f64 = undefined;
@@ -16191,6 +17387,145 @@ test "dsv41 out piece: a tensor rank's wo_b once a piece of the split's sum give
     }
     std.mem.sort(f64, dq[0..reps], {}, std.sort.asc(f64));
     std.debug.print("[dense-keep] a rank's layer, q_kv + wq_b + wo_a + wo_b + shared expert dequantized: median {d:.2} ms of {d} ({d:.2}-{d:.2})\n", .{ dq[reps / 2], reps, dq[0], dq[reps - 1] });
+}
+
+/// The woa piece ubench's arms over a half's spans in pieces of four: `wo_a` a matmul a span (MLX, a NAX pair's column
+/// bands), that and the regroup into each piece's rows, one launch a piece; `wo_b` alone on each piece's rows; today's
+/// three together; the launch and `wo_b`.
+const WoaArm = enum { span, regroup, launch, wo_b, today, new };
+
+/// One evaluation of `arm` over `heads` (a piece every four), timed from its evaluation's start, in ms.
+fn woaArm(gpa: std.mem.Allocator, m: *Dsv41Model, ly: *const Layer, heads: []const A, wd: A, ww: A, wob: A, rows: []const A, arm: WoaArm, t: wpiece.Tile) !f64 {
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var outs: std.ArrayList(A) = .empty;
+    defer outs.deinit(gpa);
+    const parts = 4;
+    for (0..heads.len / parts) |i| {
+        const hs = heads[i * parts ..][0..parts];
+        switch (arm) {
+            .span => for (hs) |h| try outs.append(gpa, try attnOutGrouped(&sc, m, ly, h, wd)),
+            .regroup, .today => {
+                var oas: [parts]A = undefined;
+                for (hs, &oas) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+                const r = try regroupRows(&sc, &oas, true);
+                try outs.append(gpa, if (arm == .today) try denseMatmul(&sc, r, wob, null) else r);
+            },
+            .launch, .new => {
+                const r = try sc.keep(try wpiece.launch(sc.s, hs, ww, t));
+                try outs.append(gpa, if (arm == .new) try denseMatmul(&sc, r, wob, null) else r);
+            },
+            .wo_b => try outs.append(gpa, try denseMatmul(&sc, rows[i], wob, null)),
+        }
+    }
+    const t0 = monoUs();
+    try evalAll(outs.items);
+    return @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+}
+
+test "dsv41 woa piece: one launch's wo_a rows are a matmul a span's regrouped words at every tile (DSV41_DEC_UBENCH times a rank's wo_a and wo_b over a 16384-row half)" {
+    try woaPieceWords();
+}
+
+test "dsv41 woa piece memfed: the same words and timings with the dense launches' full tiles on memory-fed matrix-unit calls" {
+    ggemm.memfed = true;
+    ggemm.dropKernels();
+    wpiece.dropKernel();
+    defer {
+        ggemm.memfed = false;
+        ggemm.dropKernels();
+        wpiece.dropKernel();
+    }
+    std.debug.print("[woa-piece] the lines below: the dense launches memory-fed\n", .{});
+    try woaPieceWords();
+    // Planted: with the memory-fed call's destination halves swapped the words check must fail, so the launch took it.
+    ggemm.memfed_swapped = true;
+    defer ggemm.memfed_swapped = false;
+    ggemm.dropKernels();
+    wpiece.dropKernel();
+    const planted = woaPieceWords();
+    std.debug.print("[woa-piece] planted control (halves swapped): {s}\n", .{if (planted) |_| "the words did NOT move: the memory-fed call was not taken" else |err| @errorName(err)});
+    if (planted) |_| return error.DenseMemfedNotTaken else |err| if (err == error.SkipZigTest) return err;
+}
+
+fn woaPieceWords() !void {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fixture = @import("decode/fixture.zig");
+    // Rank 0 of a tensor pair at the release's widths and formats, an encoder layer, its dense weights kept as a pair's.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 8, .ctx = 0, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    const t_was = m.dense_t;
+    defer m.dense_t = t_was;
+    m.dense_t = dense_tiles.pair;
+    const og: usize = m.cfg.dsv4_o_groups;
+    const in: usize = @as(usize, m.cfg.num_attention_heads) / og * m.cfg.head_dim;
+    const ol: usize = m.cfg.dsv4_o_lora_rank;
+    try testing.expect(og == 4 and in == 4096 and ol == 1024 and m.woa_piece);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const wd = try ly.wo_a.dense(&sc, m.act);
+    const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.TestUnexpectedResult;
+    const ubench = dkern.ubenchOn();
+    // A 16384-row half: 64 spans of grouped heads.
+    var heads: [64]A = undefined;
+    const n_heads: usize = if (ubench) heads.len else wpiece.max_parts;
+    for (heads[0..n_heads]) |*h| h.* = try sc.keep(try fx.normal(&.{ ci(og), ci(SPAN), ci(in) }, .bfloat16, 0, 1));
+    for ([_]usize{ 1, 2, 4, wpiece.max_parts }) |p| {
+        var oas: [wpiece.max_parts]A = undefined;
+        for (heads[0..p], oas[0..p]) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+        const want = try regroupRows(&sc, oas[0..p], true);
+        for (wpiece.sweep) |t| try expectBf16Words(want, try sc.keep(try wpiece.launch(sc.s, heads[0..p], ww, t)));
+    }
+    if (!ubench) return;
+    const wob = try ly.wo_b.dense(&sc, m.act);
+    var rows: [16]A = undefined;
+    for (&rows, 0..) |*r, i| {
+        var oas: [4]A = undefined;
+        for (heads[4 * i ..][0..4], &oas) |h, *o| o.* = try attnOutGrouped(&sc, m, ly, h, wd);
+        r.* = try regroupRows(&sc, &oas, true);
+    }
+    try evalAll(&rows);
+    // Each arm a rep, the order turned each rep, the first rep warms. The launch arms once a tile.
+    const fixed = [_]WoaArm{ .span, .regroup, .wo_b, .today };
+    const n_arms = fixed.len + 2 * wpiece.sweep.len;
+    const reps = 9;
+    var ms: [n_arms][reps]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..n_arms) |i| {
+        const a = (rep + i) % n_arms;
+        const arm: WoaArm = if (a < fixed.len) fixed[a] else if ((a - fixed.len) % 2 == 0) .launch else .new;
+        const t = if (a < fixed.len) wpiece.tile else wpiece.sweep[(a - fixed.len) / 2];
+        const v = try woaArm(gpa, m, ly, &heads, wd, ww, wob, &rows, arm, t);
+        if (rep > 0) ms[a][rep - 1] = v;
+    };
+    // GFLOP a half: wo_a 2 x 16384 x 4 x 1024 x 4096, wo_b 2 x 16384 x 5120 x 4096; floors at 125 TFLOP/s.
+    const rows_half: f64 = @floatFromInt(heads.len * SPAN);
+    const gf_a = 2 * rows_half * @as(f64, @floatFromInt(og * ol * in)) / 1e9;
+    const gf_b = 2 * rows_half * @as(f64, @floatFromInt(m.cfg.hidden_size * og * ol)) / 1e9;
+    std.debug.print("[woa-piece] a rank's 16384-row half (64 spans, 16 pieces of 4), median of {d} ms (min-max); floors at 125 TFLOP/s: wo_a {d:.2}, wo_b {d:.2}\n", .{ reps, gf_a / 125, gf_b / 125 });
+    var med: [n_arms]f64 = undefined;
+    for (&ms, &med, 0..) |*a, *md, i| {
+        std.mem.sort(f64, a, {}, std.sort.asc(f64));
+        md.* = a[reps / 2];
+        const arm: WoaArm = if (i < fixed.len) fixed[i] else if ((i - fixed.len) % 2 == 0) .launch else .new;
+        const gf: f64 = switch (arm) {
+            .span, .regroup, .launch => gf_a,
+            .wo_b => gf_b,
+            .today, .new => gf_a + gf_b,
+        };
+        var tbuf: [48]u8 = undefined;
+        const tile_s = if (i < fixed.len) "" else blk: {
+            const t = wpiece.sweep[(i - fixed.len) / 2];
+            break :blk try std.fmt.bufPrint(&tbuf, " tile {d}x{d}x{d} wm{d} wn{d} swz{d}", .{ t.bm, t.bn, t.bk, t.wm, t.wn, t.swz });
+        };
+        std.debug.print("[woa-piece]   {s}{s}: {d:.3} ({d:.3}-{d:.3}), {d:.1} TFLOP/s\n", .{ @tagName(arm), tile_s, md.*, a[0], a[reps - 1], gf / md.* });
+    }
+    // 20 encoder layers a 32768-row chunk, two halves each: 40 halves.
+    var new_best = med[fixed.len + 1];
+    for (0..wpiece.sweep.len) |j| new_best = @min(new_best, med[fixed.len + 2 * j + 1]);
+    std.debug.print("[woa-piece] a 32768-row chunk (40 halves): today wo_a + regroup + wo_b {d:.0} ms, launch + wo_b at MLX's tile {d:.0} ms, at the best tile {d:.0} ms\n", .{ 40 * med[3], 40 * med[fixed.len + 1], 40 * new_best });
 }
 
 test "dsv41 dense keep: the bill is the encoder layers' dense weights, and nothing without an encoder split" {
@@ -16808,6 +18143,8 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
     // (default 8192), the buffer cache released after each as the engine's prefill does; DSV41_PREFILL_MOE_ROWS the
     // rows one MoE call takes (default `MOE_ROWS`).
     const dir = std.mem.span(std.c.getenv("DSV41_PREFILL") orelse return error.SkipZigTest);
+    // A profiled run's stage lines and index counts are its output.
+    if (env.on(.DSV41_PREFILL_PROFILE)) log.enableStderr();
     const ctx = if (std.c.getenv("DSV41_PREFILL_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 131072;
     const chunk = if (std.c.getenv("DSV41_PREFILL_CHUNK")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8192;
     const gpa = testing.allocator;
@@ -20072,6 +21409,37 @@ test "dsv41 engram run only joins full spans already on the unsplit mxfp8 matrix
     try testing.expect(engramRunShape(SPAN, 8192, 25600, 6144));
     for ([_][4]usize{ .{ SPAN, SPAN, 25600, 6144 }, .{ SPAN, 2047, 25600, 6144 }, .{ 16, 2048, 25600, 6144 }, .{ SPAN, 2048, 2048, 6144 }, .{ SPAN, 2048, 25601, 6144 }, .{ SPAN, 2048, 25600, 6145 } }) |v|
         try testing.expect(!engramRunShape(v[0], v[1], v[2], v[3]));
+}
+
+test "dsv41 prof: a profiled chunk times its index scan's scores and picks apart and counts the scores" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Layer 2 is an index source at ratio 2, and layer 3 reads its picks: one scan a span.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    const rows = 4 * SPAN + 100;
+    const x = try fx.stream(rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(rows);
+    defer _ = mlx.mlx_array_free(pre);
+    var prof: PrefillProf = .{ .gpa = gpa, .t_chunk = monoUs() };
+    m.prof = &prof;
+    defer m.prof = null;
+    const out = try workerStep(m, gpa, x, pre, 0, false, false);
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    // A span's rows score the keys its last row sees, half its end.
+    var cells: u64 = 0;
+    var lo: usize = 0;
+    while (lo < rows) : (lo += SPAN) {
+        const hi = @min(rows, lo + SPAN);
+        cells += @as(u64, hi - lo) * (hi / 2);
+    }
+    try testing.expectEqual(cells, prof.idx_cells);
+    try testing.expect(prof.us.get(.idx_score) > 0 and prof.us.get(.idx_topk) > 0);
 }
 
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {
