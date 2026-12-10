@@ -1875,6 +1875,59 @@ pub const ATTN_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_sm.me
 pub const ATTN_PV_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_pv.metal");
 pub const MPP_HEADER = kernelSource("kernels/common/mpp_tensor.metal");
 
+/// `MLX_SERVE_DIAG=dsv41-attn-order`: a full piece's spans' attention evaluated stage by stage. A piece's sum is
+/// committed at its last span, and MLX encodes what it needs span by span: scores, softmax, heads, then the next
+/// span's, each softmax and heads launch behind a barrier (it reads what the launch before wrote). Here the piece
+/// first commits its spans' scores, then their probabilities: the launches of a stage read nothing a launch of the
+/// same stage wrote, so they share an epoch and their tails overlap. The arrays, the launches and their inputs are
+/// the same; only the order MLX encodes them in changes, so the words are the same.
+/// Stages `AttnStages.commit` has committed (a test reads it to see the order engage).
+pub var attn_order_commits: usize = 0;
+
+pub const AttnStages = struct {
+    /// Span k's scores and probabilities (retained; none where its attention kept none, or once its piece took them).
+    s: []A,
+    p: []A,
+    /// The span whose attention is being built.
+    k: usize = 0,
+
+    fn init(gpa: std.mem.Allocator, spans: usize) !AttnStages {
+        const s = try gpa.alloc(A, 2 * spans);
+        @memset(s, none);
+        return .{ .s = s[0..spans], .p = s[spans..] };
+    }
+    fn deinit(st: *AttnStages, gpa: std.mem.Allocator) void {
+        for (st.s) |*x| holdOwned(x, none);
+        for (st.p) |*x| holdOwned(x, none);
+        gpa.free(st.s.ptr[0 .. 2 * st.s.len]);
+    }
+    /// The gather's lazy scores and probabilities of span `k`.
+    fn keep(st: *AttnStages, s: A, p: A) void {
+        if (st.k >= st.s.len) return;
+        hold(&st.s[st.k], s);
+        hold(&st.p[st.k], p);
+    }
+    /// Spans [first, end): their scores committed, then their probabilities; the handles dropped.
+    fn commit(st: *AttnStages, gpa: std.mem.Allocator, ranges: []const [2]usize) !void {
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        for ([_][]A{ st.s, st.p }) |stage| {
+            ev.clearRetainingCapacity();
+            for (ranges) |r| for (stage[r[0]..@min(r[1], stage.len)]) |x| {
+                if (x.ctx != null) try ev.append(gpa, x);
+            };
+            if (ev.items.len > 0) {
+                try asyncEvalAll(ev.items);
+                attn_order_commits += 1;
+            }
+        }
+        for (ranges) |r| for (r[0]..@min(r[1], st.s.len)) |k| {
+            holdOwned(&st.s[k], none);
+            holdOwned(&st.p[k], none);
+        };
+    }
+};
+
 pub const GatherAttn = struct {
     qk: mlx.mlx_fast_metal_kernel,
     sm: mlx.mlx_fast_metal_kernel,
@@ -1892,6 +1945,10 @@ pub const GatherAttn = struct {
     pv32: ?Pv32 = null,
     /// `dsv41-attn-win=frag` (attn_core.zig): a 32-head rank's scores and heads on the fragment kernels.
     frag: ?Frag = null,
+    /// `dsv41-attn-order` (`AttnStages`), and the layer's spans' scores and probabilities kept for its pieces to
+    /// commit stage by stage (null outside such a layer).
+    order: bool = false,
+    stages: ?*AttnStages = null,
     pub const FLASH_INS = [_][*:0]const u8{ "q", "kw", "comp", "picks", "meta", "qt", "sink", "scal", "periods" };
     pub const Frag = struct {
         qk: mlx.mlx_fast_metal_kernel,
@@ -2012,7 +2069,10 @@ pub const GatherAttn = struct {
         const win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
         if (win.qk or win.pv or win.pv32) log.info("deepseek_v41: attention reads window keys where they lie: scores {}, heads {}; a 32-head rank's heads in one call: {} (dsv41-attn-win)\n", .{ win.qk, win.pv, win.pv32 });
         if (win.frag) log.info("deepseek_v41: a 32-head rank's attention scores and heads load their keys as fragments, nothing staged (dsv41-attn-win=frag)\n", .{});
-        return initWin(win);
+        var g = try initWin(win);
+        g.order = env.on(.DSV41_ATTN_ORDER);
+        if (g.order) log.info("deepseek_v41: a full piece's spans' attention is evaluated stage by stage (dsv41-attn-order)\n", .{});
+        return g;
     }
 
     /// A kernel's name by its text: the stock one, the window read (1), its planted control (2).
@@ -4493,7 +4553,9 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
             try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true)
         else
             try run(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true);
-        break :fused try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+        const pr = try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+        if (g.stages) |stages| stages.keep(s, pr);
+        break :fused pr;
     };
     const periods = if (grouped) |gr| gr.periods else scal;
     const shape: []const c_int = if (grouped != null) &.{ ci(og), ci(L), ci(H / og * D) } else &.{ ci(L), ci(H), ci(D) };
@@ -9926,7 +9988,15 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const hide = m.picks_hide and sp.half != null and ig_parts;
     var ig_local: A = none;
     defer holdOwned(&ig_local, none);
+    // `AttnStages`: where full pieces commit their own spans (`piece_woa`: one `wo_a` launch after a piece's heads).
+    var stages: ?AttnStages = if (piece_woa != null and m.attn_gather != null and m.attn_gather.?.order) try AttnStages.init(gpa, n_spans) else null;
+    defer if (stages) |*sg| {
+        m.attn_gather.?.stages = null;
+        sg.deinit(gpa);
+    };
+    if (stages) |*sg| m.attn_gather.?.stages = sg;
     for (0..n_spans) |k| {
+        if (stages) |*sg| sg.k = k;
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
@@ -10000,6 +10070,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
             const joined = piece_join and pc.full(n_sums, sp.L);
+            if (stages) |*sg| try sg.commit(gpa, &.{ pc.spansOf(n_sums, 0), pc.spansOf(n_sums, 1) });
             sums[n_sums] = try seqSumCross(sc, try sc.keep(if (joined)
                 try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
@@ -17466,8 +17537,11 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .pv32 = true }, .{ .qk = true, .pv32 = true }, .{ .frag = true } };
-    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "heads 32 a call", "scores direct, heads 32 a call", "fragments" };
+    // `ordered`: every four spans' scores committed, then their probabilities, before their heads (`AttnStages`, as a
+    // piece of the pair's split does under dsv41-attn-order); every arm commits its heads four spans at a time.
+    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .pv32 = true }, .{ .qk = true, .pv32 = true }, .{ .frag = true }, .{}, .{ .qk = true, .pv32 = true }, .{ .frag = true } };
+    const ordered = [_]bool{ false, false, false, false, false, false, false, true, true, true };
+    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "heads 32 a call", "scores direct, heads 32 a call", "fragments", "staged, stage by stage", "scores direct, heads 32 a call, stage by stage", "fragments, stage by stage" };
     var ms: [wins.len]?Dsv41Model = @splat(null);
     defer for (&ms) |*m| if (m.*) |*v| v.attn_gather.?.deinit();
     for (wins, &ms) |w, *m| m.* = attnWinModel(w) catch null;
@@ -17527,10 +17601,19 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
             var asc = Scope.init(gpa, sc.s);
             defer asc.deinit();
             var outs: [rows / span]A = undefined;
+            var stages = try AttnStages.init(gpa, outs.len);
+            defer stages.deinit(gpa);
+            m.attn_gather.?.stages = if (ordered[arm]) &stages else null;
+            defer m.attn_gather.?.stages = null;
             const t0 = monoUs();
             for (&outs, 0..) |*o_k, k| {
                 const lo = k * span;
+                stages.k = k;
                 o_k.* = (try attnGather(&asc, m, sink, try asc.slice(q, 0, lo, lo + span), try asc.slice(qt, 0, lo, lo + span), try asc.slice(win, 0, lo, lo + W - 1 + span), W - 1, try asc.slice(comp, 0, 0, (p0 + lo + span) / 2), try asc.slice(picks, 0, lo, lo + span), scale, .{ .periods = inv, .p0 = p0 + lo })) orelse return error.TestUnexpectedResult;
+                if (k % 4 == 3) {
+                    if (ordered[arm]) try stages.commit(gpa, &.{.{ k - 3, k + 1 }});
+                    try asyncEvalAll(outs[k - 3 .. k + 1]);
+                }
             }
             try evalAll(&outs);
             _ = mlx.mlx_synchronize(mlx.gpuStream());
