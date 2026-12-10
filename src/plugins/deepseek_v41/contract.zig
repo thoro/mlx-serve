@@ -1871,6 +1871,7 @@ const rows_wide_kept_l = blk: {
     const final = l;
     break :blk final;
 };
+const rows_wide_rb_l = metal.Launch{ .name = "dsv41_rows_wide_rb", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_rb_source, .header = rtwin.wide_rb_header, .tg_bytes = 0, .min_gen = 17 };
 // Launched only where the rows twin is built, a NAX GPU (`buildRowsTwin`): no M1-M4 dispatch, so no M1/M2 limit to record.
 const rows_wide_l = metal.Launch{ .name = "dsv41_rows_wide", .inputs = &rtwin.wide_ins, .outputs = &.{"y"}, .source = rtwin.wide_source, .header = rtwin.wide_header, .tg_bytes = 0, .min_gen = 17 };
 
@@ -2048,6 +2049,38 @@ const RowsGroupedKept = struct {
 
     pub fn replaced(k: anytype) ![]const u8 {
         return rowsReplaced(k, 2, none, 32, 8, "mxfp8", k.p.groups);
+    }
+};
+
+/// rows_twin_wide_rb.metal at `rb` rows a lane and `nv` vectors: RowsGroupedKept's inputs, formula and baseline.
+const RowsGroupedRb = struct {
+    pub const Params = struct { groups: usize = 4, nv: u32 = 6, rb: u32 = 2 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.k % 32 != 0 or s.k == 64 or s.k == 128) return null;
+        const geo = rtwin.wideRbGeometry(p.rb, p.nv, s.rows, s.n, p.groups);
+        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&.{ ci(s.rows), ci(p.groups * s.n) }, act);
+        g.dtype("T", act);
+        g.int("NV", p.nv);
+        g.int("RB", p.rb);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        return RowsGroupedKept.fill(k, f, rng);
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * p.groups * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        return RowsGroupedKept.compute(k, out, mag, sum);
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        return RowsGroupedKept.replaced(k);
     }
 };
 
@@ -5631,6 +5664,18 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 64, .k = 512 }, .{ .rows = 64, .n = 256, .k = 1024 } },
         });
     }
+    inline for (rtwin.wide_rb_nvs) |nv| {
+        try kit.add(set, RowsGroupedRb, &rows_wide_rb_l, .{ .nv = nv }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_wide_rb nv{d} (batched fp_qmv_wide over a call's rows, 4 groups, two rows a lane)", .{nv}),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's batched mxfp8 quantized matmul over the call's 16-row slices, the groups joined",
+            .tiles = .{ .{ .size = nv, .min = 17 }, .{ .size = 4 * rtwin.wide_rb_sg, .step = 4 * rtwin.wide_rb_sg, .min = 4 * rtwin.wide_rb_sg }, .{ .size = 512, .step = 32, .min = 256 } },
+            .served = &.{ .{ .rows = 17, .n = 64, .k = 512 }, .{ .rows = 64, .n = 256, .k = 1024 } },
+        });
+    }
     const tune: rtwin.Tune = .{};
     try kit.add(set, RowsGrouped, &rows_wide_l, .{}, .{
         .name = "dsv41 rows_wide (batched fp_qmv_wide over a call's rows, 4 groups)",
@@ -5971,6 +6016,14 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             try Expect.same(r.c, r.bytes, &.{y});
             const rw = try ours(RowsGroupedKept, a, &rows_wide_kept_l[rtwin.wideKeptIndex(kept.tune.wide_sg).?], .{ .nv = kept.tune.wideNv(40), .sg = kept.tune.wide_sg }, .{ .rows = 40, .n = 64, .k = 512 });
             const yw = (try kept.grouped(m.s, rw.c.args[2], rw.c.args[0], rw.c.args[1])).?;
+            defer _ = mlx.mlx_array_free(yw);
+            try Expect.same(rw.c, rw.bytes, &.{yw});
+        }
+        {
+            var rb = try rtwin.Rows.build(.{ .wide_rb = 2 });
+            defer rb.deinit();
+            const rw = try ours(RowsGroupedRb, a, &rows_wide_rb_l, .{ .nv = rtwin.wideRbNvFor(40) }, .{ .rows = 40, .n = 64, .k = 512 });
+            const yw = (try rb.grouped(m.s, rw.c.args[2], rw.c.args[0], rw.c.args[1])).?;
             defer _ = mlx.mlx_array_free(yw);
             try Expect.same(rw.c, rw.bytes, &.{yw});
         }
