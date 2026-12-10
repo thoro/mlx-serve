@@ -2617,7 +2617,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const deal = dkern.moe_fp4.dealNamed(name);
         if (deal) |t| m.twin_tune = t else log.warn("deepseek_v41: dsv41-twin-tune={s} names no deal; the default runs\n", .{name});
         const t = m.twin_tune;
-        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s}, plan by {s}, shared down {d} columns a lane; gate {d} experts and {d} rows a simdgroup by {s})\n", .{ if (deal != null) name else "default", dkern.moe_fp4.twin_from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts", if (t.plan) "counts" else "walk", if (t.sdw) 2 * t.dc else t.dc, t.gate, t.gate_rows, if (t.gate_words) "words" else "values" });
+        log.info("deepseek_v41: MoE twin deal {s} from {d} rows (rg {d}, cs {d}, dc {d}, up to {d} threadgroups of {d}, {s}, plan by {s}, shared down {d} columns a lane; gate {d} experts and {d} rows a simdgroup by {s})\n", .{ if (deal != null) name else "default", t.from, t.rg, t.cs, t.dc, t.groups, t.tg, if (t.split) "split passes" else "whole experts", if (t.plan) "counts" else "walk", if (t.sdw) 2 * t.dc else t.dc, t.gate, t.gate_rows, if (t.gate_words) "words" else "values" });
     }
     try compileRegions(m);
     if (env.on(.DSV41_ROUTE_DUMP) or env.on(.DSV41_ROUTE_IDS)) {
@@ -5974,8 +5974,10 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
-    // Experts a simdgroup (`Tune.gate`): one sum a lane each, so a thread runs that many chains at once.
-    const ec: usize = m.twin_tune.gate;
+    // Experts a simdgroup (`Tune.gate`, from `Tune.gate_from` rows): one sum a lane each, so a thread runs that many
+    // chains at once.
+    const dealt = L >= m.twin_tune.gate_from;
+    const ec: usize = if (dealt) m.twin_tune.gate else 1;
     var lo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(lo);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -5990,7 +5992,7 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(d)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NR", ci((L + 7) / 8)));
     } else {
-        const bf = m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
+        const bf = dealt and m.twin_tune.gate_words and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
         // Rows of x a simdgroup (`Tune.gate_rows`, the bf16 path's).
         const rc: usize = if (bf) m.twin_tune.gate_rows else 1;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * ((L + rc - 1) / rc)), 1));
@@ -7003,13 +7005,13 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
-/// The routed and shared rows this rank holds on the fused mxfp4 launches or, from `twin_from` rows, their twin (the
+/// The routed and shared rows this rank holds on the fused mxfp4 launches or, from the deal's `from` rows, their twin (the
 /// same words a row), as `[R, dim]`; null where they decline or R passes the group's cap (`tp_moe_rows`).
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
     const R = dim(h, 0);
     if (R > m.tp_moe_rows) return null;
-    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], if (R >= dkern.moe_fp4.twin_from) m.twin_tune else null);
+    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], if (R >= m.twin_tune.from) m.twin_tune else null);
 }
 
 /// wo_b through the routes on the fused `ffn_in` launches: the new stream, the FFN's normed input, split and routes.

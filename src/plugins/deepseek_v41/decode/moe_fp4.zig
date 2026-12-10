@@ -71,10 +71,21 @@ pub const Tune = struct {
     gate_words: bool = false,
     /// Rows of x a simdgroup of the gate takes (with `gate_words`): a gate row is read once for them.
     gate_rows: u8 = 1,
+    /// The fewest rows the gate's deal serves; fewer run a simdgroup an expert by values.
+    gate_from: u8 = 0,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
     srg: u8 = 0,
+    /// Slots a down pass takes (0: `rg`), and slots a plan entry holds (0: `rg`): each kernel walks an entry in runs
+    /// of its own count, so the two may differ over one plan. The shared passes keep `sharedRows`.
+    drg: u8 = 0,
+    span: u8 = 0,
+    /// The order the down pass's simdgroups take its items in: 0 entry by entry, 1 column block by column block
+    /// (every entry in turn).
+    dmix: u8 = 0,
+    /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
+    from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
     /// the difference to the whole twin is the shared expert's time.
     probe_no_shared: bool = false,
@@ -99,23 +110,41 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "cs2-dc4-split-gmax", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 65535 } },
     .{ .name = "cs2-split-gmax-t128", .t = .{ .cs = 2, .split = true, .groups = 65535, .tg = 128 } },
     .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
+    // The single changes measured faster, for attribution.
     .{ .name = "plan", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
     .{ .name = "gate2w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 4 } },
-    .{ .name = "gate4w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 2 } },
     .{ .name = "plan-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true } },
+    // The three together, at every width (the deal the pair's first combined arm ran).
     .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
+    // `m2` with the twin and the gate's deal from 6 rows: a lone request's verify of 6 rows runs the twin too, and
+    // its one-row steps keep the plain gate.
+    .{ .name = "m3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    // Fewer slots a routed pass (m1's), alone and with the shared passes kept at 4 rows.
     .{ .name = "rg2", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096 } },
     .{ .name = "rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096 } },
     .{ .name = "rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
     .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
-    .{ .name = "plan-sdw-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .srg = 4 } },
-    .{ .name = "plan-sdw-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .srg = 4 } },
-    // Every exact change measured faster, m1's and m2's: m1's plan kernel and 3 slots a routed pass, with the shared
-    // pass kept at 4 rows, its down at 4 columns a lane, and the gate at 2 experts and 4 rows a simdgroup by words.
-    .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
-    .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
-    .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
+    // `m3` with 3 (m1's measured win) or 2 slots a routed pass and shared passes of 4 rows.
+    .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    // m1's down pass over `plan-sdw` (no gate change: the twin-alone bench times these).
+    .{ .name = "ps-d3m-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "ps-d3m", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "p-d3m-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "ps-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true } },
+    .{ .name = "ps-d3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4 } },
+    .{ .name = "ps-d3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .drg = 3, .span = 4 } },
+    // m1's down pass over `m3`: 3 slots a down pass on the gate/up plan's 4-slot entries, items column block by
+    // column block, 8192 threadgroups (`m4`); the parts alone for attribution.
+    .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
+    // `m4` with the down items entry by entry (`m5`): no order change, so nothing that depends on how spread the
+    // routes are.
+    .{ .name = "m5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4 } },
+    .{ .name = "m5-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4 } },
+    .{ .name = "m3-rg2-s4", .t = .{ .rg = 2, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
 };
 
 /// `name`'s place in `deals`.
@@ -342,7 +371,7 @@ pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels,
 pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune) usize {
     const sgs: usize = t.tg / 32;
     const slots = rows * topk;
-    const entries = if (t.split) @min(slots, experts + slots / t.rg) else @min(experts, slots);
+    const entries = if (t.split) @min(slots, experts + slots / spanOf(t)) else @min(experts, slots);
     const shared = if (t.probe_no_shared) 0 else if (t.split) (rows + t.sharedRows() - 1) / t.sharedRows() else 1;
     return @max(1, @min(t.groups, ((entries + shared) * per + sgs - 1) / sgs));
 }
@@ -359,7 +388,22 @@ pub fn planWords(rows: usize, topk: usize) usize {
 
 /// Slots a plan entry holds: a pass's with `split`, else an expert's.
 fn planSpan(topk: usize, t: Tune) usize {
-    return if (t.split) t.rg else twin_rows * topk;
+    return if (t.split) spanOf(t) else twin_rows * topk;
+}
+
+fn spanOf(t: Tune) usize {
+    return if (t.span != 0) t.span else t.rg;
+}
+
+/// `t` as the down pass reads it: its own slots a pass over the plan's entries, the shared passes as the deal says.
+fn downTune(t: Tune) Tune {
+    var d = t;
+    if (t.drg != 0) {
+        d.span = @intCast(spanOf(t));
+        d.srg = @intCast(t.sharedRows());
+        d.rg = t.drg;
+    }
+    return d;
 }
 
 const Tpl = struct { [*:0]const u8, usize };
@@ -397,11 +441,12 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
-pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, t: Tune) !A {
+pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, tune: Tune) !A {
+    const t = downTune(tune);
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -967,7 +1012,7 @@ const TwinDownK = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
-        const t = deals[p.deal].t;
+        const t = downTune(deals[p.deal].t);
         const dc = twinCols(s.n, nc, t.dc);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
@@ -981,6 +1026,7 @@ const TwinDownK = struct {
         g.int("SWIDE", @intFromBool(t.sdw and s.n / (nc * dc) % 2 == 0));
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
+        g.int("MIX", t.dmix);
         g.dtype("T", adt);
         return g;
     }
@@ -1493,7 +1539,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m2", "all", "m2-rg2-s4" };
+const ffn_deals = [_][]const u8{ "default", "m3", "m3-g8192", "m5", "m5-g4096", "m4", "m3-dm" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1505,7 +1551,7 @@ fn rankFixture(gpa: std.mem.Allocator) !*fixture.Fixture {
     return fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
 }
 
-test "dsv41 dec moe_fp4 twin: each row of a call of 16 to 64 rows has its own launch's words, every deal the bench times" {
+test "dsv41 dec moe_fp4 twin: each row of a call of 1 to 64 rows has its own launch's words, every deal the bench times" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try rankFixture(gpa);
@@ -1515,7 +1561,7 @@ test "dsv41 dec moe_fp4 twin: each row of a call of 16 to 64 rows has its own la
     const dim = m.cfg.hidden_size;
     var prng = std.Random.DefaultPrng.init(0x7417);
     var bad: usize = 0;
-    for ([_]usize{ 16, 24, 32, 48, 64 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
+    for ([_]usize{ 1, 2, 3, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
         var ids: [twin_rows * TOPK]u32 = undefined;
@@ -1570,10 +1616,12 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, twin_tune));
-    defer gpa.free(twin);
-    try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
-    try testing.expect(std.mem.eql(u16, twin[(moved + 1) * dim ..], launches[(moved + 1) * dim ..]));
+    for ([_]Tune{ twin_tune, dealNamed("m4").? }) |t| {
+        const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
+        defer gpa.free(twin);
+        try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
+        try testing.expect(std.mem.eql(u16, twin[(moved + 1) * dim ..], launches[(moved + 1) * dim ..]));
+    }
     // The chain past 16 rows (sorted experts, f32 parts) sums in another order: its bf16 rows must fail it too.
     const chain = try moe_up.bitsOf(try sc.astype(try dsv41.moePartial(&sc, m, ly, h, idx, wts), .bfloat16));
     defer gpa.free(chain);
@@ -2049,7 +2097,8 @@ const RowsCtx = struct {
     /// The twin's deal.
     tune: Tune = twin_tune,
     /// The layer's router runs ahead of the MoE as in a served layer (gate, top-k) and the step takes its routes, not
-    /// the dumped ones: the launches then depend on each other as a layer's do.
+    /// the dumped ones: the launches then depend on each other as a layer's do. Fewer rows than the deal's `from`
+    /// take the launches, as `moeFused` deals them.
     routed: bool = false,
     h: A,
     zero: A,
@@ -2071,9 +2120,11 @@ const RowsCtx = struct {
             @constCast(c.m).twin_tune.gate = c.tune.gate;
             @constCast(c.m).twin_tune.gate_words = c.tune.gate_words;
             @constCast(c.m).twin_tune.gate_rows = c.tune.gate_rows;
+            @constCast(c.m).twin_tune.gate_from = c.tune.gate_from;
             defer @constCast(c.m).twin_tune.gate = 1;
             defer @constCast(c.m).twin_tune.gate_words = false;
             defer @constCast(c.m).twin_tune.gate_rows = 1;
+            defer @constCast(c.m).twin_tune.gate_from = 0;
             const r = try dsv41.routeFrom(sc, c.m, c.ly, try dsv41.gateRows(sc, c.m, c.ly, h), none);
             idx = r.idx;
             wts = r.wts;
@@ -2081,7 +2132,7 @@ const RowsCtx = struct {
         c.prev = switch (c.what) {
             .dependency => h,
             .launches => try slicedLaunches(sc, c.m, c.ly, h, idx, wts),
-            .twin => try twinRows(sc, c.m, c.ly, h, idx, wts, c.tune),
+            .twin => if (c.routed and dims(h, 0) < c.tune.from) try slicedLaunches(sc, c.m, c.ly, h, idx, wts) else try twinRows(sc, c.m, c.ly, h, idx, wts, c.tune),
             .chain => try dsv41.moePartial(sc, c.m, c.ly, h, idx, wts),
             .sorted => try dsv41.moePrefill(sc, c.m, c.ly, h, idx, wts, try dsv41.shared(sc, c.m, c.ly, h)),
         };
@@ -2204,7 +2255,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         // No file there: sets drawn from a popularity curve fitted to the dump's unions (`synthRoutes`).
         std.debug.print("[route-bench] no dump at {s}: synthetic routes\n", .{path});
         var sp = std.Random.DefaultPrng.init(0x5e7);
-        for ([_]usize{ 16, 32, 48, 54, 58, 64 }) |rows| for (0..6) |_| {
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 8, 12, 16, 32, 48, 58, 64 }) |rows| for (0..6) |_| {
             const ids = try gpa.alloc(u32, rows * TOPK);
             synthRoutes(sp.random(), rows, ids);
             try sets.append(gpa, .{ .rows = rows, .ids = ids });

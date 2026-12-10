@@ -10,14 +10,17 @@ const uint V = plan[0];
 const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
-  const uint u = item / CB;
-  const uint d0 = (item % CB) * uint(NC * DC);
+// MIX 1 takes the items column block by column block, every entry in turn (0: entry by entry): the same items.
+const uint EN = V + SG;
+for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
+  const uint u = MIX == 1 ? item % EN : item / CB;
+  const uint cb = MIX == 1 ? item / EN : item % CB;
+  const uint d0 = cb * uint(NC * DC);
   uint xr[RG];
   if (u < SG) {
     // SWIDE: the shared pass's lanes take 2 DC columns each, the first half of its items two column blocks.
-    if (SWIDE != 0 && item % CB >= CB / 2) continue;
-    const uint ds = 2 * (item % CB) * uint(NC * DC);
+    if (SWIDE != 0 && cb >= CB / 2) continue;
+    const uint ds = 2 * cb * uint(NC * DC);
     const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
     uint xs[SRG];
     for (uint r0 = u * SRG; r0 < r1; r0 += SRG) {
