@@ -6,8 +6,8 @@ const uint lane = thread_index_in_simdgroup;
 const uint R = x_shape[0];
 const uint S = R * TOPK;
 const uint V = plan[0];
-// SHARED 0 (a bench's probe): the shared expert's slot is left unwritten.
-const uint SG = !SHARED ? 0 : SPLIT ? (R + RG - 1) / RG : 1;
+// SHARED 0 (a bench's probe): the shared expert's slot is left unwritten. SRG: rows a shared pass (RG a routed one).
+const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
@@ -18,14 +18,15 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
     // SWIDE: the shared pass's lanes take 2 DC columns each, the first half of its items two column blocks.
     if (SWIDE != 0 && item % CB >= CB / 2) continue;
     const uint ds = 2 * (item % CB) * uint(NC * DC);
-    const uint r1 = SPLIT ? min(R, (u + 1) * RG) : R;
-    for (uint r0 = u * RG; r0 < r1; r0 += RG) {
-      const uint m = min(r1 - r0, uint(RG));
-      for (uint i = 0; i < uint(RG); ++i) xr[i] = (r0 + min(i, m - 1)) * (TOPK + 1) + TOPK;
+    const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
+    uint xs[SRG];
+    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) {
+      const uint m = min(r1 - r0, uint(SRG));
+      for (uint i = 0; i < uint(SRG); ++i) xs[i] = (r0 + min(i, m - 1)) * (TOPK + 1) + TOPK;
       if (SWIDE != 0) {
-        dec_twin_down_m<RG, 2 * DC, K, N, NC, T>(true, sw, sscales, 0, ds, x, xr, parts, lane, m);
+        dec_twin_down_m<SRG, 2 * DC, K, N, NC, T>(true, sw, sscales, 0, ds, x, xs, parts, lane, m);
       } else {
-        dec_twin_down_m<RG, DC, K, N, NC, T>(true, sw, sscales, 0, d0, x, xr, parts, lane, m);
+        dec_twin_down_m<SRG, DC, K, N, NC, T>(true, sw, sscales, 0, d0, x, xs, parts, lane, m);
       }
     }
     continue;

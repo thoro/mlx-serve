@@ -73,9 +73,16 @@ pub const Tune = struct {
     gate_rows: u8 = 1,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
+    /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
+    srg: u8 = 0,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
     /// the difference to the whole twin is the shared expert's time.
     probe_no_shared: bool = false,
+
+    /// Rows a shared pass takes.
+    pub fn sharedRows(t: Tune) usize {
+        return if (t.srg != 0) t.srg else t.rg;
+    }
 };
 pub const twin_tune: Tune = .{ .cs = 2, .split = true, .groups = 4096 };
 
@@ -104,6 +111,10 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
     .{ .name = "rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096 } },
     .{ .name = "m2-rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
+    .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
+    .{ .name = "rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
+    .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true, .srg = 4 } },
+    .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true, .srg = 4 } },
 };
 
 /// `name`'s place in `deals`.
@@ -331,7 +342,7 @@ pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune)
     const sgs: usize = t.tg / 32;
     const slots = rows * topk;
     const entries = if (t.split) @min(slots, experts + slots / t.rg) else @min(experts, slots);
-    const shared = if (t.probe_no_shared) 0 else if (t.split) (rows + t.rg - 1) / t.rg else 1;
+    const shared = if (t.probe_no_shared) 0 else if (t.split) (rows + t.sharedRows() - 1) / t.sharedRows() else 1;
     return @max(1, @min(t.groups, ((entries + shared) * per + sgs - 1) / sgs));
 }
 
@@ -381,7 +392,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -389,7 +400,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -916,6 +927,7 @@ const TwinUpK = struct {
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SHARED", 1);
+        g.int("SRG", t.sharedRows());
         g.dtype("T", adt);
         return g;
     }
@@ -967,6 +979,7 @@ const TwinDownK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SWIDE", @intFromBool(t.sdw and s.n / (nc * dc) % 2 == 0));
         g.int("SHARED", 1);
+        g.int("SRG", t.sharedRows());
         g.dtype("T", adt);
         return g;
     }
@@ -1479,7 +1492,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2", "m2-rg3" };
+const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2", "m2-rg3-s4" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
