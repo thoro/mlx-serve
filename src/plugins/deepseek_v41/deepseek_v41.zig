@@ -3354,7 +3354,9 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
         if (mix % c == 0) break c;
     } else unreachable;
     const tile = hcMixPlan(m, x, L, mix);
-    const rows = tile.rows();
+    // A verify's rows (past a decode batch, up to `batch_rows`): rows a threadgroup from the deal (`Tune.hc_rows`),
+    // so the mix weights are read once for more rows; a row's sums do not depend on the tile.
+    const rows = if (tile == .off and L > region_rows and L <= batch_rows and m.twin_tune.hc_rows != 0) m.twin_tune.hc_rows else tile.rows();
     const threads = tile.threads(tg);
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);

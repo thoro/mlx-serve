@@ -75,6 +75,8 @@ pub const Tune = struct {
     sdw: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
     srg: u8 = 0,
+    /// Rows a threadgroup of a verify's HC mix takes (`hcMixWide`; 0: 4).
+    hc_rows: u8 = 0,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
     /// the difference to the whole twin is the shared expert's time.
     probe_no_shared: bool = false,
@@ -114,6 +116,7 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // Every exact change measured faster, m1's and m2's: m1's plan kernel and 3 slots a routed pass, with the shared
     // pass kept at 4 rows, its down at 4 columns a lane, and the gate at 2 experts and 4 rows a simdgroup by words.
     .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
+    .{ .name = "hc8", .t = .{ .cs = 2, .split = true, .groups = 4096, .hc_rows = 8 } },
     .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
     .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
 };
@@ -1627,6 +1630,48 @@ test "dsv41 dec moe_fp4 twin: the router gate gives a row the same logits at 1, 
     }
 }
 
+/// A verify's HC stage over `x` (`[L, hc, dim]`) and the previous mix `cpre`: each row's normed input and split, as
+/// f32 words, a row a line.
+fn hcStageWords(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, x: A, cpre: A) ![]const u32 {
+    const n = try dsv41.hcPreNormWide(sc, m, x, cpre, &ly.hc_ffn, ly.ffn_norm);
+    const L = ci(dims(x, 0));
+    var parts: [4]A = undefined;
+    for (&parts, [_]A{ n.h, n.sp.pre, n.sp.post, n.sp.comb }) |*p, a| p.* = try sc.reshape(try sc.astype(a, .float32), &.{ L, -1 });
+    return wordsOf(try sc.concat(&parts, 1));
+}
+
+test "dsv41 dec moe_fp4 twin: a verify's HC mix gives a row the same normed input and split at 4, 6, 8 and 12 rows a threadgroup, and a moved row fails (control)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try rankFixture(gpa);
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    const hc = m.cfg.dsv4_hc_mult;
+    for ([_]usize{ 17, 33, 58, 64 }) |rows| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const x = try sc.keep(try fx.normal(&.{ ci(rows), ci(hc), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const cpre = try sc.keep(try fx.normal(&.{ ci(rows), ci(hc) }, .float32, 0.25, 0.05));
+        m.twin_tune.hc_rows = 0;
+        defer m.twin_tune.hc_rows = 0;
+        const want = try hcStageWords(&sc, m, ly, x, cpre);
+        defer gpa.free(want);
+        const per = want.len / rows;
+        for ([_]u8{ 6, 8, 12 }) |r| {
+            m.twin_tune.hc_rows = r;
+            const got = try hcStageWords(&sc, m, ly, x, cpre);
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u32, want, got);
+        }
+        // Row 0 takes row 1's stream: that row alone must differ.
+        const got = try hcStageWords(&sc, m, ly, try sc.concat(&.{ try sc.slice(x, 0, 1, 2), try sc.slice(x, 0, 1, rows) }, 0), cpre);
+        defer gpa.free(got);
+        try testing.expect(!std.mem.eql(u32, want[0..per], got[0..per]));
+        try testing.expectEqualSlices(u32, want[per..], got[per..]);
+    }
+}
+
 test "dsv41 dec moe_fp4 twin: deals by name, the default first, an unknown name none" {
     try testing.expectEqual(twin_tune, deals[0].t);
     try testing.expectEqual(@as(?Tune, .{ .cs = 2, .split = true, .groups = 4096 }), dealNamed("default"));
@@ -2159,6 +2204,38 @@ fn synthRoutes(rng: std.Random, rows: usize, ids: []u32) void {
     }
 }
 
+/// A verify's HC stage (mix, norm) over a stream, each step fed by the one before; `hc_rows` as `Tune.hc_rows`.
+const HcCtx = struct {
+    sc: *dsv41.Scope,
+    chain: ?dsv41.Scope = null,
+    m: *dsv41.Dsv41Model,
+    ly: *const dsv41.Layer,
+    hc_rows: u8,
+    x: A,
+    cpre: A,
+    zero: A,
+    prev: A,
+
+    pub fn step(c: *HcCtx, i: usize) !A {
+        if (i == 0) {
+            c.free();
+            c.chain = dsv41.Scope.init(c.sc.a, c.sc.s);
+            c.prev = c.x;
+        }
+        const sc = &c.chain.?;
+        c.m.twin_tune.hc_rows = c.hc_rows;
+        defer c.m.twin_tune.hc_rows = 0;
+        const n = try dsv41.hcPreNormWide(sc, c.m, try FpBench.dep(sc, c.x, c.prev, c.zero), c.cpre, &c.ly.hc_ffn, c.ly.ffn_norm);
+        c.prev = n.h;
+        return c.prev;
+    }
+
+    fn free(c: *HcCtx) void {
+        if (c.chain) |*s| s.deinit();
+        c.chain = null;
+    }
+};
+
 fn bytesOf(a: A) f64 {
     if (a.ctx == null) return 0;
     return @floatFromInt(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
@@ -2302,5 +2379,21 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
             t.* = @min(t.*, try moe_up.deviceUs(c, bench_steps));
         };
         for (f_us, ffn_deals) |t, name| std.debug.print("[route-bench-ffn] rows={d} router + twin {s}: {d:.1} us a step ({d:.1} against default)\n", .{ rows, name, t, t - f_us[0] });
+        // A verify's HC stage alone (mix and norm; a step also carries the dependency op), by rows a mix threadgroup.
+        if (rows > dsv41.region_rows) {
+            const hc = m.cfg.dsv4_hc_mult;
+            const xs = try sc.keep(try fx.normal(&.{ ci(rows), ci(hc), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+            const cpre = try sc.keep(try fx.normal(&.{ ci(rows), ci(hc) }, .float32, 0.25, 0.05));
+            const hrs = [_]u8{ 0, 6, 8, 12 };
+            var hcx: [hrs.len]HcCtx = undefined;
+            for (&hcx, hrs) |*c, r| c.* = .{ .sc = &sc, .m = m, .ly = ly, .hc_rows = r, .x = xs, .cpre = cpre, .zero = zero, .prev = xs };
+            defer for (&hcx) |*c| c.free();
+            for (&hcx) |*c| _ = try moe_up.firstCallMs(c);
+            var h_us: [hrs.len]f64 = @splat(std.math.inf(f64));
+            for (0..4) |_| for (&h_us, &hcx) |*t, *c| {
+                t.* = @min(t.*, try moe_up.deviceUs(c, bench_steps));
+            };
+            for (h_us, hrs) |t, r| std.debug.print("[route-bench-hc] rows={d} HC mix + norm, {d} rows a mix threadgroup: {d:.1} us a step ({d:.1} against 4)\n", .{ rows, if (r == 0) 4 else r, t, t - h_us[0] });
+        }
     }
 }
