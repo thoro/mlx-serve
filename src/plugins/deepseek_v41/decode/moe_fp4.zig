@@ -127,6 +127,12 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
     // `m3` with 3 (m1's measured win) or 2 slots a routed pass and shared passes of 4 rows.
     .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    // m1's down pass over `plan-sdw` (no gate change: the twin-alone bench times these).
+    .{ .name = "ps-d3m-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "ps-d3m", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "p-d3m-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "p-d3m-s3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .drg = 3, .span = 4, .dmix = 1, .srg = 3 } },
+    .{ .name = "ps-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true } },
     // m1's down pass over `m3`: 3 slots a down pass on the gate/up plan's 4-slot entries, items column block by
     // column block, 8192 threadgroups (`m4`); the parts alone for attribution.
     .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
@@ -1531,7 +1537,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "m2", "m3", "all", "m3-rg2-s4" };
+const ffn_deals = [_][]const u8{ "default", "m2", "m3", "all", "m4", "m4-g4096", "m4-nosdw" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
