@@ -2697,6 +2697,11 @@ fn warmQmvTwin(m: *Dsv41Model) !void {
         log.info("deepseek_v41: decode batch: the mxfp8 twin does not take this pack's index wq_b on this GPU; each state projects its own index queries\n", .{});
         return;
     };
+    // `dsv41-qmv-twin-r8`: calls past 8 rows at 8 rows a threadgroup, 4 outputs a simdgroup. The same words.
+    if (env.on(.DSV41_QMV_TWIN_R8)) {
+        t.wide = 1;
+        log.info("deepseek_v41: dsv41-qmv-twin-r8: the mxfp8 twin runs calls past 8 rows at 8 rows a threadgroup and 4 outputs a simdgroup\n", .{});
+    }
     m.qmv_twin = t;
 }
 /// Whether `l` is an mxfp8 weight as MLX packs it: 8-bit codes, an e8m0 scale per 32 columns, no biases.
