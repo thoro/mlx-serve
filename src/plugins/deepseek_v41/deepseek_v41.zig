@@ -716,6 +716,10 @@ pub const Dsv41Model = struct {
     /// reads its own. `stage_ragged_plant`: the pad is +inf, not -inf (the bit test's control, never served).
     stage_ragged: bool = false,
     stage_ragged_plant: bool = false,
+    /// `dsv41-draft-attn-gemm`: a run's two products run as one launch each of MLX's NAX GEMM statements on every
+    /// state's own shapes (`stage_attn.products`), where MLX runs a state's on those kernels (`gemmServes`); windows
+    /// of different lengths join as with `stage_ragged`, the logits' pad written by the launch. Each rank reads its own.
+    stage_gemm: dkern.stage_attn.Gemm = .off,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -2703,7 +2707,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.n_mtp = n_stages;
         if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
         m.stage_join = dkern.stage_attn.Join.parse(env.span(.DSV41_DRAFT_ATTN_JOIN));
-        m.stage_ragged = env.on(.DSV41_DRAFT_ATTN_RAGGED) and m.stage_attn != null;
+        m.stage_gemm = if (env.on(.DSV41_DRAFT_ATTN_GEMM) and m.stage_attn != null) .on else .off;
+        if (m.stage_gemm == .on) log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes)\n", .{});
+        m.stage_ragged = (env.on(.DSV41_DRAFT_ATTN_RAGGED) or m.stage_gemm == .on) and m.stage_attn != null;
         if (m.stage_ragged) log.info("deepseek_v41: dsv41-draft-attn-ragged: a batched draft's states with windows of different lengths share the stage attention's softmax (rows of one sum class a call)\n", .{});
         if (m.stage_join.qk or m.stage_join.pv) log.info("deepseek_v41: dsv41-draft-attn-join: a batched draft's stage attention takes one product over its states for{s}{s}\n", .{ if (m.stage_join.qk) " the logits" else "", if (m.stage_join.pv) " the values" else "" });
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });

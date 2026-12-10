@@ -10,6 +10,8 @@ const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
 const kit = @import("../../deepseek_v4/contract_kit.zig");
 const contract = @import("../contract.zig");
 const dsv41 = @import("../deepseek_v41.zig");
+const ggemm = @import("../prompt/gate_gemm.zig");
+const device = @import("../../../mlx/device.zig");
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
@@ -28,24 +30,110 @@ fn perSrc() [SRCS][*:0]const u8 {
     return out;
 }
 
-/// The copy kernel and the per-row rope and window-row kernels, built when the stages load on a GPU stream.
+pub const GEMM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_stage_gemm.metal");
+/// The products' launch: MLX's steel NAX headers and its loop (`ggemm.header`), then the kernel.
+pub const gemm_body: [:0]const u8 = ggemm.sentinel(GEMM_SOURCE ++ "\n#undef kernel\n");
+pub const GEMM_INS = [_][*:0]const u8{ "a", "b", "tab", "meta" };
+pub const GEMM_OUTS = [_][*:0]const u8{"y"};
+
+/// The copy kernel, the per-row rope and window-row kernels and the products' kernel, built when the stages load on
+/// a GPU stream.
 pub const Kernels = struct {
     rows: mlx.mlx_fast_metal_kernel,
+    gemm: mlx.mlx_fast_metal_kernel,
     batch: dsv41.DecBatch,
 
     pub fn build() !Kernels {
         const rows = try dsv41.buildKernel("dsv41_stage_rows", &INS, &OUTS, SOURCE, "");
         errdefer _ = mlx.mlx_fast_metal_kernel_free(rows);
-        return .{ .rows = rows, .batch = try dsv41.DecBatch.build() };
+        const gemm = try dsv41.buildKernel("dsv41_stage_gemm", &GEMM_INS, &GEMM_OUTS, gemm_body, ggemm.header);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(gemm);
+        return .{ .rows = rows, .gemm = gemm, .batch = try dsv41.DecBatch.build() };
     }
 
     pub fn deinit(k: *Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(k.rows);
+        _ = mlx.mlx_fast_metal_kernel_free(k.gemm);
         k.batch.deinit();
     }
 };
 
-/// Which of a run's two products run once over its states (`heads`).
+/// A products launch's tile (MLX's own for the call it stands for; no word depends on it), operand layout and
+/// partitions (`dec_stage_gemm.metal`).
+pub const Deal = struct { bm: u16, bn: u16, bk: u16, wm: u16, wn: u16, trb: bool, parts: u16 = 1, part_k: u32 = 0, pad: bool = false };
+
+/// The logits' product q k^T of a state (M = its rows by heads, N = its keys, K = the head width) as MLX runs it
+/// (matmul.cpp `steel_matmul_axpby` case 3, `steel_gemm_splitk_axpby_nax`): split K in two halves of K, each one
+/// 256-wide step of 64 x 64 tiles. `pad`: the run's windows differ.
+pub fn qkDeal(hd: usize, pad: bool) Deal {
+    return .{ .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2, .trb = true, .parts = 2, .part_k = @intCast(hd / 2), .pad = pad };
+}
+/// The values' product p k (M the same, N the head width, K the state's keys): MLX's regular NAX kernel
+/// (`steel_matmul_regular_axpby_nax`, N > M on the Ultra).
+pub const pv_deal: Deal = .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .trb = false };
+
+/// Whether MLX runs a state's two products (`ms` rows by heads, at most `wk` keys, head width `hd`, f32) on the
+/// kernels `qkDeal` and `pv_deal` copy: NAX with TF32 (an f32 matmul leaves NAX without it), the logits on split K
+/// in halves of one 256-wide step (K > 2 max(M, N), K = 512), the values on the regular kernel (K < N).
+pub fn gemmServes(nax: bool, tf32: bool, ms: usize, wk: usize, hd: usize) bool {
+    return nax and tf32 and hd == 512 and 2 * @max(ms, wk) < hd and wk >= 2 and ms >= 2;
+}
+
+pub const GemmGeometry = struct { grid: [3]c_int, tg: [3]c_int, out: [3]c_int };
+
+/// A products launch's grid, threadgroup and output for `g` states of `ms` rows and `nw` output columns.
+pub fn gemmGeometry(d: Deal, g: usize, ms: usize, nw: usize) GemmGeometry {
+    const tiles_n = (nw + d.bn - 1) / d.bn;
+    const tiles_m = (ms + d.bm - 1) / d.bm;
+    return .{
+        .grid = .{ ci(tiles_n * 32), ci(@as(usize, d.parts) * g * tiles_m * d.wn), ci(d.wm) },
+        .tg = .{ 32, ci(d.wn), ci(d.wm) },
+        .out = .{ ci(d.parts), ci(g * ms), ci(nw) },
+    };
+}
+
+/// The launch's template ints, in the wrapper's order.
+pub fn gemmInts(d: Deal) [9]struct { [*:0]const u8, c_int } {
+    return .{
+        .{ "BM", d.bm },                 .{ "BN", d.bn },           .{ "BK", d.bk },
+        .{ "WM", d.wm },                 .{ "WN", d.wn },           .{ "TRB", @intFromBool(d.trb) },
+        .{ "P", d.parts },               .{ "KP", ci(d.part_k) },   .{ "PAD", @intFromBool(d.pad) },
+    };
+}
+
+/// Every state's product in one launch: `a` `[*, lda]` f32 and `b` `[*, ldb]` f32, `tab` a state's (a's first row,
+/// b's first row, N, K), `ms` rows a state, `nw` output columns: `[parts, g ms, nw]` f32, each word MLX's call's on
+/// the state alone.
+pub fn products(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, tab: []const i32, ms: usize, nw: usize, d: Deal) !A {
+    std.debug.assert(tab.len % 4 == 0 and tab.len >= 8);
+    const g = tab.len / 4;
+    const geo = gemmGeometry(d, g, ms, nw);
+    const meta = [8]i32{ @intCast(g), @intCast(ms), @intCast(nw), mlx.getShape(a)[1], mlx.getShape(b)[1], 0, 0, 0 };
+    const ins = [_]A{ a, b, try sc.ints(tab, &.{ ci(g), 4 }), try sc.ints(&meta, &.{8}) };
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &geo.out, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, geo.grid[0], geo.grid[1], geo.grid[2]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, geo.tg[0], geo.tg[1], geo.tg[2]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TA", mlx.mlx_array_dtype(a)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", mlx.mlx_array_dtype(b)));
+    for (gemmInts(d)) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], t[1]));
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// Runs of `heads` that took the products' launch since load (a test reads it to see the path engaged).
+pub var gemm_calls: usize = 0;
+
+/// `Dsv41Model.stage_gemm`: the run's products on `products` (`on`); `plant` its control (never served).
+pub const Gemm = enum { off, on, plant };
+
+/// Which of a run's two products run once over its states as one batched MLX call (`heads`).
 pub const Join = packed struct {
     qk: bool = false,
     pv: bool = false,
@@ -185,10 +273,28 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const qf = try sc.astype(q, .float32);
     var part: [MAX_STATES]A = undefined;
     const H: usize = @intCast(mlx.getShape(qf)[1]);
-    const jn: Join = if (even) m.stage_join else .{};
+    const MS = B * H;
+    // The products in one launch each (`products`), where MLX runs every state's on the kernels it copies.
+    const gemm = m.stage_gemm != .off and gemmServes(device.naxAvailable(), device.tf32Matmul(), MS, Wk, hd);
+    var tab: [4 * MAX_STATES]i32 = undefined;
+    const jn: Join = if (even and !gemm) m.stage_join else .{};
     // A state's keys as one batch entry: a batched product reads each state's own rows.
     const keys3 = if (jn.qk or jn.pv) try sc.reshape(keys, &.{ ci(G), ci(Wk), ci(hd) }) else keys;
-    const raw = if (jn.qk)
+    const raw = if (gemm) blk: {
+        for (0..G) |g| tab[4 * g ..][0..4].* = .{ @intCast(g * MS), @intCast(off[g]), @intCast(wk[g]), @intCast(hd) };
+        var deal = qkDeal(hd, !even);
+        // The control: the logits summed in one pass over K, not MLX's two halves.
+        if (m.stage_gemm == .plant) {
+            deal.parts = 1;
+            deal.part_k = 0;
+        }
+        const cs = try products(sc, k.gemm, try sc.reshape(qf, &.{ ci(R * H), ci(hd) }), keys, tab[0 .. 4 * G], MS, Wk, deal);
+        // MLX's accumulate kernel (`gemm_splitk_accum`): 0, plus each partition in turn.
+        var acc = try sc.f(0);
+        for (0..@as(usize, deal.parts)) |pi| acc = try sc.add(acc, try sc.slice(cs, 0, pi, pi + 1));
+        gemm_calls += 1;
+        break :blk try sc.reshape(acc, &.{ ci(R), ci(H), ci(Wk) });
+    } else if (jn.qk)
         try sc.reshape(try sc.matmul(try sc.reshape(qf, &.{ ci(G), ci(B * H), ci(hd) }), try sc.transpose(keys3, &.{ 0, 2, 1 })), &.{ ci(R), ci(H), ci(Wk) })
     else blk: {
         const fill: A = if (even) .{ .ctx = null } else try sc.f(if (m.stage_ragged_plant) std.math.inf(f32) else -std.math.inf(f32));
@@ -205,7 +311,11 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
     const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
     const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
-    const pvs = if (jn.pv)
+    const pvs = if (gemm) blk: {
+        for (0..G) |g| tab[4 * g ..][0..4].* = .{ @intCast(g * MS), @intCast(off[g]), @intCast(hd), @intCast(wk[g]) };
+        const y = try products(sc, k.gemm, try sc.reshape(p, &.{ ci(R * H), ci(Wk) }), keys, tab[0 .. 4 * G], MS, hd, pv_deal);
+        break :blk try sc.reshape(y, &.{ ci(R), ci(H), ci(hd) });
+    } else if (jn.pv)
         try sc.reshape(try sc.matmul(try sc.reshape(p, &.{ ci(G), ci(B * H), ci(Wk) }), keys3), &.{ ci(R), ci(H), ci(hd) })
     else blk: {
         for (part[0..G], 0..) |*x, g| {
@@ -275,7 +385,180 @@ const StageRows = struct {
     }
 };
 
+// ── the kernel contract: the products, MLX's words a state ──
+
+pub const gemm_decl = kit.metal.Launch{ .name = "dsv41_stage_gemm", .inputs = &GEMM_INS, .outputs = &GEMM_OUTS, .source = gemm_body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+
+/// The contract's head width (the release's).
+const HD = 512;
+
+fn depthQk(_: kit.Shape) usize {
+    return HD + 2;
+}
+fn depthPv(s: kit.Shape) usize {
+    return s.k;
+}
+
+/// `rows` states of `n` rows by heads, the longest of `k` keys: the logits' product (`qk`) or the values', with
+/// windows of one length or (`ragged`) of several, as `heads` launches them. The output is what the softmax reads:
+/// the partitions added as MLX's accumulate kernel adds them.
+const StageGemm = struct {
+    pub const Params = struct { qk: bool, ragged: bool = false };
+
+    fn deal(p: Params) Deal {
+        return if (p.qk) qkDeal(HD, p.ragged) else pv_deal;
+    }
+
+    /// State `g`'s keys: the longest for state 0, shorter by steps for the others of a ragged run.
+    fn keysOf(p: Params, s: kit.Shape, g: usize) usize {
+        return if (p.ragged) s.k - (g * 7) % (s.k / 2) else s.k;
+    }
+
+    pub fn geometry(p: Params, s: kit.Shape) ?kit.metal.Geometry {
+        if (s.rows < 2 or s.rows > MAX_STATES or !gemmServes(true, true, s.n, s.k, HD)) return null;
+        const d = deal(p);
+        const geo = gemmGeometry(d, s.rows, s.n, if (p.qk) s.k else HD);
+        var g = kit.metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&geo.out, .float32);
+        g.dtype("TA", .float32);
+        g.dtype("TB", .float32);
+        for (gemmInts(d)) |t| g.int(t[0], @as(usize, @intCast(t[1])));
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: kit.Fill, rng: std.Random) !void {
+        const G = c.shape.rows;
+        const MS = c.shape.n;
+        var keys: usize = 0;
+        for (0..G) |g| keys += keysOf(c.p, c.shape, g);
+        const a = try c.add(.float32, &.{ G * MS, if (c.p.qk) HD else c.shape.k });
+        const b = try c.add(.float32, &.{ keys, HD });
+        const tab = try c.add(.int32, &.{ G, 4 });
+        const meta = try c.add(.int32, &.{8});
+        // Sixteenths with 7 significant bits: every product is exact whatever the multiplier keeps of an f32 operand.
+        for (a) |*v| v.* = @as(f64, @floatFromInt(rng.intRangeAtMost(i32, -64, 64))) / 16;
+        for (b) |*v| v.* = @as(f64, @floatFromInt(rng.intRangeAtMost(i32, -64, 64))) / 16;
+        var off: usize = 0;
+        for (0..G) |g| {
+            const w = keysOf(c.p, c.shape, g);
+            tab[4 * g] = @floatFromInt(g * MS);
+            tab[4 * g + 1] = @floatFromInt(off);
+            tab[4 * g + 2] = @floatFromInt(if (c.p.qk) w else HD);
+            tab[4 * g + 3] = @floatFromInt(if (c.p.qk) HD else w);
+            off += w;
+        }
+        @memset(meta, 0);
+        meta[0] = @floatFromInt(G);
+        meta[1] = @floatFromInt(MS);
+        meta[2] = @floatFromInt(if (c.p.qk) c.shape.k else HD);
+        meta[3] = @floatFromInt(if (c.p.qk) HD else c.shape.k);
+        meta[4] = HD;
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(a, G * MS, if (c.p.qk) HD else c.shape.k),
+            .stress => {
+                for (a) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
+                for (b) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
+            },
+        }
+    }
+
+    pub fn count(p: Params, s: kit.Shape) usize {
+        return s.rows * s.n * (if (p.qk) s.k else HD);
+    }
+
+    /// The launch's partitions added on the host as `gemm_splitk_accum` adds them: 0, plus each in turn, in f32.
+    pub fn output(c: anytype, own: *std.ArrayList(u8)) !void {
+        const n = count(c.p, c.shape);
+        const raw = c.rig.outputBytes();
+        const parts: usize = deal(c.p).parts;
+        for (0..n) |i| {
+            var acc: f32 = 0;
+            for (0..parts) |pi| acc += @as(f32, @bitCast(std.mem.readInt(u32, raw[4 * (pi * n + i) ..][0..4], .little)));
+            var w: [4]u8 = undefined;
+            std.mem.writeInt(u32, &w, @bitCast(acc), .little);
+            try own.appendSlice(c.scratch(), &w);
+        }
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: kit.Sum) !void {
+        const G = c.shape.rows;
+        const MS = c.shape.n;
+        const NW = if (c.p.qk) c.shape.k else HD;
+        const lda = if (c.p.qk) HD else c.shape.k;
+        const d = deal(c.p);
+        const a = c.in(0);
+        const b = c.in(1);
+        const tab = c.in(2);
+        const t = try c.scratch().alloc(f64, HD);
+        defer c.scratch().free(t);
+        for (0..G) |g| {
+            const b0: usize = @intFromFloat(tab[4 * g + 1]);
+            const N: usize = @intFromFloat(tab[4 * g + 2]);
+            const K: usize = @intFromFloat(tab[4 * g + 3]);
+            const pk: usize = if (d.parts > 1) d.part_k else K;
+            for (0..MS) |i| for (0..NW) |j| {
+                const at = (g * MS + i) * NW + j;
+                if (j >= N) {
+                    out[at] = -kit.inf;
+                    mag[at] = 0;
+                    continue;
+                }
+                var v: f64 = 0;
+                var m: f64 = 0;
+                var k0: usize = 0;
+                while (k0 < K) : (k0 += pk) {
+                    const n = @min(pk, K - k0);
+                    for (t[0..n], 0..) |*x, kk| {
+                        const k = k0 + kk;
+                        x.* = a[(g * MS + i) * lda + k] * (if (c.p.qk) b[(b0 + j) * HD + k] else b[(b0 + k) * HD + j]);
+                        m += @abs(x.*);
+                    }
+                    v += sum.of(t[0..n]);
+                }
+                out[at] = v;
+                mag[at] = m;
+            };
+        }
+    }
+
+    /// MLX's matmul of each state alone (the logits' pad -inf), the states' rows joined.
+    pub fn replaced(c: anytype) ![]const u8 {
+        var sc = Scope.init(c.rig.a, c.rig.stream());
+        defer sc.deinit();
+        const G = c.shape.rows;
+        const MS = c.shape.n;
+        var ys: [MAX_STATES]A = undefined;
+        var off: usize = 0;
+        for (ys[0..G], 0..) |*y, g| {
+            const w = keysOf(c.p, c.shape, g);
+            const ag = try sc.slice(c.args[0], 0, g * MS, (g + 1) * MS);
+            const bg = try sc.slice(c.args[1], 0, off, off + w);
+            if (c.p.qk) {
+                y.* = try sc.matmul(ag, try sc.t2(bg));
+                if (w < c.shape.k) {
+                    var o = mlx.mlx_array_new();
+                    y.* = try sc.res(mlx.mlx_pad(&o, y.*, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &[_]c_int{ci(c.shape.k - w)}, 1, try sc.f(-std.math.inf(f32)), "constant", sc.s), &o);
+                }
+            } else y.* = try sc.matmul(if (w < c.shape.k) try sc.slice(ag, 1, 0, w) else ag, bg);
+            off += w;
+        }
+        return c.rig.bytesOf(&.{try sc.concat(ys[0..G], 0)});
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
+    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| {
+        try kit.add(set, StageGemm, &gemm_decl, .{ .qk = qk, .ragged = ragged }, .{
+            .name = "dsv41 stage_gemm (a draft run's " ++ (if (qk) "logits" else "values") ++ (if (ragged) ", windows of several lengths)" else ")"),
+            .accum = .f32,
+            .depth = if (qk) depthQk else depthPv,
+            .out = .f32,
+            .nax = true,
+            .replaces = if (qk) "MLX's matmul of each state alone (its NAX split K)" else "MLX's matmul of each state alone (its regular NAX kernel)",
+            .served = &.{ .{ .rows = 16, .n = 96, .k = 131 }, .{ .rows = 16, .n = 160, .k = 133 }, .{ .rows = 5, .n = 192, .k = 70 } },
+        });
+    };
     try kit.add(set, StageRows, &launch_decl, .{ .dt = .bfloat16 }, .{
         .name = "dsv41 stage_rows bf16 (a draft run's keys: rings and window rows)",
         .accum = .none,
@@ -318,6 +601,41 @@ test "dsv41 stage rows: the declared launch is the wrapper's, byte for byte" {
         const got = try copyRows(&sc, kern, cs.args[0..SRCS], map, t[3]);
         try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{got}));
     }
+}
+
+test "dsv41 stage gemm: the declared launch is the wrapper's, byte for byte, logits and values, windows of one length and of several" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var sc = Scope.init(a, mlx.gpuStream());
+    defer sc.deinit();
+    const kern = try dsv41.buildKernel("dsv41_stage_gemm", &GEMM_INS, &GEMM_OUTS, gemm_body, ggemm.header);
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    inline for (.{ true, false }) |qk| inline for (.{ false, true }) |ragged| {
+        const cs = try a.create(kit.Case(StageGemm));
+        defer {
+            cs.deinit();
+            a.destroy(cs);
+        }
+        const shape: kit.Shape = .{ .rows = 5, .n = 96, .k = 131 };
+        cs.* = .init(a, &gemm_decl, .{ .qk = qk, .ragged = ragged });
+        try testing.expect(try cs.prepare(shape, .random, 7));
+        try cs.run();
+        var tab: [4 * 5]i32 = undefined;
+        for (&tab, cs.in(2)) |*v, x| v.* = @intFromFloat(x);
+        const got = try products(&sc, kern, cs.args[0], cs.args[1], &tab, shape.n, if (qk) shape.k else HD, StageGemm.deal(.{ .qk = qk, .ragged = ragged }));
+        try testing.expectEqualSlices(u8, cs.rig.outputBytes(), try cs.rig.bytesOf(&.{got}));
+    };
+}
+
+test "dsv41 stage gemm: MLX runs a state's products on the copied kernels at the release's heads and blocks, and not past them" {
+    const t = std.testing;
+    // A pair rank's 32 heads at blocks of 1 to 7, the whole model's 64 at 1 to 3: K 512 > 2 max(M, N).
+    try t.expect(gemmServes(true, true, 3 * 32, 131, 512) and gemmServes(true, true, 5 * 32, 133, 512) and gemmServes(true, true, 3 * 64, 131, 512));
+    try t.expect(!gemmServes(true, true, 5 * 64, 133, 512) and !gemmServes(true, true, 8 * 32, 136, 512));
+    try t.expect(!gemmServes(false, true, 96, 131, 512) and !gemmServes(true, false, 96, 131, 512) and !gemmServes(true, true, 96, 131, 256));
+    const g = gemmGeometry(qkDeal(512, false), 16, 96, 131);
+    try t.expectEqual([3]c_int{ 3 * 32, 2 * 16 * 2 * 2, 2 }, g.grid);
+    try t.expectEqual([3]c_int{ 2, 16 * 96, 131 }, g.out);
 }
 
 test "dsv41 stage attn: softmax rows share a padded call only inside one of MLX's sum classes" {
