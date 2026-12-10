@@ -915,3 +915,76 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     }
 }
 
+/// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.
+fn wordsApart(a: []const f32, b: []const f32) struct { usize, f32 } {
+    var n: usize = 0;
+    var gap: f32 = 0;
+    for (a, b) |x, y| {
+        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) n += 1;
+        gap = @max(gap, @abs(x - y));
+    }
+    return .{ n, gap };
+}
+
+test "dsv41 draft words: a stage's linears at a draft's row counts against the rows twin and against MLX's own call on other row counts (DSV41_DEC_UBENCH)" {
+    // A measurement: it prints which calls give a row the same words; it fails on nothing.
+    if (env.get(.DSV41_DEC_UBENCH) == null or gpuUnavailable()) return error.SkipZigTest;
+    const rtwin = @import("decode/rows_twin.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[m.n_layers];
+    var twin = try rtwin.Rows.build(.{});
+    defer twin.deinit();
+    var kept = try rtwin.Rows.build(.{ .kept = true, .wide_kept = true });
+    defer kept.deinit();
+    const Named = struct { name: []const u8, l: *const dsv41.Lin };
+    var lins: [4]Named = undefined;
+    var nl: usize = 0;
+    if (ly.q_kv) |*f| {
+        lins[nl] = .{ .name = "q_kv", .l = f };
+        nl += 1;
+    } else {
+        lins[0] = .{ .name = "wq_a", .l = &ly.wq_a };
+        lins[1] = .{ .name = "wkv", .l = &ly.wkv };
+        nl = 2;
+    }
+    lins[nl] = .{ .name = "wq_b", .l = &ly.wq_b };
+    nl += 1;
+    lins[nl] = .{ .name = "wo_b", .l = &ly.wo_b };
+    nl += 1;
+    for (lins[0..nl]) |ln| {
+        const K: usize = @intCast(4 * mlx.getShape(ln.l.w)[1]);
+        for ([_]usize{ 5, 6, 9, 15, 16, 17, 24, 32, 45, 48, 80 }) |R| {
+            var sc = dsv41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const x = try sc.keep(try fx.normal(&.{ @intCast(R), @intCast(K) }, .bfloat16, 0, 1));
+            const whole = try dsv41.hostF32(try ln.l.apply(&sc, x));
+            defer gpa.free(whole);
+            const N = whole.len / R;
+            // The same rows from MLX's call on the first 16 of them, on the last R - 1, and on rows doubled to 2 R.
+            const head_rows = @min(R, 16);
+            const first = try dsv41.hostF32(try ln.l.apply(&sc, try sc.slice(x, 0, 0, head_rows)));
+            defer gpa.free(first);
+            const tail = try dsv41.hostF32(try ln.l.apply(&sc, try sc.slice(x, 0, 1, R)));
+            defer gpa.free(tail);
+            const twice = try dsv41.hostF32(try ln.l.apply(&sc, try sc.concat(&.{ x, x }, 0)));
+            defer gpa.free(twice);
+            const a16 = wordsApart(whole[0 .. head_rows * N], first);
+            const a1 = wordsApart(whole[N..], tail);
+            const a2 = wordsApart(whole, twice[0 .. R * N]);
+            std.debug.print("[draft-words] {s} K={d} N={d} rows={d}: vs MLX first {d} rows apart {d} (gap {e:.2}); vs MLX rows 1.. apart {d}; vs MLX 2x rows apart {d}", .{ ln.name, K, N, R, head_rows, a16[0], a16[1], a1[0], a2[0] });
+            inline for (.{ &twin, &kept }, .{ "twin", "kept" }) |t, tname| {
+                if (try t.fp8(m.s, x, ln.l.w, ln.l.s)) |y| {
+                    const got = try dsv41.hostF32(try sc.keep(y));
+                    defer gpa.free(got);
+                    const d = wordsApart(whole, got);
+                    std.debug.print("; vs {s} apart {d} (gap {e:.2})", .{ tname, d[0], d[1] });
+                } else std.debug.print("; {s} declined", .{tname});
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+}
+
