@@ -598,6 +598,14 @@ pub const GroupMeasured = struct {
     /// Whether the group drafts at all: charged what its drafted rounds kept against their whole draft and rows.
     gate: Drafting = .{},
     window: Window = .{},
+    /// The most rows a verify keeps on the batched decode kernels (`dsv41-group-cliff`: `dsv41.dec_rows`; 0: none
+    /// known). Past them it attends state by state on other kernels: a step the line does not price, `wide` ms.
+    cliff: usize = 0,
+    /// Seeded from the pair's 16-user rounds (65-76 rows: 128-154 ms, 64 rows: 102), then each such round's own.
+    wide: f32 = WIDE_SEED,
+    wide_rounds: u8 = 0,
+
+    pub const WIDE_SEED: f32 = 30;
 
     /// The rounds since the last info line: their count, those the group's backoff kept plain, and sums.
     pub const Window = struct {
@@ -642,6 +650,15 @@ pub const GroupMeasured = struct {
         self.extra.all(out[1..@min(out.len, EXTRA + 1)]);
     }
 
+    /// `extraCosts` for a group of `slots` slots, the `cliff`'s step on every row count past it.
+    pub fn extraCostsAt(self: *const GroupMeasured, out: []f32, slots: usize) void {
+        self.extraCosts(out);
+        if (self.cliff == 0) return;
+        for (out, 0..) |*o, x| if (slots + x > self.cliff) {
+            o.* += self.wide;
+        };
+    }
+
     pub fn extraMs(self: *const GroupMeasured, x: usize) f32 {
         return if (x == 0) 0 else self.extra.at(@min(x, EXTRA) - 1);
     }
@@ -679,6 +696,12 @@ pub const GroupMeasured = struct {
     pub fn sample(self: *GroupMeasured, slots: usize, rows: usize, took: f32) void {
         if (slots == 0 or slots > GROUP_SLOTS or rows < slots or !std.math.isFinite(took) or took <= 0) return;
         if (rows == slots) return self.plain.sample(slots - 1, took);
+        if (self.cliff != 0 and rows > self.cliff) {
+            // Past the cliff a round teaches its step, not the line.
+            self.wide_rounds +|= 1;
+            const now = @max(self.wide, 1);
+            return takeMean(&self.wide, self.wide_rounds, now, took - self.plainMs(slots) - self.extraMs(rows - slots));
+        }
         self.extra.sample(rows - slots - 1, took - self.plainMs(slots));
     }
 
@@ -2062,4 +2085,81 @@ test "GroupMeasured: by text kind at 16 users: code at forced depth 2's rate, pr
     for (mixed[8..]) |*m| m.* = PROSE3;
     const m = groupMean(.{ .means = mixed }, null);
     try testing.expect(m > forced2(mixed) and m > 1.05 * GROUP_PLAIN);
+}
+
+test "GroupMeasured cliff: rows past it are priced with its step, and a round past it teaches the step, not the row line" {
+    var gm: GroupMeasured = .{ .cliff = 64 };
+    var line: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    var at: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&line);
+    gm.extraCostsAt(&at, 16);
+    try approx(at[48], line[48]);
+    try approx(at[49], line[49] + GroupMeasured.WIDE_SEED);
+    // 14 slots reach the cliff two rows later.
+    gm.extraCostsAt(&at, 14);
+    try approx(at[50], line[50]);
+    try approx(at[51], line[51] + GroupMeasured.WIDE_SEED);
+    const was = gm.extraMs(54);
+    for (0..30) |_| _ = gm.learn(.{ .slots = 16, .staged = 12, .block = 3, .rows = 70, .drafted = 40, .kept = 60, .gained = 30, .verify_ms = gm.plainMs(16) + gm.extraMs(54) + 45, .draft_ms = 8, .round_ms = 120 });
+    try testing.expect(@abs(gm.wide - 45) < 1);
+    try approx(gm.extraMs(54), was);
+    // Without a cliff the same rounds teach the line.
+    var off: GroupMeasured = .{};
+    for (0..30) |_| _ = off.learn(.{ .slots = 16, .staged = 12, .block = 3, .rows = 70, .drafted = 40, .kept = 60, .gained = 30, .verify_ms = off.plainMs(16) + was + 45, .draft_ms = 8, .round_ms = 120 });
+    try testing.expect(off.extraMs(54) > was + 30);
+}
+
+/// A 16-slot group on today's pair costs (window za: verify 44 + 1.21 ms a row past 16, +30 ms past 64 rows; block-3
+/// draft 3.3 + 0.38 ms a staged slot): slots `0..copies` hold a copy of 4 to 15 drafts kept at 93% each, the others
+/// stage CODE3 drafts drawn as in `groupTicks`. Tokens a ms over `rounds` rounds of the measured policy.
+fn cliffTicks(cliff: usize, copies: usize, rounds: usize, seed: u64) f32 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var gm: GroupMeasured = .{ .cliff = cliff };
+    var ms: f32 = 0;
+    var tokens: f32 = 0;
+    for (0..rounds) |_| {
+        var q: [16][MAX_DRAFTS]f32 = undefined;
+        var ps: [16][]const f32 = undefined;
+        for (0..16) |k| {
+            if (k < copies) {
+                @memset(&q[k], 0.93);
+                ps[k] = q[k][0 .. 4 + rnd.uintLessThan(usize, 12)];
+            } else {
+                for (q[k][0..3], CODE3) |*x, m| x.* = betaDraw(rnd, m * 4, (1 - m) * 4);
+                ps[k] = q[k][0..3];
+            }
+        }
+        var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+        gm.extraCostsAt(&extra, 16);
+        var b: [16]u32 = undefined;
+        _ = chooseGroupRowsAt(&ps, &extra, gm.rateAt(16), &b);
+        var x: usize = 0;
+        var gained: usize = 0;
+        for (0..16) |k| {
+            var a: u32 = 0;
+            while (a < b[k] and rnd.float(f32) < ps[k][a]) a += 1;
+            x += b[k];
+            gained += a;
+        }
+        const rows = 16 + x;
+        const verify = 44 + 1.21 * @as(f32, @floatFromInt(x)) + @as(f32, if (rows > 64) 30 else 0);
+        const draft = 3.3 + 0.38 * @as(f32, @floatFromInt(16 - copies));
+        _ = gm.learn(.{ .slots = 16, .staged = 16 - copies, .block = 3, .rows = rows, .drafted = x, .kept = 16 + gained, .gained = gained, .verify_ms = verify, .draft_ms = draft, .round_ms = verify + draft });
+        ms += verify + draft;
+        tokens += @floatFromInt(16 + gained);
+    }
+    return tokens / ms;
+}
+
+test "GroupMeasured cliff: a group with long copies stays under the cliff and runs faster; a group that cannot reach it runs as before" {
+    var on: f32 = 0;
+    var off: f32 = 0;
+    for (0..4) |seed| {
+        on += cliffTicks(64, 4, 300, seed);
+        off += cliffTicks(0, 4, 300, seed);
+        // Stage drafts alone fill 64 rows at most: the same choices, the same rounds.
+        try testing.expectEqual(cliffTicks(0, 0, 200, seed), cliffTicks(64, 0, 200, seed));
+    }
+    try testing.expect(on > 1.005 * off);
 }

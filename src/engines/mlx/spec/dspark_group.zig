@@ -280,7 +280,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (rows_k[0..n], depth[0..n], p[0..n]) |*r, d, pk| r.* = @min(d, @as(u32, @intCast(pk.len)));
     } else if (measured) {
         var extra: [dflash_policy.GroupMeasured.EXTRA + 1]f32 = undefined;
-        gm.extraCosts(&extra);
+        // `dsv41-group-cliff`: a verify past the batched decode call's rows is priced with its step.
+        gm.cliff = if (env.on(.DSV41_GROUP_CLIFF)) dsv41_mod.dec_rows else 0;
+        if (gm.cliff != 0 and !cliff_logged) {
+            cliff_logged = true;
+            log.info("[dspark-group] cliff engaged: a verify past {d} rows priced {d:.1} ms above the row line, then measured\n", .{ gm.cliff, gm.wide });
+        }
+        gm.extraCostsAt(&extra, n);
         expect = dflash_policy.chooseGroupRowsAt(p[0..n], &extra, gm.rateAt(n), rows_k[0..n]);
     } else {
         const costs = cost.costs(n);
@@ -428,6 +434,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 }
 
 var buckets_logged = false;
+var cliff_logged = false;
 
 /// `dflash_policy.planBuckets` over the group's slots: a copy's survival from its match (`CopyStats`), a stage slot's
 /// from its own acceptance counts (`DflashPol.acc`) weighed against the model's (`BucketCost.rates`) over the stages'
