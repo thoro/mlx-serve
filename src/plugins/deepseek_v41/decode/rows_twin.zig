@@ -408,7 +408,33 @@ pub const Rows = struct {
         const n: usize = @intCast(ws[1]);
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
-        const m: usize = @intCast(xs[0]);
+        return try r.launchWide(s, x, w, scales, @intCast(xs[0]), n, b);
+    }
+
+    /// x `[M, K]` bf16 times a plain mxfp8 weight (w uint32 `[N, K / 4]`, scales uint8 `[N, K / 32]`): y `[M, N]` bf16,
+    /// `grouped` over one group, each row the words MLX's `fp_qmv_wide` gives it in a call of 2 to 5 rows.
+    pub fn wide(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A) !?A {
+        if (!mlx.streamIsGpu(s)) return declined("wide: not a GPU stream");
+        if (!actRows(x, 2)) return declined("wide: x is not [M, K] bf16");
+        if (!loaded(w, 2, .uint32)) return declined("wide: w is not an evaluated row-major [N, K / 4] uint32");
+        if (!loaded(scales, 2, .uint8)) return declined("wide: scales are not an evaluated row-major [N, K / 32] uint8");
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        const ss = mlx.getShape(scales);
+        const n: usize = @intCast(ws[0]);
+        const k: usize = @as(usize, @intCast(ws[1])) * 4;
+        if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != k or ss[0] != ws[0] or @as(usize, @intCast(ss[1])) * 32 != k) return declined("wide: w, scales and x do not agree on N and K");
+        // One group: the weight's own buffer under a leading axis of 1.
+        var w3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w3);
+        var s3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s3);
+        try mlx.check(mlx.mlx_reshape(&w3, w, &[_]c_int{ 1, ws[0], ws[1] }, 3, s));
+        try mlx.check(mlx.mlx_reshape(&s3, scales, &[_]c_int{ 1, ss[0], ss[1] }, 3, s));
+        return try r.launchWide(s, x, w3, s3, @intCast(xs[0]), n, 1);
+    }
+
+    fn launchWide(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A, m: usize, n: usize, b: usize) !A {
         if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wideNv(m)) }});
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
     }

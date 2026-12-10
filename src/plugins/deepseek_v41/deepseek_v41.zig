@@ -702,6 +702,9 @@ pub const Dsv41Model = struct {
     /// states' (`finishVerifyBatch`) on one-row words, not MLX's few-row call's. The drafts' context only: the verified
     /// words never read it. Each rank reads its own: set it on both.
     commit_rows: bool = false,
+    /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
+    /// row its own state's commit's words. Each rank reads its own.
+    commit_exact: bool = false,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -2491,6 +2494,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
+        m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
+        if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
@@ -12221,6 +12226,97 @@ fn commitMainBatch(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []co
     return true;
 }
 
+/// The most kept rows a state commits on `fp_qmv_wide` (`main_proj`, `wkv`): MLX's `qmv_mma` takes 6 rows of `main_proj`.
+const wide_keep: usize = 5;
+
+/// `commitMain` of several states at once under `dec_batch` (`mhs[k]` state k's kept main rows, committed from
+/// `p0s[k]`), every row with its own state's commit's words: the one-row keeps through `main_proj` and each stage's
+/// `wkv` on the one-row twins, the keeps of 2 to `wide_keep` rows on the twin of MLX's `fp_qmv_wide` (`runWords`), each
+/// row roped at its own position (`kvRows`), then each state's window rows. False (nothing moved) where `main_proj`'s
+/// twin declines, a state kept more rows, or the call holds one state.
+fn commitMainExact(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []const A, p0s: []const usize) !bool {
+    const ds = &(m.dspark orelse return false);
+    const b = &(m.dec_batch orelse return false);
+    const N = states.len;
+    if (!m.dec_proj or N < 2) return false;
+    // The batch's states: the one-row keeps first, then the others (`at[i]` the i-th one's index in `states`).
+    var at: [region_rows]usize = undefined;
+    var ones: usize = 0;
+    var R: usize = 0;
+    for (mhs, 0..) |mh, k| {
+        const n = dim(mh, 0);
+        if (n == 0 or n > wide_keep) return false;
+        R += n;
+        if (n == 1) {
+            at[ones] = k;
+            ones += 1;
+        }
+    }
+    if (R > dec_rows) return false;
+    var w = ones;
+    for (mhs, 0..) |mh, k| if (dim(mh, 0) > 1) {
+        at[w] = k;
+        w += 1;
+    };
+    var xs: [region_rows]A = undefined;
+    var offs: [region_rows + 1]usize = undefined;
+    var pos_v: [dec_rows]i32 = undefined;
+    offs[0] = 0;
+    for (at[0..N], xs[0..N], 0..) |k, *x, i| {
+        x.* = mhs[k];
+        const n = dim(mhs[k], 0);
+        for (pos_v[offs[i]..][0..n], 0..) |*v, j| v.* = @intCast(p0s[k] + j);
+        offs[i + 1] = offs[i] + n;
+    }
+    const y = (try runWords(sc, m, &ds.main_proj, try sc.concat(xs[0..N], 0), ones, N - ones)) orelse return false;
+    const main_x = try sc.rms(y, ds.main_norm, m.cfg.rms_norm_eps);
+    const pos = try sc.ints(pos_v[0..R], &.{ci(R)});
+    for (states, mhs) |st, rows| {
+        const n = dim(rows, 0);
+        if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
+        st.mh = sc.out(try sc.slice(rows, 0, n - 1, n));
+    }
+    for (0..m.n_mtp) |si| {
+        const st_ly = &m.layers[m.n_layers + si];
+        // A stage whose kv projection the twins decline: each state's own call on its rows of the norm (row-local).
+        const kv = if (try runWords(sc, m, &st_ly.wkv, main_x, ones, N - ones)) |p| try kvRows(sc, m, b, st_ly, m.rope_plain.fwd, p, pos) else none;
+        for (at[0..N], 0..) |k, i| {
+            const lo = offs[i];
+            const hi = offs[i + 1];
+            const rows = if (kv.ctx != null) try sc.slice(kv, 0, lo, hi) else try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, try sc.slice(main_x, 0, lo, hi)), try sc.i(ci(p0s[k])));
+            try states[k].ds[si].write(rows, p0s[k], sc.s);
+        }
+    }
+    return true;
+}
+
+/// `l` over `x`'s rows: the first `ones` rows one-row keeps' (one-row words, `oneRowWords`), the rest `wides` states'
+/// keeps of 2 to `wide_keep` rows (each row its state's `fp_qmv_wide` call's words, `wideWords`); a run of one state
+/// takes its own call. Null where a twin declines.
+fn runWords(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A, ones: usize, wides: usize) !?A {
+    var parts: [2]A = undefined;
+    var n: usize = 0;
+    if (ones > 0) {
+        const x1 = if (wides == 0) x else try sc.slice(x, 0, 0, ones);
+        parts[n] = if (ones == 1) try l.apply(sc, x1) else (try oneRowWords(sc, m, l, x1)) orelse return null;
+        n += 1;
+    }
+    if (wides > 0) {
+        const xw = if (ones == 0) x else try sc.slice(x, 0, ones, dim(x, 0));
+        parts[n] = if (wides == 1) try l.apply(sc, xw) else (try wideWords(sc, m, l, xw)) orelse return null;
+        n += 1;
+    }
+    return if (n == 1) parts[0] else try sc.concat(parts[0..n], 0);
+}
+
+/// `l` over rows of states that each kept 2 to `wide_keep` rows, each row the words of its own state's MLX call
+/// (`fp_qmv_wide`, whatever rows share the call) on the rows twin; null where it declines.
+fn wideWords(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (!mxfp8Lin(l) or m.act != .bfloat16) return null;
+    return if (try t.k.wide(sc.s, x, l.w, l.s)) |y| try sc.keep(y) else null;
+}
+
 /// Each stage's window rows for committed positions [p0, p0 + n): the main
 /// stream `main_norm(main_proj(hidden))` through the stage's own kv path.
 fn commitMain(sc: *Scope, m: *Dsv41Model, st: *State, mh: A, p0: usize) !void {
@@ -12893,7 +12989,8 @@ pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: 
 /// `finishVerify` of a group round's states (state k kept `keeps[k]` positions of its verify): each rolls back on its
 /// own, then the kept rows' DSpark windows are written for every state at once (`commitMainBatch`). A state that kept
 /// one row joins with its own commit's words; one that kept more joins only under `Dsv41Model.commit_rows` (one-row
-/// words: the drafts' context, never the verified words), else commits alone (`commitMain`).
+/// words: the drafts' context, never the verified words), else commits alone (`commitMain`). Under
+/// `Dsv41Model.commit_exact` every state joins with its own commit's words (`commitMainExact`) where that serves.
 pub fn finishVerifyBatch(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, keeps: []const usize) !void {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -12906,17 +13003,30 @@ pub fn finishVerifyBatch(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
         const v = &st.verify.?;
         if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
         if (v.mh.ctx == null or keep_n == 0) continue;
-        const kept = try sc.slice(v.mh, 0, 0, keep_n);
-        if (keep_n == 1 or m.commit_rows) {
-            joined[n] = st;
-            rows[n] = kept;
-            p0s[n] = v.n0;
-            n += 1;
+        joined[n] = st;
+        rows[n] = try sc.slice(v.mh, 0, 0, keep_n);
+        p0s[n] = v.n0;
+        n += 1;
+    }
+    if (n == 0) return;
+    if (m.commit_exact and !m.commit_rows and try commitMainExact(&sc, m, joined[0..n], rows[0..n], p0s[0..n])) {
+        m.group_wait.commits_joined += n;
+        return;
+    }
+    // The one-row keeps (every keep under `commit_rows`) in one batch, the others a state at a time.
+    var j: usize = 0;
+    for (joined[0..n], rows[0..n], p0s[0..n]) |st, r, p0| {
+        if (dim(r, 0) == 1 or m.commit_rows) {
+            joined[j] = st;
+            rows[j] = r;
+            p0s[j] = p0;
+            j += 1;
         } else {
-            try commitMain(&sc, m, st, kept, v.n0);
+            try commitMain(&sc, m, st, r, p0);
             m.group_wait.commits_alone += 1;
         }
     }
+    n = j;
     if (n == 0) return;
     if (try commitMainBatch(&sc, m, joined[0..n], rows[0..n], p0s[0..n])) {
         m.group_wait.commits_joined += n;
@@ -20916,6 +21026,197 @@ test "dsv41 dec proj ubench: 16 states' DSpark commit a state at a time and batc
     for (&ms, 0..) |*t, arm| {
         std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[dec-proj-ubench] states=16 dspark commit={s}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ if (arm == 1) "batched" else "per-state", t[reps / 2], t[0], t[reps - 1], reps });
+    }
+}
+
+/// The draft fixture with an mxfp8 `main_proj`, the decode batch and the one-row and rows twins on: what a pair rank's
+/// group commit runs on (the caller restores `rows_twin` and frees the twins).
+const CommitRig = struct {
+    fx: *@import("decode/fixture.zig").Fixture,
+    qmv: qtwin.Twin,
+    rows: rtwin.Rows,
+    was_qmv: ?qtwin.Twin,
+    was_rows: ?RowsTwin,
+
+    fn init(gpa: std.mem.Allocator, tune: rtwin.Tune) !CommitRig {
+        const fixture = @import("decode/fixture.zig");
+        const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .main_fp8 = true });
+        errdefer fx.deinit();
+        const m = fx.m;
+        var r: CommitRig = .{ .fx = fx, .qmv = try qtwin.Twin.build(), .rows = undefined, .was_qmv = m.qmv_twin, .was_rows = m.rows_twin };
+        errdefer r.qmv.deinit();
+        r.rows = try rtwin.Rows.build(tune);
+        errdefer r.rows.deinit();
+        m.dec_batch = try DecBatch.build();
+        m.qmv_twin = r.qmv;
+        m.rows_twin = .{ .k = r.rows, .head = false };
+        return r;
+    }
+
+    fn deinit(r: *CommitRig) void {
+        const m = r.fx.m;
+        m.qmv_twin = r.was_qmv;
+        m.rows_twin = r.was_rows;
+        m.dec_batch.?.deinit();
+        m.dec_batch = null;
+        r.rows.deinit();
+        r.qmv.deinit();
+        r.fx.deinit();
+    }
+
+    /// `st` at `n` committed positions with random windows, a verify open over `mh`'s rows (a handle of its own).
+    fn open(r: *CommitRig, st: *State, n: usize, mh: A) !void {
+        try r.fx.fillWindows(st, n);
+        try armVerify(st, r.fx.m.n_layers);
+        st.n += dim(mh, 0);
+        var h = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&h, mh);
+        st.verify.?.mh = h;
+    }
+};
+
+test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSpark windows in one batch with each state's own commit's words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const at = [region_rows]usize{ 3, 127, 128, 129, 1024, 1025, 60, 2000, 5, 255, 256, 7000, 1, 0, 300, 4097 };
+    const keeps = [region_rows]usize{ 1, 3, 5, 2, 4, 1, 4, 2, 3, 1, 4, 3, 2, 4, 1, 3 };
+    // The grouped twin as served by default and under `dsv41-rows-kept=all` (the kept kernel).
+    for ([_]rtwin.Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true } }) |tune| {
+        var rig = try CommitRig.init(gpa, tune);
+        defer rig.deinit();
+        const m = rig.fx.m;
+        try testing.expect(mxfp8Lin(&m.dspark.?.main_proj) and mxfp8Lin(&m.layers[m.n_layers].wkv));
+        defer {
+            m.commit_exact = false;
+            m.commit_rows = false;
+        }
+        const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+        // Arms: exact; exact with state 1's main rows planted (its rows alone move); the control, every keep on one-row
+        // words (`commit_rows`), where some keep of 2 or more rows must move.
+        for ([_]usize{ 2, 7, 16 }) |N| for (0..3) |arm| {
+            var want: [region_rows]State = undefined;
+            var got: [region_rows]State = undefined;
+            var made: usize = 0;
+            defer for (want[0..made], got[0..made]) |*x, *y| {
+                x.deinit();
+                y.deinit();
+            };
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            var ptrs: [region_rows]*State = undefined;
+            for (0..N) |k| {
+                want[k] = try initState(m, gpa);
+                got[k] = initState(m, gpa) catch |e| {
+                    want[k].deinit();
+                    return e;
+                };
+                made += 1;
+                const mh = try sc.keep(try rig.fx.normal(&.{ ci(keeps[k]), ci(width) }, m.act, 0, 1));
+                try rig.open(&want[k], at[k], mh);
+                const planted = arm == 1 and k == 1;
+                try rig.open(&got[k], at[k], if (planted) try sc.keep(try rig.fx.normal(&.{ ci(keeps[k]), ci(width) }, m.act, 0, 1)) else mh);
+                for (got[k].ds, want[k].ds) |*g, w| {
+                    _ = mlx.mlx_array_free(g.buf);
+                    g.buf = sc.out(try sc.op1(mlx.mlx_copy, w.buf));
+                }
+                ptrs[k] = &got[k];
+            }
+            // Today's commits, a state at a time.
+            m.commit_exact = false;
+            m.commit_rows = false;
+            for (want[0..N], keeps[0..N]) |*st, keep_n| try finishVerify(m, gpa, st, keep_n);
+            m.commit_exact = arm < 2;
+            m.commit_rows = arm == 2;
+            m.group_wait = .{};
+            try finishVerifyBatch(m, gpa, ptrs[0..N], keeps[0..N]);
+            try testing.expectEqual(N, m.group_wait.commits_joined);
+            try testing.expectEqual(@as(usize, 0), m.group_wait.commits_alone);
+            var moved: usize = 0;
+            for (want[0..N], got[0..N], keeps[0..N], 0..) |*x, *y, keep_n, k| {
+                try testing.expectEqual(x.n, y.n);
+                try testing.expect(y.verify == null);
+                var same = try fixture.sameWords(x.mh, y.mh);
+                for (x.ds, y.ds) |r, q| same = same and try fixture.sameWords(r.buf, q.buf);
+                if (arm == 2) {
+                    if (keep_n == 1) try testing.expect(same);
+                    moved += @intFromBool(!same);
+                    continue;
+                }
+                try testing.expectEqual(!(arm == 1 and k == 1), same);
+            }
+            if (arm == 2) try testing.expect(moved > 0);
+        };
+    }
+}
+
+test "dsv41 commit exact ubench: 16 states' group commit a state at a time, exact in one batch, and on one-row words (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    // A 16-user round's keeps: ~45 rows over 16 states (G3 at block 3), and a forced depth 2's ~32.
+    const mixes = [_][N]usize{
+        .{ 1, 3, 4, 2, 4, 3, 1, 4, 2, 3, 4, 4, 2, 3, 1, 4 },
+        .{ 2, 2, 3, 1, 2, 3, 2, 1, 2, 3, 2, 2, 1, 3, 2, 1 },
+    };
+    const Arm = enum { alone, exact, exact_kept, rows };
+    for (mixes) |keeps| {
+        var rows_total: usize = 0;
+        for (keeps) |k| rows_total += k;
+        for ([_]Arm{ .alone, .exact, .exact_kept, .rows }) |arm| {
+            var rig = try CommitRig.init(gpa, if (arm == .exact_kept) .{ .kept = true, .short = true, .wide_kept = true } else .{});
+            defer rig.deinit();
+            const m = rig.fx.m;
+            m.commit_exact = arm == .exact or arm == .exact_kept;
+            m.commit_rows = arm == .rows;
+            const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+            var states: [N]State = undefined;
+            var made: usize = 0;
+            defer for (states[0..made]) |*st| st.deinit();
+            var ptrs: [N]*State = undefined;
+            var mhs: [N]A = undefined;
+            var mh_made: usize = 0;
+            defer for (mhs[0..mh_made]) |x| {
+                _ = mlx.mlx_array_free(x);
+            };
+            for (&states, &ptrs, &mhs, keeps, 0..) |*st, *p, *mh, keep_n, k| {
+                st.* = try initState(m, gpa);
+                made += 1;
+                p.* = st;
+                mh.* = try rig.fx.normal(&.{ ci(keep_n), ci(width) }, m.act, 0, 1);
+                mh_made += 1;
+                try rig.fx.fillWindows(st, 1024 + 37 * k);
+            }
+            const reps = 15;
+            var build: [reps]f64 = undefined;
+            var total: [reps]f64 = undefined;
+            for (0..3 + reps) |rep| {
+                for (&states, mhs) |*st, mh| {
+                    try armVerify(st, m.n_layers);
+                    st.n += dim(mh, 0);
+                    var h = mlx.mlx_array_new();
+                    _ = mlx.mlx_array_set(&h, mh);
+                    st.verify.?.mh = h;
+                }
+                const t0 = monoUs();
+                try finishVerifyBatch(m, gpa, &ptrs, &keeps);
+                const t1 = monoUs();
+                var ev: [N * 3]A = undefined;
+                var n: usize = 0;
+                for (&states) |*st| for (st.ds) |r| {
+                    ev[n] = r.buf;
+                    n += 1;
+                };
+                try evalAll(ev[0..n]);
+                if (rep >= 3) {
+                    build[rep - 3] = @as(f64, @floatFromInt(t1 - t0)) / 1000;
+                    total[rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+                }
+            }
+            std.mem.sort(f64, &build, {}, std.sort.asc(f64));
+            std.mem.sort(f64, &total, {}, std.sort.asc(f64));
+            std.debug.print("[commit-exact-ubench] states=16 rows={d} arm={s}: total {d:.3} ms ({d:.3}-{d:.3}), host build {d:.3} ms, joined={d} alone={d}\n", .{ rows_total, @tagName(arm), total[reps / 2], total[0], total[reps - 1], build[reps / 2], m.group_wait.commits_joined, m.group_wait.commits_alone });
+        }
     }
 }
 

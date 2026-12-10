@@ -127,6 +127,8 @@ pub const DraftOpts = struct {
     act: mlx.mlx_dtype = .bfloat16,
     /// This rank's slice of the stages and its rows of the heads, the draft sharded (`InitOpts.draft_shard`).
     tp: ?Shard = null,
+    /// `main_proj` in mxfp8, as the packs carry it (bf16 otherwise).
+    main_fp8: bool = false,
 };
 
 pub const Fixture = struct {
@@ -180,7 +182,7 @@ pub const Fixture = struct {
         cfg.dsv4_dspark_noise_token_id = @min(cfg.dsv4_dspark_noise_token_id, opts.vocab - 1);
         fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
         errdefer fx.w.deinit();
-        try fx.putDraftHeads(&cfg);
+        try fx.putDraftHeads(&cfg, opts.main_fp8);
         for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, true, null);
         if (opts.tp) |t| try fx.sliceShard(.{ .rank = t.rank, .size = t.size, .stages = true });
         const holds_nothing: dsv41.Pair = .{ .lo = 0, .hi = cfg.num_hidden_layers, .worker = false };
@@ -325,7 +327,7 @@ pub const Fixture = struct {
         }
     }
 
-    fn putDraftHeads(fx: *Fixture, c: *const config.Config) !void {
+    fn putDraftHeads(fx: *Fixture, c: *const config.Config, main_fp8: bool) !void {
         const d: c_int = @intCast(c.hidden_size);
         const v: c_int = @intCast(c.vocab_size);
         const rank: c_int = @intCast(c.dsv4_dspark_markov_rank);
@@ -334,7 +336,7 @@ pub const Fixture = struct {
         try fx.putVec("embed.weight", .{}, &.{ v, d }, .bfloat16, 0, 0.02);
         try fx.putVec("head.weight", .{}, &.{ v, d }, .bfloat16, 0, 0.02);
         try fx.putVec("norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
-        try fx.putVec("mtp.0.main_proj.weight", .{}, &.{ d, targets * d }, .bfloat16, 0, 0.02);
+        if (main_fp8) try fx.putLin("mtp.0.main_proj", .{}, &.{ d, targets * d }, .mxfp8) else try fx.putVec("mtp.0.main_proj.weight", .{}, &.{ d, targets * d }, .bfloat16, 0, 0.02);
         try fx.putVec("mtp.0.main_norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
         try fx.putVec("mtp.{d}.norm.weight", .{last}, &.{d}, .bfloat16, 1, 0.1);
         try fx.putVec("mtp.{d}.markov_head.embed.weight", .{last}, &.{ v, rank }, .bfloat16, 0, 0.5);
