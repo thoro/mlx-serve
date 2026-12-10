@@ -21119,6 +21119,70 @@ const CommitRig = struct {
     }
 };
 
+/// `l`'s rows of states that kept `keeps` rows each (`xs[k]` state k's rows), in `commitMainExact`'s batch order (one-row
+/// keeps first): each state's own MLX call (`want`), the batch's (`runWords`), and the control, the 2+-row keeps on one-row
+/// words.
+fn commitWordsCase(sc: *Scope, m: *const Dsv41Model, l: *const Lin, xs: []const A) !struct { want: A, got: A, control: ?A } {
+    var order: [region_rows]A = undefined;
+    var ones: usize = 0;
+    for (xs) |x| if (dim(x, 0) == 1) {
+        order[ones] = x;
+        ones += 1;
+    };
+    var n = ones;
+    for (xs) |x| if (dim(x, 0) > 1) {
+        order[n] = x;
+        n += 1;
+    };
+    var each: [region_rows]A = undefined;
+    for (order[0..n], each[0..n]) |x, *y| y.* = try l.apply(sc, x);
+    const x_all = try sc.concat(order[0..n], 0);
+    const wides = n - ones;
+    const control: ?A = if (wides < 2) null else blk: {
+        const x1 = if (ones == 0) none else try sc.slice(x_all, 0, 0, ones);
+        const xw = try sc.slice(x_all, 0, ones, dim(x_all, 0));
+        const yw = (try oneRowWords(sc, m, l, xw)) orelse return error.Dsv41BatchUnsupported;
+        if (ones == 0) break :blk yw;
+        const y1 = if (ones == 1) try l.apply(sc, x1) else (try oneRowWords(sc, m, l, x1)) orelse return error.Dsv41BatchUnsupported;
+        break :blk try sc.concat(&.{ y1, yw }, 0);
+    };
+    const got = (try runWords(sc, m, l, x_all, ones, wides)) orelse return error.Dsv41BatchUnsupported;
+    return .{ .want = try sc.concat(each[0..n], 0), .got = got, .control = control };
+}
+
+test "dsv41 commit exact words: main_proj and wkv over states that kept 1 to 5 rows give each row its own state's MLX call's words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const mixes = [_][]const usize{
+        &.{ 1, 3, 5, 2, 4, 1, 4, 2, 3, 1, 4, 3, 2, 4, 1, 3 },
+        &.{ 2, 2, 3, 2, 2, 3, 2, 2, 4, 2, 2, 3, 2, 2, 2, 5 },
+        &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4 },
+        &.{ 1, 3, 5, 2, 4, 1, 4 },
+        &.{ 5, 4 },
+    };
+    for ([_]rtwin.Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true } }) |tune| {
+        var rig = try CommitRig.init(gpa, tune);
+        defer rig.deinit();
+        const m = rig.fx.m;
+        const lins = [_]*const Lin{ &m.dspark.?.main_proj, &m.layers[m.n_layers].wkv, &m.layers[m.n_layers + 2].wkv };
+        for (lins) |l| for (mixes) |keeps| {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const K = 4 * dim(l.w, 1);
+            var xs: [region_rows]A = undefined;
+            for (keeps, xs[0..keeps.len]) |keep_n, *x| x.* = try sc.keep(try rig.fx.normal(&.{ ci(keep_n), ci(K) }, m.act, 0, 1));
+            const c = try commitWordsCase(&sc, m, l, xs[0..keeps.len]);
+            if (!try fixture.sameWords(c.want, c.got)) {
+                std.debug.print("[commit-exact] K={d} N={d} keeps={any}: the batch's words differ from the states' own calls\n", .{ K, dim(l.w, 0), keeps });
+                return error.TestUnexpectedResult;
+            }
+            // The control: one-row words where a state's call runs fp_qmv_wide move some word.
+            if (c.control) |ctl| try testing.expect(!try fixture.sameWords(c.want, ctl));
+        };
+    }
+}
+
 test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSpark windows in one batch with each state's own commit's words" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
@@ -21131,14 +21195,10 @@ test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSp
         defer rig.deinit();
         const m = rig.fx.m;
         try testing.expect(mxfp8Lin(&m.dspark.?.main_proj) and mxfp8Lin(&m.layers[m.n_layers].wkv));
-        defer {
-            m.commit_exact = false;
-            m.commit_rows = false;
-        }
+        defer m.commit_exact = false;
         const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
-        // Arms: exact; exact with state 1's main rows planted (its rows alone move); the control, every keep on one-row
-        // words (`commit_rows`), where some keep of 2 or more rows must move.
-        for ([_]usize{ 2, 7, 16 }) |N| for (0..3) |arm| {
+        // Arms: exact; exact with state 1's main rows planted (its rows alone move).
+        for ([_]usize{ 2, 7, 16 }) |N| for (0..2) |arm| {
             var want: [region_rows]State = undefined;
             var got: [region_rows]State = undefined;
             var made: usize = 0;
@@ -21168,28 +21228,19 @@ test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSp
             }
             // Today's commits, a state at a time.
             m.commit_exact = false;
-            m.commit_rows = false;
             for (want[0..N], keeps[0..N]) |*st, keep_n| try finishVerify(m, gpa, st, keep_n);
-            m.commit_exact = arm < 2;
-            m.commit_rows = arm == 2;
+            m.commit_exact = true;
             m.group_wait = .{};
             try finishVerifyBatch(m, gpa, ptrs[0..N], keeps[0..N]);
             try testing.expectEqual(N, m.group_wait.commits_joined);
             try testing.expectEqual(@as(usize, 0), m.group_wait.commits_alone);
-            var moved: usize = 0;
-            for (want[0..N], got[0..N], keeps[0..N], 0..) |*x, *y, keep_n, k| {
+            for (want[0..N], got[0..N], 0..) |*x, *y, k| {
                 try testing.expectEqual(x.n, y.n);
                 try testing.expect(y.verify == null);
                 var same = try fixture.sameWords(x.mh, y.mh);
                 for (x.ds, y.ds) |r, q| same = same and try fixture.sameWords(r.buf, q.buf);
-                if (arm == 2) {
-                    if (keep_n == 1) try testing.expect(same);
-                    moved += @intFromBool(!same);
-                    continue;
-                }
                 try testing.expectEqual(!(arm == 1 and k == 1), same);
             }
-            if (arm == 2) try testing.expect(moved > 0);
         };
     }
 }
@@ -21204,6 +21255,7 @@ test "dsv41 commit exact ubench: 16 states' group commit a state at a time, exac
         .{ 2, 2, 3, 1, 2, 3, 2, 1, 2, 3, 2, 2, 1, 3, 2, 1 },
     };
     const Arm = enum { alone, exact, exact_kept, rows };
+    std.debug.print("\n", .{});
     for (mixes) |keeps| {
         var rows_total: usize = 0;
         for (keeps) |k| rows_total += k;
