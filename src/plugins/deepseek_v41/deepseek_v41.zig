@@ -703,6 +703,9 @@ pub const Dsv41Model = struct {
     /// `dsv41-decode-one-buffer`: decode calls lift MLX's command-buffer split while they build (`SplitLift`). The
     /// same kernels on the same inputs in the same order; each rank reads its own.
     decode_one_buffer: bool = false,
+    /// `dsv41-hc-mix-decode`: a wide decode call's HC mix launches take `hcMixDecodeGeo`'s rows and mixes a
+    /// threadgroup. The kernel's free axes: a mix's sums follow the threadgroup's lanes, which stay.
+    hc_mix_decode: bool = false,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2434,6 +2437,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.dec_engram = (opts.dec_engram orelse env.onOr(.MLX_SERVE_DSV41_DEC_ENGRAM, line)) and mlx.streamIsGpu(s);
     if (m.dec_engram) log.info("deepseek_v41: decode Engram: a batched decode call's states take one projection and one gate launch an Engram layer\n", .{});
     m.decode_one_buffer = env.on(.DSV41_DECODE_ONE_BUFFER) and mlx.streamIsGpu(s) and split_shim != null;
+    m.hc_mix_decode = env.on(.DSV41_HC_MIX_DECODE) and mlx.streamIsGpu(s);
+    if (m.hc_mix_decode) log.info("deepseek_v41: dsv41-hc-mix-decode: decode calls of 17 to 64 rows launch the HC mix with the rows and mixes a threadgroup measured fastest at their width\n", .{});
     if (m.decode_one_buffer) log.info("deepseek_v41: dsv41-decode-one-buffer: decode calls lift MLX's command-buffer split while they build\n", .{});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
     if (m.engram_early > 0) {
@@ -3400,16 +3405,50 @@ fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Pla
     return if (m.hc_t.serves(m.hc_tg, rows, dim(x, 1), dim(x, 2), mlx.mlx_array_dtype(x))) m.hc_t else .off;
 }
 
+/// The rows and mixes a threadgroup of the stock mix kernel takes.
+pub const HcMixGeo = struct { rows: usize, cols: usize };
+
+/// `Dsv41Model.hc_mix_decode`: the geometry measured fastest for a decode call of `L` rows of a 24-mix stream at 1024
+/// threads a threadgroup on an M5 Ultra (swarm/reports/h3/e8f: the kernel alone, GPU warm); null outside 17 to 64
+/// rows, another mix count or thread count. The time moves in steps with the threadgroup count against the GPU's 80
+/// cores and with the sums a thread holds, so the table is by row count, not a formula.
+pub fn hcMixDecodeGeo(L: usize, mix: usize, tg: usize) ?HcMixGeo {
+    if (mix != 24 or tg != 1024 or L < hc_mix_decode_from or L > dec_rows) return null;
+    const code = hc_mix_decode_table[L - hc_mix_decode_from];
+    return .{ .rows = code >> 4, .cols = code & 15 };
+}
+const hc_mix_decode_from = region_rows + 1;
+/// `rows << 4 | mixes` for 17 to 64 rows.
+const hc_mix_decode_table = [dec_rows - region_rows]u8{
+    0x26, 0x26, 0x26, 0x26, 0x26, 0x26, 0x26, 0x26, // 17-24
+    0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, // 25-32
+    0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, // 33-40
+    0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, // 41-48
+    0x28, 0x28, 0x28, 0x28, 0x28, 0x48, 0x48, 0x48, // 49-56
+    0x48, 0x48, 0x48, 0x48, 0x48, 0x48, 0x48, 0x48, // 57-64
+};
+
 /// `hcPreNormWide`'s mix kernel: `x`'s mix logits `[L, mix]` f32, which `hcNorm` turns into the split.
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
+    const tile = hcMixPlan(m, x, L, mix);
+    const geo: ?HcMixGeo = if (m.hc_mix_decode and tile == .off) hcMixDecodeGeo(L, mix, m.hc_tg) else null;
+    return hcMixWideGeo(sc, m, x, hc, eps, tile, geo);
+}
+
+/// `hcMixWide` at a named geometry (`geo`; null: the tile's rows and the first of `hc_mix_cols` that divides the
+/// mixes). Every geometry gives the same mixes: lane t of a threadgroup adds columns t, t + TG, ... whatever rows and
+/// mixes share the threadgroup.
+fn hcMixWideGeo(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, tile: hc_tiles.Plan, geo: ?HcMixGeo) !A {
+    const L = dim(x, 0);
+    const mix = dim(hc.fn_w, 0);
     const tg = m.hc_tg;
-    const cols = for (hc_mix_cols) |c| {
+    const cols = if (geo) |g| g.cols else for (hc_mix_cols) |c| {
         if (mix % c == 0) break c;
     } else unreachable;
-    const tile = hcMixPlan(m, x, L, mix);
-    const rows = tile.rows();
+    if (mix % cols != 0) return error.Dsv41HcMixGeometry;
+    const rows = if (geo) |g| g.rows else tile.rows();
     const threads = tile.threads(tg);
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);
@@ -16220,6 +16259,85 @@ test "dsv41 hc: a decode-width stage gives the wide path's mixes, split, norm an
                 try mlx.check(mlx.mlx_array_item_bool(&same, eq));
                 try testing.expect(same);
             }
+        }
+    }
+}
+
+test "dsv41 hc mix decode: every row count from 17 to 64 has a geometry, and each divides the mixes within the threadgroup" {
+    for (hc_mix_decode_from..dec_rows + 1) |L| {
+        const g = hcMixDecodeGeo(L, 24, 1024).?;
+        try testing.expect(g.rows >= 1 and g.rows <= 8 and g.cols >= 1 and 24 % g.cols == 0);
+        // The kernel's last step runs on `rows * cols` threads of the threadgroup.
+        try testing.expect(g.rows * g.cols <= 1024);
+    }
+    try testing.expect(hcMixDecodeGeo(16, 24, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(65, 24, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(58, 20, 1024) == null);
+    try testing.expect(hcMixDecodeGeo(58, 24, 512) == null);
+}
+
+test "dsv41 hc mix decode: the table's geometry and five others give the stock launch's mixes at 17 to 64 rows, bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    m.hc_mix_decode = false;
+    try probeHcThreads(gpa, &m);
+    if (m.hc_tg != 1024) return error.SkipZigTest;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 19));
+    const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else 0;
+    const others = [_]HcMixGeo{ .{ .rows = 2, .cols = 6 }, .{ .rows = 2, .cols = 8 }, .{ .rows = 4, .cols = 8 }, .{ .rows = 4, .cols = 3 }, .{ .rows = 1, .cols = 12 } };
+    for (hc_mix_decode_from..dec_rows + 1) |L| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var t: [3]A = undefined;
+        for ([_][]const c_int{ &.{ ci(L), 4, 5120 }, &.{ 24, 20480 }, &.{24} }, &t, 0..) |sh, *o, i| {
+            var r = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, if (i == 0) .bfloat16 else .float32, 0, if (i == 1) 0.01 else 1, key, sc.s));
+            o.* = try sc.keep(r);
+        }
+        const hc: Hc = .{ .fn_w = t[1], .scale = t[2], .base = t[2] };
+        const eps = try hcEps(&sc, &m);
+        const want = try hcMixWide(&sc, &m, t[0], &hc, eps);
+        m.hc_mix_decode = true;
+        const got = try hcMixWide(&sc, &m, t[0], &hc, eps);
+        m.hc_mix_decode = false;
+        try testing.expect(try @import("decode/fixture.zig").sameWords(want, got));
+        for (others) |g| try testing.expect(try @import("decode/fixture.zig").sameWords(want, try hcMixWideGeo(&sc, &m, t[0], &hc, eps, .off, g)));
+        // Planted control: fewer lanes a threadgroup add each mix's columns in another order. The mixes must move.
+        if (L % 8 == 1) {
+            m.hc_tg = 512;
+            const moved = try hcMixWideGeo(&sc, &m, t[0], &hc, eps, .off, null);
+            m.hc_tg = 1024;
+            try testing.expect(!(try @import("decode/fixture.zig").sameWords(want, moved)));
+        }
+        // Timing (DSV41_BENCH_DEC_ENGRAM=n): chains of 64 launches, each fed by the one before through one scalar.
+        if (reps > 0 and (L == 32 or L == 48 or L == 54 or L == 58 or L == 64)) {
+            var best: [2]f64 = @splat(std.math.inf(f64));
+            for (0..reps + 2) |rep| for (0..2) |arm| {
+                var csc = Scope.init(gpa, mlx.gpuStream());
+                defer csc.deinit();
+                m.hc_mix_decode = arm == 1;
+                var x = t[0];
+                var z: A = none;
+                for (0..64) |_| {
+                    z = try hcMixWide(&csc, &m, x, &hc, eps);
+                    const zero = try csc.astype(try csc.mul(try csc.slice(try csc.reshape(z, &.{-1}), 0, 0, 1), try csc.f(0)), .bfloat16);
+                    x = try csc.add(t[0], zero);
+                }
+                m.hc_mix_decode = false;
+                const t0 = monoUs();
+                try evalAll(&.{z});
+                const us = @as(f64, @floatFromInt(monoUs() - t0)) / 64;
+                if (rep >= 2) best[arm] = @min(best[arm], us);
+            };
+            const g = hcMixDecodeGeo(L, 24, 1024).?;
+            std.debug.print("[hc-mix-decode] rows={d}: a launch and its feeding add, 4 rows x 6 mixes a threadgroup {d:.1} us, {d} x {d} {d:.1} us ({d:.1} us)\n", .{ L, best[0], g.rows, g.cols, best[1], best[1] - best[0] });
         }
     }
 }
