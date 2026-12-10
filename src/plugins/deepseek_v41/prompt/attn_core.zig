@@ -60,9 +60,100 @@ pub const pv64_subs = [_]Sub{
 /// pv's DT-64 text from the stock one (the caller frees it): every `pv64_subs` statement replaced, the rest unchanged.
 /// A statement missing, or there more than once, refuses by name (the load: the model builds pv at load).
 pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOfMemory})![:0]u8 {
-    for (pv64_subs) |sb| if (std.mem.count(u8, stock, sb.old) != 1) return error.AttnCorePvStatement;
+    return rewrite(a, stock, &pv64_subs);
+}
+
+/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both`: which launches read a row's window keys where they lie. `plant`: a
+/// test's control, the direct read one key off.
+pub const Win = struct {
+    qk: bool = false,
+    pv: bool = false,
+    plant: bool = false,
+
+    pub fn parse(v: ?[]const u8) ?Win {
+        const t = v orelse return .{};
+        if (std.mem.eql(u8, t, "qk")) return .{ .qk = true };
+        if (std.mem.eql(u8, t, "pv")) return .{ .pv = true };
+        if (std.mem.eql(u8, t, "both")) return .{ .qk = true, .pv = true };
+        return null;
+    }
+};
+
+/// attn_qk_t's staged loop behind the direct read. A tile of 64 window keys that are all there (rows `wr` to `wr + 63`
+/// of `kw`) is the tensor op's right operand straight from `kw`: the same bf16 words in the same 64-deep steps on the
+/// same op, so the same scores. Any other tile is staged as before.
+pub const win_qk_subs = [_]Sub{.{
+    .old = "const int steps = D / DK;\nfetch(0);\nstore(0);\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nfor (int ds = 0; ds < steps; ds++) {\n",
+    .new = "const int steps = D / DK;\n" ++
+        "const int wr = wp + l - (W - 1) + kt * KT;\n" ++
+        "const bool direct = (kt + 1) * KT <= W && wr >= 0 && wr + KT <= Wk;\n" ++
+        "if (direct) {\n" ++
+        "  tensor<device T, dextents<int, 2>, tensor_inline> Kd((device T*)(kw + size_t(wr + n0) * D), dextents<int, 2>(D, KN));\n" ++
+        "  auto k0 = Kd.template slice<DK, KN>(0, 0);\n" ++
+        "  auto cD = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "  for (uint16_t i = 0; i < cD.get_capacity(); ++i) cD[i] = 0.0f;\n" ++
+        "  for (int ds = 0; ds < steps; ds++) {\n" ++
+        "    auto kd = Kd.template slice<DK, KN>(ds * DK, 0);\n" ++
+        "    if (ds + 1 < steps) {\n" ++
+        "      auto qa = Q.template slice<DK, HS>(ds * DK, h0);\n" ++
+        "      op.run(qa, kd, cD);\n" ++
+        "    } else {\n" ++
+        "      auto qa = Qt.template slice<DK, HS>(0, h0);\n" ++
+        "      op.run(qa, kd, cD);\n" ++
+        "    }\n" ++
+        "  }\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = cD[i];\n" ++
+        "} else {\n" ++
+        "  fetch(0);\n" ++
+        "  store(0);\n" ++
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "}\n" ++
+        "for (int ds = 0; !direct && ds < steps; ds++) {\n",
+}};
+
+/// attn_pv's first steps behind the direct read. When a row's whole window is there (rows `wr` to `wr + W - 1` of
+/// `kw`), its W / 32 window steps take their 32 keys' columns straight from `kw`; the picks' steps are staged from
+/// step W / 32 on, in the buffer the stock text gives that step. The same operands in the same steps on the same op
+/// and one f32 accumulator, so the same heads. Applied to the stock text, before `derivePv64`.
+pub const win_pv_subs = [_]Sub{.{
+    .old = "const int steps = NK / KS;\nfetch(0);\nstore(0);\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nfor (int ks = 0; ks < steps; ks++) {\n",
+    .new = "const int steps = NK / KS;\n" ++
+        "const int wr = wp + l - (W - 1);\n" ++
+        "const int ws = (W > 0 && W % KS == 0 && wr >= 0 && wr + W <= Wk) ? W / KS : 0;\n" ++
+        "if (ws > 0) {\n" ++
+        "  tensor<device T, dextents<int, 2>, tensor_inline> Vd((device T*)(kw + size_t(wr) * D + dt * DT + n0), dextents<int, 2>(DT / NP, W), array<int, 2>({1, D}));\n" ++
+        "  auto v0 = Vd.template slice<DT / NP, KS>(0, 0);\n" ++
+        "  auto cD = op.template get_destination_cooperative_tensor<decltype(p0), decltype(v0), float>();\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "  for (uint16_t i = 0; i < cD.get_capacity(); ++i) cD[i] = 0.0f;\n" ++
+        "  for (int ks = 0; ks < ws; ks++) {\n" ++
+        "    auto pa = P.template slice<KS, HS>(ks * KS, h0);\n" ++
+        "    auto vd = Vd.template slice<DT / NP, KS>(0, ks * KS);\n" ++
+        "    op.run(pa, vd, cD);\n" ++
+        "  }\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "  for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = cD[i];\n" ++
+        "}\n" ++
+        "if (ws < steps) {\n" ++
+        "  fetch(ws);\n" ++
+        "  store(ws & 1);\n" ++
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "}\n" ++
+        "for (int ks = ws; ks < steps; ks++) {\n",
+}};
+
+/// The planted control's statements: the direct read starts one key late.
+pub const win_qk_plant = [_]Sub{.{ .old = "(kw + size_t(wr + n0) * D)", .new = "(kw + size_t(wr + n0 + 1) * D)" }};
+pub const win_pv_plant = [_]Sub{.{ .old = "(kw + size_t(wr) * D + dt * DT + n0)", .new = "(kw + size_t(wr + 1) * D + dt * DT + n0)" }};
+
+/// `stock` with every statement of `subs` replaced (the caller frees it). A statement missing, or there more than
+/// once, refuses by name.
+pub fn rewrite(a: std.mem.Allocator, stock: []const u8, subs: []const Sub) (Error || error{OutOfMemory})![:0]u8 {
+    for (subs) |sb| if (std.mem.count(u8, stock, sb.old) != 1) return error.AttnCorePvStatement;
     var body = try a.dupe(u8, stock);
-    for (pv64_subs) |sb| {
+    for (subs) |sb| {
         const next = std.mem.replaceOwned(u8, a, body, sb.old, sb.new) catch |e| {
             a.free(body);
             return e;
@@ -141,4 +232,38 @@ test "attn_core pv64: the ring twin and the heads twin derive from the DT-64 tex
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, heads, subs[0].new));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, heads, subs[0].old));
     for (pv64_subs) |sb| try testing.expectEqual(@as(usize, 1), std.mem.count(u8, heads, sb.new));
+}
+
+test "attn_core win: the window reads rewrite the stock texts once, pv still derives at DT 64, the twins still derive" {
+    const a = testing.allocator;
+    const stock_qkt = kernelSource("plugins/deepseek_v41/kernels/attn_qk_t.metal");
+    const qk = try rewrite(a, stock_qkt, &win_qk_subs);
+    defer a.free(qk);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, qk, "for (int ds = 0; !direct && ds < steps; ds++) {\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, qk, win_qk_plant[0].old));
+    const qk_plant = try rewrite(a, qk, &win_qk_plant);
+    defer a.free(qk_plant);
+    try testing.expect(!std.mem.eql(u8, qk, qk_plant));
+    const s_io = [_]twins.Io{.{ .name = "s", .mtype = "float" }};
+    const ring = try twins.derive(a, qk, mpp_header, &s_io, &.{});
+    defer a.free(ring);
+    try testing.expect(std.mem.endsWith(u8, ring, qk));
+
+    const pv = try rewrite(a, stock_pv, &win_pv_subs);
+    defer a.free(pv);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pv, win_pv_plant[0].old));
+    const pv64 = try derivePv64(a, pv);
+    defer a.free(pv64);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, pv64, "for (int ks = ws; ks < steps; ks++) {\n"));
+    const p_io = [_]twins.Io{.{ .name = "p", .mtype = "float16_t" }};
+    const pv_ring = try twins.derive(a, pv64, mpp_header, &.{}, &p_io);
+    defer a.free(pv_ring);
+    // no statement: the text as it is; a text already rewritten is refused
+    const same = try rewrite(a, stock_pv, &.{});
+    defer a.free(same);
+    try testing.expectEqualStrings(stock_pv, same);
+    try testing.expectError(error.AttnCorePvStatement, rewrite(a, pv, &win_pv_subs));
+    try testing.expectEqual(Win{ .qk = true, .pv = true }, Win.parse("both").?);
+    try testing.expectEqual(Win{}, Win.parse(null).?);
+    try testing.expectEqual(@as(?Win, null), Win.parse("1"));
 }
