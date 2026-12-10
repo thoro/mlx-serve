@@ -32,6 +32,59 @@ pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41_dec_attn", &INS, &OUTS, SOURCE, HEADER);
 }
 
+/// The P V step's eight matrix ops (two a destination) as `SOURCE` writes them.
+const pv_ops =
+    \\    if (np == 0) {
+    \\      pv_op.run(pa, pb, o0);
+    \\      pv_op.run(pm_, pb, o0);
+    \\    } else if (np == 1) {
+    \\      pv_op.run(pa, pb, o1);
+    \\      pv_op.run(pm_, pb, o1);
+    \\    } else if (np == 2) {
+    \\      pv_op.run(pa, pb, o2);
+    \\      pv_op.run(pm_, pb, o2);
+    \\    } else {
+    \\      pv_op.run(pa, pb, o3);
+    \\      pv_op.run(pm_, pb, o3);
+    \\    }
+    \\
+;
+
+/// How a guarded text wraps those ops in a condition that always holds (`live`): a destination's two ops together,
+/// each op alone, or (the bit test's control) the two ops of a destination in the other order.
+pub const Guard = struct { name: [:0]const u8, live: []const u8, per_op: bool = false, plant: bool = false };
+pub const guards = [_]Guard{
+    .{ .name = "dsv41_dec_attn_gk", .live = "ks * 16 < tile_keys" },
+    .{ .name = "dsv41_dec_attn_gn", .live = "nc >= 0" },
+    .{ .name = "dsv41_dec_attn_gko", .live = "ks * 16 < tile_keys", .per_op = true },
+    .{ .name = "dsv41_dec_attn_gno", .live = "nc >= 0", .per_op = true },
+    .{ .name = "dsv41_dec_attn_plant", .live = "nc >= 0", .plant = true },
+};
+
+/// `SOURCE` with the P V ops inside `g`'s guard: the same statements a destination, in the same order.
+pub fn guardedSource(comptime g: Guard) [:0]const u8 {
+    comptime {
+        var text: []const u8 = "";
+        for (0..4) |np| {
+            const d = std.fmt.comptimePrint("o{d}", .{np});
+            const first = if (g.plant) "pm_" else "pa";
+            const second = if (g.plant) "pa" else "pm_";
+            text = text ++ (if (np == 0) "    if" else " else if") ++ std.fmt.comptimePrint(" (np == {d}) {{\n", .{np});
+            if (g.per_op) {
+                text = text ++ "      if (" ++ g.live ++ ") pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n      if (" ++ g.live ++ ") pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n";
+            } else {
+                text = text ++ "      if (" ++ g.live ++ ") {\n        pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n        pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n      }\n";
+            }
+            text = text ++ "    }";
+        }
+        return dsv41.patched(SOURCE, pv_ops, text ++ "\n");
+    }
+}
+
+pub fn buildGuarded(comptime g: Guard) !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel(g.name, &INS, &OUTS, comptime guardedSource(g), HEADER);
+}
+
 /// The states one `usersPartials` launch holds. Its inputs are the rows, a ring, a compressed table and a pick table
 /// a state, `meta` and `scal`: with the three outputs that is 30 of the 31 buffers a Metal function binds.
 pub const USERS = 8;
@@ -83,9 +136,16 @@ pub fn partials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv
 }
 
 fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[0] > decode.max_rows) return null;
+    return runRows(sc, kern, m, q, win, comp_rows, topk, p0, scal);
+}
+
+/// `run` at any row count (the kernel has no cap of its own; a state's launch stays under `decode.max_rows`).
+fn runRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
     const qs = mlx.getShape(q);
-    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
     const R = qs[0];
     const H = qs[1];
@@ -930,7 +990,7 @@ const NewChain = struct {
             self.sc = Scope.init(self.gpa, mlx.gpuStream());
             self.scal = self.scal0;
         }
-        const p = (try run(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal)) orelse return error.Declined;
+        const p = (try runRows(&self.sc, self.kern, self.m, self.rig.q, self.rig.win(), self.rig.comps[i % self.rig.copies], self.rig.picks[i % self.rig.steps], self.rig.p0, self.scal)) orelse return error.Declined;
         self.scal = p.l;
         return p.acc;
     }
@@ -1003,5 +1063,77 @@ test "dsv41 dec attn: ubench" {
         const us = try decode.chainUs(&new, 400);
         var name: [48]u8 = undefined;
         decode.report(try std.fmt.bufPrint(&name, "attn K={d} ctx={d}", .{ k, ctx }), R, us, @floatFromInt(R * k * HD * 2 + WINDOW * HD * 2 + R * HEADS * HD * 2), chain_us);
+    };
+}
+
+/// The three partials of one launch as bytes, caller frees.
+fn partialBytes(gpa: std.mem.Allocator, p: Partials) ![]u8 {
+    var got: std.ArrayList(u8) = .empty;
+    errdefer got.deinit(gpa);
+    for ([_]A{ p.acc, p.m, p.l }) |x| {
+        const h = try dsv41.hostF32(x);
+        defer gpa.free(h);
+        try got.appendSlice(gpa, std.mem.sliceAsBytes(h));
+    }
+    return got.toOwnedSlice(gpa);
+}
+
+test "dsv41 dec attn guard: each guarded text gives the kernel's partials byte for byte at 1 to 29 rows, the other op order does not (control); meter (DSV41_DEC_UBENCH)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var m = try todayModel();
+    defer freeTodayModel(&m);
+    const base = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(base);
+    var kerns: [guards.len]mlx.mlx_fast_metal_kernel = undefined;
+    var made: usize = 0;
+    defer for (kerns[0..made]) |k| {
+        _ = mlx.mlx_fast_metal_kernel_free(k);
+    };
+    inline for (guards) |g| {
+        kerns[made] = try buildGuarded(g);
+        made += 1;
+    }
+    // Full picks, few picks, the window alone.
+    for ([_][3]usize{ .{ 512, 4096, 9000 }, .{ 100, 350, 700 }, .{ 0, 0, 300 } }) |c| for ([_]usize{ 1, 6, 15, 29 }) |R| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const rig = try Rig.init(&sc, R, c[1], c[0], 1, 1, c[2], 900 + R);
+        defer rig.deinit();
+        const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{SCALE}, &[_]c_int{1}, 1, .float32));
+        const want = try partialBytes(gpa, (try runRows(&sc, base, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, scal)) orelse return error.Declined);
+        defer gpa.free(want);
+        for (guards, kerns) |g, k| {
+            const got = try partialBytes(gpa, (try runRows(&sc, k, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, scal)) orelse return error.Declined);
+            defer gpa.free(got);
+            const same = std.mem.eql(u8, want, got);
+            if (same == g.plant) std.debug.print("[attn-guard] {s} K={d} R={d}: {s}\n", .{ g.name, c[0], R, if (same) "the other op order gave the same bytes" else "bytes differ" });
+            try testing.expect(same != g.plant);
+        }
+    };
+    std.debug.print("[attn-guard] {d} guarded texts equal the kernel's partials at 12 shapes; the control differs at each\n", .{guards.len - 1});
+    if (!decode.ubenchOn()) return;
+    for ([_]usize{ 512, 0 }) |k| for ([_]usize{ 1, 6, 15, 29 }) |R| {
+        var keep = Scope.init(gpa, mlx.gpuStream());
+        defer keep.deinit();
+        const ctx: usize = 32768;
+        const copies = @max(2, @min(2000, (2 << 30) / (ctx * HD * 2)));
+        const rig = try Rig.init(&keep, R, ctx, k, if (k > 0) copies else 1, 400, ctx, 5);
+        defer rig.deinit();
+        const scal0 = try keep.keep(mlx.mlx_array_new_data(&[_]f32{SCALE}, &[_]c_int{1}, 1, .float32));
+        var us: [guards.len]f64 = @splat(std.math.inf(f64));
+        var base_us: f64 = std.math.inf(f64);
+        // Arms in turn, twice: the least of each.
+        for (0..2) |_| {
+            var bc: NewChain = .{ .gpa = gpa, .sc = Scope.init(gpa, mlx.gpuStream()), .kern = base, .m = &m, .rig = rig, .scal0 = scal0, .scal = scal0 };
+            defer bc.sc.deinit();
+            base_us = @min(base_us, try decode.chainUs(&bc, 400));
+            for (kerns[0 .. guards.len - 1], us[0 .. guards.len - 1]) |kk, *u| {
+                var gc: NewChain = .{ .gpa = gpa, .sc = Scope.init(gpa, mlx.gpuStream()), .kern = kk, .m = &m, .rig = rig, .scal0 = scal0, .scal = scal0 };
+                defer gc.sc.deinit();
+                u.* = @min(u.*, try decode.chainUs(&gc, 400));
+            }
+        }
+        std.debug.print("[attn-guard-meter] K={d} R={d} (64 heads): kernel {d:.1} us a step; gk {d:.1}, gn {d:.1}, gko {d:.1}, gno {d:.1}\n", .{ k, R, base_us, us[0], us[1], us[2], us[3] });
     };
 }
