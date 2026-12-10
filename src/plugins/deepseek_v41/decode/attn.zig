@@ -29,6 +29,9 @@ const TG = 128;
 /// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4, 8 or 16: 128, 64 or 32
 /// dims each). A free axis: a dim's sum over the key blocks does not change.
 pub const default_psg = 4;
+/// A meter's cut (`dsv41 solo cut ubench`), never served: the launch returns at its start (1), after Q K (2), after
+/// the softmax (3) or after P V (4), its outputs unwritten.
+pub var meter_cut: c_int = 0;
 pub fn psgOk(psg: usize) bool {
     return psg == 4 or psg == 8 or psg == 16;
 }
@@ -116,6 +119,7 @@ fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_i
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(H, 16) * 32 * psg, R, S));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * psg, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PSG", psg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CUT", meter_cut));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", S));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", K));
@@ -236,6 +240,7 @@ const DecAttn = struct {
         g.int("K", s.k);
         g.int("H", s.n);
         g.int("PSG", default_psg);
+        g.int("CUT", 0);
         return g;
     }
 
@@ -649,7 +654,7 @@ test "dsv41 attn psg: P V dealt over 8 and 16 simdgroups gives the 4-simdgroup p
     const kern = try build();
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     // The control: a key block's low piece accumulated before its high piece in the first 32 dims of every simdgroup.
-    const planted = try dsv41.buildKernel("dsv41_dec_attn_planted", &INS, &OUTS, dsv41.patched(SOURCE, "      pv_op.run(pa, pb, o0);\n      pv_op.run(pm_, pb, o0);", "      pv_op.run(pm_, pb, o0);\n      pv_op.run(pa, pb, o0);"), HEADER);
+    const planted = try dsv41.buildKernel("dsv41_dec_attn_planted", &INS, &OUTS, comptime dsv41.patched(SOURCE, "      pv_op.run(pa, pb, o0);\n      pv_op.run(pm_, pb, o0);", "      pv_op.run(pm_, pb, o0);\n      pv_op.run(pa, pb, o0);"), HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);
     var cases: usize = 0;
     for ([_]usize{ 512, 100, 0 }) |k| for (1..decode.max_rows + 1) |R| for ([_]usize{ 300, 5000 }) |ctx| {

@@ -21169,7 +21169,7 @@ test "dsv41 ffn pre one: the one launch gives the region's stream, mix, normed i
     const m = fx.m;
     const kern = m.dec.ffn_pre.?;
     // The control: the router's lane sums taken over each 8 values last to first.
-    const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, patched(FFN_PRE_SOURCE, "for (int j = 0; j < 8; ++j) {\n        const float xv", "for (int j = 7; j >= 0; --j) {\n        const float xv"), "");
+    const planted = try buildKernel("dsv41_dec_ffn_pre_planted", &FFN_PRE_INS, &FFN_PRE_OUTS, comptime patched(FFN_PRE_SOURCE, "for (int j = 0; j < 8; ++j) {\n        const float xv", "for (int j = 7; j >= 0; --j) {\n        const float xv"), "");
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);
     const tune0 = m.twin_tune;
     defer {
@@ -21309,11 +21309,21 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
         }
     }
     // `m3`: the deal as it is served (from 6 rows); `from`: the same deal from this call's rows, what a lower threshold gives.
-    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0 };
+    const Arm = struct { name: []const u8, twin: bool = false, m3: bool = false, from: bool = false, cuts: []const SoloStage, min_rows: usize = 1, max_rows: usize = dkern.max_rows, whole: bool = false, deal: ?dkern.wo_a.Deal = null, psg: c_int = dkern.attn.default_psg, ge: u8 = 0, attn_cut: c_int = 0 };
     // The exact one-row levers: wo_a's threadgroup deals (its vector arm, 1 to 3 rows) and the attention's simdgroups.
     const lever_arms = comptime blk: {
         const deals = [_]dkern.wo_a.Deal{ .{ .nsg = 8, .np = 2 }, .{ .nsg = 8, .np = 4 }, .{ .nsg = 8, .np = 8 }, .{ .nsg = 8, .np = 16 }, .{ .nsg = 16, .np = 1 }, .{ .nsg = 16, .np = 2 }, .{ .nsg = 16, .np = 4 }, .{ .nsg = 16, .np = 8 }, .{ .nsg = 4, .np = 4 }, .{ .nsg = 4, .np = 8 }, .{ .nsg = 4, .np = 16 }, .{ .nsg = 32, .np = 1 }, .{ .nsg = 32, .np = 2 }, .{ .nsg = 32, .np = 4 } };
-        var out: [deals.len + 4 + 5]Arm = undefined;
+        // Where a launch's time goes: the kernel returning early at each of its seams (`Deal.cut`, `attn.meter_cut`).
+        const n_cut = 4 + 4 + 3 + 3;
+        var out: [deals.len + 4 + 5 + n_cut]Arm = undefined;
+        for (0..4) |i| {
+            out[deals.len + 9 + i] = .{ .name = std.fmt.comptimePrint("attn cut {d}", .{i + 1}), .attn_cut = i + 1, .cuts = &.{ .picks, .attn } };
+            out[deals.len + 13 + i] = .{ .name = std.fmt.comptimePrint("attn psg 16 cut {d}", .{i + 1}), .psg = 16, .attn_cut = i + 1, .cuts = &.{ .picks, .attn } };
+        }
+        for (0..3) |i| {
+            out[deals.len + 17 + i] = .{ .name = std.fmt.comptimePrint("wo_a 8x1 cut {d}", .{i + 1}), .deal = .{ .cut = i + 1 }, .cuts = &.{ .attn, .wo_a }, .max_rows = 3 };
+            out[deals.len + 20 + i] = .{ .name = std.fmt.comptimePrint("wo_a 8x4 cut {d}", .{i + 1}), .deal = .{ .nsg = 8, .np = 4, .cut = i + 1 }, .cuts = &.{ .attn, .wo_a }, .max_rows = 3 };
+        }
         for ([_]u8{ 4, 8, 16, 32 }, 0..) |ge, i| out[deals.len + 4 + i] = .{ .name = std.fmt.comptimePrint("ffn_pre one ge={d}", .{ge}), .ge = ge, .cuts = &.{ .sum_attn, .ffn_pre, .moe } };
         out[deals.len + 8] = .{ .name = "all three (8x8, psg 16, ge 8)", .ge = 8, .psg = 16, .deal = .{ .nsg = 8, .np = 8 }, .cuts = &.{ .picks, .attn, .wo_a, .wo_b, .sum_attn, .ffn_pre, .moe, .expand } };
         out[0] = .{ .name = "default", .cuts = &.{ .picks, .attn, .wo_a }, .min_rows = 2, .max_rows = dkern.max_rows - 1 };
@@ -21344,6 +21354,8 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
             m.twin_tune = if (arm.m3) m3 else tune0;
             m.wo_a_deal = arm.deal;
             m.attn_psg = arm.psg;
+            dkern.attn.meter_cut = arm.attn_cut;
+            defer dkern.attn.meter_cut = 0;
             if (arm.from) {
                 m.twin_tune.from = @intCast(rows);
                 m.twin_tune.gate_from = @intCast(rows);

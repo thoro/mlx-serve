@@ -14,6 +14,7 @@ const uint row0 = uint(g) * OL + uint(tile * NT) + sg * NR;
 
 threadgroup float4 xs[NAX ? R * PITCH / 8 : R * D4];
 threadgroup float coef[R * (S + 1)];
+if (CUT == 1) return;
 
 if constexpr (NAX) {
   const short qid = short(lane >> 2);
@@ -104,6 +105,7 @@ if constexpr (NAX) {
   // Past three rows the heads go through registers two rows at a time and the weights decode again per pass: four rows
   // at once leave a pipeline M1/M2 cap below this threadgroup.
   constexpr int MB = R <= 3 ? R : 2;
+  if (CUT == 2) return;
   // NP weight passes of NSG * NR outputs each: the head is merged once for all of them.
   #pragma clang loop unroll(disable)
   for (int ps = 0; ps < NP; ++ps) {
@@ -133,6 +135,7 @@ if constexpr (NAX) {
   }
 }
 
+if (CUT == 3) return;
 // Partials cross threadgroups through L2: plain loads can hit another core's stale L1.
 metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
 threadgroup_barrier(metal::mem_flags::mem_device);

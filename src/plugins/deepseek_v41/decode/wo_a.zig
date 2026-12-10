@@ -61,6 +61,9 @@ const nax_rows = 4;
 pub const Deal = struct {
     nsg: u8 = NSG,
     np: u8 = 1,
+    /// A meter's cut (`dsv41 solo cut ubench`), never served: the launch returns at its start (1), after the merge (2)
+    /// or after the partials (3), its outputs unwritten.
+    cut: u8 = 0,
 
     /// `<simdgroups>x<passes>`; null where the text is not that.
     pub fn parse(t: []const u8) ?Deal {
@@ -81,7 +84,7 @@ pub const Plan = struct {
     tg: [3]c_int,
     out: [2]c_int,
     parts: [3]c_int,
-    ints: [12]Int,
+    ints: [13]Int,
 
     pub const Int = struct { name: [*:0]const u8, v: c_int };
 };
@@ -112,6 +115,7 @@ pub fn planDeal(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_
             .{ .name = "NSG", .v = nsg },     .{ .name = "NR", .v = nr },
             .{ .name = "NAX", .v = @intFromBool(nax) },
             .{ .name = "NP", .v = np },
+            .{ .name = "CUT", .v = deal.cut },
         },
     };
 }
@@ -658,7 +662,7 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
     const kern = try build();
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     // The control: the same text with a tile's heads added last to first.
-    const planted = try dsv41.buildKernel("dsv41_dec_wo_a_planted", &INS, &OUTS, dsv41.patched(SOURCE, "parts + k * R * OW + o", "parts + (HPG - 1 - k) * R * OW + o"), HEADER);
+    const planted = try dsv41.buildKernel("dsv41_dec_wo_a_planted", &INS, &OUTS, comptime dsv41.patched(SOURCE, "parts + k * R * OW + o", "parts + (HPG - 1 - k) * R * OW + o"), HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
