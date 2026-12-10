@@ -45,6 +45,21 @@ pub const Kernels = struct {
     }
 };
 
+/// Which of a run's two products run once over its states (`heads`).
+pub const Join = packed struct {
+    qk: bool = false,
+    pv: bool = false,
+
+    /// `dsv41-draft-attn-join`'s value: "qk", "pv", or both for the bare token or "all".
+    pub fn parse(v: ?[]const u8) Join {
+        const t = v orelse return .{};
+        if (std.mem.eql(u8, t, "qk")) return .{ .qk = true };
+        if (std.mem.eql(u8, t, "pv")) return .{ .pv = true };
+        if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "off")) return .{};
+        return .{ .qk = true, .pv = true };
+    }
+};
+
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
@@ -133,13 +148,27 @@ pub fn heads(sc: *Scope, m: *dsv41.Dsv41Model, k: *const Kernels, ly: *const dsv
     const keys = try sc.astype(try copyRows(sc, k.rows, &srcs, map, hd), .float32);
     const qf = try sc.astype(q, .float32);
     var part: [MAX_STATES]A = undefined;
-    for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(qf, 0, g * B, (g + 1) * B), try sc.t2(try sc.slice(keys, 0, g * Wk, (g + 1) * Wk)));
-    const logits = try sc.mul(try join(sc, k.rows, part[0..G], B), try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
+    const H: usize = @intCast(mlx.getShape(qf)[1]);
+    const jn = m.stage_join;
+    // A state's keys as one batch entry: a batched product reads each state's own rows.
+    const keys3 = if (jn.qk or jn.pv) try sc.reshape(keys, &.{ ci(G), ci(Wk), ci(hd) }) else keys;
+    const raw = if (jn.qk)
+        try sc.reshape(try sc.matmul(try sc.reshape(qf, &.{ ci(G), ci(B * H), ci(hd) }), try sc.transpose(keys3, &.{ 0, 2, 1 })), &.{ ci(R), ci(H), ci(Wk) })
+    else blk: {
+        for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(qf, 0, g * B, (g + 1) * B), try sc.t2(try sc.slice(keys, 0, g * Wk, (g + 1) * Wk)));
+        break :blk try join(sc, k.rows, part[0..G], B);
+    };
+    const logits = try sc.mul(raw, try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
     const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
     const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
     const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
-    for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(p, 0, g * B, (g + 1) * B), try sc.slice(keys, 0, g * Wk, (g + 1) * Wk));
-    const o = try sc.astype(try sc.div(try join(sc, k.rows, part[0..G], B), denom), m.act);
+    const pvs = if (jn.pv)
+        try sc.reshape(try sc.matmul(try sc.reshape(p, &.{ ci(G), ci(B * H), ci(Wk) }), keys3), &.{ ci(R), ci(H), ci(hd) })
+    else blk: {
+        for (part[0..G], 0..) |*x, g| x.* = try sc.matmul(try sc.slice(p, 0, g * B, (g + 1) * B), try sc.slice(keys, 0, g * Wk, (g + 1) * Wk));
+        break :blk try join(sc, k.rows, part[0..G], B);
+    };
+    const o = try sc.astype(try sc.div(pvs, denom), m.act);
     return try dsv41.ropeRows(sc, m, &k.batch, o, m.rope_plain.inv, pos);
 }
 

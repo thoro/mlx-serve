@@ -708,6 +708,9 @@ pub const Dsv41Model = struct {
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
+    /// `dsv41-draft-attn-join`: the run's states take one batched product each for the logits (`qk`) and the values
+    /// (`pv`) instead of one a state. Each rank reads its own.
+    stage_join: dkern.stage_attn.Join = .{},
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -2694,6 +2697,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         };
         m.n_mtp = n_stages;
         if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
+        m.stage_join = dkern.stage_attn.Join.parse(env.span(.DSV41_DRAFT_ATTN_JOIN));
+        if (m.stage_join.qk or m.stage_join.pv) log.info("deepseek_v41: dsv41-draft-attn-join: a batched draft's stage attention takes one product over its states for{s}{s}\n", .{ if (m.stage_join.qk) " the logits" else "", if (m.stage_join.pv) " the values" else "" });
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;

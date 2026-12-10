@@ -879,9 +879,12 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     }
     const block = m.ds_block;
     defer m.ds_block = block;
-    const Case = struct { n: usize, b: usize };
-    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 1, .b = 5 } }) |c| {
+    const Case = struct { n: usize, b: usize, join: decode.stage_attn.Join = .{} };
+    const both: decode.stage_attn.Join = .{ .qk = true, .pv = true };
+    defer m.stage_join = .{};
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 16, .b = 3, .join = .{ .qk = true } }, .{ .n = 16, .b = 3, .join = .{ .pv = true } }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 8, .b = 3, .join = both }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 16, .b = 5, .join = both }, .{ .n = 1, .b = 5 } }) |c| {
         m.ds_block = c.b;
+        m.stage_join = c.join;
         m.ds_group_block = 0;
         const states = ptrs[0..c.n];
         var out: [N]dsv41.DsparkDraft = undefined;
@@ -902,7 +905,7 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
             freeDrafts(gpa, out[0..c.n]);
         }
         const p = &m.draft_prof.?;
-        std.debug.print("[draft-stages] states={d} block={d} rows={d} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.n, c.b, c.n * c.b, median(&t) / 1e3, hs.build, hs.submit, hs.wait });
+        std.debug.print("[draft-stages] states={d} block={d} rows={d} join={s}{s} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.n, c.b, c.n * c.b, if (c.join.qk) "qk" else "-", if (c.join.pv) "pv" else "-", median(&t) / 1e3, hs.build, hs.submit, hs.wait });
         var total: f64 = 0;
         for (std.enums.values(dsv41.DecodeProf.Stage)) |stage| {
             const us = p.us.get(stage);
@@ -985,6 +988,49 @@ test "dsv41 draft words: a stage's linears at a draft's row counts against the r
             }
             std.debug.print("\n", .{});
         }
+    }
+}
+
+test "dsv41 draft attn join: which of the stage attention's batched products give each state its own call's words, whole and on a pair rank, blocks of 3 and 5" {
+    // A measurement: one line an arm, the states whose heads differ from the per-state products'. It fails on nothing.
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    const spreads = [_][N]usize{
+        .{ 1024, 1061, 1098, 1135, 1172, 1209, 1246, 1283, 1320, 1357, 1394, 1431, 1468, 1505, 1542, 1579 },
+        .{ 60, 60, 60, 60, 100, 100, 100, 100, 7, 7, 7, 7, 127, 127, 127, 127 },
+    };
+    for ([_]fixture.DraftOpts{ .{ .experts = 16, .vocab = 4096 }, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } } }) |o| {
+        const fx = try fixture.Fixture.initDraft(gpa, o);
+        defer fx.deinit();
+        const m = fx.m;
+        const block = m.ds_block;
+        defer m.ds_block = block;
+        defer m.stage_join = .{};
+        for ([_]usize{ 3, 5, 1, 2, 4 }) |B| for (spreads, 0..) |at, case| for ([_]usize{ 16, 9, 2 }) |n| {
+            m.ds_block = B;
+            var buf: [N - 1]dsv41.State = undefined;
+            var ptrs: [N]*dsv41.State = undefined;
+            const made = try statesAt(fx, &buf, &ptrs, &at);
+            defer for (buf[0..made]) |*st| st.deinit();
+            // The mixed case in runs of four equal windows: the first run of `n` states.
+            const run = if (case == 0) n else @min(n, 4);
+            var sc = dsv41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const rows = try stageRows(fx, &sc, 0, run);
+            m.stage_join = .{};
+            const want = try stageHeadsHost(fx, &sc, 0, ptrs[0..run], rows, true);
+            defer gpa.free(want);
+            for ([_]decode.stage_attn.Join{ .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true } }) |jn| {
+                m.stage_join = jn;
+                const got = try stageHeadsHost(fx, &sc, 0, ptrs[0..run], rows, true);
+                defer gpa.free(got);
+                var differ: usize = 0;
+                for (0..run) |k| differ += @intFromBool(!sameState(want, got, run, k));
+                const d = wordsApart(want, got);
+                std.debug.print("[draft-attn-join] tp={s} B={d} window={d} states={d} join={s}{s}: states that differ {d}, words {d} of {d} (gap {e:.2})\n", .{ if (o.tp != null) "pair" else "whole", B, @min(at[0], m.cfg.sliding_window), run, if (jn.qk) "qk" else "", if (jn.pv) "pv" else "", differ, d[0], want.len, d[1] });
+            }
+        };
     }
 }
 
