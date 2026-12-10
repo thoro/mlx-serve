@@ -2197,12 +2197,20 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         var n: usize = 0;
         var union_sum: f64 = 0;
         var seen: [384]bool = undefined;
+        var by_slots: [8]f64 = @splat(0);
         for (sets.items) |x| {
             if (x.rows != rows or n == bench_steps) continue;
             if (std.mem.max(u32, x.ids) >= 384) return error.TestUnexpectedResult;
             @memset(&seen, false);
             for (x.ids) |e| seen[e] = true;
             union_sum += @floatFromInt(std.mem.count(bool, &seen, &.{true}));
+            // The set's passes by slots (runs of `twin_tune.rg` an expert).
+            var held: [384]u32 = @splat(0);
+            for (x.ids) |e| held[e] += 1;
+            for (held) |c| {
+                by_slots[twin_tune.rg - 1] += c / twin_tune.rg;
+                if (c % twin_tune.rg != 0) by_slots[c % twin_tune.rg - 1] += 1;
+            }
             const ws = try gpa.alloc(f32, x.ids.len);
             defer gpa.free(ws);
             for (ws) |*w| w.* = 0.05 + 0.3 * prng.random().float(f32);
@@ -2211,6 +2219,8 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
             n += 1;
         }
         const experts = union_sum / @as(f64, @floatFromInt(n));
+        for (&by_slots) |*c| c.* /= @floatFromInt(n);
+        std.debug.print("[route-bench-passes] rows={d} sets={d} experts={d:.1} routed passes a set by slots: 1: {d:.1}, 2: {d:.1}, 3: {d:.1}, 4: {d:.1}\n", .{ rows, n, experts, by_slots[0], by_slots[1], by_slots[2], by_slots[3] });
         const floor_us = (experts * per[0] + per[1]) / decode.stream_bytes_per_us;
         const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
         const zero = try sc.keep(mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32));
