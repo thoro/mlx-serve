@@ -10,34 +10,6 @@ const fp4 = @import("../../quant/fp4.zig");
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal");
 
-/// The gathers' matrix-unit calls: `deep` takes two 16-deep steps of K a call (`MSV_NAX_K32`), the same steps in the
-/// same order, so the same words; `swapped` is a test's planted control, the second step first, and `deep_alt` a
-/// test's other operand order for the weight fragments.
-pub const Calls = enum { k16, deep, swapped, deep_alt };
-/// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.
-pub var calls: ?Calls = null;
-
-fn callsNow() Calls {
-    return calls orelse if (env.on(.MOE_NAX_K32)) .deep else .k16;
-}
-
-fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
-    return switch (callsNow()) {
-        .k16 => NAX_HEADER ++ tail,
-        .deep => "#define MSV_NAX_K32 1\n" ++ NAX_HEADER ++ tail,
-        .swapped => "#define MSV_NAX_K32 2\n" ++ NAX_HEADER ++ tail,
-        .deep_alt => "#define MSV_NAX_K32 3\n" ++ NAX_HEADER ++ tail,
-    };
-}
-
-/// Frees the gather kernels: the next call builds them for `calls`.
-pub fn dropKernels() void {
-    for ([_]*?mlx.mlx_fast_metal_kernel{ &mm_kernel, &mapped_kernel, &paired_kernel }) |slot| {
-        if (slot.*) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        slot.* = null;
-    }
-}
-
 pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
@@ -123,7 +95,7 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     const value = if (scan)
         mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax_scan.metal"), NAX_HEADER, true, false)
     else
-        mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), headerFor(""), true, false);
+        mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), NAX_HEADER, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
     if (scan) scan_kernel = value else mm_kernel = value;
     return value;
@@ -138,7 +110,7 @@ fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(ins_vec);
     const outs_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(outs_vec);
-    const header = headerFor(kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal"));
+    const header = NAX_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal");
     const value = mlx.mlx_fast_metal_kernel_new(if (paired) "msv_gqmm_affine_pair" else "msv_gqmm_affine_map", ins_vec, outs_vec, kernelSource("kernels/moe/gather_qmm_nax_mapped.metal"), header, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = value;

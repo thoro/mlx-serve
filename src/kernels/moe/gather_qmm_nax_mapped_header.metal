@@ -70,11 +70,6 @@ METAL_FUNC void sub_step_map(
         }
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
-#ifdef MSV_NAX_K32
-          BaseNAXFrag::mma2(
-              Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1),
-              Btile.frag_at(nn, 0), Btile.frag_at(nn + 1, 0), Btile.frag_at(nn, 1), Btile.frag_at(nn + 1, 1));
-#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < kTK; kk++) {
             BaseNAXFrag::mma(
@@ -86,7 +81,6 @@ METAL_FUNC void sub_step_map(
                 Btile.frag_at(nn + 1, kk),
                 metal::bool_constant<true>{});
           }
-#endif
         }
       }
     }
@@ -384,14 +378,6 @@ METAL_FUNC void gather_mapped_db(
               Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
             }
           }
-#ifdef MSV_NAX_K32
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kTN; j += 2) {
-            BaseNAXFrag::mma2(
-                D.frag_at(i, j), D.frag_at(i, j + 1), Atile.frag_at(0, 0), Atile.frag_at(0, 1),
-                Btile.frag_at(j, 0), Btile.frag_at(j + 1, 0), Btile.frag_at(j, 1), Btile.frag_at(j + 1, 1));
-          }
-#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < 2; kk++) {
             STEEL_PRAGMA_UNROLL
@@ -406,7 +392,6 @@ METAL_FUNC void gather_mapped_db(
                   metal::bool_constant<true>{});
             }
           }
-#endif
         }
       }
     }

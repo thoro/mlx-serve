@@ -15100,22 +15100,6 @@ fn ubLabel(arm: UbArm, buf: []u8) ![]const u8 {
 }
 
 test "dsv41 prompt experts ubench: one layer's experts on a tensor rank over a 32768-row chunk's half, part by part, with swept tile plans and MLX one-expert references (DSV41_DEC_UBENCH)" {
-    try promptExpertsUbench();
-}
-
-test "dsv41 prompt experts ubench, 32-deep matrix-unit calls: the same parts under moe-nax-k32 (DSV41_DEC_UBENCH)" {
-    if (!dkern.ubenchOn()) return error.SkipZigTest;
-    gather_nax.calls = try k32Arm();
-    gather_nax.dropKernels();
-    defer {
-        gather_nax.calls = null;
-        gather_nax.dropKernels();
-    }
-    std.debug.print("[moe-ubench] the lines below: the gathers' matrix-unit calls 32 deep (moe-nax-k32)\n", .{});
-    try promptExpertsUbench();
-}
-
-fn promptExpertsUbench() !void {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fixture = @import("decode/fixture.zig");
@@ -15288,35 +15272,6 @@ fn promptExpertsUbench() !void {
 }
 
 test "dsv41 prompt experts: every swept tile plan gives the served plans' words at a rank's widths, with experts of 0, 1, a partial tile's and a hot run's rows" {
-    try promptExpertsPlanWords(null);
-}
-
-test "dsv41 prompt experts k32: 32-deep matrix-unit calls give the 16-deep calls' gate/up and down words at every swept plan; with the K steps swapped they do not" {
-    _ = try k32Arm();
-    try promptExpertsPlanWords(.swapped);
-}
-
-var k32_arm: ?gather_nax.Calls = null;
-
-/// The 32-deep build whose words are the 16-deep build's: the header's operand order, or the other one.
-fn k32Arm() !gather_nax.Calls {
-    if (k32_arm) |arm| return arm;
-    for ([_]gather_nax.Calls{ .deep, .deep_alt }) |arm| {
-        promptExpertsPlanWords(arm) catch |err| {
-            if (err == error.SkipZigTest) return err;
-            std.debug.print("[moe-k32] {s}: {s}\n", .{ @tagName(arm), @errorName(err) });
-            continue;
-        };
-        std.debug.print("[moe-k32] the 32-deep call's words are the 16-deep calls' with operand order {s}\n", .{@tagName(arm)});
-        k32_arm = arm;
-        return arm;
-    }
-    return error.NoK32OperandOrder;
-}
-
-/// `arm`: the swept plans (and the served call again) run on that build of the gather kernels, against the words the
-/// 16-deep build served; `.swapped` must move some.
-fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fixture = @import("decode/fixture.zig");
@@ -15358,33 +15313,14 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
     const n = ci(L * k);
     try testing.expectEqualDeep(ub_gu_plans[0], gather_nax.plan(n, 16, ci(d), ci(dim(gu.w, 1) / 2), true));
     try testing.expectEqualDeep(ub_dn_plans[0], gather_nax.plan(n, 16, ci(dim(gu.w, 1) / 2), ci(d), false));
-    defer if (arm != null) {
-        gather_nax.calls = null;
-        gather_nax.dropKernels();
-    };
-    if (arm) |calls| {
-        // The 16-deep build's words are made before its kernels go.
-        try evalAll(&.{ act, dn });
-        gather_nax.calls = calls;
-        gather_nax.dropKernels();
-        const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
-        const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
-        if (calls != .swapped) {
-            try expectBf16Words(act, act2);
-            try expectBf16Words(dn, dn2);
-        }
-    }
-    var moved: [2]usize = .{ 0, 0 };
     for (ub_gu_plans) |pl| {
-        const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else try expectBf16Words(act, got);
+        const got = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined;
+        try expectBf16Words(act, try sc.keep(got));
     }
     for (ub_dn_plans) |pl| {
-        const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else try expectBf16Words(dn, got);
+        const got = (try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined;
+        try expectBf16Words(dn, try sc.keep(got));
     }
-    // Planted: a 32-deep call that takes the second step of K first rounds elsewhere, at every plan.
-    if (arm == .swapped) try testing.expectEqual([2]usize{ ub_gu_plans.len, ub_dn_plans.len }, moved);
     // Planted: the one-pair expert's routing weight doubled must move its words, so the check above can fail.
     const w2 = try sc.concat(&.{ try sc.mul(try sc.slice(r.w_sorted, 0, 0, 1), try sc.f(2)), try sc.slice(r.w_sorted, 0, 1, L * k) }, 0);
     const planted = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, w2, lim, .f32, gu.qp.bits, gu.qp.group_size, true, ub_gu_plans[1], sc.s)) orelse return error.PlanDeclined;
