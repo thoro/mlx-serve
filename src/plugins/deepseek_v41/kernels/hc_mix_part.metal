@@ -58,24 +58,36 @@ for (int j = 0; j < MS; ++j) {
   #pragma clang loop unroll(full)
   for (int i = 0; i < NI; ++i) fr[j][i] = fn[size_t(m0 + j) * N + t + TG * i];
 }
-for (int rr = 0; rr < RT; ++rr) {
+// RU rows a step, their loads issued together; each row's chains are its own.
+for (int rr = 0; rr < RT; rr += RU) {
   const int l = r0 + rr;
   if (l >= L) break;
-  float d[MS], ss = 0.0f;
+  float d[RU][MS], ss[RU];
   #pragma clang loop unroll(full)
-  for (int j = 0; j < MS; ++j) d[j] = 0.0f;
+  for (int u = 0; u < RU; ++u) {
+    ss[u] = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < MS; ++j) d[u][j] = 0.0f;
+  }
   #pragma clang loop unroll(full)
   for (int i = 0; i < NI; ++i) {
-    const float v = float(x[size_t(l) * N + t + TG * i]);
     #pragma clang loop unroll(full)
-    for (int j = 0; j < MS; ++j) d[j] += v * fr[j][i];
-    ss += v * v;
+    for (int u = 0; u < RU; ++u) {
+      const float v = l + u < L ? float(x[size_t(l + u) * N + t + TG * i]) : 0.0f;
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < MS; ++j) d[u][j] += v * fr[j][i];
+      ss[u] += v * v;
+    }
   }
   #pragma clang loop unroll(full)
-  for (int j = 0; j < MS; ++j) {
-    const float v = metal::simd_sum(d[j]);
-    if (lane == 0) part[(size_t(l) * MIX + m0 + j) * G + g] = v;
+  for (int u = 0; u < RU; ++u) {
+    if (l + u >= L) break;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < MS; ++j) {
+      const float v = metal::simd_sum(d[u][j]);
+      if (lane == 0) part[(size_t(l + u) * MIX + m0 + j) * G + g] = v;
+    }
+    const float s = metal::simd_sum(ss[u]);
+    if (sg == 0 && lane == 0) pss[size_t(l + u) * G + g] = s;
   }
-  const float s = metal::simd_sum(ss);
-  if (sg == 0 && lane == 0) pss[size_t(l) * G + g] = s;
 }

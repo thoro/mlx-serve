@@ -3692,7 +3692,7 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo
     const tg = m.hc_tg;
     const g = tg / 32;
     const threads = hc_mix_g.threads(mix, geo.ms);
-    if (mix % geo.ms != 0 or n != tg * hc_mix_g.ni or (norm != null and !hc_mix_g.normFits(tg, mix, geo.ms))) return error.Dsv41HcMixGeometry;
+    if (mix % geo.ms != 0 or n != tg * hc_mix_g.ni or geo.ru == 0 or geo.rt % geo.ru != 0 or (norm != null and !hc_mix_g.normFits(tg, mix, geo.ms))) return error.Dsv41HcMixGeometry;
     const D = dim(x, 2);
     const dt = mlx.mlx_array_dtype(x);
     var pv = mlx.mlx_vector_array_new();
@@ -3714,6 +3714,7 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NI", ci(hc_mix_g.ni)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MS", ci(geo.ms)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RT", ci(geo.rt)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RU", ci(geo.ru)));
         if (norm) |nm| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WG", ci(threads)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
@@ -18058,8 +18059,8 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
         const in = try HcWideIn.init(&sc, &m, rows, 40 + 10 * k);
         const want = try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .off, null);
         try @import("../../mlx/ops.zig").expectBitEqual(try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .r8, null), want);
-        for ([_]usize{ 2, 3, 4 }) |ms| for ([_]usize{ 32, 64 }) |rt| {
-            try @import("../../mlx/ops.zig").expectBitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt }, false), want);
+        for ([_]usize{ 2, 3, 4 }) |ms| for ([_]usize{ 32, 64 }) |rt| for ([_]usize{ 1, 2, 4 }) |ru| {
+            try @import("../../mlx/ops.zig").expectBitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .ru = ru }, false), want);
         };
         try testing.expect(!try f32BitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{}, true), want, sc.s));
         // The attention side: the mixes with the collapse normed by `w` (and `w2`), against the fused stock launch.
@@ -18125,6 +18126,7 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         .{ .g = .{ .ms = 2, .rt = 32 } }, .{ .g = .{ .ms = 2, .rt = 64 } },
         .{ .g = .{ .ms = 3, .rt = 32 } }, .{ .g = .{ .ms = 3, .rt = 64 } }, .{ .g = .{ .ms = 3, .rt = 128 } },
         .{ .g = .{ .ms = 4, .rt = 64 } }, .{ .g = .{ .ms = 4, .rt = 128 } },
+        .{ .g = .{ .ms = 3, .rt = 64, .ru = 2 } }, .{ .g = .{ .ms = 3, .rt = 64, .ru = 4 } }, .{ .g = .{ .ms = 2, .rt = 64, .ru = 2 } },
         .mix_norm, .{ .g_norm = .{ .ms = 3, .rt = 32 } }, .{ .g_norm = .{ .ms = 3, .rt = 64 } }, .{ .g_norm = .{ .ms = 6, .rt = 64 } },
         .expand_norm, .split, .expand,
     };
@@ -18166,8 +18168,8 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
         const name = switch (arm) {
             .tiled => |g| try std.fmt.allocPrint(gpa, "mix tiled r{d} m{d}{s}", .{ g.rows, g.cols, @as([]const u8, if (g.rows == 8 and g.cols == 6) " (served)" else "") }),
-            .g => |g| try std.fmt.allocPrint(gpa, "mix g ms{d} rt{d}", .{ g.ms, g.rt }),
-            .g_norm => |g| try std.fmt.allocPrint(gpa, "mix_norm g ms{d} rt{d}", .{ g.ms, g.rt }),
+            .g => |g| try std.fmt.allocPrint(gpa, "mix g ms{d} rt{d} ru{d}", .{ g.ms, g.rt, g.ru }),
+            .g_norm => |g| try std.fmt.allocPrint(gpa, "mix_norm g ms{d} rt{d} ru{d}", .{ g.ms, g.rt, g.ru }),
             else => try std.fmt.allocPrint(gpa, "{s}", .{@tagName(arm)}),
         };
         defer gpa.free(name);
