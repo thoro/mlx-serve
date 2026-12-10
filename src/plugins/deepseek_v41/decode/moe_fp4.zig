@@ -87,8 +87,8 @@ pub const Tune = struct {
     /// (spread routes), else 1.
     dmix: u8 = 0,
     dth: u16 = 0,
-    /// A routed down pass loads its codes 4 bank rows x 128 B at a time and moves a step's codes to the lane whose
-    /// chain they are (2 columns a lane, 8 lanes a column only), so a load reads whole lines.
+    /// In entry order (`dmix` 2, or 3 where it picks 2) a routed down pass loads its codes 4 bank rows x 128 B at a
+    /// time and moves a step's codes to the lane whose chain they are (2 columns a lane, 8 lanes a column only).
     dld: bool = false,
     /// How a routed gate/up pass closes its outputs (SwiGLU, weight, bf16): 0 all on lane 0 after a simd_sum each;
     /// 1 a lane each after the simd_sums; 2 a lane each after one transposed butterfly in simd_sum's own order.
@@ -161,7 +161,7 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "m7", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4, .close = 1 } },
     // `m7` with the routed down passes loading whole lines (`m8`), and that part alone.
     .{ .name = "m8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4, .close = 1, .dld = true } },
-    .{ .name = "ps-d3m-g8192-ld", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .dld = true } },
+    .{ .name = "ps-d3-g8192-a-ld", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4, .dld = true } },
     .{ .name = "m7c", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .close = 1 } },
     .{ .name = "ps-d3m-g8192-c1", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 1, .close = 1 } },
     .{ .name = "ps-d3-g8192-a", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .drg = 3, .span = 4, .dmix = 3, .dth = DTH4 } },

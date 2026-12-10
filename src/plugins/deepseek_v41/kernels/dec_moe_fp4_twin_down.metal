@@ -12,8 +12,8 @@ constexpr uint CB = uint(N) / uint(NC * DC);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 // MIX 1 takes the items column block by column block, every entry in turn (0: entry by entry): the same items.
 // MIX 2 takes them in runs of V + SG: a column block's SG shared passes, then the next V routed items entry by entry.
-// MIX 3 takes 2 where the plan has more than TH entries a thousand slots (spread routes), else 1. LD: a routed pass
-// loads its codes 4 bank rows x 128 B at a time (`dec_twin_down_routed_l`).
+// MIX 3 takes 2 where the plan has more than TH entries a thousand slots (spread routes), else 1. LD: in entry order
+// (2) a routed pass loads its codes 4 bank rows x 128 B at a time (`dec_twin_down_routed_l`).
 const uint MX = MIX == 3 ? (V * 1000u > S * uint(TH) ? 2u : 1u) : uint(MIX);
 const uint EN = V + SG;
 for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < EN * CB; item += sgs) {
@@ -47,6 +47,6 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
       const uint sl = plan[2 + S + s + min(i, m - 1)];
       xr[i] = sl / TOPK * (TOPK + 1) + sl % TOPK;
     }
-    dec_twin_down_m<RG, DC, K, N, NC, T>(false, w, scales, row0, d0, x, xr, parts, lane, m, LD != 0);
+    dec_twin_down_m<RG, DC, K, N, NC, T>(false, w, scales, row0, d0, x, xr, parts, lane, m, LD != 0 && MX == 2);
   }
 }
