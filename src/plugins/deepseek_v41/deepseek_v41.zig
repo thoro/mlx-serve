@@ -21264,6 +21264,93 @@ test "dsv41 commit exact ubench: 16 states' group commit a state at a time, exac
     }
 }
 
+/// A stage MoE piece the draft MoE ubench cuts at, each including the ones before it (but `route` and `moe`).
+const MoeCut = enum { route, sort, gate_up, down, shared, moe };
+
+/// The stage MoE of `x` through `cut` on fixed routes, `x` fed by the cut's outputs (`soloFeed`).
+fn moeCutRun(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, zero_sh: A, cut: MoeCut, izero: A) !A {
+    const e = &ly.experts;
+    switch (cut) {
+        .route => {
+            const r = try route(sc, m, ly, x, none);
+            return soloFeed(sc, x, &.{ r.idx, r.wts }, izero);
+        },
+        .moe => return soloFeed(sc, x, &.{try moePartial(sc, m, ly, x, idx, wts)}, izero),
+        else => {},
+    }
+    const r = try promptRoutes(sc, m, e, x, idx, wts);
+    if (cut == .sort) return soloFeed(sc, x, &.{ r.sidx, r.rows, r.inv }, izero);
+    const act = (try gateUpPaired(sc, m, e, r)) orelse try gateUpSplit(sc, m, e, r);
+    if (cut == .gate_up) return soloFeed(sc, x, &.{act}, izero);
+    const sh = if (cut == .shared) try shared(sc, m, ly, x) else zero_sh;
+    return soloFeed(sc, x, &.{try moeDown(sc, m, e, r, act, sh)}, izero);
+}
+
+test "dsv41 draft moe ubench: a pair rank's stage MoE at a group draft's 48 rows, piece by piece, against its bytes (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[m.n_layers];
+    const e = &ly.experts;
+    const E: usize = @intCast(dim(e.down.w, 0));
+    const gu = e.gu.?;
+    const per_expert: usize = @intCast((arrayBytes(gu.w) + arrayBytes(gu.s) + arrayBytes(gu.b) + arrayBytes(e.down.w) + arrayBytes(e.down.s) + arrayBytes(e.down.b)) / E);
+    const sgu = ly.shared_gu.?;
+    const shared_bytes: usize = @intCast(arrayBytes(sgu.w) + arrayBytes(sgu.s) + arrayBytes(ly.shared[2].w) + arrayBytes(ly.shared[2].s));
+    std.debug.print("[draft-moe-ubench] stage experts={d} top_k={d} bytes a routed expert={d} shared={d} gate/up {s} pair_line={}\n", .{ E, ly.top_k, per_expert, shared_bytes, @tagName(gu.qp.mode), m.pair_line });
+    const R = 48;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const r0 = try route(&sc, m, ly, x, none);
+    try evalAll(&.{ r0.idx, r0.wts });
+    const ids_nat = try sc.a.alloc(u32, R * ly.top_k);
+    defer sc.a.free(ids_nat);
+    {
+        var h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h);
+        try mlx.check(mlx.mlx_astype(&h, r0.idx, .uint32, m.s));
+        try mlx.check(mlx.mlx_array_eval(h));
+        @memcpy(ids_nat, (mlx.mlx_array_data_uint32(h) orelse return error.NoData)[0 .. R * ly.top_k]);
+    }
+    const zero_sh = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 0));
+    const izero = try sc.keep(mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32));
+    // Routes: the router's, then squeezed onto fewer experts (each id mod the count): bytes against what stays.
+    for ([_]usize{ 0, 64, 32, 16 }) |squeeze| {
+        const ids = try sc.a.alloc(u32, ids_nat.len);
+        defer sc.a.free(ids);
+        for (ids, ids_nat) |*o, v| o.* = if (squeeze == 0) v else v % @as(u32, @intCast(squeeze));
+        var seen = try std.DynamicBitSet.initEmpty(sc.a, E);
+        defer seen.deinit();
+        for (ids) |v| seen.set(v);
+        const distinct = seen.count();
+        const idx = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ R, ci(ly.top_k) }, 2, .uint32));
+        const floor_us = @as(f64, @floatFromInt(distinct * per_expert + shared_bytes)) / 1150e9 * 1e6;
+        var us: [std.enums.values(MoeCut).len]f64 = @splat(0);
+        for (std.enums.values(MoeCut), 0..) |cut, ci_| {
+            if (cut == .route and squeeze != 0) continue;
+            const chain = 10;
+            const reps = 7;
+            var t: [reps]f64 = undefined;
+            for (0..reps + 2) |rep| {
+                var csc = Scope.init(gpa, m.s);
+                defer csc.deinit();
+                var xi = x;
+                const t0 = monoUs();
+                for (0..chain) |_| xi = try moeCutRun(&csc, m, ly, xi, idx, r0.wts, zero_sh, cut, izero);
+                try evalAll(&.{xi});
+                if (rep >= 2) t[rep - 2] = @as(f64, @floatFromInt(monoUs() - t0)) / chain;
+            }
+            std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+            us[ci_] = t[reps / 2];
+        }
+        std.debug.print("[draft-moe-ubench] rows={d} routes={s}{d} distinct={d} floor_us={d:.1} | us: route={d:.1} sort={d:.1} +gate_up={d:.1} +down={d:.1} +shared={d:.1} moe={d:.1}\n", .{ R, if (squeeze == 0) "router" else "mod", squeeze, distinct, floor_us, us[0], us[1], us[2], us[3], us[4], us[5] });
+    }
+}
+
 /// A tensor rank's decode layer in `blockFused`'s order, where the solo ubench can cut it.
 const SoloStage = enum { feed, in_proj, wq_b, picks, attn, wo_a, wo_b, sum_attn, ffn_pre, moe, sum_moe, expand };
 

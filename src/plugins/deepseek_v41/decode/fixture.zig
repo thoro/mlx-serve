@@ -129,6 +129,8 @@ pub const DraftOpts = struct {
     tp: ?Shard = null,
     /// `main_proj` in mxfp8, as the packs carry it (bf16 otherwise).
     main_fp8: bool = false,
+    /// Loaded as a tensor pair loads (`InitOpts.pair_line`): the stage MoE's paired gathers among others.
+    pair_line: bool = false,
 };
 
 pub const Fixture = struct {
@@ -186,7 +188,7 @@ pub const Fixture = struct {
         for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, true, null);
         if (opts.tp) |t| try fx.sliceShard(.{ .rank = t.rank, .size = t.size, .stages = true });
         const holds_nothing: dsv41.Pair = .{ .lo = 0, .hi = cfg.num_hidden_layers, .worker = false };
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = holds_nothing, .act = opts.act, .dspark = true, .head_8bit = true, .tp = opts.tp, .draft_shard = opts.tp != null });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = holds_nothing, .act = opts.act, .dspark = true, .head_8bit = true, .tp = opts.tp, .draft_shard = opts.tp != null, .pair_line = opts.pair_line });
         errdefer fx.m.deinit();
         fx.m.dec.deinit();
         fx.m.dec_state = try dsv41.initState(fx.m, gpa);
