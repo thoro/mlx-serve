@@ -1825,11 +1825,11 @@ const QmvTwin = struct {
 const rows_ps_bytes = 7 * 16 * 32 * 4;
 const rows_fp8_l = metal.Launch{ .name = "dsv41_rows_fp8", .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.fp8_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
 const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
-/// rows_twin_kept.metal at each of `rtwin.kept_sgs`: no scratch on one simdgroup, four staged partials of two tiles on
-/// two (`rtwin.keptDeal`), the 16-row kernel's seven on eight.
+/// rows_twin_kept.metal at each of `rtwin.kept_deals`: no scratch on one simdgroup, four staged partials a tile on
+/// two, the 16-row kernel's seven on eight.
 const rows_kept_l = blk: {
-    var l: [rtwin.kept_sgs.len]metal.Launch = undefined;
-    for (&l, rtwin.kept_sgs, rtwin.kept_names) |*o, sg, name| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.naxHeader(sg), .tg_bytes = if (sg == 1) 4 else if (sg == 8) rows_ps_bytes else 4 * 2 * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+    var l: [rtwin.kept_deals.len]metal.Launch = undefined;
+    for (&l, rtwin.kept_deals, rtwin.kept_names) |*o, d, name| o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.keptHeader(d), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else 4 * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
     const final = l;
     break :blk final;
 };
@@ -1900,8 +1900,6 @@ const RowsFp8Kept = struct {
         var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
         g.out(&.{ ci(s.rows), ci(s.n) }, act);
         g.dtype("T", act);
-        g.int("TILES", p.tiles);
-        g.int("SG", p.sg);
         g.int("PLANT", 0);
         return g;
     }
@@ -5493,15 +5491,15 @@ fn registerBatch(set: *kc.Set) !void {
         });
     }
     // The kept twin at each deal `rtwin.keptDeal` hands out.
-    inline for (.{ .{ 1, 2 }, .{ 2, 2 }, .{ 8, 1 }, .{ 8, 2 }, .{ 8, 3 }, .{ 8, 4 } }) |d| {
-        try kit.add(set, RowsFp8Kept, &rows_kept_l[comptime std.mem.indexOfScalar(u32, &rtwin.kept_sgs, d[0]).?], .{ .sg = d[0], .tiles = d[1] }, .{
-            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d[0], d[1] }),
+    inline for (rtwin.kept_deals, 0..) |d, di| {
+        try kit.add(set, RowsFp8Kept, &rows_kept_l[di], .{ .sg = d.sg, .tiles = d.tiles }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_fp8_kept sg{d} t{d} (fp_qmv_nax over 16-row tiles, accumulators kept)", .{ d.sg, d.tiles }),
             .nax = true,
             .accum = .f32,
             .depth = depthK,
             .out = .bf16,
             .replaces = "MLX's mxfp8 quantized matmul over the call's 16-row slices",
-            .tiles = .{ .{ .size = 16 * d[1], .min = 17 }, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .tiles = .{ .{ .size = 16 * d.tiles, .min = 17 }, .{ .size = 32, .step = 32, .min = 1024 }, .{ .size = 1024, .step = 128, .min = 1024 } },
             .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
         });
     }

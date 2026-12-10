@@ -1,7 +1,7 @@
 // rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with two free axes dealt another way. Each
 // tile's accumulator stays in the matrix op's destination tensor for a whole K partial (no copy in and out a fragment),
 // and a threadgroup holds SG simdgroups (8, 2 or 1), each running 8 / SG of the kernel's eight K partials one after the
-// other. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
+// other. The header names the deal (DSV41_KEPT_SG, DSV41_KEPT_NT tiles): a lane holds exactly its tiles' tensors. An output's words do not move: each partial takes its K steps in the kernel's order, and the partials are
 // summed first to last (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to
 // first: the bit test's control.
 using Frag = BaseNAXFrag;
@@ -12,7 +12,18 @@ constexpr int BN = 32;
 constexpr int BK = 128;
 constexpr short TK = BK / 16;
 constexpr short TN = BN / 16;
+constexpr int SG = DSV41_KEPT_SG;
+constexpr int TILES = DSV41_KEPT_NT;
 constexpr int PPG = WK / SG;
+#if DSV41_KEPT_NT == 1
+#define DSV41_KEPT_TILES(X) X(0)
+#elif DSV41_KEPT_NT == 2
+#define DSV41_KEPT_TILES(X) X(0) X(1)
+#elif DSV41_KEPT_NT == 3
+#define DSV41_KEPT_TILES(X) X(0) X(1) X(2)
+#else
+#define DSV41_KEPT_TILES(X) X(0) X(1) X(2) X(3)
+#endif
 
 const int K = int(x_shape[1]);
 const int M = int(x_shape[0]);
@@ -36,20 +47,17 @@ constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, tr
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
 auto ct_a = op.template get_left_input_cooperative_tensor<T, Wtype, float>();
 auto ct_b = op.template get_right_input_cooperative_tensor<T, Wtype, float>();
-#define DSV41_KEPT_DST op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>()
-auto c0 = DSV41_KEPT_DST;
-auto c1 = DSV41_KEPT_DST;
-auto c2 = DSV41_KEPT_DST;
-auto c3 = DSV41_KEPT_DST;
+#define DSV41_KEPT_DST(t) auto c##t = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+DSV41_KEPT_TILES(DSV41_KEPT_DST)
 #undef DSV41_KEPT_DST
 
 // Simdgroup 0's running sum of the partials, a tile; the others stage theirs.
-NAXTile<float, 1, TN> Dtile[4];
+NAXTile<float, 1, TN> Dtile[TILES];
 threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 16 * BN];
 
 // Tile t's fragment: its rows of x against the K step's weights, into its tensor.
 #define DSV41_KEPT_STEP(t) \
-  if (TILES > t && m0 + 16 * t < M) { \
+  if (m0 + 16 * t < M) { \
     STEEL_PRAGMA_UNROLL \
     for (short r = 0; r < 2; r++) { \
       const int row = m0 + 16 * t + 8 * r + fm; \
@@ -68,7 +76,7 @@ threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 1
 // Tile t's finished partial q: simdgroup 0 starts or extends its sum, another stages it (all eight keep theirs for
 // `dsv41_rows_store` where a simdgroup runs one partial).
 #define DSV41_KEPT_TAKE(t) \
-  if (TILES > t) { \
+  { \
     NAXTile<float, 1, TN> P; \
     STEEL_PRAGMA_UNROLL \
     for (short i = 0; i < 8; i++) { \
@@ -96,10 +104,7 @@ threadgroup float Ps[SG == 1 ? 1 : (SG == 8 ? (WK - 1) : (WK - PPG) * TILES) * 1
 for (int pp = 0; pp < PPG; pp++) {
   const int q = int(simd_gid) * PPG + pp;
   const int p = PLANT ? WK - 1 - q : q;
-  DSV41_KEPT_CLEAR(0)
-  DSV41_KEPT_CLEAR(1)
-  DSV41_KEPT_CLEAR(2)
-  DSV41_KEPT_CLEAR(3)
+  DSV41_KEPT_TILES(DSV41_KEPT_CLEAR)
   for (int k = p * BK; k < K; k += WK * BK) {
     uint4 ws[TN][2][2];
     uint8_t ss[TN][2];
@@ -128,20 +133,15 @@ for (int pp = 0; pp < PPG; pp++) {
           }
         }
       }
-      DSV41_KEPT_STEP(0)
-      DSV41_KEPT_STEP(1)
-      DSV41_KEPT_STEP(2)
-      DSV41_KEPT_STEP(3)
+      DSV41_KEPT_TILES(DSV41_KEPT_STEP)
     }
   }
-  DSV41_KEPT_TAKE(0)
-  DSV41_KEPT_TAKE(1)
-  DSV41_KEPT_TAKE(2)
-  DSV41_KEPT_TAKE(3)
+  DSV41_KEPT_TILES(DSV41_KEPT_TAKE)
 }
 #undef DSV41_KEPT_STEP
 #undef DSV41_KEPT_TAKE
 #undef DSV41_KEPT_CLEAR
+#undef DSV41_KEPT_TILES
 
 if (SG == 8) {
   STEEL_PRAGMA_UNROLL
@@ -174,3 +174,5 @@ if (SG == 8) {
     }
   }
 }
+#undef DSV41_KEPT_SG
+#undef DSV41_KEPT_NT

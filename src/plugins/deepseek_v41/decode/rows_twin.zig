@@ -129,14 +129,24 @@ pub fn wideServes(arch: []const u8, k: usize, n: usize) bool {
 /// that makes the compiler fit 256 threads (the body's last line undefines it, so MLX's instantiation keeps a plain
 /// `[[kernel]]`).
 pub const nax_header: [:0]const u8 = naxHeader(8);
-/// `nax_header` at `sg` simdgroups a threadgroup (the kept kernel's 1 and 2).
+/// `nax_header` at `sg` simdgroups a threadgroup.
 pub fn naxHeader(comptime sg: u32) [:0]const u8 {
     return ggemm.sentinel(ggemm.inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_header.metal") ++ std.fmt.comptimePrint("\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{32 * sg}));
 }
+/// The kept kernel's header at deal `d`: its simdgroups and tiles are text, so a lane declares only its tiles' tensors.
+pub fn keptHeader(comptime d: Deal) [:0]const u8 {
+    return ggemm.sentinel(naxHeader(d.sg) ++ std.fmt.comptimePrint("#define DSV41_KEPT_SG {d}\n#define DSV41_KEPT_NT {d}\n", .{ d.sg, d.tiles }));
+}
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
-/// The simdgroup counts `keptDeal` deals, each its own kernel (the header fixes the thread count).
-pub const kept_sgs = [_]u32{ 1, 2, 8 };
-pub const kept_names = [_][*:0]const u8{ "dsv41_rows_fp8_kept_sg1", "dsv41_rows_fp8_kept_sg2", "dsv41_rows_fp8_kept_sg8" };
+/// The deals `keptDeal` hands out, each its own kernel.
+pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2 }, .{ .sg = 2, .tiles = 2 }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 8, .tiles = 4 } };
+pub const kept_names = [_][*:0]const u8{ "dsv41_rows_fp8_kept_sg1_t2", "dsv41_rows_fp8_kept_sg2_t2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg8_t4" };
+
+/// `d`'s place in `kept_deals`.
+pub fn keptIndex(d: Deal) ?usize {
+    for (kept_deals, 0..) |k, i| if (k.sg == d.sg and k.tiles == d.tiles) return i;
+    return null;
+}
 pub const fp8_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_nax.metal") ++ "\n#undef kernel\n");
 pub const affine_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_affine.metal") ++ "\n#undef kernel\n");
 pub const wide_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(64)\n");
@@ -213,8 +223,8 @@ pub const Rows = struct {
     fp8_k: mlx.mlx_fast_metal_kernel,
     affine_k: mlx.mlx_fast_metal_kernel,
     wide_k: mlx.mlx_fast_metal_kernel,
-    /// rows_twin_kept.metal at each of `kept_sgs`.
-    kept_k: [kept_sgs.len]mlx.mlx_fast_metal_kernel,
+    /// rows_twin_kept.metal at each of `kept_deals`.
+    kept_k: [kept_deals.len]mlx.mlx_fast_metal_kernel,
 
     pub fn build(tune: Tune) !Rows {
         if (!valid(tune)) return error.RowsTwinTune;
@@ -222,13 +232,13 @@ pub const Rows = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(f);
         const a = try buildKernel("dsv41_rows_affine", &affine_ins, affine_source, nax_header);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(a);
-        var kept: [kept_sgs.len]mlx.mlx_fast_metal_kernel = undefined;
+        var kept: [kept_deals.len]mlx.mlx_fast_metal_kernel = undefined;
         var made: usize = 0;
         errdefer for (kept[0..made]) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
-        inline for (kept_sgs, kept_names) |sg, name| {
-            kept[made] = try buildKernel(name, &fp8_ins, kept_source, comptime naxHeader(sg));
+        inline for (kept_deals, kept_names) |d, name| {
+            kept[made] = try buildKernel(name, &fp8_ins, kept_source, comptime keptHeader(d));
             made += 1;
         }
         return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
@@ -280,8 +290,7 @@ pub const Rows = struct {
         if (ws[1] * 4 != xs[1] or ss[0] != ws[0] or ss[1] * 32 != xs[1]) return declined("fp8: w, scales and x do not agree on N and K");
         if (r.tune.kept) {
             const d = keptDeal(m, n, k);
-            const ki = std.mem.indexOfScalar(u32, &kept_sgs, d.sg).?;
-            return try launch(r.kept_k[ki], s, keptGeometry(d, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{ .{ "TILES", ci(d.tiles) }, .{ "SG", ci(d.sg) }, .{ "PLANT", @intFromBool(r.tune.plant) } });
+            return try launch(r.kept_k[keptIndex(d).?], s, keptGeometry(d, m, n), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "PLANT", @intFromBool(r.tune.plant) }});
         }
         return try launch(r.fp8_k, s, naxGeometry(r.tune, m, n, k), .{ ci(m), ci(n) }, &.{ w, scales, x }, &.{.{ "TILES", ci(r.tune.tilesFor(m, n, k)) }});
     }
@@ -369,11 +378,11 @@ test "rows twin: the release's projections are the kernels' shapes, and a deal's
     try t.expect(by_call.tilesFor(32, 5120, 4096) == 2 and by_call.tilesFor(48, 5120, 4096) == 4 and by_call.tilesFor(64, 32320, 5120) == 4);
 }
 
-test "rows twin: the kept kernel's deal holds every row at each release shape, on a simdgroup count it builds" {
+test "rows twin: the kept kernel's deal holds every row at each release shape, and is a kernel it builds" {
     const t = std.testing;
     for ([_][2]usize{ .{ 1792, 5120 }, .{ 16384, 1280 }, .{ 5120, 4096 } }) |nk| for (1..65) |m| {
         const d = keptDeal(m, nk[0], nk[1]);
-        try t.expect(std.mem.indexOfScalar(u32, &kept_sgs, d.sg) != null and d.tiles >= 1 and d.tiles <= 4);
+        try t.expect(keptIndex(d) != null);
         // The staged partials of every simdgroup past the first fit Metal's 32 KiB of threadgroup memory.
         if (d.sg > 1 and d.sg < 8) try t.expect((8 - 8 / d.sg) * d.tiles * 16 * 32 * 4 <= 32768);
         const g = keptGeometry(d, m, nk[0]);
@@ -633,6 +642,48 @@ test "dsv41 rows twin kept: partials summed last to first give other words where
             const off = try rowsOff(&b, &blocks, try c.twin(&planted, &b, xw, q), c.n);
             std.debug.print("[rows-kept] control case {d} width={d}: planted order moves {d} of {d} rows\n", .{ ci_, width, off, width });
             try std.testing.expectEqual(width, off);
+        }
+    }
+}
+
+test "dsv41 rows twin meter: each mxfp8 projection back to back at 17 to 64 rows, today's deal and the kept one (DSV41_DEC_UBENCH)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }) };
+    defer for (&deals) |*r| r.deinit();
+    const names = [_][]const u8{ "q_kv", "wq_b", "wo_b" };
+    // Launches an evaluation (no launch reads another's output, so MLX encodes them back to back) over `sets` weight
+    // sets in turn, as a round's layers each bring their own.
+    const launches = 24;
+    const sets = 6;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../../sdk/util/io_util.zig");
+    for (cases[0..3], names, 0..) |c, name, ci_| {
+        var b: Bag = .{};
+        defer b.deinit();
+        var q: [sets][3]A = undefined;
+        for (&q, 0..) |*o, i| o.* = try c.weights(&b, 500 + 10 * ci_ + i);
+        const x = try b.normal(&.{ 64, ci(c.k) }, 1, 600 + ci_);
+        try mlx.check(mlx.mlx_array_eval(x));
+        for ([_]usize{ 17, 32, 40, 48, 52, 58, 64 }) |width| {
+            const xw = try b.rows(x, 0, width);
+            try mlx.check(mlx.mlx_array_eval(xw));
+            var us: [deals.len]f64 = @splat(std.math.inf(f64));
+            for (0..7) |rep| for (&deals, &us) |*r, *best| {
+                var ys: [launches]A = undefined;
+                for (&ys, 0..) |*y, i| y.* = (try r.fp8(mlx.gpuStream(), xw, q[i % sets][0], q[i % sets][1])).?;
+                defer for (ys) |y| {
+                    _ = mlx.mlx_array_free(y);
+                };
+                const v = mlx.mlx_vector_array_new_data(&ys, ys.len);
+                defer _ = mlx.mlx_vector_array_free(v);
+                const t0 = iou.nowUsMonotonic(io);
+                try mlx.check(mlx.mlx_eval(v));
+                // The first pass compiles the pipelines.
+                if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / launches);
+            };
+            const d = keptDeal(width, c.n, c.k);
+            std.debug.print("[rows-kept-meter] {s} rows={d}: today {d:.1} us, kept sg{d} t{d} {d:.1} us, saved {d:.1}\n", .{ name, width, us[0], d.sg, d.tiles, us[1], us[0] - us[1] });
         }
     }
 }
