@@ -1,4 +1,5 @@
-//! A lone DSpark verify on a tensor rank against plain decode (`DSV41_LONE_VERIFY`): one state verifying 1 + k rows
+//! A lone DSpark verify on a tensor rank against plain decode (`MLX_SERVE_DIAG=dsv41-lone-verify`, a token so that
+//! one variable carries it with the kernels' switches): one state verifying 1 + k rows
 //! (k = 1..5, a lone round's row counts) against k + 1 plain one-row steps, logits bit for bit. A lone request's
 //! greedy words are the same whatever rows its rounds verify only where this holds.
 
@@ -8,8 +9,8 @@ const mlx = @import("../../../mlx/ffi.zig");
 const dsv41 = @import("../deepseek_v41.zig");
 const fixture = @import("fixture.zig");
 
-test "dsv41 lone verify: one state verifying 1 + k rows gives each row the logits of k + 1 plain one-row steps, bit for bit, k = 1..5 (DSV41_LONE_VERIFY)" {
-    if (env.get(.DSV41_LONE_VERIFY) == null) return error.SkipZigTest;
+test "dsv41 lone verify: one state verifying 1 + k rows gives each row the logits of k + 1 plain one-row steps, bit for bit, k = 1..5 (dsv41-lone-verify)" {
+    if (!env.on(.DSV41_LONE_VERIFY)) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     // Rank 1 of a pair, alone, as `wide_verify_test.zig`: each sum is its own part.
