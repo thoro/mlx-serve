@@ -2536,6 +2536,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
     }
     m.solo = SoloWait.fromEnv();
+    m.solo.plain_early = env.on(.DSV41_PLAIN_EARLY) and m.solo.commit == .proj;
+    if (m.solo.plain_early) log.info("deepseek_v41: dsv41-plain-early: a decode step on a GPU token commits its first layer after the token's read-back at its projections\n", .{});
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
@@ -7303,6 +7305,11 @@ pub const SoloWait = struct {
     /// The layer `commitEarly` commits in, while that layer is built.
     commit_li: ?usize = null,
     commits: u64 = 0,
+    /// `dsv41-plain-early`: a lone decode step on a GPU token also commits early in the first layer it builds after the
+    /// token's read-back (`extendChunk`), and `plain_next` marks that pass; `plain_commits` counts them.
+    plain_early: bool = false,
+    plain_next: bool = false,
+    plain_commits: u64 = 0,
     late_freed: u64 = 0,
     /// The verify chunk whose rows the last draft asked for (`engramAheadDrafted`): its position.
     asked_at: ?usize = null,
@@ -7361,7 +7368,12 @@ pub const SoloWait = struct {
     fn commitEarly(w: *SoloWait, li: usize, at: @TypeOf(w.commit), rows: []const A) !void {
         if (w.commit_li != li or w.commit != at) return;
         try asyncEvalAll(rows);
-        w.commits += 1;
+        if (!w.plain_next) {
+            w.commits += 1;
+            return;
+        }
+        if (w.plain_commits == 0) log.info("[dsv41-plain-early] engaged: a decode step's layer {d} committed at its projections\n", .{li});
+        w.plain_commits += 1;
     }
 
     /// `sc`'s handles kept for `lateFree` (freed now where they cannot be kept or the cut is off).
@@ -8208,7 +8220,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         prefetch = try engramPrefetch(m, gpa, st, eng_tables, &.{tok}, eng_ids, span, images, eng_owned);
         sp.prefetch = prefetch;
         from = first;
+        // `dsv41-plain-early`: the layer after the token's read-back starts the GPU at its projections.
+        m.solo.plain_next = m.solo.plain_early and st.verify == null;
     }
+    defer m.solo.plain_next = false;
     if (m.pair) |p| {
         try runLayers(m, gpa, st, &sp, held, 0, p.lo);
         try exchange(m, gpa, &sp, p0, st.snap_at != null and st.snap_at.? == p0 + L, if (st.verify) |v| v.n0 == p0 else false);
@@ -8592,7 +8607,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
     };
     // A decode verify's first layer commits part of itself before the rest is built (`SoloWait.commitEarly`).
-    m.solo.commit_li = if (n_spans == 1 and sp.L <= region_rows and st.verify != null) first_layer else null;
+    m.solo.commit_li = if (n_spans == 1 and sp.L <= region_rows and (st.verify != null or m.solo.plain_next)) first_layer else null;
     defer m.solo.commit_li = null;
     for (first_layer..hi) |li| {
         // Calibration (`abl.StreamTap`): the stream entering the layer, and after the last layer the stream leaving it.
@@ -13372,6 +13387,43 @@ test "dsv41 decode: a token still on the GPU decodes as its host id does, Engram
         for (a, b) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
     try testing.expectEqualSlices(u32, host_st.hist.items, gpu_st.hist.items);
+}
+
+test "dsv41 plain early: decode steps on a GPU token, Engram layers included, give the same logits with the first layer after the read-back committed early (DSV41_TINY)" {
+    const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var t = try Tiny.open(root, "repack", "fixture.safetensors");
+    defer t.deinit();
+    try testing.expect(t.m.engrams.len > 0 and t.m.solo.commit == .proj);
+    defer t.m.solo.plain_early = false;
+    const ids = try t.ids();
+    defer gpa.free(ids);
+    var sts: [2]State = .{ try initState(t.m, gpa), try initState(t.m, gpa) };
+    defer for (&sts) |*st| st.deinit();
+    var ls: [2]A = undefined;
+    for (&sts, &ls) |*st, *l| l.* = try extend(t.m, gpa, st, ids, .last);
+    defer for (ls) |l| {
+        _ = mlx.mlx_array_free(l);
+    };
+    const c0 = t.m.solo.plain_commits;
+    for (0..6) |_| {
+        for (&sts, &ls, 0..) |*st, *l, arm| {
+            t.m.solo.plain_early = arm == 1;
+            var g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g);
+            try mlx.check(mlx.mlx_argmax_axis(&g, l.*, -1, false, mlx.gpuStream()));
+            const n = try extendIds(t.m, gpa, st, .{ .gpu = g }, .last, null);
+            _ = mlx.mlx_array_free(l.*);
+            l.* = n;
+        }
+        const a = try hostF32(ls[0]);
+        defer gpa.free(a);
+        const b = try hostF32(ls[1]);
+        defer gpa.free(b);
+        try testing.expectEqualSlices(u32, @ptrCast(a), @ptrCast(b));
+    }
+    try testing.expectEqualSlices(u32, sts[0].hist.items, sts[1].hist.items);
+    std.debug.print("[plain-early] Tiny: {d} early commits over 6 steps (0 where the Tiny layers decline the fused decode kernels)\n", .{t.m.solo.plain_commits - c0});
 }
 
 test "dsv41 fixture: DSpark rounds emit serial greedy; rollback and full accept leave serial state (DSV41_TINY)" {

@@ -3504,6 +3504,82 @@ test "dsv41 solo wait: control: a verify's first layer committed at the attentio
     try std.testing.expect(planted.committed > 0);
 }
 
+/// One 1-row decode pass over a fresh state of `fx`'s layers (`runLayers`), marked the first pass after a token's
+/// read-back where `plain` (`SoloWait.plain_next`), its first layer committing early at `at`: the stream and mix it
+/// leaves (caller frees), the collectives that took rows an evaluation had committed, and the plain early commits.
+fn plainStep(gpa: std.mem.Allocator, fx: *Fixture, x: A, pre: A, plain: bool, at: @TypeOf(fx.m.solo.commit)) !struct { out: []f32, mix: []f32, committed: usize, commits: u64 } {
+    const m = fx.m;
+    m.solo.commit = at;
+    defer m.solo.commit = .proj;
+    m.solo.plain_next = plain;
+    defer m.solo.plain_next = false;
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    const slots = try gpa.alloc(A, 4 + 2);
+    defer gpa.free(slots);
+    @memset(slots, none);
+    defer for (slots) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    var sp = dsv41.spansOf(slots, 1, 0, m.span, 1, 0);
+    sp.whole = slots[4..];
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    sp.xs[0] = sc.out(x);
+    sp.pres[0] = sc.out(pre);
+    Loop.calls = 0;
+    Loop.committed = 0;
+    const c0 = m.solo.plain_commits;
+    try dsv41.runLayers(m, gpa, &st, &sp, slots, m.pair.?.lo, m.pair.?.hi);
+    try std.testing.expect(Loop.calls > 0);
+    const out = try dsv41.hostF32(sp.xs[0]);
+    errdefer gpa.free(out);
+    return .{ .out = out, .mix = try dsv41.hostF32(sp.pres[0]), .committed = Loop.committed, .commits = m.solo.plain_commits - c0 };
+}
+
+test "dsv41 plain early: a tensor rank's 1-row step committed at its first layer's projections keeps its stream and mix, and no collective takes rows it committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 1, .size = 2 } });
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const x = try fx.stream(1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(1);
+    defer _ = mlx.mlx_array_free(pre);
+    const off = try plainStep(gpa, fx, x, pre, false, .proj);
+    defer gpa.free(off.out);
+    defer gpa.free(off.mix);
+    const on = try plainStep(gpa, fx, x, pre, true, .proj);
+    defer gpa.free(on.out);
+    defer gpa.free(on.mix);
+    try std.testing.expectEqualSlices(u32, @ptrCast(off.out), @ptrCast(on.out));
+    try std.testing.expectEqualSlices(u32, @ptrCast(off.mix), @ptrCast(on.mix));
+    try std.testing.expectEqual(@as(u64, 0), off.commits);
+    try std.testing.expectEqual(@as(u64, 1), on.commits);
+    try std.testing.expectEqual(@as(usize, 0), off.committed);
+    try std.testing.expectEqual(@as(usize, 0), on.committed);
+}
+
+test "dsv41 plain early: control: a 1-row step's first layer committed at the attention sum's own rows is caught" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.init(gpa, .{ .lo = 20, .hi = 22, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 1, .size = 2 } });
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const x = try fx.stream(1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(1);
+    defer _ = mlx.mlx_array_free(pre);
+    const planted = try plainStep(gpa, fx, x, pre, true, .sum_rows);
+    defer gpa.free(planted.out);
+    defer gpa.free(planted.mix);
+    try std.testing.expectEqual(@as(u64, 1), planted.commits);
+    try std.testing.expect(planted.committed > 0);
+}
+
 test "dsv41 fence race: no collective of a split prompt chunk takes rows an evaluation had committed" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
     const gpa = std.testing.allocator;
