@@ -178,6 +178,7 @@ const Gate = struct {
         var g = metal.Geometry{ .grid = .{ ci((s.n + SGS - 1) / SGS * 32), ci(SGS * s.rows), 1 }, .tg = .{ 32, SGS, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("SGS", SGS);
+        g.int("EC", 1);
         return g;
     }
 

@@ -23,6 +23,22 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
     continue;
   }
   const uint s0 = plan[1 + u - SG], s1 = plan[2 + u - SG];
+  // WIDE: an entry of at most WIDE slots is one pass with few sums a lane, so its lanes take 2 DC columns each: the
+  // first half of its items do two column blocks, the second half none.
+  if (WIDE != 0 && s1 - s0 <= uint(WIDE)) {
+    constexpr int WM = WIDE > 0 ? WIDE : 1;
+    const uint b = item % CB;
+    if (b >= CB / 2) continue;
+    const uint dw = 2 * b * uint(NC * DC);
+    const uint m = s1 - s0;
+    uint xw[WM];
+    for (uint i = 0; i < uint(WM); ++i) {
+      const uint sl = plan[2 + S + s0 + min(i, m - 1)];
+      xw[i] = sl / TOPK * (TOPK + 1) + sl % TOPK;
+    }
+    dec_twin_down_m<WM, 2 * DC, K, N, NC, T>(false, w, scales, size_t(inds[plan[2 + S + s0]]) * N + dw, dw, x, xw, parts, lane, m);
+    continue;
+  }
   const size_t row0 = size_t(inds[plan[2 + S + s0]]) * N + d0;
   for (uint s = s0; s < s1; s += RG) {
     const uint m = min(s1 - s, uint(RG));

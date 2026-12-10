@@ -5771,14 +5771,17 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
+    // Experts a simdgroup (`Tune.gate`): one sum a lane each, so a thread runs that many chains at once.
+    const ec: usize = m.twin_tune.gate;
     var lo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(lo);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs - 1) / sgs * 32), ci(sgs * L), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EC", ci(ec)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&lo, m.gate_kernel, iv, cfg, sc.s));
