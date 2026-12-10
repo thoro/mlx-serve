@@ -21166,6 +21166,54 @@ fn tieTo(sc: *Scope, x: A, deps: []const A) !A {
     return if (deps.len == 0) x else sc.after(x, deps);
 }
 
+/// 16 states of a fixture's rank, each prefilled through its layers to its own length (a held-out wave's spread):
+/// `out[0..made.*]`, the caller's to deinit.
+fn verifyStatesForTest(fx: anytype, gpa: std.mem.Allocator, out: *[region_rows]State, made: *usize) !void {
+    const m = fx.m;
+    const lens = [region_rows]usize{ 1500, 2300, 3100, 4000, 1800, 2700, 3500, 4400, 2000, 2900, 3800, 1600, 2500, 3300, 4200, 2100 };
+    for (lens) |len| {
+        var p0: usize = 0;
+        while (p0 < len) {
+            const L = @min(len - p0, 2048);
+            const xs = try fx.stream(L);
+            defer _ = mlx.mlx_array_free(xs);
+            const ps = try fx.cpre(L);
+            defer _ = mlx.mlx_array_free(ps);
+            const o = try workerStep(m, gpa, xs, ps, p0, false, false);
+            for (o) |y| _ = mlx.mlx_array_free(y);
+            p0 += L;
+        }
+        out[made.*] = m.dec_state.?;
+        m.dec_state = null;
+        made.* += 1;
+    }
+}
+
+/// What a call at a state's same positions moves in its layer: the compressed and key rows it appends, the open
+/// group's rows. `rewind` puts them back, so a layer can repeat over the same state.
+const LayerMark = struct {
+    comp: usize,
+    idx: usize,
+    pend_kv: A,
+    pend_gate: A,
+
+    fn of(ls: *const LState) LayerMark {
+        return .{ .comp = if (ls.comp) |r| r.used else 0, .idx = if (ls.idx_k) |r| r.used else 0, .pend_kv = ref(ls.pend_kv), .pend_gate = ref(ls.pend_gate) };
+    }
+
+    fn rewind(mk: *const LayerMark, ls: *LState) void {
+        if (ls.comp) |*r| r.used = mk.comp;
+        if (ls.idx_k) |*r| r.used = mk.idx;
+        holdOwned(&ls.pend_kv, ref(mk.pend_kv));
+        holdOwned(&ls.pend_gate, ref(mk.pend_gate));
+    }
+
+    fn deinit(mk: *LayerMark) void {
+        holdOwned(&mk.pend_kv, none);
+        holdOwned(&mk.pend_gate, none);
+    }
+};
+
 /// The best decode config's switch string (COORD round 2), as the pair's load reads it.
 const best_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=all,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m4f5,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64";
 
@@ -21188,27 +21236,10 @@ test "dsv41 verify cut ubench: a tensor rank's batched verify layer of 16 states
     if (m.dec_batch == null) return error.Dsv41VerifyCutDeclined;
     const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(izero);
-    // 16 states, each prefilled through the rank's layers to its own length (a held-out wave's spread).
-    const lens = [region_rows]usize{ 1500, 2300, 3100, 4000, 1800, 2700, 3500, 4400, 2000, 2900, 3800, 1600, 2500, 3300, 4200, 2100 };
     var sts: [region_rows]State = undefined;
     var made: usize = 0;
     defer for (sts[0..made]) |*st| st.deinit();
-    for (lens) |len| {
-        var p0: usize = 0;
-        while (p0 < len) {
-            const L = @min(len - p0, 2048);
-            const xs = try fx.stream(L);
-            defer _ = mlx.mlx_array_free(xs);
-            const ps = try fx.cpre(L);
-            defer _ = mlx.mlx_array_free(ps);
-            const out = try workerStep(m, gpa, xs, ps, p0, false, false);
-            for (out) |o| _ = mlx.mlx_array_free(o);
-            p0 += L;
-        }
-        sts[made] = m.dec_state.?;
-        m.dec_state = null;
-        made += 1;
-    }
+    try verifyStatesForTest(fx, gpa, &sts, &made);
     var states: [region_rows]*State = undefined;
     for (&states, &sts) |*p, *st| p.* = st;
     // Rows a state: 1, 3, 10 x 4 + 6 x 3 (58, the held-out wave's), 4.
@@ -21330,6 +21361,149 @@ test "dsv41 verify cut ubench: a tensor rank's batched verify layer of 16 states
             const us = gpu[gpu.len / 2] / layers;
             std.debug.print("[verify-cut] lone R={d} through {s}: {d:.1} us a layer evaluated (stage {d:.1}; least {d:.1})\n", .{ rows, @tagName(cut), us, us - prev, gpu[0] / layers });
             prev = us;
+        }
+    }
+}
+
+test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on the best config layer by layer, served and cut after each stage, the KV and index sources against plain layers (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, best_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const izero = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(izero);
+    const R = 58;
+    const reps = 8;
+    const span = 20;
+    // 2, 8, 14: the ratio-2 KV and index sources; 20: the ratio-1 one and the candidate source; 24, 36: index sources
+    // on 20's keys; the rest plain.
+    const Range = struct { lo: usize, timed: []const usize };
+    const ranges = [_]Range{ .{ .lo = 2, .timed = &.{ 2, 3, 8, 14, 20, 21 } }, .{ .lo = 20, .timed = &.{ 20, 21, 24, 25, 36 } } };
+    for (ranges) |rg| {
+        const hi = rg.lo + span;
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = rg.lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+        defer fx.deinit();
+        const m = fx.m;
+        var sts: [region_rows]State = undefined;
+        var made: usize = 0;
+        defer for (sts[0..made]) |*st| st.deinit();
+        try verifyStatesForTest(fx, gpa, &sts, &made);
+        var states: [region_rows]*State = undefined;
+        for (&states, &sts) |*p, *st| p.* = st;
+        var marks: [region_rows][span]LayerMark = undefined;
+        for (states, &marks) |st, *row| for (row, rg.lo..hi) |*mk, li| {
+            mk.* = LayerMark.of(&st.layers[li]);
+        };
+        defer for (&marks) |*row| for (row) |*mk| mk.deinit();
+        var offs: [region_rows + 1]usize = undefined;
+        offs[0] = 0;
+        for (0..region_rows) |k| offs[k + 1] = offs[k] + @as(usize, if (k < 10) 4 else 3);
+        const held = try gpa.alloc(A, 4 * region_rows + 2);
+        defer freeHeld(gpa, held);
+        @memset(held, none);
+        var sp = spansOf(held, region_rows, 0, 1, R, 0);
+        sp.whole = held[held.len - 2 ..][0..2];
+        sp.offs = &offs;
+        const x = try fx.stream(R);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(R);
+        defer _ = mlx.mlx_array_free(pre0);
+        for (rg.timed) |tli| {
+            // The layers before it once, as the call runs them: its input and the picks and candidate blocks it reads.
+            var in: [2 + 2 * region_rows]A = @splat(none);
+            defer for (&in) |*v| holdOwned(v, none);
+            {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                hold(&sp.whole[0], x);
+                hold(&sp.whole[1], pre0);
+                for (0..region_rows) |k| {
+                    const a, const z = sp.bounds(k);
+                    hold(&sp.xs[k], try sc.slice(x, 0, a, z));
+                    hold(&sp.pres[k], try sc.slice(pre0, 0, a, z));
+                    hold(&sp.topks[k], none);
+                    hold(&sp.cands[k], none);
+                }
+                for (rg.lo..tli) |li| try batchedLayer(m, gpa, &states, &sp, li, null);
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
+                try evalAll(ev.items);
+                for (states, &marks) |st, *row| for (row[0 .. tli - rg.lo], rg.lo..tli) |*mk, li| mk.rewind(&st.layers[li]);
+                in[0] = ref(sp.whole[0]);
+                in[1] = ref(sp.whole[1]);
+                for (0..region_rows) |k| {
+                    in[2 + k] = ref(sp.topks[k]);
+                    in[2 + region_rows + k] = ref(sp.cands[k]);
+                }
+            }
+            const Restart = struct {
+                fn f(s: *const Spans, v: []const A, sc: *Scope) !void {
+                    hold(&s.whole[0], v[0]);
+                    hold(&s.whole[1], v[1]);
+                    for (0..region_rows) |k| {
+                        const a, const z = s.bounds(k);
+                        hold(&s.xs[k], try sc.slice(v[0], 0, a, z));
+                        hold(&s.pres[k], try sc.slice(v[1], 0, a, z));
+                        hold(&s.topks[k], v[2 + k]);
+                        hold(&s.cands[k], v[2 + region_rows + k]);
+                    }
+                }
+            };
+            // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built.
+            var served: [5]f64 = undefined;
+            for (0..3 + served.len) |rep| {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                try Restart.f(&sp, &in, &sc);
+                const t0 = monoUs();
+                for (0..reps) |_| {
+                    try batchedLayer(m, gpa, &states, &sp, tli, null);
+                    for (states, &marks) |st, *row| row[tli - rg.lo].rewind(&st.layers[tli]);
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
+                    for (states) |st| try appendLayerState(gpa, &ev, &st.layers[tli]);
+                    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    try mlx.check(mlx.mlx_async_eval(vec));
+                }
+                try evalAll(sp.whole);
+                if (rep >= 3) served[rep - 3] = @floatFromInt(monoUs() - t0);
+            }
+            std.mem.sort(f64, &served, {}, std.sort.asc(f64));
+            std.debug.print("[verify-layer] R={d} layer {d} (ratio {d}, kv source {}, index source {}) served: {d:.1} us (least {d:.1})\n", .{ R, tli, m.layers[tli].ratio, m.isKvSource(tli), m.isIndexSource(tli), served[served.len / 2] / reps, served[0] / reps });
+            var prev: f64 = 0;
+            for (std.enums.values(VerifyStage)) |cut| {
+                var gpu: [5]f64 = undefined;
+                for (0..3 + gpu.len) |rep| {
+                    var sc = Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    try Restart.f(&sp, &in, &sc);
+                    var xl = in[0];
+                    var pre = in[1];
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    for (0..reps) |_| {
+                        xl = try verifyLayerCut(&sc, m, gpa, &states, &sp, tli, xl, &pre, cut, izero);
+                        for (states, &marks) |st, *row| row[tli - rg.lo].rewind(&st.layers[tli]);
+                        for (states) |st| try appendLayerState(gpa, &ev, &st.layers[tli]);
+                    }
+                    try ev.appendSlice(gpa, &.{ xl, pre });
+                    for (sp.topks) |v| if (v.ctx != null) try ev.append(gpa, v);
+                    const t1 = monoUs();
+                    try evalAll(ev.items);
+                    if (rep >= 3) gpu[rep - 3] = @floatFromInt(monoUs() - t1);
+                }
+                std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
+                const us = gpu[gpu.len / 2] / reps;
+                std.debug.print("[verify-layer] R={d} layer {d} through {s}: {d:.1} us (stage {d:.1}; least {d:.1})\n", .{ R, tli, @tagName(cut), us, us - prev, gpu[0] / reps });
+                prev = us;
+            }
         }
     }
 }
