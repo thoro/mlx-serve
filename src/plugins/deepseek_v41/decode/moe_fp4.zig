@@ -102,6 +102,8 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "gate2w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 2 } },
     .{ .name = "gate1w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = true, .gate_rows = 4 } },
     .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
+    .{ .name = "rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096 } },
+    .{ .name = "m2-rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
 };
 
 /// `name`'s place in `deals`.
@@ -1477,7 +1479,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2" };
+const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2", "m2-rg3" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
