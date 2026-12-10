@@ -5037,6 +5037,7 @@ const dense_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a"
 const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = &.{ "a", "b", "dn", "inv" }, .outputs = &.{"y"}, .source = ggemm.combine_body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const woa_piece_l = metal.Launch{ .name = "dsv41_woa_piece", .inputs = &wpiece.inputs, .outputs = &.{"y"}, .source = wpiece.body, .header = wpiece.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const gate16_gemm_l = metal.Launch{ .name = "dsv41_gate16_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.gate16_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
@@ -5816,6 +5817,15 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
         .served = gemm_shapes,
     });
+    try kit.add(set, GateGemm, &gate16_gemm_l, .{}, .{
+        .name = "dsv41 gate16_gemm (the router's bf16 x and f16 gate_w straight into the unit, dsv41-router-16)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .nax = true,
+        .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
+        .served = gemm_shapes,
+    });
     inline for (std.enums.values(@import("prompt/dense_tiles.zig").Variant)) |variant| {
         if (comptime variant.tile()) |t| {
             try kit.add(set, GateGemm, &dense_gemm_l, .{ .tile = t, .bf16 = true }, .{
@@ -6113,6 +6123,12 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (@import("../../mlx/device.zig").naxAvailable()) {
         const r = try ours(GateGemm, a, &gate_gemm_l, .{}, .{ .rows = 100, .n = 384, .k = 768 });
         const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], true)).?;
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const r = try ours(GateGemm, a, &gate16_gemm_l, .{}, .{ .rows = 256, .n = 384, .k = 512 });
+        const y = (try ggemm.routerWith(m.s, r.c.args[0], r.c.args[1], true, .gate16)).?;
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
     }
