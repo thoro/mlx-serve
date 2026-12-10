@@ -49,7 +49,16 @@ const plan_threads = twin_threads;
 const plan_wide = 1024;
 
 fn planThreads(mode: u8) usize {
-    return if (mode == 2) plan_wide else plan_threads;
+    return switch (mode) {
+        2 => plan_wide,
+        4 => 512,
+        else => plan_threads,
+    };
+}
+
+/// The plan kernel's FAST for a deal's `plan`.
+fn planFast(mode: u8) usize {
+    return @min(mode, 3);
 }
 
 /// How the twin deals its work; every choice gives each row the same words (`deals` names them). The field defaults
@@ -67,7 +76,8 @@ pub const Tune = struct {
     split: bool = false,
     /// Threads a threadgroup of the gate/up and down passes.
     tg: u16 = twin_threads,
-    /// How the plan kernel counts (its FAST): 0 a thread an expert, 1 a thread a slot, 2 a simdgroup a slot.
+    /// How the plan kernel counts (its FAST): 0 a thread an expert, 1 a thread a slot, 2 a simdgroup a slot, 3 counts
+    /// and row bits (m1's), 4 the same in one threadgroup of 512.
     plan: u8 = 0,
     /// Experts a simdgroup of the router's gate takes (`gateRows`), one sum a lane each.
     gate: u8 = 1,
@@ -112,6 +122,8 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
     .{ .name = "plan1", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 1 } },
     .{ .name = "plan2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2 } },
+    .{ .name = "plan3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 3 } },
+    .{ .name = "plan4", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 4 } },
     .{ .name = "gate2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2 } },
     .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
     .{ .name = "gate8", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8 } },
@@ -392,7 +404,7 @@ fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, rows: usize, topk: usize, experts: usize, t: Tune) !A {
     const shape = [_]c_int{ci(planWords(rows, topk))};
     const tg = planThreads(t.plan);
-    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ tg, 1 }, tg, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", tg }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", t.plan } }, false);
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ tg, 1 }, tg, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", tg }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", planFast(t.plan) } }, false);
 }
 
 /// The twin's gate/up over a call `upArgs` checked: `moeUp`'s output.
@@ -466,7 +478,7 @@ fn depth(s: Shape) usize {
 
 const up_l = cv.launch("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER, 0, up_threads, false);
 const down_l = cv.launch("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER, 4 * (TOPK + 1), 32 * (TOPK + 1), false);
-const plan_l = cv.launch("dsv41_dec_moe_fp4_twin_plan", &TWIN_PLAN_INS, &.{"plan"}, TWIN_PLAN_SOURCE, "", 8 * (twin_rows * 16 + twin_experts) + 8 * (plan_wide / 32), plan_wide, false);
+const plan_l = cv.launch("dsv41_dec_moe_fp4_twin_plan", &TWIN_PLAN_INS, &.{"plan"}, TWIN_PLAN_SOURCE, "", 4 * (twin_rows * 16 + twin_experts) + 12 * twin_experts + 8 * (plan_wide / 32), plan_wide, false);
 const twin_up_l = cv.launch("dsv41_dec_moe_fp4_twin_up", &TWIN_UP_INS, &.{"out"}, TWIN_UP_SOURCE, TWIN_HEADER, 0, twin_threads, false);
 const twin_down_l = cv.launch("dsv41_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, &.{"parts"}, TWIN_DOWN_SOURCE, TWIN_HEADER, 0, twin_threads, false);
 const sum_l = cv.launch("dsv41_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, &.{"out"}, TWIN_SUM_SOURCE, "", 0, twin_threads, false);
@@ -882,7 +894,7 @@ const TwinPlanK = struct {
         g.int("NMAX", twin_rows * s.k);
         g.int("TPG", tg);
         g.int("SPAN", span(p, s));
-        g.int("FAST", p.fast);
+        g.int("FAST", planFast(p.fast));
         return g;
     }
 
@@ -1134,7 +1146,7 @@ pub fn register(set: *kc.Set) !void {
         .nan = .{ .stated = "integer routes in, integer plan out" },
         .served = &.{ .{ .rows = 16, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 8, .k = TOPK } },
     });
-    inline for (.{ .{ 1, "dsv41 dec moe_fp4 twin plan (a thread a slot)" }, .{ 2, "dsv41 dec moe_fp4 twin plan (a simdgroup a slot)" } }) |f| try kit.add(set, TwinPlanK, &plan_l, .{ .span = 4, .fast = f[0] }, .{
+    inline for (.{ .{ 1, "dsv41 dec moe_fp4 twin plan (a thread a slot)" }, .{ 2, "dsv41 dec moe_fp4 twin plan (a simdgroup a slot)" }, .{ 3, "dsv41 dec moe_fp4 twin plan (counts and row bits)" }, .{ 4, "dsv41 dec moe_fp4 twin plan (counts and row bits, 512 threads)" } }) |f| try kit.add(set, TwinPlanK, &plan_l, .{ .span = 4, .fast = f[0] }, .{
         .name = f[1],
         .accum = .none,
         .depth = noDepth,
@@ -1490,7 +1502,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "gate4", "gate1w", "gate2w", "gate4w", "gate8w", "rows52", "sx", "m2", "m2-sx" };
+const ffn_deals = [_][]const u8{ "default", "plan2", "plan3", "plan4", "gate4", "gate1w", "gate2w", "gate4w", "gate8w", "rows52", "sx", "m2", "m2-sx" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1721,7 +1733,7 @@ fn twinDrift(a: std.mem.Allocator, kern: Kernels, rows: usize) !void {
         const plan = try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, twin_tune);
         const host = try a.dupe(u8, try c.rig.bytesOf(&.{c.args[8]}));
         defer a.free(host);
-        for ([_]u8{ 0, 1, 2 }) |mode| {
+        for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
             var t = twin_tune;
             t.plan = mode;
             try testing.expectEqualSlices(u8, host, try c.rig.bytesOf(&.{try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, t)}));
