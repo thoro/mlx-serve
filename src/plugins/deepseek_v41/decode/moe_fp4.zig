@@ -77,6 +77,13 @@ pub const Tune = struct {
     sdw: bool = false,
     /// Rows a pass of the shared expert takes (0: `rg`, a routed pass's slots).
     srg: u8 = 0,
+    /// Slots a down pass takes (0: `rg`), and slots a plan entry holds (0: `rg`): each kernel walks an entry in runs
+    /// of its own count, so the two may differ over one plan. The shared passes keep `sharedRows`.
+    drg: u8 = 0,
+    span: u8 = 0,
+    /// The order the down pass's simdgroups take its items in: 0 entry by entry, 1 column block by column block
+    /// (every entry in turn).
+    dmix: u8 = 0,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
@@ -120,6 +127,15 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
     // `m3` with 3 (m1's measured win) or 2 slots a routed pass and shared passes of 4 rows.
     .{ .name = "all", .t = .{ .rg = 3, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    // m1's down pass over `m3`: 3 slots a down pass on the gate/up plan's 4-slot entries, items column block by
+    // column block, 8192 threadgroups (`m4`); the parts alone for attribution.
+    .{ .name = "m4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "m4-nosdw", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = false, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
+    .{ .name = "m4-s3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = false, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1, .srg = 3 } },
+    .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
+    .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
+    .{ .name = "m4-d2c4", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = false, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 2, .span = 4, .dmix = 1, .dc = 4 } },
     .{ .name = "m3-rg2-s4", .t = .{ .rg = 2, .srg = 4, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
 };
 
@@ -347,7 +363,7 @@ pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels,
 pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune) usize {
     const sgs: usize = t.tg / 32;
     const slots = rows * topk;
-    const entries = if (t.split) @min(slots, experts + slots / t.rg) else @min(experts, slots);
+    const entries = if (t.split) @min(slots, experts + slots / spanOf(t)) else @min(experts, slots);
     const shared = if (t.probe_no_shared) 0 else if (t.split) (rows + t.sharedRows() - 1) / t.sharedRows() else 1;
     return @max(1, @min(t.groups, ((entries + shared) * per + sgs - 1) / sgs));
 }
@@ -364,7 +380,22 @@ pub fn planWords(rows: usize, topk: usize) usize {
 
 /// Slots a plan entry holds: a pass's with `split`, else an expert's.
 fn planSpan(topk: usize, t: Tune) usize {
-    return if (t.split) t.rg else twin_rows * topk;
+    return if (t.split) spanOf(t) else twin_rows * topk;
+}
+
+fn spanOf(t: Tune) usize {
+    return if (t.span != 0) t.span else t.rg;
+}
+
+/// `t` as the down pass reads it: its own slots a pass over the plan's entries, the shared passes as the deal says.
+fn downTune(t: Tune) Tune {
+    var d = t;
+    if (t.drg != 0) {
+        d.span = @intCast(spanOf(t));
+        d.srg = @intCast(t.sharedRows());
+        d.rg = t.drg;
+    }
+    return d;
 }
 
 const Tpl = struct { [*:0]const u8, usize };
@@ -402,11 +433,12 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
-pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, t: Tune) !A {
+pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, tune: Tune) !A {
+    const t = downTune(tune);
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "SRG", t.sharedRows() }, .{ "MIX", t.dmix } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -972,7 +1004,7 @@ const TwinDownK = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
-        const t = deals[p.deal].t;
+        const t = downTune(deals[p.deal].t);
         const dc = twinCols(s.n, nc, t.dc);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
@@ -986,6 +1018,7 @@ const TwinDownK = struct {
         g.int("SWIDE", @intFromBool(t.sdw and s.n / (nc * dc) % 2 == 0));
         g.int("SHARED", 1);
         g.int("SRG", t.sharedRows());
+        g.int("MIX", t.dmix);
         g.dtype("T", adt);
         return g;
     }
@@ -1575,10 +1608,12 @@ test "dsv41 dec moe_fp4 twin: the row bar catches a moved row and the chain's ot
     defer gpa.free(launches);
     // Row `moved` takes row moved + 1's input: that row alone must fail the bar.
     const h2 = try sc.concat(&.{ try sc.slice(h, 0, 0, moved), try sc.slice(h, 0, moved + 1, moved + 2), try sc.slice(h, 0, moved + 1, rows) }, 0);
-    const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, twin_tune));
-    defer gpa.free(twin);
-    try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
-    try testing.expect(std.mem.eql(u16, twin[(moved + 1) * dim ..], launches[(moved + 1) * dim ..]));
+    for ([_]Tune{ twin_tune, dealNamed("m4").? }) |t| {
+        const twin = try moe_up.bitsOf(try twinRows(&sc, m, ly, h2, idx, wts, t));
+        defer gpa.free(twin);
+        try testing.expectEqual(@as(?usize, moved), rowDiff(twin, launches, dim));
+        try testing.expect(std.mem.eql(u16, twin[(moved + 1) * dim ..], launches[(moved + 1) * dim ..]));
+    }
     // The chain past 16 rows (sorted experts, f32 parts) sums in another order: its bf16 rows must fail it too.
     const chain = try moe_up.bitsOf(try sc.astype(try dsv41.moePartial(&sc, m, ly, h, idx, wts), .bfloat16));
     defer gpa.free(chain);
