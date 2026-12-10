@@ -5767,7 +5767,7 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
 
 /// `gateLogits`' decode GEMV at any width: a simdgroup a row and expert, so a row's logits do not depend on the
 /// rows beside it. A decode stretch past `region_rows` routes on it and keeps a 16-row call's weights.
-fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
+pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
