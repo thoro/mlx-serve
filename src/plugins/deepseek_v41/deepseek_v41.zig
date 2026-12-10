@@ -19501,7 +19501,9 @@ test "dsv41 dec engram early: the projection in launches of 16 rows ahead of its
     for (&mixed, 0..) |*w, k| w.* = 1 + k % 4;
     var wide: [region_rows]usize = @splat(4);
     for (wide[10..]) |*w| w.* = 3;
-    const batches = [_][]const usize{ &.{2}, one[0..16], one[0..17], &mixed, &wide, &four };
+    var past: [region_rows]usize = @splat(1);
+    past[0] = 2;
+    const batches = [_][]const usize{ &.{2}, one[0..16], &past, &mixed, &wide, &four };
     const arms = [_][]const u8{ "one launch at the layer", "launches of 16 rows, 1 behind each earlier layer", "launches of 16 rows, all behind the first layer" };
     const earlies = [_]u8{ 0, 1, EngramEarly.max_chunks };
     for (batches, 0..) |widths, bi| {
