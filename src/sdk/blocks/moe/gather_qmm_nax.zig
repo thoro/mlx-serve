@@ -10,7 +10,8 @@ const fp4 = @import("../../quant/fp4.zig");
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal");
 
-pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
+/// `db2`: `db` with two K steps of weight loads in flight (`gather_db`'s DEPTH 2), the same words; no shape picks it.
+pub const Plan = struct { sched: enum { seg, db, db2 }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
 pub const Act = enum { chain, f32 };
@@ -176,7 +177,11 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(key.group)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MX", @intFromBool(key.mx)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCHED", if (key.plan.sched == .db) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCHED", switch (key.plan.sched) {
+        .seg => 0,
+        .db => 1,
+        .db2 => 2,
+    }));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_N", @rem((if (key.paired) key.n * 2 else key.n), 64) == 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_K", @rem(key.k, key.plan.bk) == 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", key.plan.bm));
@@ -850,6 +855,112 @@ test "segmented NAX sorted gather matches MLX on ragged expert runs" {
     const ref = try stockGather(x, w, sc, bi, idx, 4, 64, false, s);
     defer _ = mlx.mlx_array_free(ref);
     try expectBitEqual(got, ref, s);
+}
+
+/// A bank `[experts, n, k]` quantized as `mx` (MXFP4) or affine 4-bit groups of 64: weights, scales, biases (none for MX).
+fn testBank(experts: c_int, n: c_int, k: c_int, mx: bool, key: mlx.mlx_array, s: mlx.mlx_stream) ![3]mlx.mlx_array {
+    var wf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf);
+    try mlx.check(mlx.mlx_random_normal(&wf, &[_]c_int{ experts, n, k }, 3, .bfloat16, 0, 0.05, key, s));
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(if (mx) 32 else 64), mlx.mlx_optional_int.some(4), if (mx) "mxfp4" else "affine", .{}, s));
+    var out: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), .{ .ctx = null } };
+    try mlx.check(mlx.mlx_vector_array_get(&out[0], q, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out[1], q, 1));
+    if (!mx) {
+        out[2] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out[2], q, 2));
+    }
+    return out;
+}
+
+test "segmented NAX sorted gather: db2 (two K steps of weight loads in flight) gives db's words, plain and paired, at even and odd K steps" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 0x5157));
+    const sigtab = try @import("../hc/hc_prefill.zig").sigmoidTable(s);
+    // A draft's ~1 row an expert (48 rows over 16 experts) and a ragged prompt-like run (129 over 8).
+    const Case = struct { rows: c_int, experts: c_int };
+    for ([_]Case{ .{ .rows = 48, .experts = 16 }, .{ .rows = 129, .experts = 8 } }) |c| for ([_]c_int{ 256, 320 }) |k| for ([_]bool{ true, false }) |mx| for ([_]c_int{ 32, 64 }) |bm| {
+        const n: c_int = 128;
+        const bank = try testBank(c.experts, 2 * n, k, mx, key, s);
+        defer for (bank) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ c.rows, 1, k }, 3, .bfloat16, 0, 0.5, key, s));
+        // The plant: row 0's first value moved.
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        {
+            const one = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(one);
+            var row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row);
+            try mlx.check(mlx.mlx_full(&row, &[_]c_int{ 1, 1, 1 }, 3, one, .bfloat16, s));
+            try mlx.check(mlx.mlx_slice_update(&x2, x, row, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, 1 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        }
+        const ids = try std.testing.allocator.alloc(u32, @intCast(c.rows));
+        defer std.testing.allocator.free(ids);
+        for (ids, 0..) |*v, i| v.* = @intCast(i * @as(usize, @intCast(c.experts)) / ids.len);
+        const idx = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{c.rows}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(idx);
+        var rmap = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rmap);
+        try mlx.check(mlx.mlx_arange(&rmap, 0, @floatFromInt(c.rows), 1, .uint32, s));
+        const db: Plan = .{ .sched = .db, .bm = bm, .bk = 64, .gx = 0, .pad = 0 };
+        var db2 = db;
+        db2.sched = .db2;
+        // Plain (the down gather's kernel) over the bank's first n rows of each expert.
+        var w1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w1);
+        var s1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s1);
+        var b1: mlx.mlx_array = .{ .ctx = null };
+        defer if (b1.ctx != null) {
+            _ = mlx.mlx_array_free(b1);
+        };
+        try mlx.check(mlx.mlx_slice(&w1, bank[0], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ c.experts, n, mlx.getShape(bank[0])[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&s1, bank[1], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ c.experts, n, mlx.getShape(bank[1])[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        if (bank[2].ctx != null) {
+            b1 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&b1, bank[2], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ c.experts, n, mlx.getShape(bank[2])[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        }
+        var contig: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), .{ .ctx = null } };
+        defer for (contig) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        try mlx.check(mlx.mlx_contiguous(&contig[0], w1, false, s));
+        try mlx.check(mlx.mlx_contiguous(&contig[1], s1, false, s));
+        if (b1.ctx != null) {
+            contig[2] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&contig[2], b1, false, s));
+        }
+        for (contig) |a| if (a.ctx != null) try mlx.check(mlx.mlx_array_eval(a));
+        const bits: u32 = 4;
+        const group: u32 = if (mx) 32 else 64;
+        const p0 = (try sortedGatherPromptPlanned(x, contig[0], contig[1], contig[2], idx, null, 0, bits, group, mx, true, db, s)) orelse return error.KernelDeclinedCanary;
+        defer _ = mlx.mlx_array_free(p0);
+        const p1 = (try sortedGatherPromptPlanned(x, contig[0], contig[1], contig[2], idx, null, 0, bits, group, mx, true, db2, s)) orelse return error.KernelDeclinedCanary;
+        defer _ = mlx.mlx_array_free(p1);
+        try expectBitEqual(p0, p1, s);
+        const pp = (try sortedGatherPromptPlanned(x2, contig[0], contig[1], contig[2], idx, null, 0, bits, group, mx, true, db2, s)).?;
+        defer _ = mlx.mlx_array_free(pp);
+        try std.testing.expect(!try arraysEqual(p0, pp, s));
+        // Paired (the gate-up gather's kernel), the f32 epilogue under a limit of 7.
+        for ([_]bool{ false, true }) |whole| {
+            const g0 = (try sortedGateUpFusedPlanned(x, rmap, bank[0], bank[1], bank[2], idx, null, whole, sigtab, null, 7, .f32, bits, group, mx, true, db, s)) orelse return error.KernelDeclinedCanary;
+            defer _ = mlx.mlx_array_free(g0);
+            const g1 = (try sortedGateUpFusedPlanned(x, rmap, bank[0], bank[1], bank[2], idx, null, whole, sigtab, null, 7, .f32, bits, group, mx, true, db2, s)) orelse return error.KernelDeclinedCanary;
+            defer _ = mlx.mlx_array_free(g1);
+            try expectBitEqual(g0, g1, s);
+        }
+    };
 }
 
 /// A top-k routing's sorted expert runs: 1 in 16 experts empty, 1 in 64 eight

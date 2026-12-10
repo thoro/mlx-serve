@@ -21459,6 +21459,9 @@ test "dsv41 draft moe plans ubench: a pair rank's stage gate-up and down gathers
         .{ .sched = .db, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
         .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
         .{ .sched = .db, .bm = 32, .bk = 128, .gx = 0, .pad = 0 },
+        .{ .sched = .db2, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db2, .bm = 32, .bk = 64, .gx = 32, .pad = 0 },
+        .{ .sched = .db2, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
     };
     const izero = try sc.keep(mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32));
     var ref_gu = none;
