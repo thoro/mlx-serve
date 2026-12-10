@@ -17356,13 +17356,22 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
             const sliced = kind == .q_rows or kind == .attn_out;
             const built = m.rows_twin;
             // attn_in and ffn_pre have no twin projection: one arm, the twin off (their path stays whole).
-            const arms = [_]bool{ true, false };
-            for (arms[if (sliced) 0 else 1..]) |twin_arm| for (path_widths) |width| {
+            // The built twin, the kept deals (`dsv41-rows-kept=all`'s kernels), then the twin off.
+            var kept_k: ?rtwin.Rows = if (sliced and built != null) try rtwin.Rows.build(.{ .kept = true, .short = true, .wide_kept = true }) else null;
+            defer if (kept_k) |*k| k.deinit();
+            const PathArm = enum { built, kept, off };
+            const arms = [_]PathArm{ .built, .kept, .off };
+            for (arms[if (sliced) 0 else 2..]) |path_arm| for (path_widths) |width| {
+                const twin_arm = path_arm != .off;
                 if (sliced and twin_arm and built == null) {
                     if (width == path_widths[0]) std.debug.print("[region-rows] layer={d} region={s}: no rows twin on this GPU\n", .{ li, @tagName(kind) });
                     continue;
                 }
-                m.rows_twin = if (twin_arm) built else null;
+                m.rows_twin = switch (path_arm) {
+                    .built => built,
+                    .kept => .{ .k = kept_k.?, .head = built.?.head },
+                    .off => null,
+                };
                 defer m.rows_twin = built;
                 var args: [5]A = undefined;
                 for (base, args[0..base.len]) |inp, *o| o.* = try sc.slice(inp, 0, 0, width);
