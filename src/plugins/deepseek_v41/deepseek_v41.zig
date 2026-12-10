@@ -11767,9 +11767,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
-        m.host_timer.mark(.header_start);
         try batch(gens, p0s[0..N], chunks, verify, picks);
-        m.host_timer.mark(.header_end);
     };
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // Each state's Engram row ids off its own look-back, laid out by row as one chunk's.
@@ -11837,7 +11835,6 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     var next_attn: [4]A = @splat(none);
     const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
     defer for (&next_attn) |*v| hold(v, none);
-    if (verify) m.host_timer.mark(.layer_start);
     for (0..m.n_layers) |li| {
         try batchedLayer(m, gpa, states, &sp, li, ahead);
         if (li + 1 == m.n_layers) break;
@@ -12524,7 +12521,6 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     m.host_timer.mark(.draft_full);
     gapStop(m);
     if (!lone) engramAheadGroup(m, states, t1s);
-    m.host_timer.mark(.t1_asked);
     m.solo.lateFree();
     try evalAll(&ev);
     m.host_timer.mark(.draft_read);
@@ -13046,10 +13042,6 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-
-test {
-    _ = @import("decode/host_timer.zig");
-}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
