@@ -53,7 +53,7 @@ pub const Tune = struct {
     /// wo_a on rows_twin_wide_kept.metal at `wide_nv` vectors and `wide_sg` simdgroups a threadgroup (`nv` and `rb`
     /// then idle); follows `kept` where the model builds its twin.
     wide_kept: bool = false,
-    wide_nv: u32 = 8,
+    wide_nv: u32 = 12,
     wide_sg: u32 = 8,
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,

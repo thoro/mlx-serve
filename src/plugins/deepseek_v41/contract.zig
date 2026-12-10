@@ -1993,7 +1993,7 @@ const RowsAffine = struct {
 /// The kept grouped twin (wo_a) at a deal's vectors and simdgroups a threadgroup: RowsGrouped's inputs, formula and
 /// baseline.
 const RowsGroupedKept = struct {
-    pub const Params = struct { groups: usize = 4, nv: u32 = 8, sg: u32 = 8 };
+    pub const Params = struct { groups: usize = 4, nv: u32 = 12, sg: u32 = 8 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or s.k % 32 != 0 or s.k == 64 or s.k == 128) return null;
@@ -5556,7 +5556,7 @@ fn registerBatch(set: *kc.Set) !void {
             .depth = depthK,
             .out = .bf16,
             .replaces = "MLX's batched mxfp8 quantized matmul over the call's 16-row slices, the groups joined",
-            .tiles = .{ .{ .size = 8, .min = 17 }, .{ .size = 2 * sg, .step = 2 * sg, .min = 2 * sg }, .{ .size = 512, .step = 32, .min = 256 } },
+            .tiles = .{ .{ .size = 12, .min = 17 }, .{ .size = 2 * sg, .step = 2 * sg, .min = 2 * sg }, .{ .size = 512, .step = 32, .min = 256 } },
             .served = &.{ .{ .rows = 17, .n = 64, .k = 512 }, .{ .rows = 64, .n = 256, .k = 1024 } },
         });
     }
