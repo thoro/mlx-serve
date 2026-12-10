@@ -6823,8 +6823,15 @@ const solo_wo_b_from = 6;
 /// launched) where it is off, the call is under `solo_wo_b_from` rows or the twin does not read wo_b.
 fn woBSmall(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, oa: A) !?A {
     if (!m.solo_wo_b or dim(oa, 0) < solo_wo_b_from) return null;
-    return rowsLinear(sc, m, &ly.wo_b, oa);
+    const y = try rowsLinear(sc, m, &ly.wo_b, oa) orelse return null;
+    if (!solo_wo_b_logged) {
+        log.info("[solo-wo-b] engaged rows={d} kept={}\n", .{ dim(oa, 0), m.rows_twin.?.k.tune.kept });
+        solo_wo_b_logged = true;
+    }
+    return y;
 }
+
+var solo_wo_b_logged = false;
 
 /// Row `l`'s compressed rows and picks as the plain step at `p0 + l` reads them (`blockFusedRows`): none, none where it
 /// reads none.
