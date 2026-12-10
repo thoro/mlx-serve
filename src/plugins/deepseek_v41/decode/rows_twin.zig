@@ -121,11 +121,11 @@ pub fn keptDeal(m: usize, n: usize, k: usize) Deal {
     return .{ .sg = 2, .tiles = 2, .pairs = true };
 }
 
-/// `keptDeal` with the bare one-tile deals where the same meter has them ahead: q_kv on eight simdgroups at every
-/// width, a short K (wq_b) on one up to 48 rows, wo_b on two from 33 rows.
+/// `keptDeal` with the bare one-tile deals where the same meter has them ahead: q_kv on eight simdgroups up to 32
+/// rows and four past that, a short K (wq_b) on one up to 48 rows, wo_b on two from 33 rows.
 pub fn bareDeal(m: usize, n: usize, k: usize) Deal {
     if (k <= 2048) return if (m <= 48) .{ .sg = 1, .tiles = 1, .bare = true } else keptDeal(m, n, k);
-    if (n / 32 < 128) return .{ .sg = 8, .tiles = 1, .bare = true };
+    if (n / 32 < 128) return .{ .sg = if (m <= 32) 8 else 4, .tiles = 1, .bare = true };
     if (m <= 32) return keptDeal(m, n, k);
     return .{ .sg = 2, .tiles = 1, .bare = true };
 }
@@ -194,11 +194,11 @@ pub const pairs_header: [:0]const u8 = ggemm.sentinel(ggemm.inlined(&.{ steel.de
 pub const pairs_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_pairs.metal"));
 pub const kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_kept.metal") ++ "\n#undef kernel\n");
 /// The deals `keptDeal` and `bareDeal` hand out, each its own kernel.
-pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .sg = 2, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 1, .tiles = 1, .bare = true }, .{ .sg = 2, .tiles = 1, .bare = true }, .{ .sg = 8, .tiles = 1, .bare = true } };
+pub const kept_deals = [_]Deal{ .{ .sg = 1, .tiles = 2, .pairs = true }, .{ .sg = 2, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 1 }, .{ .sg = 8, .tiles = 2 }, .{ .sg = 8, .tiles = 2, .pairs = true }, .{ .sg = 8, .tiles = 3 }, .{ .sg = 1, .tiles = 1, .bare = true }, .{ .sg = 2, .tiles = 1, .bare = true }, .{ .sg = 4, .tiles = 1, .bare = true }, .{ .sg = 8, .tiles = 1, .bare = true } };
 /// Each deal's kernel name with today's dequant, then with the short one.
 pub const kept_names = [2][kept_deals.len][*:0]const u8{
-    .{ "dsv41_rows_fp8_kept_sg1_p2", "dsv41_rows_fp8_kept_sg2_p2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_p2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg1_b1", "dsv41_rows_fp8_kept_sg2_b1", "dsv41_rows_fp8_kept_sg8_b1" },
-    .{ "dsv41_rows_fp8_kept_sg1_p2_short", "dsv41_rows_fp8_kept_sg2_p2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_p2_short", "dsv41_rows_fp8_kept_sg8_t3_short", "dsv41_rows_fp8_kept_sg1_b1_short", "dsv41_rows_fp8_kept_sg2_b1_short", "dsv41_rows_fp8_kept_sg8_b1_short" },
+    .{ "dsv41_rows_fp8_kept_sg1_p2", "dsv41_rows_fp8_kept_sg2_p2", "dsv41_rows_fp8_kept_sg8_t1", "dsv41_rows_fp8_kept_sg8_t2", "dsv41_rows_fp8_kept_sg8_p2", "dsv41_rows_fp8_kept_sg8_t3", "dsv41_rows_fp8_kept_sg1_b1", "dsv41_rows_fp8_kept_sg2_b1", "dsv41_rows_fp8_kept_sg4_b1", "dsv41_rows_fp8_kept_sg8_b1" },
+    .{ "dsv41_rows_fp8_kept_sg1_p2_short", "dsv41_rows_fp8_kept_sg2_p2_short", "dsv41_rows_fp8_kept_sg8_t1_short", "dsv41_rows_fp8_kept_sg8_t2_short", "dsv41_rows_fp8_kept_sg8_p2_short", "dsv41_rows_fp8_kept_sg8_t3_short", "dsv41_rows_fp8_kept_sg1_b1_short", "dsv41_rows_fp8_kept_sg2_b1_short", "dsv41_rows_fp8_kept_sg4_b1_short", "dsv41_rows_fp8_kept_sg8_b1_short" },
 };
 
 /// `d`'s place in `kept_deals`.
@@ -488,7 +488,8 @@ test "rows twin: the kept kernel's deal holds every row at each release shape, a
     try t.expectEqual(Deal{ .sg = 8, .tiles = 1 }, keptDeal(58, 1792, 5120));
     try t.expectEqual(Deal{ .sg = 2, .tiles = 2, .pairs = true }, keptDeal(58, 5120, 4096));
     try t.expectEqual(Deal{ .sg = 8, .tiles = 3 }, keptDeal(48, 5120, 4096));
-    try t.expectEqual(Deal{ .sg = 8, .tiles = 1, .bare = true }, bareDeal(40, 1792, 5120));
+    try t.expectEqual(Deal{ .sg = 8, .tiles = 1, .bare = true }, bareDeal(32, 1792, 5120));
+    try t.expectEqual(Deal{ .sg = 4, .tiles = 1, .bare = true }, bareDeal(58, 1792, 5120));
     try t.expectEqual(Deal{ .sg = 1, .tiles = 1, .bare = true }, bareDeal(48, 16384, 1280));
     try t.expectEqual(keptDeal(58, 16384, 1280), bareDeal(58, 16384, 1280));
     try t.expectEqual(Deal{ .sg = 2, .tiles = 1, .bare = true }, bareDeal(58, 5120, 4096));

@@ -1,5 +1,5 @@
 // rows_twin_kept (decode/rows_twin.zig): rows_twin_nax.metal's statements with their free axes dealt another way. The
-// header names the deal: DSV41_KEPT_SG simdgroups a threadgroup (8, 2 or 1), each running 8 / SG of the kernel's eight
+// header names the deal: DSV41_KEPT_SG simdgroups a threadgroup (8, 4, 2 or 1), each running 8 / SG of the kernel's eight
 // K partials one after the other; DSV41_KEPT_NT 16-row tiles, each with its own destination tensor for a whole
 // partial; DSV41_KEPT_SHORT the short dequant; DSV41_KEPT_PAIRS the threadgroup's first two tiles in one 32 x 32 x 16
 // op, whose operands are the two tiles' operands back to back and whose words are the 16-row op's (a third tile, if

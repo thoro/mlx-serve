@@ -1854,12 +1854,12 @@ const QmvTwin = struct {
 const rows_ps_bytes = 7 * 16 * 32 * 4;
 const rows_fp8_l = metal.Launch{ .name = "dsv41_rows_fp8", .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.fp8_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
 const rows_affine_l = metal.Launch{ .name = "dsv41_rows_affine", .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.affine_source, .header = rtwin.nax_header, .tg_bytes = rows_ps_bytes, .offline = false, .min_gen = 17 };
-/// rows_twin_kept.metal at each of `rtwin.kept_deals`: no scratch on one simdgroup, four staged partials a tile on
-/// two, the 16-row kernel's seven on eight.
+/// rows_twin_kept.metal at each of `rtwin.kept_deals`: no scratch on one simdgroup, the staged partials of every
+/// simdgroup past the first on two or four, the 16-row kernel's seven on eight.
 const rows_kept_l = blk: {
     var l: [2][rtwin.kept_deals.len]metal.Launch = undefined;
     for (&l, rtwin.kept_names, .{ false, true }) |*ls, names, short| for (ls, rtwin.kept_deals, names) |*o, d, name| {
-        o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.keptHeader(d, short), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else 4 * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+        o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.fp8_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.keptHeader(d, short), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else (8 - 8 / d.sg) * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
     };
     const final = l;
     break :blk final;
