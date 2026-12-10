@@ -127,6 +127,24 @@ pub fn products(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, tab: []
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
+/// The three pipelines `heads` launches (the logits' with and without the pad, the values'), each run once over
+/// zeros so MLX builds them at load: `hd` the head width, `ms` a state's rows by heads.
+pub fn warmProducts(gpa: std.mem.Allocator, s: mlx.mlx_stream, k: *const Kernels, hd: usize, ms: usize) !void {
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    const wk = 8;
+    const a = try sc.zeros(&.{ ci(2 * ms), ci(hd) }, .float32);
+    const keys = try sc.zeros(&.{ ci(2 * wk), ci(hd) }, .float32);
+    const p = try sc.zeros(&.{ ci(2 * ms), ci(wk) }, .float32);
+    const qk = [_]i32{ 0, 0, wk, @intCast(hd), @intCast(ms), wk, wk - 1, @intCast(hd) };
+    const pv = [_]i32{ 0, 0, @intCast(hd), wk, @intCast(ms), wk, @intCast(hd), wk - 1 };
+    try dsv41.evalAll(&.{
+        try products(&sc, k.gemm, a, keys, &qk, ms, wk, qkDeal(hd, false)),
+        try products(&sc, k.gemm, a, keys, &qk, ms, wk, qkDeal(hd, true)),
+        try products(&sc, k.gemm, p, keys, &pv, ms, hd, pv_deal),
+    });
+}
+
 /// Runs of `heads` that took the products' launch since load (a test reads it to see the path engaged).
 pub var gemm_calls: usize = 0;
 

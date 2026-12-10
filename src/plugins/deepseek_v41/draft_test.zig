@@ -879,6 +879,9 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     }
     const block = m.ds_block;
     defer m.ds_block = block;
+    // The best decode string's `dsv41-hc-mix-decode=pad`: it reaches the draft's 17 to 64 rows too.
+    m.hc_mix_decode = true;
+    m.hc_mix_pad = true;
     const Case = struct { n: usize, b: usize, join: decode.stage_attn.Join = .{}, ctx: ?usize = null, ragged: bool = false, gemm: bool = false };
     const both: decode.stage_attn.Join = .{ .qk = true, .pv = true };
     defer m.stage_join = .{};
@@ -1145,6 +1148,9 @@ test "dsv41 draft pieces ubench: each piece of a pair rank's draft stage alone, 
     const block = m.ds_block;
     defer m.ds_block = block;
     defer m.stage_join = .{};
+    // The best decode string's `dsv41-hc-mix-decode=pad`: it reaches the draft's 17 to 64 rows too.
+    m.hc_mix_decode = true;
+    m.hc_mix_pad = true;
     const Case = struct { n: usize, b: usize, join: bool = false, gemm: bool = false };
     defer m.stage_gemm = .off;
     defer m.stage_ragged = false;

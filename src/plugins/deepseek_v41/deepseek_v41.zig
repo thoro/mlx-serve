@@ -2707,8 +2707,17 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.n_mtp = n_stages;
         if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
         m.stage_join = dkern.stage_attn.Join.parse(env.span(.DSV41_DRAFT_ATTN_JOIN));
-        m.stage_gemm = if (env.on(.DSV41_DRAFT_ATTN_GEMM) and m.stage_attn != null) .on else .off;
-        if (m.stage_gemm == .on) log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes)\n", .{});
+        if (env.on(.DSV41_DRAFT_ATTN_GEMM)) if (m.stage_attn) |*k| {
+            // A run asks `gemmServes` at its own rows; here what no run can change, and the pipelines built.
+            const hd: usize = m.cfg.head_dim;
+            const ms: usize = @as(usize, m.cfg.dsv4_dspark_block_size) * m.cfg.num_attention_heads;
+            if (!device.naxAvailable() or !device.tf32Matmul() or hd != 512) {
+                log.info("deepseek_v41: dsv41-draft-attn-gemm off: MLX does not run a state's products on the NAX kernels the launch copies here (NAX {}, TF32 {}, head width {d})\n", .{ device.naxAvailable(), device.tf32Matmul(), hd });
+            } else if (dkern.stage_attn.warmProducts(gpa, s, k, hd, ms)) |_| {
+                m.stage_gemm = .on;
+                log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes)\n", .{});
+            } else |e| log.warn("deepseek_v41: dsv41-draft-attn-gemm off: a warm-up launch failed ({s})\n", .{@errorName(e)});
+        };
         m.stage_ragged = (env.on(.DSV41_DRAFT_ATTN_RAGGED) or m.stage_gemm == .on) and m.stage_attn != null;
         if (m.stage_ragged) log.info("deepseek_v41: dsv41-draft-attn-ragged: a batched draft's states with windows of different lengths share the stage attention's softmax (rows of one sum class a call)\n", .{});
         if (m.stage_join.qk or m.stage_join.pv) log.info("deepseek_v41: dsv41-draft-attn-join: a batched draft's stage attention takes one product over its states for{s}{s}\n", .{ if (m.stage_join.qk) " the logits" else "", if (m.stage_join.pv) " the values" else "" });
