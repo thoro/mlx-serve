@@ -809,11 +809,23 @@ test "dsv41 host early: a draft handed to the GPU stage by stage drafts the same
         try testing.expectEqual(off[0], on[0]);
         try testing.expectEqual(@as(usize, 0), off[1]);
         try testing.expectEqual(@as(usize, 0), on[1]);
+        // `dsv41-read-cpu` on top: the ids and confidences read through the CPU stream are the same words.
+        m.read_cpu = true;
+        defer m.read_cpu = false;
+        const r0 = m.cpu_reads;
+        var read: [dsv41.region_rows]dsv41.DsparkDraft = undefined;
+        const cpu = try e.draft(n, .stages, &read);
+        defer freeDrafts(gpa, read[0..n]);
+        try testing.expectEqual(@as(u64, 2), m.cpu_reads - r0);
+        try testing.expectEqual(off[0], cpu[0]);
+        try testing.expectEqual(@as(usize, 0), cpu[1]);
         var peak: f32 = 0;
-        for (want[0..n], got[0..n]) |a, b| {
-            try testing.expectEqualSlices(u32, a.ids, b.ids);
-            try testing.expectEqual(a.len, b.len);
-            try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+        for (want[0..n], got[0..n], read[0..n]) |a, b, c| {
+            for ([_]dsv41.DsparkDraft{ b, c }) |x| {
+                try testing.expectEqualSlices(u32, a.ids, x.ids);
+                try testing.expectEqual(a.len, x.len);
+                try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(x.confidence)));
+            }
             for (a.confidence) |v| peak = @max(peak, @abs(v));
         }
         try testing.expect(peak > 0);
@@ -921,6 +933,67 @@ test "dsv41 host early: a group verify whose first layer hands its projections o
     const b = try e.verify(1, 2, 8, false);
     defer gpa.free(b.logits);
     try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+}
+
+test "dsv41 read cpu: a group verify's and a lone verify's greedy ids read through the CPU stream are the ids read from the GPU" {
+    if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var e: EarlyVerify = undefined;
+    try e.init(gpa);
+    defer e.deinit();
+    const m = e.fx.m;
+    const N = EarlyVerify.N;
+    m.head_argmax_gather = true;
+    var got: [2][]i32 = undefined;
+    var lone: [2][]i32 = undefined;
+    var made: usize = 0;
+    defer for (got[0..made], lone[0..made]) |a, b| {
+        gpa.free(a);
+        gpa.free(b);
+    };
+    for (0..2) |set| {
+        m.read_cpu = set == 1;
+        defer m.read_cpu = false;
+        const r0 = m.cpu_reads;
+        var blocks: [N][3]u32 = undefined;
+        var chunks: [N][]const u32 = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const gens: [N]u64 = @splat(0);
+        for (&blocks, &chunks, &ptrs, &e.sets[set], 0..) |*b, *ch, *p, *st, s| {
+            for (b, 0..) |*t, j| t.* = @intCast((s * 131 + j * 977 + 1) % EarlyVerify.vocab);
+            ch.* = b;
+            p.* = st;
+        }
+        const ids = try dsv41.extendBatchedOutput(m, gpa, &ptrs, &gens, &chunks, true, dsv41.HeadPicks{});
+        const group = blk: {
+            defer _ = mlx.mlx_array_free(ids);
+            break :blk try dsv41.hostI32(ids);
+        };
+        errdefer gpa.free(group);
+        for (ptrs) |st| try dsv41.finishVerify(m, gpa, st, 3);
+        // A lone verify of 6 rows on the first state.
+        const st = &e.sets[set][0];
+        try dsv41.armVerify(st, m.n_layers);
+        const l = try dsv41.extend(m, gpa, st, &.{ 11, 222, 3333, 4444, 555, 66 }, .greedy_ids);
+        const one = blk: {
+            defer _ = mlx.mlx_array_free(l);
+            break :blk try dsv41.hostI32(l);
+        };
+        errdefer gpa.free(one);
+        try dsv41.finishVerify(m, gpa, st, 6);
+        try testing.expectEqual(@as(u64, if (set == 1) 2 else 0), m.cpu_reads - r0);
+        got[set] = group;
+        lone[set] = one;
+        made += 1;
+    }
+    try testing.expectEqual(@as(usize, 3 * N), got[0].len);
+    try testing.expectEqual(@as(usize, 6), lone[0].len);
+    try testing.expectEqualSlices(i32, got[0], got[1]);
+    try testing.expectEqualSlices(i32, lone[0], lone[1]);
+    // The ids are not one constant: a read of the wrong words would show.
+    var distinct = false;
+    for (got[0]) |v| distinct = distinct or v != got[0][0];
+    try testing.expect(distinct);
 }
 
 test "dsv41 host gaps ubench: a pair rank's draft and group verify, whole and handed over early, with the host's gap, build and wait (DSV41_DEC_UBENCH)" {

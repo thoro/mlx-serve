@@ -732,6 +732,9 @@ pub const Dsv41Model = struct {
     gaps: hgaps.Gaps = .{},
     /// `dsv41-host-early`: work handed to the GPU while the host still builds the rest of its pass (`HostEarly`).
     early: HostEarly = .{},
+    /// `dsv41-read-cpu`: a round's read-backs reach the host through a CPU-stream view (`cpuRead`), counted.
+    read_cpu: bool = false,
+    cpu_reads: u64 = 0,
     /// `dsv41-solo-wo-b`: a tensor rank's wo_b for a lone decode call of `solo_wo_b_from` rows or more runs on
     /// `rows_twin` (`woBSmall`). The call's own words, so each rank reads its own.
     solo_wo_b: bool = false,
@@ -2514,6 +2517,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.gaps = .{ .every = env.int(.DSV41_HOST_GAPS, u32, 0), .rank = if (opts.tp) |t| t.rank else 0 };
     if (m.gaps.every != 0) log.info("deepseek_v41: dsv41-host-gaps: a [dsv41-host-gaps] line a pass kind every {d} decode passes\n", .{m.gaps.every});
+    m.read_cpu = env.on(.DSV41_READ_CPU) and mlx.streamIsGpu(s);
+    if (m.read_cpu) log.info("deepseek_v41: dsv41-read-cpu: a round's drafted ids, confidences and verified ids reach the host through a CPU-stream view\n", .{});
     m.early = HostEarly.fromEnv();
     if (m.early.draft != .off or m.early.verify) log.info("deepseek_v41: dsv41-host-early: {s}{s}\n", .{ if (m.early.draft != .off) "a draft is handed to the GPU stage by stage; " else "", if (m.early.verify) "a group verify's first layer hands its projections over before the rest is built" else "" });
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
@@ -6877,6 +6882,21 @@ pub const HostEarly = struct {
     }
 };
 
+/// `Dsv41Model.read_cpu`: `x` (4-byte words) as the host reads it back, the same bits and dtype through two views on the
+/// CPU stream. MLX hands a GPU result to a CPU-stream op through its fence, and the host learns of that sooner than of
+/// the command buffer's end. Build it in the evaluation that makes `x`.
+fn cpuRead(sc: *Scope, m: *Dsv41Model, x: A) !A {
+    const dt = mlx.mlx_array_dtype(x);
+    if (!m.read_cpu or (dt != .int32 and dt != .float32)) return x;
+    m.cpu_reads += 1;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var words = mlx.mlx_array_new();
+    const w = try sc.res(mlx.mlx_view(&words, x, .uint32, cpu), &words);
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_view(&o, w, dt, cpu), &o);
+}
+
 /// The host has `kind`'s result back: its pass ends (`Dsv41Model.gaps`), and the GPU has nothing queued until the next
 /// commit (`Dsv41Model.gap_spin`; a plain step's first layer is already queued).
 pub fn hostRead(m: *Dsv41Model, kind: hgaps.Kind) void {
@@ -8341,7 +8361,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try headIds(&sc, m, h, false, .{}, &.{}) else try headLogits(&sc, m, h, false);
+    const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try cpuRead(&sc, m, try headIds(&sc, m, h, false, .{}, &.{})) else try headLogits(&sc, m, h, false);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -11887,7 +11907,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
     const h = try sc.concat(rows, 0);
-    const logits = if (picks) |p| try headIds(&sc, m, h, true, p, chunks) else try headLogits(&sc, m, h, true);
+    const logits = if (picks) |p| try cpuRead(&sc, m, try headIds(&sc, m, h, true, p, chunks)) else try headLogits(&sc, m, h, true);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -12623,7 +12643,10 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
     for (firsts, t1s) |*f, t| f.* = @intCast(t);
-    return draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+    const g = try draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+    if (!m.read_cpu or keep_logits) return g;
+    const read = try cpuRead(sc, m, g.ids);
+    return .{ .ids = read, .conf = if (wantsConfidence(m)) try cpuRead(sc, m, g.conf) else read, .logits = read };
 }
 
 fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
