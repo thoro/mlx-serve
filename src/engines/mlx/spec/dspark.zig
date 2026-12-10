@@ -117,7 +117,7 @@ fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
     const c = &self.xfm.dspark_solo_cost;
     if (!solo_logged) {
         solo_logged = true;
-        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, then measured; rows priced at the request's own rate\n", .{ c.verifyMs(1), c.verifyMs(6), c.draftMs() });
+        log.info("[dspark-solo] measured round costs engaged: verify {d:.1} ms at 1 row, {d:.1} at 6, draft {d:.1}, then measured; rows priced at the request's own rate; measured acceptance floors {s}\n", .{ c.verifyMs(1), c.verifyMs(6), c.draftMs(), if (env.on(.DSV41_SOLO_PRIOR_FLOOR)) "a confidence bin's prior (dsv41-solo-prior-floor)" else "a draft's estimate" });
     }
     return c.costs();
 }
@@ -781,7 +781,14 @@ fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Cali
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
     const r = rate orelse return dflash_policy.chooseRows(p[0..n], costs);
-    if (acc) |a| dflash_policy.floorMeasured(a, p[0..n]);
+    if (acc) |a| {
+        if (env.on(.DSV41_SOLO_PRIOR_FLOOR)) {
+            // The measured acceptance floors each bin's prior in place of the estimate (`probabilityAbove`).
+            var m: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+            dflash_policy.measuredPlaces(a, m[0..n]);
+            for (conf_logits[0..n], p[0..n], m[0..n]) |c, *o, f| o.* = calib.probabilityAbove(sigmoid(c), f);
+        } else dflash_policy.floorMeasured(a, p[0..n]);
+    }
     return dflash_policy.chooseRowsAt(p[0..n], costs, r);
 }
 

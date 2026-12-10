@@ -1524,7 +1524,9 @@ test "chooseRowsAt: a row is bought when its expected tokens beat its verify tim
 /// (1 - mean[j]) conc). The chooser sees `q * bias` (a head the calibration has not caught up with when below 1), and
 /// with `floor` the request's measured acceptance by place. `solo`: rows on the solo table at the request's rate, else on
 /// the GLM ladder at the round's own rate.
-const Lone = struct { mean: [5]f32, conc: f32 = 4, solo: bool = true, bias: f32 = 1, floor: bool = true };
+/// `bins`: the chooser reads `q * bias` through the request's confidence bins (`Calibration`), which learn from the
+/// drafts it verifies; `prior_floor`: the measured acceptance then floors a bin's prior (`dsv41-solo-prior-floor`).
+const Lone = struct { mean: [5]f32, conc: f32 = 4, solo: bool = true, bias: f32 = 1, floor: bool = true, bins: bool = false, prior_floor: bool = false };
 
 /// `lone`'s ticks until it emits `want` tokens: tokens a ms, and the rows' histogram.
 fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
@@ -1534,6 +1536,7 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
     var rate: RoundRate = .{};
     var acc: spec_rounds.Acceptance = .{ .prior = 0 };
     var back: Drafting = .{};
+    var calib: Calibration = .{ .head = true };
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     var ms: f32 = 0;
@@ -1551,7 +1554,9 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
         measuredPlaces(&acc, &measured);
         for (&q, &p, lone.mean, measured) |*x, *y, m, a| {
             x.* = betaDraw(rnd, m * lone.conc, (1 - m) * lone.conc);
-            y.* = if (lone.floor) @max(x.* * lone.bias, a) else x.* * lone.bias;
+            const read = @min(x.* * lone.bias, 1);
+            const est = if (!lone.bins) read else if (lone.prior_floor) calib.probabilityAbove(read, a) else calib.probability(read);
+            y.* = if (lone.floor and !lone.prior_floor) @max(est, a) else est;
         }
         const choice = if (lone.solo) chooseRowsAt(&p, &cost.costs(), rate.rate(plain)) else chooseRows(&p, &priorCosts(plain));
         const rows = choice.rows;
@@ -1562,6 +1567,10 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
         ms += took;
         tokens += kept + 1;
         acc.observe(rows - 1, kept);
+        for (q[0 .. rows - 1], 0..) |x, k| {
+            if (k > kept) break;
+            calib.observe(@min(x * lone.bias, 1), k < kept);
+        }
         if (lone.solo) {
             cost.sample(rows, verify[rows]);
             cost.sampleDraft(3.4);
@@ -1649,6 +1658,30 @@ test "measuredPlaces: a head the calibration under-rates still verifies code dee
     const right = loneMean(.{ .mean = CODE_PLACES, .floor = false }, 5);
     const right_floored = loneMean(.{ .mean = CODE_PLACES }, 5);
     try testing.expect(right_floored.rate > 0.97 * right.rate);
+}
+
+test "probabilityAbove in a lone request: where rounds differ the head's ranking picks the rows, past the floored estimate and the GLM ladder; prose keeps its gain" {
+    // Code whose rounds differ (acceptance spread wide around each place's mean), read through the confidence bins.
+    const spread: Lone = .{ .mean = .{ 0.84, 0.73, 0.66, 0.82, 0.66 }, .conc = 1, .bins = true };
+    var prior = spread;
+    prior.prior_floor = true;
+    var glm = spread;
+    glm.solo = false;
+    glm.floor = false;
+    const p = loneMean(prior, 6);
+    const floored = loneMean(spread, 6);
+    // The floored estimate verifies the whole block nearly every round; the floored prior only where it pays.
+    try testing.expect(floored.deep > 0.9 and p.deep < 0.6);
+    try testing.expect(p.rate > 1.05 * floored.rate and p.rate > 1.02 * loneMean(glm, 6).rate);
+    // Prose: as the floored estimate within 2%, and past the GLM ladder.
+    const prose: Lone = .{ .mean = PROSE_PLACES, .bins = true };
+    var prose_prior = prose;
+    prose_prior.prior_floor = true;
+    var prose_glm = prose;
+    prose_glm.solo = false;
+    prose_glm.floor = false;
+    const pp = loneMean(prose_prior, 5).rate;
+    try testing.expect(pp > 0.98 * loneMean(prose, 5).rate and pp > 1.04 * loneMean(prose_glm, 5).rate);
 }
 
 test "Drafting.groupStages: a forced depth decides over the buckets and the backoff, and buckets never ask the backoff" {

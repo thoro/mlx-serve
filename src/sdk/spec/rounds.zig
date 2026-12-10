@@ -80,8 +80,15 @@ pub const Calibration = struct {
     }
 
     pub fn probability(self: *const Calibration, conf: f32) f32 {
+        return self.probabilityAbove(conf, 0);
+    }
+
+    /// `probability` with the bin's prior no lower than `floor` (the request's measured acceptance at the draft's
+    /// place): a bin the drafter under-rates is still verified, and once verified its own rounds price it, so the
+    /// drafter's ranking of drafts is kept where a floor on the estimate would flatten it.
+    pub fn probabilityAbove(self: *const Calibration, conf: f32, floor: f32) f32 {
         const b = bin(conf);
-        return (self.hit[b] + PRIOR_WEIGHT * self.prior(conf)) / (self.seen[b] + PRIOR_WEIGHT);
+        return (self.hit[b] + PRIOR_WEIGHT * @max(self.prior(conf), floor)) / (self.seen[b] + PRIOR_WEIGHT);
     }
 
     pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
@@ -460,6 +467,18 @@ test "CopyStats: a strong match starts trusted, and misses teach it otherwise" {
     var d = CopyStats{};
     for (0..12) |_| d.observe(20, 14, 14);
     try testing.expect(d.probability(20) > 0.9);
+}
+
+test "Calibration.probabilityAbove: a floor lifts a bin the head under-rates until it is verified, then the bin's own rounds price it" {
+    var c: Calibration = .{ .head = true };
+    // Unverified: the head's 0.3 reads as the floor.
+    try testing.expectApproxEqAbs(@as(f32, 0.8), c.probabilityAbove(0.3, 0.8), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.3), c.probabilityAbove(0.3, 0), 1e-6);
+    try testing.expectEqual(c.probability(0.3), c.probabilityAbove(0.3, 0));
+    // Verified and refused 30 times: the floor no longer holds the bin up, and another bin still reads it.
+    for (0..30) |_| c.observe(0.3, false);
+    try testing.expect(c.probabilityAbove(0.3, 0.8) < 0.15);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), c.probabilityAbove(0.5, 0.8), 1e-6);
 }
 
 test "Calibration: a head prior reads the drafter's confidence as its acceptance until verifies say otherwise" {
