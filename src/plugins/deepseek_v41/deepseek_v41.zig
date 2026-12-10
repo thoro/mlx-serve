@@ -21940,7 +21940,8 @@ test "dsv41 route ubench: a tensor rank's router over a half's 8192 own rows, it
     };
     for (&t) |*a| std.mem.sort(f64, a, {}, std.sort.asc(f64));
     const tflop = 2.0 * @as(f64, @floatFromInt(rows * dim(ly.gate_w, 0) * m.cfg.hidden_size)) / 1e12;
-    std.debug.print("\n[route-ub] {d} rows by {d} experts: logits {d:.3} ms ({d:.3}-{d:.3}, {d:.1} TFLOP/s), logits + picks {d:.3} ms ({d:.3}-{d:.3}), with the picks' cast and the logits kept {d:.3} ms; 40 half-layers a 32768-row chunk: {d:.0} ms\n", .{ rows, dim(ly.gate_w, 0), t[0][reps / 2], t[0][0], t[0][reps - 1], tflop / (t[0][reps / 2] / 1e3), t[1][reps / 2], t[1][0], t[1][reps - 1], t[2][reps / 2], t[1][reps / 2] * 40 });
+    std.debug.print("\n[route-ub] {d} rows by {d} experts: logits {d:.3} ms ({d:.3}-{d:.3}, {d:.1} TFLOP/s)\n", .{ rows, dim(ly.gate_w, 0), t[0][reps / 2], t[0][0], t[0][reps - 1], tflop / (t[0][reps / 2] / 1e3) });
+    std.debug.print("\n[route-ub] logits + picks {d:.3} ms ({d:.3}-{d:.3}), with the cast and the logits kept {d:.3} ms; 40 half-layers a chunk: {d:.0} ms\n", .{ t[1][reps / 2], t[1][0], t[1][reps - 1], t[2][reps / 2], t[1][reps / 2] * 40 });
 }
 
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {
