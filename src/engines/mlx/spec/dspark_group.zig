@@ -198,6 +198,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     // slot with no token left for a draft does not stage.
     const gate_plain = measured and env.on(.DSV41_GROUP_GATE_PLAIN);
     const conf_trace = env.on(.DSPARK_CONF_TRACE);
+    const prior_floor = measured and env.on(.DSV41_GROUP_PRIOR_FLOOR);
     const gm = &xfm.dspark_group_measured;
     const block = dsv41_mod.groupBlock(mdl);
     // Measured: a slot's own backoff decides whether it would draft, the group's whether any slot does this round.
@@ -274,7 +275,14 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             .plain => unreachable,
         };
         // Measured: a drafted slot's draft is priced at no less than its own measured acceptance at its place.
-        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
+        // `dsv41-group-prior-floor`: the measured acceptance floors its confidence bin's prior instead.
+        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| {
+            if (prior_floor) {
+                var conf: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+                for (conf[0..avail], d.confidence[0..avail]) |*o, c| o.* = dspark.sigmoid(c);
+                dflash_policy.priorFloored(&pol.calib, &pol.acc, conf[0..avail], probs[k][0..avail]);
+            } else dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
+        };
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;

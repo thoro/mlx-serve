@@ -1670,8 +1670,8 @@ test "deepseek_v41 served: measured group rounds of 16 slots (dsv41-group-costs)
     try measuredGroupRounds("dsv41-group-costs");
 }
 
-test "deepseek_v41 served: measured group rounds with the gate at the plain step (dsv41-group-gate-plain) and the confidence trace run the same rounds" {
-    try measuredGroupRounds("dsv41-group-costs,dsv41-group-gate-plain,dspark-conf-trace");
+test "deepseek_v41 served: measured group rounds with the gate at the plain step (dsv41-group-gate-plain), the floor on the bin's prior and the confidence trace run the same rounds" {
+    try measuredGroupRounds("dsv41-group-costs,dsv41-group-gate-plain,dsv41-group-prior-floor,dspark-conf-trace");
 }
 
 fn measuredGroupRounds(comptime diag: [:0]const u8) !void {

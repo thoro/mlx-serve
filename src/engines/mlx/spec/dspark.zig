@@ -783,10 +783,9 @@ fn dsparkVerifyChoice(conf_logits: []const f32, calib: *const dflash_policy.Cali
     const r = rate orelse return dflash_policy.chooseRows(p[0..n], costs);
     if (acc) |a| {
         if (env.on(.DSV41_SOLO_PRIOR_FLOOR)) {
-            // The measured acceptance floors each bin's prior in place of the estimate (`probabilityAbove`).
-            var m: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-            dflash_policy.measuredPlaces(a, m[0..n]);
-            for (conf_logits[0..n], p[0..n], m[0..n]) |c, *o, f| o.* = calib.probabilityAbove(sigmoid(c), f);
+            var conf: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+            for (conf_logits[0..n], conf[0..n]) |c, *o| o.* = sigmoid(c);
+            dflash_policy.priorFloored(calib, a, conf[0..n], p[0..n]);
         } else dflash_policy.floorMeasured(a, p[0..n]);
     }
     return dflash_policy.chooseRowsAt(p[0..n], costs, r);
