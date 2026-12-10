@@ -241,11 +241,6 @@ pub fn selectG(sc: *Scope, g: Geom, k: *const Kernels, a: Args) !?Out {
 /// candidate blocks, `n` at most `g.k`. The direct pick keeps min(k, n) = n keys whatever their scores, so row r holds
 /// the ids it reaches, (p0 + r + 1) / ratio of them, ascending, then -1. Null where `select` would not take the call.
 pub fn reachPicks(sc: *Scope, g: Geom, k: *const Kernels, rows: usize, n: usize, p0: usize, ratio: usize) !?A {
-    return reachPicksAt(sc, g, k, rows, n, p0, ratio);
-}
-
-/// `reachPicks` at positions from `p0`: a planted control's shifted rows.
-pub fn reachPicksAt(sc: *Scope, g: Geom, k: *const Kernels, rows: usize, n: usize, p0: usize, ratio: usize) !?A {
     if (!mlx.streamIsGpu(sc.s) or rows < 1 or rows > decode.max_rows or n < 1 or n > g.k or g.k > 1024 or g.bs == 0 or g.kb == 0 or ratio == 0) return null;
     const tg: usize = @intCast(k.tg);
     if (ceilDiv(n, g.bs) > g.kb or n > route_ept * tg or pickPlan(g, tg, rows, n, false) == null) return null;

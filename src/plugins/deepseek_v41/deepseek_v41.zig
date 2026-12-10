@@ -5184,13 +5184,13 @@ fn compressProjected(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *con
 /// `DecBatch.rope`, then each state's rows appended. Every op is a group's or a row's own, and a pair's max and sum
 /// do not depend on order, so a state gets its own chain's words. False, no state moved, where it does not serve.
 fn compressBatch(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A) !bool {
-    return if (m.layers[li].ratio == 1) compressRowsAt(sc, m, b, states, sp, li, proj, 0) else compressBatchAt(sc, m, b, states, sp, li, proj, 0);
+    return if (m.layers[li].ratio == 1) compressRows(sc, m, b, states, sp, li, proj) else compressBatchAt(sc, m, b, states, sp, li, proj, 0);
 }
 
 /// `compressBatch` at a ratio-1 KV source: a row is a group and there is no open group. `proj` `[R, head_dim]` is the
 /// batch's compressor rows, a state's its own call's words (`stateCalls`); rms-normed, the index keys on the gemv
 /// twin, both roped at the row's position, each state's rows appended.
-fn compressRowsAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A, shift: i32) !bool {
+fn compressRows(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A) !bool {
     const c = &m.cfg;
     const ly = &m.layers[li];
     const cw = &(ly.comp orelse return false);
@@ -5199,7 +5199,7 @@ fn compressRowsAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []cons
     var pos_v: [dec_rows]i32 = undefined;
     for (states, 0..) |st, k| {
         const lo, const hi = sp.bounds(k);
-        for (pos_v[lo..hi], 0..) |*o, j| o.* = @as(i32, @intCast(st.n + j)) + shift;
+        for (pos_v[lo..hi], 0..) |*o, j| o.* = @intCast(st.n + j);
     }
     const pos = try sc.ints(pos_v[0..R], &.{ci(R)});
     var latent = try sc.rms(proj, cw.norm, c.rms_norm_eps);
@@ -21573,7 +21573,7 @@ test "dsv41 verify idx short: a decode call whose rows reach at most 512 index k
             checked += 1;
             // Planted: the rows read one position back (the last row loses its last key).
             if (p0 < r) continue;
-            const off = (try dkern.topk.reachPicksAt(&sc, dkern.topk.Geom.of(m), kt, rows, nb, p0 - r, r)).?;
+            const off = (try dkern.topk.reachPicks(&sc, dkern.topk.Geom.of(m), kt, rows, nb, p0 - r, r)).?;
             try testing.expect(!try fixture.sameWords(picks[0], off));
             planted += 1;
         };
