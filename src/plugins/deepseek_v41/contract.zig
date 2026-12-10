@@ -4923,28 +4923,28 @@ fn registerGate(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
-    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true, .rc = 4 }, .{
-        .name = "dsv41 gate (router logits, 4 experts and 4 rows a simdgroup, bf16 by words)",
+    try kit.add(set, Gate, &gate_l, .{ .ec = 2 }, .{
+        .name = "dsv41 gate (router logits, 2 experts a simdgroup)",
         .accum = .f32,
         .depth = depthK,
         .out = .f32,
-        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .tiles = .{ .{}, .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
-    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true }, .{
-        .name = "dsv41 gate (router logits, 4 experts a simdgroup, bf16 by words)",
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 2, .words = true, .rc = 4 }, .{
+        .name = "dsv41 gate (router logits, 2 experts and 4 rows a simdgroup, bf16 by words)",
         .accum = .f32,
         .depth = depthK,
         .out = .f32,
-        .tiles = .{ .{}, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
-    try kit.add(set, Gate, &gate_l, .{ .ec = 4 }, .{
-        .name = "dsv41 gate (router logits, 4 experts a simdgroup)",
+    if (act == .bfloat16) try kit.add(set, Gate, &gate_l, .{ .ec = 4, .words = true, .rc = 2 }, .{
+        .name = "dsv41 gate (router logits, 4 experts and 2 rows a simdgroup, bf16 by words)",
         .accum = .f32,
         .depth = depthK,
         .out = .f32,
-        .tiles = .{ .{}, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
+        .tiles = .{ .{ .size = 2, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
 }

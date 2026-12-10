@@ -101,20 +101,18 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
     .{ .name = "plan", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
-    .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
-    .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true } },
-    .{ .name = "gate4w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 2 } },
-    .{ .name = "gate4w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 4 } },
     .{ .name = "gate2w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 4 } },
-    .{ .name = "gate2w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = true, .gate_rows = 2 } },
-    .{ .name = "gate1w-r4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = true, .gate_rows = 4 } },
-    .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
+    .{ .name = "gate4w-r2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true, .gate_rows = 2 } },
+    .{ .name = "plan-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true } },
+    .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4 } },
+    .{ .name = "rg2", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096 } },
     .{ .name = "rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096 } },
-    .{ .name = "m2-rg3", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
-    .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
     .{ .name = "rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
-    .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true, .srg = 4 } },
-    .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true, .srg = 4 } },
+    .{ .name = "rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .srg = 4 } },
+    .{ .name = "plan-sdw-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .srg = 4 } },
+    .{ .name = "plan-sdw-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .srg = 4 } },
+    .{ .name = "m2-rg2-s4", .t = .{ .rg = 2, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
+    .{ .name = "m2-rg3-s4", .t = .{ .rg = 3, .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .srg = 4 } },
 };
 
 /// `name`'s place in `deals`.
@@ -1492,7 +1490,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "gate4w", "gate4w-r2", "gate4w-r4", "gate2w-r2", "gate2w-r4", "gate1w-r4", "m2", "m2-rg3-s4" };
+const ffn_deals = [_][]const u8{ "default", "gate2w-r4", "gate4w-r2", "m2", "m2-rg2-s4", "m2-rg3-s4" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -2132,7 +2130,7 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
 
 /// Deals the routes bench no longer times.
 fn benchSkips(name: []const u8) bool {
-    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g8192", "cs2-dc4-split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192" }) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
 
