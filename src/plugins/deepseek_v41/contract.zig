@@ -4912,11 +4912,8 @@ const swiglu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN gate sum
 
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
-pub fn register(set: *kc.Set) !void {
-    try @import("prompt/moe_csort_contract.zig").register(set);
-    try @import("decode/decode.zig").register(set);
-    try registerStreamed(set);
-    try registerBatch(set);
+/// The router gate: a simdgroup an expert, 4 experts a simdgroup, and those by bf16 words.
+fn registerGate(set: *kc.Set) !void {
     try kit.add(set, Gate, &gate_l, .{}, .{
         .name = "dsv41 gate (router logits)",
         .accum = .f32,
@@ -4941,6 +4938,24 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
     });
+}
+
+test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try registerGate(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+pub fn register(set: *kc.Set) !void {
+    try @import("prompt/moe_csort_contract.zig").register(set);
+    try @import("decode/decode.zig").register(set);
+    try registerStreamed(set);
+    try registerBatch(set);
+    try registerGate(set);
     try kit.add(set, DenseF32x, &dense_l, .{}, .{
         .name = "dsv41 dense_f32x (compressor wkv)",
         .accum = .f32,

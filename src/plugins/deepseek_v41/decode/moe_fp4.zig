@@ -23,9 +23,6 @@ pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/d
 pub const max_rows = dsv41.region_rows;
 
 pub const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
-/// The twin's header with `dec_fp4_word` decoding by bit fields (`Tune.dec` 1 and 2): the same floats.
-pub const TWIN_HEADER_DEC1 = "#define DEC_FP4_BITS 1\n" ++ TWIN_HEADER;
-pub const TWIN_HEADER_DEC2 = "#define DEC_FP4_BITS 2\n" ++ TWIN_HEADER;
 pub const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
 pub const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
 pub const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
@@ -47,22 +44,8 @@ pub const twin_rows = 64;
 pub const twin_from = 8;
 /// The twin's threadgroups unless a deal says otherwise: eight simdgroups.
 const twin_threads = 256;
-/// The plan's threadgroup: one, of `twin_threads`, or of `plan_wide` where a simdgroup takes a slot.
+/// The plan's threadgroup: one, of `twin_threads`.
 const plan_threads = twin_threads;
-const plan_wide = 1024;
-
-fn planThreads(mode: u8) usize {
-    return switch (mode) {
-        2 => plan_wide,
-        4 => 512,
-        else => plan_threads,
-    };
-}
-
-/// The plan kernel's FAST for a deal's `plan`.
-fn planFast(mode: u8) usize {
-    return @min(mode, 3);
-}
 
 /// How the twin deals its work; every choice gives each row the same words (`deals` names them). The field defaults
 /// are the plain deal (`base`); `twin_tune` is the one that runs.
@@ -79,40 +62,18 @@ pub const Tune = struct {
     split: bool = false,
     /// Threads a threadgroup of the gate/up and down passes.
     tg: u16 = twin_threads,
-    /// How the plan kernel counts (its FAST): 0 a thread an expert, 1 a thread a slot, 2 a simdgroup a slot, 3 counts
-    /// and row bits (m1's), 4 the same in one threadgroup of 512.
-    plan: u8 = 0,
+    /// The plan kernel counts an expert's slots from its slots' own threads and row bits (its FAST), not by a walk of
+    /// every slot.
+    plan: bool = false,
     /// Experts a simdgroup of the router's gate takes (`gateRows`), one sum a lane each.
     gate: u8 = 1,
-    /// The gate loads bf16 x and gate rows eight values a load (0: one by one); 2: its experts' sums take their
-    /// products in turn.
-    gate_words: u8 = 0,
-    /// From this many rows (0: never) the passes are dealt over `hi_groups` threadgroups and a down lane sums `hi_dc`
-    /// columns: more rows leave more slots a pass, and those passes are bound by their x loads.
-    hi_from: u8 = 0,
-    hi_groups: u16 = 8192,
-    hi_dc: u8 = 4,
-    /// The shared expert's gate/up pass reads a row's x once for its `cs` columns, its codes as uint4 (0: off); 2: its
-    /// sums take their products in turn.
-    sx: u8 = 0,
+    /// The gate loads bf16 x and gate rows eight values a load.
+    gate_words: bool = false,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
-    /// How the routed passes decode a word of codes: 0 masks and an or, 1 and 2 bit fields (`TWIN_HEADER_DEC1`, `2`).
-    dec: u8 = 0,
-    /// The shared expert's passes sit evenly among the routed ones in the item order, not ahead of them.
-    mix: bool = false,
     /// A bench's probe, never a named deal: the shared expert's passes are skipped (its slot is left unwritten), so
     /// the difference to the whole twin is the shared expert's time.
     probe_no_shared: bool = false,
-
-    /// The deal a call of `rows` rows runs (`hi_from`).
-    pub fn at(t: Tune, rows: usize) Tune {
-        if (t.hi_from == 0 or rows < t.hi_from) return t;
-        var hi = t;
-        hi.groups = t.hi_groups;
-        hi.dc = t.hi_dc;
-        return hi;
-    }
 };
 pub const twin_tune: Tune = .{ .cs = 2, .split = true, .groups = 4096 };
 
@@ -129,32 +90,11 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "cs2-dc4-split-gmax", .t = .{ .cs = 2, .dc = 4, .split = true, .groups = 65535 } },
     .{ .name = "cs2-split-gmax-t128", .t = .{ .cs = 2, .split = true, .groups = 65535, .tg = 128 } },
     .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
-    .{ .name = "plan1", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 1 } },
-    .{ .name = "plan2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2 } },
-    .{ .name = "plan3", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 3 } },
-    .{ .name = "plan4", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 4 } },
-    .{ .name = "gate2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2 } },
-    .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
-    .{ .name = "gate8", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8 } },
-    .{ .name = "gate1w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate_words = 1 } },
-    .{ .name = "gate2w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = 1 } },
-    .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = 1 } },
-    .{ .name = "gate8w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = 1 } },
-    .{ .name = "gate2i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2, .gate_words = 2 } },
-    .{ .name = "gate4i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = 2 } },
-    .{ .name = "gate8i", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8, .gate_words = 2 } },
-    .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1 } },
-    .{ .name = "sxi", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 2 } },
-    .{ .name = "dec1", .t = .{ .cs = 2, .split = true, .groups = 4096, .dec = 1 } },
-    .{ .name = "dec2", .t = .{ .cs = 2, .split = true, .groups = 4096, .dec = 2 } },
-    .{ .name = "mix", .t = .{ .cs = 2, .split = true, .groups = 4096, .mix = true } },
+    .{ .name = "plan", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
-    .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1, .sdw = true } },
-    .{ .name = "rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 52 } },
-    .{ .name = "rows40", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 40 } },
-    .{ .name = "sx-rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = 1, .hi_from = 52 } },
-    .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52 } },
-    .{ .name = "m2-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52, .sx = 1 } },
+    .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
+    .{ .name = "gate4w", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4, .gate_words = true } },
+    .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 4, .gate_words = true } },
 };
 
 /// `name`'s place in `deals`.
@@ -178,19 +118,16 @@ pub const Kernels = struct {
     twin_up: mlx.mlx_fast_metal_kernel,
     twin_down: mlx.mlx_fast_metal_kernel,
     twin_sum: mlx.mlx_fast_metal_kernel,
-    /// `twin_up` and `twin_down` over `TWIN_HEADER_DEC1` and `TWIN_HEADER_DEC2`.
-    twin_up_dec: [2]mlx.mlx_fast_metal_kernel,
-    twin_down_dec: [2]mlx.mlx_fast_metal_kernel,
     lim: A,
 
     pub fn deinit(self: Kernels) void {
-        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum, self.twin_up_dec[0], self.twin_up_dec[1], self.twin_down_dec[0], self.twin_down_dec[1] }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
-    var ks: [10]mlx.mlx_fast_metal_kernel = undefined;
+    var ks: [6]mlx.mlx_fast_metal_kernel = undefined;
     var made: usize = 0;
     errdefer for (ks[0..made]) |k| {
         _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -202,16 +139,12 @@ pub fn build(limit: f32) !Kernels {
         .{ "dsv41_dec_moe_fp4_twin_up", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER },
         .{ "dsv41_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER },
         .{ "dsv41_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, "out", TWIN_SUM_SOURCE, "" },
-        .{ "dsv41_dec_moe_fp4_twin_up_dec1", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER_DEC1 },
-        .{ "dsv41_dec_moe_fp4_twin_up_dec2", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER_DEC2 },
-        .{ "dsv41_dec_moe_fp4_twin_down_dec1", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER_DEC1 },
-        .{ "dsv41_dec_moe_fp4_twin_down_dec2", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER_DEC2 },
     };
     inline for (specs) |sp| {
         ks[made] = try dsv41.buildKernel(sp[0], sp[1], &.{sp[2]}, sp[3], sp[4]);
         made += 1;
     }
-    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .twin_up_dec = .{ ks[6], ks[7] }, .twin_down_dec = .{ ks[8], ks[9] }, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
 }
 
 fn ci(v: usize) c_int {
@@ -370,10 +303,9 @@ pub fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: 
 }
 
 /// `moeTwin` dealt as `t` says.
-pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, x1: A, sp: *const dsv41.Split, deal: Tune) !?A {
+pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, x1: A, sp: *const dsv41.Split, t: Tune) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const g = upArgs(m, ly, h2, idx, wts, twin_rows) orelse return null;
-    const t = deal.at(g.rows);
     const d = downArgs(ly, g.rows, g.n, g.topk, x1, sp, twin_rows) orelse return null;
     const bank = ly.experts.down.w;
     if (g.experts > twin_experts or bank.ctx == null or dims(bank, 0) != g.experts) return null;
@@ -432,8 +364,7 @@ fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 /// The twin's plan of `idx` `[rows, topk]` (ids below `experts`): `planWords` u32.
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, rows: usize, topk: usize, experts: usize, t: Tune) !A {
     const shape = [_]c_int{ci(planWords(rows, topk))};
-    const tg = planThreads(t.plan);
-    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ tg, 1 }, tg, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", tg }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", planFast(t.plan) } }, false);
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ plan_threads, 1 }, plan_threads, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", plan_threads }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", @intFromBool(t.plan) } }, false);
 }
 
 /// The twin's gate/up over a call `upArgs` checked: `moeUp`'s output.
@@ -441,7 +372,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, if (t.dec == 0) kern.twin_up else kern.twin_up_dec[t.dec - 1], &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", t.sx }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -449,7 +380,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, if (t.dec == 0) kern.twin_down else kern.twin_down_dec[t.dec - 1], &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) }, .{ "MIX", @intFromBool(t.mix) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) }, .{ "SHARED", @intFromBool(!t.probe_no_shared) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -507,7 +438,7 @@ fn depth(s: Shape) usize {
 
 const up_l = cv.launch("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER, 0, up_threads, false);
 const down_l = cv.launch("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER, 4 * (TOPK + 1), 32 * (TOPK + 1), false);
-const plan_l = cv.launch("dsv41_dec_moe_fp4_twin_plan", &TWIN_PLAN_INS, &.{"plan"}, TWIN_PLAN_SOURCE, "", 4 * (twin_rows * 16 + twin_experts) + 12 * twin_experts + 8 * (plan_wide / 32), plan_wide, false);
+const plan_l = cv.launch("dsv41_dec_moe_fp4_twin_plan", &TWIN_PLAN_INS, &.{"plan"}, TWIN_PLAN_SOURCE, "", 4 * (twin_rows * 16 + twin_experts) + 12 * twin_experts + 8 * (plan_threads / 32), plan_threads, false);
 const twin_up_l = cv.launch("dsv41_dec_moe_fp4_twin_up", &TWIN_UP_INS, &.{"out"}, TWIN_UP_SOURCE, TWIN_HEADER, 0, twin_threads, false);
 const twin_down_l = cv.launch("dsv41_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, &.{"parts"}, TWIN_DOWN_SOURCE, TWIN_HEADER, 0, twin_threads, false);
 const sum_l = cv.launch("dsv41_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, &.{"out"}, TWIN_SUM_SOURCE, "", 0, twin_threads, false);
@@ -648,8 +579,7 @@ fn fillShared(rng: std.Random, words: []f64, exps: []f64, rows: usize, K: usize,
 
 /// The block's gate/up half: `rows` decode rows over `Params.experts` routed mxfp4 experts plus the shared mxfp8 expert.
 const UpK = struct {
-    /// `deal`: the twin's deal (an index into `deals`; the launches ignore it).
-    pub const Params = struct { experts: usize = 8, lim: f64 = 10, deal: usize = 0 };
+    pub const Params = struct { experts: usize = 8, lim: f64 = 10 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
@@ -909,7 +839,7 @@ fn addPlan(k: anytype, experts: usize) !void {
 /// The plan: shape rows = R, n = experts, k = picks a row; entries of `Params.span` slots (0: an expert's); exact
 /// against `planOf`.
 const TwinPlanK = struct {
-    pub const Params = struct { span: usize = 0, fast: u8 = 0 };
+    pub const Params = struct { span: usize = 0, fast: bool = false };
 
     fn span(p: Params, s: Shape) usize {
         return if (p.span == 0) twin_rows * s.k else p.span;
@@ -917,15 +847,14 @@ const TwinPlanK = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n < 1 or s.n > twin_experts or s.k < 1 or s.k > 16) return null;
-        const tg = ci(planThreads(p.fast));
-        var g = metal.Geometry{ .grid = .{ tg, 1, 1 }, .tg = .{ tg, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ plan_threads, 1, 1 }, .tg = .{ plan_threads, 1, 1 } };
         g.out(&.{ci(planWords(s.rows, s.k))}, .uint32);
         g.int("E", s.n);
         g.int("TOPK", s.k);
         g.int("NMAX", twin_rows * s.k);
-        g.int("TPG", tg);
+        g.int("TPG", plan_threads);
         g.int("SPAN", span(p, s));
-        g.int("FAST", planFast(p.fast));
+        g.int("FAST", @intFromBool(p.fast));
         return g;
     }
 
@@ -967,7 +896,7 @@ const TwinUpK = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
-        const t = deals[p.deal].t.at(s.rows);
+        const t = twin_tune;
         const cs = twinCols(s.n, 1, t.cs);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / cs, t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
@@ -977,9 +906,7 @@ const TwinUpK = struct {
         g.int("RG", t.rg);
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("SX", t.sx);
         g.int("SHARED", 1);
-        g.int("MIX", @intFromBool(t.mix));
         g.dtype("T", adt);
         return g;
     }
@@ -1018,7 +945,7 @@ const TwinDownK = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
-        const t = deals[p.deal].t.at(s.rows);
+        const t = deals[p.deal].t;
         const dc = twinCols(s.n, nc, t.dc);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
@@ -1031,7 +958,6 @@ const TwinDownK = struct {
         g.int("SPLIT", @intFromBool(t.split));
         g.int("SWIDE", @intFromBool(t.sdw and s.n / (nc * dc) % 2 == 0));
         g.int("SHARED", 1);
-        g.int("MIX", @intFromBool(t.mix));
         g.dtype("T", adt);
         return g;
     }
@@ -1179,7 +1105,7 @@ pub fn register(set: *kc.Set) !void {
         .nan = .{ .stated = "integer routes in, integer plan out" },
         .served = &.{ .{ .rows = 16, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 384, .k = TOPK }, .{ .rows = twin_rows, .n = 8, .k = TOPK } },
     });
-    inline for (.{ .{ 1, "dsv41 dec moe_fp4 twin plan (a thread a slot)" }, .{ 2, "dsv41 dec moe_fp4 twin plan (a simdgroup a slot)" }, .{ 3, "dsv41 dec moe_fp4 twin plan (counts and row bits)" }, .{ 4, "dsv41 dec moe_fp4 twin plan (counts and row bits, 512 threads)" } }) |f| try kit.add(set, TwinPlanK, &plan_l, .{ .span = 4, .fast = f[0] }, .{
+    inline for (.{ .{ 0, "dsv41 dec moe_fp4 twin plan (counts and row bits)" }, .{ 4, "dsv41 dec moe_fp4 twin plan (counts and row bits, runs of 4 slots)" } }) |f| try kit.add(set, TwinPlanK, &plan_l, .{ .span = f[0], .fast = true }, .{
         .name = f[1],
         .accum = .none,
         .depth = noDepth,
@@ -1210,27 +1136,14 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ rows_tile, .{}, .{ .size = 32, .step = 32, .min = 32 } },
         .served = &.{ .{ .rows = 6, .n = 64, .k = 2304 }, .{ .rows = twin_rows, .n = 64, .k = 1152 }, .{ .rows = 17, .n = 32, .k = 32 } },
     });
-    // The candidate deal's passes: the shared gate/up reading x once, and from 52 rows 4 down columns a lane.
-    try kit.add(set, TwinUpK, &twin_up_l, .{ .deal = dealIndex("m2-sx") }, .{
-        .name = "dsv41 dec moe_fp4 twin up (the shared pass reads x once)",
-        .accum = .f32,
-        .depth = depth,
-        .ops = 8,
-        .mids = 1,
-        .out = .bf16,
-        .replaces = "dsv41 dec moe_fp4 up over slices of 16 rows",
-        .tiles = .{ rows_tile, .{}, .{ .size = 1024, .step = 1024, .min = 1024 } },
-        .served = &.{ .{ .rows = 17, .n = 17, .k = 5120 }, .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = twin_rows, .n = 64, .k = 5120 } },
-        .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
-    });
-    try kit.add(set, TwinDownK, &twin_down_l, .{ .deal = dealIndex("m2-sx") }, .{
-        .name = "dsv41 dec moe_fp4 twin down (4 columns a lane from 52 rows)",
+    try kit.add(set, TwinDownK, &twin_down_l, .{ .deal = dealIndex("sdw") }, .{
+        .name = "dsv41 dec moe_fp4 twin down (the shared pass sums 4 columns a lane)",
         .accum = .f32,
         .depth = depth,
         .ops = 1,
         .out = .f32,
         .tiles = .{ rows_tile, .{}, .{ .size = 32, .step = 32, .min = 32 } },
-        .served = &.{ .{ .rows = 6, .n = 64, .k = 2304 }, .{ .rows = twin_rows, .n = 64, .k = 1152 }, .{ .rows = 52, .n = 64, .k = 1152 }, .{ .rows = 17, .n = 32, .k = 32 } },
+        .served = &.{ .{ .rows = 6, .n = 64, .k = 2304 }, .{ .rows = twin_rows, .n = 64, .k = 1152 }, .{ .rows = 17, .n = 32, .k = 32 } },
     });
     try kit.add(set, TwinSumK, &sum_l, .{}, .{
         .name = "dsv41 dec moe_fp4 twin sum (slot sums, hc expand)",
@@ -1557,7 +1470,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "plan2", "plan3", "plan4", "gate4", "gate1w", "gate4w", "gate8w", "gate2i", "gate4i", "gate8i", "m2-sx" };
+const ffn_deals = [_][]const u8{ "default", "plan", "gate4", "gate4w", "sdw", "m2" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {
@@ -1669,11 +1582,11 @@ test "dsv41 dec moe_fp4 twin: the router gate gives a row the same logits at 1, 
         defer sc.deinit();
         const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(dim) }, .bfloat16, 0, 1));
         m.twin_tune.gate = 1;
-        m.twin_tune.gate_words = 0;
+        m.twin_tune.gate_words = false;
         const want = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
         defer gpa.free(want);
         try testing.expectEqual(rows * E, want.len);
-        for ([_]u8{ 0, 1, 2 }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| {
+        for ([_]bool{ false, true }) |words| for ([_]u8{ 1, 2, 4, 8 }) |ec| {
             m.twin_tune.gate = ec;
             m.twin_tune.gate_words = words;
             const got = try wordsOf(try dsv41.gateRows(&sc, m, ly, h));
@@ -1788,9 +1701,9 @@ fn twinDrift(a: std.mem.Allocator, kern: Kernels, rows: usize) !void {
         const plan = try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, twin_tune);
         const host = try a.dupe(u8, try c.rig.bytesOf(&.{c.args[8]}));
         defer a.free(host);
-        for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
+        for ([_]bool{ false, true }) |fast| {
             var t = twin_tune;
-            t.plan = mode;
+            t.plan = fast;
             try testing.expectEqualSlices(u8, host, try c.rig.bytesOf(&.{try runTwinPlan(&sc, kl, c.args[5], rows, TOPK, 8, t)}));
         }
         var g = none_up;
@@ -2133,7 +2046,7 @@ const RowsCtx = struct {
             @constCast(c.m).twin_tune.gate = c.tune.gate;
             @constCast(c.m).twin_tune.gate_words = c.tune.gate_words;
             defer @constCast(c.m).twin_tune.gate = 1;
-            defer @constCast(c.m).twin_tune.gate_words = 0;
+            defer @constCast(c.m).twin_tune.gate_words = false;
             const r = try dsv41.routeFrom(sc, c.m, c.ly, try dsv41.gateRows(sc, c.m, c.ly, h), none);
             idx = r.idx;
             wts = r.wts;
@@ -2193,7 +2106,7 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
 
 /// Deals the routes bench no longer times.
 fn benchSkips(name: []const u8) bool {
-    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192", "plan1" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    for ([_][]const u8{ "base", "split-g8192", "cs2-split-g16384", "cs2-split-gmax", "cs2-dc4-split-gmax", "cs2-split-gmax-t128", "cs4-rg2-split-g8192" }) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
 
@@ -2331,7 +2244,7 @@ test "dsv41 dec moe_fp4: dumped routes on one rank of two, the twin, today's lau
         // The twin's other deals, one line each, against the same dependency op.
         for (bench_tunes[1..]) |bt| {
             // The gate is not in this chain; the older deals are measured (TW2B).
-            if (bt.t.gate != 1 or bt.t.gate_words != 0 or benchSkips(bt.name)) continue;
+            if (bt.t.gate != 1 or benchSkips(bt.name)) continue;
             var c: RowsCtx = .{ .sc = &sc, .m = m, .ly = ly, .what = .twin, .tune = bt.t, .h = h, .zero = zero, .idx = idx[0..n], .wts = wts[0..n], .prev = h };
             defer c.free();
             const t_us = dealUs(&c, dep_us) catch |e| {

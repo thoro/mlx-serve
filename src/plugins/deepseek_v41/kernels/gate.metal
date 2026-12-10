@@ -12,24 +12,6 @@ if (BF != 0) {
   for (int k = lane * 8; k < D; k += 256) {
     const uint4 xq = *(const device uint4*)(xr + k);
     const float xv[8] = {as_type<float>(xq.x << 16), as_type<float>(xq.x & 0xFFFF0000u), as_type<float>(xq.y << 16), as_type<float>(xq.y & 0xFFFF0000u), as_type<float>(xq.z << 16), as_type<float>(xq.z & 0xFFFF0000u), as_type<float>(xq.w << 16), as_type<float>(xq.w & 0xFFFF0000u)};
-    if (BF == 2) {
-      // The experts' sums taken in turn, a value at a time: each sum keeps its order.
-      float wv[EC][8];
-      for (int c = 0; c < EC; ++c) {
-        const uint4 wq = *(const device uint4*)(w + size_t(min(e0 + c, E - 1)) * D + k);
-        wv[c][0] = as_type<float>(wq.x << 16);
-        wv[c][1] = as_type<float>(wq.x & 0xFFFF0000u);
-        wv[c][2] = as_type<float>(wq.y << 16);
-        wv[c][3] = as_type<float>(wq.y & 0xFFFF0000u);
-        wv[c][4] = as_type<float>(wq.z << 16);
-        wv[c][5] = as_type<float>(wq.z & 0xFFFF0000u);
-        wv[c][6] = as_type<float>(wq.w << 16);
-        wv[c][7] = as_type<float>(wq.w & 0xFFFF0000u);
-      }
-      for (int j = 0; j < 8; ++j)
-        for (int c = 0; c < EC; ++c) acc[c] += xv[j] * wv[c][j];
-      continue;
-    }
     for (int c = 0; c < EC; ++c) {
       const uint4 wq = *(const device uint4*)(w + size_t(min(e0 + c, E - 1)) * D + k);
       const float wv[8] = {as_type<float>(wq.x << 16), as_type<float>(wq.x & 0xFFFF0000u), as_type<float>(wq.y << 16), as_type<float>(wq.y & 0xFFFF0000u), as_type<float>(wq.z << 16), as_type<float>(wq.z & 0xFFFF0000u), as_type<float>(wq.w << 16), as_type<float>(wq.w & 0xFFFF0000u)};
