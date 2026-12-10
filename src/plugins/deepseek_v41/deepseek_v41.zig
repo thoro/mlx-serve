@@ -580,6 +580,7 @@ pub const Dsv41Model = struct {
     /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
     idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
+    router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
     dense_f32x_kernel: mlx.mlx_fast_metal_kernel,
     route_kernel: mlx.mlx_fast_metal_kernel,
@@ -802,6 +803,7 @@ pub const Dsv41Model = struct {
         if (self.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
+        if (self.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.hc_mix_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.topk_kernel);
@@ -1897,6 +1899,12 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernel
 /// Router logits `[L, E]` in f32 from bf16 rows: one simdgroup an expert,
 /// 8 inputs a lane per step.
 pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
+pub const ROUTER_TWIN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate_twin.metal");
+
+pub fn buildRouterTwin() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_gate_twin", &.{ "x", "w" }, &.{"logits"}, ROUTER_TWIN_SOURCE, "");
+}
+
 
 /// One row a threadgroup, one expert a thread: sqrt-softplus scores, the
 /// bias-picked top K (lowest index on ties), their scores normalized
@@ -2424,6 +2432,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+        if (m.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
@@ -2487,6 +2496,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // 384-896). MLX's default handler exits on that refusal, so the load latches errors itself: the server set it
     // already, but a load from anywhere else (a test fixture, a tool) died at the first refused probe.
     mlx.installErrorHandler();
+    if (opts.tp != null and mlx.streamIsGpu(s) and env.on(.DSV41_ROUTER_TWIN)) m.router_twin = try buildRouterTwin();
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
     if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
@@ -5765,6 +5775,8 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     return gateRows(sc, m, ly, x);
 }
 
+var router_twin_logged = false;
+
 /// `gateLogits`' decode GEMV at any width: a simdgroup a row and expert, so a row's logits do not depend on the
 /// rows beside it. A decode stretch past `region_rows` routes on it and keeps a 16-row call's weights.
 fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
@@ -5776,12 +5788,26 @@ fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs - 1) / sgs * 32), ci(sgs * L), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
+    const d = if (m.router_twin != null) dim(x, 1) else 0;
+    const twin = m.router_twin != null and L <= dec_rows and d <= 5120 and d % 8 == 0 and
+        mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
+    if (twin) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(E * 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(d)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NR", ci((L + 7) / 8)));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs - 1) / sgs * 32), ci(sgs * L), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
+    }
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&lo, m.gate_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&lo, if (twin) m.router_twin.? else m.gate_kernel, iv, cfg, sc.s));
+    if (twin and !router_twin_logged) {
+        log.info("[router-twin] engaged rows={d} experts={d} width={d}\n", .{ L, E, d });
+        router_twin_logged = true;
+    }
     var logits = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&logits, lo, 0), &logits);
 }
@@ -15857,6 +15883,36 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
     try testing.expectEqual(retained_bytes, stateBytes(&st));
 }
 
+test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const x = try bfRandom(&sc, 981, &.{ 64, 5120 }, 0, 1);
+    var ly: Layer = undefined;
+    ly.gate_w = try bfRandom(&sc, 982, &.{ 384, 5120 }, 0, 0.02);
+    var m: Dsv41Model = undefined;
+    m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+    const twin = try buildRouterTwin();
+    defer _ = mlx.mlx_fast_metal_kernel_free(twin);
+    for ([_]usize{ 1, 6, 16, 32, 48, 61, 64 }) |rows| {
+        const input = try sc.slice(x, 0, 0, rows);
+        m.router_twin = null;
+        const want = try gateRows(&sc, &m, &ly, input);
+        m.router_twin = twin;
+        const got = try gateRows(&sc, &m, &ly, input);
+        try @import("../../mlx/ops.zig").expectBitEqual(got, want);
+        // Plant row zero in place of its neighbor, as a wrong tile offset would.
+        if (rows > 1) {
+            const wrong = try hostF32(try sc.slice(got, 0, 0, 1));
+            defer testing.allocator.free(wrong);
+            const right = try hostF32(try sc.slice(want, 0, 1, 2));
+            defer testing.allocator.free(right);
+            try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(wrong), std.mem.sliceAsBytes(right)));
+        }
+    }
+}
+
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -15865,6 +15921,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
     var m: Dsv41Model = undefined;
     m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+    m.router_twin = null;
     const E = 384;
     const D = 5120;
     var key = mlx.mlx_array_new();
@@ -17571,6 +17628,34 @@ const GateChain = struct {
         return c.prev;
     }
 };
+
+test "dsv41 router twin ubench at 16, 32, 48 and 64 rows (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var layers: [22]Layer = undefined;
+    var m: Dsv41Model = undefined;
+    m.act = .bfloat16;
+    m.layers = &layers;
+    m.gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+    const twin = try buildRouterTwin();
+    defer _ = mlx.mlx_fast_metal_kernel_free(twin);
+    for (layers[20..22], 20..) |*ly, seed| ly.gate_w = try bfRandom(&sc, seed, &.{ 384, 5120 }, 0, 0.002);
+    const x = try bfRandom(&sc, 1024, &.{ 64, 5120 }, 0, 1);
+    for ([_]usize{ 16, 32, 48, 64 }, 0..) |rows, i| {
+        var us: [2]f64 = undefined;
+        for (0..2) |j| {
+            const arm = (i + j) % 2;
+            m.router_twin = if (arm == 1) twin else null;
+            var chain_sc = Scope.init(testing.allocator, sc.s);
+            defer chain_sc.deinit();
+            var chain: GateChain = .{ .sc = &chain_sc, .m = &m, .x = try chain_sc.slice(x, 0, 0, rows), .prev = none, .rows_kernel = true };
+            us[arm] = try dkern.chainUs(&chain, 12);
+        }
+        std.debug.print("[router-twin] rows={d} today_us={d:.2} twin_us={d:.2} delta_40_layers_ms={d:.3}\n", .{ rows, us[0], us[1], (us[1] - us[0]) * 0.040 });
+    }
+}
 
 /// `ProjChain` for the head: each step's logits over `h`'s rows, fed by the last one's first `dim` columns.
 const HeadChain = struct {

@@ -174,7 +174,7 @@ const Gate = struct {
     const SGS = 8;
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > REGION or s.n == 0 or s.k == 0 or s.k % 8 != 0) return null;
+        if (s.rows == 0 or s.rows > v41.dec_rows or s.n == 0 or s.k == 0 or s.k % 8 != 0) return null;
         var g = metal.Geometry{ .grid = .{ ci((s.n + SGS - 1) / SGS * 32), ci(SGS * s.rows), 1 }, .tg = .{ 32, SGS, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("SGS", SGS);
@@ -212,6 +212,29 @@ const Gate = struct {
             out[l * E + e] = sum.of(t);
             for (t) |v| mag[l * E + e] += @abs(v);
         };
+    }
+};
+
+const RouterTwin = struct {
+    pub const Params = Gate.Params;
+    pub const fill = Gate.fill;
+    pub const compute = Gate.compute;
+    pub const count = Gate.count;
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.k > DIM or Gate.geometry(.{}, s) == null) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n * 256), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+        g.int("D", s.k);
+        g.int("NR", (s.rows + 7) / 8);
+        return g;
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        var stock = metal.Rig.init(k.scratch());
+        defer stock.deinit();
+        try stock.launch(&gate_l, Gate.geometry(.{}, k.shape).?, k.args[0..2]);
+        return k.arena.allocator().dupe(u8, stock.outputBytes());
     }
 };
 
@@ -4826,6 +4849,7 @@ const hc_stage_ins: []const [*:0]const u8 = &.{ "x", "cpre", "w", "fn", "scale",
 const hc_stage_x_ins: []const [*:0]const u8 = &.{ "x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps" };
 
 const gate_l = launch("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "", 0, 1024, false);
+const router_twin_l = launch("dsv41_gate_twin", &.{ "x", "w" }, &.{"logits"}, v41.ROUTER_TWIN_SOURCE, "", 2 * DIM, 256, false);
 const dense_l = launch("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, v41.DENSE_F32X_SOURCE, "", 0, 928, false);
 const route_l = launch("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "", 4 * (1024 + 32 + 32 + TOPK), 1024, false);
 const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER, 4 * (256 + 2 + TopK.TG / 32), 1024, false);
@@ -4921,6 +4945,15 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 256, .step = 8, .min = 8 } },
         .served = &.{ .{ .rows = 1, .n = EXPERTS, .k = DIM }, .{ .rows = REGION, .n = EXPERTS, .k = DIM } },
+    });
+    try kit.add(set, RouterTwin, &router_twin_l, .{}, .{
+        .name = "dsv41 router twin",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .replaces = "dsv41_gate",
+        .tiles = .{ .{ .size = 8 }, .{}, .{ .size = 256, .step = 8, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = 8, .k = DIM }, .{ .rows = v41.dec_rows, .n = 8, .k = DIM } },
     });
     try kit.add(set, DenseF32x, &dense_l, .{}, .{
         .name = "dsv41 dense_f32x (compressor wkv)",
@@ -5331,6 +5364,7 @@ const Shell = struct {
         m.attn_merge_kernel = try b("dsv41_attn_merge", &v41.ATTN_MERGE_INS, &.{"out"}, v41.ATTN_MERGE_SOURCE, v41.UNROPE_HEADER);
         m.idx_score_kernel = try v41.buildIdxScoreKernel();
         m.idx_tile_kernel = try b("dsv41_index_tile", &v41.IDX_INS, &.{"scores"}, v41.IDX_TILE_SOURCE, "");
+        m.router_twin = null;
         m.gate_kernel = try b("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "");
         m.topk_kernel = try b("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER);
         m.topk_tg = 1024;
@@ -5703,6 +5737,16 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     var ly: v41.Layer = undefined;
     {
         const r = try ours(Gate, a, &gate_l, .{}, .{ .rows = 3, .n = 40, .k = 256 });
+        ly.gate_w = r.c.args[1];
+        try Expect.same(r.c, r.bytes, &.{try v41.gateLogits(&sc, m, &ly, r.c.args[0])});
+    }
+    {
+        const r = try ours(RouterTwin, a, &router_twin_l, .{}, .{ .rows = 13, .n = 40, .k = 256 });
+        m.router_twin = try v41.buildRouterTwin();
+        defer {
+            _ = mlx.mlx_fast_metal_kernel_free(m.router_twin.?);
+            m.router_twin = null;
+        }
         ly.gate_w = r.c.args[1];
         try Expect.same(r.c, r.bytes, &.{try v41.gateLogits(&sc, m, &ly, r.c.args[0])});
     }
