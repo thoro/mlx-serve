@@ -1034,3 +1034,142 @@ test "dsv41 draft attn join: which of the stage attention's batched products giv
     }
 }
 
+/// What one draft piece builds from the prepared inputs: the arrays its evaluation ends on (at most 3).
+const Piece = enum { pre_norm, qkv, heads, attn_out, expand_norm, route, shared, experts, moe, expand, tail };
+
+const PieceCtx = struct {
+    fx: *fixture.Fixture,
+    states: []const *dsv41.State,
+    B: usize,
+    x: A,
+    pre: A,
+    pa: dsv41.Normed,
+    rows: dsv41.Proj,
+    heads: A,
+    h: A,
+    pf: dsv41.Staged,
+    y: A,
+    firsts: A,
+
+    fn build(c: *const PieceCtx, sc: *dsv41.Scope, piece: Piece, out: *[3]A) !usize {
+        const m = c.fx.m;
+        const li = m.n_layers;
+        const ly = &m.layers[li];
+        switch (piece) {
+            .pre_norm => {
+                const r = try dsv41.hcPreNorm(sc, m, c.x, c.pre, &ly.hc_attn, ly.attn_norm);
+                out.* = .{ r.h, r.sp.pre, r.sp.comb };
+                return 3;
+            },
+            .qkv => {
+                const r = try dsv41.qkvRows(sc, m, ly, c.pa.h);
+                out.* = .{ r.q, r.kv, r.qr };
+                return 3;
+            },
+            .heads => out[0] = try dsv41.stageHeads(sc, m, ly, 0, c.states, c.rows, c.B),
+            .attn_out => out[0] = try dsv41.attnOutRoped(sc, m, ly, c.heads),
+            .expand_norm => {
+                const r = try dsv41.hcExpandPreNorm(sc, m, c.x, c.h, &c.pa.sp, c.pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+                out.* = .{ r.x1, r.h, r.sp.comb };
+                return 3;
+            },
+            .route => {
+                const r = try dsv41.route(sc, m, ly, c.pf.h, .{ .ctx = null });
+                out.* = .{ r.idx, r.wts, r.wts };
+                return 2;
+            },
+            .shared => out[0] = try dsv41.shared(sc, m, ly, c.pf.h),
+            .experts => {
+                const r = try dsv41.route(sc, m, ly, c.pf.h, .{ .ctx = null });
+                out[0] = try dsv41.moePartial(sc, m, ly, c.pf.h, r.idx, r.wts);
+            },
+            .moe => out[0] = try dsv41.moe(sc, m, li, c.pf.h, .{ .ctx = null }),
+            .expand => out[0] = try dsv41.hcExpand(sc, c.pf.x1, c.y, &c.pf.sp),
+            .tail => {
+                const g = try dsv41.draftTail(sc, m, c.x, c.pre, c.firsts, false, false);
+                out[0] = g.ids;
+            },
+        }
+        return 1;
+    }
+
+    /// Median us of one `piece`: `n` instances built and evaluated together.
+    fn us(c: *const PieceCtx, piece: Piece, n: usize) !f64 {
+        var times: [9]f64 = undefined;
+        for (0..3 + times.len) |rep| {
+            var sc = dsv41.Scope.init(c.fx.gpa, c.fx.m.s);
+            defer sc.deinit();
+            var ev: [3 * 8]A = undefined;
+            var k: usize = 0;
+            const t0 = nowUs();
+            for (0..n) |_| {
+                var out: [3]A = undefined;
+                const got = try c.build(&sc, piece, &out);
+                @memcpy(ev[k..][0..got], out[0..got]);
+                k += got;
+            }
+            try dsv41.evalAll(ev[0..k]);
+            if (rep >= 3) times[rep - 3] = @as(f64, @floatFromInt(nowUs() - t0)) / @as(f64, @floatFromInt(n));
+        }
+        return median(&times);
+    }
+};
+
+test "dsv41 draft pieces ubench: each piece of a pair rank's draft stage alone, 16 states at a block of 3 and one state at 5 (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    defer m.stage_join = .{};
+    const Case = struct { n: usize, b: usize, join: bool = false };
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = true }, .{ .n = 8, .b = 3 }, .{ .n = 5, .b = 3 }, .{ .n = 1, .b = 5 } }) |cs| {
+        m.ds_block = cs.b;
+        m.stage_join = if (cs.join) .{ .qk = true, .pv = true } else .{};
+        const R = cs.n * cs.b;
+        const c = &m.cfg;
+        const ly = &m.layers[m.n_layers];
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const x = try sc.keep(try fx.normal(&.{ @intCast(R), @intCast(c.dsv4_hc_mult), @intCast(c.hidden_size) }, m.act, 0, 1));
+        const pre = try dsv41.onehotPre(&sc, m, R);
+        const pa = try dsv41.hcPreNorm(&sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
+        const rows = try dsv41.qkvRows(&sc, m, ly, pa.h);
+        const heads = try dsv41.stageHeads(&sc, m, ly, 0, ptrs[0..cs.n], rows, cs.b);
+        const h = try dsv41.tpSum(&sc, m, try dsv41.attnOutRoped(&sc, m, ly, heads));
+        const pf = try dsv41.hcExpandPreNorm(&sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+        const y = try dsv41.moe(&sc, m, m.n_layers, pf.h, .{ .ctx = null });
+        var firsts_v: [N]i32 = undefined;
+        for (&firsts_v, 0..) |*f, k| f.* = @intCast((k * 7919 + 13) % m.vocab);
+        const firsts = try sc.ints(firsts_v[0..cs.n], &.{@intCast(cs.n)});
+        try dsv41.evalAll(&.{ x, pre, pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb, rows.q, rows.kv, rows.qr, heads, h, pf.x1, pf.h, pf.sp.pre, pf.sp.post, pf.sp.comb, y, firsts });
+        const ctx: PieceCtx = .{ .fx = fx, .states = ptrs[0..cs.n], .B = cs.b, .x = x, .pre = pre, .pa = pa, .rows = rows, .heads = heads, .h = h, .pf = pf, .y = y, .firsts = firsts };
+        std.debug.print("[draft-pieces] states={d} block={d} rows={d} join={}:", .{ cs.n, cs.b, R, cs.join });
+        var stage: f64 = 0;
+        for (std.enums.values(Piece)) |piece| {
+            const one = try ctx.us(piece, 1);
+            const four = try ctx.us(piece, 4);
+            std.debug.print(" {s}={d:.0}/{d:.0}", .{ @tagName(piece), one, four });
+            if (piece != .tail and piece != .route and piece != .shared and piece != .experts) stage += four;
+        }
+        std.debug.print(" us (alone / each of 4 at once); a stage's pieces sum {d:.0} us\n", .{stage});
+    }
+}
+
