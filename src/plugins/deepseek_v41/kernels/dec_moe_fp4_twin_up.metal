@@ -10,10 +10,7 @@ const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-// RUN: a simdgroup takes RUN items in a row (column blocks of one pass, where RUN divides CB), so its lanes read the
-// same x again from their own cache and the bank's rows in order; an item's words do not depend on who takes it.
-for (uint first = (threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * RUN; first < (V + SG) * CB; first += sgs * RUN)
-for (uint item = first; item < min(first + uint(RUN), (V + SG) * CB); ++item) {
+for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
   const uint u = item / CB;
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
