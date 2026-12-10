@@ -1888,45 +1888,7 @@ pub const GatherAttn = struct {
     /// (the run region); null off.
     flash: ?mlx.mlx_fast_metal_kernel = null,
     flash_heads: ?mlx.mlx_fast_metal_kernel = null,
-    /// `dsv41-attn-run` (attn_core.zig): the launches that score a run of `rows` rows on its base's picks.
-    run: ?Run = null,
     pub const FLASH_INS = [_][*:0]const u8{ "q", "kw", "comp", "picks", "meta", "qt", "sink", "scal", "periods" };
-    pub const Run = struct {
-        rows: usize,
-        map: mlx.mlx_fast_metal_kernel,
-        qk: mlx.mlx_fast_metal_kernel,
-        miss: mlx.mlx_fast_metal_kernel,
-        sm: mlx.mlx_fast_metal_kernel,
-
-        fn init(rows: usize, plant: bool) !Run {
-            const pa = std.heap.page_allocator;
-            const win = try acore.rewrite(pa, qtail.attn_qk_t_source, &acore.win_qk_subs);
-            defer pa.free(win);
-            const qk_run = try acore.rewrite(pa, win, &acore.run_qk_subs);
-            defer pa.free(qk_run);
-            const qk_text = try acore.rewrite(pa, qk_run, if (plant) &acore.run_qk_plant else &.{});
-            defer pa.free(qk_text);
-            const miss_text = try acore.rewrite(pa, win, &acore.run_miss_subs);
-            defer pa.free(miss_text);
-            const sm_text = try acore.rewrite(pa, ATTN_SM_SOURCE, &acore.run_sm_subs);
-            defer pa.free(sm_text);
-            const map = try buildKernel("dsv41_attn_run_map", &.{"picks"}, &.{ "map", "miss" }, acore.run_map_source, "");
-            errdefer _ = mlx.mlx_fast_metal_kernel_free(map);
-            const qk = try buildKernel(if (plant) "dsv41_attn_run_qk_plant" else "dsv41_attn_run_qk", &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qk_text.ptr, MPP_HEADER);
-            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
-            const miss = try buildKernel("dsv41_attn_run_miss", &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, miss_text.ptr, MPP_HEADER);
-            errdefer _ = mlx.mlx_fast_metal_kernel_free(miss);
-            const sm = try buildKernel("dsv41_attn_run_sm", &.{ "s", "picks", "sink", "meta", "scal", "map", "su" }, &.{"p"}, sm_text.ptr, "");
-            return .{ .rows = rows, .map = map, .qk = qk, .miss = miss, .sm = sm };
-        }
-        fn deinit(r: *Run) void {
-            for ([_]mlx.mlx_fast_metal_kernel{ r.map, r.qk, r.miss, r.sm }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        }
-        /// Whether a span of `L` rows with `K` picks over a window of `W` takes the run launches.
-        fn serves(r: *const Run, L: usize, W: usize, K: usize, q_tail: bool) bool {
-            return q_tail and W == 128 and K == acore.run_keys and L % r.rows == 0;
-        }
-    };
     pub const RingTwins = struct {
         qk: mlx.mlx_fast_metal_kernel,
         qk_t: mlx.mlx_fast_metal_kernel,
@@ -1981,27 +1943,25 @@ pub const GatherAttn = struct {
         }
     };
     pub fn init() !GatherAttn {
-        var win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
-        win.run = env.int(.DSV41_ATTN_RUN, usize, 0);
-        if (win.run != 0 and win.run != 4 and win.run != 8 and win.run != 16) return error.AttnRunSetting;
-        if (win.run != 0) log.info("deepseek_v41: attention scores runs of {d} rows on their first row's picks (dsv41-attn-run)\n", .{win.run});
+        const win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
         if (win.qk or win.pv) log.info("deepseek_v41: attention reads window keys where they lie (dsv41-attn-win: scores {}, heads {})\n", .{ win.qk, win.pv });
         return initWin(win);
     }
 
-    /// A kernel's name by its text: the stock one, the window read (1), its planted control (2).
+    /// A kernel's name by its text: the stock one, the window read (1), its planted control (2), the run model (3).
     fn kname(comptime base: []const u8, v: u2) [*:0]const u8 {
         return switch (v) {
             0 => base ++ "",
             1 => base ++ "_win",
-            else => base ++ "_plant",
+            2 => base ++ "_plant",
+            3 => base ++ "_run",
         };
     }
 
     /// `init` with attn_core.zig's window reads as `win` names them.
     pub fn initWin(win: acore.Win) !GatherAttn {
         const pa = std.heap.page_allocator;
-        const vq: u2 = if (!win.qk) 0 else if (win.plant) 2 else 1;
+        const vq: u2 = if (!win.qk) 0 else if (win.run) 3 else if (win.plant) 2 else 1;
         const vp: u2 = if (!win.pv) 0 else if (win.plant) 2 else 1;
         const qk = try buildKernel("dsv41_attn_qk", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SOURCE, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
@@ -2009,7 +1969,7 @@ pub const GatherAttn = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
         const qkt_src = try acore.rewrite(pa, qtail.attn_qk_t_source, if (win.qk) &acore.win_qk_subs else &.{});
         defer pa.free(qkt_src);
-        const qkt_text = try acore.rewrite(pa, qkt_src, if (win.qk and win.plant) &acore.win_qk_plant else &.{});
+        const qkt_text = try acore.rewrite(pa, qkt_src, if (win.qk and win.run) &acore.win_qk_run else if (win.qk and win.plant) &acore.win_qk_plant else &.{});
         defer pa.free(qkt_text);
         const qk_t = try buildKernel(kname("dsv41_attn_qk_t", vq), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qkt_text.ptr, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_t);
@@ -2038,13 +1998,10 @@ pub const GatherAttn = struct {
         errdefer if (flash_heads) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
-        var run: ?Run = if (win.run != 0) try Run.init(win.run, win.plant) else null;
-        errdefer if (run) |*r| r.deinit();
-        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .flash = flash, .flash_heads = flash_heads, .run = run, .ring = try RingTwins.init(pv_src, qkt_text, vq, vp) };
+        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .flash = flash, .flash_heads = flash_heads, .ring = try RingTwins.init(pv_src, qkt_text, vq, vp) };
     }
 
     pub fn deinit(self: *GatherAttn) void {
-        if (self.run) |*r| r.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.qk);
         _ = mlx.mlx_fast_metal_kernel_free(self.sm);
         _ = mlx.mlx_fast_metal_kernel_free(self.pv);
@@ -4415,8 +4372,7 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     // scratch_attn.zig: a wide span's scores and probabilities in the ring's slot j, each launch its stock text's
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
-    const run_k: ?*const GatherAttn.Run = if (g.run) |*r| (if (r.serves(L, W, K, qt.ctx != null)) r else null) else null;
-    const ring_slot: ?u1 = if (grouped != null and run_k == null) sat.take(L, H, NK) else null;
+    const ring_slot: ?u1 = if (grouped != null) sat.take(L, H, NK) else null;
     if (ring_slot) |j| {
         var r_carrier: [2]A = .{ none, none };
         const r_k = &g.ring;
@@ -4446,21 +4402,6 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     }
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const p = fused: {
-        if (run_k) |r| {
-            const hs_np = [_]Tmpl{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } };
-            var mm: [2]A = .{ none, none };
-            try runKernelAt(sc, r.map, &.{picks}, &.{ .{ .shape = &.{ ci(L), ci(K) }, .dt = .int32 }, .{ .shape = &.{ ci(L), ci(K) }, .dt = .int32 } }, .{ .grid = .{ ci(K), ci(L), 1 }, .tg = .{ ci(K), 1, 1 } }, &.{.{ .name = "RUN", .v = ci(r.rows) }}, &.{}, &mm);
-            // The bases' picked keys, contiguous: a run's K rows of `keys`.
-            const runs = L / r.rows;
-            const base = try sc.slice(try sc.reshape(picks, &.{ ci(runs), ci(r.rows * K) }), 1, 0, K);
-            var present = mlx.mlx_array_new();
-            const ids = try sc.res(mlx.mlx_maximum(&present, base, try sc.i(0), sc.s), &present);
-            const keys = try sc.take(comp, try sc.reshape(ids, &.{-1}), 0);
-            const run_meta = try sc.ints(&.{ 0, @intCast(K), @intCast(r.rows), 0, @intCast(H), @intCast(D), 0, @intCast(L), @intCast(og) }, &.{9});
-            const su = try run(sc, r.qk, &.{ q, keys, keys, run_meta, run_meta, qt }, &.{ ci(L), ci(H), ci(K) }, .float32, .{ ci(K / 64 * 128), ci(L) }, &hs_np, &.{.{ "T", .bfloat16 }}, true);
-            const sa = try run(sc, r.miss, &.{ q, keys_w, comp, mm[1], meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &hs_np, &.{.{ "T", .bfloat16 }}, true);
-            break :fused try run(sc, r.sm, &.{ sa, picks, sink, meta, scal, mm[0], su }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
-        }
         const s = if (qt.ctx != null)
             try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true)
         else
@@ -4479,14 +4420,10 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
 pub const KOut = struct { shape: []const c_int, dt: mlx.mlx_dtype };
 const KType = struct { [*:0]const u8, mlx.mlx_dtype };
 fn runKernel(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, grid: [2]c_int, ints: []const Tmpl, types: []const KType, got: []A, three: bool) !void {
-    return runKernelAt(sc, k, ins, outs, acore.launch(grid, three), ints, types, got);
-}
-
-/// `runKernel` at a launch of its own.
-fn runKernelAt(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, ln: acore.Launch, ints: []const Tmpl, types: []const KType, got: []A) !void {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
+    const ln = acore.launch(grid, three);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ln.grid[0], ln.grid[1], ln.grid[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ln.tg[0], ln.tg[1], ln.tg[2]));
     for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t.name, t.v));
@@ -17355,10 +17292,6 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
         .{ .win = .{ .qk = true, .pv = true }, .same = true },
         .{ .win = .{ .qk = true, .plant = true }, .same = false },
         .{ .win = .{ .pv = true, .plant = true }, .same = false },
-        .{ .win = .{ .run = 4 }, .same = true },
-        .{ .win = .{ .qk = true, .pv = true, .run = 8 }, .same = true },
-        .{ .win = .{ .run = 16 }, .same = true },
-        .{ .win = .{ .run = 8, .plant = true }, .same = false },
     };
     // An arm whose kernels do not build is named and skipped, so the others still report; the test then fails.
     var ms: [arms.len]?Dsv41Model = @splat(null);
@@ -17366,13 +17299,12 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
     var unbuilt: usize = 0;
     for (arms, &ms) |arm, *m| {
         m.* = attnWinModel(arm.win) catch |e| blk: {
-            std.debug.print("\n[attn-win] scores direct {} heads direct {} run {d} plant {}: not built ({s})\n", .{ arm.win.qk, arm.win.pv, arm.win.run, arm.win.plant, @errorName(e) });
+            std.debug.print("\n[attn-win] scores direct {} heads direct {} plant {}: not built ({s})\n", .{ arm.win.qk, arm.win.pv, arm.win.plant, @errorName(e) });
             unbuilt += 1;
             break :blk null;
         };
     }
     var wrong: usize = 0;
-    var moved: [arms.len]usize = @splat(0);
     const H = 32;
     const D = 512;
     const W = 128;
@@ -17391,17 +17323,14 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
     const sink = try rnd.f(&sc, key, &.{ 1, H, 1 }, .float32, 1);
     const scale = 1.0 / @sqrt(@as(f32, D));
     // A span whose every window is there; a prompt's first rows (windows short of 128 keys: staged tiles and direct
-    // ones in one launch); a ragged span; a layer without picks, plain heads; picks with absent ones (-1). `alike`: a
-    // row's picks are its span's list in id order but for 7 a row of its run of five (rows that share picks, a row
-    // with none missed, rows with one and with two tiles of misses); else random ids in no order (every pick missed).
-    const Case = struct { rows: usize, wp: usize, picks: usize, grouped: bool, absent: bool = false, alike: bool = false };
+    // ones in one launch); a ragged span; a layer without picks, plain heads; picks with absent ones (-1).
+    const Case = struct { rows: usize, wp: usize, picks: usize, grouped: bool, absent: bool = false };
     for ([_]Case{
-        .{ .rows = 256, .wp = W - 1, .picks = 512, .grouped = true, .alike = true },
+        .{ .rows = 256, .wp = W - 1, .picks = 512, .grouped = true },
         .{ .rows = 256, .wp = 0, .picks = 512, .grouped = true },
-        .{ .rows = 37, .wp = 100, .picks = 512, .grouped = true, .alike = true },
+        .{ .rows = 37, .wp = 100, .picks = 512, .grouped = true },
         .{ .rows = 64, .wp = W - 1, .picks = 0, .grouped = false },
-        .{ .rows = 64, .wp = 300, .picks = 512, .grouped = false, .absent = true, .alike = true },
-        .{ .rows = 48, .wp = W - 1, .picks = 512, .grouped = true, .alike = true },
+        .{ .rows = 64, .wp = 300, .picks = 512, .grouped = false, .absent = true },
     }) |c| {
         var csc = Scope.init(gpa, sc.s);
         defer csc.deinit();
@@ -17414,24 +17343,10 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
         defer gpa.free(ids);
         var prng = std.Random.DefaultPrng.init(3);
         for (ids, 0..) |*v, i| v.* = if (c.absent and i % 7 == 3) -1 else @intCast(prng.random().uintLessThan(usize, nb));
-        if (c.alike and c.picks > 0) {
-            var list: [512]i32 = undefined;
-            for (&list, 0..) |*v, i| v.* = @intCast(i * 5 + prng.random().uintLessThan(usize, 5));
-            for (0..c.rows) |r| {
-                const row = ids[r * c.picks ..][0..c.picks];
-                @memcpy(row, list[0..c.picks]);
-                for (0..(r % 5) * 24) |_| row[prng.random().uintLessThan(usize, c.picks)] = @intCast(2560 + prng.random().uintLessThan(usize, nb - 2560));
-                std.mem.sort(i32, row, {}, std.sort.asc(i32));
-                // Absent picks where they fall: the list is then in no order, and a search may miss a key it holds.
-                if (c.absent) for (row, 0..) |*v, i| {
-                    if ((i + r) % 7 == 3) v.* = -1;
-                };
-            }
-        }
         const topk = if (c.picks > 0) try csc.ints(ids, &.{ ci(c.rows), ci(c.picks) }) else none;
         try evalAll(&.{ q, qt, kw, comp, sink, inv });
         var want: A = none;
-        for (arms, &ms, 0..) |arm, *mo, ai| {
+        for (arms, &ms) |arm, *mo| {
             const m = if (mo.*) |*v| v else continue;
             const o = (try attnGather(&csc, m, sink, q, qt, kw, c.wp, if (c.picks > 0) comp else none, topk, scale, if (c.grouped) .{ .periods = inv, .p0 = 4096 } else null)) orelse return error.TestUnexpectedResult;
             try evalAll(&.{o});
@@ -17440,13 +17355,11 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
                 continue;
             }
             const same = try fixture.sameWords(want, o);
-            moved[ai] += @intFromBool(!same);
-            std.debug.print("\n[attn-win] rows {d} wp {d} picks {d}: scores direct {} heads direct {} run {d} plant {}: same words {}\n", .{ c.rows, c.wp, c.picks, arm.win.qk, arm.win.pv, arm.win.run, arm.win.plant, same });
-            // An exact arm keeps every case's words; a planted one must move some case's (one the read serves).
-            wrong += @intFromBool(arm.same and !same);
+            // A read one key off moves the words wherever a window is read directly: every case has such rows.
+            std.debug.print("\n[attn-win] rows {d} wp {d} picks {d}: scores direct {} heads direct {} plant {}: same words {} (want {})\n", .{ c.rows, c.wp, c.picks, arm.win.qk, arm.win.pv, arm.win.plant, same, arm.same });
+            wrong += @intFromBool(same != arm.same);
         }
     }
-    for (arms, moved, ms) |arm, n, m| wrong += @intFromBool(m != null and !arm.same and n == 0);
     try testing.expectEqual(@as(usize, 0), wrong);
     try testing.expectEqual(@as(usize, 0), unbuilt);
 }
@@ -17456,8 +17369,8 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .qk = true, .pv = true, .run = 4 }, .{ .qk = true, .pv = true, .run = 8 }, .{ .qk = true, .pv = true, .run = 16 } };
-    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "both direct, runs of 4", "both direct, runs of 8", "both direct, runs of 16" };
+    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true } };
+    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct" };
     var ms: [wins.len]?Dsv41Model = @splat(null);
     defer for (&ms) |*m| if (m.*) |*v| v.attn_gather.?.deinit();
     for (wins, &ms) |w, *m| m.* = attnWinModel(w) catch null;
@@ -17489,21 +17402,21 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     try evalAll(&.{ sink, q, qt, win, inv, comp });
     const ids = try gpa.alloc(i32, rows * K);
     defer gpa.free(ids);
-    // Picks in id order, drawn over every key a row sees (no reuse between rows: a run misses every pick); each row
-    // the row before's but for 32 picks (a row d rows into its run misses about 32 d); and each row its span's list
-    // but for 16 picks (every row of a run misses at most 32). Real prompts' overlap is not measured.
-    for ([_][]const u8{ "scattered picks", "picks drifting 32 a row", "picks 16 off the span's" }, 0..) |pick_name, style| {
+    // Picks drawn over every key a row sees (no reuse between rows), and a span's rows sharing a list of picks but
+    // for one in 16 (rows that reuse keys, as a real prompt's flat profile along its length says they do).
+    for ([_][]const u8{ "scattered picks", "shared picks" }, 0..) |pick_name, style| {
         var prng = std.Random.DefaultPrng.init(7);
         for (0..rows) |r| {
             const nb = (p0 + r + 1) / 2;
             const row = ids[r * K ..][0..K];
-            if (style == 0 or r % span == 0) {
-                for (row) |*v| v.* = @intCast(prng.random().uintLessThan(usize, nb));
-            } else {
-                @memcpy(row, ids[(if (style == 1) r - 1 else r / span * span) * K ..][0..K]);
-                for (0..if (style == 1) 32 else 16) |_| row[prng.random().uintLessThan(usize, K)] = @intCast(prng.random().uintLessThan(usize, nb));
+            if (style == 1 and r % span != 0) {
+                @memcpy(row, ids[(r - 1) * K ..][0..K]);
+                for (row, 0..) |*v, i| {
+                    if ((i + r) % 16 == 0) v.* = @intCast(prng.random().uintLessThan(usize, nb));
+                }
+            } else for (row) |*v| {
+                v.* = @intCast(prng.random().uintLessThan(usize, nb));
             }
-            std.mem.sort(i32, row, {}, std.sort.asc(i32));
         }
         var psc = Scope.init(gpa, sc.s);
         defer psc.deinit();
@@ -17537,7 +17450,7 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     // shared keys (every row of a run of R rows against the run's U keys, read where they lie; U / 640 of the staged
     // kernel's contraction). The model's keys are random rows: it sizes the launch, it serves nothing.
     {
-        var run_m: ?Dsv41Model = attnWinModel(.{ .run = 16 }) catch null;
+        var run_m: ?Dsv41Model = attnWinModel(.{ .qk = true, .run = true }) catch null;
         defer if (run_m) |*v| v.attn_gather.?.deinit();
         var prng = std.Random.DefaultPrng.init(9);
         for (ids) |*v| v.* = @intCast(prng.random().uintLessThan(usize, p0 / 2));
@@ -17577,7 +17490,7 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
                     // The span's runs' keys, U rows a run, taken from the compressed rows.
                     const keys = try asc.slice(comp, 0, lo, lo + span / arm.r * arm.u);
                     const meta = try asc.ints(&.{ 0, @intCast(arm.u), @intCast(arm.r), 0, H, D, 0, span, 4 }, &.{9});
-                    try runKernel(&asc, g.run.?.qk, &.{ q_k, keys, keys, meta, meta, qt_k }, &.{.{ .shape = &.{ span, H, ci(arm.u) }, .dt = .float32 }}, .{ ci(arm.u / 64 * 128), span }, &hs, &.{.{ "T", .bfloat16 }}, &got, true);
+                    try runKernel(&asc, g.qk_t, &.{ q_k, keys, keys, meta, meta, qt_k }, &.{.{ .shape = &.{ span, H, ci(arm.u) }, .dt = .float32 }}, .{ ci(arm.u / 64 * 128), span }, &hs, &.{.{ "T", .bfloat16 }}, &got, true);
                 }
                 o_k.* = got[0];
             }

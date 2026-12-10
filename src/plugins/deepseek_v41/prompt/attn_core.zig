@@ -69,9 +69,8 @@ pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
     plant: bool = false,
-    /// `MLX_SERVE_DIAG=dsv41-attn-run=R` (0: off): a run of R rows scores its first row's picks as one shared key
-    /// list (`run_*` below). With `plant`, the shared list is read one key off.
-    run: usize = 0,
+    /// A ubench's model (`win_qk_run`), never served.
+    run: bool = false,
 
     pub fn parse(v: ?[]const u8) ?Win {
         const t = v orelse return .{};
@@ -147,37 +146,12 @@ pub const win_pv_subs = [_]Sub{.{
         "for (int ks = ws; ks < steps; ks++) {\n",
 }};
 
-/// Scores over a run's shared keys (`dsv41-attn-run`). A run is R consecutive query rows; its base is its first row.
-/// Four launches stand in for attn_qk_t's one, and attn_sm reads through a map:
-/// - kernels/attn_run_map.metal: each pick of each row is found in the base's picks (`map` < K) or is a miss
-///   (`map` = K + its rank; `miss` the row's missed ids in pick order, -1 after them).
-/// - the base's picked keys are copied out contiguous (`[runs * K, D]`, MLX's take), and `run_qk_subs` on the
-///   window-read text scores every row of a run against them where they lie: `su` `[L, H, K]`, nothing staged.
-/// - `run_miss_subs` on the window-read text: the stock kernel over the window and the row's misses (its `picks` the
-///   miss list), a tile of misses with none left skipped: `s` `[L, H, W + K]`, written where a miss is.
-/// - `run_sm_subs` on attn_sm: a picked key's score is read from `su` at its place in the base, or from `s` at its
-///   miss rank. The softmax's statements, their order and its output are the stock ones.
-/// Every score is its row's q against the same key words in the same 64-deep steps on the same op, whichever launch
-/// makes it, so the probabilities and the heads are the stock words. A pick the search does not find is only staged.
-pub const run_keys = 512;
-pub const run_map_source = kernelSource("plugins/deepseek_v41/kernels/attn_run_map.metal");
-pub const run_qk_subs = [_]Sub{.{
+/// A ubench's model of scores over a run's shared keys, on the window-read text: every row of a run of `Wk` rows
+/// reads the same `W` keys, the run's own rows of `kw` (`[runs * W, D]`), with nothing staged.
+pub const win_qk_run = [_]Sub{.{
     .old = "const int wr = wp + l - (W - 1) + kt * KT;\nconst bool direct = (kt + 1) * KT <= W && wr >= 0 && wr + KT <= Wk;\n",
     .new = "const int wr = (l / Wk) * W + kt * KT;\nconst bool direct = true;\n",
 }};
-pub const run_miss_subs = [_]Sub{.{
-    .old = "const int wr = wp + l - (W - 1) + kt * KT;\n",
-    .new = "if (kt * KT >= W && picks[size_t(l) * K + (kt * KT - W)] < 0) return;\nconst int wr = wp + l - (W - 1) + kt * KT;\n",
-}};
-pub const run_sm_subs = [_]Sub{.{
-    .old = "    if (picks[size_t(l) * K + c - W] >= 0) x = scale * s[rw + c];\n",
-    .new = "    if (picks[size_t(l) * K + c - W] >= 0) {\n" ++
-        "      const int mp = map[size_t(l) * K + c - W];\n" ++
-        "      x = scale * (mp < K ? su[(size_t(l) * H + h) * K + mp] : s[rw + W + mp - K]);\n" ++
-        "    }\n",
-}};
-/// The planted control: the shared list read one key off.
-pub const run_qk_plant = [_]Sub{.{ .old = "const int wr = (l / Wk) * W + kt * KT;\n", .new = "const int wr = (l / Wk) * W + kt * KT + 1;\n" }};
 
 /// The planted control's statements: the direct read starts one key late.
 pub const win_qk_plant = [_]Sub{.{ .old = "(kw + size_t(wr + n0) * D)", .new = "(kw + size_t(wr + n0 + 1) * D)" }};
@@ -279,17 +253,9 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     const qk_plant = try rewrite(a, qk, &win_qk_plant);
     defer a.free(qk_plant);
     try testing.expect(!std.mem.eql(u8, qk, qk_plant));
-    const qk_run = try rewrite(a, qk, &run_qk_subs);
+    const qk_run = try rewrite(a, qk, &win_qk_run);
     defer a.free(qk_run);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, qk_run, "const bool direct = true;\n"));
-    const qk_run_plant = try rewrite(a, qk_run, &run_qk_plant);
-    defer a.free(qk_run_plant);
-    const qk_miss = try rewrite(a, qk, &run_miss_subs);
-    defer a.free(qk_miss);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, qk_miss, "] < 0) return;\n"));
-    const sm = try rewrite(a, kernelSource("plugins/deepseek_v41/kernels/attn_sm.metal"), &run_sm_subs);
-    defer a.free(sm);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, sm, "su[(size_t(l) * H + h) * K + mp]"));
     const s_io = [_]twins.Io{.{ .name = "s", .mtype = "float" }};
     const ring = try twins.derive(a, qk, mpp_header, &s_io, &.{});
     defer a.free(ring);
