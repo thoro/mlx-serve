@@ -69,18 +69,26 @@ pub const Tune = struct {
     tg: u16 = twin_threads,
     /// How the plan kernel counts (its FAST): 0 a thread an expert, 1 a thread a slot, 2 a simdgroup a slot.
     plan: u8 = 0,
-    /// Down passes of at most this many slots sum twice `dc` columns a lane (0: none): few slots leave a lane few
-    /// sums to run at once.
-    wide: u8 = 0,
     /// Experts a simdgroup of the router's gate takes (`gateRows`), one sum a lane each.
     gate: u8 = 1,
-    /// The simdgroups take the items off a counter in the plan instead of in turn, so `groups` can be as few as the
-    /// GPU runs at once.
-    steal: bool = false,
+    /// From this many rows (0: never) the passes are dealt over `hi_groups` threadgroups and a down lane sums `hi_dc`
+    /// columns: more rows leave more slots a pass, and those passes are bound by their x loads.
+    hi_from: u8 = 0,
+    hi_groups: u16 = 8192,
+    hi_dc: u8 = 4,
     /// The shared expert's gate/up pass reads a row's x once for its `cs` columns, its codes as uint4.
     sx: bool = false,
     /// The shared expert's down pass sums twice `dc` columns a lane.
     sdw: bool = false,
+
+    /// The deal a call of `rows` rows runs (`hi_from`).
+    pub fn at(t: Tune, rows: usize) Tune {
+        if (t.hi_from == 0 or rows < t.hi_from) return t;
+        var hi = t;
+        hi.groups = t.hi_groups;
+        hi.dc = t.hi_dc;
+        return hi;
+    }
 };
 pub const twin_tune: Tune = .{ .cs = 2, .split = true, .groups = 4096 };
 
@@ -99,19 +107,17 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     .{ .name = "cs4-rg2-split-g8192", .t = .{ .cs = 4, .rg = 2, .split = true, .groups = 8192 } },
     .{ .name = "plan1", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 1 } },
     .{ .name = "plan2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2 } },
-    .{ .name = "dw1", .t = .{ .cs = 2, .split = true, .groups = 4096, .wide = 1 } },
-    .{ .name = "dw2", .t = .{ .cs = 2, .split = true, .groups = 4096, .wide = 2 } },
-    .{ .name = "dw4", .t = .{ .cs = 2, .split = true, .groups = 4096, .wide = 4 } },
     .{ .name = "gate2", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 2 } },
     .{ .name = "gate4", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 4 } },
     .{ .name = "gate8", .t = .{ .cs = 2, .split = true, .groups = 4096, .gate = 8 } },
     .{ .name = "sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true } },
     .{ .name = "sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sdw = true } },
     .{ .name = "sx-sdw", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true, .sdw = true } },
-    .{ .name = "steal-g320", .t = .{ .cs = 2, .split = true, .groups = 320, .steal = true } },
-    .{ .name = "steal-g640", .t = .{ .cs = 2, .split = true, .groups = 640, .steal = true } },
-    .{ .name = "steal-g1280", .t = .{ .cs = 2, .split = true, .groups = 1280, .steal = true } },
-    .{ .name = "steal-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .steal = true } },
+    .{ .name = "rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 52 } },
+    .{ .name = "rows40", .t = .{ .cs = 2, .split = true, .groups = 4096, .hi_from = 40 } },
+    .{ .name = "sx-rows52", .t = .{ .cs = 2, .split = true, .groups = 4096, .sx = true, .hi_from = 52 } },
+    .{ .name = "m2", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52 } },
+    .{ .name = "m2-sx", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = 2, .gate = 4, .hi_from = 52, .sx = true } },
 };
 
 /// The deal `name` names (`default`: `twin_tune`), or null.
@@ -314,9 +320,10 @@ pub fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: 
 }
 
 /// `moeTwin` dealt as `t` says.
-pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, x1: A, sp: *const dsv41.Split, t: Tune) !?A {
+pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, x1: A, sp: *const dsv41.Split, deal: Tune) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const g = upArgs(m, ly, h2, idx, wts, twin_rows) orelse return null;
+    const t = deal.at(g.rows);
     const d = downArgs(ly, g.rows, g.n, g.topk, x1, sp, twin_rows) orelse return null;
     const bank = ly.experts.down.w;
     if (g.experts > twin_experts or bank.ctx == null or dims(bank, 0) != g.experts) return null;
@@ -340,11 +347,6 @@ pub fn twinGroups(rows: usize, topk: usize, experts: usize, per: usize, t: Tune)
 /// `want` where `n` splits into blocks of `want` x `unit` columns, else 1.
 pub fn twinCols(n: usize, unit: usize, want: usize) usize {
     return if (n % (want * unit) == 0) want else 1;
-}
-
-/// `t.wide` where a down entry's `items` column blocks pair up, else 0.
-pub fn downWide(items: usize, t: Tune) usize {
-    return if (items % 2 == 0) t.wide else 0;
 }
 
 /// Words of the twin's plan of `rows` x `topk` routes (`dec_moe_fp4_twin_plan.metal`).
@@ -377,11 +379,11 @@ fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, sh
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// The twin's plan of `idx` `[rows, topk]` (ids below `experts`): `planWords` u32, then with `t.steal` two counters.
+/// The twin's plan of `idx` `[rows, topk]` (ids below `experts`): `planWords` u32.
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, rows: usize, topk: usize, experts: usize, t: Tune) !A {
-    const shape = [_]c_int{ci(planWords(rows, topk) + 2 * @as(usize, @intFromBool(t.steal)))};
+    const shape = [_]c_int{ci(planWords(rows, topk))};
     const tg = planThreads(t.plan);
-    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ tg, 1 }, tg, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", tg }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", t.plan }, .{ "CTR", @intFromBool(t.steal) } }, false);
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ tg, 1 }, tg, &.{ .{ "E", experts }, .{ "TOPK", topk }, .{ "NMAX", twin_rows * topk }, .{ "TPG", tg }, .{ "SPAN", planSpan(topk, t) }, .{ "FAST", t.plan } }, false);
 }
 
 /// The twin's gate/up over a call `upArgs` checked: `moeUp`'s output.
@@ -389,7 +391,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs = twinCols(g.n, 1, t.cs);
     const groups = twinGroups(g.rows, g.topk, g.experts, g.n / cs, t);
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "STEAL", @intFromBool(t.steal) }, .{ "SX", @intFromBool(t.sx) } }, true);
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", t.rg }, .{ "CS", cs }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SX", @intFromBool(t.sx) } }, true);
 }
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
@@ -397,7 +399,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "WIDE", downWide(d.n / (d.nc * dc), t) }, .{ "STEAL", @intFromBool(t.steal) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) } }, true);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * t.tg, 1 }, t.tg, &.{ .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk }, .{ "NC", d.nc }, .{ "DC", dc }, .{ "RG", t.rg }, .{ "SPLIT", @intFromBool(t.split) }, .{ "SWIDE", @intFromBool(t.sdw and d.n / (d.nc * dc) % 2 == 0) } }, true);
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
@@ -872,7 +874,6 @@ const TwinPlanK = struct {
         g.int("TPG", tg);
         g.int("SPAN", span(p, s));
         g.int("FAST", p.fast);
-        g.int("CTR", 0);
         return g;
     }
 
@@ -924,7 +925,6 @@ const TwinUpK = struct {
         g.int("RG", t.rg);
         g.int("CS", cs);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("STEAL", 0);
         g.int("SX", 0);
         g.dtype("T", adt);
         return g;
@@ -975,8 +975,6 @@ const TwinDownK = struct {
         g.int("DC", dc);
         g.int("RG", t.rg);
         g.int("SPLIT", @intFromBool(t.split));
-        g.int("WIDE", downWide(s.n / (nc * dc), t));
-        g.int("STEAL", 0);
         g.int("SWIDE", 0);
         g.dtype("T", adt);
         return g;
@@ -1481,7 +1479,7 @@ fn twinRows(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
 const bench_tunes = deals;
 
 /// The deals the routes bench times behind the router, the default first.
-const ffn_deals = [_][]const u8{ "default", "plan2", "gate2", "gate4", "gate8", "dw1", "dw2", "dw4" };
+const ffn_deals = [_][]const u8{ "default", "gate4", "rows52", "sx", "m2", "m2-sx" };
 
 /// The first row (of `per` words) where `a` and `b` differ, or null.
 fn rowDiff(a: []const u16, b: []const u16, per: usize) ?usize {

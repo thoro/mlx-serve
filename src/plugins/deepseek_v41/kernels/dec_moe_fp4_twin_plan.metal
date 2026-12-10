@@ -76,11 +76,6 @@ for (uint base = 0; base < uint(E); base += TPG) {
 if (tid == 0) {
   plan[0] = total.y;
   plan[1 + total.y] = total.x;
-  // CTR: two more words at 0, the counters the gate/up and the down take their items off.
-  if (CTR != 0) {
-    plan[2 + 2 * n] = 0;
-    plan[3 + 2 * n] = 0;
-  }
 }
 for (uint v = total.y + 1 + tid; v <= n; v += TPG) plan[1 + v] = 0;
 for (uint i = tid; i < n; i += TPG) {

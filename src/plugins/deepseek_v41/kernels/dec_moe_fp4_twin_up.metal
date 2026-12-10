@@ -9,19 +9,7 @@ const uint SG = SPLIT ? (R + RG - 1) / RG : 1;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-// STEAL: the simdgroups take the items one at a time off a counter the plan left at 0 (word 2 past its slots), so a
-// grid no larger than what the GPU runs at once stays balanced; an item's words do not depend on who takes it.
-uint last = ~0u;
-for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;; item += sgs) {
-  if (STEAL != 0) {
-    uint got = 0;
-    if (lane == 0) got = atomic_fetch_add_explicit((device atomic_uint*)(plan + 2 + 2 * S), 1u, memory_order_relaxed);
-    item = simd_broadcast_first(got);
-    // A counter that does not advance would hand out one item for ever: stop instead.
-    if (item == last) break;
-    last = item;
-  }
-  if (item >= (V + SG) * CB) break;
+for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
   const uint u = item / CB;
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
