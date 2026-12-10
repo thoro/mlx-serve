@@ -1667,6 +1667,14 @@ test "deepseek_v41 served: bucketed group rounds of 16 slots price their verify 
 }
 
 test "deepseek_v41 served: measured group rounds of 16 slots (dsv41-group-costs) teach the table and the group's rate and keep each slot's cache" {
+    try measuredGroupRounds("dsv41-group-costs");
+}
+
+test "deepseek_v41 served: measured group rounds with the gate at the plain step (dsv41-group-gate-plain) and the confidence trace run the same rounds" {
+    try measuredGroupRounds("dsv41-group-costs,dsv41-group-gate-plain,dspark-conf-trace");
+}
+
+fn measuredGroupRounds(comptime diag: [:0]const u8) !void {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
     const Result = @import("../../engines/mlx/spec/drafter.zig").DrafterStepResult;
@@ -1675,7 +1683,7 @@ test "deepseek_v41 served: measured group rounds of 16 slots (dsv41-group-costs)
     const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
     const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
     defer ds.restore();
-    const on = env.override(.MLX_SERVE_DIAG, "dsv41-group-costs");
+    const on = env.override(.MLX_SERVE_DIAG, diag);
     defer on.restore();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

@@ -711,6 +711,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
     const draft_ms = msSince(&watch);
+    const drafted = d.len;
     const costs = verifyCosts(self, pol.plain.ms);
     // The tokens the row choice expects of the rows it picked (none under a forced or pinned depth).
     var expect: ?f32 = null;
@@ -730,6 +731,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
     log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms rate={d:.0}\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms, 1000 * (rate orelse 0) });
+    if (env.on(.DSPARK_CONF_TRACE)) logConf(0, d.confidence[0..drafted], d.len, round.accepted);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
@@ -751,6 +753,14 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     }
     pol.drafting.record(gain, spent);
     return self.commitDsparkRound(allocator, round, st.n);
+}
+
+/// `dspark-conf-trace`: slot `slot`'s draft confidences (logits) in a round, the drafts it verified and those kept.
+pub fn logConf(slot: usize, conf: []const f32, verified: usize, accepted: u32) void {
+    var buf: [160]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    for (conf, 0..) |c, k| w.print("{s}{d:.2}", .{ if (k == 0) "" else "/", c }) catch break;
+    log.debug("[dspark-conf] slot={d} verified={d} kept={d} conf={s}\n", .{ slot, verified, accepted, w.buffered() });
 }
 
 pub fn sigmoid(x: f32) f32 {

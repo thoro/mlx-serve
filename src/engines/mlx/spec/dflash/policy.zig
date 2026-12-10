@@ -621,6 +621,9 @@ pub const GroupMeasured = struct {
         kept: usize,
         gained: usize = 0,
         held: bool = false,
+        /// `dsv41-group-gate-plain`: the group's backoff weighs the kept drafts at the plain step's ms a token at
+        /// `slots`, in place of the group's rate.
+        gate_plain: bool = false,
         verify_ms: f32,
         draft_ms: f32 = 0,
         round_ms: f32,
@@ -694,6 +697,9 @@ pub const GroupMeasured = struct {
 
     /// A round ended: its verify and draft teach the table, its tokens over the whole round the rate, and a drafted
     /// round the group's backoff (the staged slots' kept drafts at the rate against the draft and the rows they added).
+    /// With `Round.gate_plain` the kept drafts are worth the plain step's ms a token at the round's slots: the backoff
+    /// then asks whether the drafted round beat the plain step, whatever rate the group's other rounds ran at (after a
+    /// change of slots the rate is another group's, and a round at the group's average rate reads as a loss half the time).
     /// Each `LOG_ROUNDS`-th round returns the window's sums and starts another.
     pub fn learn(self: *GroupMeasured, r: Round) ?Window {
         self.sample(r.slots, r.rows, r.verify_ms);
@@ -702,7 +708,9 @@ pub const GroupMeasured = struct {
         if (r.staged > 0 and r.rows >= r.slots + r.drafted) {
             const x = r.rows - r.slots;
             const cost = self.draftMs(r.staged, r.block) + self.extraMs(x) - self.extraMs(x - r.drafted);
-            self.gate.charge(@as(f32, @floatFromInt(r.gained)) / self.rateAt(r.slots), cost);
+            const gained: f32 = @floatFromInt(r.gained);
+            const token_ms = if (r.gate_plain) self.plainMs(r.slots) / @as(f32, @floatFromInt(r.slots)) else 1 / self.rateAt(r.slots);
+            self.gate.charge(gained * token_ms, cost);
         }
         const w = &self.window;
         w.rounds += 1;
@@ -1908,13 +1916,48 @@ test "GroupMeasured: a slot is charged what it adds to a drafting group, the gro
     try testing.expect(lost.mayDraft());
 }
 
+test "GroupMeasured gate at the plain step: a wave's tail and the next wave's start draft on, a prose round still loses" {
+    // 40 rounds of 16 code slots (46 tokens in 109 ms), then the tail: 3 slots that keep 6 of their 8 drafts.
+    const wide: GroupMeasured.Round = .{ .slots = 16, .staged = 16, .block = 3, .rows = 62, .drafted = 46, .kept = 46, .gained = 30, .verify_ms = 99, .draft_ms = 8.2, .round_ms = 108.2 };
+    const tail: GroupMeasured.Round = .{ .slots = 3, .staged = 3, .block = 3, .rows = 11, .drafted = 8, .kept = 9, .gained = 6, .verify_ms = 34.3, .draft_ms = 5.7, .round_ms = 41 };
+    for ([_]bool{ false, true }) |plain| {
+        var gm: GroupMeasured = .{};
+        var w = wide;
+        w.gate_plain = plain;
+        var t = tail;
+        t.gate_plain = plain;
+        // The wave's first rounds teach the plain step (43.9 ms), which prices the first draft row.
+        for (0..12) |_| _ = gm.learn(.{ .slots = 16, .block = 3, .rows = 16, .kept = 16, .verify_ms = 43.9, .round_ms = 44.9 });
+        for (0..40) |_| _ = gm.learn(w);
+        // 9 tokens in 41 ms against the plain step's 3 in ~19 ms: the tail's drafted rounds win by 40%.
+        var held: usize = 0;
+        for (0..40) |_| {
+            if (gm.mayDraft()) _ = gm.learn(t) else {
+                held += 1;
+                _ = gm.learn(.{ .slots = 3, .block = 3, .rows = 3, .kept = 3, .held = true, .verify_ms = 19.3, .round_ms = 20 });
+            }
+        }
+        // At the group's rate (left by the 16-slot rounds) the tail's rounds read as losses and most are held plain,
+        // and the debt meets the next wave; at the plain step none is.
+        if (plain) try testing.expectEqual(0, held) else try testing.expect(held > 10);
+        if (plain) try testing.expect(gm.mayDraft());
+    }
+    // 16 prose slots verifying one draft each (0.6 kept): 25.6 tokens in ~74 ms against 16 in 44.9: a loss either way.
+    for ([_]bool{ false, true }) |plain| {
+        var gm: GroupMeasured = .{};
+        for (0..12) |_| _ = gm.learn(.{ .slots = 16, .block = 3, .rows = 16, .kept = 16, .verify_ms = 43.9, .round_ms = 44.9 });
+        for (0..3) |i| _ = gm.learn(.{ .slots = 16, .staged = 16, .block = 3, .rows = 32, .drafted = 16, .kept = 25 + i % 2, .gained = 9 + i % 2, .gate_plain = plain, .verify_ms = 64.4, .draft_ms = 8.2, .round_ms = 73.6 });
+        try testing.expect(!gm.mayDraft());
+    }
+}
+
 /// A 16-slot group on the pair's 16-user costs (window xv: plain verify 49.5 ms, draft rows 3.6 ms for the first and
 /// 1.35 ms each after, the block-3 draft 3.68 + 0.38 ms a staged slot, 1 ms of host a round): slot k's draft j is kept at
 /// q, drawn each round from Beta(mean conc, (1 - mean) conc); the chooser reads q * bias, with `floor` at least the slot's
 /// measured acceptance by place. `depth`: every slot drafts and verifies that many (`dspark-force-depth`). Else
 /// `measured`: the measured policy as `dsv41-group-costs` runs it; else the served one (`GroupCost`, `chooseGroupRows`,
 /// the slot backoff on kept tokens at the plain step a token, no floor).
-const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true, depth: ?u32 = null };
+const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true, depth: ?u32 = null, gate_plain: bool = false };
 
 /// What a group policy keeps across rounds.
 const GroupRun = struct {
@@ -1973,7 +2016,7 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
         verified += @floatFromInt(x);
         if (g.depth != null) continue;
         if (measured) {
-            const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
+            const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .gate_plain = g.gate_plain, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
             _ = run.gm.learn(r);
             for (0..16) |k| if (stage[k]) run.gm.chargeSlot(&run.back[k], p[k][0..b[k]], r);
         } else {
@@ -2027,6 +2070,21 @@ test "GroupMeasured: code after a prose stretch drafts again, and a head reading
     try testing.expect(under > 1.15 * GROUP_PLAIN);
     try testing.expect(under > 1.05 * groupMean(.{ .means = code.means, .bias = 0.8, .floor = false }, null));
     try testing.expect(groupMean(.{ .means = code.means, .bias = 0.65 }, null) > 1.15 * GROUP_PLAIN);
+}
+
+test "GroupMeasured gate at the plain step, 16 users by text kind: code and mixed no slower, prose still at the plain step" {
+    const code: [16][3]f32 = @splat(CODE3);
+    const prose: [16][3]f32 = @splat(PROSE3);
+    var mixed: [16][3]f32 = code;
+    for (mixed[8..]) |*m| m.* = PROSE3;
+    try testing.expect(groupMean(.{ .means = code, .gate_plain = true }, null) >= 0.995 * groupMean(.{ .means = code }, null));
+    try testing.expect(groupMean(.{ .means = mixed, .gate_plain = true }, null) >= 0.995 * groupMean(.{ .means = mixed }, null));
+    try testing.expect(groupMean(.{ .means = prose, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    try testing.expect(groupMean(.{ .means = prose, .bias = 1.2, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    const low: [16][3]f32 = @splat(.{ 0.45, 0.30, 0.20 });
+    try testing.expect(groupMean(.{ .means = low, .bias = 1.3, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    // Code after a prose stretch drafts again.
+    try testing.expect(groupMean(.{ .means = code, .gate_plain = true }, .{ .means = prose, .gate_plain = true }) > 1.15 * GROUP_PLAIN);
 }
 
 test "floorMeasured: a draft is priced at no less than its slot's measured acceptance at its place, once measured" {
