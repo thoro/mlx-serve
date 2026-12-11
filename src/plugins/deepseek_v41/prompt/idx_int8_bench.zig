@@ -49,6 +49,7 @@ const Bed = struct {
         b.m.idx_nax_wide_gather_kernel = null;
         b.m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
         b.m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
+        b.m.idx_direct_kernel = null;
         b.m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
         b.m.idx_i8_code_q_kernel = try dz.buildIdxI8CodeQKernel();
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -577,5 +578,164 @@ pub fn bench() !void {
         std.debug.print("[idx8-bench] cap_gib={d} keys={d} input={s} rows_taken={d}/{d} tiles_taken={d}/{d} wide_ms={d:.3} int8_ms={d:.3} wide_ps_cell={d:.1} int8_ps_cell={d:.1} ratio={d:.3} words_differ={d} picks_differ={d} key_code_ms={d:.2} reps={d}\n", .{ gib, nb, @tagName(kind), rows.taken, rows.of, tiles.taken, tiles.of, wide, int8, wide * 1e9 / cells, int8 * 1e9 / cells, int8 / wide, words, picks, code_ms, reps });
     };
     // Every line is printed first.
+    try std.testing.expectEqual(@as(usize, 0), differ);
+}
+
+// ── keys direct (`dsv41-idx-keys-direct`) ───────────────────────────────────────────────────────
+
+/// The factored scorer with its key tiles read where they lie against the staged one, at key counts in whole tiles:
+/// words and picks equal on every input kind; a planted build reading tiles one key early moves them. With
+/// `DSV41_BENCH_IDX_DIRECT` = reps: a rank's 128 rows of a span over 262k and 491k keys, both builds, ms and ps a cell.
+pub fn directParity() !void {
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var bed = try Bed.init();
+    defer bed.deinit();
+    const m = &bed.m;
+    const plain = m.idx_nax_wide_i8_kernel.?;
+    const unit = try dz.buildIdxUnitKernel();
+    const direct = try dz.buildIdxDirectKernel();
+    const plant = try dz.buildIdxDirectPlantKernel();
+    defer {
+        m.idx_nax_wide_i8_kernel = plain;
+        m.idx_direct_kernel = null;
+        for ([_]mlx.mlx_fast_metal_kernel{ unit, direct, plant }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+    m.idx_nax_wide_i8_kernel = unit;
+    const Case = struct { L: usize, nb: usize, p0: usize };
+    const cases = [_]Case{
+        .{ .L = 17, .nb = 32, .p0 = 0 },
+        .{ .L = 25, .nb = 64, .p0 = 10 },
+        .{ .L = 70, .nb = 160, .p0 = 37 },
+        .{ .L = 128, .nb = 4128, .p0 = 8192 },
+        .{ .L = 128, .nb = 16416, .p0 = 2 * 16416 },
+        .{ .L = 128, .nb = 65568, .p0 = 2 * 65536 - 128 },
+    };
+    for (std.enums.values(Input)) |kind| for (cases) |cs| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const in = try inputs(&bed, &sc, kind, cs.L, cs.nb, &someGroups);
+        const kc = try dz.indexCodes(&sc, m, in.keys);
+        m.idx_direct_kernel = null;
+        const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, cs.p0, 2);
+        m.idx_direct_kernel = direct;
+        const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, cs.p0, 2);
+        try std.testing.expectEqual(@as(usize, 0), try wordsDiffer(&sc, want, got));
+        const k = @min(512, cs.nb);
+        const pw = try dz.hostI32(try dz.topkRows(&sc, m, want, k));
+        defer gpa.free(pw);
+        const pg = try dz.hostI32(try dz.topkRows(&sc, m, got, k));
+        defer gpa.free(pg);
+        try std.testing.expectEqualSlices(i32, pw, pg);
+        if (cs.nb >= 4128 and kind != .plain) {
+            m.idx_direct_kernel = plant;
+            const moved = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, cs.p0, 2);
+            try std.testing.expect(try wordsDiffer(&sc, want, moved) > 0);
+        }
+        m.idx_direct_kernel = null;
+    };
+    const spec = env.span(.DSV41_BENCH_IDX_DIRECT) orelse return;
+    const max_reps = 31;
+    const reps = std.math.clamp(try std.fmt.parseInt(usize, spec, 10), 1, max_reps);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cap_was = pad_bench.setCap(16 << 30);
+    defer {
+        _ = pad_bench.setCap(cap_was);
+        _ = mlx.mlx_clear_cache();
+    }
+    const L = dz.SPAN / 2;
+    var differ: usize = 0;
+    const topk = @import("../decode/topk.zig");
+    var tk = try topk.Kernels.build();
+    defer tk.deinit();
+    try topk.probe(gpa, &tk, bed.sc.s);
+    for ([_]usize{ 262144, 491520 }) |nb| for ([_]Input{ .coded, .rows, .mixed }) |kind| {
+        _ = mlx.mlx_clear_cache();
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const in = try inputs(&bed, &sc, kind, L, nb, &rare);
+        const kc = try dz.indexCodes(&sc, m, in.keys);
+        m.idx_direct_kernel = null;
+        const qc = try dz.queryCodes(&sc, m, in.q);
+        try dz.evalAll(&.{ in.q, in.keys, in.w, kc.c, kc.e, qc.c, qc.e, qc.x });
+        const p0 = 2 * nb;
+        // Arms: staged and direct at the geometry's 8 tiles a threadgroup, direct at 16 and 32.
+        const arm_k = [_]?mlx.mlx_fast_metal_kernel{ null, direct, direct, direct };
+        const arm_t = [_]?usize{ null, null, 16, 32 };
+        var ms: [arm_k.len][max_reps]f64 = undefined;
+        for (0..reps + 1) |rep| for (arm_k, arm_t, 0..) |dk, tl, i| {
+            m.idx_direct_kernel = dk;
+            var rsc = Scope.init(gpa, sc.s);
+            defer rsc.deinit();
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            try dz.evalAll(&.{try dz.indexScoresWideAt(&rsc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl)});
+            if (rep > 0) ms[i][rep - 1] = pad_bench.msSince(io, t0);
+        };
+        for (arm_t[2..], 2..) |tl, i| {
+            m.idx_direct_kernel = direct;
+            const wide = try dz.indexScoresWideAt(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl);
+            m.idx_direct_kernel = null;
+            const base = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
+            const wd = try wordsDiffer(&sc, base, wide);
+            differ += wd;
+            const tm = pad_bench.median(ms[i][0..reps]);
+            std.debug.print("[direct-bench] keys={d} input={s} direct tiles_a_tg={d}: {d:.3} ms ({d:.2} ps a cell), words_differ={d}\n", .{ nb, @tagName(kind), tl.?, tm, tm * 1e9 / @as(f64, @floatFromInt(L * nb)), wd });
+        }
+        m.idx_direct_kernel = null;
+        const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
+        m.idx_direct_kernel = direct;
+        const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
+        m.idx_direct_kernel = null;
+        const words = try wordsDiffer(&sc, want, got);
+        differ += words;
+        if (kind == .coded) {
+            // The picks alone on these scores, as the pair's split layers take them (`blockPicks`).
+            try dz.evalAll(&.{want});
+            var pm: [max_reps]f64 = undefined;
+            for (0..reps + 1) |rep| {
+                var rsc = Scope.init(gpa, sc.s);
+                defer rsc.deinit();
+                const t0 = std.Io.Timestamp.now(io, .awake);
+                try dz.evalAll(&.{(try topk.selectWideG(&rsc, .{}, &tk, want, p0, 2)) orelse return error.Declined});
+                if (rep > 0) pm[rep - 1] = pad_bench.msSince(io, t0);
+            }
+            const t = pad_bench.median(pm[0..reps]);
+            std.debug.print("[direct-bench] keys={d} picks alone (selectWide): {d:.3} ms ({d:.2} ps a cell)\n", .{ nb, t, t * 1e9 / @as(f64, @floatFromInt(L * nb)) });
+            // Four launches chained as a pair's group runs them (each scorer bound to the scores before it, the picks
+            // after each), with the picks and without: what the picks add when the next scorer can run beside them.
+            var cm: [2][max_reps]f64 = undefined;
+            for (0..reps + 1) |rep| for (0..2) |with_picks| {
+                m.idx_direct_kernel = direct;
+                defer m.idx_direct_kernel = null;
+                var rsc = Scope.init(gpa, sc.s);
+                defer rsc.deinit();
+                var outs: [8]A = undefined;
+                var n_out: usize = 0;
+                var last: ?A = null;
+                const t0 = std.Io.Timestamp.now(io, .awake);
+                for (0..4) |_| {
+                    const sc4 = try dz.indexScoresWide(&rsc, m, in.q, in.keys, kc, qc, last, in.w, ws, p0, 2);
+                    last = sc4;
+                    if (with_picks == 1) {
+                        outs[n_out] = (try topk.selectWideG(&rsc, .{}, &tk, sc4, p0, 2)) orelse return error.Declined;
+                        n_out += 1;
+                    }
+                }
+                outs[n_out] = last.?;
+                n_out += 1;
+                try dz.evalAll(outs[0..n_out]);
+                if (rep > 0) cm[with_picks][rep - 1] = pad_bench.msSince(io, t0);
+            };
+            const c0 = pad_bench.median(cm[0][0..reps]);
+            const c1 = pad_bench.median(cm[1][0..reps]);
+            std.debug.print("[direct-bench] keys={d} four chained direct launches: {d:.3} ms scores only, {d:.3} ms with picks (+{d:.3} ms, {d:.2} ps a cell)\n", .{ nb, c0, c1, c1 - c0, (c1 - c0) * 1e9 / @as(f64, @floatFromInt(4 * L * nb)) });
+        }
+        const rows = try groupsTaken(&sc, qc.e);
+        const tiles = try groupsTaken(&sc, kc.e);
+        const cells: f64 = @floatFromInt(L * nb);
+        const t = pad_bench.median(ms[0][0..reps]);
+        const d = pad_bench.median(ms[1][0..reps]);
+        std.debug.print("[direct-bench] keys={d} input={s} rows_taken={d}/{d} tiles_taken={d}/{d} staged_ms={d:.3} direct_ms={d:.3} staged_ps_cell={d:.2} direct_ps_cell={d:.2} ratio={d:.4} words_differ={d} reps={d}\n", .{ nb, @tagName(kind), rows.taken, rows.of, tiles.taken, tiles.of, t, d, t * 1e9 / cells, d * 1e9 / cells, d / t, words, reps });
+    };
     try std.testing.expectEqual(@as(usize, 0), differ);
 }

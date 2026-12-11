@@ -174,7 +174,7 @@ const Score = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         var wide = kit.metal.Rig.init(k.scratch());
         defer wide.deinit();
-        const previous = if (k.launch == &unit_l) &score_l else &base.idx_nax_wide_l;
+        const previous = if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
         try wide.launch(previous, geometry(.{}, k.shape).?, k.args[0..previous.inputs.len]);
         return k.arena.allocator().dupe(u8, wide.outputBytes());
     }
@@ -201,9 +201,28 @@ const unit_l = unit: {
     break :unit l;
 };
 
+/// `dsv41-idx-keys-direct`: the factored scorer reading its key tiles where they lie, at key counts in whole tiles.
+const direct_l = direct: {
+    var l = unit_l;
+    l.name = "dsv41_index_nax_wide_i8_direct";
+    l.header = dz.IDX_DIRECT_HEADER;
+    break :direct l;
+};
+
 const refused_rule: kit.spec.Nan = .{ .stated = "a vector holding a NaN or an infinity is refused (exponent -128, codes 0); its bf16 copy keeps the value" };
 
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, Score, &direct_l, .{}, .{
+        .name = "dsv41 idx keys direct (wide indexer, key tiles read where they lie)",
+        .accum = .f32,
+        .depth = base.depthIdx,
+        .out = .f32,
+        .replaces = "dsv41 idx unit scale (wide indexer, bounded head sum)",
+        // Key counts in whole tiles only (the wrapper takes the staged scorer for the rest).
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 64, .step = 32, .min = 32 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 320, .k = ch }, .{ .rows = 24, .n = 256, .k = ch }, .{ .rows = 25, .n = 64, .k = ch }, .{ .rows = 128, .n = 224, .k = ch }, .{ .rows = 145, .n = 96, .k = ch } },
+        .nax = true,
+    });
     try kit.add(set, Code, &code_l, .{}, .{
         .name = "dsv41 idx_i8_code (index keys to int8 codes)",
         .accum = .none,
@@ -294,6 +313,7 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
+    m.idx_direct_kernel = null;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_i8_kernel.?);
     m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_kernel.?);
@@ -342,6 +362,27 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
         try c.rig.launch(&unit_l, Score.geometry(.{}, shape).?, c.args[0..c.n_in]);
         try std.testing.expectEqualSlices(u8, mine, c.rig.outputBytes());
         try std.testing.expectEqualSlices(u8, mine, try c.rig.bytesOf(&.{factored}));
+        {
+            // The direct build through the wrapper at a whole-tile key count: the declared launch's bytes, and the
+            // staged factored scorer's.
+            const wshape: Shape = .{ .rows = 25, .n = 224, .k = ch };
+            var d = kit.Case(Score).init(a, &direct_l, .{});
+            defer d.deinit();
+            try std.testing.expect(try d.prepare(wshape, .random, 9));
+            try d.run();
+            const direct_bytes = try a.dupe(u8, d.outBytes());
+            defer a.free(direct_bytes);
+            try d.rig.launch(&unit_l, Score.geometry(.{}, wshape).?, d.args[0..d.n_in]);
+            try std.testing.expectEqualSlices(u8, direct_bytes, d.rig.outputBytes());
+            const kd = try dz.buildIdxDirectKernel();
+            defer _ = mlx.mlx_fast_metal_kernel_free(kd);
+            m.idx_direct_kernel = kd;
+            defer m.idx_direct_kernel = null;
+            const dk8: dz.IdxCodes = .{ .c = d.args[7], .e = d.args[8], .n = wshape.n };
+            const dq8: dz.IdxCodes = .{ .c = d.args[5], .e = d.args[6], .n = wshape.rows * heads, .x = d.args[0] };
+            const via = try dz.indexScoresWide(&sc, &m, d.args[0], d.args[1], dk8, dq8, null, d.args[2], @floatCast(d.in(4)[0]), @intFromFloat(d.in(3)[0]), @intFromFloat(d.in(3)[1]));
+            try std.testing.expectEqualSlices(u8, direct_bytes, try d.rig.bytesOf(&.{via}));
+        }
         // A planted fault: key 40's unit doubled. Row 0 is coded and sees the key, whose tile is coded, so the int8
         // unit reads the unit and the scores change; a scorer that left the cell to bf16 would not.
         try std.testing.expectEqual(@as(usize, 1), codedGroups(c.in(6)[0..heads], heads));

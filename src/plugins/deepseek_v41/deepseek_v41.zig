@@ -606,6 +606,9 @@ pub const Dsv41Model = struct {
     idx_nax_wide_i8_kernel: ?mlx.mlx_fast_metal_kernel = null,
     idx_i8_code_kernel: ?mlx.mlx_fast_metal_kernel = null,
     idx_i8_code_q_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// `dsv41-idx-keys-direct`: the factored scorer reading its key tiles where they lie, taken by launches whose key
+    /// count is a multiple of 32 (`idx_nax_wide_i8_kernel` the rest).
+    idx_direct_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -870,6 +873,7 @@ pub const Dsv41Model = struct {
         if (self.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_direct_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
         if (self.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
@@ -2416,6 +2420,18 @@ pub fn buildIdxUnitKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_unit", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER);
 }
 
+pub const IDX_DIRECT_HEADER = IDX_UNIT_HEADER ++ "#define IDX_KEYS_DIRECT 1\n";
+
+/// The factored scorer with its key tiles read where they lie (`IDX_KEYS_DIRECT`): only for key counts in whole tiles.
+pub fn buildIdxDirectKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8_direct", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_DIRECT_HEADER);
+}
+
+/// Tests only: the direct scorer reading every tile past the first one key early (`IDX_KEYS_DIRECT_PLANT`).
+pub fn buildIdxDirectPlantKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8_direct_plant", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_DIRECT_HEADER ++ "#define IDX_KEYS_DIRECT_PLANT 1\n");
+}
+
 pub fn buildIdxI8CodeKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_i8_code", &.{"x"}, &.{ "codes", "exps" }, IDX_I8_CODE_SOURCE, "");
 }
@@ -2779,6 +2795,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.idx_nax_wide_i8_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_i8_code_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_i8_code_q_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_direct_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
         if (m.router_twin) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
@@ -2804,7 +2821,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
         if (opts.pair_line) {
-            m.idx_nax_wide_i8_kernel = if (env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
+            const direct = env.on(.DSV41_IDX_KEYS_DIRECT);
+            m.idx_nax_wide_i8_kernel = if (direct or env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
+            if (direct) m.idx_direct_kernel = try buildIdxDirectKernel();
             m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
             m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
         }
@@ -2964,7 +2983,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
+    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (m.idx_direct_kernel != null) " (factored key unit, key tiles read where they lie at whole-tile key counts)" else if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
@@ -4999,9 +5018,15 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
 /// the queries' codes (`qc`, made here when null). The int8 scorer binds `after`, another launch's scores, without
 /// reading it: MLX then runs it after that launch, where two int8 launches side by side slow each other.
 pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWideAt(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio, null);
+}
+
+/// `indexScoresWide` with `tiles` 32-key tiles a threadgroup in place of `idxNaxWideGeom`'s (benches only).
+pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize, tiles: ?usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
-    const geom = idxNaxWideGeom(L, nb);
+    var geom = idxNaxWideGeom(L, nb);
+    if (tiles) |t| geom = .{ .it = t, .gx = (nb + t * 32 - 1) / (t * 32) * 256, .gy = geom.gy };
     const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -5021,6 +5046,10 @@ pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?Idx
         inputs[n_in..][0..5].* = .{ qk.c, qk.e, k.c, k.e, after orelse try sc.keep(mlx.mlx_array_new_data(&head, &[_]c_int{8}, 1, .float32)) };
         n_in = IDX_I8_INS.len;
         kernel = k8;
+        // Whole tiles only: the direct reads take a tile's 32 rows from the keys and codes as they lie.
+        if (m.idx_direct_kernel) |kd| if (nb % 32 == 0) {
+            kernel = kd;
+        };
     };
     inputs[0] = if (mlx.mlx_array_dtype(q_in) == .bfloat16) q_in else try sc.astype(q_in, .bfloat16);
     const iv = mlx.mlx_vector_array_new_data(&inputs, n_in);
@@ -8717,7 +8746,8 @@ pub fn tpWorkerPipe(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
 }
 
 /// A prompt chunk's wait for its Engram rows. Under `MLX_SERVE_DIAG=prefill-trace` every rank logs it with its reader's
-/// running time, MLX's memory and the kernel's memory-pressure level: rank 0's log shows neither of a worker's.
+/// running time, MLX's memory and the kernel's memory-pressure level: rank 0's log shows neither of a worker's. `at` is
+/// the host's monotonic ms, so two lines' difference is a chunk's time on that rank.
 fn chunkWaitLog(m: *const Dsv41Model, pf: *const engram.Prefetch, p0: usize, rows: usize) void {
     const past = if (m.engrams[0].table.past_cache.load(.acquire)) ", codes past the page cache" else "";
     if (!env.one(.PREFILL_TRACE)) return log.debug("[dsv41] the chunk waited {d} ms on its Engram rows{s}\n", .{ pf.waited_ms, past });
@@ -8729,7 +8759,7 @@ fn chunkWaitLog(m: *const Dsv41Model, pf: *const engram.Prefetch, p0: usize, row
     const read_from = pf.read_t0_ms.load(.acquire);
     const read_to = pf.read_t1_ms.load(.acquire);
     const read_ms = if (read_from == 0) 0 else (if (read_to != 0) read_to else crt.monotonicMs()) - read_from;
-    log.info("[dsv41] rank={d} pos={d} rows={d}: the chunk waited {d} ms on its Engram rows{s}, their reader {s} {d} ms; MLX active {d} MiB, pool {d} MiB, peak {d} MiB, pool released from {d} MiB, OS memory pressure level {d}\n", .{ rank, p0, rows, pf.waited_ms, past, if (read_to != 0) "ran" else "has run", read_ms, mem.active >> 20, mem.pool >> 20, peak >> 20, gives_back >> 20, system.memoryPressureLevel() });
+    log.info("[dsv41] rank={d} pos={d} rows={d} at={d}: the chunk waited {d} ms on its Engram rows{s}, their reader {s} {d} ms; MLX active {d} MiB, pool {d} MiB, peak {d} MiB, pool released from {d} MiB, OS memory pressure level {d}\n", .{ rank, p0, rows, crt.monotonicMs(), pf.waited_ms, past, if (read_to != 0) "ran" else "has run", read_ms, mem.active >> 20, mem.pool >> 20, peak >> 20, gives_back >> 20, system.memoryPressureLevel() });
 }
 
 fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, want: Want, vision: ?VisionRows) !A {
@@ -17162,6 +17192,10 @@ test "dsv41 idx int8 picks: an encoder index layer's split spans scored with cod
 
 test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
     try @import("prompt/idx_int8_bench.zig").unitParity();
+}
+
+test "dsv41 idx keys direct: the factored scorer reading its key tiles where they lie keeps its words and picks, and is timed against the staged one (DSV41_BENCH_IDX_DIRECT)" {
+    try @import("prompt/idx_int8_bench.zig").directParity();
 }
 
 test "dsv41 idx unit bench: one tensor rank at 520 and 928 Ki tokens" {
