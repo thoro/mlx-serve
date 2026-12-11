@@ -2196,6 +2196,16 @@ const nax_launches = [3]metal.Launch{
     .{ .name = "msv_gqmm_affine_map", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax_mapped.metal"), .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
     .{ .name = "msv_gqmm_affine_pair", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax_mapped.metal"), .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
 };
+const fringe_mm = blk: {
+    var l = nax_launches[0];
+    l.header = gqn.FRINGE_HEADER;
+    break :blk l;
+};
+const fringe_pair = blk: {
+    var l = nax_launches[2];
+    l.header = gqn.FRINGE_HEADER ++ ksrc("kernels/moe/gather_qmm_nax_mapped_header.metal");
+    break :blk l;
+};
 
 /// Sorted ragged expert runs over `ne` experts: one in sixteen empty, one in eight four times the mean, the
 /// remainder on the last.
@@ -2386,7 +2396,13 @@ const GqmmNax = struct {
         return if (self.kind == .mm) shape.rows else 4 * shape.rows;
     }
 
+    fn useFringe(self: *GqmmNax) void {
+        self.whole = self.kind == .paired;
+        self.launch = if (self.whole) &fringe_pair else &fringe_mm;
+    }
+
     fn planAt(self: *const GqmmNax, shape: Shape) gqn.Plan {
+        if (self.launch == &fringe_mm) return gqn.memfed_plan;
         return gqn.plan(@intCast(self.routed(shape)), @intCast(self.ne), @intCast(shape.k), @intCast(shape.n), self.kind == .paired);
     }
 
@@ -2740,6 +2756,11 @@ fn registerNax(set: *kc.Set) !void {
     f4.f32_act = true;
     f4.whole = true;
     try set.add(GqmmNax, f4, .{ .name = "gather_qmm_nax paired weighted bf16 (MXFP4, limit 10, f32 activation)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = f32_chain, .served = paired }, null);
+    var down = GqmmNax.init(a, .mm, .mxfp4, 4, 32, 32);
+    down.useFringe();
+    try set.add(GqmmNax, down, .{ .name = "gather_qmm_nax MXFP4 down fringe", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .served = &.{.{ .rows = 3201, .n = 64, .k = 128 }} }, null);
+    f4.useFringe();
+    try set.add(GqmmNax, f4, .{ .name = "gather_qmm_nax MXFP4 paired fringe", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = f32_chain, .served = &.{.{ .rows = 773, .n = 64, .k = 1024 }} }, null);
 }
 
 // ── the stream-read microbenchmark ──
@@ -3181,9 +3202,9 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
 }
 
 test "kernel contract moe: the NAX scan chained into each NAX gather launch is the wrapper's bytes" {
-    if (mlx.noGpuBackend() or !device_mod.naxAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device_mod.naxAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const Case = struct { kind: NaxKind, f: Fmt = .affine, bits: u32 = 4, gs: usize = 64, shape: Shape, limit: u32 = 0, weighted: bool = false, f32_act: bool = false };
+    const Case = struct { kind: NaxKind, f: Fmt = .affine, bits: u32 = 4, gs: usize = 64, shape: Shape, limit: u32 = 0, weighted: bool = false, f32_act: bool = false, fringe: bool = false };
     const cases = [_]Case{
         .{ .kind = .mm, .shape = .{ .rows = 1024, .n = 128, .k = 256 } },
         .{ .kind = .mm, .shape = .{ .rows = 2048, .n = 96, .k = 256 } },
@@ -3192,6 +3213,8 @@ test "kernel contract moe: the NAX scan chained into each NAX gather launch is t
         .{ .kind = .paired, .shape = .{ .rows = 960, .n = 128, .k = 512 } },
         .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 1024, .n = 128, .k = 1024 } },
         .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 1024, .n = 128, .k = 1024 }, .limit = 10, .weighted = true, .f32_act = true },
+        .{ .kind = .mm, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 3201, .n = 64, .k = 128 }, .fringe = true },
+        .{ .kind = .paired, .f = .mxfp4, .gs = 32, .shape = .{ .rows = 773, .n = 64, .k = 1024 }, .limit = 10, .weighted = true, .f32_act = true, .fringe = true },
     };
     for (cases) |c| {
         var t = GqmmNax.init(a, c.kind, c.f, c.bits, c.gs, 32);
@@ -3199,6 +3222,15 @@ test "kernel contract moe: the NAX scan chained into each NAX gather launch is t
         t.limit = c.limit;
         t.weighted = c.weighted;
         t.f32_act = c.f32_act;
+        if (c.fringe) {
+            gqn.calls = .fringe;
+            gqn.dropKernels();
+            t.useFringe();
+        }
+        defer if (c.fringe) {
+            gqn.calls = null;
+            gqn.dropKernels();
+        };
         try std.testing.expect(try t.prepare(c.shape, .random, 7));
         const scan = NaxScan.init(a, 32);
         const bm: usize = @intCast(t.planAt(c.shape).bm);
