@@ -310,11 +310,11 @@ for (int it = 0; it < it_n; ++it) {
             lo8_op.run(lo0, k80, cl);
             auto cs = acc8_op.template get_destination_cooperative_tensor<decltype(q80), decltype(k80), int32_t>();
 #ifdef IDX_SPLIT7_PLANT
-            const uint half = 3u - split[rr];
+            const uint lo_half = 3u - split[rr];
 #else
-            const uint half = split[rr];
+            const uint lo_half = split[rr];
 #endif
-            if (half == 1u) {
+            if (lo_half == 1u) {
               #pragma clang loop unroll(full)
               for (int i = 0; i < 16; ++i) {
                 cs[i] = cl[i];
