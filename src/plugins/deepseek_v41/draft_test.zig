@@ -673,6 +673,68 @@ test "dsv41 draft ahead: a tensor rank's lone draft launched ahead is the lone d
     try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1));
 }
 
+test "dsv41 draft ahead: a tensor rank's group draft launched ahead gives each state its group draft, in any order and for a subset; a state it did not draft, or another block, is refused" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 1, .size = 2 }, .experts = 8, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_group_block = 3;
+    m.ds_want_conf = true;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try moreStates(fx, &buf, &ptrs);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = 100 + k;
+        t.* = @intCast(13 * k + 5);
+    }
+    fixture.Loop.calls = 0;
+    fixture.Loop.committed = 0;
+    var want: [N]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &want);
+    defer freeDrafts(gpa, &want);
+    const calls = fixture.Loop.calls;
+    try dsv41.launchGroupAhead(m, gpa, &ptrs, &gens, &t1s);
+    try testing.expect(m.group_ahead != null);
+    // The next round stages 12 of them, in another order.
+    const order = [_]usize{ 15, 3, 7, 0, 9, 2, 11, 5, 13, 1, 8, 6 };
+    var sts: [order.len]*dsv41.State = undefined;
+    var sg: [order.len]u64 = undefined;
+    var st1: [order.len]u32 = undefined;
+    for (order, &sts, &sg, &st1) |k, *s_, *g, *t| {
+        s_.* = ptrs[k];
+        g.* = gens[k];
+        t.* = t1s[k];
+    }
+    var got: [order.len]dsv41.DsparkDraft = undefined;
+    try testing.expect(try dsv41.takeGroupAhead(m, gpa, &sts, &sg, &st1, &got));
+    defer freeDrafts(gpa, &got);
+    for (order, got) |k, g| {
+        try testing.expectEqualSlices(u32, want[k].ids, g.ids);
+        try testing.expectEqualSlices(u32, @ptrCast(want[k].confidence), @ptrCast(g.confidence));
+    }
+    try testing.expectEqual(2 * calls, fixture.Loop.calls);
+    try testing.expectEqual(@as(usize, 0), fixture.Loop.committed);
+    try testing.expect(m.group_ahead == null and m.group_ahead_taken == 1);
+    // Planted: a staged state the launch did not draft (another first token), and another block, are refused.
+    var none_got: [order.len]dsv41.DsparkDraft = undefined;
+    try dsv41.launchGroupAhead(m, gpa, ptrs[0..8], gens[0..8], t1s[0..8]);
+    st1[0] +%= 1;
+    try testing.expect(!try dsv41.takeGroupAhead(m, gpa, sts[0..2], sg[0..2], st1[0..2], none_got[0..2]));
+    st1[0] -%= 1;
+    try dsv41.launchGroupAhead(m, gpa, ptrs[0..8], gens[0..8], t1s[0..8]);
+    m.ds_group_block = 2;
+    try testing.expect(!try dsv41.takeGroupAhead(m, gpa, sts[1..3], sg[1..3], st1[1..3], none_got[0..2]));
+    m.ds_group_block = 3;
+    try testing.expect(m.group_ahead == null and m.group_ahead_dropped == 2);
+}
+
 test "dsv41 draft block switch: a group draft at a group block of k is the draft of a k-token block, a lone draft keeps the model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;

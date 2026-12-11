@@ -236,6 +236,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         n_stage += 1;
     };
     var draft_ms: f32 = 0;
+    if (n_stage < 2) dsv41_mod.dropGroupAhead(mdl);
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
         defer draft_ms = msOf(draft_watch.read());
@@ -248,7 +249,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             t1s[i] = gens[k].next_token_id;
         }
         var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
+        if (!try dsv41_mod.takeGroupAhead(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], blocks[0..n_stage]))
+            try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
         for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
             drafts[k].deinit(gpa);
             drafts[k] = b;
@@ -419,6 +421,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             log.info("[dspark-group] measured costs: plain {d:.1} ms at 16 slots, draft rows add {d:.1} ms for the first and {d:.2} ms a row after, draft {d:.1} ms at 16 staged (block {d}); last {d} rounds a round: {d:.1} slots, {d:.1} rows, {d:.1} kept, {d:.1} staged, {d} held plain by the group; {d:.0} tok/s\n", .{ gm.plainMs(16), gm.extraMs(1), gm.rowSlope(32), gm.draftMs(16, block), block, w.rounds, w.slots / per, w.rows / per, w.kept / per, w.staged / per, w.held, 1000 * gm.rateAt(n) });
         }
         for (gens, kinds[0..n], p[0..n], rows_k[0..n]) |gen, kind, pk, b| if (kind == .stage) if (gen.dspark_pol) |*pol| gm.chargeSlot(&pol.drafting, pk[0..b], r);
+        if (env.on(.DSV41_DRAFT_AHEAD)) launchNextGroupDraft(gens, allocs, states[0..n], ids[0..n], mdl, gm);
         return;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
@@ -429,6 +432,32 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 }
 
 var buckets_logged = false;
+
+/// `dsv41-draft-ahead`: the slots the next group round will draft from the stages, as that round decides (its gate and
+/// each slot's backoff owe no plain round, no copy is due, the slot goes on), drafted now, before the engine's tick.
+fn launchNextGroupDraft(gens: []const *Generator, allocs: []const std.mem.Allocator, states: []const *dsv41_mod.State, ids: []const u64, mdl: *dsv41_mod.Dsv41Model, gm: *dflash_policy.GroupMeasured) void {
+    if (gm.gate.owed != 0) return;
+    var sts: [MAX_SLOTS]*dsv41_mod.State = undefined;
+    var sids: [MAX_SLOTS]u64 = undefined;
+    var t1s: [MAX_SLOTS]u32 = undefined;
+    var n: usize = 0;
+    const block = dsv41_mod.groupBlock(mdl);
+    for (gens, allocs, states, ids) |gen, alloc, st, id| {
+        if (gen.done) continue;
+        const pol = if (gen.dspark_pol) |*pol| pol else continue;
+        if (pol.drafting.owed != 0) continue;
+        const t1 = gen.next_token_id;
+        if (gen.step + block + 1 >= gen.max_tokens or std.mem.indexOfScalar(u32, gen.eos_token_ids, t1) != null) continue;
+        const idx = gen.mtpLookupIndex(alloc) catch return;
+        if (dsparkCopyLen(idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl))), gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block) > 0) continue;
+        sts[n] = st;
+        sids[n] = id;
+        t1s[n] = t1;
+        n += 1;
+    }
+    if (n < 2) return;
+    dsv41_mod.launchGroupAhead(mdl, allocs[0], sts[0..n], sids[0..n], t1s[0..n]) catch |e| log.warn("[dsv41-draft-ahead] group draft not launched: {s}\n", .{@errorName(e)});
+}
 
 /// `dflash_policy.planBuckets` over the group's slots: a copy's survival from its match (`CopyStats`), a stage slot's
 /// from its own acceptance counts (`DflashPol.acc`) weighed against the model's (`BucketCost.rates`) over the stages'

@@ -858,6 +858,10 @@ pub const Dsv41Model = struct {
     ahead: ?DraftAhead = null,
     ahead_taken: u64 = 0,
     ahead_dropped: u64 = 0,
+    /// The same for a group round's draft over several states (`launchGroupAhead`, `takeGroupAhead`).
+    group_ahead: ?GroupAhead = null,
+    group_ahead_taken: u64 = 0,
+    group_ahead_dropped: u64 = 0,
     /// `dsv41-plain-split=N`: a lone plain tick's host time from its token's read-back to its next commit, by part
     /// (`PlainSplit`).
     plain_split: PlainSplit = .{},
@@ -1036,6 +1040,7 @@ pub const Dsv41Model = struct {
         if (self.rows_twin) |*t| t.k.deinit();
         if (self.gap_spin) |*g| g.deinit();
         if (self.ahead) |*a| a.deinit();
+        if (self.group_ahead) |*a| a.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
     }
@@ -11795,6 +11800,7 @@ pub fn resetForForward(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
 /// A fresh request's empty state.
 pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
     dropDraftAhead(m);
+    dropGroupAhead(m);
     var fresh = try initState(m, gpa);
     // The armed prompt moves to the fresh state with its snapshot point (the request's first forward resets again).
     const kept = if (m.dec_state != null) m.armed.fetchRemove(m.state_gen) else null;
@@ -13452,6 +13458,108 @@ fn dropDraftAhead(m: *Dsv41Model) void {
         m.ahead_dropped += 1;
     }
     m.ahead = null;
+}
+
+/// `dsv41-draft-ahead` for a group: the states a launched group draft drafts (by gen, position and first token), its
+/// block, and its ids and confidences (held handles).
+pub const GroupAhead = struct {
+    n: usize = 0,
+    states: [region_rows]*State = undefined,
+    gens: [region_rows]u64 = undefined,
+    p0s: [region_rows]usize = undefined,
+    t1s: [region_rows]u32 = undefined,
+    block: usize = 0,
+    ev: [2]A = .{ none, none },
+
+    pub fn deinit(self: *GroupAhead) void {
+        for (&self.ev) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = none;
+        };
+    }
+
+    /// Where state `st` (`gen`, from `t1`) is among the launched ones, if it is there at its position.
+    fn find(self: *const GroupAhead, st: *const State, gen: u64, t1: u32) ?usize {
+        for (0..self.n) |j| if (self.states[j] == st and self.gens[j] == gen and self.p0s[j] == st.n and self.t1s[j] == t1) return j;
+        return null;
+    }
+};
+
+/// Rank 0 of a pair: the next group round's draft of `states` (2 or more, known to the other ranks as `gens`) from
+/// `t1s`, handed to the GPU and the other ranks now, as `draftBatchedUnder` does for a group up to its read-back.
+pub fn launchGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32) !void {
+    dropGroupAhead(m);
+    if (!m.draft_shard or states.len < 2 or states.len > region_rows or !agreed(states)) return;
+    for (states) |st| if (st.decoder_stale) return;
+    const ablation_was = m.ablation;
+    m.ablation = states[0].ablation;
+    defer m.ablation = ablation_was;
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    if (m.ds_group_block != 0) m.ds_block = m.ds_group_block;
+    hostEntry(m);
+    try tpDraft(m, states, gens, t1s);
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const g = try batchGraph(&sc, m, gpa, states, t1s, false);
+    var a: GroupAhead = .{ .n = states.len, .block = m.ds_block };
+    errdefer a.deinit();
+    for (states, gens, t1s, 0..) |st, gen, t1, k| {
+        a.states[k] = st;
+        a.gens[k] = gen;
+        a.p0s[k] = st.n;
+        a.t1s[k] = t1;
+    }
+    hold(&a.ev[0], g.ids);
+    hold(&a.ev[1], g.conf);
+    try asyncEvalAll(&a.ev);
+    hostCommit(m);
+    engramAheadGroup(m, states, t1s);
+    m.solo.lateFree();
+    m.group_ahead = a;
+}
+
+/// The drafts of `states` (`gens`, from `t1s`) from the launched group draft, into `out` in this order (each owned by
+/// the caller), where every one of them is among its states at its position and the block is today's; false (it is
+/// let go, and nothing is written) otherwise.
+pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, out: []DsparkDraft) !bool {
+    var a = m.group_ahead orelse return false;
+    m.group_ahead = null;
+    defer a.deinit();
+    const want_block = if (m.ds_group_block != 0) m.ds_group_block else m.ds_block;
+    var at: [region_rows]usize = undefined;
+    const fits = states.len >= 2 and a.block == want_block and for (states, gens, t1s, 0..) |st, gen, t1, k| {
+        at[k] = a.find(st, gen, t1) orelse break false;
+    } else true;
+    if (!fits) {
+        m.group_ahead_dropped += 1;
+        return false;
+    }
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    m.ds_block = want_block;
+    try evalAll(&a.ev);
+    hostRead(m, .group_draft);
+    engramAheadGroupDrafted(m, a.states[0..a.n], a.t1s[0..a.n], a.ev[0]);
+    var all: [region_rows]DsparkDraft = undefined;
+    try readDrafts(m, gpa, .{ .ids = a.ev[0], .conf = a.ev[1], .logits = a.ev[0] }, a.t1s[0..a.n], false, all[0..a.n]);
+    var used: [region_rows]bool = @splat(false);
+    for (out, at[0..states.len]) |*o, j| {
+        o.* = all[j];
+        used[j] = true;
+    }
+    for (all[0..a.n], used[0..a.n]) |*d, u| if (!u) d.deinit(gpa);
+    if (m.group_ahead_taken == 0) log.info("[dsv41-draft-ahead] engaged: a group round's draft of {d} states launched as the round before it ended\n", .{states.len});
+    m.group_ahead_taken += 1;
+    return true;
+}
+
+pub fn dropGroupAhead(m: *Dsv41Model) void {
+    if (m.group_ahead) |*a| {
+        a.deinit();
+        m.group_ahead_dropped += 1;
+    }
+    m.group_ahead = null;
 }
 
 /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
