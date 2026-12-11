@@ -989,3 +989,54 @@ test "dsv41 moe db2 ubench: a pair rank's 16-state block-3 draft with the stage 
     };
     for (&t, 0..) |*ta, arm| std.debug.print("[moe-db2-ubench] pair-rank0 states=16 block=3 moe={s}: draft {d:.3} ms\n", .{ if (arm == 1) "db2" else "db", median(ta) / 1e3 });
 }
+
+test "dsv41 commit early lone ubench: a pair rank's lone round commit, a host gap, then its 5-row draft: today and early (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    hooks.tp_commit = &Committed.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+        hooks.tp_commit = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.commit_early = false;
+    const st = fx.state();
+    const gen = m.state_gen;
+    const width: c_int = @intCast(m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size);
+    const Arm = enum { none, today, early };
+    const arms = std.enums.values(Arm);
+    // Keeps of a code round (3 to 6 rows), each through a gap as long as a lone round's host work after its verify.
+    for ([_]usize{ 4, 6 }) |keep| for ([_]i64{ 300, 1000 }) |gap_us| {
+        const mh = try fx.normal(&.{ @intCast(keep), width }, m.act, 0, 1);
+        defer _ = mlx.mlx_array_free(mh);
+        const reps = 15;
+        var t: [arms.len][reps]f64 = undefined;
+        for (0..reps + 3) |rep| for (arms, 0..) |arm, ai| {
+            m.commit_early = arm == .early;
+            if (arm != .none) {
+                try dsv41.armVerify(st, m.n_layers);
+                st.n += keep;
+                var h = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&h, mh);
+                st.verify.?.mh = h;
+            }
+            const t0 = nowUs();
+            if (arm != .none) try dsv41.finishVerifyGroup(m, gpa, &.{st}, &.{gen}, &.{keep});
+            while (nowUs() - t0 < gap_us) {}
+            var out: [1]dsv41.DsparkDraft = undefined;
+            try dsv41.dsparkDraftBatched(m, gpa, &.{st}, &.{gen}, &.{42}, false, &out);
+            if (rep >= 3) t[ai][rep - 3] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, &out);
+        };
+        for (arms, &t) |arm, *ta| std.debug.print("[commit-early-lone] pair-rank0 keep={d} gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ keep, gap_us, @tagName(arm), median(ta) / 1e3 });
+    };
+}
