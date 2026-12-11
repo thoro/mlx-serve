@@ -27,7 +27,7 @@ test "dsv41 wide verify: 16 states verifying 1 + k rows give each row the logits
     const mix = [N]usize{ 3, 3, 2, 3, 0, 3, 1, 3, 3, 2, 3, 0, 3, 3, 1, 3 };
     var cases: [4]Diff = undefined;
     for (&cases, 0..) |*c, k| c.* = try differing(gpa, fx.m, if (k < 3) @splat(k + 1) else mix);
-    std.debug.print("[wide-verify] {f}; {f}; {f}; mix {f}\n", .{ cases[0], cases[1], cases[2], cases[3] });
+    std.debug.print("\n[wide-verify] {f}; {f}; {f}; mix {f}\n", .{ cases[0], cases[1], cases[2], cases[3] });
     for (cases) |c| try std.testing.expectEqual(@as(usize, 0), c.rows);
 }
 
@@ -48,7 +48,7 @@ test "dsv41 wide verify past the proven shape (DSV41_WIDE_VERIFY): 16 states ver
         ks[0] = k;
         c.* = try differing(gpa, fx.m, ks);
     }
-    std.debug.print("[wide-verify-past] {f}; a copy of 4: {f}; 5: {f}; 7: {f}; 11: {f}; 15: {f}\n", .{ wide, copies[0], copies[1], copies[2], copies[3], copies[4] });
+    std.debug.print("\n[wide-verify-past] {f}; a copy of 4: {f}; 5: {f}; 7: {f}; 11: {f}; 15: {f}\n", .{ wide, copies[0], copies[1], copies[2], copies[3], copies[4] });
 }
 
 /// How many verify rows of a call differ from their plain step, of how many, and the widest gap.
