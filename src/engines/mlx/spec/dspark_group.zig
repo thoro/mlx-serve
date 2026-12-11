@@ -457,7 +457,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             log.info("[dspark-group] measured costs: plain {d:.1} ms at 16 slots, draft rows add {d:.1} ms for the first and {d:.2} ms a row after, draft {d:.1} ms at 16 staged (block {d}); last {d} rounds a round: {d:.1} slots, {d:.1} rows, {d:.1} kept, {d:.1} staged, {d} held plain by the group; {d:.0} tok/s\n", .{ gm.plainMs(16), gm.extraMs(1), gm.rowSlope(32), gm.draftMs(16, block), block, w.rounds, w.slots / per, w.rows / per, w.kept / per, w.staged / per, w.held, 1000 * gm.rateAt(n) });
         }
         for (gens, kinds[0..n], p[0..n], rows_k[0..n]) |gen, kind, pk, b| if (kind == .stage) if (gen.dspark_pol) |*pol| gm.chargeSlot(&pol.drafting, pk[0..b], r);
-        if (env.on(.DSV41_DRAFT_AHEAD)) launchNextGroupDraft(gens, allocs, states[0..n], ids[0..n], mdl, gm);
+        if (env.on(.DSV41_DRAFT_AHEAD)) launchNextGroupDraft(gens, allocs, states[0..n], ids[0..n], mdl, gm, gate_plain);
         return;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
@@ -472,8 +472,9 @@ var cliff_logged = false;
 var raw_logged = false;
 
 /// `dsv41-draft-ahead`: the slots the next group round will draft from the stages, as that round decides (its gate and
-/// each slot's backoff owe no plain round, no copy is due, the slot goes on), drafted now, before the engine's tick.
-fn launchNextGroupDraft(gens: []const *Generator, allocs: []const std.mem.Allocator, states: []const *dsv41_mod.State, ids: []const u64, mdl: *dsv41_mod.Dsv41Model, gm: *dflash_policy.GroupMeasured) void {
+/// each slot's backoff owe no plain round, no copy is due, the slot goes on and, under `gate_plain`, has a token left for
+/// a draft), drafted now, before the engine's tick.
+fn launchNextGroupDraft(gens: []const *Generator, allocs: []const std.mem.Allocator, states: []const *dsv41_mod.State, ids: []const u64, mdl: *dsv41_mod.Dsv41Model, gm: *dflash_policy.GroupMeasured, gate_plain: bool) void {
     if (gm.gate.owed != 0) return;
     var sts: [MAX_SLOTS]*dsv41_mod.State = undefined;
     var sids: [MAX_SLOTS]u64 = undefined;
@@ -484,6 +485,7 @@ fn launchNextGroupDraft(gens: []const *Generator, allocs: []const std.mem.Alloca
         if (gen.done) continue;
         const pol = if (gen.dspark_pol) |*pol| pol else continue;
         if (pol.drafting.owed != 0) continue;
+        if (gate_plain and capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens) == 0) continue;
         const t1 = gen.next_token_id;
         if (std.mem.indexOfScalar(u32, gen.eos_token_ids, t1) != null) continue;
         const idx = gen.mtpLookupIndex(alloc) catch return;
