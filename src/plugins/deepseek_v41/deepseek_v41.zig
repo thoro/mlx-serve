@@ -765,6 +765,8 @@ pub const Dsv41Model = struct {
     /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
     /// row its own state's commit's words. Each rank reads its own.
     commit_exact: bool = false,
+    /// Keep a batch of short prefixes when a long copy needs a separate commit.
+    commit_split: bool = false,
     /// `dsv41-verify-whole`: a batched call of 2 or more states builds its stream and FFN mix as one array each
     /// (`extendBatchedUnder`), the states' rows views of them, so the first layer reads them whole instead of joining
     /// the states' rows. `.planted` builds the whole stream with its first two rows traded and the states' rows as
@@ -2694,6 +2696,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
     m.combine_epi = line and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.commit_split = env.on(.DSV41_COMMIT_SPLIT);
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention {s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) "a launch a run of states" else "a launch a state (no matrix units)"});
@@ -2710,6 +2713,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         m.verify_whole = if (env.on(.DSV41_VERIFY_WHOLE)) .on else .off;
         if (m.verify_whole == .on) log.info("deepseek_v41: dsv41-verify-whole: a batched decode call's stream and FFN mix are built whole, the states' rows views of them\n", .{});
+        if (m.commit_exact and m.commit_split and !m.commit_rows) log.info("deepseek_v41: dsv41-commit-split engaged for mixed keep lengths\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
@@ -14253,13 +14257,22 @@ pub fn finishVerifyBatch(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
     var joined: [region_rows]*State = undefined;
     var rows: [region_rows]A = undefined;
     var p0s: [region_rows]usize = undefined;
+    const split = m.commit_exact and !m.commit_rows and m.commit_split;
+    var count: usize = 0;
     var n: usize = 0;
     for (states, keeps) |st, keep_n| {
         const v = &st.verify.?;
         if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
         if (v.mh.ctx == null or keep_n == 0) continue;
+        const prefix = try sc.slice(v.mh, 0, 0, keep_n);
+        if (split and (keep_n > wide_keep or count + keep_n > dec_rows)) {
+            try commitMain(&sc, m, st, prefix, v.n0);
+            m.group_wait.commits_alone += 1;
+            continue;
+        }
+        count += keep_n;
         joined[n] = st;
-        rows[n] = try sc.slice(v.mh, 0, 0, keep_n);
+        rows[n] = prefix;
         p0s[n] = v.n0;
         n += 1;
     }
@@ -25034,4 +25047,152 @@ test "dsv41 plain host ubench: a tensor rank's lone decode step over 20 release-
         for ([_]*[reps]f64{ &wall, &handed, &cpu_build, &cpu_eval }) |t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
         std.debug.print("[plain-host] R={d} {s}: {d:.1} us a layer (least {d:.1}); the host handed the last layer over at {d:.1} us a layer, its thread busy {d:.1} us a layer building and handing over, {d:.1} in the final evaluation\n", .{ rows, if (served) "served, a layer handed over as built" else "whole, one evaluation", wall[reps / 2], wall[0], handed[reps / 2], cpu_build[reps / 2], cpu_eval[reps / 2] });
     };
+}
+
+test "dsv41 mixed commit: long copies keep their own calls while short prefixes still share one exact batch" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const N = 16;
+    const mixes = [_][N]usize{
+        .{ 1, 3, 5, 2, 4, 1, 4, 2, 3, 1, 4, 3, 2, 4, 1, 6 },
+        .{ 16, 4, 5, 3, 4, 1, 4, 4, 4, 4, 4, 4, 2, 4, 8, 4 },
+        @splat(4),
+        @splat(5),
+    };
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-commit-split");
+    defer diag.restore();
+    var rig = try CommitRig.init(gpa, .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2 });
+    defer rig.deinit();
+    const m = rig.fx.m;
+    const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+    m.commit_exact = true;
+    for ([_]u32{ 0, 2 }) |rb| for (mixes, [_]usize{ 15, 14, 16, 12 }) |keeps, joined| {
+        m.rows_twin.?.k.tune.commit_rb = rb;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var baseline: [N]State = undefined;
+        var states: [N]State = undefined;
+        var ptrs: [N]*State = undefined;
+        var made: usize = 0;
+        defer for (states[0..made], baseline[0..made]) |*st, *b| {
+            st.deinit();
+            b.deinit();
+        };
+        for (&states, &baseline, &ptrs, keeps, 0..) |*st, *b, *ptr, n, k| {
+            st.* = try initState(m, gpa);
+            b.* = initState(m, gpa) catch |err| {
+                st.deinit();
+                return err;
+            };
+            made += 1;
+            ptr.* = st;
+            const x = try sc.keep(try rig.fx.normal(&.{ ci(@min(n + 1, RING_SLACK)), ci(width) }, m.act, 0, 1));
+            const pos = 143 + 37 * k;
+            try rig.open(st, pos, x);
+            try rig.open(b, pos, x);
+            for (b.ds, st.ds) |*a, r| {
+                _ = mlx.mlx_array_free(a.buf);
+                a.buf = sc.out(try sc.op1(mlx.mlx_copy, r.buf));
+            }
+            try finishVerify(m, gpa, b, n);
+        }
+        m.group_wait = .{};
+        try finishVerifyBatch(m, gpa, &ptrs, &keeps);
+        try testing.expectEqual(joined, m.group_wait.commits_joined);
+        try testing.expectEqual(N - joined, m.group_wait.commits_alone);
+        for (&states, &baseline, keeps, 0..) |*st, *b, n, k| {
+            try testing.expectEqual(b.n, st.n);
+            try testing.expect(st.verify == null);
+            try testing.expect(try fixture.sameWords(b.mh, st.mh));
+            for (b.ds, st.ds) |*a, *r| {
+                try testing.expect(try fixture.sameWords(a.buf, r.buf));
+                if (k == 1) try testing.expect(!try fixture.sameWords(try a.read(&sc, b.n - n, b.n), try r.read(&sc, st.n - n - 1, st.n - 1)));
+            }
+        }
+    };
+}
+
+test "dsv41 mixed commit ubench: interleaved early commits with short keeps and long copies" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    const mixes = [_][N]usize{
+        .{ 1, 3, 4, 4, 4, 4, 1, 4, 4, 3, 4, 4, 2, 4, 4, 4 },
+        @splat(4),
+        .{ 1, 3, 4, 4, 4, 4, 1, 4, 4, 3, 4, 4, 2, 4, 4, 6 },
+        .{ 16, 4, 4, 3, 4, 1, 4, 4, 4, 4, 4, 4, 2, 4, 8, 4 },
+    };
+    var rig = try CommitRig.init(gpa, .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2 });
+    defer rig.deinit();
+    const m = rig.fx.m;
+    const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+    m.commit_exact = true;
+    m.commit_early = true;
+    const reps = 31;
+    const warm = 5;
+    for (mixes) |keeps| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var rows: [N]A = undefined;
+        var states: [N]State = undefined;
+        var ptrs: [N]*State = undefined;
+        var made: usize = 0;
+        defer for (states[0..made]) |*st| st.deinit();
+        var kept: usize = 0;
+        var copies: usize = 0;
+        for (&states, &ptrs, &rows, keeps, 0..) |*st, *ptr, *x, n, k| {
+            st.* = try initState(m, gpa);
+            ptr.* = st;
+            made += 1;
+            try rig.fx.fillWindows(st, 1024 + 37 * k);
+            x.* = try sc.keep(try rig.fx.normal(&.{ ci(n), ci(width) }, m.act, 0, 1));
+            kept += n;
+            copies += @intFromBool(n > wide_keep);
+        }
+        try evalAll(&rows);
+        const arms = if (copies == 0) @as(usize, 2) else 4;
+        var submit: [4][reps]i64 = undefined;
+        var total: [4][reps]i64 = undefined;
+        var joined: [4]usize = undefined;
+        for (0..reps + warm) |rep| for (0..arms) |i| {
+            const arm = (rep + i) % arms;
+            m.commit_split = arm >= 2;
+            m.rows_twin.?.k.tune.commit_rb = if (arm % 2 == 1) 2 else 0;
+            m.group_wait = .{};
+            for (&states, rows) |*st, x| {
+                try armVerify(st, m.n_layers);
+                st.n += dim(x, 0);
+                st.verify.?.mh = ref(x);
+            }
+            const t0 = monoUs();
+            try finishVerifyGroup(m, gpa, &ptrs, &@as([N]u64, @splat(0)), &keeps);
+            const t1 = monoUs();
+            var ev: [N * 4]A = undefined;
+            var len: usize = 0;
+            for (&states) |*st| {
+                ev[len] = st.mh;
+                len += 1;
+                for (st.ds) |r| {
+                    ev[len] = r.buf;
+                    len += 1;
+                }
+            }
+            try evalAll(ev[0..len]);
+            if (rep >= warm) {
+                submit[arm][rep - warm] = t1 - t0;
+                total[arm][rep - warm] = monoUs() - t0;
+                joined[arm] = m.group_wait.commits_joined;
+            }
+        };
+        for (0..arms) |a| {
+            var diff: [reps]i64 = undefined;
+            for (&diff, total[0], total[a]) |*d, base, test_us| d.* = base - test_us;
+            std.mem.sort(i64, &diff, {}, std.sort.asc(i64));
+            std.mem.sort(i64, &submit[a], {}, std.sort.asc(i64));
+            var times = total[a];
+            std.mem.sort(i64, &times, {}, std.sort.asc(i64));
+            std.debug.print("[mixed-commit] kept={d} long={d} split={d} rb2={d} joined={d} submit_us={d} total_us={d} save_us={d}/{d}/{d}\n", .{ kept, copies, a / 2, a % 2, joined[a], submit[a][reps / 2], times[reps / 2], diff[reps / 4], diff[reps / 2], diff[3 * reps / 4] });
+        }
+    }
 }
