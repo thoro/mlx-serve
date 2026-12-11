@@ -24909,6 +24909,20 @@ test "dsv41 verify sizes ubench: a tensor rank's 16-state verify at 33 row count
     var cap_was: usize = 0;
     _ = mlx.mlx_set_cache_limit(&cap_was, cap);
     std.debug.print("\n[verify-sizes] MLX pool MB after each count (cap {d} MB):{s}\n", .{ cap >> 20, w.buffered() });
+    // The pair's pool holds ~0.8 GB a row count (40 layers and a draft) under a 16 GB cap; these 12 layers ~0.23 GB, so
+    // a cap of ~4.6 GB holds as many counts as the pair's does: two sweeps in other orders at that cap and at 2 GB.
+    defer _ = mlx.mlx_set_cache_limit(&cap_was, cap);
+    for ([_]usize{ 4700, 2048 }) |mb| {
+        _ = mlx.mlx_set_cache_limit(&cap_was, mb << 20);
+        var tot: f64 = 0;
+        for (0..2) |sweep| for (0..33) |j| {
+            const i = (j * (5 + 8 * sweep)) % 33;
+            tot += try Pass.run(fx, m, gpa, &states, &marks, held, 33 + i);
+        };
+        var pool: usize = 0;
+        _ = mlx.mlx_get_cache_memory(&pool);
+        std.debug.print("\n[verify-sizes] cap {d} MB: two sweeps {d:.3} ms a pass (mean), pool {d} MB after\n", .{ mb, tot / 66e3, pool >> 20 });
+    }
 }
 
 test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 and 6 rows, the short picks against today (DSV41_DEC_UBENCH)" {
