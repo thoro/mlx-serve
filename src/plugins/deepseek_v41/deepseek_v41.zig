@@ -24685,8 +24685,11 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
         defer _ = mlx.mlx_array_free(pre0);
         // GPU work that outlasts the host's build of the range (~2 ms a layer).
         const busy_n: usize = 4 + nl * 3;
-        const Arm = enum { served, busy, behind };
-        var t: [3][reps]f64 = undefined;
+        // `cleared`: served right after MLX's pool is returned, as the engine does every 256 tokens a slot.
+        const Arm = enum { served, busy, behind, cleared };
+        var t: [4][reps]f64 = undefined;
+        var clear_us: [reps]f64 = undefined;
+        var pool_mb: [reps]f64 = undefined;
         var host: [reps]f64 = undefined;
         var host_behind: [reps]f64 = undefined;
         var first: [reps]f64 = undefined;
@@ -24708,8 +24711,18 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
             defer if (busy.ctx != null) {
                 _ = mlx.mlx_array_free(busy);
             };
+            if (arm == .cleared) {
+                var pool: usize = 0;
+                _ = mlx.mlx_get_cache_memory(&pool);
+                const c0 = monoUs();
+                _ = mlx.mlx_clear_cache();
+                if (rep >= 3) {
+                    clear_us[rep - 3] = @floatFromInt(monoUs() - c0);
+                    pool_mb[rep - 3] = @as(f64, @floatFromInt(pool)) / (1 << 20);
+                }
+            }
             const t0 = monoUs();
-            if (arm != .served) busy = try busyChainForTest(fx, m.s, busy_n);
+            if (arm == .busy or arm == .behind) busy = try busyChainForTest(fx, m.s, busy_n);
             if (arm == .busy) {
                 try evalAll(&.{busy});
                 if (rep >= 3) t[@intFromEnum(arm)][rep - 3] = @floatFromInt(monoUs() - t0);
@@ -24734,7 +24747,7 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
                 try mlx.check(mlx.mlx_async_eval(vec));
                 if (rep >= 3 and arm == .served) per[i][rep - 3] = @floatFromInt(monoUs() - l0);
             }
-            if (rep >= 3) (if (arm == .served) &host else &host_behind)[rep - 3] = @floatFromInt(monoUs() - tb);
+            if (rep >= 3 and arm != .cleared) (if (arm == .served) &host else &host_behind)[rep - 3] = @floatFromInt(monoUs() - tb);
             try evalAll(sp.whole);
             if (rep >= 3) t[@intFromEnum(arm)][rep - 3] = @floatFromInt(monoUs() - t0);
             for (states, &marks) |st, *row| for (row[0..nl], rg.lo..rg.hi) |*mk, li| mk.rewind(&st.layers[li]);
@@ -24750,6 +24763,7 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
         const behind = md(&t[2]);
         std.debug.print("\n[verify-pace] layers {d}..{d} R={d}: served {d:.3} ms, host build {d:.3}, first commit after {d:.3}\n", .{ rg.lo, rg.hi - 1, R, served / 1e3, md(&host) / 1e3, md(&first) / 1e3 });
         std.debug.print("\n[verify-pace] layers {d}..{d}: behind {d} products {d:.3} ms, alone {d:.3}, GPU {d:.3} (host build {d:.3}), idle {d:.3} ms ({d:.3} a layer)\n", .{ rg.lo, rg.hi - 1, busy_n, behind / 1e3, busy / 1e3, (behind - busy) / 1e3, md(&host_behind) / 1e3, (served - (behind - busy)) / 1e3, (served - (behind - busy)) / 1e3 / @as(f64, @floatFromInt(nl)) });
+        std.debug.print("\n[verify-pace] layers {d}..{d}: pool {d:.0} MB returned in {d:.0} us, then served {d:.3} ms ({d:.3} over served)\n", .{ rg.lo, rg.hi - 1, md(&pool_mb), md(&clear_us), md(&t[3]) / 1e3, (md(&t[3]) - served) / 1e3 });
         var line: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&line);
         for (per[0..nl], rg.lo..) |*p, li| w.print(" {d}:{d:.0}", .{ li, md(p) }) catch break;
