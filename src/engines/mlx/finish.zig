@@ -252,17 +252,22 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.
 fn finishReturnsPool(sch: *Scheduler) bool {
-    return @import("batching/verdict.zig").liveDecodingCount(sch) == 0;
+    return @import("batching/verdict.zig").liveDecodingCount(sch) == 0 and !poolKept(@import("spec/dspark.zig").poolHoldIdle());
 }
 
 /// After slots were freed (`runtime/loop.zig`): their buffers go back to the OS, unless `dsv41-pool-hold` keeps the
 /// pool for the slots still decoding while it holds no more than the hold.
 pub fn cleanupReturnsPool(sch: *Scheduler) bool {
+    return finishReturnsPool(sch) or !poolKept(true);
+}
+
+/// `dsv41-pool-hold`, where `applies`: MLX's pool holds no more than the hold, so it stays.
+fn poolKept(applies: bool) bool {
     const hold = @import("spec/dspark.zig").poolHoldBytes();
-    if (hold == 0 or finishReturnsPool(sch)) return true;
+    if (hold == 0 or !applies) return false;
     var held: usize = 0;
     _ = mlx.mlx_get_cache_memory(&held);
-    return @import("generate/prefill_chunk.zig").poolReturnDue(held, hold);
+    return !@import("generate/prefill_chunk.zig").poolReturnDue(held, hold);
 }
 
 // ── tests ──

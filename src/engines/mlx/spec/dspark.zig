@@ -818,6 +818,15 @@ pub fn poolHoldBytes() usize {
     return S.bytes.?;
 }
 
+/// `dsv41-pool-hold-idle` (with `dsv41-pool-hold`): a request's end keeps the pool when no slot decodes too, read once.
+pub fn poolHoldIdle() bool {
+    const S = struct {
+        var on: ?bool = null;
+    };
+    if (S.on == null) S.on = env.on(.DSV41_POOL_HOLD_IDLE);
+    return S.on.?;
+}
+
 /// This request's sampling for one more draw: a seeded request keys each draw apart (`seedKey`).
 pub fn nextDraw(self: *Generator) SamplingParams {
     const sp = self.sampling;
