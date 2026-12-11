@@ -239,7 +239,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (n_stage < 2) dsv41_mod.dropGroupAhead(mdl);
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
-        defer draft_ms = msOf(draft_watch.read());
+        var launch_ms: f32 = 0;
+        defer draft_ms = launch_ms + msOf(draft_watch.read());
         var sts: [MAX_SLOTS]*dsv41_mod.State = undefined;
         var t1s: [MAX_SLOTS]u32 = undefined;
         var sids: [MAX_SLOTS]u64 = undefined;
@@ -249,8 +250,9 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             t1s[i] = gens[k].next_token_id;
         }
         var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        if (!try dsv41_mod.takeGroupAhead(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], blocks[0..n_stage]))
-            try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
+        if (try dsv41_mod.takeGroupAhead(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], blocks[0..n_stage])) |ms| {
+            launch_ms = ms;
+        } else try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
         for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
             drafts[k].deinit(gpa);
             drafts[k] = b;

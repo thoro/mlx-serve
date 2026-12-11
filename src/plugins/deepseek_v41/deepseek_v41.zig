@@ -13465,8 +13465,8 @@ pub fn takeDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u3
     engramAheadDrafted(m, st, t1, a.ev[0], 0);
     var out: [1]DsparkDraft = undefined;
     try readDrafts(m, gpa, .{ .ids = a.ev[0], .conf = a.ev[1], .logits = a.ev[0] }, &.{t1}, false, &out);
-    if (m.ahead_taken == 0) log.info("[dsv41-draft-ahead] engaged: a lone round's draft launched as the round before it ended\n", .{});
     m.ahead_taken += 1;
+    if (m.ahead_taken % 64 == 1) log.info("[dsv41-draft-ahead] engaged: lone drafts launched as the round before ended: {d} taken, {d} let go\n", .{ m.ahead_taken, m.ahead_dropped });
     return out[0];
 }
 
@@ -13479,9 +13479,10 @@ fn dropDraftAhead(m: *Dsv41Model) void {
 }
 
 /// `dsv41-draft-ahead` for a group: the states a launched group draft drafts (by gen, position and first token), its
-/// block, and its ids and confidences (held handles).
+/// block, its ids and confidences (held handles), and the host time its launch took.
 pub const GroupAhead = struct {
     n: usize = 0,
+    launch_ns: u64 = 0,
     states: [region_rows]*State = undefined,
     gens: [region_rows]u64 = undefined,
     p0s: [region_rows]usize = undefined,
@@ -13515,6 +13516,7 @@ pub fn launchGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const 
     const block_was = m.ds_block;
     defer m.ds_block = block_was;
     if (m.ds_group_block != 0) m.ds_block = m.ds_group_block;
+    const t0 = monoUs();
     hostEntry(m);
     try tpDraft(m, states, gens, t1s);
     var sc = Scope.init(gpa, m.s);
@@ -13534,14 +13536,16 @@ pub fn launchGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const 
     hostCommit(m);
     engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
+    a.launch_ns = @intCast((monoUs() - t0) * 1000);
     m.group_ahead = a;
 }
 
 /// The drafts of `states` (`gens`, from `t1s`) from the launched group draft, into `out` in this order (each owned by
-/// the caller), where every one of them is among its states at its position and the block is today's; false (it is
-/// let go, and nothing is written) otherwise.
-pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, out: []DsparkDraft) !bool {
-    var a = m.group_ahead orelse return false;
+/// the caller), where every one of them is among its states at its position and the block is today's, returning the
+/// launch's host ms (the round's draft time owes it, as a lone round's `ds_draft_ns` does); null (it is let go, and
+/// nothing is written) otherwise.
+pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, out: []DsparkDraft) !?f32 {
+    var a = m.group_ahead orelse return null;
     m.group_ahead = null;
     defer a.deinit();
     const want_block = if (m.ds_group_block != 0) m.ds_group_block else m.ds_block;
@@ -13551,7 +13555,7 @@ pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     } else true;
     if (!fits) {
         m.group_ahead_dropped += 1;
-        return false;
+        return null;
     }
     const block_was = m.ds_block;
     defer m.ds_block = block_was;
@@ -13567,9 +13571,9 @@ pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         used[j] = true;
     }
     for (all[0..a.n], used[0..a.n]) |*d, u| if (!u) d.deinit(gpa);
-    if (m.group_ahead_taken == 0) log.info("[dsv41-draft-ahead] engaged: a group round's draft of {d} states launched as the round before it ended\n", .{states.len});
     m.group_ahead_taken += 1;
-    return true;
+    if (m.group_ahead_taken % 64 == 1) log.info("[dsv41-draft-ahead] engaged: group drafts launched as the round before ended: {d} taken ({d} states this one), {d} let go\n", .{ m.group_ahead_taken, states.len, m.group_ahead_dropped });
+    return @as(f32, @floatFromInt(a.launch_ns)) / 1e6;
 }
 
 pub fn dropGroupAhead(m: *Dsv41Model) void {
