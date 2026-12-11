@@ -128,7 +128,7 @@ pub const pv32_subs = [_]Sub{
         .new = "  threadgroup uint4* dst = (threadgroup uint4*)(Vs[buf] + kk * DT + part * 32);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 4; i++) dst[i] = reg[i];\n",
     },
 };
-pub const pv32_plant = [_]Sub{.{ .old = "const int kk = int(lid >> 1);\n", .new = "const int kk = 31 - int(lid >> 1);\n" }};
+pub const pv32_plant = [_]Sub{.{ .old = "(Vs[buf] + kk * DT + part * 32);\n", .new = "(Vs[buf] + (31 - kk) * DT + part * 32);\n" }};
 
 /// attn_qk_t's staged loop behind the direct read. A tile of 64 window keys that are all there (rows `wr` to `wr + 63`
 /// of `kw`) is the tensor op's right operand straight from `kw`: the same bf16 words in the same 64-deep steps on the
