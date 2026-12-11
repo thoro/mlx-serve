@@ -22577,15 +22577,22 @@ const CommitRig = struct {
     was_rows: ?RowsTwin,
 
     fn init(gpa: std.mem.Allocator, tune: rtwin.Tune) !CommitRig {
+        return initAt(gpa, tune, false);
+    }
+
+    fn initAt(gpa: std.mem.Allocator, tune: rtwin.Tune, comptime pair_rank: bool) !CommitRig {
         const fixture = @import("decode/fixture.zig");
-        const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .main_fp8 = true });
+        const fx = try fixture.Fixture.initDraft(gpa, if (pair_rank)
+            .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true, .pair_line = true }
+        else
+            .{ .experts = 16, .vocab = 4096, .main_fp8 = true });
         errdefer fx.deinit();
         const m = fx.m;
         var r: CommitRig = .{ .fx = fx, .qmv = try qtwin.Twin.build(), .rows = undefined, .was_qmv = m.qmv_twin, .was_rows = m.rows_twin };
         errdefer r.qmv.deinit();
         r.rows = try rtwin.Rows.build(tune);
         errdefer r.rows.deinit();
-        m.dec_batch = try DecBatch.build();
+        if (m.dec_batch == null) m.dec_batch = try DecBatch.build();
         m.qmv_twin = r.qmv;
         m.rows_twin = .{ .k = r.rows, .head = false };
         return r;
@@ -25115,6 +25122,30 @@ test "dsv41 mixed commit: long copies keep their own calls while short prefixes 
 
 test "dsv41 mixed commit ubench: interleaved early commits with short keeps and long copies" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try benchMixedCommits(false);
+}
+
+test "dsv41 tick draft ubench: from early commit through the next 16 drafts on one rank" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const diag = env.override(.MLX_SERVE_DIAG, xa_decode_diag ++ ",dsv41-draft-ahead,dsv41-verify-whole,dsv41-ffn-pre-one");
+    defer diag.restore();
+    const fixture = @import("decode/fixture.zig");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const Local = struct {
+        fn draft(_: []const u64, _: []const usize, _: []const u32) !void {}
+        fn commit(_: []const u64, _: []const usize) !void {}
+    };
+    clusterHooks().tp_draft = &Local.draft;
+    clusterHooks().tp_commit = &Local.commit;
+    defer {
+        clusterHooks().tp_draft = null;
+        clusterHooks().tp_commit = null;
+    }
+    try benchMixedCommits(true);
+}
+
+fn benchMixedCommits(comptime ahead: bool) !void {
     const gpa = testing.allocator;
     const N = 16;
     const mixes = [_][N]usize{
@@ -25123,12 +25154,20 @@ test "dsv41 mixed commit ubench: interleaved early commits with short keeps and 
         .{ 1, 3, 4, 4, 4, 4, 1, 4, 4, 3, 4, 4, 2, 4, 4, 6 },
         .{ 16, 4, 4, 3, 4, 1, 4, 4, 4, 4, 4, 4, 2, 4, 8, 4 },
     };
-    var rig = try CommitRig.init(gpa, .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2 });
+    var rig = try CommitRig.initAt(gpa, .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2 }, ahead);
     defer rig.deinit();
     const m = rig.fx.m;
     const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
     m.commit_exact = true;
     m.commit_early = true;
+    m.ds_group_block = 3;
+    m.ds_want_conf = true;
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
     const reps = 31;
     const warm = 5;
     for (mixes) |keeps| {
@@ -25152,7 +25191,10 @@ test "dsv41 mixed commit ubench: interleaved early commits with short keeps and 
         }
         try evalAll(&rows);
         const arms = if (copies == 0) @as(usize, 2) else 4;
+        var want: ?[N]DsparkDraft = null;
+        defer if (want) |*ds| for (ds) |*d| d.deinit(gpa);
         var submit: [4][reps]i64 = undefined;
+        var launched: [4][reps]i64 = undefined;
         var total: [4][reps]i64 = undefined;
         var joined: [4]usize = undefined;
         for (0..reps + warm) |rep| for (0..arms) |i| {
@@ -25160,29 +25202,48 @@ test "dsv41 mixed commit ubench: interleaved early commits with short keeps and 
             m.commit_split = arm >= 2;
             m.rows_twin.?.k.tune.commit_rb = if (arm % 2 == 1) 2 else 0;
             m.group_wait = .{};
-            for (&states, rows) |*st, x| {
+            for (&states, rows, 0..) |*st, x, k| {
+                st.n = 1024 + 37 * k;
                 try armVerify(st, m.n_layers);
                 st.n += dim(x, 0);
                 st.verify.?.mh = ref(x);
             }
             const t0 = monoUs();
-            try finishVerifyGroup(m, gpa, &ptrs, &@as([N]u64, @splat(0)), &keeps);
+            try finishVerifyGroup(m, gpa, &ptrs, &gens, &keeps);
             const t1 = monoUs();
-            var ev: [N * 4]A = undefined;
-            var len: usize = 0;
-            for (&states) |*st| {
-                ev[len] = st.mh;
-                len += 1;
-                for (st.ds) |r| {
-                    ev[len] = r.buf;
+            var out: [N]DsparkDraft = undefined;
+            var t2 = t1;
+            if (ahead) {
+                try launchGroupAhead(m, gpa, &ptrs, &gens, &t1s);
+                t2 = monoUs();
+                try testing.expect(try takeGroupAhead(m, gpa, &ptrs, &gens, &t1s, &out));
+            } else {
+                var ev: [N * 4]A = undefined;
+                var len: usize = 0;
+                for (&states) |*st| {
+                    ev[len] = st.mh;
                     len += 1;
+                    for (st.ds) |r| {
+                        ev[len] = r.buf;
+                        len += 1;
+                    }
                 }
+                try evalAll(ev[0..len]);
             }
-            try evalAll(ev[0..len]);
             if (rep >= warm) {
                 submit[arm][rep - warm] = t1 - t0;
                 total[arm][rep - warm] = monoUs() - t0;
+                launched[arm][rep - warm] = t2 - t0;
                 joined[arm] = m.group_wait.commits_joined;
+            }
+            if (ahead) {
+                if (want) |ds| {
+                    defer for (&out) |*d| d.deinit(gpa);
+                    for (ds, out) |expected, got| {
+                        try testing.expectEqualSlices(u32, expected.ids, got.ids);
+                        try testing.expectEqualSlices(u32, @ptrCast(expected.confidence), @ptrCast(got.confidence));
+                    }
+                } else want = out;
             }
         };
         for (0..arms) |a| {
@@ -25190,9 +25251,10 @@ test "dsv41 mixed commit ubench: interleaved early commits with short keeps and 
             for (&diff, total[0], total[a]) |*d, base, test_us| d.* = base - test_us;
             std.mem.sort(i64, &diff, {}, std.sort.asc(i64));
             std.mem.sort(i64, &submit[a], {}, std.sort.asc(i64));
+            std.mem.sort(i64, &launched[a], {}, std.sort.asc(i64));
             var times = total[a];
             std.mem.sort(i64, &times, {}, std.sort.asc(i64));
-            std.debug.print("[mixed-commit] kept={d} long={d} split={d} rb2={d} joined={d} submit_us={d} total_us={d} save_us={d}/{d}/{d}\n", .{ kept, copies, a / 2, a % 2, joined[a], submit[a][reps / 2], times[reps / 2], diff[reps / 4], diff[reps / 2], diff[3 * reps / 4] });
+            std.debug.print("[mixed-commit] kept={d} long={d} split={d} rb2={d} joined={d} submit_us={d} launched_us={d} total_us={d} save_us={d}/{d}/{d}\n", .{ kept, copies, a / 2, a % 2, joined[a], submit[a][reps / 2], launched[a][reps / 2], times[reps / 2], diff[reps / 4], diff[reps / 2], diff[3 * reps / 4] });
         }
     }
 }
