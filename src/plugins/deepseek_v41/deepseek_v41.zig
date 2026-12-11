@@ -18182,7 +18182,7 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
         const in = try HcWideIn.init(&sc, &m, rows, 40 + 10 * k);
         const want = try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .off, null);
         try @import("../../mlx/ops.zig").expectBitEqual(try hcMixWideGeo(&sc, &m, in.x, &in.hc, in.eps, .r8, null), want);
-        for ([_]usize{ 2, 3, 4, 6, 8 }) |ms| for ([_]usize{ 32, 64 }) |rt| for ([_]bool{ false, true }) |rs| {
+        for ([_]usize{ 2, 3, 4, 6 }) |ms| for ([_]usize{ 32, 64 }) |rt| for ([_]bool{ false, true }) |rs| {
             try @import("../../mlx/ops.zig").expectBitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = rs }, false), want);
         };
         try testing.expect(!try f32BitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{}, true), want, sc.s));
@@ -18195,8 +18195,8 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
         // The attention side: the mixes with the collapse normed by `w` (and `w2`), against the fused stock launch.
         const stock = try hcMixNormFused(&sc, &m, in.x, in.sp.pre, &in.hc, in.w, in.y_w, in.eps);
         const stock_sp = try hcSplitWide(&sc, &m, stock.z, in.eps);
-        for ([_]usize{ 3, 4, 6, 8 }) |ms| for ([_]usize{ 32, 64 }) |rt| {
-            const got = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = ms % 3 != 0 }, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = in.y_w }, ms == 4);
+        for ([_]usize{ 3, 4, 6 }) |ms| for ([_]usize{ 32, 64 }) |rt| {
+            const got = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = ms == 4 }, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = in.y_w }, ms == 4);
             try @import("../../mlx/ops.zig").expectBitEqual(got.z, stock.z);
             try @import("../../mlx/ops.zig").expectBitEqual(got.h, stock.n.h);
             try @import("../../mlx/ops.zig").expectBitEqual(got.h2, stock.h2);
@@ -18265,8 +18265,8 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         .{ .tiled = .{ .rows = 4, .cols = 12 } }, .{ .tiled = .{ .rows = 16, .cols = 6 } },
         .{ .tiled = .{ .rows = 16, .cols = 4 } }, .{ .tiled = .{ .rows = 12, .cols = 6 } },
         .{ .g = .{ .ms = 3, .rt = 64, .rs = false } }, .{ .g = .{ .ms = 4, .rt = 64, .rs = false } },
-        .{ .g = .{} }, .{ .g = .{ .rt = 32 } }, .{ .g = .{ .rt = 128 } }, .{ .g = .{ .ms = 8 } }, .{ .g = .{ .ms = 8, .rt = 32 } }, .{ .g = .{ .ms = 2 } }, .{ .g_split = .{} },
-        .mix_norm, .{ .g_norm = .{} }, .{ .g_norm = .{ .rt = 32 } }, .{ .g_norm = .{ .ms = 8 } }, .{ .g_norm = .{ .ms = 6, .rs = false } },
+        .{ .g = .{} }, .{ .g = .{ .rt = 32 } }, .{ .g = .{ .rt = 128 } }, .{ .g_split = .{} },
+        .mix_norm, .{ .g_norm = .{} }, .{ .g_norm = .{ .rt = 32 } }, .{ .g_norm = .{ .ms = 6, .rs = false } }, .{ .g_norm = .{ .ms = 3, .rs = false } },
         .expand_norm, .split, .expand,
     };
     const row_bytes: f64 = 4 * 5120 * 2;

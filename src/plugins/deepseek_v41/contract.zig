@@ -6575,7 +6575,8 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const hc: v41.Hc = .{ .fn_w = try sc.zeros(&.{ MIX, HC * DIM }, .float32), .scale = rs.c.args[2], .base = rs.c.args[3] };
         try Expect.same(rs.c, rs.bytes, &.{(try v41.hcMixGSum(&sc, m, rs.c.args[0], rs.c.args[1], &hc, rs.c.args[4], false, false)).z});
         const rq = try ours(HcMixSum, a, &hcg_sum_split_l, .{ .split = true }, .{ .rows = 3, .n = DIM, .k = HC * DIM });
-        const q = try v41.hcMixGSum(&sc, m, rq.c.args[0], rq.c.args[1], &hc, rq.c.args[4], false, true);
+        const hq: v41.Hc = .{ .fn_w = hc.fn_w, .scale = rq.c.args[2], .base = rq.c.args[3] };
+        const q = try v41.hcMixGSum(&sc, m, rq.c.args[0], rq.c.args[1], &hq, rq.c.args[4], false, true);
         try Expect.same(rq.c, rq.bytes, &.{ q.z, q.sp.?.pre, q.sp.?.post, q.sp.?.comb });
     }
     {
