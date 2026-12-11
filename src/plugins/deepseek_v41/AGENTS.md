@@ -28,7 +28,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   `scratch_x1` on `scratch`), Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own
   pieces (`wide_early`, `woa_rows`, `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/stage_attn.zig` a batched draft's stage
-  attention over a run of states with equal windows (each state's products its own call, so its own words);
+  attention over a run of states (each state's products MLX's words on its own shapes: its own calls, or behind
+  `dsv41-draft-attn-gemm` one launch of MLX's NAX GEMM statements for all; windows of different lengths join
+  behind `dsv41-draft-attn-ragged`, padded with -inf inside one of MLX's `sum` classes);
   `decode/engram_decode.zig` the Engram LRU, `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words,
   `decode/qmv_twin.zig` its mxfp8 one.
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, and on a
