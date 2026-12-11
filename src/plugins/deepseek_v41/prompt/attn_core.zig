@@ -70,8 +70,8 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
 /// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all|frag`: which launches read a row's window keys
 /// where they lie (`qk`, `pv`), whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`), or
 /// (`frag`, in place of the others) a 32-head rank's scores and heads run on the fragment kernels below.
-/// `qkpv32` = qk + pv32. `plant`: a test's control, the direct read one key off, the 32-head call's two column halves
-/// swapped, a fragment kernel's four keys a lane in the wrong order.
+/// `qkpv32` = qk + pv32. `plant`: a test's control, the direct read one key off, the 32-head call's staged keys in
+/// reverse order, a fragment kernel's four keys a lane in the wrong order.
 pub const Win = struct {
     qk: bool = false,
     pv: bool = false,
@@ -128,7 +128,7 @@ pub const pv32_subs = [_]Sub{
         .new = "  threadgroup uint4* dst = (threadgroup uint4*)(Vs[buf] + kk * DT + part * 32);\n#pragma clang loop unroll(full)\n  for (int i = 0; i < 4; i++) dst[i] = reg[i];\n",
     },
 };
-pub const pv32_plant = [_]Sub{.{ .old = "const int n0 = int(sg) * (DT / NP);\n", .new = "const int n0 = (1 - int(sg)) * (DT / NP);\n" }};
+pub const pv32_plant = [_]Sub{.{ .old = "const int kk = int(lid >> 1);\n", .new = "const int kk = 31 - int(lid >> 1);\n" }};
 
 /// attn_qk_t's staged loop behind the direct read. A tile of 64 window keys that are all there (rows `wr` to `wr + 63`
 /// of `kw`) is the tensor op's right operand straight from `kw`: the same bf16 words in the same 64-deep steps on the
