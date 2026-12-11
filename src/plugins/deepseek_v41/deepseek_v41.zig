@@ -24600,6 +24600,138 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     }
 }
 
+/// Window zy's XA string less its timers and the switches of the engine, a lone request or a second stream: those
+/// that shape a 16-state verify layer and a group draft.
+pub const xa_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=head,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m9,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64,dsv41-host-early=all,dsv41-draft-attn-gemm=sm,dsv41-commit-exact,dsv41-commit-early,dsv41-verify-comp-batch,dsv41-idx-short,dsv41-wo-a-rb2,dsv41-moe-act-rows,dsv41-markov-shard,dsv41-attn-psg=16,dsv41-attn-fresh,dsv41-draft-free,dsv41-read-cpu,dsv41-route-one-barrier,dsv41-wo-a-deal=8x4";
+
+/// `n` dependent 4096-square bf16 products on `s`, handed to the GPU now: work that holds the GPU while the host builds.
+pub fn busyChainForTest(fx: anytype, s: mlx.mlx_stream, n: usize) !A {
+    var sc = Scope.init(fx.gpa, s);
+    defer sc.deinit();
+    const w = try sc.keep(try fx.normal(&.{ 4096, 4096 }, .bfloat16, 0, 1.0 / 64.0));
+    var y = try sc.keep(try fx.normal(&.{ 4096, 4096 }, .bfloat16, 0, 1));
+    for (0..n) |_| y = try sc.matmul(y, w);
+    try asyncEval(y);
+    return sc.out(y);
+}
+
+test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA's switches, served, its host build layer by layer, and behind GPU work that outlasts the build: the GPU time the host's pace leaves idle (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, xa_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const R = 58;
+    const reps = 7;
+    const span = 20;
+    const lens: [region_rows]usize = .{ 40, 64, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 400, 410, 420 };
+    const Range = struct { lo: usize, hi: usize };
+    for ([_]Range{ .{ .lo = 2, .hi = 14 }, .{ .lo = 20, .hi = 40 } }) |rg| {
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = rg.lo, .hi = rg.hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+        defer fx.deinit();
+        const m = fx.m;
+        const nl = rg.hi - rg.lo;
+        var sts: [region_rows]State = undefined;
+        var made: usize = 0;
+        defer for (sts[0..made]) |*st| st.deinit();
+        try verifyStatesAtForTest(fx, gpa, lens, &sts, &made);
+        var states: [region_rows]*State = undefined;
+        for (&states, &sts) |*p, *st| p.* = st;
+        var marks: [region_rows][span]LayerMark = undefined;
+        for (states, &marks) |st, *row| for (row[0..nl], rg.lo..rg.hi) |*mk, li| {
+            mk.* = LayerMark.of(&st.layers[li]);
+        };
+        defer for (&marks) |*row| for (row[0..nl]) |*mk| mk.deinit();
+        var offs: [region_rows + 1]usize = undefined;
+        offs[0] = 0;
+        for (0..region_rows) |k| offs[k + 1] = offs[k] + @as(usize, if (k < 10) 4 else 3);
+        const held = try gpa.alloc(A, 4 * region_rows + 2);
+        defer freeHeld(gpa, held);
+        @memset(held, none);
+        var sp = spansOf(held, region_rows, 0, 1, R, 0);
+        sp.whole = held[held.len - 2 ..][0..2];
+        sp.offs = &offs;
+        const x = try fx.stream(R);
+        defer _ = mlx.mlx_array_free(x);
+        const pre0 = try fx.cpre(R);
+        defer _ = mlx.mlx_array_free(pre0);
+        // GPU work that outlasts the host's build of the range (~2 ms a layer).
+        const busy_n: usize = 4 + nl * 3;
+        const Arm = enum { served, busy, behind };
+        var t: [3][reps]f64 = undefined;
+        var host: [reps]f64 = undefined;
+        var host_behind: [reps]f64 = undefined;
+        var first: [reps]f64 = undefined;
+        var per: [span][reps]f64 = undefined;
+        for (0..3 + reps) |rep| for (std.enums.values(Arm)) |arm| {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            hold(&sp.whole[0], x);
+            hold(&sp.whole[1], pre0);
+            for (0..region_rows) |k| {
+                const a, const z = sp.bounds(k);
+                hold(&sp.xs[k], try sc.slice(x, 0, a, z));
+                hold(&sp.pres[k], try sc.slice(pre0, 0, a, z));
+                hold(&sp.topks[k], none);
+                hold(&sp.cands[k], none);
+            }
+            try evalAll(&.{ x, pre0 });
+            var busy = none;
+            defer if (busy.ctx != null) {
+                _ = mlx.mlx_array_free(busy);
+            };
+            const t0 = monoUs();
+            if (arm != .served) busy = try busyChainForTest(fx, m.s, busy_n);
+            if (arm == .busy) {
+                try evalAll(&.{busy});
+                if (rep >= 3) t[@intFromEnum(arm)][rep - 3] = @floatFromInt(monoUs() - t0);
+                continue;
+            }
+            const tb = monoUs();
+            // The host-gaps timer stamps the first commit (the first layer's projections under host-early).
+            m.gaps = .{ .every = 1 << 30 };
+            defer m.gaps = .{};
+            for (rg.lo..rg.hi, 0..) |li, i| {
+                const l0 = monoUs();
+                m.early.verify_li0 = li == rg.lo and m.early.verify;
+                defer m.early.verify_li0 = false;
+                try batchedLayer(m, gpa, &states, &sp, li, null);
+                if (li == rg.lo and rep >= 3 and arm == .served) first[rep - 3] = @floatFromInt((if (m.gaps.commits != 0) m.gaps.first_us else monoUs()) - tb);
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
+                for (states) |st| try appendLayerState(gpa, &ev, &st.layers[li]);
+                const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_async_eval(vec));
+                if (rep >= 3 and arm == .served) per[i][rep - 3] = @floatFromInt(monoUs() - l0);
+            }
+            if (rep >= 3) (if (arm == .served) &host else &host_behind)[rep - 3] = @floatFromInt(monoUs() - tb);
+            try evalAll(sp.whole);
+            if (rep >= 3) t[@intFromEnum(arm)][rep - 3] = @floatFromInt(monoUs() - t0);
+            for (states, &marks) |st, *row| for (row[0..nl], rg.lo..rg.hi) |*mk, li| mk.rewind(&st.layers[li]);
+        };
+        const md = struct {
+            fn f(v: []f64) f64 {
+                std.mem.sort(f64, v, {}, std.sort.asc(f64));
+                return v[v.len / 2];
+            }
+        }.f;
+        const served = md(&t[0]);
+        const busy = md(&t[1]);
+        const behind = md(&t[2]);
+        std.debug.print("\n[verify-pace] layers {d}..{d} R={d}: served {d:.3} ms, host build {d:.3}, first commit after {d:.3}\n", .{ rg.lo, rg.hi - 1, R, served / 1e3, md(&host) / 1e3, md(&first) / 1e3 });
+        std.debug.print("\n[verify-pace] layers {d}..{d}: behind {d} products {d:.3} ms, alone {d:.3}, GPU {d:.3} (host build {d:.3}), idle {d:.3} ms ({d:.3} a layer)\n", .{ rg.lo, rg.hi - 1, busy_n, behind / 1e3, busy / 1e3, (behind - busy) / 1e3, md(&host_behind) / 1e3, (served - (behind - busy)) / 1e3, (served - (behind - busy)) / 1e3 / @as(f64, @floatFromInt(nl)) });
+        var line: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        for (per[0..nl], rg.lo..) |*p, li| w.print(" {d}:{d:.0}", .{ li, md(p) }) catch break;
+        std.debug.print("\n[verify-pace] layers {d}..{d} host us a layer (build + hand-over):{s}\n", .{ rg.lo, rg.hi - 1, w.buffered() });
+    }
+}
+
 test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 and 6 rows, the short picks against today (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");

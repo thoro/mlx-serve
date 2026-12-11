@@ -1646,6 +1646,70 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     }
 }
 
+test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switches, served, and behind GPU work that outlasts its build: the GPU time the host's pace leaves idle (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, dsv41.xa_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer dsv41.clusterHooks().tp_draft = null;
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    if (m.ds_group_block == 0) m.ds_group_block = 3;
+    std.debug.print("\n[draft-pace] config: group block {d}, host early {s}, stage gemm {s}, softmax {s}, draft free {}\n", .{ m.ds_group_block, @tagName(m.early.draft), @tagName(m.stage_gemm), @tagName(m.stage_softmax), m.round_cuts.free });
+    const reps = 15;
+    const busy_n = 12;
+    var t: [3][reps]f64 = undefined;
+    var first: [reps]f64 = undefined;
+    var host: [reps]f64 = undefined;
+    for (0..reps + 4) |i| for (0..3) |arm| {
+        var out: [N]dsv41.DsparkDraft = undefined;
+        var busy: A = .{ .ctx = null };
+        defer if (busy.ctx != null) {
+            _ = mlx.mlx_array_free(busy);
+        };
+        const t0 = nowUs();
+        if (arm != 0) busy = try dsv41.busyChainForTest(fx, m.s, busy_n);
+        if (arm == 1) {
+            try dsv41.evalAll(&.{busy});
+        } else {
+            // The host-gaps timer stamps the draft's first and last commits.
+            m.gaps = .{ .every = 1 << 30 };
+            defer m.gaps = .{};
+            const tb = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+            if (arm == 0 and i >= 4) {
+                first[i - 4] = @floatFromInt(m.gaps.first_us - tb);
+                host[i - 4] = @floatFromInt(m.gaps.last_us - tb);
+            }
+            freeDrafts(gpa, &out);
+        }
+        if (i >= 4) t[arm][i - 4] = @floatFromInt(nowUs() - t0);
+    };
+    const served = median(&t[0]);
+    const busy = median(&t[1]);
+    const behind = median(&t[2]);
+    std.debug.print("\n[draft-pace] states={d} rows={d}: served {d:.3} ms, first commit {d:.3}, last {d:.3}\n", .{ N, N * m.ds_group_block, served / 1e3, median(&first) / 1e3, median(&host) / 1e3 });
+    std.debug.print("\n[draft-pace] behind {d} products {d:.3} ms, alone {d:.3}: GPU and read {d:.3} ms, idle {d:.3} ms\n", .{ busy_n, behind / 1e3, busy / 1e3, (behind - busy) / 1e3, (served - (behind - busy)) / 1e3 });
+}
+
 /// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.
 fn wordsApart(a: []const f32, b: []const f32) struct { usize, f32 } {
     var n: usize = 0;
