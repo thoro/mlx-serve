@@ -110,6 +110,19 @@ fn soloCosts() bool {
 }
 
 var solo_logged = false;
+var raw_logged = false;
+
+/// `dsv41-solo-raw-head` (with `MLX_SERVE_DSV41_SOLO_COSTS`): a lone round's drafts priced at the confidence head's own
+/// reading at the request's `rate`, no bins and no floor. Null: the calibrated choice.
+fn soloRawHead(rate: ?f32) ?f32 {
+    const r = rate orelse return null;
+    if (!env.on(.DSV41_SOLO_RAW_HEAD)) return null;
+    if (!raw_logged) {
+        raw_logged = true;
+        log.info("[dspark-solo] raw head engaged: a lone round's drafts are priced at the head's sigmoid\n", .{});
+    }
+    return r;
+}
 
 /// The verify ladder a lone request's rounds are priced on, at its plain step `plain_ms`.
 fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
@@ -717,7 +730,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     var expect: ?f32 = null;
     const rate: ?f32 = if (soloCosts()) pol.rate.rate(soloPlainMs(self, pol.plain.ms)) else null;
     d.len = if (force) |k| @min(d.len, k) else if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else blk: {
-        const c = dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs, rate, &pol.acc);
+        const c = if (soloRawHead(rate)) |r| dflash_policy.headChoice(d.confidence[0..d.len], &costs, r) else dsparkVerifyChoice(d.confidence[0..d.len], &pol.calib, &costs, rate, &pol.acc);
         expect = c.tokens;
         break :blk c.rows - 1;
     };

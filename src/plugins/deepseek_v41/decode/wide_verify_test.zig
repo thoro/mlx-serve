@@ -29,12 +29,17 @@ test "dsv41 wide verify: 16 states verifying 1 + k rows give each row the logits
     const copies = [N]usize{ dsv41.dec_state_rows - 1, 3, 4, 0, dsv41.dec_state_rows - 1, 3, 1, 3, dsv41.dec_state_rows - 1, 2, 3, 0, 3, dsv41.dec_state_rows - 1, 1, 3 };
     comptime std.debug.assert(N + sum(copies) <= dsv41.dec_rows);
     var cases: [5]Diff = undefined;
-    for (&cases, 0..) |*c, k| c.* = try differing(gpa, fx.m, if (k < 3) @splat(k + 1) else if (k == 3) mix else copies);
+    for (cases[0..3], 1..) |*c, k| {
+        const ks: [N]usize = @splat(k);
+        c.* = try differing(gpa, fx.m, &ks);
+    }
+    cases[3] = try differing(gpa, fx.m, &mix);
+    cases[4] = try differing(gpa, fx.m, &copies);
     std.debug.print("\n[wide-verify] {f}; {f}; {f}; mix {f}; copies {f}\n", .{ cases[0], cases[1], cases[2], cases[3], cases[4] });
     for (cases) |c| try std.testing.expectEqual(@as(usize, 0), c.rows);
 }
 
-test "dsv41 wide verify past the proven shape (DSV41_WIDE_VERIFY): 16 states verifying 1 + 4 rows (80 rows); one state verifying 1 + k rows (a copy) beside 15 one-row states, k = 4, 5, 6, 7, 15; counts, no bar" {
+test "dsv41 wide verify past the proven shape (DSV41_WIDE_VERIFY): 16 states verifying 1 + 4 rows (80 rows); one state verifying 1 + k rows (a copy) beside 15 one-row states, k = 4, 5, 6, 7, 15; groups of 2, 5 and 9 states; counts, no bar" {
     if (env.get(.DSV41_WIDE_VERIFY) == null and env.get(.DSV41_ROWS_KEPT) == null) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -43,15 +48,22 @@ test "dsv41 wide verify past the proven shape (DSV41_WIDE_VERIFY): 16 states ver
     const fx = try fixture.Fixture.initPairRank(gpa, .{ .rank = 1, .size = 2 }, 16, vocab);
     defer fx.deinit();
     comptime std.debug.assert(N * 5 > dsv41.dec_rows);
-    const wide = try differing(gpa, fx.m, @splat(4));
+    const four: [N]usize = @splat(4);
+    const wide = try differing(gpa, fx.m, &four);
     const lens = [_]usize{ 4, 5, 6, 7, 15 };
     var copies: [lens.len]Diff = undefined;
     for (&copies, lens) |*c, k| {
         var ks: [N]usize = @splat(0);
         ks[0] = k;
-        c.* = try differing(gpa, fx.m, ks);
+        c.* = try differing(gpa, fx.m, &ks);
     }
-    std.debug.print("\n[wide-verify-past] {f}; a copy of 4: {f}; 5: {f}; 6: {f}; 7: {f}; 15: {f}\n", .{ wide, copies[0], copies[1], copies[2], copies[3], copies[4] });
+    // Smaller groups (a wave's start and tail): their plain steps are calls of 2 to 9 rows, below or past the MoE
+    // twin's first rows (`moe_fp4.twin_from`), where the verify's wider call runs the twin.
+    const pair = [_]usize{ dsv41.dec_state_rows - 1, dsv41.dec_state_rows - 1 };
+    const five = [_]usize{ 3, dsv41.dec_state_rows - 1, 0, 2, dsv41.dec_state_rows - 1 };
+    const nine: [9]usize = @splat(3);
+    const small = [_]Diff{ try differing(gpa, fx.m, &pair), try differing(gpa, fx.m, &five), try differing(gpa, fx.m, &nine) };
+    std.debug.print("\n[wide-verify-past] {f}; a copy of 4: {f}; 5: {f}; 6: {f}; 7: {f}; 15: {f}; 2 states {f}; 5 {f}; 9 {f}\n", .{ wide, copies[0], copies[1], copies[2], copies[3], copies[4], small[0], small[1], small[2] });
 }
 
 fn sum(xs: [N]usize) usize {
@@ -73,10 +85,12 @@ const Diff = struct {
 
 const vocab = 32768;
 
-/// The verify rows of 16 states, state s verifying 1 + `ks[s]` rows in one call, whose logits differ from the same
-/// row's in plain 16-state steps.
-fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: [N]usize) !Diff {
-    const k = std.mem.max(usize, &ks);
+/// The verify rows of `ks.len` states (2 to 16), state s verifying 1 + `ks[s]` rows in one call, whose logits differ
+/// from the same row's in plain steps of those states.
+fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: []const usize) !Diff {
+    const n = ks.len;
+    std.debug.assert(n >= 2 and n <= N);
+    const k = std.mem.max(usize, ks);
     var total: usize = 0;
     for (ks) |x| total += x + 1;
     // Prompt lengths inside the 128-row window and past it, before the first compressed row and past 512 picks.
@@ -90,7 +104,7 @@ fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: [N]usize) !Diff {
             x.deinit();
             y.deinit();
         };
-        for (lens, 0..) |len, s| {
+        for (lens[0..n], 0..) |len, s| {
             const prompt = try gpa.alloc(u32, len + ks[s]);
             defer gpa.free(prompt);
             for (prompt, 0..) |*t, i| t.* = @intCast((i * 7919 + 13 + s * 104729) % vocab);
@@ -107,7 +121,7 @@ fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: [N]usize) !Diff {
         }
         var plain_of: [N]*dsv41.State = undefined;
         var wide_of: [N]*dsv41.State = undefined;
-        for (&plain, &wide, &plain_of, &wide_of) |*x, *y, *px, *py| {
+        for (plain[0..n], wide[0..n], plain_of[0..n], wide_of[0..n]) |*x, *y, *px, *py| {
             px.* = x;
             py.* = y;
         }
@@ -121,28 +135,28 @@ fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: [N]usize) !Diff {
         defer for (steps[0..taken]) |x| gpa.free(x);
         var chunks: [N][]const u32 = undefined;
         for (0..k + 1) |j| {
-            for (&chunks, &blocks) |*ch, *b| ch.* = b[j .. j + 1];
+            for (chunks[0..n], blocks[0..n]) |*ch, *b| ch.* = b[j .. j + 1];
             fixture.Group.begin(1);
-            const logits = try dsv41.extendBatched(m, gpa, &plain_of, &gens, &chunks, false);
+            const logits = try dsv41.extendBatched(m, gpa, plain_of[0..n], gens[0..n], chunks[0..n], false);
             defer _ = mlx.mlx_array_free(logits);
             steps[j] = try dsv41.hostF32(logits);
             taken += 1;
         }
-        for (&chunks, &blocks, ks) |*ch, *b, x| ch.* = b[0 .. x + 1];
+        for (chunks[0..n], blocks[0..n], ks) |*ch, *b, x| ch.* = b[0 .. x + 1];
         fixture.Group.begin(1);
-        const logits = try dsv41.extendBatched(m, gpa, &wide_of, &gens, &chunks, true);
+        const logits = try dsv41.extendBatched(m, gpa, wide_of[0..n], gens[0..n], chunks[0..n], true);
         const got = blk: {
             defer _ = mlx.mlx_array_free(logits);
             break :blk try dsv41.hostF32(logits);
         };
         defer gpa.free(got);
-        for (wide_of, ks) |st, x| try dsv41.finishVerify(m, gpa, st, x + 1);
+        for (wide_of[0..n], ks) |st, x| try dsv41.finishVerify(m, gpa, st, x + 1);
         const V = got.len / total;
         var rows: usize = 0;
         var gap: f32 = 0;
         var peak: f32 = 0;
         var off: usize = 0;
-        for (0..N) |s| for (0..ks[s] + 1) |j| {
+        for (0..n) |s| for (0..ks[s] + 1) |j| {
             const want = steps[j][s * V ..][0..V];
             const have = got[off * V ..][0..V];
             off += 1;
@@ -158,7 +172,7 @@ fn differing(gpa: std.mem.Allocator, m: *dsv41.Dsv41Model, ks: [N]usize) !Diff {
             if (!same) rows += 1;
         };
         try std.testing.expect(peak > 0);
-        for (plain_of, wide_of, ks) |x, y, d| try std.testing.expectEqual(x.n, y.n + k - d);
+        for (plain_of[0..n], wide_of[0..n], ks) |x, y, d| try std.testing.expectEqual(x.n, y.n + k - d);
         return .{ .rows = rows, .total = total, .gap = gap };
     }
 }
