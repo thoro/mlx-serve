@@ -711,6 +711,8 @@ pub const Dsv41Model = struct {
     commit_early: bool = false,
     /// `dsv41-moe-sb`: a sorted MoE gather whose plan is `db` at 32-row tiles runs `sb` (`gatherPlan`).
     moe_sb: bool = false,
+    /// `dsv41-markov-shard`: a tensor rank's lone draft runs its Markov chain on `markov.chainShard` (`draftTail`).
+    markov_shard: bool = false,
     /// `dsv41-moe-act-rows`: a decode-width MoE's activation in one launch (`actRows`), and the f32 sigmoid of every
     /// bf16 value it reads; null: the op chain.
     act_rows: ?mlx.mlx_fast_metal_kernel = null,
@@ -2555,6 +2557,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.plan) log.info("deepseek_v41: chunk plan: a chunk with its Engram rows cached runs whole, halves are cut where they pad the fewest expert rows (rank 0's plan)\n", .{});
     if (m.tail_ride) log.info("deepseek_v41: tail ride: a step past {d} rows keeps no expert call under {d} rows and no router call under {d}, a prompt's tail of {d} to {d} rows is a chunk of its own (rank 0's plan)\n", .{ MOE_ROWS, seq_split.ride_rows, tailAlone(m).?.max, seq_split.ride_rows, tailAlone(m).?.max - 1 });
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
+    m.markov_shard = env.on(.DSV41_MARKOV_SHARD) and m.draft_shard and mlx.streamIsGpu(s);
+    if (m.markov_shard) log.info("deepseek_v41: dsv41-markov-shard: a tensor rank's lone draft runs its Markov chain in two launches a position and one more, around the same gathers\n", .{});
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
@@ -12848,6 +12852,10 @@ pub fn draftTail(sc: *Scope, m: *Dsv41Model, x: A, pre: A, firsts: A, want_conf:
     const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
     const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
     try draftLap(m, .ds_head, &.{ logits, hout });
+    if (m.markov_shard and N == 1) if (try markov.chainShard(sc.s, .{ .logits = try sc.reshape(logits, &.{ ci(B), -1 }), .hout = flat, .t1 = firsts, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .lo = m.head_part.?.lo, .size = m.head_part.?.size, .gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined })) |f| {
+        const ids = try sc.reshape(try sc.keep(f.toks), &.{ 1, ci(B) });
+        return .{ .ids = ids, .conf = if (f.conf) |c| try sc.reshape(try sc.keep(c), &.{ 1, ci(B) }) else ids, .logits = ids };
+    };
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
     var rows_k: [16]A = undefined;

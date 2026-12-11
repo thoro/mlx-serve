@@ -28,9 +28,13 @@ const A = mlx.mlx_array;
 pub const header = kernelSource("plugins/deepseek_v41/kernels/markov_header.metal");
 pub const step_source = kernelSource("plugins/deepseek_v41/kernels/markov_step.metal");
 pub const final_source = kernelSource("plugins/deepseek_v41/kernels/markov_final.metal");
+pub const shard_step_source = kernelSource("plugins/deepseek_v41/kernels/markov_shard_step.metal");
+pub const shard_best_source = kernelSource("plugins/deepseek_v41/kernels/markov_shard_best.metal");
+pub const shard_final_source = kernelSource("plugins/deepseek_v41/kernels/markov_shard_final.metal");
 
 var step_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var final_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var shard_kernels: ?[3]mlx.mlx_fast_metal_kernel = null;
 /// The confidence head whose weights were checked (`plan.exact16`) and the answer.
 var conf_seen: ?*anyopaque = null;
 var conf_exact: bool = false;
@@ -90,6 +94,15 @@ fn kernels() !struct { step: mlx.mlx_fast_metal_kernel, final: mlx.mlx_fast_meta
     if (step_kernel == null) step_kernel = try buildKernel("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, step_source);
     if (final_kernel == null) final_kernel = try buildKernel("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, final_source);
     return .{ .step = step_kernel.?, .final = final_kernel.? };
+}
+
+fn shardKernels() ![3]mlx.mlx_fast_metal_kernel {
+    if (shard_kernels == null) shard_kernels = .{
+        try buildKernel("dsv41_markov_shard_step", &.{ "lg", "emb", "mh", "t1", "gin", "tin" }, &.{ "pout", "tout" }, shard_step_source),
+        try buildKernel("dsv41_markov_shard_best", &.{"pin"}, &.{"best"}, shard_best_source),
+        try buildKernel("dsv41_markov_shard_final", &.{ "gin", "tin", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, shard_final_source),
+    };
+    return shard_kernels.?;
 }
 
 /// Whether the confidence head's weights are all 16-bit floats' values, checked once per head.
@@ -212,6 +225,120 @@ pub fn chain(s: mlx.mlx_stream, in: In) !?Out {
         out.rows = r;
     }
     return out;
+}
+
+/// A tensor rank's draft inputs: this rank's head logits and markov_head rows, the rest as `In` (no biased rows: a
+/// sharded draft has no whole row to keep).
+pub const ShardIn = struct {
+    /// f32 [B, rows]: this rank's head logits
+    logits: A,
+    hout: A,
+    t1: A,
+    /// markov_embed [vocab, rank], every rank's whole
+    emb: A,
+    /// markov_head's rows [lo, lo + rows) [rows, rank]
+    mh: A,
+    cw: A,
+    want_conf: bool,
+    lo: usize,
+    /// the ranks, and the gather of each rank's [1, 2] (value, id) best in rank order, `[size, 2]`
+    size: usize,
+    gather: *const fn (A) anyerror!A,
+};
+
+var shard_refusal_said: bool = false;
+
+/// A one-state draft's chain on a tensor rank in 2 B + 1 launches and the op chain's B gathers (the same shapes, so a
+/// rank on the op chain pairs with it): position k's step kernel reads the ranks' bests of position k - 1 and gives its
+/// threadgroups' pairs over this rank's rows, the next kernel this rank's best as the op chain's `[max, argmax + lo]`,
+/// the gather every rank's. Null where the op chain keeps the draft (`plan.refusal`, or a confidence logit the last
+/// kernel cannot give).
+pub fn chainShard(s: mlx.mlx_stream, in: ShardIn) !?Out {
+    const sh: plan.Shape = .{
+        .act = dt(in.mh),
+        .embed = dt(in.emb),
+        .hout = dt(in.hout),
+        .vocab = dimOf(in.mh, 0),
+        .rank = dimOf(in.mh, 1),
+        .dim = dimOf(in.hout, 1),
+        .block = dimOf(in.logits, 0),
+    };
+    const why: ?[]const u8 = if (plan.refusal(sh)) |r| @tagName(r) else if (in.want_conf and !plan.confFused(sh, try confExact(in.cw))) "confidence" else if (in.size == 0) "ranks" else null;
+    if (why) |w| {
+        if (!shard_refusal_said) log.info("deepseek_v41: Markov chain: a tensor rank's draft keeps the op chain ({s})\n", .{w});
+        shard_refusal_said = true;
+        return null;
+    }
+    if (dimOf(in.emb, 0) < in.lo + sh.vocab or dimOf(in.emb, 1) != sh.rank or dimOf(in.logits, 1) != sh.vocab or dimOf(in.hout, 0) != sh.block) return error.MarkovShape;
+    const k = try shardKernels();
+    const B = sh.block;
+    const nt = plan.step_groups;
+    const act = mlx.mlx_array_dtype(in.mh);
+    const edt = mlx.mlx_array_dtype(in.emb);
+    // Position 0's gathered pairs and the tokens before position 1, never read.
+    var gin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gin);
+    try mlx.check(mlx.mlx_zeros(&gin, &[_]c_int{ ci(in.size), 2 }, 2, .float32, s));
+    var tin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tin);
+    try mlx.check(mlx.mlx_zeros(&tin, &[_]c_int{1}, 1, .int32, s));
+    for (0..B) |p| {
+        var o: [2]A = undefined;
+        {
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(nt * 2)}, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(@max(p, 1))}, 1, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(nt * plan.step_threads), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(plan.step_threads), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", act));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "E", edt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(sh.rank)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", ci(sh.vocab)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(p)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NT", ci(nt)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", ci(in.size)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ZZ", 1));
+            try apply(k[0], cfg, &.{ in.logits, in.emb, in.mh, in.t1, gin, tin }, s, &o);
+        }
+        _ = mlx.mlx_array_free(tin);
+        tin = o[1];
+        defer _ = mlx.mlx_array_free(o[0]);
+        var best: [1]A = undefined;
+        {
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 2 }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(plan.step_threads), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(plan.step_threads), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NT", ci(nt)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LO", ci(in.lo)));
+            try apply(k[1], cfg, &.{o[0]}, s, &best);
+        }
+        defer _ = mlx.mlx_array_free(best[0]);
+        const g = try in.gather(best[0]);
+        _ = mlx.mlx_array_free(gin);
+        gin = g;
+    }
+    const conf = in.want_conf;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(B)}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(if (conf) B else 1)}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(plan.final_threads), ci(B), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(plan.final_threads), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", ci(B)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", ci(in.size)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(sh.dim)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(sh.rank)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "H", mlx.mlx_array_dtype(in.hout)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "E", edt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CONF", if (conf) 1 else 0));
+    var f: [2]A = undefined;
+    try apply(k[2], cfg, &.{ gin, tin, in.t1, in.hout, in.emb, in.cw }, s, &f);
+    if (conf) return .{ .toks = f[0], .conf = f[1] };
+    _ = mlx.mlx_array_free(f[1]);
+    return .{ .toks = f[0] };
 }
 
 /// MLX builds a custom kernel's library at its first launch, one per template instance (B step kernels and the last

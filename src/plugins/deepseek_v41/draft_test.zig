@@ -297,6 +297,131 @@ fn sameWindows(gpa: std.mem.Allocator, a: *const dsv41.State, b: *const dsv41.St
     return true;
 }
 
+test "dsv41 markov shard: four ranks' lone tails on the fused chain draft the op chain's and the whole head's ids and confidences, bit for bit; a rank's ids read one off move them" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{ .act = .bfloat16 });
+    defer ms.deinit();
+    const wm = ms.whole.m;
+    const B = wm.ds_block;
+    defer for (ms.rank) |f| {
+        f.m.markov_shard = false;
+    };
+    for (0..3) |case| for ([_]bool{ true, false }) |conf| {
+        const x = try ms.whole.normal(&.{ @intCast(B), @intCast(wm.cfg.dsv4_hc_mult), @intCast(wm.cfg.hidden_size) }, .bfloat16, 0, 1);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try ms.whole.cpre(B);
+        defer _ = mlx.mlx_array_free(pre);
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const f = try sc.ints(&.{@intCast(17 + 1300 * case)}, &.{1});
+        const want = try dsv41.draftTail(&sc, wm, x, pre, f, conf, false);
+        const want_ids = try dsv41.hostI32(want.ids);
+        defer gpa.free(want_ids);
+        const want_conf = try dsv41.hostF32(try sc.astype(want.conf, .float32));
+        defer gpa.free(want_conf);
+        // Arms: the op chain, the fused chain, and the fused chain with the rank holding the first token reading its ids
+        // one off (the control).
+        for (0..3) |arm| {
+            Group.join(ranks);
+            defer Group.leave();
+            const first: usize = @intCast(want_ids[0]);
+            var moved: ?struct { r: usize, lo: usize } = null;
+            defer if (moved) |mv| {
+                ms.rank[mv.r].m.head_part.?.lo = mv.lo;
+            };
+            for (ms.rank, 0..) |rf, r| {
+                rf.m.markov_shard = arm > 0;
+                const p = &rf.m.head_part.?;
+                if (arm == 2 and first >= p.lo and first < p.hi) {
+                    moved = .{ .r = r, .lo = p.lo };
+                    p.lo = if (p.lo > 0) p.lo - 1 else 1;
+                }
+            }
+            var got: dsv41.BatchGraph = undefined;
+            for (0..B + 2) |_| for (0..ranks) |r| {
+                Group.begin(r);
+                const g = try dsv41.draftTail(&sc, ms.rank[r].m, x, pre, f, conf, false);
+                if (r == 0) got = g;
+            };
+            try Group.expectSettled();
+            const ids = try dsv41.hostI32(got.ids);
+            defer gpa.free(ids);
+            const cf = try dsv41.hostF32(try sc.astype(got.conf, .float32));
+            defer gpa.free(cf);
+            if (arm == 2) {
+                try testing.expect(!std.mem.eql(i32, want_ids, ids));
+                continue;
+            }
+            try testing.expectEqualSlices(i32, want_ids, ids);
+            if (conf) try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_conf)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(cf)));
+        }
+    };
+}
+
+test "dsv41 markov shard: the fused chain's tokens are the whole row's argmax: NaN first, the first of equal values across and within ranks" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const V = 4096;
+    const R = 256;
+    const D = 128;
+    const B = 4;
+    var prng = std.Random.DefaultPrng.init(41);
+    const rng = prng.random();
+    const emb_h = try gpa.alloc(f32, V * R);
+    defer gpa.free(emb_h);
+    const mh_h = try gpa.alloc(f32, V * R);
+    defer gpa.free(mh_h);
+    const lg_h = try gpa.alloc(f32, B * V);
+    defer gpa.free(lg_h);
+    for (emb_h) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.5);
+    for (mh_h) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.5);
+    for (lg_h) |*v| v.* = @floatCast(rng.float(f64) * 2 - 1);
+    // Step 0: equal rows at ids 1500 (rank 1) and 3500 (rank 3); step 1: at ids 10 and 11 (rank 0); step 2: NaN at ids
+    // 3000 (rank 2) and 2000 (rank 1) beside a large id 5; step 3: the last id alone.
+    @memcpy(mh_h[3500 * R ..][0..R], mh_h[1500 * R ..][0..R]);
+    @memcpy(mh_h[11 * R ..][0..R], mh_h[10 * R ..][0..R]);
+    for ([_][2]usize{ .{ 0, 1500 }, .{ 0, 3500 }, .{ 1, 10 }, .{ 1, 11 }, .{ 2, 5 }, .{ 3, V - 1 } }) |at| lg_h[at[0] * V + at[1]] = 1000;
+    lg_h[2 * V + 3000] = std.math.nan(f32);
+    lg_h[2 * V + 2000] = std.math.nan(f32);
+    const want = [_]i32{ 1500, 10, 2000, V - 1 };
+    var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const emb = try sc.astype(try sc.keep(mlx.mlx_array_new_data(emb_h.ptr, &[_]c_int{ V, R }, 2, .float32)), .bfloat16);
+    const mh = try sc.astype(try sc.keep(mlx.mlx_array_new_data(mh_h.ptr, &[_]c_int{ V, R }, 2, .float32)), .bfloat16);
+    const lg = try sc.keep(mlx.mlx_array_new_data(lg_h.ptr, &[_]c_int{ B, V }, 2, .float32));
+    const t1 = try sc.ints(&.{77}, &.{1});
+    // MLX's op chain over the whole rows.
+    var cur = t1;
+    for (want, 0..) |w, k| {
+        const bias = try sc.astype(try sc.matmul(try sc.take(emb, cur, 0), try sc.t2(mh)), .float32);
+        cur = try sc.astype(try sc.argmax(try sc.add(try sc.slice(lg, 0, k, k + 1), bias), -1), .int32);
+        const got = try dsv41.hostI32(cur);
+        defer gpa.free(got);
+        try testing.expectEqual(w, got[0]);
+    }
+    const hout = try sc.zeros(&.{ B, D }, .bfloat16);
+    const cw = try sc.zeros(&.{ 1, D + R }, .float32);
+    Group.join(ranks);
+    defer Group.leave();
+    var outs: [ranks]?markov.Out = @splat(null);
+    defer for (outs) |o| if (o) |x| {
+        _ = mlx.mlx_array_free(x.toks);
+    };
+    const rows = V / ranks;
+    for (0..B + 2) |_| for (0..ranks) |r| {
+        Group.begin(r);
+        if (outs[r]) |x| _ = mlx.mlx_array_free(x.toks);
+        outs[r] = try markov.chainShard(mlx.gpuStream(), .{ .logits = try sc.slice(lg, 1, r * rows, (r + 1) * rows), .hout = hout, .t1 = t1, .emb = emb, .mh = try sc.slice(mh, 0, r * rows, (r + 1) * rows), .cw = cw, .want_conf = false, .lo = r * rows, .size = ranks, .gather = &Group.gather });
+    };
+    try Group.expectSettled();
+    for (outs) |o| {
+        const got = try dsv41.hostI32(o.?.toks);
+        defer gpa.free(got);
+        try testing.expectEqualSlices(i32, &want, got);
+    }
+}
+
 test "dsv41 commit early: the workers follow rank 0's group and lone commits when it accepts; their windows are rank 0's and the next drafts the whole model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1092,20 +1217,23 @@ test "dsv41 moe act rows ubench: a pair rank's lone and 5-state drafts with the 
     }
 }
 
-test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, today's chain, the fused chain over the rank's rows (DSV41_DEC_UBENCH)" {
+test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, today's chain, the fused chain (DSV41_DEC_UBENCH)" {
     if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const hooks = dsv41.clusterHooks();
     hooks.tp_sum = &Alone.sum;
     hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
     defer {
         hooks.tp_sum = null;
         hooks.tp_gather = null;
+        hooks.tp_draft = null;
     }
     std.debug.print("\n", .{});
     const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
     defer fx.deinit();
     const m = fx.m;
+    defer m.markov_shard = false;
     const ds = &m.dspark.?;
     const B = m.ds_block;
     const x = try fx.normal(&.{ @intCast(B), @intCast(m.cfg.dsv4_hc_mult), @intCast(m.cfg.hidden_size) }, m.act, 0, 1);
@@ -1113,30 +1241,40 @@ test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, 
     const pre = try fx.cpre(B);
     defer _ = mlx.mlx_array_free(pre);
     const reps = 30;
-    const arms = [_][]const u8{ "head", "chain", "fused-half", "chain-noconf", "fused-half-noconf" };
+    const arms = [_][]const u8{ "head", "chain", "fused", "chain-noconf", "fused-noconf" };
     var t: [arms.len][reps]f64 = undefined;
     for (0..reps + 3) |rep| for (0..arms.len) |arm| {
         var sc = dsv41.Scope.init(gpa, m.s);
         defer sc.deinit();
         const t1 = try sc.ints(&.{42}, &.{1});
         const conf = arm < 3;
+        m.markov_shard = arm == 2 or arm == 4;
         const t0 = nowUs();
         var ev: [2]A = undefined;
-        if (arm == 1 or arm == 3) {
+        if (arm > 0) {
             const g = try dsv41.draftTail(&sc, m, x, pre, t1, conf, false);
             ev = .{ g.ids, g.conf };
         } else {
             const flat = try dsv41.hcCollapse(&sc, x, pre);
             const logits = try sc.astype(try m.head_part.?.lin.apply(&sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32);
-            if (arm == 0) ev = .{ logits, logits } else {
-                const o = (try markov.chain(sc.s, .{ .logits = logits, .hout = flat, .t1 = t1, .emb = try sc.slice(ds.markov_embed, 0, 0, @intCast(mlx.getShape(ds.markov_head)[0])), .mh = ds.markov_head, .cw = ds.conf, .want_conf = conf, .keep = false })) orelse return error.SkipZigTest;
-                _ = try sc.keep(o.toks);
-                if (o.conf) |c| _ = try sc.keep(c);
-                ev = .{ o.toks, o.conf orelse o.toks };
-            }
+            ev = .{ logits, logits };
         }
         try dsv41.evalAll(&ev);
         if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
     };
     for (&t, arms) |*ta, name| std.debug.print("[markov-shard-ubench] pair-rank0 block={d} {s}: {d:.3} ms\n", .{ B, name, median(ta) / 1e3 });
+    // A lone draft whole, the op chain and the fused chain interleaved.
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    var td: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        m.markov_shard = arm == 1;
+        var out: [1]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        if (rep >= 3) td[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&td, 0..) |*ta, arm| std.debug.print("[markov-shard-ubench] pair-rank0 lone draft markov={s}: {d:.3} ms\n", .{ if (arm == 1) "fused" else "chain", median(ta) / 1e3 });
 }
