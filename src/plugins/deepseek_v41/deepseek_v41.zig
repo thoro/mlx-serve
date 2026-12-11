@@ -2750,6 +2750,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
+    // A lone draft's own launches compiled now, not in the first one-user round (a 16-user warm-up never drafts alone).
+    try warmLoneDraft(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) {
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
@@ -2757,6 +2759,22 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (m.idx_split) "in parts, one gather an index group" else "whole on every rank" });
     return m;
+}
+
+/// `dsv41-markov-shard`'s and `dsv41-moe-act-rows`' launches as a lone draft runs them: the chain over zero logits with a
+/// stand-in for its gathers, and a stage's routed and shared experts over one zero row.
+pub fn warmLoneDraft(m: *Dsv41Model) !void {
+    const ds = if (m.dspark) |*d| d else return;
+    if (m.markov_shard) try markov.warmShard(m.s, ds.markov_embed, ds.markov_head, ds.conf, m.act, m.ds_block, m.cfg.hidden_size, m.head_part.?.lo, m.head_part.?.size);
+    if (m.act_rows == null or m.n_mtp == 0) return;
+    const ly = &m.layers[m.n_layers];
+    if (ly.experts.gu == null or ly.experts.ext != null) return;
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.zeros(&.{ 1, ci(m.cfg.hidden_size) }, m.act);
+    const k: c_int = @intCast(ly.top_k);
+    const y = try routed(&sc, m, ly, x, try sc.zeros(&.{ 1, k }, .uint32), try sc.zeros(&.{ 1, k }, .float32));
+    try evalAll(&.{ y, try shared(&sc, m, ly, x) });
 }
 
 /// the gemv twin's served launches (gemv_twin.zig `served`) for the indexer's plain

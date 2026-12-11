@@ -1318,3 +1318,59 @@ test "dsv41 lone stack ubench: a pair rank's lone draft with the MoE act rows an
     };
     for (&t, names) |*ta, name| std.debug.print("[lone-stack-ubench] pair-rank0 lone draft {s}: {d:.3} ms\n", .{ name, median(ta) / 1e3 });
 }
+
+/// A pair rank's lone draft with the act rows and the fused Markov chain: its first draft after MLX's own kernels are
+/// warm (with `warm`, after `warmLoneDraft`), against the median of the next ones.
+fn loneWarmMeter(warm: bool) !void {
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.markov_shard = false;
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    var out: [1]dsv41.DsparkDraft = undefined;
+    // MLX's own kernels for this draft, compiled by a draft on the op chains.
+    for (0..2) |_| {
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        freeDrafts(gpa, &out);
+    }
+    try dsv41.buildActRows(m);
+    m.markov_shard = true;
+    var warm_ms: f64 = 0;
+    if (warm) {
+        const t0 = nowUs();
+        try dsv41.warmLoneDraft(m);
+        warm_ms = @as(f64, @floatFromInt(nowUs() - t0)) / 1e3;
+    }
+    var t: [11]f64 = undefined;
+    for (&t) |*x| {
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        x.* = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    }
+    const first = t[0] / 1e3;
+    std.debug.print("[lone-warm-ubench] pair-rank0 {s}: warm {d:.1} ms, first lone draft {d:.3} ms, then median {d:.3} ms\n", .{ if (warm) "warmed at load" else "cold", warm_ms, first, median(t[1..]) / 1e3 });
+}
+
+test "dsv41 lone warm ubench cold: a pair rank's first lone draft on the act rows and the fused Markov chain, not warmed (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    try loneWarmMeter(false);
+}
+
+test "dsv41 lone warm ubench warmed: a pair rank's first lone draft on the act rows and the fused Markov chain after warmLoneDraft (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    try loneWarmMeter(true);
+}

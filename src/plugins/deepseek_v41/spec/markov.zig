@@ -341,6 +341,46 @@ pub fn chainShard(s: mlx.mlx_stream, in: ShardIn) !?Out {
     return .{ .toks = f[0] };
 }
 
+/// `warmShard`'s stand-in for the gathers: this rank's pair `warm_ranks` times, the gather's shape and dtype.
+var warm_ranks: usize = 0;
+var warm_stream: ?mlx.mlx_stream = null;
+fn warmGather(x: A) anyerror!A {
+    var o = mlx.mlx_array_new();
+    mlx.check(mlx.mlx_tile(&o, x, &[_]c_int{ ci(warm_ranks), 1 }, 2, warm_stream.?)) catch |e| {
+        _ = mlx.mlx_array_free(o);
+        return e;
+    };
+    return o;
+}
+
+/// `chainShard`'s kernels compiled at load (a 16-user warm-up never drafts alone): one chain over zero logits with and
+/// without the confidence logits, its gathers stood in by this rank's own pair, so every launch is a served one's.
+pub fn warmShard(s: mlx.mlx_stream, emb: A, mh: A, cw: A, hout_dtype: mlx.mlx_dtype, block: usize, dim: usize, lo: usize, size: usize) !void {
+    if (block == 0) return;
+    var lg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lg);
+    try mlx.check(mlx.mlx_zeros(&lg, &[_]c_int{ ci(block), ci(dimOf(mh, 0)) }, 2, .float32, s));
+    var hout = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hout);
+    try mlx.check(mlx.mlx_zeros(&hout, &[_]c_int{ ci(block), ci(dim) }, 2, hout_dtype, s));
+    const zero: i32 = 0;
+    const t1 = mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(t1);
+    warm_ranks = size;
+    warm_stream = s;
+    for ([_]bool{ true, false }) |conf| {
+        const o = (try chainShard(s, .{ .logits = lg, .hout = hout, .t1 = t1, .emb = emb, .mh = mh, .cw = cw, .want_conf = conf, .lo = lo, .size = size, .gather = &warmGather })) orelse continue;
+        defer {
+            _ = mlx.mlx_array_free(o.toks);
+            if (o.conf) |x| _ = mlx.mlx_array_free(x);
+        }
+        var ev: [2]A = .{ o.toks, o.conf orelse o.toks };
+        const vec = mlx.mlx_vector_array_new_data(&ev, ev.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+    }
+}
+
 /// MLX builds a custom kernel's library at its first launch, one per template instance (B step kernels and the last
 /// one: a few tens of ms each). At load, one chain over zero logits builds the ones `m`'s drafts run, so the first draft
 /// runs at speed.
