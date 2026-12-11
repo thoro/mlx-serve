@@ -736,6 +736,9 @@ pub const Dsv41Model = struct {
     /// `compressBatch` engaged once at a ratio-2 and at a ratio-1 source (its lines logged).
     verify_comp_said: bool = false,
     verify_rows_said: bool = false,
+    /// `dsv41-hc-h-first`: a verify's HC stage hands over its normed input without waiting for its mixes
+    /// (`hcPreNormWide`). The same words, so each rank reads its own.
+    hc_h_first: bool = false,
     /// `dsv41-idx-short`: an index source whose rows reach at most `index_topk` keys takes its picks without scoring
     /// them (`indexerFused`, `topk.reachPicks`). The same picks, so each rank reads its own.
     idx_short: bool = false,
@@ -2517,6 +2520,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
+    m.hc_h_first = env.on(.DSV41_HC_H_FIRST) and mlx.streamIsGpu(s);
+    if (m.hc_h_first) log.info("deepseek_v41: dsv41-hc-h-first: a verify's HC norm runs beside its mix, the split from the mixes after\n", .{});
     m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
     if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
@@ -3487,10 +3492,21 @@ pub fn hcPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const Hc,
 }
 
 /// `hcPreNorm` for blocks of many rows, where throughput rules: the mix and norm kernels.
+/// `Dsv41Model.hc_h_first`, at a verify's widths: hc_norm's collapse and norm read the stream and `cpre`, never the
+/// mixes, so they run on a stand-in for the mixes and the split on `hc_split` (hc_norm's split statements). The same
+/// words, and the normed input no longer waits for the mix.
 pub fn hcPreNormWide(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const Hc, norm_w: A) !Normed {
     const eps = try hcEps(sc, m);
-    return hcNorm(sc, m, try hcMixWide(sc, m, x, hc, eps), x, cpre, norm_w, eps);
+    const z = try hcMixWide(sc, m, x, hc, eps);
+    const L = dim(x, 0);
+    const mix = (2 + m.cfg.dsv4_hc_mult) * m.cfg.dsv4_hc_mult;
+    if (m.hc_h_first and L > region_rows and L <= dec_rows and L * mix <= hc_stand_in.len) {
+        const stand_in = try sc.keep(mlx.mlx_array_new_data(&hc_stand_in, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+        return .{ .sp = try hcSplitWide(sc, m, z, eps), .h = (try hcNorm(sc, m, stand_in, x, cpre, norm_w, eps)).h };
+    }
+    return hcNorm(sc, m, z, x, cpre, norm_w, eps);
 }
+const hc_stand_in: [dec_rows * 24]f32 = @splat(0);
 
 fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Plan {
     if (m.hc_t == .off or mixes != 24) return .off;
@@ -16456,6 +16472,7 @@ test "dsv41 bench: one hyper-connection stage as a dependent chain (DSV41_BENCH_
 /// A model with only the hc kernels built, at the release's widths.
 fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_t = .off;
+    m.hc_h_first = false;
     m.hc_mix_decode = false;
     m.hc_mix_pad = false;
     m.cfg = .{};
@@ -16474,6 +16491,56 @@ fn hcTestModel(m: *Dsv41Model) !void {
 
 fn hcTestModelFree(m: *Dsv41Model) void {
     for ([_]mlx.mlx_fast_metal_kernel{ m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+}
+
+test "dsv41 hc h first: a verify's HC stage of 17 to 64 rows, its normed input off a stand-in for the mixes and its split from hc_split, gives today's h, pre, post and comb, bit for bit; a planted cpre moves h" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    try probeHcThreads(gpa, &m);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 41));
+    var checked: usize = 0;
+    // Today's mix geometry and the best string's (hc-mix-decode=pad).
+    for ([_]bool{ false, true }) |pad| for ([_]c_int{ 17, 24, 33, 48, 58, 61, 64 }) |L| {
+        m.hc_mix_decode = pad;
+        m.hc_mix_pad = pad;
+        var t: [7]A = undefined;
+        for ([_][]const c_int{ &.{ L, 4, 5120 }, &.{ L, 4 }, &.{ 24, 20480 }, &.{24}, &.{5120}, &.{ L, 4 }, &.{ L, 4, 5120 } }, &t, 0..) |sh, *o, i| {
+            var r = mlx.mlx_array_new();
+            const dt: mlx.mlx_dtype = if (i == 0 or i == 4 or i == 6) .bfloat16 else .float32;
+            try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, if (i == 2) 0.01 else 1, key, sc.s));
+            o.* = try sc.keep(r);
+        }
+        const hc: Hc = .{ .fn_w = t[2], .scale = t[3], .base = t[3] };
+        for ([_]A{ t[0], t[6] }) |x| {
+            m.hc_h_first = false;
+            const want = try hcPreNormWide(&sc, &m, x, t[5], &hc, t[4]);
+            m.hc_h_first = true;
+            const got = try hcPreNormWide(&sc, &m, x, t[5], &hc, t[4]);
+            const plant = try hcPreNormWide(&sc, &m, x, t[1], &hc, t[4]);
+            m.hc_h_first = false;
+            for ([_][2]A{ .{ want.h, got.h }, .{ want.sp.pre, got.sp.pre }, .{ want.sp.post, got.sp.post }, .{ want.sp.comb, got.sp.comb } }) |pr| try testing.expect(try sameWordsHc(&sc, pr[0], pr[1]));
+            try testing.expect(!try sameWordsHc(&sc, want.h, plant.h));
+            checked += 1;
+        }
+    };
+    std.debug.print("[hc-h-first] {d} stages: h, pre, post and comb the same words; the planted cpre moved h each time\n", .{checked});
+}
+
+fn sameWordsHc(sc: *Scope, a: A, b: A) !bool {
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, sc.s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return same;
 }
 
 test "dsv41 state bytes: snapshots bill window, compressed and index capacities until transferred" {
@@ -21715,8 +21782,8 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     const R = 58;
     const reps = 8;
     const span = 20;
-    const Arm = struct { name: []const u8, comp: bool, short: bool, proj: bool = false };
-    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "all three (+ proj verify)", .comp = true, .short = true, .proj = true } };
+    const Arm = struct { name: []const u8, comp: bool, short: bool, proj: bool = false, hc: bool = false };
+    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "+ proj verify", .comp = true, .short = true, .proj = true }, .{ .name = "hc h first", .comp = false, .short = false, .hc = true }, .{ .name = "all four", .comp = true, .short = true, .proj = true, .hc = true } };
     // Short: the 16-user windows' prompts (~34 tokens) and up to 384 new; long: 512 picks everywhere.
     const Ctx = struct { name: []const u8, lens: [region_rows]usize };
     const ctxs = [_]Ctx{
@@ -21736,6 +21803,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
             m.verify_comp_batch = false;
             m.idx_short = false;
             m.dec_proj_verify = false;
+            m.hc_h_first = false;
         }
         for (ctxs) |cx| {
             var sts: [region_rows]State = undefined;
@@ -21787,6 +21855,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
                     m.dec_proj_verify = arm.proj;
+                    m.hc_h_first = arm.hc;
                     {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
@@ -21818,6 +21887,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = false;
                     m.idx_short = false;
                     m.dec_proj_verify = false;
+                    m.hc_h_first = false;
                     var sc = Scope.init(gpa, m.s);
                     defer sc.deinit();
                     var start: [2 + 2 * region_rows]A = @splat(none);
@@ -21844,7 +21914,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 const comp_applies = m.isKvSource(tli);
                 const short_applies = m.isIndexSource(tli);
                 var on: [arms.len]bool = undefined;
-                for (arms, &on) |arm, *o| o.* = !((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.proj and !comp_applies and !short_applies));
+                for (arms, &on) |arm, *o| o.* = !((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.proj and !comp_applies and !short_applies)) or (arm.hc and !arm.comp);
                 // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built; and the
                 // attention side alone (the layer cut after its attention). Every sample runs each arm in turn.
                 var served: [arms.len][5]f64 = undefined;
@@ -21854,6 +21924,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
                     m.dec_proj_verify = arm.proj;
+                    m.hc_h_first = arm.hc;
                     {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
