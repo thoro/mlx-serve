@@ -362,6 +362,27 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
         try c.rig.launch(&unit_l, Score.geometry(.{}, shape).?, c.args[0..c.n_in]);
         try std.testing.expectEqualSlices(u8, mine, c.rig.outputBytes());
         try std.testing.expectEqualSlices(u8, mine, try c.rig.bytesOf(&.{factored}));
+        {
+            // The direct build through the wrapper at a whole-tile key count: the declared launch's bytes, and the
+            // staged factored scorer's.
+            const wshape: Shape = .{ .rows = 25, .n = 224, .k = ch };
+            var d = kit.Case(Score).init(a, &direct_l, .{});
+            defer d.deinit();
+            try std.testing.expect(try d.prepare(wshape, .random, 9));
+            try d.run();
+            const direct_bytes = try a.dupe(u8, d.outBytes());
+            defer a.free(direct_bytes);
+            try d.rig.launch(&unit_l, Score.geometry(.{}, wshape).?, d.args[0..d.n_in]);
+            try std.testing.expectEqualSlices(u8, direct_bytes, d.rig.outputBytes());
+            const kd = try dz.buildIdxDirectKernel();
+            defer _ = mlx.mlx_fast_metal_kernel_free(kd);
+            m.idx_direct_kernel = kd;
+            defer m.idx_direct_kernel = null;
+            const dk8: dz.IdxCodes = .{ .c = d.args[7], .e = d.args[8], .n = wshape.n };
+            const dq8: dz.IdxCodes = .{ .c = d.args[5], .e = d.args[6], .n = wshape.rows * heads, .x = d.args[0] };
+            const via = try dz.indexScoresWide(&sc, &m, d.args[0], d.args[1], dk8, dq8, null, d.args[2], @floatCast(d.in(4)[0]), @intFromFloat(d.in(3)[0]), @intFromFloat(d.in(3)[1]));
+            try std.testing.expectEqualSlices(u8, direct_bytes, try d.rig.bytesOf(&.{via}));
+        }
         // A planted fault: key 40's unit doubled. Row 0 is coded and sees the key, whose tile is coded, so the int8
         // unit reads the unit and the scores change; a scorer that left the cell to bf16 would not.
         try std.testing.expectEqual(@as(usize, 1), codedGroups(c.in(6)[0..heads], heads));
