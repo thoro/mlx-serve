@@ -21092,6 +21092,53 @@ test "dsv41 solo cut ubench: a tensor rank's lone decode layer at 1, 3 and 6 row
     }
 }
 
+test "dsv41 solo rows ubench: a tensor rank's lone served step at 1 to 16 rows, past the decode kernels' rows as a lone copy runs (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 20;
+    const hi = 40;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const layers: f64 = hi - lo;
+    // 700 positions first: the windows full and 512 picks a row, as `dsv41 solo cut ubench`.
+    var p0: usize = 0;
+    {
+        const x = try fx.stream(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(dkern.max_rows);
+        defer _ = mlx.mlx_array_free(pre);
+        for (0..117) |_| {
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            p0 += dkern.max_rows;
+        }
+    }
+    var line: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&line);
+    for ([_]usize{ 1, 2, 4, 6, 7, 8, 10, 12, 16 }) |rows| {
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(pre);
+        var t: [9]f64 = undefined;
+        for (0..3 + t.len) |rep| {
+            const t0 = monoUs();
+            const out = try workerStep(m, gpa, x, pre, p0, false, false);
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            if (rep >= 3) t[rep - 3] = @floatFromInt(monoUs() - t0);
+            p0 += rows;
+        }
+        std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+        w.print(" R={d}: {d:.1}", .{ rows, t[t.len / 2] / layers }) catch {};
+    }
+    std.debug.print("\n[solo-rows] served step, us a layer (median of 9, host and GPU):{s}\n", .{w.buffered()});
+}
+
 test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows twin with MLX's words, and a planted order moves them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
