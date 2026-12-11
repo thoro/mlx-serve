@@ -16647,7 +16647,7 @@ fn hcTestModelFree(m: *Dsv41Model) void {
     for ([_]mlx.mlx_fast_metal_kernel{ m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
 }
 
-test "dsv41 hc h first: a verify's HC stage of 17 to 64 rows, its normed input off a stand-in for the mixes and its split from hc_split, gives today's h, pre, post and comb, bit for bit; a planted cpre moves h" {
+test "dsv41 verify hc h first: a verify's HC stage of 17 to 64 rows, its normed input off a stand-in for the mixes and its split from hc_split, gives today's h, pre, post and comb, bit for bit; a planted cpre moves h" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
