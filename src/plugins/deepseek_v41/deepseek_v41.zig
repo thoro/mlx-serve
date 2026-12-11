@@ -7663,6 +7663,11 @@ fn hostMark(m: *Dsv41Model) void {
     if (m.gaps.every != 0) m.gaps.mark(monoUs());
 }
 
+/// Step `i` of the pass's prologue ends.
+fn hostStep(m: *Dsv41Model, i: u1) void {
+    if (m.gaps.every != 0) m.gaps.step(i, monoUs());
+}
+
 /// The fewest rows MLX runs an mxfp8 linear's call on `fp_qmv_nax` (16-row tiles), the kernel the rows twin copies.
 const solo_wo_b_from = 6;
 
@@ -12749,6 +12754,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
         try batch(gens, p0s[0..N], chunks, verify, picks);
     };
+    hostStep(m, 0);
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // Each state's Engram row ids off its own look-back, laid out by row as one chunk's.
     const ncols: usize = if (m.hash) |*hs| hs.cols() else 0;
@@ -12780,6 +12786,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
         prefetch = try engram.Prefetch.startBatch(gpa, tables[0..m.engrams.len], specs[0..N], ncols, widest);
     }
+    hostStep(m, 1);
     // (+ 2: `Spans.whole`'s slots, the stream and mix a layer wrote over the batch, under `dec_batch`)
     const held = try gpa.alloc(A, N * (4 + targets) + 2);
     defer {
