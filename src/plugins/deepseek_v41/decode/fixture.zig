@@ -63,6 +63,8 @@ pub const Opts = struct {
     plan: bool = false,
     /// A step's short expert tail rides the call before it (`Dsv41Model.tail_ride`).
     tail_ride: bool = false,
+    /// A split layer's compressor spans in one launch (`Dsv41Model.comp_mem16`), where MLX's TF32 matmul runs on NAX.
+    comp_mem16: bool = false,
     moe_rows: ?usize = null,
     /// The prompt paths a tensor pair's load takes, set on the model here: `Dsv41Model.out_piece`, `combine_epi`,
     /// `moe_csort`, `hc_t` and `dense_t`. `dense_keep`: the encoder layers' dense weights kept from the load.
@@ -74,6 +76,10 @@ pub const Opts = struct {
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
+    /// The attention gather rebuilt on attn_core.zig's variants, with `dsv41-attn-order` as given; null: the load's.
+    attn: ?Attn = null,
+
+    pub const Attn = struct { win: @import("../prompt/attn_core.zig").Win = .{}, order: bool = false };
 };
 
 /// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
@@ -83,6 +89,7 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
+    m.comp_mem16 = opts.comp_mem16 and device.naxAvailable() and device.tf32Matmul();
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -157,6 +164,12 @@ pub const Fixture = struct {
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = opts.dense_keep });
         errdefer fx.m.deinit();
         applyOpts(fx.m, opts);
+        if (opts.attn) |a| if (fx.m.attn_gather != null) {
+            fx.m.attn_gather.?.deinit();
+            fx.m.attn_gather = null;
+            fx.m.attn_gather = try dsv41.GatherAttn.initWin(a.win);
+            fx.m.attn_gather.?.order = a.order;
+        };
         if (!opts.fused) fx.m.dec.deinit();
         if (opts.moe_rows) |rows| fx.m.moe_rows = rows;
         var p0: usize = 0;
@@ -2227,6 +2240,20 @@ const Input = struct {
         return .{ .x = x, .pre = pre };
     }
 
+    /// The same rows with every stream word from row `at` on negated (caller frees).
+    fn negatedFrom(in: Input, at: usize) !Input {
+        var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        const rows: usize = @intCast(mlx.getShape(in.x)[0]);
+        const tail = try sc.op1(mlx.mlx_negative, try sc.slice(in.x, 0, at, rows));
+        const x = sc.out(try sc.concat(&.{ try sc.slice(in.x, 0, 0, at), tail }, 0));
+        errdefer _ = mlx.mlx_array_free(x);
+        try dsv41.evalAll(&.{x});
+        var pre = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&pre, in.pre));
+        return .{ .x = x, .pre = pre };
+    }
+
     /// One step of `m` over these rows, the stream in `m`'s activation dtype (caller frees both).
     fn step(in: Input, gpa: std.mem.Allocator, m: *dsv41.Dsv41Model) ![2]A {
         var x = mlx.mlx_array_new();
@@ -2552,6 +2579,74 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
     }
 }
 
+test "dsv41 attn win: a tensor rank's prompt layers keep their stream, mix and caches word for word on each attention variant" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const acore = @import("../prompt/attn_core.zig");
+    // Rank 0 of a pair alone (32 heads; a sum is its own part): layer 2 an index source, layer 3 reads its picks.
+    const opts: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .tp = .{ .rank = 0, .size = 2 } };
+    Group.join(2);
+    defer Group.leave();
+    const base = try Fixture.init(gpa, opts);
+    defer base.deinit();
+    // Full spans and a ragged last one, past the rows a prompt's first windows are short in.
+    const in = try Input.of(base, 2051);
+    defer in.deinit();
+    Group.begin(0);
+    const want = try in.step(gpa, base.m);
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    for ([_]acore.Win{ .{ .qk = true, .pv32 = true }, .{ .qk = true, .pv = true, .pv32 = true }, .{ .frag = true }, .{ .frag = true, .plant = true }, .{ .frag4 = true }, .{ .frag4 = true, .plant = true } }) |win| {
+        const trial = try Fixture.init(gpa, opts);
+        defer trial.deinit();
+        trial.m.attn_gather.?.deinit();
+        trial.m.attn_gather = null;
+        trial.m.attn_gather = try dsv41.GatherAttn.initWin(win);
+        Group.begin(0);
+        const got = try in.step(gpa, trial.m);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        var same = true;
+        for (want, got) |w, v| same = same and try sameWords(w, v);
+        std.debug.print("\n[attn-win] a rank's two layers over 2051 rows: scores direct {} heads direct {} heads 32 a call {} fragments {} frag4 {} plant {}: same stream and mix {}\n", .{ win.qk, win.pv, win.pv32, win.frag, win.frag4, win.plant, same });
+        try std.testing.expectEqual(!win.plant, same);
+        if (!win.plant) try expectSameCaches(base.m, trial.m);
+    }
+}
+
+test "dsv41 attn win: two ranks' split chunk keeps its stream and caches with a piece's attention committed stage by stage, on today's and the fragment kernels" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // The pair's split with pieced sums and a piece's `wo_a` as one launch: 16 spans, 4 full pieces.
+    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    const rows = 4096;
+    const in = try Input.of(source, rows);
+    defer in.deinit();
+    const scatters = splitScatters(o, rows);
+    var base: [][]f32 = undefined;
+    const want = try tpChunked(gpa, o, in, &.{rows}, scatters, &base);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, base);
+    for ([_]Opts.Attn{ .{ .order = true }, .{ .win = .{ .frag = true } }, .{ .win = .{ .frag = true }, .order = true }, .{ .win = .{ .frag4 = true }, .order = true }, .{ .win = .{ .qk = true, .pv32 = true }, .order = true } }) |attn| {
+        o.attn = attn;
+        var caches: [][]f32 = undefined;
+        const commits = dsv41.attn_order_commits;
+        const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
+        // The order engages where asked, and only there.
+        try std.testing.expectEqual(attn.order, dsv41.attn_order_commits > commits);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, caches);
+        const same = try sameWords(want, got);
+        std.debug.print("\n[attn-win] two ranks, {d} rows split: fragments {} frag4 {} scores direct {} heads 32 a call {} stage order {}: same stream {}\n", .{ rows, attn.win.frag, attn.win.frag4, attn.win.qk, attn.win.pv32, attn.order, same });
+        try std.testing.expect(same);
+        try expectSameF32s(base, caches);
+    }
+}
+
 test "dsv41 dense variants keep a prompt layer stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -2583,6 +2678,36 @@ test "dsv41 dense variants keep a prompt layer stream, mix and caches word for w
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
         try expectSameCaches(base.m, trial.m);
     }
+}
+
+test "dsv41 hc mix g keeps a prompt layer stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .hc_t = .r8 };
+    const base = try Fixture.init(gpa, opts);
+    defer base.deinit();
+    const in = try Input.of(base, 2051);
+    defer in.deinit();
+    const want = try in.step(gpa, base.m);
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const tiles = @import("../prompt/hc_tiles.zig");
+    const saved = tiles.engaged;
+    defer tiles.engaged = saved;
+    tiles.engaged = .initFill(.{});
+    var o = opts;
+    o.hc_t = .g;
+    const trial = try Fixture.init(gpa, o);
+    defer trial.deinit();
+    const got = try in.step(gpa, trial.m);
+    defer for (got) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const stages = tiles.engaged.get(.g);
+    try std.testing.expect(stages.mix and stages.norm);
+    for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+    try expectSameCaches(base.m, trial.m);
 }
 
 test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for word" {
@@ -2623,6 +2748,42 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
+test "dsv41 woa group y keeps both ranks' prompt stream, mix and caches word for word; the planted control's next group's weight does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const dense = @import("../prompt/dense_tiles.zig");
+    const woa = @import("../prompt/woa_piece.zig");
+    const gpa = std.testing.allocator;
+    defer woa.group_y = null;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .dense_t = dense.pair };
+    const rows = 8192;
+    const in = blk: {
+        const f = try Fixture.init(gpa, opts);
+        defer f.deinit();
+        break :blk try Input.of(f, rows);
+    };
+    defer in.deinit();
+    const scatters = splitScatters(opts, rows);
+    woa.group_y = .off;
+    var reference: [][]f32 = undefined;
+    const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, reference);
+    for ([_]woa.GroupY{ .on, .planted }) |gy| {
+        woa.group_y = gy;
+        var caches: [][]f32 = undefined;
+        const got = try tpChunked(gpa, opts, in, &.{rows}, scatters, &caches);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, caches);
+        const same = try sameStream(gpa, if (gy == .on) "woa group y" else "woa group y planted", want, got);
+        if (gy == .planted) {
+            try std.testing.expect(!same);
+            continue;
+        }
+        try std.testing.expect(same);
+        try expectSameF32s(reference, caches);
+    }
+}
+
 test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -2647,6 +2808,36 @@ test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and ca
             try expectSameF32s(plain, counted);
         }
     }
+}
+
+test "dsv41 comp mem16 keeps both ranks' prompt stream and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const csplit = @import("../prompt/comp_split.zig");
+    const gpa = std.testing.allocator;
+    // Layer 2 pools pairs through its compressor; rank 1's last span is short.
+    const rows = 4091;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2 };
+    const in = blk: {
+        const f = try Fixture.init(gpa, opts);
+        defer f.deinit();
+        break :blk try Input.of(f, rows);
+    };
+    defer in.deinit();
+    const scatters = splitScatters(opts, rows);
+    var reference: [][]f32 = undefined;
+    const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, reference);
+    csplit.engaged = false;
+    var o = opts;
+    o.comp_mem16 = true;
+    var caches: [][]f32 = undefined;
+    const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
+    defer _ = mlx.mlx_array_free(got);
+    defer freeF32s(gpa, caches);
+    try std.testing.expect(csplit.engaged);
+    try std.testing.expect(try sameStream(gpa, "comp mem16", want, got));
+    try expectSameF32s(reference, caches);
 }
 
 test "dsv41 pool hold: a prompt chunk over the buffers another chunk left in MLX's pool keeps one and two ranks' stream, mix and caches word for word" {
@@ -2898,8 +3089,8 @@ test "dsv41 seq split: gather of the rank slices restores every summed row" {
 /// every rank sums, so the ranks agree to the bit.
 pub const Group = struct {
     pub const max = 4;
-    const Kind = enum { sum, gather, scatter };
-    const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
+    pub const Kind = enum { sum, gather, scatter };
+    pub const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
     var rank: usize = 0;
     var size: usize = max;
     var parts: [max]std.ArrayList(A) = @splat(.empty);
@@ -2929,12 +3120,19 @@ pub const Group = struct {
         }
     }
 
+    /// The collectives rank `r` issued since its last `begin`, in order.
+    pub fn issued(r: usize) []const Call {
+        return calls[r].items;
+    }
+
     /// Rank `r` starts its program again.
     pub fn begin(r: usize) void {
         rank = r;
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
         calls[r].clearRetainingCapacity();
+        wait_us = 0;
+        meet_us = 0;
     }
 
     fn clear(l: *std.ArrayList(A)) void {
@@ -2942,8 +3140,23 @@ pub const Group = struct {
         l.clearRetainingCapacity();
     }
 
+    /// Microseconds the hooks spent since `begin`: waiting for a part (`wait_us`, the GPU work before it), and meeting
+    /// it with the other ranks' (`meet_us`: what stands in for the wire here).
+    pub var wait_us: i64 = 0;
+    pub var meet_us: i64 = 0;
+    var t_kept: i64 = 0;
+
+    fn met(o: A) !A {
+        try mlx.check(mlx.mlx_array_eval(o));
+        meet_us += nowUs() - t_kept;
+        return o;
+    }
+
     fn keep(x: A, kind: Kind) !usize {
+        const t0 = nowUs();
         try mlx.check(mlx.mlx_array_eval(x));
+        t_kept = nowUs();
+        wait_us += t_kept - t0;
         var kept = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&kept, x);
         try parts[rank].append(std.testing.allocator, kept);
@@ -2963,7 +3176,7 @@ pub const Group = struct {
     }
 
     fn sum(x: A) anyerror!A {
-        return reduce(x, .sum);
+        return met(try reduce(x, .sum));
     }
 
     fn scatter(x: A) anyerror!A {
@@ -2974,7 +3187,7 @@ pub const Group = struct {
         const all = try sc.keep(try reduce(x, .scatter));
         const rows: usize = @intCast(mlx.getShape(x)[0]);
         const width = @divExact(rows, size);
-        return sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width));
+        return met(sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width)));
     }
 
     fn reduce(x: A, kind: Kind) !A {
@@ -3014,7 +3227,7 @@ pub const Group = struct {
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
         try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu));
-        return o;
+        return met(o);
     }
 
     /// Whether no rank's part moved in the last pass.
@@ -3438,6 +3651,50 @@ test "dsv41 joined prefill: both switches preserve two ranks' streams and caches
     try expectSameF32s(baseline, caches);
 }
 
+/// A split prompt of `ends.len` passes whose layers all run in halves (layers 2 and 3: no replay follows them).
+const pass_rows: usize = 7168;
+const pass_ends = [_][]const usize{ &.{ pass_rows, 2 * pass_rows }, &.{ pass_rows, 2 * pass_rows, 3 * pass_rows } };
+
+test "dsv41 pass end: two and three passes of a split prompt keep two ranks' stream and caches whether each pass's last layer is waited for or committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    const was = dsv41.test_pass_waits;
+    defer dsv41.test_pass_waits = was;
+    const cut = seq_split.halfCut(pass_rows, dsv41.SPAN).?;
+    for (pass_ends) |ends| {
+        const in = try Input.of(source, ends[ends.len - 1]);
+        defer in.deinit();
+        const scatters = ends.len * (splitScatters(o, cut) + splitScatters(o, pass_rows - cut));
+        dsv41.test_pass_waits = true;
+        var waited: [][]f32 = undefined;
+        const want = try tpChunked(gpa, o, in, ends, scatters, &waited);
+        defer _ = mlx.mlx_array_free(want);
+        defer freeF32s(gpa, waited);
+        dsv41.test_pass_waits = false;
+        const before = dsv41.passes_committed;
+        var committed: [][]f32 = undefined;
+        const got = try tpChunked(gpa, o, in, ends, scatters, &committed);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, committed);
+        // Each rank ran the prompt at least once: every one of its passes ended committed.
+        try std.testing.expect(dsv41.passes_committed - before >= 2 * ends.len);
+        var label: [80]u8 = undefined;
+        try std.testing.expect(try sameStream(gpa, try std.fmt.bufPrint(&label, "{d} passes, each last layer committed against waited for", .{ends.len}), want, got));
+        try expectSameF32s(waited, committed);
+        // Planted control: the last pass's rows negated move the stream, or the comparison above proves nothing.
+        const ctl = try in.negatedFrom(ends[ends.len - 2]);
+        defer ctl.deinit();
+        var ctl_caches: [][]f32 = undefined;
+        const moved = try tpChunked(gpa, o, ctl, ends, scatters, &ctl_caches);
+        defer _ = mlx.mlx_array_free(moved);
+        defer freeF32s(gpa, ctl_caches);
+        try std.testing.expect(!try sameWords(want, moved));
+    }
+}
+
 /// The plugin shim's probe (csrc/mlx_alloc_shim.cpp), on the macOS graphs that compile the shims.
 const sched_shim: ?type = if (builtin.os.tag == .macos) struct {
     extern "c" fn dsv41_array_scheduled(a: A) c_int;
@@ -3799,5 +4056,86 @@ test "dsv41 fence race: no collective of a split prompt chunk takes rows an eval
         if (Loop.committed != 0) std.debug.print("[fence-race] {d} rows over layers {d}..{d}, sum run {d}, piece {}: {d} of {d} collectives took rows an evaluation had committed\n", .{ arm.rows, arm.lo, arm.lo + 2, arm.sum_run, arm.piece, Loop.committed, Loop.calls });
         try std.testing.expect(Loop.calls > 0);
         try std.testing.expectEqual(@as(usize, 0), Loop.committed);
+    }
+}
+
+test "dsv41 fence race: a split prompt's later passes take no more committed rows with each pass's last layer committed" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or sched_shim == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var o: Opts = .{ .lo = 2, .hi = 4, .experts = 8, .ctx = 0, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    o.tp = .{ .rank = 0, .size = 2 };
+    const rank = try Fixture.init(gpa, o);
+    defer rank.deinit();
+    const was = dsv41.test_pass_waits;
+    defer dsv41.test_pass_waits = was;
+    for (pass_ends) |ends| {
+        const in = try Input.of(source, ends[ends.len - 1]);
+        defer in.deinit();
+        // Arm 0 waits for each pass's last layer, arm 1 commits it; the looped rank's collectives are its own.
+        var streams: [2]A = .{ none, none };
+        defer for (streams) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        var taken: [2]usize = undefined;
+        var issued: [2]usize = undefined;
+        for (0..2) |arm| {
+            dsv41.test_pass_waits = arm == 0;
+            Loop.join();
+            defer Loop.leave();
+            const out = try in.steps(gpa, rank.m, ends);
+            _ = mlx.mlx_array_free(out[1]);
+            streams[arm] = out[0];
+            taken[arm] = Loop.committed;
+            issued[arm] = Loop.calls;
+        }
+        std.debug.print("[fence-race] {d} passes: {d} / {d} of {d} / {d} collectives took rows an evaluation had committed (last layers waited for / committed)\n", .{ ends.len, taken[0], taken[1], issued[0], issued[1] });
+        try std.testing.expectEqual(issued[0], issued[1]);
+        try std.testing.expectEqual(taken[0], taken[1]);
+        try std.testing.expect(try sameWords(streams[0], streams[1]));
+    }
+}
+
+test "dsv41 fringe pair: two ranks keep the stream and caches when grouping four spans and loading full fragments" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gather = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+    const woa = @import("../prompt/woa_piece.zig");
+    const gpa = std.testing.allocator;
+    defer {
+        gather.calls = null;
+        gather.dropKernels();
+        woa.group_y = null;
+    }
+    var o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true, .seq_hide = true, .half_wide = true, .moe_rows = 8192, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .dense_t = @import("../prompt/dense_tiles.zig").pair };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    for ([_]usize{ 32768, 16384, 11350 }, [_]usize{ 16384, 8192, 5632 }) |rows, cut| {
+        const in = try Input.of(source, rows);
+        defer in.deinit();
+        woa.group_y = .on;
+        gather.calls = .memfed;
+        gather.dropKernels();
+        o.seq_sum_run = 2;
+        const scatters = splitScatters(o, cut) + splitScatters(o, rows - cut);
+        var reference: [][]f32 = undefined;
+        const want = try tpChunked(gpa, o, in, &.{rows}, scatters, &reference);
+        defer _ = mlx.mlx_array_free(want);
+        defer freeF32s(gpa, reference);
+        o.seq_sum_run = 4;
+        const grouped = if (rows == 11350) scatters else splitScatters(o, cut) + splitScatters(o, rows - cut);
+        for ([_]woa.GroupY{ .on, .planted }) |gy| {
+            if (gy == .planted and rows != 16384) continue;
+            woa.group_y = gy;
+            gather.calls = .fringe;
+            gather.dropKernels();
+            var caches: [][]f32 = undefined;
+            const got = try tpChunked(gpa, o, in, &.{rows}, grouped, &caches);
+            defer _ = mlx.mlx_array_free(got);
+            defer freeF32s(gpa, caches);
+            const same = try sameStream(gpa, "fragments and projection groups", want, got);
+            try std.testing.expectEqual(gy == .on, same);
+            if (gy == .on) try expectSameF32s(reference, caches);
+        }
     }
 }

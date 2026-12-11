@@ -12,5 +12,8 @@ Q q{scales, biases};
 if constexpr (SCHED >= 1) {
   omlx_gqmm::gather_db<T,Q,G,SCHED>(x,(const device uint8_t*)w,q,desc,y_col,y,params[0],params[1],Ws,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
 } else {
+#ifdef MSV_NAX_FRINGE
+  desc.w = uint(x_shape[0]);
+#endif
   omlx_gqmm::gather_seg<T,Q,G,ALIGN_N,ALIGN_K>(x,(const device uint8_t*)w,q,desc,y_col,y,params[0],params[1],Ws,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
 }
