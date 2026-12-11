@@ -23741,3 +23741,102 @@ test "dsv41 fringe whole: route sorting, gate commit, shared dense and combine (
         }
     }
 }
+
+fn promptSumRun(planned: usize, rows: usize, span: usize, halves: bool) usize {
+    if (planned == 4 and (!halves or span != SPAN or rows < 8192 or rows % (8 * SPAN) != 0)) return 2;
+    return planned;
+}
+
+test "dsv41 fringe pair: larger scatters need a complete wide half" {
+    try testing.expectEqual(@as(usize, 4), promptSumRun(4, 16384, SPAN, true));
+    try testing.expectEqual(@as(usize, 4), promptSumRun(4, 8192, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 8191, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 8320, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 16384, SPAN, false));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(2, 16384, SPAN, true));
+    try testing.expectEqual(@as(usize, 0), promptSumRun(0, 16384, SPAN, true));
+}
+
+test "dsv41 fringe pair: the gate starts before the scatter consumer (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .half_wide = true, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .dense_t = dense_tiles.pair });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    wpiece.group_y = .on;
+    defer wpiece.group_y = null;
+    defer {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+    }
+    const dev = mlx.mlx_device_new_type(.cpu, 0);
+    defer _ = mlx.mlx_device_free(dev);
+    const cpu = mlx.mlx_stream_new_device(dev);
+    defer _ = mlx.mlx_stream_free(cpu);
+    const reps = 17;
+    const arms = [_]gather_nax.Calls{ .memfed, .fringe_early, .memfed, .fringe_early };
+    const runs = [_]usize{ 2, 2, 4, 4 };
+    for ([_]usize{ 16384, 8192 }) |L| {
+        var top = Scope.init(gpa, m.s);
+        defer top.deinit();
+        const h = try top.keep(try fx.normal(&.{ ci(L), 5120 }, .bfloat16, 0, 1));
+        const ids = try gpa.alloc(u32, L * 6);
+        defer gpa.free(ids);
+        const weights = try gpa.alloc(f32, ids.len);
+        defer gpa.free(weights);
+        var spans: [16384 / SPAN]A = undefined;
+        for (spans[0 .. L / SPAN]) |*a| a.* = try top.keep(try fx.normal(&.{ 4, SPAN, 4096 }, .bfloat16, 0, 1));
+        const wd = try ly.wo_a.dense(&top, m.act);
+        const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.WoaPieceDeclined;
+        const wob = try ly.wo_b.dense(&top, m.act);
+        try evalAll(spans[0 .. L / SPAN]);
+        try evalAll(&.{ h, ww, wob });
+        for ([_]UbLoad{ .lognormal, .zipf, .uniform }) |load| {
+            if (L == 8192 and load != .lognormal) continue;
+            try ubRoutes(gpa, load, L, 6, 384, ids, weights);
+            const idx = try top.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ ci(L), 6 }, 2, .uint32));
+            const wts = try top.keep(mlx.mlx_array_new_data(weights.ptr, &[_]c_int{ ci(L), 6 }, 2, .float32));
+            try evalAll(&.{ idx, wts });
+            var samples: [arms.len][reps]f64 = undefined;
+            var want: [2]A = undefined;
+            for (0..reps + 3) |rep| for (0..arms.len) |j| {
+                const a = (rep % arms.len) ^ j;
+                gather_nax.calls = arms[a];
+                gather_nax.dropKernels();
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                var host = Scope.init(gpa, cpu);
+                defer host.deinit();
+                var heads: std.ArrayList(A) = .empty;
+                defer heads.deinit(gpa);
+                const before = combine_epi_calls;
+                const y = try moePartialHeads(&sc, m, ly, h, idx, wts, &heads);
+                try testing.expect(heads.items.len == 1 and combine_epi_calls == before + 1);
+                const run = promptSumRun(runs[a], L, SPAN, true);
+                const pc = seq_split.Pieces.init(L, SPAN, L / 2, run);
+                var outs: [16]A = undefined;
+                const t0 = monoUs();
+                for (outs[0..pc.count()], 0..) |*out, i| {
+                    const sent = try sc.keep(try seqSumInputJoined(m, gpa, ly, pc, i, spans[0 .. L / SPAN], wob, ww));
+                    const local = try host.slice(sent, 0, 0, SPAN * run);
+                    const peer = try host.slice(sent, 0, SPAN * run, 2 * SPAN * run);
+                    out.* = try halfHop(&sc, try host.add(local, peer));
+                }
+                try asyncEvalAll(heads.items);
+                const gathered = try sc.concat(outs[0..pc.count()], 0);
+                try asyncEval(gathered);
+                try evalAll(&.{ y, gathered });
+                if (rep >= 3) samples[a][rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+                if (rep == 0) for (&want, [_]A{y, gathered}) |*w, got| {
+                    if (a == 0) w.* = try top.keep(sc.out(got)) else try expectBf16Words(w.*, got);
+                };
+            };
+            for (&samples, arms, runs) |*v, arm, run| {
+                std.mem.sort(f64, v, {}, std.sort.asc(f64));
+                std.debug.print("\n[fringe-pair] {d} {s} {s} run={d} min={d:.3} q1={d:.3} median={d:.3} q3={d:.3} max={d:.3}\n", .{ L, @tagName(load), @tagName(arm), run, v[0], v[4], v[8], v[12], v[16] });
+            }
+        }
+    }
+}
