@@ -521,6 +521,53 @@ pub const Rope = struct { fwd: A, inv: A };
 /// over (`free`).
 const RoundCuts = packed struct(u2) { draft: bool = false, free: bool = false };
 
+/// `dsv41-plain-split=N`: where a lone plain tick's host time goes from `hostToken`'s return to its next commit: the
+/// Engram hash, the read-ahead's start, the layer's wait for its rows, and the rest of the build up to the commit. One
+/// info line every N ticks (means, us). Timestamps only.
+pub const PlainSplit = struct {
+    every: u32 = 0,
+    n: u32 = 0,
+    /// The tick being timed: its token's read-back (0: none), and whether its next commit is still to come.
+    t_tok: i64 = 0,
+    armed: bool = false,
+    waited0: i64 = 0,
+    hash_us: u64 = 0,
+    start_us: u64 = 0,
+    take_us: u64 = 0,
+    commit_us: u64 = 0,
+
+    /// The token is back (`t_tok`), hashed (`t_hash`), its read-ahead started (`t_start`).
+    pub fn token(p: *PlainSplit, t_tok: i64, t_hash: i64, t_start: i64, waited: i64) void {
+        if (p.every == 0) return;
+        p.t_tok = t_tok;
+        p.armed = true;
+        p.waited0 = waited;
+        p.hash_us += @intCast(@max(t_hash - t_tok, 0));
+        p.start_us += @intCast(@max(t_start - t_hash, 0));
+    }
+
+    /// Work was handed to the GPU: the first time after `token`, the tick's commit.
+    pub fn commit(p: *PlainSplit, now: i64) void {
+        if (!p.armed) return;
+        p.armed = false;
+        p.commit_us += @intCast(@max(now - p.t_tok, 0));
+    }
+
+    /// The tick's layers are built; `waited` is its read-ahead's wait so far (us). A line when one is due.
+    pub fn done(p: *PlainSplit, waited: i64, buf: []u8) ?[]const u8 {
+        if (p.every == 0 or p.t_tok == 0) return null;
+        p.armed = false;
+        p.t_tok = 0;
+        p.take_us += @intCast(@max(waited - p.waited0, 0));
+        p.n += 1;
+        if (p.n < p.every) return null;
+        const n: u64 = p.n;
+        const line = std.fmt.bufPrint(buf, "[dsv41-plain-split] n={d} token->commit_us={d} hash_us={d} start_us={d} take_wait_us={d}\n", .{ p.n, p.commit_us / n, p.hash_us / n, p.start_us / n, p.take_us / n }) catch null;
+        p.* = .{ .every = p.every };
+        return line;
+    }
+};
+
 /// Cut `k` of `RoundCuts` (0 draft, 1 free) engaged: counted, and logged the first time on this rank.
 fn roundCutEngaged(m: *Dsv41Model, k: usize, rows: usize) void {
     m.round_cut_n[k] += 1;
@@ -811,6 +858,9 @@ pub const Dsv41Model = struct {
     ahead: ?DraftAhead = null,
     ahead_taken: u64 = 0,
     ahead_dropped: u64 = 0,
+    /// `dsv41-plain-split=N`: a lone plain tick's host time from its token's read-back to its next commit, by part
+    /// (`PlainSplit`).
+    plain_split: PlainSplit = .{},
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -2715,6 +2765,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.solo = SoloWait.fromEnv();
     m.solo.plain_early = env.on(.DSV41_PLAIN_EARLY) and m.solo.commit == .proj;
+    m.plain_split.every = env.int(.DSV41_PLAIN_SPLIT, u32, 0);
     if (m.solo.plain_early) log.info("deepseek_v41: dsv41-plain-early: a decode step on a GPU token commits its first layer after the token's read-back at its projections\n", .{});
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
@@ -7470,7 +7521,10 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     const fresh = try attnFresh(sc, m, ls, w.kv_row);
     try ls.win.write(w.kv_row, p0, sc.s);
-    if (try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row })) hostCommit(m);
+    if (try m.solo.commitEarly(li, .proj, &.{ w.q, w.kv_row })) {
+        hostCommit(m);
+        m.plain_split.commit(monoUs());
+    }
     var comp_rows = none;
     var topk = none;
     if (ly.ratio > 0) {
@@ -8934,10 +8988,13 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         hostCommit(m);
         const tok = try hostToken(ids.gpu);
         hostRead(m, .plain);
+        const t_tok = if (m.plain_split.every != 0) monoUs() else 0;
         eng_ids = try engramIds(m, gpa, st, &.{tok}, images);
         sp.eng_ids = eng_ids;
+        const t_hash = if (m.plain_split.every != 0) monoUs() else 0;
         prefetch = try engramPrefetch(m, gpa, st, eng_tables, &.{tok}, eng_ids, span, images, eng_owned);
         sp.prefetch = prefetch;
+        if (m.plain_split.every != 0) m.plain_split.token(t_tok, t_hash, monoUs(), prefetch.?.waited_us);
         from = first;
         // `dsv41-plain-early`: the layer after the token's read-back starts the GPU at its projections.
         m.solo.plain_next = m.solo.plain_early and st.verify == null;
@@ -8964,6 +9021,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         defer m.prof = null;
         try runLayers(m, gpa, st, &sp, held, from, enc_hi);
     }
+    if (m.plain_split.t_tok != 0) if (prefetch) |pf| {
+        var buf: [256]u8 = undefined;
+        if (m.plain_split.done(pf.waited_us, &buf)) |line| log.info("{s}", .{line});
+    };
     if (prof) |*p| try p.lapState(.encoder, st, held);
     if (enc_hi < m.n_layers) if (prefetch) |pf| chunkWaitLog(m, pf, p0, L);
     if (want == .encode) {
@@ -9370,6 +9431,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
                 hostCommit(m);
+                if (m.plain_split.armed) m.plain_split.commit(monoUs());
             }
         }
     }
@@ -14450,6 +14512,24 @@ test "dsv41 decode: a token still on the GPU decodes as its host id does, Engram
         for (a, b) |x, y| try testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
     try testing.expectEqualSlices(u32, host_st.hist.items, gpu_st.hist.items);
+}
+
+test "dsv41 plain split: a tick's parts from its token to its next commit, a line every N ticks, and nothing before a token" {
+    var p: PlainSplit = .{ .every = 2 };
+    var buf: [256]u8 = undefined;
+    p.commit(5);
+    try testing.expectEqual(@as(?[]const u8, null), p.done(0, &buf));
+    try testing.expectEqual(@as(u64, 0), p.commit_us);
+    p.token(1000, 1010, 1050, 7);
+    p.commit(1400);
+    p.commit(1900); // a later commit of the same tick is not its first
+    try testing.expectEqual(@as(?[]const u8, null), p.done(207, &buf));
+    p.token(3000, 3020, 3060, 207);
+    p.commit(3600);
+    const line = p.done(307, &buf).?;
+    try testing.expectEqualStrings("[dsv41-plain-split] n=2 token->commit_us=500 hash_us=15 start_us=40 take_wait_us=150\n", line);
+    try testing.expectEqual(@as(u32, 0), p.n);
+    try testing.expectEqual(@as(u32, 2), p.every);
 }
 
 test "dsv41 plain early: decode steps on a GPU token, Engram layers included, give the same logits with the first layer after the read-back committed early (DSV41_TINY)" {
