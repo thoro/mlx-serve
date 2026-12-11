@@ -1040,3 +1040,53 @@ test "dsv41 commit early lone ubench: a pair rank's lone round commit, a host ga
         for (arms, &t) |arm, *ta| std.debug.print("[commit-early-lone] pair-rank0 keep={d} gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ keep, gap_us, @tagName(arm), median(ta) / 1e3 });
     };
 }
+
+test "dsv41 moe act rows ubench: a pair rank's lone and 5-state drafts with the MoE's activation chain and in one launch (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try dsv41.buildActRows(m);
+    const kern = m.act_rows;
+    defer {
+        m.act_rows = kern;
+        m.ds_group_block = 0;
+    }
+    var at: [5]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [4]dsv41.State = undefined;
+    var ptrs: [5]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [5]u64 = undefined;
+    var t1s: [5]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    for ([_]usize{ 1, 5 }) |n| {
+        m.ds_group_block = if (n > 1) 3 else 0;
+        const reps = 20;
+        var t: [2][reps]f64 = undefined;
+        for (0..reps + 3) |rep| for (0..2) |arm| {
+            m.act_rows = if (arm == 1) kern else null;
+            var out: [5]dsv41.DsparkDraft = undefined;
+            const t0 = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, ptrs[0..n], gens[0..n], t1s[0..n], false, out[0..n]);
+            if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, out[0..n]);
+        };
+        for (&t, 0..) |*ta, arm| std.debug.print("[moe-act-rows-ubench] pair-rank0 states={d} block={d} act={s}: draft {d:.3} ms\n", .{ n, if (n > 1) @as(usize, 3) else m.ds_block, if (arm == 1) "rows" else "chain", median(ta) / 1e3 });
+    }
+}
