@@ -612,3 +612,38 @@ test "dsv41 head argmax gather uses rows for mixed sampling and logprobs" {
 test {
     _ = @import("group_tick.zig");
 }
+
+test "dsv41 tick draft ubench: 16 slots check loops and look up a continuation twice around a draft" {
+    if (env.get(.DSV41_DEC_UBENCH) == null) return error.SkipZigTest;
+    const guard = @import("../../../sdk/request/loop_guard.zig");
+    const Index = @import("mtp_lookup.zig").Index;
+    const count = 96;
+    for ([_]usize{ 1024, 113 }) |period| {
+        var ids: [16][count * 4 + 33]u32 = undefined;
+        var indices: [16]Index = @splat(Index.init(std.heap.c_allocator));
+        defer for (&indices) |*idx| idx.deinit();
+        for (&ids, &indices, 0..) |*row, *idx, k| {
+            for (row, 0..) |*x, j| x.* = @intCast(k * 1024 + j % period);
+            try idx.extend(row[0..32]);
+        }
+        var guard_ns: [count]u64 = undefined;
+        var lookup_ns: [count]u64 = undefined;
+        var hits: usize = 0;
+        for (0..count) |r| {
+            const n = 32 + 4 * (r + 1);
+            const watch = io_util.Stopwatch.init(std.testing.io);
+            for (&ids) |*row| try std.testing.expect(guard.degenerateTail(row[32..n], 4) == null);
+            guard_ns[r] = watch.read();
+            for (&indices, &ids) |*idx, *row| {
+                try idx.extend(row[n - 4 .. n]);
+                hits += @intFromBool(idx.matchBest(row[n], 15) != null);
+            }
+            for (&indices, &ids) |*idx, *row| hits += @intFromBool(idx.matchBest(row[n], 15) != null);
+            lookup_ns[r] = watch.read() - guard_ns[r];
+        }
+        try std.testing.expectEqual(period == 113, hits > 0);
+        std.mem.sort(u64, &guard_ns, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &lookup_ns, {}, std.sort.asc(u64));
+        std.debug.print("\n[tick-prelude] hits={d} guard_ns={d}/{d} extend_lookup_twice_ns={d}/{d}\n", .{ hits, guard_ns[count / 2], guard_ns[count * 9 / 10], lookup_ns[count / 2], lookup_ns[count * 9 / 10] });
+    }
+}
