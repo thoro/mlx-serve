@@ -1948,9 +1948,10 @@ fn dsv41DraftShard(io: std.Io, config: *const model_mod.ModelConfig, model_dir: 
     return cfg.dsparkStages() > 0 and dsv41_mod.dsparkWanted(cfg, null, config.mtp_override) and dsv41_mod.packShipsStages(io, model_dir);
 }
 
-/// Host: a sharded DSpark draft over the states `gens`, each at `p0s[k]` drafting from `t1s[k]` (a batch body with one
-/// id a state). Its sums are not a step's: the tally restarts with no rows, so the next step logs only its own.
-fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void {
+/// Host: a sharded DSpark draft over the states `gens`, each at `p0s[k]` drafting `block` tokens from `t1s[k]` (a batch
+/// body with one id a state, the block in the header). Its sums are not a step's: the tally restarts with no rows, so
+/// the next step logs only its own.
+fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32, block: usize) anyerror!void {
     const self = try tpPeer();
     noteTpStep(p0s[0], 0);
     var chunks: [dsv41_mod.region_rows][]const u32 = undefined;
@@ -1960,7 +1961,7 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
     tpBatchPack(body[0..len], gens, p0s, chunks[0..gens.len]);
     const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    try self.tpSend(.{ OP_DSV41_TP_DRAFT, @intCast(gens.len), 0, 0, 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
+    try self.tpSend(.{ OP_DSV41_TP_DRAFT, @intCast(gens.len), @intCast(block), 0, 0, 0, 0, 0 }, &.{a}, LinkSend{ .link = &self.link });
 }
 
 /// Host: a group round kept its states `gens` up to `p0s[k]`; the workers follow their verifies there now.
@@ -2386,7 +2387,8 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     t1s[k] = e.ids[0];
                 }
                 noteTpStep(p0s[0], 0);
-                try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
+                if (msg[2] < 0) return error.DistBadMessage;
+                try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n], @intCast(msg[2]));
             },
             OP_DSV41_TP_COMMIT => {
                 const n: usize = @intCast(msg[1]);

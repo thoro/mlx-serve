@@ -124,6 +124,38 @@ fn soloRawHead(rate: ?f32) ?f32 {
     return r;
 }
 
+var backoff_logged = false;
+
+/// `dsv41-solo-backoff=N`: the most plain ticks a lone round's charge leaves owed. Null: the backoff's own (up to 32).
+fn soloBackoff() ?u32 {
+    const n = env.int(.DSV41_SOLO_BACKOFF, i32, -1);
+    if (n < 0) return null;
+    if (!backoff_logged) {
+        backoff_logged = true;
+        log.info("[dspark-solo] backoff capped: a lone round leaves at most {d} plain ticks owed (dsv41-solo-backoff)\n", .{n});
+    }
+    return @intCast(n);
+}
+
+var block_logged = false;
+
+/// `dsv41-solo-block=L` (1-4): the short block a lone request's `LoneBlock` drafts at. Null: always the model's.
+fn soloBlock() ?u32 {
+    const n = env.int(.DSV41_SOLO_BLOCK, i32, -1);
+    if (n < 1 or n > 4) return null;
+    if (!block_logged) {
+        block_logged = true;
+        log.info("[dspark-solo] lone block engaged: {d} drafts after {d} rounds in a row verified fewer (dsv41-solo-block)\n", .{ n, dflash_policy.LoneBlock.ROUNDS });
+    }
+    return @intCast(n);
+}
+
+/// The block a lone round drafts at (0: the model's): its `LoneBlock`'s, where the row choice decides the rows.
+fn loneBlock(pol: *const DflashPol, force: ?u32) u32 {
+    if (force != null or pol.pin_rows != 0 or soloBlock() == null) return 0;
+    return pol.lone_block.block;
+}
+
 /// The verify ladder a lone request's rounds are priced on, at its plain step `plain_ms`.
 fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
     if (!soloCosts()) return dflash_policy.priorCosts(plain_ms);
@@ -721,7 +753,11 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const pol = &self.dspark_pol.?;
     const st = &mdl.dec_state.?;
     const t1 = self.next_token_id;
-    var d = (try dsv41_mod.takeDraftAhead(mdl, allocator, st, t1)) orelse try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
+    mdl.lone_block = loneBlock(pol, force);
+    var d = blk: {
+        defer mdl.lone_block = 0;
+        break :blk (try dsv41_mod.takeDraftAhead(mdl, allocator, st, t1)) orelse try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
+    };
     defer d.deinit(allocator);
     const draft_ms = msSince(&watch);
     const drafted = d.len;
@@ -736,6 +772,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     };
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
+    if (expect != null) if (soloBlock()) |short| pol.lone_block.next(short, @intCast(d.len));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
@@ -765,6 +802,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         spent = solo.draftMs() + solo.verifyMs(d.len + 1);
     }
     pol.drafting.record(gain, spent);
+    if (soloBackoff()) |n| pol.drafting.cap(n);
     const res = try self.commitDsparkRound(allocator, round, st.n);
     if (env.on(.DSV41_DRAFT_AHEAD)) launchAhead(self, allocator, mdl);
     return res;
@@ -780,6 +818,8 @@ fn launchAhead(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.D
     if (std.mem.indexOfScalar(u32, self.eos_token_ids, t1) != null) return;
     const idx = self.mtpLookupIndex(allocator) catch return;
     if (dsparkCopyLen(idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl))), self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl)) > 0) return;
+    mdl.lone_block = loneBlock(pol, null);
+    defer mdl.lone_block = 0;
     dsv41_mod.launchDraftAhead(mdl, allocator, &mdl.dec_state.?, t1) catch |e| log.warn("[dsv41-draft-ahead] not launched: {s}\n", .{@errorName(e)});
 }
 

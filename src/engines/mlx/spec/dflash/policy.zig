@@ -144,6 +144,33 @@ pub const Drafting = struct {
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
     }
+
+    /// At most `n` plain rounds owed, now and after the next losing round (0: none ever).
+    pub fn cap(self: *Drafting, n: u32) void {
+        self.owed = @min(self.owed, n);
+        self.period = @max(1, @min(self.period, n));
+    }
+};
+
+/// A lone request's draft block under `dsv41-solo-block=short`: `ROUNDS` rounds in a row at the model's block that verify
+/// fewer than `short` drafts draft `short` tokens from then on; a round that verifies all of them goes back to the model's.
+pub const LoneBlock = struct {
+    pub const ROUNDS = 4;
+    /// The next draft's block; 0: the model's.
+    block: u32 = 0,
+    run: u32 = 0,
+
+    pub fn next(self: *LoneBlock, short: u32, verified: u32) void {
+        if (self.block != 0) {
+            if (verified >= self.block) self.block = 0;
+            return;
+        }
+        self.run = if (verified < short) self.run + 1 else 0;
+        if (self.run >= ROUNDS) {
+            self.block = short;
+            self.run = 0;
+        }
+    }
 };
 
 /// Rows one DSpark group round verifies in all: every slot's whole block (the module's `batch_rows`).
@@ -1119,6 +1146,50 @@ test "Drafting: a losing draft owes plain rounds, doubling to a cap; a winning p
     d.record(60, 10);
     try testing.expect(d.shouldDraft());
     try testing.expect(d.probes > 0 and d.skipped > 0);
+}
+
+test "Drafting.cap: however long the losses run, a capped backoff owes at most n plain rounds, and none at 0" {
+    for ([_]u32{ 0, 1, 2, 32 }) |n| {
+        var d = Drafting{};
+        var longest: u32 = 0;
+        for (0..12) |_| {
+            d.record(5, 10);
+            d.cap(n);
+            var owed: u32 = 0;
+            while (!d.shouldDraft()) owed += 1;
+            longest = @max(longest, owed);
+        }
+        try testing.expectEqual(n, longest);
+    }
+    // A capped debt is still cleared by a probe that pays.
+    var d = Drafting{};
+    for (0..4) |_| d.record(5, 10);
+    d.cap(2);
+    d.record(300, 10);
+    try testing.expect(d.shouldDraft());
+}
+
+test "LoneBlock: four short rounds in a row shorten the block, a round that verifies the whole short block restores it" {
+    var b = LoneBlock{};
+    // Prose-like: one or two drafts verified a round.
+    for ([_]u32{ 1, 2, 0 }) |v| {
+        b.next(3, v);
+        try testing.expectEqual(@as(u32, 0), b.block);
+    }
+    // A deep round breaks the run.
+    b.next(3, 4);
+    for (0..3) |_| b.next(3, 2);
+    try testing.expectEqual(@as(u32, 0), b.block);
+    b.next(3, 1);
+    try testing.expectEqual(@as(u32, 3), b.block);
+    // Short rounds keep it short; a round that verifies all 3 goes back to the model's.
+    b.next(3, 2);
+    try testing.expectEqual(@as(u32, 3), b.block);
+    b.next(3, 3);
+    try testing.expectEqual(@as(u32, 0), b.block);
+    // Code-like: deep rounds never shorten it.
+    for (0..20) |k| b.next(3, @intCast(3 + k % 3));
+    try testing.expectEqual(@as(u32, 0), b.block);
 }
 
 test "Drafting: a thin win with scattered misses keeps drafting, because the rounds are weighed by their time" {
