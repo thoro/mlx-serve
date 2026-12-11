@@ -63,6 +63,9 @@ pub const Plan = struct {
     comp_f32: bool = false,
     /// Every threadgroup collapses the stream itself (up to `fuse_rows` rows); else `dec_in_proj_stage.metal` makes h first.
     fuse: bool = true,
+    /// Quads of rows a threadgroup takes one after the other (`dsv41-in-proj-passes`): a free axis, a row's dot is
+    /// the same on any.
+    np: usize = 1,
 
     fn compDtype(p: Plan) mlx.mlx_dtype {
         return if (p.comp_f32) .float32 else .bfloat16;
@@ -74,7 +77,7 @@ pub const Plan = struct {
 
     /// q_kv, weights_proj and compressor threadgroups, then one per hc mix.
     fn groups(p: Plan) usize {
-        return (p.nq + p.nw + p.nc) / rt + n_mix;
+        return (p.nq + p.nw + p.nc) / (rt * p.np) + n_mix;
     }
 };
 
@@ -144,6 +147,16 @@ pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Pl
     return p;
 }
 
+/// `want` quads of rows a threadgroup where they cut q_kv's, weights_proj's and the compressor's rows evenly and the
+/// partials fit a threadgroup's memory, else 1.
+pub fn passesFor(p: Plan, want: usize) usize {
+    if (want <= 1 or want > 16) return 1;
+    const q = rt * want;
+    if (p.nq % q != 0 or p.nw % q != 0 or p.nc % q != 0) return 1;
+    if ((rt * want + 2) * p.rows * (p.threads() / 32) * 4 > 28 * 1024) return 1;
+    return want;
+}
+
 /// `plan`'s arrays from the layer.
 pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
     const q = ly.q_kv.?;
@@ -164,7 +177,10 @@ pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
 
 /// The attention input of `ly` for `x` `[R, hc, D]` and the previous mix `cpre`, or null (see `plan`).
 pub fn run(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A) !?Out {
-    const p = plan(m, ly, x) orelse return null;
+    var p = plan(m, ly, x) orelse return null;
+    p.np = passesFor(p, m.in_proj_np);
+    // With several quads a threadgroup the stream is collapsed in few threadgroups, so one launch serves more rows.
+    if (p.np > 1 and p.rows <= m.in_proj_fuse_rows) p.fuse = true;
     return try launch(sc, k, p, argsOf(ly, x, cpre, try v41.hcEps(sc, m)));
 }
 
@@ -199,7 +215,7 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.out(&.{ r, @max(ci(p.nw), 1) }, .bfloat16);
     g.out(&.{ r, @max(ci(p.nc), 1) }, p.compDtype());
     g.out(&.{ r, n_mix }, .float32);
-    inline for (.{ .{ "R", p.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
+    inline for (.{ .{ "R", p.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim }, .{ "NP", p.np } }) |t| g.int(t[0], t[1]);
     g.flag("FUSE", p.fuse);
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
@@ -1101,6 +1117,64 @@ const OldChain = struct {
 /// The bytes one launch reads: q_kv with its scales, the mix weights, weights_proj and the compressor.
 fn layerBytes(p: Plan) usize {
     return p.nq * p.dim * 33 / 32 + n_mix * hc * p.dim * 4 + (p.nw + p.nc) * p.dim * 2;
+}
+
+test "dsv41 in_proj passes: 2, 4 and 8 quads of rows a threadgroup give the one-quad launch's words at 1 to 6 rows (index and KV source layers and plain ones), and a planted row does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const k = try Kernels.build();
+    defer k.deinit();
+    // The control: a later quad reads its weights one row on.
+    var planted = k;
+    planted.main = try v41.buildKernel("dsv41_dec_in_proj_planted", &MAIN_INS, &MAIN_OUTS, comptime v41.patched(MAIN_SOURCE, "row0 = row00 + pq * RT;", "row0 = row00 + pq * RT + (pq > 0 ? 1 : 0);"), HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted.main);
+    var cases: usize = 0;
+    for ([_][2]usize{ .{ 20, 23 }, .{ 2, 4 } }) |rg| {
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = rg[0], .hi = rg[1], .ctx = 0 });
+        defer fx.deinit();
+        const m = fx.m;
+        for (rg[0]..rg[1]) |li| for (1..decode.max_rows + 1) |rows| {
+            const ly = fx.layer(li);
+            const x = try fx.stream(rows);
+            defer _ = mlx.mlx_array_free(x);
+            const cpre = try fx.cpre(rows);
+            defer _ = mlx.mlx_array_free(cpre);
+            var sc = v41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const p1 = plan(m, ly, x) orelse return error.Declined;
+            const a = argsOf(ly, x, cpre, try v41.hcEps(&sc, m));
+            const want = try launch(&sc, &k, p1, a);
+            // 2 / 4 / 8 quads a threadgroup as the plan stands, then with the stream collapsed in the launch itself at
+            // every row count (one launch where 3 to 6 rows take two today).
+            for ([_][2]usize{ .{ 2, 0 }, .{ 4, 0 }, .{ 8, 0 }, .{ 1, 1 }, .{ 2, 1 }, .{ 4, 1 }, .{ 8, 1 } }) |v| {
+                const np = v[0];
+                var p = p1;
+                p.np = passesFor(p1, np);
+                if (p.np != np) continue;
+                if (v[1] == 1) {
+                    if (p1.fuse) continue;
+                    p.fuse = true;
+                }
+                const got = try launch(&sc, &k, p, a);
+                const off = try launch(&sc, &planted, p, a);
+                var same = true;
+                var moved = false;
+                for ([_][3]?A{ .{ want.h, got.h, off.h }, .{ want.qa, got.qa, off.qa }, .{ want.kv, got.kv, off.kv }, .{ want.iw, got.iw, off.iw }, .{ want.comp, got.comp, off.comp }, .{ want.z, got.z, off.z } }) |t| if (t[0]) |w| {
+                    if (!try fixture.sameWords(w, t[1].?)) same = false;
+                    if (!try fixture.sameWords(w, t[2].?)) moved = true;
+                };
+                if (!same) {
+                    std.debug.print("\n[in-proj-passes] layer {d} rows={d} passes={d} one-launch={d}: DIFFERS from today's launch\n", .{ li, rows, np, v[1] });
+                    return error.TestUnexpectedResult;
+                }
+                if (np > 1) try testing.expect(moved);
+                cases += 1;
+            }
+        };
+    }
+    std.debug.print("\n[in-proj-passes] {d} cases (5 layers, 1 to 6 rows, 2 / 4 / 8 quads a threadgroup, and one launch at 3 to 6 rows with 1 / 2 / 4 / 8): today's words; the planted row differs\n", .{cases});
+    try testing.expect(cases > 0);
 }
 
 test "dsv41 dec in_proj: ubench against its byte floor and the chain it replaces (DSV41_DEC_UBENCH)" {

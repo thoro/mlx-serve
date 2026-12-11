@@ -223,6 +223,11 @@ pub const Kernels = struct {
     twin_down: mlx.mlx_fast_metal_kernel,
     twin_sum: mlx.mlx_fast_metal_kernel,
     lim: A,
+    /// Free axes of the two launches (the same words on any): the gate/up launch's threads a threadgroup (its
+    /// simdgroups are independent, `dsv41-moe-up-tg`) and the down launch's column groups a threadgroup
+    /// (`dsv41-moe-down-passes`).
+    up_tg: c_int = up_threads,
+    down_np: usize = 1,
 
     pub fn deinit(self: Kernels) void {
         inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -303,7 +308,7 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(topk + 1), ci(n) }, 3, .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (topk * rows + 1)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, up_threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, kern.up_tg, 1, 1));
     inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     const ins = [_]A{ x, w, scales, sw, sscales, idx, wts, kern.lim };
@@ -372,9 +377,11 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, shape.len, .bfloat16));
     const tg = 32 * (topk + 1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
+    // The deal's column groups a threadgroup where they cut the columns evenly, else one.
+    const np: usize = if (kern.down_np > 1 and N % (nc * kern.down_np) == 0 and kern.down_np * nc * (topk + 1) <= 4096) kern.down_np else 1;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / (nc * np) * tg), ci(R), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
-    inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc }, .{ "NP", np } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     const ins = [_]A{ act, w, scales, sw, sscales, idx, x1, post, comb };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -840,6 +847,7 @@ const DownK = struct {
         g.int("TOPK", TOPK);
         g.int("HC", HC);
         g.int("NC", nc);
+        g.int("NP", 1);
         g.dtype("T", adt);
         return g;
     }
@@ -1552,6 +1560,60 @@ test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 to a decode batch, agai
             try testing.expectEqualSlices(u16, ob, gb[row * per ..][0..per]);
         }
     };
+}
+
+test "dsv41 moe axes: the gate/up launch on any threadgroup size and the down launch on any column groups a threadgroup give the default launches' words at 1 to 6 rows, and a planted column does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fp4Fixture(gpa);
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    const kern = try build(m.cfg.dsv4_swiglu_limit);
+    defer kern.deinit();
+    // The control: a later column group reads the weights one column on.
+    var planted = kern;
+    planted.down = try dsv41.buildKernel("dsv41_dec_moe_fp4_down_planted", &DOWN_INS, &.{"out"}, comptime dsv41.patched(DOWN_SOURCE, "const uint d0 = (threadgroup_position_in_grid.x * NP + ps) * NC;", "const uint d0 = (threadgroup_position_in_grid.x * NP + ps) * NC + (ps > 0u ? 1u : 0u);"), HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted.down);
+    planted.down_np = 4;
+    var prng = std.Random.DefaultPrng.init(0xa15);
+    const topk = ly.top_k;
+    const k = m.cfg.hidden_size;
+    const hc = m.cfg.dsv4_hc_mult;
+    var cases: usize = 0;
+    for (1..decode.max_rows + 1) |rows| for ([_]moe_up.Routing{ .random, .shared_all }) |how| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
+        var ids: [16 * 16]u32 = undefined;
+        var ws: [16 * 16]f32 = undefined;
+        moe_up.route(prng.random(), how, rows, topk, 16, &ids, &ws);
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), ci(topk) }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), ci(topk) }, 2, .float32));
+        const x1 = try sc.keep(try fx.stream(rows));
+        const sp: dsv41.Split = .{ .pre = none, .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc) }, 0.05, 1.5)), .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc), ci(hc) }, -0.5, 0.5)) };
+        const act = (try moeUp(&sc, m, kern, ly, h2, idx, wts)).?;
+        const want = (try moeDown(&sc, kern, ly, act, idx, x1, &sp)).?;
+        for ([_]c_int{ 32, 128, 256, 512, 1024 }) |tg| {
+            var kv = kern;
+            kv.up_tg = tg;
+            if (!try fixture.sameWords(act, (try moeUp(&sc, m, kv, ly, h2, idx, wts)).?)) {
+                std.debug.print("\n[moe-axes] rows={d} gate/up threadgroups of {d} threads: DIFFERS\n", .{ rows, tg });
+                return error.TestUnexpectedResult;
+            }
+        }
+        for ([_]usize{ 2, 4, 8, 16, 32, 64 }) |np| {
+            var kv = kern;
+            kv.down_np = np;
+            if (!try fixture.sameWords(want, (try moeDown(&sc, kv, ly, act, idx, x1, &sp)).?)) {
+                std.debug.print("\n[moe-axes] rows={d} down with {d} column groups a threadgroup: DIFFERS\n", .{ rows, np });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expect(!try fixture.sameWords(want, (try moeDown(&sc, planted, ly, act, idx, x1, &sp)).?));
+        cases += 1;
+    };
+    std.debug.print("\n[moe-axes] {d} cases (1 to 6 rows, two routings): gate/up at 32 to 1024 threads a threadgroup and down at 2 to 64 column groups a threadgroup give the default words; the planted column differs\n", .{cases});
 }
 
 test "dsv41 dec moe_fp4: one Mac takes the launches up to a verify block, its compiled chain past it" {

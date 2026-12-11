@@ -26,6 +26,15 @@ const HD = 512;
 const BK = 128;
 const MAX_SPLITS = 8;
 const TG = 128;
+/// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4, 8 or 16: 128, 64 or 32
+/// dims each). A free axis: a dim's sum over the key blocks does not change.
+pub const default_psg = 4;
+/// A meter's cut (`dsv41 solo cut ubench`), never served: the launch returns at its start (1), after Q K (2), after
+/// the softmax (3) or after P V (4), its outputs unwritten.
+pub var meter_cut: c_int = 0;
+pub fn psgOk(psg: usize) bool {
+    return psg == 4 or psg == 8 or psg == 16;
+}
 const TG_BYTES = 4 * (BK + 2 * 4 * 16) + 2 * 2 * (BK / 16) * 32 * 8;
 
 pub fn build() !mlx.mlx_fast_metal_kernel {
@@ -106,6 +115,53 @@ fn perUser(comptime name: []const u8) [USERS][*:0]const u8 {
     return out;
 }
 
+/// `SOURCE` reading a call's own window rows from `kvnew` (wq_b's `kv_row`, `[R, 512]`, the rows the ring write puts
+/// at positions p0 ..) and every older key from the ring as it was before that write: the same key words, without
+/// waiting for the write.
+pub const FRESH_SOURCE = dsv41.patched(
+    dsv41.patched(
+        dsv41.patched(SOURCE, "constexpr int RING = 1 << 24;\n", "constexpr int RING = 1 << 24;\nconstexpr int FRESH = 1 << 25;\n"),
+        "    if (t < nw) s = RING | ((lo + t) % cap);",
+        "    if (t < nw) s = lo + t >= p0 ? (FRESH | (lo + t - p0)) : (RING | ((lo + t) % cap));",
+    ),
+    "  return s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+    "  return s >= FRESH ? kvnew + size_t(s - FRESH) * D : s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+);
+pub const FRESH_INS = INS ++ [_][*:0]const u8{"kvnew"};
+
+pub fn buildFresh() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41_dec_attn_fresh", &FRESH_INS, &OUTS, FRESH_SOURCE, HEADER);
+}
+
+/// A call's window before its rows were written, and those rows (`partialsFresh`).
+pub const Fresh = struct { ring: dsv41.Ring, kv: A };
+
+/// `partials` on `FRESH_SOURCE`: `f.ring` is the window before this call's rows were written, `f.kv` those rows
+/// `[R, 512]` bf16. Null where `partials` would be, or the rows are not that.
+pub fn partialsFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, f: Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
+    const ks = mlx.getShape(f.kv);
+    if (ks.len != 2 or ks[0] != mlx.getShape(q)[0] or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    return runFresh(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
+}
+
+/// `run` for `FRESH_SOURCE`: the same checks and launch with the call's rows as one more input.
+fn runFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: A) !?Partials {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
+    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
+    const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
+    const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
+    if (K > 0 and nc == 0) return null;
+    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K))) orelse return null;
+    const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
+    const meta = try sc.ints(&meta_v, &.{meta_v.len});
+    const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
+    const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
+    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kvnew }, qs[0], qs[1], S, K, m.attn_psg);
+}
+
 pub fn buildUsers() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41_dec_attn_users", &USERS_INS, &OUTS, USERS_SOURCE, HEADER);
 }
@@ -157,18 +213,20 @@ fn runRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Mod
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
-    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K);
+    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K, m.attn_psg);
 }
 
 /// One launch of the split kernel, or of the batch of states' (`USERS_SOURCE`), on `inputs`: `R` rows of `H` heads,
 /// each in `S` splits, with `K` picks a row.
-fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_int, H: c_int, S: c_int, K: c_int) !Partials {
+fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_int, H: c_int, S: c_int, K: c_int, psg: c_int) !Partials {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ R, H, S, HD }, 4, .float32));
     for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ R, H, S }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(H, 16) * TG, R, S));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(H, 16) * 32 * psg, R, S));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * psg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PSG", psg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CUT", meter_cut));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", S));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", K));
@@ -250,7 +308,7 @@ pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv4
     }
     inputs[3 * USERS + 1] = meta;
     inputs[3 * USERS + 2] = scal;
-    return .{ .p = try launch(sc, kern, &inputs, qs[0], qs[1], S, K), .meta = meta };
+    return .{ .p = try launch(sc, kern, &inputs, qs[0], qs[1], S, K, default_psg), .meta = meta };
 }
 
 // ── the kernel contract: the split kernel's reference and rule, on this kernel's launch ──
@@ -288,6 +346,8 @@ const DecAttn = struct {
         g.int("S", p.s);
         g.int("K", s.k);
         g.int("H", s.n);
+        g.int("PSG", default_psg);
+        g.int("CUT", 0);
         return g;
     }
 
@@ -477,6 +537,7 @@ const DecAttnUsers = struct {
         var m: dsv41.Dsv41Model = undefined;
         m.cfg = .{};
         m.cfg.sliding_window = WINDOW;
+        m.attn_psg = default_psg;
         const L = k.shape.rows;
         const K = k.shape.k;
         const n = states(L);
@@ -626,6 +687,7 @@ fn todayModel() !dsv41.Dsv41Model {
     m.cfg = .{};
     m.cfg.sliding_window = WINDOW;
     m.act = .bfloat16;
+    m.attn_psg = default_psg;
     m.attn_dec_kernel = try dsv41.buildKernel("dsv41_attn_decode", &dsv41.ATTN_DEC_INS, &.{"out"}, dsv41.ATTN_DEC_SOURCE, dsv41.UNROPE_HEADER);
     m.attn_split_kernel = try dsv41.buildKernel("dsv41_attn_split", &dsv41.ATTN_INS, &.{ "pacc", "pm", "pl" }, dsv41.ATTN_SPLIT_SOURCE, "");
     m.attn_merge_kernel = try dsv41.buildKernel("dsv41_attn_merge", &dsv41.ATTN_MERGE_INS, &.{"out"}, dsv41.ATTN_MERGE_SOURCE, dsv41.UNROPE_HEADER);
@@ -689,6 +751,41 @@ test "dsv41 dec attn: matches today's split and merge" {
     };
 }
 
+test "dsv41 attn psg: P V dealt over 8 and 16 simdgroups gives the 4-simdgroup partials bit for bit at 1 to 6 rows, and the low piece added first does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m = try todayModel();
+    defer freeTodayModel(&m);
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    // The control: a key block's low piece accumulated before its high piece in the first 32 dims of every simdgroup.
+    const planted = try dsv41.buildKernel("dsv41_dec_attn_planted", &INS, &OUTS, comptime dsv41.patched(SOURCE, "      pv_op.run(pa, pb, o0);\n      pv_op.run(pm_, pb, o0);", "      pv_op.run(pm_, pb, o0);\n      pv_op.run(pa, pb, o0);"), HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(planted);
+    var cases: usize = 0;
+    for ([_]usize{ 512, 100, 0 }) |k| for (1..decode.max_rows + 1) |R| for ([_]usize{ 300, 5000 }) |ctx| {
+        const rig = try Rig.init(&sc, R, ctx, k, 1, 1, ctx, 9 + R);
+        defer rig.deinit();
+        m.attn_psg = default_psg;
+        const want = (try partials(&sc, kern, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+        const off = (try partials(&sc, planted, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+        try testing.expect(!try fixture.sameWords(want.acc, off.acc));
+        for ([_]c_int{ 8, 16 }) |psg| {
+            m.attn_psg = psg;
+            const got = (try partials(&sc, kern, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            if (!try fixture.sameWords(want.acc, got.acc) or !try fixture.sameWords(want.m, got.m) or !try fixture.sameWords(want.l, got.l)) {
+                std.debug.print("\n[attn-psg] K={d} R={d} ctx={d} psg={d}: DIFFERS from 4 simdgroups\n", .{ k, R, ctx, psg });
+                return error.TestUnexpectedResult;
+            }
+            const off2 = (try partials(&sc, planted, &m, rig.q, rig.win(), rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            try testing.expect(!try fixture.sameWords(want.acc, off2.acc));
+        }
+        cases += 1;
+    };
+    std.debug.print("\n[attn-psg] {d} cases (picks 512 / 100 / 0, rows 1 to 6, two contexts): 8 and 16 simdgroups give the 4-simdgroup words; the planted order differs\n", .{cases});
+}
+
 /// f64 attention of each (row, head) over its window rows and picked rows, the sink in the denominator only: heads
 /// [R, H, 512].
 fn truthHeads(gpa: std.mem.Allocator, q: []const f32, ring: []const f32, comp: []const f32, picks: []const i32, sink: []const f32, rows: usize, k: usize, nc: usize, p0: usize) ![]f32 {
@@ -749,6 +846,42 @@ fn ringWith(sc: *Scope, buf: A, new_rows: A, p0: usize) !A {
         cur = try sc.res(mlx.mlx_slice_update(&up, cur, row, &[_]c_int{ slot, 0 }, 2, &[_]c_int{ slot + 1, HD }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &up);
     }
     return cur;
+}
+
+test "dsv41 attn fresh: the call's window rows read from the projection give the partials of the written ring bit for bit at 1 to 6 rows, and other rows do not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !device.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m = try todayModel();
+    defer freeTodayModel(&m);
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    const fresh = try buildFresh();
+    defer _ = mlx.mlx_fast_metal_kernel_free(fresh);
+    var cases: usize = 0;
+    // Positions before a full window, at one, and where the ring wraps under the call's rows (p0 near a multiple of 144).
+    for ([_]usize{ 512, 100, 0 }) |k| for (1..decode.max_rows + 1) |R| for ([_]usize{ 60, 300, 5000, 144 * 40 - 3 }) |ctx| {
+        const rig = try Rig.init(&sc, R, @max(ctx, 300), k, 1, 1, ctx, 20 + R);
+        defer rig.deinit();
+        const kv = try Rig.randn(&sc, &.{ @intCast(R), HD }, 900 + R);
+        const other = try Rig.randn(&sc, &.{ @intCast(R), HD }, 950 + R);
+        const before = rig.win();
+        const after: dsv41.Ring = .{ .buf = try ringWith(&sc, before.buf, kv, rig.p0), .cap = before.cap, .width = before.width };
+        for ([_]c_int{ default_psg, 16 }) |psg| {
+            m.attn_psg = psg;
+            const want = (try partials(&sc, kern, &m, rig.q, after, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            const got = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = kv }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            if (!try fixture.sameWords(want.acc, got.acc) or !try fixture.sameWords(want.m, got.m) or !try fixture.sameWords(want.l, got.l)) {
+                std.debug.print("\n[attn-fresh] K={d} R={d} p0={d} psg={d}: DIFFERS from the written ring\n", .{ k, R, ctx, psg });
+                return error.TestUnexpectedResult;
+            }
+            const off = (try partialsFresh(&sc, fresh, &m, rig.q, .{ .ring = before, .kv = other }, rig.comps[0], rig.picks[0], rig.p0, SCALE)) orelse return error.Declined;
+            try testing.expect(!try fixture.sameWords(want.acc, off.acc));
+        }
+        cases += 1;
+    };
+    std.debug.print("\n[attn-fresh] {d} cases (picks 512 / 100 / 0, rows 1 to 6, four positions, 4 and 16 simdgroups): the written ring's words; other rows differ\n", .{cases});
 }
 
 test "dsv41 dec attn: rows 1, 2, 4, 6 on the fixture equal today's split and merge, no further from truth" {
