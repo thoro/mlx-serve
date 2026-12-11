@@ -810,7 +810,7 @@ pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_i
 }
 
 /// `dsv41-pool-hold=<MB>` in bytes, read once a process (0: off).
-fn poolHoldBytes() usize {
+pub fn poolHoldBytes() usize {
     const S = struct {
         var bytes: ?usize = null;
     };

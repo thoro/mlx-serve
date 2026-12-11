@@ -12,6 +12,7 @@ const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
 const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const cleanupReturnsPool = @import("../finish.zig").cleanupReturnsPool;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -221,7 +222,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (cleanupReturnsPool(sch)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
