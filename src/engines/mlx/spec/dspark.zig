@@ -871,10 +871,20 @@ pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_i
     self.dspark_attempted += 1;
     self.dspark_accepted_tokens += round.accepted;
     try self.generated_ids.appendSlice(allocator, round.tokens);
+    self.pool_hold_bytes = poolHoldBytes();
     self.advanceStep(@intCast(round.tokens.len));
     self.next_token_id = round.next_token;
     // tokens ownership transfers to the caller (scheduler frees).
     return DrafterStepResult{ .tokens = round.tokens, .accepted_tokens = round.accepted };
+}
+
+/// `dsv41-pool-hold=<MB>` in bytes, read once a process (0: off).
+pub fn poolHoldBytes() usize {
+    const S = struct {
+        var bytes: ?usize = null;
+    };
+    if (S.bytes == null) S.bytes = env.int(.DSV41_POOL_HOLD, usize, 0) << 20;
+    return S.bytes.?;
 }
 
 /// This request's sampling for one more draw: a seeded request keys each draw apart (`seedKey`).

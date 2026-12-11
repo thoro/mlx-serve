@@ -1484,7 +1484,69 @@ const EarlyVerify = struct {
         for (ptrs) |st| try dsv41.finishVerify(m, gpa, st, rows);
         return .{ .logits = logits, .calls = calls, .committed = committed };
     }
+
+    /// Set `set`'s states verify `rows[s]` rows each (`verifies`), or step one row each, under `whole`: the logits (caller
+    /// frees), the collectives issued and those that took committed rows. Every row is kept.
+    fn batch(e: *EarlyVerify, set: usize, rows: *const [N]usize, round: usize, verifies: bool, whole: @FieldType(dsv41.Dsv41Model, "verify_whole")) !struct { logits: []f32, calls: usize, committed: usize } {
+        const m = e.fx.m;
+        const gpa = e.fx.gpa;
+        m.verify_whole = whole;
+        defer m.verify_whole = .off;
+        var blocks: [N][4]u32 = undefined;
+        var chunks: [N][]const u32 = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const gens: [N]u64 = @splat(0);
+        for (&blocks, &chunks, &ptrs, &e.sets[set], rows, 0..) |*b, *ch, *p, *st, r, s| {
+            for (b, 0..) |*t, j| t.* = @intCast((s * 131 + j * 977 + round * 7 + 1) % vocab);
+            ch.* = b[0..r];
+            p.* = st;
+        }
+        fixture.Loop.calls = 0;
+        fixture.Loop.committed = 0;
+        const l = try dsv41.extendBatched(m, gpa, &ptrs, &gens, &chunks, verifies);
+        defer _ = mlx.mlx_array_free(l);
+        const logits = try dsv41.hostF32(l);
+        errdefer gpa.free(logits);
+        dsv41.hostRead(m, .group_verify);
+        const calls = fixture.Loop.calls;
+        const committed = fixture.Loop.committed;
+        if (verifies) for (ptrs, rows) |st, r| try dsv41.finishVerify(m, gpa, st, r);
+        return .{ .logits = logits, .calls = calls, .committed = committed };
+    }
 };
+
+test "dsv41 verify whole: 16 states' group verify of 1 to 4 rows a state and their plain step, the stream and mix built whole, give every row's logits bit for bit over four calls, the same collectives, none on committed rows; the whole stream with two rows traded is caught" {
+    if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var e: EarlyVerify = undefined;
+    try e.init(gpa);
+    defer e.deinit();
+    const N = EarlyVerify.N;
+    for (0..4) |round| {
+        // Three ragged verifies, then a plain step; each call starts from the states the calls before left.
+        const verify = round < 3;
+        var rows: [N]usize = undefined;
+        for (&rows, 0..) |*r, s| r.* = if (verify) 1 + (s * 3 + round) % 4 else 1;
+        const off = try e.batch(0, &rows, round, verify, .off);
+        defer gpa.free(off.logits);
+        const on = try e.batch(1, &rows, round, verify, .on);
+        defer gpa.free(on.logits);
+        try testing.expect(off.calls > 0);
+        try testing.expectEqual(off.calls, on.calls);
+        try testing.expectEqual(@as(usize, 0), on.committed);
+        var peak: f32 = 0;
+        for (off.logits) |v| peak = @max(peak, @abs(v));
+        try testing.expect(peak > 0);
+        try testing.expect(std.mem.eql(u32, @ptrCast(off.logits), @ptrCast(on.logits)));
+    }
+    // Planted: the whole stream's first two rows traded, the states' rows as today: the first layer reads the whole.
+    const two: [N]usize = @splat(2);
+    const a = try e.batch(0, &two, 9, true, .off);
+    defer gpa.free(a.logits);
+    const b = try e.batch(1, &two, 9, true, .planted);
+    defer gpa.free(b.logits);
+    try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+}
 
 test "dsv41 host early: a group verify whose first layer hands its projections over early gives every row's logits bit for bit at 32, 48 and 64 rows, and no collective takes rows it committed" {
     if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
@@ -1515,6 +1577,41 @@ test "dsv41 host early: a group verify whose first layer hands its projections o
     const b = try e.verify(1, 2, 8, false);
     defer gpa.free(b.logits);
     try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+}
+
+test "dsv41 verify whole ubench: a pair rank's group verify of 16 states, from its call to its first commit and to its logits, today and with the stream and mix built whole (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    var e: EarlyVerify = undefined;
+    try e.init(gpa);
+    defer e.deinit();
+    const m = e.fx.m;
+    const N = EarlyVerify.N;
+    m.early.verify = true;
+    defer m.early.verify = false;
+    // 58 rows (10 states of 4, 6 of 3, a held-out wave's round) and 32.
+    for ([_]usize{ 10, 0 }) |fours| {
+        var rows: [N]usize = undefined;
+        for (&rows, 0..) |*r, s| r.* = if (s < fours) 4 else if (fours == 0) 2 else 3;
+        var first: [2][15]f64 = undefined;
+        var call: [2][15]f64 = undefined;
+        for (0..first[0].len + 3) |i| for (0..2) |arm| {
+            m.gaps = .{ .every = 1 << 30 };
+            defer m.gaps = .{};
+            const t0 = nowUs();
+            const r = try e.batch(arm, &rows, i, true, if (arm == 1) .on else .off);
+            gpa.free(r.logits);
+            if (i >= 3) {
+                first[arm][i - 3] = @floatFromInt(m.gaps.first_us - t0);
+                call[arm][i - 3] = @floatFromInt(nowUs() - t0);
+            }
+        };
+        var R: usize = 0;
+        for (rows) |r| R += r;
+        std.debug.print("\n[verify-whole] R={d}: first commit today {d:.0} us, whole {d:.0} us\n", .{ R, median(&first[0]), median(&first[1]) });
+        std.debug.print("\n[verify-whole] R={d}: call to logits today {d:.3} ms, whole {d:.3} ms (two layers)\n", .{ R, median(&call[0]) / 1e3, median(&call[1]) / 1e3 });
+    }
 }
 
 test "dsv41 read cpu: a group verify's and a lone verify's greedy ids read through the CPU stream are the ids read from the GPU" {
@@ -1782,6 +1879,91 @@ test "dsv41 lone draft block ubench: a pair rank's lone draft at blocks of 5, 4,
     std.debug.print("\n[lone-block] markov_shard={} ms by block 5/4/3/2, pass by pass:", .{m.markov_shard});
     for (med) |row| std.debug.print(" {d:.3}/{d:.3}/{d:.3}/{d:.3}", .{ row[0], row[1], row[2], row[3] });
     std.debug.print("\n", .{});
+}
+
+test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switches, served, and behind GPU work that outlasts its build: the GPU time the host's pace leaves idle (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, dsv41.xa_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer dsv41.clusterHooks().tp_draft = null;
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    if (m.ds_group_block == 0) m.ds_group_block = 3;
+    std.debug.print("\n[draft-pace] config: group block {d}, host early {s}, stage gemm {s}, softmax {s}, draft free {}\n", .{ m.ds_group_block, @tagName(m.early.draft), @tagName(m.stage_gemm), @tagName(m.stage_softmax), m.round_cuts.free });
+    const reps = 15;
+    const busy_n = 12;
+    // Arm 3: served right after MLX's pool is returned, as the engine does every 256 tokens a slot. Arm 4: served right
+    // after the products ran to their end, the GPU's clock up and its queue empty (a busy round's next pass).
+    var t: [5][reps]f64 = undefined;
+    var clear_us: [reps]f64 = undefined;
+    var pool_mb: [reps]f64 = undefined;
+    var first: [reps]f64 = undefined;
+    var host: [reps]f64 = undefined;
+    for (0..reps + 4) |i| for (0..5) |arm| {
+        var out: [N]dsv41.DsparkDraft = undefined;
+        var busy: A = .{ .ctx = null };
+        defer if (busy.ctx != null) {
+            _ = mlx.mlx_array_free(busy);
+        };
+        if (arm == 3) {
+            var pool: usize = 0;
+            _ = mlx.mlx_get_cache_memory(&pool);
+            const c0 = nowUs();
+            _ = mlx.mlx_clear_cache();
+            if (i >= 4) {
+                clear_us[i - 4] = @floatFromInt(nowUs() - c0);
+                pool_mb[i - 4] = @as(f64, @floatFromInt(pool)) / (1 << 20);
+            }
+        }
+        if (arm == 4) {
+            const warm = try dsv41.busyChainForTest(fx, m.s, busy_n);
+            defer _ = mlx.mlx_array_free(warm);
+            try dsv41.evalAll(&.{warm});
+        }
+        const t0 = nowUs();
+        if (arm == 1 or arm == 2) busy = try dsv41.busyChainForTest(fx, m.s, busy_n);
+        if (arm == 1) {
+            try dsv41.evalAll(&.{busy});
+        } else {
+            // The host-gaps timer stamps the draft's first and last commits.
+            m.gaps = .{ .every = 1 << 30 };
+            defer m.gaps = .{};
+            const tb = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+            if (arm == 0 and i >= 4) {
+                first[i - 4] = @floatFromInt(m.gaps.first_us - tb);
+                host[i - 4] = @floatFromInt(m.gaps.last_us - tb);
+            }
+            freeDrafts(gpa, &out);
+        }
+        if (i >= 4) t[arm][i - 4] = @floatFromInt(nowUs() - t0);
+    };
+    const served = median(&t[0]);
+    const busy = median(&t[1]);
+    const behind = median(&t[2]);
+    std.debug.print("\n[draft-pace] states={d} rows={d}: served {d:.3} ms, first commit {d:.3}, last {d:.3}\n", .{ N, N * m.ds_group_block, served / 1e3, median(&first) / 1e3, median(&host) / 1e3 });
+    std.debug.print("\n[draft-pace] behind {d} products {d:.3} ms, alone {d:.3}: GPU and read {d:.3} ms, idle {d:.3} ms\n", .{ busy_n, behind / 1e3, busy / 1e3, (behind - busy) / 1e3, (served - (behind - busy)) / 1e3 });
+    std.debug.print("\n[draft-pace] warm (right after {d} products ran): served {d:.3} ms, {d:.3} over the GPU and read\n", .{ busy_n, median(&t[4]) / 1e3, (median(&t[4]) - (behind - busy)) / 1e3 });
+    std.debug.print("\n[draft-pace] pool {d:.0} MB returned in {d:.0} us, then served {d:.3} ms ({d:.3} over served)\n", .{ median(&pool_mb), median(&clear_us), median(&t[3]) / 1e3, (median(&t[3]) - served) / 1e3 });
 }
 
 /// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.

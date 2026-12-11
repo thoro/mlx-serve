@@ -1,0 +1,53 @@
+mlx_buffer_cache_reuse (mlx-serve, off until MLX_BUFFER_CACHE_REUSE_PCT is set): a request may take a cached buffer up
+to N% larger than its size (still under twice it), where stock MLX takes one only within two pages of the size. A
+DeepSeek-V4.1 verify's transients scale with its rows, which move every round (16 to 96), so the stock pool keeps a
+copy of every transient for every row count it has seen (8.7 GB on a pair's rank 0 after ~71 rounds) and churns at
+its cap, each new buffer and each release committing a residency set. With N = 25-50 a few size bands serve every
+row count. Allocation only: no kernel reads past its own bytes, so the same words. Unset or 0: stock.
+
+diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache.h
+--- a/mlx/backend/common/buffer_cache.h
++++ b/mlx/backend/common/buffer_cache.h
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ #include <functional>
+ #include <map>
+ 
+@@ -18,7 +19,14 @@
+       std::function<void(T*)> free)
+       : page_size_(page_size),
+         get_size_(std::move(get_size)),
+-        free_(std::move(free)) {}
++        free_(std::move(free)) {
++    // mlx-serve: MLX_BUFFER_CACHE_REUSE_PCT=N (read once) lets a request take a
++    // cached buffer up to N% larger than its size (still under twice it);
++    // unset or 0 keeps two pages.
++    if (const char* v = std::getenv("MLX_BUFFER_CACHE_REUSE_PCT")) {
++      reuse_pct_ = std::strtoul(v, nullptr, 10);
++    }
++  }
+ 
+   ~BufferCache() {
+     clear();
+@@ -30,8 +38,9 @@
+   T* reuse_from_cache(size_t size) {
+     // Find the closest buffer in pool.
+     auto it = buffer_pool_.lower_bound(size);
++    const size_t slack = std::max(2 * page_size_, size / 100 * reuse_pct_);
+     if (it == buffer_pool_.end() ||
+-        it->first >= std::min(2 * size, size + 2 * page_size_)) {
++        it->first >= std::min(2 * size, size + slack)) {
+       return nullptr;
+     }
+ 
+@@ -151,6 +160,7 @@
+   size_t pool_size_{0};
+ 
+   const size_t page_size_;
++  size_t reuse_pct_{0};
+   std::function<size_t(T*)> get_size_;
+   std::function<void(T*)> free_;
+ };

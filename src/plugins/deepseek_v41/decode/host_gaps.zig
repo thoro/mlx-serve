@@ -2,7 +2,8 @@
 //! own commits and read-backs. A pass is the commits between two read-backs, named by the read-back that ends it:
 //! `gap` runs from the read-back before it to its first commit (nothing is queued on the GPU, but see `Kind.plain`),
 //! `build` from its first commit to its last, `wait` from its last commit to its read-back (how far ahead of the GPU
-//! the host was). One info line a kind every N passes. No kernel, input or commit point changes.
+//! the host was). `entry` splits the gap where the plugin starts the pass, `mark` where its prologue ends (a batched
+//! call: its layers start), and `step` 0 / 1 at two points of that prologue. One info line a kind every N passes. No kernel, input or commit point changes.
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
@@ -28,6 +29,8 @@ const Acc = struct {
     n: u32 = 0,
     gaps: [256]u32 = undefined,
     entry_us: u64 = 0,
+    mark_us: u64 = 0,
+    step_us: [2]u64 = @splat(0),
     build_us: u64 = 0,
     wait_us: u64 = 0,
     commits: u64 = 0,
@@ -40,6 +43,8 @@ pub const Gaps = struct {
     /// The last read-back, the pass's entry (the plugin's first call after it), its first and last commit.
     read_us: i64 = 0,
     entry_at: i64 = 0,
+    mark_at: i64 = 0,
+    step_at: [2]i64 = @splat(0),
     first_us: i64 = 0,
     last_us: i64 = 0,
     commits: u32 = 0,
@@ -51,6 +56,18 @@ pub const Gaps = struct {
     pub fn entry(g: *Gaps, now_us: i64) void {
         if (g.every == 0 or g.commits != 0 or g.entry_at != 0) return;
         g.entry_at = now_us;
+    }
+
+    /// The pass's prologue ended (before its first commit).
+    pub fn mark(g: *Gaps, now_us: i64) void {
+        if (g.every == 0 or g.commits != 0 or g.entry_at == 0 or g.mark_at != 0) return;
+        g.mark_at = now_us;
+    }
+
+    /// Step `i` of the pass's prologue ended (before its first commit).
+    pub fn step(g: *Gaps, i: u1, now_us: i64) void {
+        if (g.every == 0 or g.commits != 0 or g.entry_at == 0 or g.step_at[i] != 0) return;
+        g.step_at[i] = now_us;
     }
 
     /// Work was handed to the GPU.
@@ -68,6 +85,8 @@ pub const Gaps = struct {
             g.read_us = now_us;
             g.commits = 0;
             g.entry_at = 0;
+            g.mark_at = 0;
+            g.step_at = @splat(0);
         }
         if (g.commits == 0) return null;
         const gap = g.first_us - g.read_us;
@@ -79,6 +98,10 @@ pub const Gaps = struct {
         a.gaps[a.n % a.gaps.len] = @intCast(gap);
         a.n += 1;
         a.entry_us += @intCast(std.math.clamp((if (g.entry_at != 0) g.entry_at else g.first_us) - g.read_us, 0, gap));
+        if (g.mark_at != 0) a.mark_us += @intCast(std.math.clamp(g.mark_at - g.entry_at, 0, gap));
+        for (&a.step_us, g.step_at) |*o, at| if (at != 0) {
+            o.* += @intCast(std.math.clamp(at - g.entry_at, 0, gap));
+        };
         a.build_us += @intCast(g.last_us - g.first_us);
         a.wait_us += @intCast(@max(now_us - g.last_us, 0));
         a.commits += g.commits;
@@ -97,10 +120,11 @@ pub const Gaps = struct {
             var sum: u64 = 0;
             for (held) |v| sum += v;
             const n: f64 = @floatFromInt(a.n);
-            w.print("[dsv41-host-gaps] rank={d} kind={s} n={d} gap_us mean={d:.0} p50={d} p90={d} max={d} entry_us={d:.0} build_us={d:.0} wait_us={d:.0} commits={d:.1}\n", .{
+            w.print("[dsv41-host-gaps] rank={d} kind={s} n={d} gap_us mean={d:.0} p50={d} p90={d} max={d} entry_us={d:.0} mark_us={d:.0} steps_us={d:.0}/{d:.0} build_us={d:.0} wait_us={d:.0} commits={d:.1}\n", .{
                 g.rank,                                   @tagName(kind),                         a.n,
                 @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(held.len)), held[held.len / 2],                     held[(held.len * 9) / 10],
-                held[held.len - 1],                       @as(f64, @floatFromInt(a.entry_us)) / n, @as(f64, @floatFromInt(a.build_us)) / n,
+                held[held.len - 1],                       @as(f64, @floatFromInt(a.entry_us)) / n, @as(f64, @floatFromInt(a.mark_us)) / n,
+                @as(f64, @floatFromInt(a.step_us[0])) / n, @as(f64, @floatFromInt(a.step_us[1])) / n, @as(f64, @floatFromInt(a.build_us)) / n,
                 @as(f64, @floatFromInt(a.wait_us)) / n,   @as(f64, @floatFromInt(a.commits)) / n,
             }) catch break;
             a.* = .{};
@@ -119,17 +143,22 @@ test "dsv41 host gaps: a pass's gap, build and wait come from its read-backs and
     // The first pass has no read-back before it: skipped.
     g.commit(1000);
     try std.testing.expect(g.read(.verify, 2000, &buf) == null);
-    // draft: read-back at 2000, entry 2100, commits at 2400 and 2500, read-back 5000.
+    // draft: read-back at 2000, entry 2100, its prologue ends at 2350, commits at 2400 and 2500, read-back 5000.
     g.entry(2100);
     g.entry(2200);
+    g.step(0, 2150);
+    g.step(1, 2300);
+    g.step(1, 2320);
+    g.mark(2350);
+    g.mark(2380);
     g.commit(2400);
     g.commit(2500);
     try std.testing.expect(g.read(.draft, 5000, &buf) == null);
     g.commit(5600);
     const line = g.read(.verify, 9000, &buf).?;
     try std.testing.expectEqualStrings(
-        "[dsv41-host-gaps] rank=0 kind=draft n=1 gap_us mean=400 p50=400 p90=400 max=400 entry_us=100 build_us=100 wait_us=2500 commits=2.0\n" ++
-            "[dsv41-host-gaps] rank=0 kind=verify n=1 gap_us mean=600 p50=600 p90=600 max=600 entry_us=600 build_us=0 wait_us=3400 commits=1.0\n" ++
+        "[dsv41-host-gaps] rank=0 kind=draft n=1 gap_us mean=400 p50=400 p90=400 max=400 entry_us=100 mark_us=250 steps_us=50/200 build_us=100 wait_us=2500 commits=2.0\n" ++
+            "[dsv41-host-gaps] rank=0 kind=verify n=1 gap_us mean=600 p50=600 p90=600 max=600 entry_us=600 mark_us=0 steps_us=0/0 build_us=0 wait_us=3400 commits=1.0\n" ++
             "[dsv41-host-gaps] rank=0 skipped=1 (a pass after a pause or a prompt)\n",
         line,
     );
