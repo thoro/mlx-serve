@@ -57,6 +57,10 @@ const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
 const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillEnd;
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
+const poolReturnDue = @import("prefill_chunk.zig").poolReturnDue;
+
+/// `[pool-hold] engaged` is logged once a process.
+var pool_hold_logged = false;
 
 pub const Generator = struct {
     pub const specTreeFor = @import("../spec/tree.zig").specTreeFor;
@@ -78,6 +82,8 @@ pub const Generator = struct {
     /// which is the ONE place `step` may move; a DSpark group round restarts it
     /// when another slot's clear returned the pool (`shareAllocatorClear`).
     last_cache_clear_step: u32 = 0,
+    /// `dsv41-pool-hold`: the cadence returns MLX's pool only past this many bytes held (`poolReturnDue`; 0: always).
+    pool_hold_bytes: usize = 0,
     max_tokens: u32,
     sampling: SamplingParams,
     /// Answer-phase temperature saved at init so `sampling.temperature` can switch at think boundaries.
@@ -582,7 +588,12 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            _ = mlx.mlx_clear_cache();
+            var held: usize = 0;
+            if (self.pool_hold_bytes != 0) _ = mlx.mlx_get_cache_memory(&held);
+            if (poolReturnDue(held, self.pool_hold_bytes)) _ = mlx.mlx_clear_cache() else if (!pool_hold_logged) {
+                pool_hold_logged = true;
+                log.info("[pool-hold] engaged: a request kept MLX's pool ({d} MB, hold {d} MB) at its {d}-token cadence\n", .{ held >> 20, self.pool_hold_bytes >> 20, CACHE_CLEAR_INTERVAL });
+            }
             self.last_cache_clear_step = self.step;
         }
     }

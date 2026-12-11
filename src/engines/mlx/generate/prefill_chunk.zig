@@ -460,6 +460,11 @@ pub fn shouldClearAllocatorCache(step: u32, last_clear: u32, interval: u32) bool
     return step -| last_clear >= interval;
 }
 
+/// PURE: does a due cadence return MLX's pool (`held` bytes in it) under a hold of `hold` bytes (0: always)?
+pub fn poolReturnDue(held: usize, hold: usize) bool {
+    return hold == 0 or held > hold;
+}
+
 /// After slot `k` of a batched round advanced its clock (`advanceStep`): MLX's pool is the process's, so a clear by it
 /// (its `last_cache_clear_step == step`) returned every slot's transients, and every slot's clock restarts. A group
 /// then clears once per `CACHE_CLEAR_INTERVAL` tokens of its fastest slot, at most once a round, not once per slot.
@@ -1192,6 +1197,14 @@ test "clear cadence: a group's slots share one clock, so it clears at most once 
     const two = [_]*Slot{ &a, &b };
     shareAllocatorClear(&two, 0);
     try testing.expect(a.last_cache_clear_step == 5 and b.last_cache_clear_step == 15);
+}
+
+test "a held pool is returned at its cadence only past the hold" {
+    try testing.expect(poolReturnDue(0, 0));
+    try testing.expect(poolReturnDue(1 << 30, 0));
+    try testing.expect(!poolReturnDue(512 << 20, 1 << 30));
+    try testing.expect(!poolReturnDue(1 << 30, 1 << 30));
+    try testing.expect(poolReturnDue((1 << 30) + 1, 1 << 30));
 }
 
 test "the allocator pool is returned at the prefill/decode handover, long-context gate only" {
