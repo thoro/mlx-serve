@@ -200,7 +200,7 @@ struct Geo {
   STEEL_CONST int kBK = BK;
   STEEL_CONST int kWM = BM / kSM;
   STEEL_CONST int kThreads = kWM * kWN * 32;
-  STEEL_CONST int kLT = (kThreads & (kThreads - 1)) == 0
+  STEEL_CONST int kLT = (BK == 96 || BK == 192) ? 192 : (kThreads & (kThreads - 1)) == 0
       ? kThreads
       : (kThreads > 256 ? 256 : (kThreads > 128 ? 128 : 64));
   STEEL_CONST int kVPT = kBN * BK / kLT;
@@ -657,6 +657,29 @@ METAL_FUNC void gather_seg(
   const threadgroup WT* ws = Ws + tn * BKP;
 
   dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
+#if MSV_NAX_BUFFERS >= 2
+    if (loads && K_it > 0) {
+      if (row_live) {
+        loader.fetch(0);
+        loader.store(Ws);
+      } else {
+        loader.zero(Ws);
+      }
+    }
+    for (int k = 0; k < K_it; k++) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int offset = (k & 1) * kBN * BKP;
+      if (loads && k + 1 < K_it) {
+        threadgroup WT* next = Ws + (kBN * BKP - offset);
+        if (row_live) {
+          loader.fetch(MSV_NAX_BUFFERS == 3 ? k : k + 1);
+          loader.store(next);
+        } else {
+          loader.zero(next);
+        }
+      }
+      const threadgroup WT* current = ws + offset;
+#else
 #if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
     if (loads && row_live && K_it > 0) loader.fetch(0);
 #endif
@@ -679,6 +702,8 @@ METAL_FUNC void gather_seg(
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      const threadgroup WT* current = ws;
+#endif
 
 #if MSV_NAX_SQUARE == 3
       if constexpr (kAlignedM.value && G::kBK == 128) {
@@ -692,7 +717,7 @@ METAL_FUNC void gather_seg(
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           sub_step<T, WT, BKP, kAlignedM.value>(
-              Dtile, xn + kk1, ws + kk1, K, sgp_sm);
+              Dtile, xn + kk1, current + kk1, K, sgp_sm);
         }
       }
       xn += G::kBK;

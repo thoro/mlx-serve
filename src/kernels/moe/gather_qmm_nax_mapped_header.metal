@@ -223,6 +223,29 @@ METAL_FUNC void gather_mapped_seg(
   // WHOLE: a mapped row past the tile reads the tile's last row (map_rows) and is never stored, so both fragments run
   // whole once each holds a row.
   dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
+#if MSV_NAX_BUFFERS >= 2
+    if (loads && K_it > 0) {
+      if (row_live) {
+        loader.fetch(0);
+        loader.store(Ws);
+      } else {
+        loader.zero(Ws);
+      }
+    }
+    for (int k = 0; k < K_it; k++) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int offset = (k & 1) * kBN * BKP;
+      if (loads && k + 1 < K_it) {
+        threadgroup WT* next = Ws + (kBN * BKP - offset);
+        if (row_live) {
+          loader.fetch(MSV_NAX_BUFFERS == 3 ? k : k + 1);
+          loader.store(next);
+        } else {
+          loader.zero(next);
+        }
+      }
+      const threadgroup WT* current = ws + offset;
+#else
 #if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
     if (loads && row_live && K_it > 0) loader.fetch(0);
 #endif
@@ -245,16 +268,18 @@ METAL_FUNC void gather_mapped_seg(
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      const threadgroup WT* current = ws;
+#endif
 
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           if constexpr (MAP) {
             sub_step_map<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
+                Dtile, xn + kk1, a_off, current + kk1, sgp_sm);
           } else {
             sub_step<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
+                Dtile, xn + kk1, current + kk1, K, sgp_sm);
           }
         }
       }

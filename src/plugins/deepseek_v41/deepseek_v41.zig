@@ -15923,9 +15923,15 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
+        if (calls == .two_wrong) {
+            try testing.expect(!try fixture.sameWords(act, act2));
+            try testing.expect(!try fixture.sameWords(dn, dn2));
+            return;
+        }
         if (calls != .swapped and calls != .memfed_swapped and calls != .ahead_wrong and calls != .square_wrong) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
+            if (calls == .two64 or calls == .two96 or calls == .one192) return;
         }
     }
     var moved: [2]usize = .{ 0, 0 };
@@ -23683,6 +23689,14 @@ test "dsv41 late flat: fetching the next expert tile early preserves the paired 
 }
 
 test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV41_DEC_UBENCH)" {
+    try lateLaps(false);
+}
+
+test "dsv41 expert depth: resident HC fusion and transposed output scatter pieces (DSV41_DEC_UBENCH)" {
+    try lateLaps(true);
+}
+
+fn lateLaps(comptime fused: bool) !void {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -23692,6 +23706,7 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
     const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .half_wide = true, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .hc_t = .g, .dense_t = dense_tiles.pair });
     defer fx.deinit();
     const m = fx.m;
+    if (fused) try testing.expect(m.resident_hc_fuse and hcf_k != null);
     const ly = fx.layer(2);
     m.router16 = true;
     wpiece.group_y = .on;
@@ -23733,6 +23748,23 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
     try evalAll(&heads);
     try evalAll(&rows);
     try evalAll(&.{ x, pre, h, y, idx, wts, ww, wob });
+    if (fused) {
+        var a: []f32 = &.{};
+        defer gpa.free(a);
+        var b: []f32 = &.{};
+        defer gpa.free(b);
+        _ = try outPieceArm(gpa, m, ly, &heads, seq_split.Pieces.init(L, SPAN, L / 2, 2), .launch, &a);
+        _ = try outPieceArm(gpa, m, ly, &heads, seq_split.Pieces.init(L, SPAN, L / 2, 4), .launch, &b);
+        const band_size = 2 * SPAN * 5120;
+        var moved = false;
+        for (0..L / (2 * SPAN)) |j| {
+            const new = (j & ~@as(usize, 3)) + (j % 2) * 2 + (j % 4) / 2;
+            const old = std.mem.sliceAsBytes(a[j * band_size ..][0..band_size]);
+            try testing.expectEqualSlices(u8, old, std.mem.sliceAsBytes(b[new * band_size ..][0..band_size]));
+            if (j != new and !std.mem.eql(u8, old, std.mem.sliceAsBytes(b[j * band_size ..][0..band_size]))) moved = true;
+        }
+        try testing.expect(moved);
+    }
     const reps = 9;
     const Stage = enum { mix, qkv, wqb_tail, ffn, expand, router, woa, wob, pieces2, pieces4, memfed, ahead, before_barrier };
     var samples = std.EnumArray(Stage, [reps]f64).initFill(@splat(0));
@@ -23765,7 +23797,10 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
         try evalAll(&.{ pj.q, pj.qt });
         samples.getPtr(.wqb_tail)[k] = rec(t);
         t = monoUs();
-        const pf = try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+        const pf = if (fused)
+            try hcExpandNormFused(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm, null)
+        else
+            try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
         try evalAll(&.{ pf.h, pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb });
         samples.getPtr(.ffn)[k] = rec(t);
         t = monoUs();
@@ -23782,6 +23817,7 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
             const pc = seq_split.Pieces.init(L, SPAN, L / 2, run);
             samples.getPtr(if (run == 2) .pieces2 else .pieces4)[k] = try outPieceArm(gpa, m, ly, &heads, pc, .launch, null);
         }
+        if (fused) continue;
         var outputs: [arms.len]A = undefined;
         for (0..arms.len) |j| {
             const a = (rep + j) % arms.len;
@@ -23795,9 +23831,10 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
         if (rep == 0) for (outputs[1..]) |o| try expectBf16Words(outputs[0], o);
     }
     for (std.enums.values(Stage)) |stage| {
+        if (fused and @intFromEnum(stage) >= @intFromEnum(Stage.memfed)) break;
         const a = samples.getPtr(stage);
         std.mem.sort(f64, a, {}, std.sort.asc(f64));
-        std.debug.print("[late-flat] pos={d} rows={d} {s} ms min={d:.3} median={d:.3} max={d:.3} n={d}\n", .{ p0, L, @tagName(stage), a[0], a[reps / 2], a[reps - 1], reps });
+        std.debug.print("\n[{s}] pos={d} rows={d} {s} ms min={d:.3} median={d:.3} max={d:.3} n={d}\n", .{ if (fused) "late-fused" else "late-flat", p0, L, @tagName(stage), a[0], a[reps / 2], a[reps - 1], reps });
     }
 }
 
@@ -23809,6 +23846,19 @@ test "dsv41 expert square: one matrix call per 32 rows keeps the segmented gathe
 }
 
 test "dsv41 expert square: time routed projections separately at half width (DSV41_DEC_UBENCH)" {
+    try routedLaps("expert-square", .{ .memfed, .square, .square_depth, .ahead, .before_barrier });
+}
+
+test "dsv41 expert depth: wide weight buffers keep both segmented gathers exact" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_]gather_nax.Calls{ .two64, .two96, .one192, .two_wrong }) |arm| try promptExpertsPlanWords(arm);
+}
+
+test "dsv41 expert depth: barriers per 128 rows (DSV41_DEC_UBENCH)" {
+    try routedLaps("expert-depth", .{ .memfed, .two64, .two96, .one192 });
+}
+
+fn routedLaps(comptime tag: []const u8, comptime options: anytype) !void {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -23828,7 +23878,7 @@ test "dsv41 expert square: time routed projections separately at half width (DSV
     const h = try fx.normal(&.{ L, 5120 }, .bfloat16, 0, 1);
     defer _ = mlx.mlx_array_free(h);
     const reps = 9;
-    const arms = [_]gather_nax.Calls{ .memfed, .square, .square_depth, .ahead, .before_barrier };
+    const arms: [options.len]gather_nax.Calls = options;
     for ([_]UbLoad{ .uniform, .lognormal, .zipf }) |load| {
         var top = Scope.init(gpa, m.s);
         defer top.deinit();
@@ -23866,7 +23916,7 @@ test "dsv41 expert square: time routed projections separately at half width (DSV
         };
         for (&times, arms) |*t, arm| {
             for (t) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
-            std.debug.print("[expert-square] {s} {s} gate_ms={d:.3} ({d:.3}..{d:.3}) down_ms={d:.3} ({d:.3}..{d:.3})\n", .{ @tagName(load), @tagName(arm), t[0][reps / 2], t[0][0], t[0][reps - 1], t[1][reps / 2], t[1][0], t[1][reps - 1] });
+            std.debug.print("\n[" ++ tag ++ "] {s} {s} gate_ms={d:.3} ({d:.3}..{d:.3}) down_ms={d:.3} ({d:.3}..{d:.3})\n", .{ @tagName(load), @tagName(arm), t[0][reps / 2], t[0][0], t[0][reps - 1], t[1][reps / 2], t[1][0], t[1][reps - 1] });
         }
     }
 }
