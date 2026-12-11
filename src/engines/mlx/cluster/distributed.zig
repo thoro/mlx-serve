@@ -959,6 +959,7 @@ pub const Peer = struct {
     broken: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
+    sent_inline_mask: bool = false,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
     peer_pos: usize = 0,
     /// Rows mode: each Mac's time for one calibration pass, and the link's measured rate.
@@ -1044,11 +1045,16 @@ pub const Peer = struct {
         const t0 = if (every != 0) io_util.nowUsMonotonic(cluster().group.?.io) else 0;
         // `dsv41-tp-inline`: the message and its small parts in one write on each worker's bell.
         var body: [Bell.inline_max]u8 = undefined;
-        const inlined: ?usize = if (@TypeOf(sender) == LinkSend and env.on(.DSV41_TP_INLINE)) inlineParts(parts, &body) else null;
+        var header = m;
+        const inlined: ?usize = if (@TypeOf(sender) == LinkSend and env.on(.DSV41_TP_INLINE)) inlineMessage(&header, parts, &body) else null;
         for (1..self.link.size) |k| {
             if (inlined) |n| if (self.link.bells[k].open()) {
                 cluster().tp_live = null;
-                try self.link.bells[k].ringInline(m, body[0..n]);
+                try self.link.bells[k].ringInline(header, body[0..n]);
+                if (header[0] == OP_DSV41_TP_BATCH and header[7] == 1 and !self.sent_inline_mask) {
+                    self.sent_inline_mask = true;
+                    log.info("[dist] dsv41-tp-masks engaged: batch with {d} masks in {d} bytes on the bell\n", .{ parts.len - 1, n });
+                }
                 continue;
             };
             try sender.msg(m, @intCast(k));
@@ -1113,7 +1119,7 @@ fn queuedRecv(link: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src
 }
 
 /// A worker's next part of the message that rode the bell (`Bell.readInline`), null where none is left (it comes on
-/// the link). Rank 0 puts only int32 parts there (`inlineParts`).
+/// the link). The batch masks after the int32 parts go through `recvBatchMask`.
 fn inlineRecv(shape: []const c_int, dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     const c = cluster();
     if (c.inline_at == c.inline_len) return null;
@@ -1123,6 +1129,34 @@ fn inlineRecv(shape: []const c_int, dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     const a = mlx.mlx_array_new_data(c.inline_body[c.inline_at..].ptr, shape.ptr, @intCast(shape.len), .int32);
     c.inline_at += count * 4;
     return a;
+}
+
+const mask_runs = @import("mask_runs.zig");
+
+/// Batch word 7 marks true intervals after the ids, for the bell only. A link send keeps the original header and arrays.
+fn inlineMessage(header: *Msg, parts: []const mlx.mlx_array, out: []u8) ?usize {
+    if (header[0] != OP_DSV41_TP_BATCH or parts.len < 2 or !env.on(.DSV41_TP_MASKS)) return inlineParts(parts, out);
+    var n = inlineParts(parts[0..1], out) orelse return null;
+    for (parts[1..]) |a| {
+        if (mlx.mlx_array_dtype(a) != .bool_ or mlx.mlx_array_ndim(a) != 1) return null;
+        const strides = mlx.arrayStridesIfAvailable(a) orelse return null;
+        if (strides[0] != 1) return null;
+        const data = mlx.mlx_array_data_bool(a) orelse return null;
+        n += mask_runs.encode(data[0..mlx.mlx_array_size(a)], out[n..]) orelse return null;
+    }
+    header[7] = 1;
+    return n;
+}
+
+fn recvBatchMask(link: *const Link, msg: Msg, vocab: usize) !mlx.mlx_array {
+    const shape = [_]c_int{@intCast(vocab)};
+    if (msg[7] == 0) return queuedRecv(link, &shape, .bool_, 0);
+    if (msg[7] != 1) return error.DistBadMessage;
+    const c = cluster();
+    const buf = try std.heap.c_allocator.alloc(bool, vocab);
+    defer std.heap.c_allocator.free(buf);
+    c.inline_at += try mask_runs.decode(c.inline_body[c.inline_at..c.inline_len], buf);
+    return mlx.mlx_array_new_data(buf.ptr, &shape, 1, .bool_);
 }
 
 /// `parts`' bytes end to end in `out` (their count), or null where one is not an evaluated int32 array or they do not
@@ -2368,7 +2402,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     if (mask.ctx != null) _ = mlx.mlx_array_free(mask);
                 };
                 if (picks) |*p| for (p.slots, &p.masks) |bits, *mask| {
-                    if (bits != 0) mask.* = try queuedRecv(link, &.{@intCast(m.vocab)}, .bool_, 0);
+                    if (bits != 0) mask.* = try recvBatchMask(link, msg, m.vocab);
                 };
                 try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0, picks);
                 if (trace) {
@@ -5034,5 +5068,99 @@ test "dist tensor: a state's free or a snapshot op that fails to send breaks the
         cluster().peer_slot.?.link.bells[1] = .{ .fd = fd };
         if (k == 0) dsv41TpFree(3) else dsv41TpSnap(.free, 1, 0);
         try std.testing.expect(peer().?.broken);
+    }
+}
+
+test {
+    _ = @import("mask_runs.zig");
+}
+
+test "tensor inline masks: the batch and both plain-slot masks arrive over the bell in slot order" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var sv: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[0]);
+    defer _ = std.c.close(sv[1]);
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/V41", .split = null, .planned = true, .ready = true };
+    cluster().peer_slot.?.link.bells[1] = .{ .fd = sv[0] };
+    var worker: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+    worker.bells[0] = .{ .fd = sv[1] };
+    defer {
+        cluster().peer_slot = null;
+        cluster().inline_len = 0;
+        cluster().inline_at = 0;
+        cluster().tp_live = null;
+    }
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-tp-inline,dsv41-tp-masks");
+    defer diag.restore();
+    const vocab = 129280;
+    const src = try t.allocator.alloc(bool, vocab);
+    defer t.allocator.free(src);
+    @memset(src, false);
+    src[321] = true;
+    @memset(src[128948..], true);
+    const a = mlx.mlx_array_new_data(src.ptr, &[_]c_int{vocab}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(a);
+    src[321] = false;
+    src[322] = true;
+    const b = mlx.mlx_array_new_data(src.ptr, &[_]c_int{vocab}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(b);
+    const ids = mlx.mlx_array_new_data(&[_]i32{42}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(ids);
+    var stock = tpBatchHeader(1, 1, true, .{ .slots = .{ 1, 0 } });
+    var room: [Bell.inline_max]u8 = undefined;
+    {
+        const off = env.override(.MLX_SERVE_DIAG, "dsv41-tp-inline");
+        defer off.restore();
+        try t.expect(inlineMessage(&stock, &.{ ids, a }, &room) == null);
+    }
+    for (src, 0..) |*x, i| x.* = i % 2 == 0;
+    const dense = mlx.mlx_array_new_data(src.ptr, &[_]c_int{vocab}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(dense);
+    try t.expect(inlineMessage(&stock, &.{ ids, dense }, &room) == null);
+    var small: [12]u8 = undefined;
+    try t.expect(inlineMessage(&stock, &.{ ids, a }, &small) == null);
+    try t.expectEqual(0, stock[7]);
+    const gens: [16]u64 = @splat(1 << 37);
+    const pos: [16]usize = @splat(1024);
+    var chunks: [16][]const u32 = @splat(&.{ 1, 2, 3, 4 });
+    chunks[0] = &.{11};
+    chunks[1] = &.{12};
+    const reps = if (env.get(.DSV41_DEC_UBENCH) != null) @as(usize, 129) else 3;
+    for ([_][2]u16{ .{ 1, 0 }, .{ 1, 2 } }) |bits| {
+        var send_ns: [129]u64 = undefined;
+        var recv_ns: [129]u64 = undefined;
+        for (0..reps) |i| {
+            const picks = dsv41_mod.HeadPicks{ .slots = bits, .masks = if (i % 2 == 0) .{ a, b } else .{ b, a } };
+            const watch = io_util.Stopwatch.init(t.io);
+            try dsv41TpBatch(&gens, &pos, &chunks, true, picks);
+            send_ns[i] = watch.read();
+            const msg = try recvMsg(&worker, 0);
+            try t.expectEqual(1, msg[7]);
+            try t.expectEqual(bits, (try tpBatchPicks(msg)).?.slots);
+            const body = try queuedRecv(&worker, &.{@intCast(tpBatchLen(16, 58))}, .int32, 0);
+            defer _ = mlx.mlx_array_free(body);
+            var got: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (got) |m| {
+                if (m.ctx != null) _ = mlx.mlx_array_free(m);
+            };
+            for (bits, &got) |mask_bits, *m| {
+                if (mask_bits != 0) m.* = try recvBatchMask(&worker, msg, vocab);
+            }
+            recv_ns[i] = watch.read() - send_ns[i];
+            try t.expectEqual(cluster().inline_len, cluster().inline_at);
+            const packed_ids = mlx.mlx_array_data_int32(body).?[0..tpBatchLen(16, 58)];
+            for (chunks, 0..) |ch, k| try t.expectEqualSlices(u32, ch, tpBatchState(packed_ids, 16, k).ids);
+            for (bits, picks.masks, got) |mask_bits, source, m| {
+                if (mask_bits == 0) continue;
+                try t.expectEqualSlices(bool, mlx.mlx_array_data_bool(source).?[0..vocab], mlx.mlx_array_data_bool(m).?[0..vocab]);
+            }
+        }
+        if (reps > 3) {
+            std.mem.sort(u64, &send_ns, {}, std.sort.asc(u64));
+            std.mem.sort(u64, &recv_ns, {}, std.sort.asc(u64));
+            std.debug.print("\n[inline-masks] count={d} body_bytes={d} send_ns={d} recv_ns={d}\n", .{ 1 + @as(usize, @intFromBool(bits[1] != 0)), cluster().inline_len, send_ns[reps / 2], recv_ns[reps / 2] });
+        }
     }
 }
