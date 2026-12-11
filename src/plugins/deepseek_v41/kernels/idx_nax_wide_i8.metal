@@ -27,7 +27,12 @@ const int max_seen = (meta[0] + L) / meta[1];
 if (tile0 >= max_seen) {
   const int end = metal::min(nb, tile0 + it_n * KN);
   for (int s = l0; s <= s_max; ++s)
-    for (int n = tile0 + int(tid); n < end; n += 256) scores[size_t(s) * nb + n] = -INFINITY;
+    for (int n = tile0 + int(tid); n < end; n += 256) {
+      scores[size_t(s) * nb + n] = -INFINITY;
+#ifdef IDX_BLOCK_MAX
+      if ((n & 7) == 0) peaks[(size_t(s) * nb + n) / 8] = -INFINITY;
+#endif
+    }
   return;
 }
 
@@ -252,7 +257,12 @@ for (int it = 0; it < it_n; ++it) {
   if (n0 >= max_seen) {
     const int end = metal::min(nb, tile0 + it_n * KN);
     for (int s = l0; s <= s_max; ++s)
-      for (int n = n0 + int(tid); n < end; n += 256) scores[size_t(s) * nb + n] = -INFINITY;
+      for (int n = n0 + int(tid); n < end; n += 256) {
+        scores[size_t(s) * nb + n] = -INFINITY;
+#ifdef IDX_BLOCK_MAX
+        if ((n & 7) == 0) peaks[(size_t(s) * nb + n) / 8] = -INFINITY;
+#endif
+      }
     break;
   }
 #ifdef IDX_ROW_PAIRS
@@ -308,6 +318,9 @@ for (int it = 0; it < it_n; ++it) {
       if (n0 >= seen[rr]) {
         const int n = n0 + int(lane);
         if (n < nb) scores[size_t(l) * nb + n] = -INFINITY;
+#ifdef IDX_BLOCK_MAX
+        if (lane < 4) peaks[(size_t(l) * nb + n0) / 8 + lane] = -INFINITY;
+#endif
       } else {
         // The 32 dots of the lane: head fm + 8 * (bit 2 | bit 4 << 1) of element i, key (bit 3) * 16 + fn + (i & 3).
         float d[32];
@@ -378,7 +391,18 @@ for (int it = 0; it < it_n; ++it) {
         const float sv = keep + metal::simd_shuffle_xor(give, ushort(16));
 #endif
         const int n = n0 + key_lane;
-        if (n < nb) scores[size_t(l) * nb + n] = n < seen[rr] ? sv : -INFINITY;
+        const float y = n < seen[rr] ? sv : -INFINITY;
+        if (n < nb) scores[size_t(l) * nb + n] = y;
+#ifdef IDX_BLOCK_MAX
+        // Lane bits 0, 2 and 4 span the eight keys. Use dec_key's total order, including signed zeros.
+        const uint bits = as_type<uint>(y);
+        uint mx = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        mx = metal::max(mx, metal::simd_shuffle_xor(mx, ushort(1)));
+        mx = metal::max(mx, metal::simd_shuffle_xor(mx, ushort(4)));
+        mx = metal::max(mx, metal::simd_shuffle_xor(mx, ushort(16)));
+        if ((key_lane & 7) == 0)
+          peaks[(size_t(l) * nb + n) / 8] = as_type<float>((mx & 0x80000000u) ? (mx ^ 0x80000000u) : ~mx);
+#endif
       }
     }
   }

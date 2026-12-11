@@ -120,22 +120,37 @@ const Code = struct {
 /// kernels/idx_nax_wide_i8.metal: the wide scorer's inputs, then the codes and exponents of q and of the keys, and the
 /// scores of a launch before, which it does not read.
 const Score = struct {
-    pub const Params = struct { ih: usize = heads, pairs: bool = false };
+    pub const Params = struct { ih: usize = heads, pairs: bool = false, maxima: bool = false };
 
     pub fn geometry(p: Params, s: Shape) ?kit.metal.Geometry {
         var g = base.IdxNaxWide.geometry(.{ .ih = p.ih }, s) orelse return null;
         if (p.pairs) {
+            if (s.n % 32 != 0) return null;
+            if (p.maxima) g.out(&.{ ci(s.rows), ci(s.n / 8) }, .float32);
             const grid = idx8.pairGrid(s.rows, @intCast(g.grid[0]));
             g.grid = .{ ci(grid.gx), ci(grid.gy), 1 };
         }
         return g;
     }
 
-    pub fn count(_: Params, s: Shape) usize {
-        return s.rows * s.n;
+    pub fn count(p: Params, s: Shape) usize {
+        const n = s.rows * s.n;
+        return if (p.maxima) n + n / 8 else n;
     }
 
-    pub const compute = base.IdxNaxWide.compute;
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: kit.Sum) !void {
+        const n = k.shape.rows * k.shape.n;
+        try base.idxCompute(k, out[0..n], mag[0..n], sum);
+        for (out[n..], mag[n..], 0..) |*peak, *m, i| {
+            const b = i * 8;
+            peak.* = -std.math.inf(f64);
+            m.* = 0;
+            for (out[b..][0..8], mag[b..][0..8]) |x, y| {
+                peak.* = @max(peak.*, x);
+                m.* = @max(m.*, y);
+            }
+        }
+    }
 
     /// A row in five has a head the coder refuses and a key in 131 is refused, so both units run and a threadgroup
     /// meets both kinds of row. The stress rows and keys are whole numbers under 128 in every channel, which the
@@ -188,9 +203,26 @@ const Score = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         var wide = kit.metal.Rig.init(k.scratch());
         defer wide.deinit();
-        const previous = if (k.launch == &pair_l) &direct_l else if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
-        try wide.launch(previous, geometry(.{}, k.shape).?, k.args[0..previous.inputs.len]);
-        return k.arena.allocator().dupe(u8, wide.outputBytes());
+        const previous = if (k.launch == &max_l) &pair_l else if (k.launch == &pair_l) &direct_l else if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
+        try wide.launch(previous, geometry(.{ .pairs = previous == &pair_l }, k.shape).?, k.args[0..previous.inputs.len]);
+        const bytes = wide.outputBytes();
+        const a = k.arena.allocator();
+        if (!k.p.maxima) return a.dupe(u8, bytes);
+        const result = try a.alloc(u8, bytes.len + bytes.len / 8);
+        @memcpy(result[0..bytes.len], bytes);
+        const peaks = std.mem.bytesAsSlice(u32, result[bytes.len..]);
+        const scores = std.mem.bytesAsSlice(u32, bytes);
+        for (peaks, 0..) |*peak, i| {
+            var best: u32 = 0;
+            for (scores[i * 8 ..][0..8]) |u| {
+                const key = if (u >> 31 == 1) ~u else u | 0x80000000;
+                if (key >= best) {
+                    best = key;
+                    peak.* = u;
+                }
+            }
+        }
+        return result;
     }
 };
 
@@ -231,9 +263,27 @@ const pair_l = pairs: {
     break :pairs l;
 };
 
+const max_l = maxima: {
+    var l = pair_l;
+    l.name = "dsv41_index_nax_wide_i8_max";
+    l.header = dz.IDX_BLOCK_MAX_HEADER;
+    l.outputs = &.{ "scores", "peaks" };
+    break :maxima l;
+};
+
 const refused_rule: kit.spec.Nan = .{ .stated = "a vector holding a NaN or an infinity is refused (exponent -128, codes 0); its bf16 copy keeps the value" };
 
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, Score, &max_l, .{ .pairs = true, .maxima = true }, .{
+        .name = "dsv41 idx block max (scores and maximum per eight keys)",
+        .accum = .f32,
+        .depth = base.depthIdx,
+        .out = .f32,
+        .replaces = "dsv41 idx row pairs (wide indexer, two rows per simdgroup)",
+        .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 64, .step = 32, .min = 32 }, .{} },
+        .served = &.{ .{ .rows = 15, .n = 320, .k = ch }, .{ .rows = 16, .n = 256, .k = ch }, .{ .rows = 17, .n = 64, .k = ch }, .{ .rows = 128, .n = 224, .k = ch }, .{ .rows = 145, .n = 96, .k = ch } },
+        .nax = true,
+    });
     try kit.add(set, Score, &pair_l, .{ .pairs = true }, .{
         .name = "dsv41 idx row pairs (wide indexer, two rows per simdgroup)",
         .accum = .f32,
@@ -349,7 +399,7 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
     m.idx_direct_kernel = null;
-    m.idx_row_pairs = false;
+    m.idx_direct_mode = .direct;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_i8_kernel.?);
     m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_kernel.?);
@@ -417,8 +467,8 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
                 defer _ = mlx.mlx_fast_metal_kernel_free(kd);
                 m.idx_direct_kernel = kd;
                 defer m.idx_direct_kernel = null;
-                m.idx_row_pairs = pairs;
-                defer m.idx_row_pairs = false;
+                m.idx_direct_mode = if (pairs) .pairs else .direct;
+                defer m.idx_direct_mode = .direct;
                 if (pairs) {
                     try d.rig.launch(&pair_l, Score.geometry(.{ .pairs = true }, wshape).?, d.args[0..d.n_in]);
                     try std.testing.expectEqualSlices(u8, direct_bytes, d.rig.outputBytes());

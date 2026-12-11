@@ -137,6 +137,11 @@ pub fn worth(rows: u64, rows_coded: u64, tiles: u64, tiles_coded: u64) bool {
 
 // ── The scorer's row order, as kernels/idx_nax_wide_i8.metal makes it ──────────────────────────────────────
 
+/// Selecting one value per block of eight, ceil(seen / 8) keeps the newest partial block pinned.
+pub fn blockMeta(p0: usize, ratio: usize) struct { p0: usize, ratio: usize } {
+    return .{ .p0 = p0 + 7 * ratio, .ratio = 8 * ratio };
+}
+
 /// Eight simdgroups of two rows each. Neighboring groups read the same key tiles.
 pub fn pairGrid(rows: usize, key_threads: usize) struct { gx: usize, gy: usize } {
     return .{ .gx = (rows + 15) / 16 * 256, .gy = key_threads / 256 };
@@ -876,4 +881,14 @@ test "dsv41 idx row pairs: the grid covers every row once at either side of a ti
         };
         for (hits[0..rows]) |n| try testing.expectEqual(1, n);
     }
+}
+
+test "dsv41 idx block max: the block of the last visible key stays pinned at every partial block" {
+    for ([_]usize{ 1, 2, 4, 8, 128 }) |r| for ([_]usize{ 0, 7, 9, 950272 }) |p0| {
+        const meta = blockMeta(p0, r);
+        for (0..4096) |row| {
+            const seen = (p0 + row + 1) / r;
+            try testing.expectEqual((seen + 7) / 8, (meta.p0 + row + 1) / meta.ratio);
+        }
+    };
 }
