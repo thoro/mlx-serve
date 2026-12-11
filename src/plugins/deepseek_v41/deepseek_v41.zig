@@ -11472,7 +11472,16 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
     const all = bare or (kept and std.mem.eql(u8, kept_arm.?, "all"));
     const short = all or (kept and std.mem.eql(u8, kept_arm.?, "short"));
     const rb2 = env.on(.DSV41_WO_A_RB2);
-    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .bare = bare, .head_kept = head_kept and head, .wide_kept = all, .wide_rb = if (rb2) 2 else 0 }), .head = head };
+    const commit_rb2 = m.commit_exact and env.on(.DSV41_COMMIT_RB2);
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{
+        .kept = kept,
+        .short = short,
+        .bare = bare,
+        .head_kept = head_kept and head,
+        .wide_kept = all,
+        .wide_rb = if (rb2) 2 else 0,
+        .commit_rb = if (commit_rb2) 2 else 0,
+    }), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
         // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.
@@ -11483,6 +11492,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
+    if (commit_rb2) log.info("deepseek_v41: dsv41-commit-rb2 engaged for wide DSpark window projections\n", .{});
     log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (head_kept and head) " (dsv41-rows-kept=head: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel, the head on the kept kernel's pair deals)" else if (bare) " (dsv41-rows-kept=bare: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel)" else if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a of 2 rows or more on rows_twin_wide_rb, two rows a lane)" else "" });
 }
 
@@ -22630,9 +22640,15 @@ test "dsv41 commit exact words: main_proj and wkv over states that kept 1 to 5 r
         &.{ 2, 2, 3, 2, 2, 3, 2, 2, 4, 2, 2, 3, 2, 2, 2, 5 },
         &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4 },
         &.{ 1, 3, 5, 2, 4, 1, 4 },
+        &.{ 1, 3, 4, 4, 4, 4, 1, 4, 4, 3, 4, 4, 2, 4, 4, 4 },
+        &@as([16]usize, @splat(4)),
         &.{ 5, 4 },
     };
-    for ([_]rtwin.Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true } }) |tune| {
+    for ([_]rtwin.Tune{
+        .{},
+        .{ .kept = true, .short = true, .wide_kept = true },
+        .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2, .commit_rb = 2 },
+    }) |tune| {
         var rig = try CommitRig.init(gpa, tune);
         defer rig.deinit();
         const m = rig.fx.m;

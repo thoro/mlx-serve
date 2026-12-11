@@ -58,6 +58,8 @@ pub const Tune = struct {
     /// wo_a on rows_twin_wide_rb.metal at `wide_rb` output rows a lane and `wideRbDealFor` vectors (0: off; it takes
     /// precedence over `wide_kept`).
     wide_rb: u32 = 0,
+    /// Output rows a lane on the plain wide projections of kept DSpark rows (0 keeps the ordinary wide launch).
+    commit_rb: u32 = 0,
 
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
@@ -510,11 +512,7 @@ pub const Rows = struct {
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
         const m: usize = @intCast(xs[0]);
-        if (r.tune.wide_rb != 0) {
-            const d = wideRbDealFor(m);
-            return try launch(r.wide_rb_k, s, wideRbGeometry(r.tune.wide_rb, d.nv, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(d.nv) }, .{ "RB", ci(r.tune.wide_rb) }, .{ "JS", ci(d.js) } });
-        }
-        return try r.launchWide(s, x, w, scales, m, n, b);
+        return try r.launchWide(s, x, w, scales, m, n, b, r.tune.wide_rb);
     }
 
     /// x `[M, K]` bf16 times a plain mxfp8 weight (w uint32 `[N, K / 4]`, scales uint8 `[N, K / 32]`): y `[M, N]` bf16,
@@ -537,10 +535,14 @@ pub const Rows = struct {
         defer _ = mlx.mlx_array_free(s3);
         try mlx.check(mlx.mlx_reshape(&w3, w, &[_]c_int{ 1, ws[0], ws[1] }, 3, s));
         try mlx.check(mlx.mlx_reshape(&s3, scales, &[_]c_int{ 1, ss[0], ss[1] }, 3, s));
-        return try r.launchWide(s, x, w3, s3, @intCast(xs[0]), n, 1);
+        return try r.launchWide(s, x, w3, s3, @intCast(xs[0]), n, 1, r.tune.commit_rb);
     }
 
-    fn launchWide(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A, m: usize, n: usize, b: usize) !A {
+    fn launchWide(r: *const Rows, s: mlx.mlx_stream, x: A, w: A, scales: A, m: usize, n: usize, b: usize, rb: u32) !A {
+        if (rb != 0) {
+            const d = wideRbDealFor(m);
+            return try launch(r.wide_rb_k, s, wideRbGeometry(rb, d.nv, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(d.nv) }, .{ "RB", ci(rb) }, .{ "JS", ci(d.js) } });
+        }
         if (r.tune.wide_kept) return try launch(r.wide_kept_k[wideKeptIndex(r.tune.wide_sg).?], s, wideKeptGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{.{ "NV", ci(r.tune.wideNv(m)) }});
         return try launch(r.wide_k, s, wideGeometry(r.tune, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(r.tune.nv) }, .{ "RB", ci(r.tune.rb) } });
     }
