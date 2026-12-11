@@ -37,10 +37,14 @@ METAL_FUNC void sub_step_map(
 #ifdef MSV_NAX_MEMFED
     static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     load_a_map<T, kTM>(Atile, xk, a_off, 0);
+#ifdef MSV_NAX_SQUARE
+    mma_square<T, WT, BKP, 32, true>(Dtile, xk, 0, ws, Atile);
+#else
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       mma_half<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), Atile.frag_at(mm, 0), Atile.frag_at(mm, 1), ws);
     }
+#endif
 #else
 
     volatile int compiler_barrier;

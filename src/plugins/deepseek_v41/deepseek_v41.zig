@@ -15923,7 +15923,7 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
-        if (calls != .swapped and calls != .memfed_swapped and calls != .ahead_wrong) {
+        if (calls != .swapped and calls != .memfed_swapped and calls != .ahead_wrong and calls != .square_wrong) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
         }
@@ -15931,13 +15931,13 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
     var moved: [2]usize = .{ 0, 0 };
     for (ub_gu_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong) {
+        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong or arm == .square_wrong) {
             try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(act, got));
         } else try expectBf16Words(act, got);
     }
     for (ub_dn_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong) {
+        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong or arm == .square_wrong) {
             // Planted: the memory-fed call's destination halves swapped move the words of every seg plan, the only ones that take it.
             try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(dn, got));
         } else try expectBf16Words(dn, got);
@@ -23798,5 +23798,75 @@ test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV4
         const a = samples.getPtr(stage);
         std.mem.sort(f64, a, {}, std.sort.asc(f64));
         std.debug.print("[late-flat] pos={d} rows={d} {s} ms min={d:.3} median={d:.3} max={d:.3} n={d}\n", .{ p0, L, @tagName(stage), a[0], a[reps / 2], a[reps - 1], reps });
+    }
+}
+
+test "dsv41 expert square: one matrix call per 32 rows keeps the segmented gathers' words" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try promptExpertsPlanWords(.square);
+    try promptExpertsPlanWords(.square_wrong);
+    try promptExpertsPlanWords(.square_depth);
+}
+
+test "dsv41 expert square: time routed projections separately at half width (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const L = 16384;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .moe_csort = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const e = &fx.layer(2).experts;
+    defer {
+        gather_nax.calls = null;
+        gather_nax.dropKernels();
+    }
+    const ids = try gpa.alloc(u32, L * 6);
+    defer gpa.free(ids);
+    const weights = try gpa.alloc(f32, ids.len);
+    defer gpa.free(weights);
+    const h = try fx.normal(&.{ L, 5120 }, .bfloat16, 0, 1);
+    defer _ = mlx.mlx_array_free(h);
+    const reps = 9;
+    const arms = [_]gather_nax.Calls{ .memfed, .square, .square_depth, .ahead, .before_barrier };
+    for ([_]UbLoad{ .uniform, .lognormal, .zipf }) |load| {
+        var top = Scope.init(gpa, m.s);
+        defer top.deinit();
+        try ubRoutes(gpa, load, L, 6, 384, ids, weights);
+        const idx = try top.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ L, 6 }, 2, .uint32));
+        const wts = try top.keep(mlx.mlx_array_new_data(weights.ptr, &[_]c_int{ L, 6 }, 2, .float32));
+        gather_nax.calls = .memfed;
+        gather_nax.dropKernels();
+        const r = try promptRoutes(&top, m, e, h, idx, wts);
+        const expected_act = (try gateUpPaired(&top, m, e, r)) orelse return error.PairedDeclined;
+        const want = try sortedBank(&top, expected_act, null, &e.down, r.sidx, r.down_tiles, false);
+        try evalAll(&.{ expected_act, want });
+        var times: [arms.len][2][reps]f64 = undefined;
+        for (0..reps + 2) |rep| for (0..arms.len) |j| {
+            const a = (rep + j) % arms.len;
+            gather_nax.calls = arms[a];
+            gather_nax.dropKernels();
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const act = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
+            const dn = try sortedBank(&sc, expected_act, null, &e.down, r.sidx, r.down_tiles, false);
+            const t0 = monoUs();
+            try evalAll(&.{act});
+            const t1 = monoUs();
+            try evalAll(&.{dn});
+            const t2 = monoUs();
+            if (rep == 0) {
+                try expectBf16Words(expected_act, act);
+                try expectBf16Words(want, dn);
+            }
+            if (rep >= 2) {
+                times[a][0][rep - 2] = @as(f64, @floatFromInt(t1 - t0)) / 1000;
+                times[a][1][rep - 2] = @as(f64, @floatFromInt(t2 - t1)) / 1000;
+            }
+        };
+        for (&times, arms) |*t, arm| {
+            for (t) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
+            std.debug.print("[expert-square] {s} {s} gate_ms={d:.3} ({d:.3}..{d:.3}) down_ms={d:.3} ({d:.3}..{d:.3})\n", .{ @tagName(load), @tagName(arm), t[0][reps / 2], t[0][0], t[0][reps - 1], t[1][reps / 2], t[1][0], t[1][reps - 1] });
+        }
     }
 }

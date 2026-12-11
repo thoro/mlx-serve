@@ -478,6 +478,43 @@ METAL_FUNC void mma_half(
 }
 #endif
 
+#ifdef MSV_NAX_SQUARE
+template <typename T, typename WT, int BKP, int Depth, bool MAP>
+METAL_FUNC void mma_square(
+    thread NAXTile<float, 2, 2>& dst,
+    const device T* x, const int K,
+    const threadgroup WT* ws, thread NAXTile<T, 2, 2>& rows) {
+  using ext_t = metal::dextents<int, 2>;
+  using str_t = metal::array<int, 2>;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, Depth, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  tensor<threadgroup WT, ext_t, metal::tensor_inline> bt((threadgroup WT*)ws, ext_t(Depth, 32), str_t{1, BKP});
+  auto b = bt.template slice<Depth, 32>(0, 0);
+  if constexpr (MAP) {
+    auto a = op.template get_left_input_cooperative_tensor<T, WT, float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 32; i++) a[i] = rows.data[i / 8][i % 8];
+    auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b), float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 32; i++) c[i] = dst.data[i / 8][i % 8];
+    op.run(a, b, c);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 32; i++) dst.data[i / 8][i % 8] = c[MSV_NAX_SQUARE == 2 ? i ^ 16 : i];
+  } else {
+    tensor<device T, ext_t, metal::tensor_inline> at((device T*)x, ext_t(Depth, 32), str_t{1, K});
+    auto a = at.template slice<Depth, 32>(0, 0);
+    auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b), float>();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 32; i++) c[i] = dst.data[i / 8][i % 8];
+    op.run(a, b, c);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 32; i++) dst.data[i / 8][i % 8] = c[MSV_NAX_SQUARE == 2 ? i ^ 16 : i];
+  }
+}
+#endif
+
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
 // (the tensor ops of the others are the ones tile_matmad_nax issues).
@@ -491,11 +528,16 @@ METAL_FUNC void sub_step(
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
 #ifdef MSV_NAX_MEMFED
+#ifdef MSV_NAX_SQUARE
+    NAXTile<T, 2, 2> rows;
+    mma_square<T, WT, BKP, 32, false>(Dtile, xn, K, ws, rows);
+#else
     static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
     }
+#endif
 #else
     NAXTile<T, kTM, kTK> Atile;
 
@@ -638,6 +680,14 @@ METAL_FUNC void gather_seg(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#if MSV_NAX_SQUARE == 3
+      if constexpr (kAlignedM.value && G::kBK == 128) {
+        NAXTile<T, 2, 2> rows;
+        mma_square<T, WT, BKP, 128, false>(Dtile, xn, K, ws, rows);
+        xn += G::kBK;
+        continue;
+      }
+#endif
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
