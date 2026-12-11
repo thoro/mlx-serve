@@ -694,8 +694,9 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
         const per = try sc.keep(upload(&periods, &.{RD / 2}));
         for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 1, 4 }, .{ 3, 1 }, .{ 4, 8 }, .{ 5, 8 }, .{ 6, 8 }, .{ 6, 4 } }) |rs| {
             const R, const S = rs;
-            // On the matrix units (4 to 6 rows) the deal is its passes.
-            const nax_sweep = [_]Deal{ .{ .nax_np = 2 }, .{ .nax_np = 4 }, .{ .nax_np = 8 } };
+            // On the matrix units (4 to 6 rows) a deal of one pass, as served: 2, 4 or 8 passes give other f32 words (M,
+            // job 20261211-104223-o1o-lever: 8x1x2 at 4 rows), so the deal's third number is not served.
+            const nax_sweep = [_]Deal{ .{ .nax_np = 1 }, .{ .nsg = 8, .np = 4 } };
             const deals: []const Deal = if (useNax(ci(R))) &nax_sweep else &sweep;
             const parts = try makeParts(gpa, 300 + R * 10 + S, R, H, S, HD);
             defer gpa.free(parts.pacc);
@@ -728,7 +729,7 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
             }
         }
     }
-    std.debug.print("\n[wo-a-deal] {d} deals at 1 to 3 rows and 2 / 4 / 8 matrix-unit passes at 4 to 6 rows, x 2 shapes: the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
+    std.debug.print("\n[wo-a-deal] {d} deals at 1 to 3 rows and the served one-pass deals at 4 to 6 rows, x 2 shapes: the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
 }
 
 test "dsv41 wo_a deal: a deal's text parses, and a deal that does not cut the outputs is declined" {
