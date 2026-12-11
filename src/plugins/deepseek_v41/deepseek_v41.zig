@@ -765,6 +765,11 @@ pub const Dsv41Model = struct {
     /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
     /// row its own state's commit's words. Each rank reads its own.
     commit_exact: bool = false,
+    /// `dsv41-verify-whole`: a batched call of 2 or more states builds its stream and FFN mix as one array each
+    /// (`extendBatchedUnder`), the states' rows views of them, so the first layer reads them whole instead of joining
+    /// the states' rows. `.planted` builds the whole stream with its first two rows traded and the states' rows as
+    /// today: a control the bit test must catch (tests only).
+    verify_whole: enum { off, on, planted } = .off,
     /// `dsv41-commit-early`, rank 0: a DSpark round's kept rows (a group's, or the module's lone state's) go to the DSpark
     /// windows on the GPU as soon as the round accepts them, the other ranks told at once (`finishVerifyGroup`), not with
     /// the next draft.
@@ -2703,6 +2708,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.moe_sb) log.info("deepseek_v41: dsv41-moe-sb: a sorted MoE gather on 32-row double-buffered tiles runs on one weight buffer, the next K step in registers\n", .{});
         m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
         if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
+        m.verify_whole = if (env.on(.DSV41_VERIFY_WHOLE)) .on else .off;
+        if (m.verify_whole == .on) log.info("deepseek_v41: dsv41-verify-whole: a batched decode call's stream and FFN mix are built whole, the states' rows views of them\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
@@ -9215,6 +9222,12 @@ fn profLap(m: *const Dsv41Model, stage: PrefillProf.Stage, xs: []const A) !void 
     if (m.prof) |p| try p.lap(stage, xs);
 }
 
+/// `x` row-contiguous: a copy where it is a view, as joining arrays on their rows makes.
+fn contiguous(sc: *Scope, x: A) !A {
+    var c = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_contiguous(&c, x, false, sc.s), &c);
+}
+
 /// digest.zig: the hash of `x`'s bytes in row order. `x` is waited for, never built: the chunk has issued it.
 fn digestOf(x: A, s: S) !u64 {
     var c = mlx.mlx_array_new();
@@ -12786,7 +12799,19 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         defer gpa.free(all);
         for (chunks, 0..) |ch, k| @memcpy(all[offs[k]..offs[k + 1]], ch);
         const emb = try abl.ablate(&sc, m, try embedIds(m, &sc, all, m.act));
-        for (0..N) |k| {
+        if (m.verify_whole != .off and N >= 2 and sp.whole.len == 2) {
+            // What the first layer would join the states' rows into, made at once: the same rows in the same order.
+            const planted = m.verify_whole == .planted;
+            const rows = if (planted) try sc.take(emb, try sc.ints(&.{ 1, 0 }, &.{2}), 0) else emb;
+            const head = if (planted) try sc.concat(&.{ rows, try sc.slice(emb, 0, 2, R) }, 0) else rows;
+            hold(&sp.whole[0], try contiguous(&sc, try sc.broadcast(try sc.expand(head, 1), &.{ ci(R), ci(c.dsv4_hc_mult), ci(c.hidden_size) })));
+            hold(&sp.whole[1], try contiguous(&sc, try onehotPre(&sc, m, R)));
+            for (0..N) |k| {
+                const lo, const hi = sp.bounds(k);
+                hold(&sp.xs[k], if (planted) try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(c.dsv4_hc_mult), ci(c.hidden_size) }) else try sc.slice(sp.whole[0], 0, lo, hi));
+                hold(&sp.pres[k], try sc.slice(sp.whole[1], 0, lo, hi));
+            }
+        } else for (0..N) |k| {
             const lo, const hi = sp.bounds(k);
             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(c.dsv4_hc_mult), ci(c.hidden_size) }));
             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));

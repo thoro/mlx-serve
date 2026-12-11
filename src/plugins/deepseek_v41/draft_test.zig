@@ -1385,7 +1385,69 @@ const EarlyVerify = struct {
         for (ptrs) |st| try dsv41.finishVerify(m, gpa, st, rows);
         return .{ .logits = logits, .calls = calls, .committed = committed };
     }
+
+    /// Set `set`'s states verify `rows[s]` rows each (`verifies`), or step one row each, under `whole`: the logits (caller
+    /// frees), the collectives issued and those that took committed rows. Every row is kept.
+    fn batch(e: *EarlyVerify, set: usize, rows: *const [N]usize, round: usize, verifies: bool, whole: @FieldType(dsv41.Dsv41Model, "verify_whole")) !struct { logits: []f32, calls: usize, committed: usize } {
+        const m = e.fx.m;
+        const gpa = e.fx.gpa;
+        m.verify_whole = whole;
+        defer m.verify_whole = .off;
+        var blocks: [N][4]u32 = undefined;
+        var chunks: [N][]const u32 = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const gens: [N]u64 = @splat(0);
+        for (&blocks, &chunks, &ptrs, &e.sets[set], rows, 0..) |*b, *ch, *p, *st, r, s| {
+            for (b, 0..) |*t, j| t.* = @intCast((s * 131 + j * 977 + round * 7 + 1) % vocab);
+            ch.* = b[0..r];
+            p.* = st;
+        }
+        fixture.Loop.calls = 0;
+        fixture.Loop.committed = 0;
+        const l = try dsv41.extendBatched(m, gpa, &ptrs, &gens, &chunks, verifies);
+        defer _ = mlx.mlx_array_free(l);
+        const logits = try dsv41.hostF32(l);
+        errdefer gpa.free(logits);
+        dsv41.hostRead(m, .group_verify);
+        const calls = fixture.Loop.calls;
+        const committed = fixture.Loop.committed;
+        if (verifies) for (ptrs, rows) |st, r| try dsv41.finishVerify(m, gpa, st, r);
+        return .{ .logits = logits, .calls = calls, .committed = committed };
+    }
 };
+
+test "dsv41 verify whole: 16 states' group verify of 1 to 4 rows a state and their plain step, the stream and mix built whole, give every row's logits bit for bit over four calls, the same collectives, none on committed rows; the whole stream with two rows traded is caught" {
+    if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var e: EarlyVerify = undefined;
+    try e.init(gpa);
+    defer e.deinit();
+    const N = EarlyVerify.N;
+    for (0..4) |round| {
+        // Three ragged verifies, then a plain step; each call starts from the states the calls before left.
+        const verify = round < 3;
+        var rows: [N]usize = undefined;
+        for (&rows, 0..) |*r, s| r.* = if (verify) 1 + (s * 3 + round) % 4 else 1;
+        const off = try e.batch(0, &rows, round, verify, .off);
+        defer gpa.free(off.logits);
+        const on = try e.batch(1, &rows, round, verify, .on);
+        defer gpa.free(on.logits);
+        try testing.expect(off.calls > 0);
+        try testing.expectEqual(off.calls, on.calls);
+        try testing.expectEqual(@as(usize, 0), on.committed);
+        var peak: f32 = 0;
+        for (off.logits) |v| peak = @max(peak, @abs(v));
+        try testing.expect(peak > 0);
+        try testing.expect(std.mem.eql(u32, @ptrCast(off.logits), @ptrCast(on.logits)));
+    }
+    // Planted: the whole stream's first two rows traded, the states' rows as today: the first layer reads the whole.
+    const two: [N]usize = @splat(2);
+    const a = try e.batch(0, &two, 9, true, .off);
+    defer gpa.free(a.logits);
+    const b = try e.batch(1, &two, 9, true, .planted);
+    defer gpa.free(b.logits);
+    try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+}
 
 test "dsv41 host early: a group verify whose first layer hands its projections over early gives every row's logits bit for bit at 32, 48 and 64 rows, and no collective takes rows it committed" {
     if (gpuUnavailable() or @import("builtin").os.tag != .macos) return error.SkipZigTest;
@@ -1416,6 +1478,41 @@ test "dsv41 host early: a group verify whose first layer hands its projections o
     const b = try e.verify(1, 2, 8, false);
     defer gpa.free(b.logits);
     try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+}
+
+test "dsv41 verify whole ubench: a pair rank's group verify of 16 states, from its call to its first commit and to its logits, today and with the stream and mix built whole (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    var e: EarlyVerify = undefined;
+    try e.init(gpa);
+    defer e.deinit();
+    const m = e.fx.m;
+    const N = EarlyVerify.N;
+    m.early.verify = true;
+    defer m.early.verify = false;
+    // 58 rows (10 states of 4, 6 of 3, a held-out wave's round) and 32.
+    for ([_]usize{ 10, 0 }) |fours| {
+        var rows: [N]usize = undefined;
+        for (&rows, 0..) |*r, s| r.* = if (s < fours) 4 else if (fours == 0) 2 else 3;
+        var first: [2][15]f64 = undefined;
+        var call: [2][15]f64 = undefined;
+        for (0..first[0].len + 3) |i| for (0..2) |arm| {
+            m.gaps = .{ .every = 1 << 30 };
+            defer m.gaps = .{};
+            const t0 = nowUs();
+            const r = try e.batch(arm, &rows, i, true, if (arm == 1) .on else .off);
+            gpa.free(r.logits);
+            if (i >= 3) {
+                first[arm][i - 3] = @floatFromInt(m.gaps.first_us - t0);
+                call[arm][i - 3] = @floatFromInt(nowUs() - t0);
+            }
+        };
+        var R: usize = 0;
+        for (rows) |r| R += r;
+        std.debug.print("\n[verify-whole] R={d}: first commit today {d:.0} us, whole {d:.0} us\n", .{ R, median(&first[0]), median(&first[1]) });
+        std.debug.print("\n[verify-whole] R={d}: call to logits today {d:.3} ms, whole {d:.3} ms (two layers)\n", .{ R, median(&call[0]) / 1e3, median(&call[1]) / 1e3 });
+    }
 }
 
 test "dsv41 read cpu: a group verify's and a lone verify's greedy ids read through the CPU stream are the ids read from the GPU" {
