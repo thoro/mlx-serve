@@ -1129,7 +1129,7 @@ test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, 
             const flat = try dsv41.hcCollapse(&sc, x, pre);
             const logits = try sc.astype(try m.head_part.?.lin.apply(&sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32);
             if (arm == 0) ev = .{ logits, logits } else {
-                const o = (try markov.chain(sc.s, .{ .logits = logits, .hout = flat, .t1 = t1, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = conf, .keep = false })) orelse return error.SkipZigTest;
+                const o = (try markov.chain(sc.s, .{ .logits = logits, .hout = flat, .t1 = t1, .emb = try sc.slice(ds.markov_embed, 0, 0, @intCast(mlx.getShape(ds.markov_head)[0])), .mh = ds.markov_head, .cw = ds.conf, .want_conf = conf, .keep = false })) orelse return error.SkipZigTest;
                 _ = try sc.keep(o.toks);
                 if (o.conf) |c| _ = try sc.keep(c);
                 ev = .{ o.toks, o.conf orelse o.toks };
