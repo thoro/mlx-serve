@@ -709,8 +709,8 @@ pub const Dsv41Model = struct {
     /// windows on the GPU as soon as the round accepts them, the other ranks told at once (`finishVerifyGroup`), not with
     /// the next draft.
     commit_early: bool = false,
-    /// `dsv41-moe-db2`: a sorted MoE gather whose plan is `db` runs `db2` (`gatherPlan`).
-    moe_db2: bool = false,
+    /// `dsv41-moe-sb`: a sorted MoE gather whose plan is `db` at 32-row tiles runs `sb` (`gatherPlan`).
+    moe_sb: bool = false,
     /// `dsv41-moe-act-rows`: a decode-width MoE's activation in one launch (`actRows`), and the f32 sigmoid of every
     /// bf16 value it reads; null: the op chain.
     act_rows: ?mlx.mlx_fast_metal_kernel = null,
@@ -2512,12 +2512,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
-        m.moe_db2 = env.on(.DSV41_MOE_DB2);
+        m.moe_sb = env.on(.DSV41_MOE_SB);
         if (env.on(.DSV41_MOE_ACT_ROWS)) {
             try buildActRows(m);
             log.info("deepseek_v41: dsv41-moe-act-rows: a decode-width MoE's clamped SwiGLU, weight and cast run in one launch\n", .{});
         }
-        if (m.moe_db2) log.info("deepseek_v41: dsv41-moe-db2: a sorted MoE gather on the double-buffered tiles keeps two K steps of weight loads in flight\n", .{});
+        if (m.moe_sb) log.info("deepseek_v41: dsv41-moe-sb: a sorted MoE gather on 32-row double-buffered tiles runs on one weight buffer, the next K step in registers\n", .{});
         m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
         if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
@@ -5919,7 +5919,7 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
     const fp4 = gu.qp.mode.isFp4();
     if (gu.qp.mode != .affine and !(fp4 and m.pair_line)) return null;
-    // `gatherPlan`'s db2 first; where it declines, the gather's own plan (today's words either way).
+    // `gatherPlan`'s sb first; where it declines, the gather's own plan (today's words either way).
     const plans = [_]?gather_nax.Plan{ gatherPlan(m, dim(r.sidx, 0), dim(gu.w, 0), dim(r.x3, 2), @divExact(dim(gu.w, 1), 2), true), null };
     for (plans, 0..) |p, i| {
         if (i == 0 and p == null) continue;
@@ -5928,13 +5928,14 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     return null;
 }
 
-/// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db`
-/// as `db2` under `Dsv41Model.moe_db2` (the same tiles and MMAs, so the same words); null keeps the gather's own.
+/// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db` on
+/// 32-row tiles as `sb` under `Dsv41Model.moe_sb` (the same tiles and MMAs, so the same words; measured fastest at a
+/// group draft's 48 rows); null keeps the gather's own.
 fn gatherPlan(m: *const Dsv41Model, rows: usize, experts: usize, k: usize, n: usize, paired: bool) ?gather_nax.Plan {
-    if (!m.moe_db2) return null;
+    if (!m.moe_sb) return null;
     var p = gather_nax.plan(ci(rows), ci(experts), ci(k), ci(n), paired);
-    if (p.sched != .db) return null;
-    p.sched = .db2;
+    if (p.sched != .db or p.bm != 32) return null;
+    p.sched = .sb;
     return p;
 }
 
@@ -21626,7 +21627,7 @@ test "dsv41 draft moe plans ubench: a pair rank's stage gate-up and down gathers
     }
 }
 
-test "dsv41 moe db2: 16 states' block-3 drafts with the stage MoE's gathers on db2 are today's drafts: ids, logit rows and confidences bit for bit" {
+test "dsv41 moe sb: 16 states' block-3 drafts with the stage MoE's gathers on sb are today's drafts: ids, logit rows and confidences bit for bit" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -21637,12 +21638,12 @@ test "dsv41 moe db2: 16 states' block-3 drafts with the stage MoE's gathers on d
     m.ds_group_block = 3;
     defer {
         m.ds_group_block = 0;
-        m.moe_db2 = false;
+        m.moe_sb = false;
     }
-    // The stage MoE's two gathers at 48 rows take db2 under the switch.
+    // The stage MoE's two gathers at 48 rows take sb under the switch.
     const ly = &m.layers[m.n_layers];
-    m.moe_db2 = true;
-    try testing.expectEqual(gather_nax.Plan{ .sched = .db2, .bm = 32, .bk = 64, .gx = 0, .pad = 0 }, gatherPlan(m, 144, dim(ly.experts.down.w, 0), m.cfg.hidden_size, @divExact(dim(ly.experts.gu.?.w, 1), 2), true).?);
+    m.moe_sb = true;
+    try testing.expectEqual(gather_nax.Plan{ .sched = .sb, .bm = 32, .bk = 64, .gx = 0, .pad = 0 }, gatherPlan(m, 144, dim(ly.experts.down.w, 0), m.cfg.hidden_size, @divExact(dim(ly.experts.gu.?.w, 1), 2), true).?);
     try testing.expect(gatherPlan(m, 144, dim(ly.experts.down.w, 0), dim(ly.experts.down.w, 2) * 8, m.cfg.hidden_size, false) != null);
     const N = 16;
     var buf: [N - 1]State = undefined;
@@ -21663,9 +21664,9 @@ test "dsv41 moe db2: 16 states' block-3 drafts with the stage MoE's gathers on d
     var arms: [3][N]DsparkDraft = undefined;
     var done: usize = 0;
     defer for (arms[0..done]) |*a| for (a) |*d| d.deinit(gpa);
-    // Today's, db2's, and the control: db2 with state 0's first token moved (its draft alone moves).
+    // Today's, sb's, and the control: sb with state 0's first token moved (its draft alone moves).
     for (0..3) |arm| {
-        m.moe_db2 = arm > 0;
+        m.moe_sb = arm > 0;
         var t = t1s;
         if (arm == 2) t[0] = (t[0] + 1) % @as(u32, @intCast(m.vocab));
         try dsparkDraftBatched(m, gpa, &ptrs, &gens, &t, true, &arms[arm]);

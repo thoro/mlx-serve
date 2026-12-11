@@ -943,7 +943,7 @@ fn dim0(x: A) usize {
     return @intCast(mlx.getShape(x)[0]);
 }
 
-test "dsv41 moe db2 ubench: a pair rank's 16-state block-3 draft with the stage MoE's gathers on db and db2 (DSV41_DEC_UBENCH)" {
+test "dsv41 moe sb ubench: a pair rank's 16-state block-3 draft with the stage MoE's gathers on db and sb (DSV41_DEC_UBENCH)" {
     if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const hooks = dsv41.clusterHooks();
@@ -962,7 +962,7 @@ test "dsv41 moe db2 ubench: a pair rank's 16-state block-3 draft with the stage 
     m.ds_group_block = 3;
     defer {
         m.ds_group_block = 0;
-        m.moe_db2 = false;
+        m.moe_sb = false;
     }
     const N = 16;
     var at: [N]usize = undefined;
@@ -980,14 +980,14 @@ test "dsv41 moe db2 ubench: a pair rank's 16-state block-3 draft with the stage 
     const reps = 15;
     var t: [2][reps]f64 = undefined;
     for (0..reps + 3) |rep| for (0..2) |arm| {
-        m.moe_db2 = arm == 1;
+        m.moe_sb = arm == 1;
         var out: [N]dsv41.DsparkDraft = undefined;
         const t0 = nowUs();
         try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
         if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
         freeDrafts(gpa, &out);
     };
-    for (&t, 0..) |*ta, arm| std.debug.print("[moe-db2-ubench] pair-rank0 states=16 block=3 moe={s}: draft {d:.3} ms\n", .{ if (arm == 1) "db2" else "db", median(ta) / 1e3 });
+    for (&t, 0..) |*ta, arm| std.debug.print("[moe-sb-ubench] pair-rank0 states=16 block=3 moe={s}: draft {d:.3} ms\n", .{ if (arm == 1) "sb" else "db", median(ta) / 1e3 });
 }
 
 test "dsv41 commit early lone ubench: a pair rank's lone round commit, a host gap, then its 5-row draft: today and early (DSV41_DEC_UBENCH)" {
