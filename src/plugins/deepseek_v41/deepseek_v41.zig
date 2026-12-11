@@ -6901,6 +6901,17 @@ pub const TpSumMode = enum(u8) { auto, bf16, f32 };
 /// rows.
 pub const tp_moe_cap: usize = dkern.moe_fp4.twin_rows;
 
+fn plannedSumRun(pair: bool, four: bool) usize {
+    if (!pair) return 0;
+    return if (four) 4 else 2;
+}
+
+// Both ranks decide from the leader's plan and shared span count. Keep ragged pieces at their original width.
+fn promptSumRun(planned: usize, rows: usize, span: usize, halves: bool) usize {
+    if (planned == 4 and (!halves or span != SPAN or rows < 8192 or rows % (8 * SPAN) != 0)) return 2;
+    return planned;
+}
+
 /// What rank 0 decides for every rank of a tensor group, read from its own environment (`forLeader`) and carried to
 /// the workers as one word: each choice sets which collectives a rank issues or their shapes, or the words it computes.
 pub const TpPlan = struct {
@@ -6959,7 +6970,7 @@ pub const TpPlan = struct {
             .picks_hide = pair,
             .tail_ride = pair,
             .seq_pack = pair,
-            .seq_sum_run = if (pair) 2 else 0,
+            .seq_sum_run = plannedSumRun(pair, env.on(.DSV41_WOA_RUN_FOUR)),
             .group_block = @intCast(@min(env.int(.DSPARK_GROUP_BLOCK, u32, 0), std.math.maxInt(u3))),
         };
     }
@@ -10184,8 +10195,9 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // (`woaRun`); a run of one span is the span-by-span path.
     const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
     // seq_split.zig: a split layer's attention sum in pieces (`seqSumInput`), where every span hands back its own rows.
-    const pieces: ?seq_split.Pieces = if (seq != null and m.seq_sum_run > 0 and run == 1 and m.ablation == null)
-        seq_split.Pieces.init(sp.L, sp.span, seq.?.width, m.seq_sum_run)
+    const sum_run = promptSumRun(m.seq_sum_run, sp.L, sp.span, sp.half != null);
+    const pieces: ?seq_split.Pieces = if (seq != null and sum_run > 0 and run == 1 and m.ablation == null)
+        seq_split.Pieces.init(sp.L, sp.span, seq.?.width, sum_run)
     else
         null;
     // A full piece takes one `wo_b` over its spans' rows (`seqSumInputJoined`). Only an mxfp8 `wo_b`, the packs' own:
@@ -10194,10 +10206,10 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const piece_join = pieces != null and m.out_piece and ly.wo_b.s.ctx != null and ly.wo_b.qp.mode == .mxfp8;
     // The layer's full pieces share one dequantized `wo_b` where a piece has the rows `Lin.apply` goes dense at (lazy: a
     // chunk with no such piece never evaluates it). Built here, it runs with the first piece's `wo_b`: that stage's.
-    const wob_dense: ?A = if (piece_join and ly.wo_b.denseAt(2 * m.seq_sum_run * sp.span, m.act)) try ly.wo_b.dense(sc, m.act) else null;
+    const wob_dense: ?A = if (piece_join and ly.wo_b.denseAt(2 * sum_run * sp.span, m.act)) try ly.wo_b.dense(sc, m.act) else null;
     // woa_piece.zig: a full piece's spans hand back their grouped heads, and the piece runs their `wo_a` as one launch
     // on the weight their matmuls would read (`attnOutGrouped`).
-    const piece_woa: ?A = if (piece_join and m.woa_piece and 2 * m.seq_sum_run <= wpiece.max_parts) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
+    const piece_woa: ?A = if (piece_join and m.woa_piece and 2 * sum_run <= wpiece.max_parts) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
     // Their heads are owned here until the piece's launch takes them; on an error, those it had not taken.
     defer if (piece_woa != null) for (heads[0..n_heads], 0..) |*h, j| if (pieces.?.full(pieces.?.pieceOf(j), sp.L)) holdOwned(h, none);
     const run_heads = try gpa.alloc(A, run);
@@ -15945,9 +15957,15 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
+        if (calls == .fringe_wrong) {
+            try testing.expect(!try fixture.sameWords(act, act2));
+            try testing.expect(!try fixture.sameWords(dn, dn2));
+            return;
+        }
         if (calls != .swapped and calls != .memfed_swapped) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
+            if (calls == .fringe) return;
         }
     }
     var moved: [2]usize = .{ 0, 0 };
@@ -23707,4 +23725,23 @@ test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows t
     }
     for (1..3) |arm| for (0..2) |i| try testing.expect(try fixture.sameWords(outs[0][i], outs[arm][i]));
     try testing.expect(!try fixture.sameWords(outs[0][0], outs[3][0]));
+}
+
+test "dsv41 fringe pair: partial expert tiles keep every stored word" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try promptExpertsPlanWords(.fringe);
+    try promptExpertsPlanWords(.fringe_wrong);
+}
+
+test "dsv41 fringe pair: larger scatters need a complete wide half" {
+    try testing.expectEqual(@as(usize, 2), plannedSumRun(true, false));
+    try testing.expectEqual(@as(usize, 4), plannedSumRun(true, true));
+    try testing.expectEqual(@as(usize, 0), plannedSumRun(false, true));
+    try testing.expectEqual(@as(usize, 4), promptSumRun(4, 16384, SPAN, true));
+    try testing.expectEqual(@as(usize, 4), promptSumRun(4, 8192, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 8191, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 8320, SPAN, true));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(4, 16384, SPAN, false));
+    try testing.expectEqual(@as(usize, 2), promptSumRun(2, 16384, SPAN, true));
+    try testing.expectEqual(@as(usize, 0), promptSumRun(0, 16384, SPAN, true));
 }

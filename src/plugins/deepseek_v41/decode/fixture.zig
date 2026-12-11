@@ -3813,3 +3813,46 @@ test "dsv41 fence race: a split prompt's later passes take no more committed row
         try std.testing.expect(try sameWords(streams[0], streams[1]));
     }
 }
+
+test "dsv41 fringe pair: two ranks keep the stream and caches when grouping four spans and loading full fragments" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gather = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+    const woa = @import("../prompt/woa_piece.zig");
+    const gpa = std.testing.allocator;
+    defer {
+        gather.calls = null;
+        gather.dropKernels();
+        woa.group_y = null;
+    }
+    var o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true, .seq_hide = true, .half_wide = true, .moe_rows = 8192, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .dense_t = @import("../prompt/dense_tiles.zig").pair };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    for ([_]usize{ 32768, 16384, 11350 }, [_]usize{ 16384, 8192, 5632 }) |rows, cut| {
+        const in = try Input.of(source, rows);
+        defer in.deinit();
+        woa.group_y = .on;
+        gather.calls = .memfed;
+        gather.dropKernels();
+        o.seq_sum_run = 2;
+        const scatters = splitScatters(o, cut) + splitScatters(o, rows - cut);
+        var reference: [][]f32 = undefined;
+        const want = try tpChunked(gpa, o, in, &.{rows}, scatters, &reference);
+        defer _ = mlx.mlx_array_free(want);
+        defer freeF32s(gpa, reference);
+        o.seq_sum_run = 4;
+        const grouped = if (rows == 11350) scatters else splitScatters(o, cut) + splitScatters(o, rows - cut);
+        for ([_]woa.GroupY{ .on, .planted }) |gy| {
+            if (gy == .planted and rows != 16384) continue;
+            woa.group_y = gy;
+            gather.calls = .fringe;
+            gather.dropKernels();
+            var caches: [][]f32 = undefined;
+            const got = try tpChunked(gpa, o, in, &.{rows}, grouped, &caches);
+            defer _ = mlx.mlx_array_free(got);
+            defer freeF32s(gpa, caches);
+            const same = try sameStream(gpa, "fragments and projection groups", want, got);
+            try std.testing.expectEqual(gy == .on, same);
+            if (gy == .on) try expectSameF32s(reference, caches);
+        }
+    }
+}

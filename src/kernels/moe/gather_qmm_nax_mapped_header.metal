@@ -65,6 +65,9 @@ METAL_FUNC void sub_step_map(
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
         load_a_map<T, 1>(Arow, xk, a_off, mm);
+#if MSV_NAX_FRINGE == 2
+        if (sgp_sm < 16) Arow.clear();
+#elif !defined(MSV_NAX_FRINGE)
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; h++) {
           if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
@@ -77,6 +80,7 @@ METAL_FUNC void sub_step_map(
             }
           }
         }
+#endif
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
 #if defined(MSV_NAX_MEMFED)
@@ -220,10 +224,15 @@ METAL_FUNC void gather_mapped_seg(
   // whole once each holds a row.
   dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
     for (int k = 0; k < K_it; k++) {
+#ifdef MSV_NAX_FRINGE
+      if (loads && row_live) loader.fetch(k);
+#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
+#ifndef MSV_NAX_FRINGE
           loader.fetch(k);
+#endif
           loader.store(Ws);
         } else {
           loader.zero(Ws);

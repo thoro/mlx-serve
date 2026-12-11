@@ -18,13 +18,18 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 /// full fragments); row-mapped or partial fragments go in as the call's cooperative operand. The same K steps in the
 /// same order.
 /// `memfed_swapped` is its planted control, the destination's halves swapped.
-pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped };
+/// `fringe` keeps memory-fed loads for partial fragments that fit, and reads mapped weights before the barrier.
+pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped, fringe, fringe_wrong };
 /// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.
 pub var calls: ?Calls = null;
 
 fn callsNow() Calls {
-    return calls orelse if (env.on(.MOE_NAX_MEMFED)) .memfed else if (env.on(.MOE_NAX_K32)) .deep else .k16;
+    if (calls) |c| return c;
+    if (env.on(.MOE_NAX_MEMFED)) return if (env.on(.MOE_NAX_FRINGE)) .fringe else .memfed;
+    return if (env.on(.MOE_NAX_K32)) .deep else .k16;
 }
+
+pub const FRINGE_HEADER = "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 1\n" ++ NAX_HEADER;
 
 fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
     return switch (callsNow()) {
@@ -33,6 +38,8 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
         .swapped => "#define MSV_NAX_K32 2\n" ++ NAX_HEADER ++ tail,
         .deep_alt => "#define MSV_NAX_K32 3\n" ++ NAX_HEADER ++ tail,
         .memfed => "#define MSV_NAX_MEMFED 1\n" ++ NAX_HEADER ++ tail,
+        .fringe => FRINGE_HEADER ++ tail,
+        .fringe_wrong => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 2\n" ++ NAX_HEADER ++ tail,
         .memfed_swapped => "#define MSV_NAX_MEMFED 2\n" ++ NAX_HEADER ++ tail,
     };
 }
@@ -46,6 +53,7 @@ pub fn dropKernels() void {
 }
 
 pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
+pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
 pub const Act = enum { chain, f32 };
@@ -62,6 +70,7 @@ var canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var mapped_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var paired_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var weighted_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
+var fringe_logged = false;
 var engaged_logged = false;
 var mapped_engaged_logged = false;
 var paired_engaged_logged = false;
@@ -74,7 +83,10 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
     if (@rem(k, 64) != 0 or @rem(n, 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = @divTrunc(rows, @max(experts, 1));
     // Memory-fed calls are the seg gather's: with them its 128-row tiles pass the double-buffered ones on a plain gather.
-    if (!paired and per_expert >= 96 and (callsNow() == .memfed or callsNow() == .memfed_swapped)) return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
+    if (!paired and per_expert >= 96 and switch (callsNow()) {
+        .memfed, .memfed_swapped, .fringe, .fringe_wrong => true,
+        else => false,
+    }) return memfed_plan;
     // A prompt's few rows an expert (a replay's 128 rows over 384 experts): the weight reads bound it, so the
     // smallest tile wastes the least tensor work.
     if (per_expert < 4) return .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 };
@@ -497,6 +509,10 @@ fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
     if (!armed(key, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
     const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
+    if (!fringe_logged and p.sched == .seg and callsNow() == .fringe) {
+        fringe_logged = true;
+        log.info("[gather-nax] fringe engaged M={d} E={d} N={d} K={d}\n", .{ xs[0], ws[0], ws[1], xs[2] });
+    }
     if (!engaged_logged) {
         engaged_logged = true;
         log.info("[gather-nax] engaged: {s} bm={d} bk={d} M={d} E={d} N={d} K={d} {s}\n", .{ @tagName(p.sched), p.bm, p.bk, xs[0], ws[0], ws[1], xs[2], modeName(mx, group) });
