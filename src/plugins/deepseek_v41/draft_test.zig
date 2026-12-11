@@ -13,6 +13,7 @@ const device = @import("../../mlx/device.zig");
 const env = @import("../../env.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 const rtwin = @import("decode/rows_twin.zig");
+const markov = @import("spec/markov.zig");
 
 const A = mlx.mlx_array;
 const testing = std.testing;
@@ -296,7 +297,132 @@ fn sameWindows(gpa: std.mem.Allocator, a: *const dsv41.State, b: *const dsv41.St
     return true;
 }
 
-test "dsv41 commit early: the workers follow rank 0's group commit when it accepts; their windows are rank 0's and the next drafts the whole model's" {
+test "dsv41 markov shard: four ranks' lone tails on the fused chain draft the op chain's and the whole head's ids and confidences, bit for bit; a rank's ids read one off move them" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{ .act = .bfloat16 });
+    defer ms.deinit();
+    const wm = ms.whole.m;
+    const B = wm.ds_block;
+    defer for (ms.rank) |f| {
+        f.m.markov_shard = false;
+    };
+    for (0..3) |case| for ([_]bool{ true, false }) |conf| {
+        const x = try ms.whole.normal(&.{ @intCast(B), @intCast(wm.cfg.dsv4_hc_mult), @intCast(wm.cfg.hidden_size) }, .bfloat16, 0, 1);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = try ms.whole.cpre(B);
+        defer _ = mlx.mlx_array_free(pre);
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const f = try sc.ints(&.{@intCast(17 + 1300 * case)}, &.{1});
+        const want = try dsv41.draftTail(&sc, wm, x, pre, f, conf, false);
+        const want_ids = try dsv41.hostI32(want.ids);
+        defer gpa.free(want_ids);
+        const want_conf = try dsv41.hostF32(try sc.astype(want.conf, .float32));
+        defer gpa.free(want_conf);
+        // Arms: the op chain, the fused chain, and the fused chain with the rank holding the first token reading its ids
+        // one off (the control).
+        for (0..3) |arm| {
+            Group.join(ranks);
+            defer Group.leave();
+            const first: usize = @intCast(want_ids[0]);
+            var moved: ?struct { r: usize, lo: usize } = null;
+            defer if (moved) |mv| {
+                ms.rank[mv.r].m.head_part.?.lo = mv.lo;
+            };
+            for (ms.rank, 0..) |rf, r| {
+                rf.m.markov_shard = arm > 0;
+                const p = &rf.m.head_part.?;
+                if (arm == 2 and first >= p.lo and first < p.hi) {
+                    moved = .{ .r = r, .lo = p.lo };
+                    p.lo = if (p.lo > 0) p.lo - 1 else 1;
+                }
+            }
+            var got: dsv41.BatchGraph = undefined;
+            for (0..B + 2) |_| for (0..ranks) |r| {
+                Group.begin(r);
+                const g = try dsv41.draftTail(&sc, ms.rank[r].m, x, pre, f, conf, false);
+                if (r == 0) got = g;
+            };
+            try Group.expectSettled();
+            const ids = try dsv41.hostI32(got.ids);
+            defer gpa.free(ids);
+            const cf = try dsv41.hostF32(try sc.astype(got.conf, .float32));
+            defer gpa.free(cf);
+            if (arm == 2) {
+                try testing.expect(!std.mem.eql(i32, want_ids, ids));
+                continue;
+            }
+            try testing.expectEqualSlices(i32, want_ids, ids);
+            if (conf) try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_conf)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(cf)));
+        }
+    };
+}
+
+test "dsv41 markov shard: the fused chain's tokens are the whole row's argmax: NaN first, the first of equal values across and within ranks" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const V = 4096;
+    const R = 256;
+    const D = 128;
+    const B = 4;
+    var prng = std.Random.DefaultPrng.init(41);
+    const rng = prng.random();
+    const emb_h = try gpa.alloc(f32, V * R);
+    defer gpa.free(emb_h);
+    const mh_h = try gpa.alloc(f32, V * R);
+    defer gpa.free(mh_h);
+    const lg_h = try gpa.alloc(f32, B * V);
+    defer gpa.free(lg_h);
+    for (emb_h) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.5);
+    for (mh_h) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.5);
+    for (lg_h) |*v| v.* = @floatCast(rng.float(f64) * 2 - 1);
+    // Step 0: equal rows at ids 1500 (rank 1) and 3500 (rank 3); step 1: at ids 10 and 11 (rank 0); step 2: NaN at ids
+    // 3000 (rank 2) and 2000 (rank 1) beside a large id 5; step 3: the last id alone.
+    @memcpy(mh_h[3500 * R ..][0..R], mh_h[1500 * R ..][0..R]);
+    @memcpy(mh_h[11 * R ..][0..R], mh_h[10 * R ..][0..R]);
+    for ([_][2]usize{ .{ 0, 1500 }, .{ 0, 3500 }, .{ 1, 10 }, .{ 1, 11 }, .{ 2, 5 }, .{ 3, V - 1 } }) |at| lg_h[at[0] * V + at[1]] = 1000;
+    lg_h[2 * V + 3000] = std.math.nan(f32);
+    lg_h[2 * V + 2000] = std.math.nan(f32);
+    const want = [_]i32{ 1500, 10, 2000, V - 1 };
+    var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const emb = try sc.astype(try sc.keep(mlx.mlx_array_new_data(emb_h.ptr, &[_]c_int{ V, R }, 2, .float32)), .bfloat16);
+    const mh = try sc.astype(try sc.keep(mlx.mlx_array_new_data(mh_h.ptr, &[_]c_int{ V, R }, 2, .float32)), .bfloat16);
+    const lg = try sc.keep(mlx.mlx_array_new_data(lg_h.ptr, &[_]c_int{ B, V }, 2, .float32));
+    const t1 = try sc.ints(&.{77}, &.{1});
+    // MLX's op chain over the whole rows.
+    var cur = t1;
+    for (want, 0..) |w, k| {
+        const bias = try sc.astype(try sc.matmul(try sc.take(emb, cur, 0), try sc.t2(mh)), .float32);
+        cur = try sc.astype(try sc.argmax(try sc.add(try sc.slice(lg, 0, k, k + 1), bias), -1), .int32);
+        const got = try dsv41.hostI32(cur);
+        defer gpa.free(got);
+        try testing.expectEqual(w, got[0]);
+    }
+    const hout = try sc.zeros(&.{ B, D }, .bfloat16);
+    const cw = try sc.zeros(&.{ 1, D + R }, .float32);
+    Group.join(ranks);
+    defer Group.leave();
+    var outs: [ranks]?markov.Out = @splat(null);
+    defer for (outs) |o| if (o) |x| {
+        _ = mlx.mlx_array_free(x.toks);
+    };
+    const rows = V / ranks;
+    for (0..B + 2) |_| for (0..ranks) |r| {
+        Group.begin(r);
+        if (outs[r]) |x| _ = mlx.mlx_array_free(x.toks);
+        outs[r] = try markov.chainShard(mlx.gpuStream(), .{ .logits = try sc.slice(lg, 1, r * rows, (r + 1) * rows), .hout = hout, .t1 = t1, .emb = emb, .mh = try sc.slice(mh, 0, r * rows, (r + 1) * rows), .cw = cw, .want_conf = false, .lo = r * rows, .size = ranks, .gather = &Group.gather });
+    };
+    try Group.expectSettled();
+    for (outs) |o| {
+        const got = try dsv41.hostI32(o.?.toks);
+        defer gpa.free(got);
+        try testing.expectEqualSlices(i32, &want, got);
+    }
+}
+
+test "dsv41 commit early: the workers follow rank 0's group and lone commits when it accepts; their windows are rank 0's and the next drafts the whole model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var ms = try Models.init(gpa, .{});
@@ -327,43 +453,48 @@ test "dsv41 commit early: the workers follow rank 0's group commit when it accep
     defer r0.commit_early = false;
     dsv41.clusterHooks().tp_commit = &Committed.send;
     defer dsv41.clusterHooks().tp_commit = null;
-    // Round 0 keeps 3 of 4 rows on the first state and 2 on the second; round 1 keeps 1 and 4, and worker 1 is told
-    // one row less on the first state (the control: its windows then differ from rank 0's).
-    const rounds = [_][2]usize{ .{ 3, 2 }, .{ 1, 4 } };
-    for (rounds, 0..) |keeps, round| {
+    // Round 0 keeps 3 of 4 rows on the first state and 2 on the second; round 1 is the first state's lone round (it
+    // keeps 2); round 2 keeps 1 and 4, and worker 1 is told one row less on the first state (the control: its windows
+    // then differ from rank 0's).
+    const Round = struct { n: usize, keeps: [2]usize };
+    const rounds = [_]Round{ .{ .n = 2, .keeps = .{ 3, 2 } }, .{ .n = 1, .keeps = .{ 2, 0 } }, .{ .n = 2, .keeps = .{ 1, 4 } } };
+    for (rounds, 0..) |rd, round| {
+        const n = rd.n;
+        const keeps = rd.keeps[0..n];
         for (fxs, 0..) |fx, i| {
             const pair = [_]*dsv41.State{ fx.state(), if (i == 0) &seconds[0] else worker_second[i - 1] };
-            for (pair) |st| try openVerify(fx, st, 4);
+            for (pair[0..n]) |st| try openVerify(fx, st, 4);
         }
-        for ([_]*dsv41.State{ ms.whole.state(), &seconds[0] }, keeps) |st, keep_n| try dsv41.finishVerify(ms.whole.m, gpa, st, keep_n);
+        for ((&[_]*dsv41.State{ ms.whole.state(), &seconds[0] })[0..n], keeps) |st, keep_n| try dsv41.finishVerify(ms.whole.m, gpa, st, keep_n);
         Committed.sends = 0;
-        try dsv41.finishVerifyGroup(r0, gpa, &.{ ms.rank[0].state(), worker_second[0] }, &gens, &keeps);
+        try dsv41.finishVerifyGroup(r0, gpa, (&[_]*dsv41.State{ ms.rank[0].state(), worker_second[0] })[0..n], gens[0..n], keeps);
         try testing.expectEqual(@as(usize, 1), Committed.sends);
-        try testing.expectEqualSlices(u64, &gens, Committed.gens[0..Committed.n]);
+        try testing.expectEqualSlices(u64, gens[0..n], Committed.gens[0..Committed.n]);
+        const planted_round = round == rounds.len - 1;
         for (1..ranks) |r| {
             var p0s: [2]usize = Committed.p0s[0..2].*;
-            const planted = round == 1 and r == 1;
+            const planted = planted_round and r == 1;
             if (planted) p0s[0] -= 1;
-            try dsv41.tpWorkerCommit(ms.rank[r].m, gpa, &parked[r], &gens, &p0s);
+            try dsv41.tpWorkerCommit(ms.rank[r].m, gpa, &parked[r], gens[0..n], p0s[0..n]);
             try testing.expectEqual(!planted, try sameWindows(gpa, ms.rank[0].state(), ms.rank[r].state()));
             try testing.expect(try sameWindows(gpa, worker_second[0], worker_second[r]));
         }
-        if (round == 1) break;
+        if (planted_round) break;
         // The next drafts: the workers find their verifies followed, and draft the whole model's ids.
         const t1s = [_]u32{ 7, 1000 };
         var want: [2]dsv41.DsparkDraft = undefined;
-        try dsv41.dsparkDraftBatched(ms.whole.m, gpa, &.{ ms.whole.state(), &seconds[0] }, &.{ 0, 0 }, &t1s, false, &want);
-        defer freeDrafts(gpa, &want);
+        try dsv41.dsparkDraftBatched(ms.whole.m, gpa, (&[_]*dsv41.State{ ms.whole.state(), &seconds[0] })[0..n], (&[_]u64{ 0, 0 })[0..n], t1s[0..n], false, want[0..n]);
+        defer freeDrafts(gpa, want[0..n]);
         var states: [ranks][]const *dsv41.State = undefined;
         var lists: [ranks][2]*dsv41.State = undefined;
         for (&lists, &states, 0..) |*l, *st, r| {
             l.* = .{ ms.rank[r].state(), worker_second[r] };
-            st.* = l[0..2];
+            st.* = l[0..n];
         }
         var got: [2]dsv41.DsparkDraft = undefined;
-        try groupDraft(gpa, &ms, states, &parked, &gens, &t1s, &got);
-        defer freeDrafts(gpa, &got);
-        try expectSameIds(&want, &got);
+        try groupDraft(gpa, &ms, states, &parked, gens[0..n], t1s[0..n], got[0..n]);
+        defer freeDrafts(gpa, got[0..n]);
+        try expectSameIds(want[0..n], got[0..n]);
         for (fxs) |fx| fx.state().n += 1;
         seconds[0].n += 1;
         for (worker_second) |st| st.n += 1;
@@ -2038,3 +2169,309 @@ test "dsv41 draft attn gemm lone: one state's heads and draft through the two la
     }
 }
 
+
+test "dsv41 moe sb ubench: a pair rank's 16-state block-3 draft with the stage MoE's gathers on db and sb (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_group_block = 3;
+    defer {
+        m.ds_group_block = 0;
+        m.moe_sb = false;
+    }
+    const N = 16;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    const reps = 15;
+    var t: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        m.moe_sb = arm == 1;
+        var out: [N]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&t, 0..) |*ta, arm| std.debug.print("[moe-sb-ubench] pair-rank0 states=16 block=3 moe={s}: draft {d:.3} ms\n", .{ if (arm == 1) "sb" else "db", median(ta) / 1e3 });
+}
+
+test "dsv41 commit early lone ubench: a pair rank's lone round commit, a host gap, then its 5-row draft: today and early (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    hooks.tp_commit = &Committed.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+        hooks.tp_commit = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .main_fp8 = true, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.commit_early = false;
+    const st = fx.state();
+    const gen = m.state_gen;
+    const width: c_int = @intCast(m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size);
+    const Arm = enum { none, today, early };
+    const arms = std.enums.values(Arm);
+    // Keeps of a code round (3 to 6 rows), each through a gap as long as a lone round's host work after its verify.
+    for ([_]usize{ 4, 6 }) |keep| for ([_]i64{ 300, 1000 }) |gap_us| {
+        const mh = try fx.normal(&.{ @intCast(keep), width }, m.act, 0, 1);
+        defer _ = mlx.mlx_array_free(mh);
+        const reps = 15;
+        var t: [arms.len][reps]f64 = undefined;
+        for (0..reps + 3) |rep| for (arms, 0..) |arm, ai| {
+            m.commit_early = arm == .early;
+            if (arm != .none) {
+                try dsv41.armVerify(st, m.n_layers);
+                st.n += keep;
+                var h = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&h, mh);
+                st.verify.?.mh = h;
+            }
+            const t0 = nowUs();
+            if (arm != .none) try dsv41.finishVerifyGroup(m, gpa, &.{st}, &.{gen}, &.{keep});
+            while (nowUs() - t0 < gap_us) {}
+            var out: [1]dsv41.DsparkDraft = undefined;
+            try dsv41.dsparkDraftBatched(m, gpa, &.{st}, &.{gen}, &.{42}, false, &out);
+            if (rep >= 3) t[ai][rep - 3] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, &out);
+        };
+        for (arms, &t) |arm, *ta| std.debug.print("[commit-early-lone] pair-rank0 keep={d} gap_us={d} arm={s}: commit+gap+draft {d:.3} ms\n", .{ keep, gap_us, @tagName(arm), median(ta) / 1e3 });
+    };
+}
+
+test "dsv41 moe act rows ubench: a pair rank's lone and 5-state drafts with the MoE's activation chain and in one launch (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try dsv41.buildActRows(m);
+    const kern = m.act_rows;
+    defer {
+        m.act_rows = kern;
+        m.ds_group_block = 0;
+    }
+    var at: [5]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [4]dsv41.State = undefined;
+    var ptrs: [5]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [5]u64 = undefined;
+    var t1s: [5]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    for ([_]usize{ 1, 5 }) |n| {
+        m.ds_group_block = if (n > 1) 3 else 0;
+        const reps = 20;
+        var t: [2][reps]f64 = undefined;
+        for (0..reps + 3) |rep| for (0..2) |arm| {
+            m.act_rows = if (arm == 1) kern else null;
+            var out: [5]dsv41.DsparkDraft = undefined;
+            const t0 = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, ptrs[0..n], gens[0..n], t1s[0..n], false, out[0..n]);
+            if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, out[0..n]);
+        };
+        for (&t, 0..) |*ta, arm| std.debug.print("[moe-act-rows-ubench] pair-rank0 states={d} block={d} act={s}: draft {d:.3} ms\n", .{ n, if (n > 1) @as(usize, 3) else m.ds_block, if (arm == 1) "rows" else "chain", median(ta) / 1e3 });
+    }
+}
+
+test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, today's chain, the fused chain (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.markov_shard = false;
+    const ds = &m.dspark.?;
+    const B = m.ds_block;
+    const x = try fx.normal(&.{ @intCast(B), @intCast(m.cfg.dsv4_hc_mult), @intCast(m.cfg.hidden_size) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(B);
+    defer _ = mlx.mlx_array_free(pre);
+    const reps = 30;
+    const arms = [_][]const u8{ "head", "chain", "fused", "chain-noconf", "fused-noconf" };
+    var t: [arms.len][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..arms.len) |arm| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const t1 = try sc.ints(&.{42}, &.{1});
+        const conf = arm < 3;
+        m.markov_shard = arm == 2 or arm == 4;
+        const t0 = nowUs();
+        var ev: [2]A = undefined;
+        if (arm > 0) {
+            const g = try dsv41.draftTail(&sc, m, x, pre, t1, conf, false);
+            ev = .{ g.ids, g.conf };
+        } else {
+            const flat = try dsv41.hcCollapse(&sc, x, pre);
+            const logits = try sc.astype(try m.head_part.?.lin.apply(&sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32);
+            ev = .{ logits, logits };
+        }
+        try dsv41.evalAll(&ev);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+    };
+    for (&t, arms) |*ta, name| std.debug.print("[markov-shard-ubench] pair-rank0 block={d} {s}: {d:.3} ms\n", .{ B, name, median(ta) / 1e3 });
+    // A lone draft whole, the op chain and the fused chain interleaved.
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    var td: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        m.markov_shard = arm == 1;
+        var out: [1]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        if (rep >= 3) td[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&td, 0..) |*ta, arm| std.debug.print("[markov-shard-ubench] pair-rank0 lone draft markov={s}: {d:.3} ms\n", .{ if (arm == 1) "fused" else "chain", median(ta) / 1e3 });
+}
+
+test "dsv41 lone stack ubench: a pair rank's lone draft with the MoE act rows and the fused Markov chain, alone and together (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try dsv41.buildActRows(m);
+    const kern = m.act_rows;
+    defer {
+        m.act_rows = kern;
+        m.markov_shard = false;
+    }
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    const reps = 30;
+    const names = [_][]const u8{ "none", "act-rows", "markov-shard", "both" };
+    var t: [names.len][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..names.len) |arm| {
+        m.act_rows = if (arm & 1 != 0) kern else null;
+        m.markov_shard = arm & 2 != 0;
+        var out: [1]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&t, names) |*ta, name| std.debug.print("[lone-stack-ubench] pair-rank0 lone draft {s}: {d:.3} ms\n", .{ name, median(ta) / 1e3 });
+}
+
+/// A pair rank's lone draft with the act rows and the fused Markov chain: its first draft after MLX's own kernels are
+/// warm (with `warm`, after `warmLoneDraft`), against the median of the next ones.
+fn loneWarmMeter(warm: bool) !void {
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    defer m.markov_shard = false;
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    var out: [1]dsv41.DsparkDraft = undefined;
+    // MLX's own kernels for this draft, compiled by a draft on the op chains.
+    for (0..2) |_| {
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        freeDrafts(gpa, &out);
+    }
+    try dsv41.buildActRows(m);
+    m.markov_shard = true;
+    var warm_ms: f64 = 0;
+    if (warm) {
+        const t0 = nowUs();
+        try dsv41.warmLoneDraft(m);
+        warm_ms = @as(f64, @floatFromInt(nowUs() - t0)) / 1e3;
+    }
+    var t: [11]f64 = undefined;
+    for (&t) |*x| {
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        x.* = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    }
+    const first = t[0] / 1e3;
+    std.debug.print("[lone-warm-ubench] pair-rank0 {s}: warm {d:.1} ms, first lone draft {d:.3} ms, then median {d:.3} ms\n", .{ if (warm) "warmed at load" else "cold", warm_ms, first, median(t[1..]) / 1e3 });
+}
+
+test "dsv41 lone warm ubench cold: a pair rank's first lone draft on the act rows and the fused Markov chain, not warmed (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    try loneWarmMeter(false);
+}
+
+test "dsv41 lone warm ubench warmed: a pair rank's first lone draft on the act rows and the fused Markov chain after warmLoneDraft (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    try loneWarmMeter(true);
+}

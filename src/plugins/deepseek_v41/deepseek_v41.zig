@@ -718,9 +718,18 @@ pub const Dsv41Model = struct {
     /// `dsv41-commit-exact`: every verify state writes its DSpark windows with the others' (`commitMainExact`), each
     /// row its own state's commit's words. Each rank reads its own.
     commit_exact: bool = false,
-    /// `dsv41-commit-early`, rank 0: a group round's kept rows go to the DSpark windows on the GPU as soon as the round
-    /// accepts them, the other ranks told at once (`finishVerifyGroup`), not with the next draft.
+    /// `dsv41-commit-early`, rank 0: a DSpark round's kept rows (a group's, or the module's lone state's) go to the DSpark
+    /// windows on the GPU as soon as the round accepts them, the other ranks told at once (`finishVerifyGroup`), not with
+    /// the next draft.
     commit_early: bool = false,
+    /// `dsv41-moe-sb`: a sorted MoE gather whose plan is `db` at 32-row tiles runs `sb` (`gatherPlan`).
+    moe_sb: bool = false,
+    /// `dsv41-markov-shard`: a tensor rank's lone draft runs its Markov chain on `markov.chainShard` (`draftTail`).
+    markov_shard: bool = false,
+    /// `dsv41-moe-act-rows`: a decode-width MoE's activation in one launch (`actRows`), and the f32 sigmoid of every
+    /// bf16 value it reads; null: the op chain.
+    act_rows: ?mlx.mlx_fast_metal_kernel = null,
+    act_rows_sig: A = none,
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
@@ -911,6 +920,8 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
+        if (self.act_rows) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.act_rows_sig.ctx != null) _ = mlx.mlx_array_free(self.act_rows_sig);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
@@ -2143,6 +2154,9 @@ pub const MOE_DN_GGUF_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn
 /// gate+up gather `y` (`[n, 2N]`, gate then up) times its routing weight, the
 /// f32 math of `clampedSwiglu` in its order, rounded once to T.
 pub const MOE_ACT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_act.metal");
+/// `actRows`' kernel: a decode-width MoE activation in its op chain's roundings (`clampedSwiglu`, the weight, the cast).
+pub const MOE_ACT_ROWS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_act_rows.metal");
+pub const MOE_ACT_ROWS_INS = [_][*:0]const u8{ "y", "wts", "sig", "lim" };
 
 /// A prefill MoE call's combine, one element a thread: the row's K sorted down
 /// rows (`inv` names them) summed in f32 plus the shared expert, rounded once to
@@ -2553,8 +2567,14 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.dec_proj_verify = env.on(.DSV41_DEC_PROJ_VERIFY);
         m.commit_rows = env.on(.DSV41_VERIFY_COMMIT_ROWS);
         m.commit_exact = env.on(.DSV41_COMMIT_EXACT);
+        m.moe_sb = env.on(.DSV41_MOE_SB);
+        if (env.on(.DSV41_MOE_ACT_ROWS)) {
+            try buildActRows(m);
+            log.info("deepseek_v41: dsv41-moe-act-rows: a decode-width MoE's clamped SwiGLU, weight and cast run in one launch\n", .{});
+        }
+        if (m.moe_sb) log.info("deepseek_v41: dsv41-moe-sb: a sorted MoE gather on 32-row double-buffered tiles runs on one weight buffer, the next K step in registers\n", .{});
         m.commit_early = env.on(.DSV41_COMMIT_EARLY) and (opts.tp == null or opts.tp.?.rank == 0);
-        if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a group verify's kept rows go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
+        if (m.commit_early) log.info("deepseek_v41: dsv41-commit-early: a DSpark round's kept rows (a group's or a lone state's) go to the DSpark windows on the GPU once the round accepts them, the other ranks told then\n", .{});
         if (m.commit_exact) log.info("deepseek_v41: dsv41-commit-exact: a group verify's kept rows go to the DSpark windows in one batch, each row its own state's commit's words\n", .{});
         log.info("deepseek_v41: decode batch: a layer's compressor projection, index queries and head weights run over the batch's rows at once ({s})\n", .{if (m.dec_proj_verify) "verify states too: dsv41-dec-proj-verify" else "a verify state's index queries and ratio-1 compressor rows its own call"});
     }
@@ -2604,6 +2624,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.plan) log.info("deepseek_v41: chunk plan: a chunk with its Engram rows cached runs whole, halves are cut where they pad the fewest expert rows (rank 0's plan)\n", .{});
     if (m.tail_ride) log.info("deepseek_v41: tail ride: a step past {d} rows keeps no expert call under {d} rows and no router call under {d}, a prompt's tail of {d} to {d} rows is a chunk of its own (rank 0's plan)\n", .{ MOE_ROWS, seq_split.ride_rows, tailAlone(m).?.max, seq_split.ride_rows, tailAlone(m).?.max - 1 });
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
+    m.markov_shard = env.on(.DSV41_MARKOV_SHARD) and m.draft_shard and mlx.streamIsGpu(s);
+    if (m.markov_shard) log.info("deepseek_v41: dsv41-markov-shard: a tensor rank's lone draft runs its Markov chain in two launches a position and one more, around the same gathers\n", .{});
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
@@ -2649,6 +2671,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        if (m.act_rows) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.act_rows_sig.ctx != null) _ = mlx.mlx_array_free(m.act_rows_sig);
     }
     if (device.naxAvailable() and mlx.metalKernelsAvailable()) {
         m.idx_nax_kernel = try buildIdxNaxKernel();
@@ -2809,6 +2833,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
+    // A lone draft's own launches compiled now, not in the first one-user round (a 16-user warm-up never drafts alone).
+    try warmLoneDraft(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) {
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
@@ -2816,6 +2842,22 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (m.idx_split) "in parts, one gather an index group" else "whole on every rank" });
     return m;
+}
+
+/// `dsv41-markov-shard`'s and `dsv41-moe-act-rows`' launches as a lone draft runs them: the chain over zero logits with a
+/// stand-in for its gathers, and a stage's routed and shared experts over one zero row.
+pub fn warmLoneDraft(m: *Dsv41Model) !void {
+    const ds = if (m.dspark) |*d| d else return;
+    if (m.markov_shard) try markov.warmShard(m.s, ds.markov_embed, ds.markov_head, ds.conf, m.act, m.ds_block, m.cfg.hidden_size, m.head_part.?.lo, m.head_part.?.size);
+    if (m.act_rows == null or m.n_mtp == 0) return;
+    const ly = &m.layers[m.n_layers];
+    if (ly.experts.gu == null or ly.experts.ext != null) return;
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.zeros(&.{ 1, ci(m.cfg.hidden_size) }, m.act);
+    const k: c_int = @intCast(ly.top_k);
+    const y = try routed(&sc, m, ly, x, try sc.zeros(&.{ 1, k }, .uint32), try sc.zeros(&.{ 1, k }, .float32));
+    try evalAll(&.{ y, try shared(&sc, m, ly, x) });
 }
 
 /// the gemv twin's served launches (gemv_twin.zig `served`) for the indexer's plain
@@ -4082,6 +4124,60 @@ pub fn hcExpand(sc: *Scope, x: A, y: A, sp: *const Split) !A {
     const c: glm5.Collapsed = .{ .x = none, .post = sp.post, .comb = sp.comb };
     const o = try sc.keep(try glm5.expand(sc.s, try sc.expand(y, 0), x4, &c));
     return sc.reshape(o, mlx.getShape(x));
+}
+
+/// `astype(clampedSwiglu(gate, up, limit) [* wts], m.act)` of a decode-width gate+up output `y` (`[..., 2 N]`, gate
+/// then up; `wts` one a row of `y`) in one launch on `Dsv41Model.act_rows`, `[rows, N]` with the chain's words; null
+/// where it does not serve (no kernel, not bf16, a limit bf16 does not hold).
+fn actRows(sc: *Scope, m: *const Dsv41Model, y: A, wts: ?A) !?A {
+    const kern = m.act_rows orelse return null;
+    const limit = m.cfg.dsv4_swiglu_limit;
+    if (m.act != .bfloat16 or mlx.mlx_array_dtype(y) != .bfloat16 or !(limit > 0) or @as(u32, @bitCast(limit)) & 0xffff != 0) return null;
+    const two_n = dim(y, -1);
+    const R = mlx.mlx_array_size(y) / two_n;
+    const N = two_n / 2;
+    if (R == 0 or N == 0 or two_n % 2 != 0) return null;
+    // Without weights the table rides in their slot, unread.
+    const w = if (wts) |x| try sc.reshape(try sc.astype(x, .float32), &.{ci(R)}) else m.act_rows_sig;
+    const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32));
+    return try launchActRows(sc, kern, try sc.reshape(y, &.{ ci(R), ci(two_n) }), w, m.act_rows_sig, lim, R, N, wts != null);
+}
+
+/// One `moe_act_rows` launch: `y` `[R, 2 N]` bf16, `w` `[R]` f32 (read where `weighted`), `sig` the sigmoid table, `lim`
+/// `[1]` f32; `[R, N]` bf16 (the contract declares this launch).
+pub fn launchActRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, y: A, w: A, sig: A, lim: A, R: usize, N: usize, weighted: bool) !A {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(R), ci(N) }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N), ci(R), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(N, 256)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", @intFromBool(weighted)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ y, w, sig, lim }, 4);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// `Dsv41Model.act_rows`: the kernel and MLX's own f32 sigmoid of every bf16 value, indexed by its 16 bits.
+pub fn buildActRows(m: *Dsv41Model) !void {
+    const k = try buildKernel("dsv41_moe_act_rows", &MOE_ACT_ROWS_INS, &.{"out"}, MOE_ACT_ROWS_SOURCE, "");
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(k);
+    const v = try @import("../../sdk/blocks/mlp/fused_activations.zig").all16BitPatterns(m.s, .bfloat16, std.heap.c_allocator);
+    defer _ = mlx.mlx_array_free(v);
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, v, .float32, m.s));
+    var sig = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, f, m.s));
+    try mlx.check(mlx.mlx_array_eval(sig));
+    m.act_rows = k;
+    m.act_rows_sig = sig;
 }
 
 /// The SDK's clamped SwiGLU in f32; a limit of 0 or below clamps nothing.
@@ -5774,6 +5870,12 @@ pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const uidx = try sc.astype(idx, .uint32);
     const xe = try sc.reshape(x, &.{ ci(L), 1, 1, ci(d) });
     const one = L == 1 and m.lhs_gu.ctx != null and k == dim(m.lhs_gu, 1);
+    if (e.gu) |*gu| if (m.act_rows != null and L <= region_rows) {
+        if (try actRows(sc, m, try gatherMm(sc, xe, gu, if (one) m.lhs_gu else none, uidx, false), wts)) |a| {
+            const dn = try gatherMm(sc, try sc.reshape(a, &.{ ci(L), ci(k), 1, -1 }), &e.down, if (one) m.lhs_dn else none, uidx, false);
+            return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
+        }
+    };
     const gt, const up = try gateUp(sc, e, xe, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, inter] each
     const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
     const dn = try gatherMm(sc, act, &e.down, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
@@ -6067,8 +6169,24 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
     const fp4 = gu.qp.mode.isFp4();
     if (gu.qp.mode != .affine and !(fp4 and m.pair_line)) return null;
-    const y = (try gather_nax.sortedGateUpFusedWithTiles(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, sc.s)) orelse return null;
-    return try sc.keep(y);
+    // `gatherPlan`'s sb first; where it declines, the gather's own plan (today's words either way).
+    const plans = [_]?gather_nax.Plan{ gatherPlan(m, dim(r.sidx, 0), dim(gu.w, 0), dim(r.x3, 2), @divExact(dim(gu.w, 1), 2), true), null };
+    for (plans, 0..) |p, i| {
+        if (i == 0 and p == null) continue;
+        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| return try sc.keep(y);
+    }
+    return null;
+}
+
+/// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db` on
+/// 32-row tiles as `sb` under `Dsv41Model.moe_sb` (the same tiles and MMAs, so the same words; measured fastest at a
+/// group draft's 48 rows); null keeps the gather's own.
+fn gatherPlan(m: *const Dsv41Model, rows: usize, experts: usize, k: usize, n: usize, paired: bool) ?gather_nax.Plan {
+    if (!m.moe_sb) return null;
+    var p = gather_nax.plan(ci(rows), ci(experts), ci(k), ci(n), paired);
+    if (p.sched != .db or p.bm != 32) return null;
+    p.sched = .sb;
+    return p;
 }
 
 /// Gate and up as sorted gathers (`sortedBank`), then the clipped SwiGLU x weight kernel: `[n, 1, inter]`.
@@ -6088,8 +6206,16 @@ fn moeDown(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted, act: 
     const L = dim(r.x3, 0);
     const d = dim(r.x3, 2);
     const dt = mlx.mlx_array_dtype(r.x3);
-    const dn = try sortedBank(sc, act, null, &e.down, r.sidx, r.down_tiles, false); // [n, 1, d]
+    const dn = try sortedDown(sc, m, act, &e.down, r.sidx, r.down_tiles); // [n, 1, d]
     return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(L * r.k), ci(d) }), r.inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(r.k) } });
+}
+
+/// `sortedBank` of a down bank, on `gatherPlan`'s plan where it gives one (the same words).
+fn sortedDown(sc: *Scope, m: *const Dsv41Model, x: A, b: *const Bank, idx: A, tiles: ?gather_nax.Tiles) !A {
+    if (gatherPlan(m, dim(idx, 0), dim(b.w, 0), dim(x, 2), dim(b.w, 1), false)) |p| if (verify_qmm_nax.verifyQmmNaxAvailable() and b.s.ctx != null and (b.qp.mode == .affine or b.qp.mode.isFp4())) {
+        if (try gather_nax.sortedGatherPromptPlanned(x, b.w, b.s, b.b, idx, tiles, if (tiles) |t| t.bm else 0, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, p, sc.s)) |y| return sc.keep(y);
+    };
+    return sortedBank(sc, x, null, b, idx, tiles, false);
 }
 
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
@@ -6327,6 +6453,7 @@ pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     };
     const g, const u = if (ly.shared_gu) |*gu| blk: {
         const y = try gu.apply(sc, x);
+        if (m.act_rows != null and dim(x, 0) <= region_rows) if (try actRows(sc, m, y, null)) |a| return ly.shared[2].apply(sc, a);
         const n = dim(y, -1) / 2;
         break :blk .{ try sc.slice(y, -1, 0, n), try sc.slice(y, -1, n, 2 * n) };
     } else .{ try ly.shared[0].apply(sc, x), try ly.shared[1].apply(sc, x) };
@@ -13084,6 +13211,10 @@ pub fn draftTail(sc: *Scope, m: *Dsv41Model, x: A, pre: A, firsts: A, want_conf:
     const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
     const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
     try draftLap(m, .ds_head, &.{ logits, hout });
+    if (m.markov_shard and N == 1) if (try markov.chainShard(sc.s, .{ .logits = try sc.reshape(logits, &.{ ci(B), -1 }), .hout = flat, .t1 = firsts, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .lo = m.head_part.?.lo, .size = m.head_part.?.size, .gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined })) |f| {
+        const ids = try sc.reshape(try sc.keep(f.toks), &.{ 1, ci(B) });
+        return .{ .ids = ids, .conf = if (f.conf) |c| try sc.reshape(try sc.keep(c), &.{ 1, ci(B) }) else ids, .logits = ids };
+    };
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
     var rows_k: [16]A = undefined;
@@ -13359,7 +13490,8 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
     const t0 = monoUs();
     // The engine has read the verify back: the GPU idles until the next draft is committed.
     hostRead(m, .verify);
-    try finishVerify(m, gpa, st, keep_n);
+    // `commit_early`: the module's lone state, as the other ranks know it (`draftRows`).
+    if (m.commit_early and m.dec_state != null and st == &m.dec_state.?) try finishVerifyGroup(m, gpa, &.{st}, &.{m.state_gen}, &.{keep_n}) else try finishVerify(m, gpa, st, keep_n);
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
     @memcpy(tokens, pending.verify[0..keep_n]);
@@ -21557,34 +21689,39 @@ test "dsv41 commit exact words: main_proj and wkv over states that kept 1 to 5 r
         defer rig.deinit();
         const m = rig.fx.m;
         const lins = [_]*const Lin{ &m.dspark.?.main_proj, &m.layers[m.n_layers].wkv, &m.layers[m.n_layers + 2].wkv };
-        // Rows of N(0, 1), whose sums the two kernels' orders round alike; then rows spread over 2^-12..2^12, whose sums
-        // they do not, so the control (one-row words where a state's call runs fp_qmv_wide) must move some word.
-        for ([_]bool{ false, true }) |spread| for (lins) |l| for (mixes) |keeps| {
-            var sc = Scope.init(gpa, m.s);
-            defer sc.deinit();
-            const K = 4 * dim(l.w, 1);
-            var xs: [region_rows]A = undefined;
-            for (keeps, xs[0..keeps.len]) |keep_n, *x| {
-                const shape = [_]c_int{ ci(keep_n), ci(K) };
-                const v = if (!spread) try rig.fx.normal(&shape, m.act, 0, 1) else blk: {
-                    const n = try sc.keep(try rig.fx.normal(&shape, .float32, 0, 1));
-                    const e = try sc.keep(try rig.fx.uniform(&shape, -12, 12));
-                    var o = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_array_set(&o, try sc.astype(try sc.mul(n, try sc.op1(mlx.mlx_exp, try sc.mul(e, try sc.f(std.math.ln2)))), m.act)));
-                    break :blk o;
-                };
-                x.* = try sc.keep(v);
+        // Rows of N(0, 1), whose sums the two kernels' orders mostly round alike; then rows spread over 2^-12..2^12,
+        // whose sums they do not, so for each projection the control (one-row words where a state's call runs
+        // fp_qmv_wide) must move some word in some mix.
+        for ([_]bool{ false, true }) |spread| for (lins) |l| {
+            var moved = false;
+            for (mixes) |keeps| {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const K = 4 * dim(l.w, 1);
+                var xs: [region_rows]A = undefined;
+                for (keeps, xs[0..keeps.len]) |keep_n, *x| {
+                    const shape = [_]c_int{ ci(keep_n), ci(K) };
+                    const v = if (!spread) try rig.fx.normal(&shape, m.act, 0, 1) else blk: {
+                        const n = try sc.keep(try rig.fx.normal(&shape, .float32, 0, 1));
+                        const e = try sc.keep(try rig.fx.uniform(&shape, -12, 12));
+                        var o = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_array_set(&o, try sc.astype(try sc.mul(n, try sc.op1(mlx.mlx_exp, try sc.mul(e, try sc.f(std.math.ln2)))), m.act)));
+                        break :blk o;
+                    };
+                    x.* = try sc.keep(v);
+                }
+                const c = try commitWordsCase(&sc, m, l, xs[0..keeps.len]);
+                if (!try fixture.sameWords(c.want, c.got)) {
+                    std.debug.print("[commit-exact] K={d} N={d} spread={} keeps={any}: the batch's words differ from the states' own calls\n", .{ K, dim(l.w, 0), spread, keeps });
+                    return error.TestUnexpectedResult;
+                }
+                if (c.control) |ctl| {
+                    const same = try fixture.sameWords(c.want, ctl);
+                    std.debug.print("[commit-exact] K={d} spread={} keeps={d} states: one-row words for the 2+-row keeps {s}\n", .{ K, spread, keeps.len, if (same) "equal theirs" else "differ" });
+                    moved = moved or !same;
+                }
             }
-            const c = try commitWordsCase(&sc, m, l, xs[0..keeps.len]);
-            if (!try fixture.sameWords(c.want, c.got)) {
-                std.debug.print("[commit-exact] K={d} N={d} spread={} keeps={any}: the batch's words differ from the states' own calls\n", .{ K, dim(l.w, 0), spread, keeps });
-                return error.TestUnexpectedResult;
-            }
-            if (c.control) |ctl| {
-                const same = try fixture.sameWords(c.want, ctl);
-                std.debug.print("[commit-exact] K={d} spread={} keeps={d} states: one-row words for the 2+-row keeps {s}\n", .{ K, spread, keeps.len, if (same) "equal theirs" else "differ" });
-                if (spread) try testing.expect(!same);
-            }
+            if (spread) try testing.expect(moved);
         };
     }
 }
@@ -21806,6 +21943,340 @@ test "dsv41 draft moe ubench: a pair rank's stage MoE at a group draft's 48 rows
             us[ci_] = t[reps / 2];
         }
         std.debug.print("[draft-moe-ubench] rows={d} routes={s}{d} distinct={d} floor_us={d:.1} | us: route={d:.1} sort={d:.1} +gate_up={d:.1} +down={d:.1} +shared={d:.1} moe={d:.1}\n", .{ R, if (squeeze == 0) "router" else "mod", squeeze, distinct, floor_us, us[0], us[1], us[2], us[3], us[4], us[5] });
+    }
+}
+
+test "dsv41 lone moe ubench: a pair rank's stage routed experts at a lone draft's 5 rows, by how many experts the rows share (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try buildActRows(m);
+    const ly = &m.layers[m.n_layers];
+    const e = &ly.experts;
+    const E: usize = @intCast(dim(e.down.w, 0));
+    const gu = e.gu.?;
+    const per_expert: usize = @intCast((arrayBytes(gu.w) + arrayBytes(gu.s) + arrayBytes(gu.b) + arrayBytes(e.down.w) + arrayBytes(e.down.s) + arrayBytes(e.down.b)) / E);
+    const R = 5;
+    const K = ly.top_k;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const r0 = try route(&sc, m, ly, x, none);
+    try evalAll(&.{ r0.idx, r0.wts });
+    const nat = try hostI32(try sc.astype(r0.idx, .int32));
+    defer gpa.free(nat);
+    // Routes: the router's; every pick its own expert; every row the same K experts; every pick one expert.
+    for (0..4) |kind| {
+        var ids: [R * 8]u32 = undefined;
+        for (ids[0 .. R * K], 0..) |*o, i| o.* = switch (kind) {
+            0 => @intCast(nat[i]),
+            1 => @intCast((i * 37) % E),
+            2 => @intCast(((i % K) * 37) % E),
+            else => 5,
+        };
+        var seen = try std.DynamicBitSet.initEmpty(gpa, E);
+        defer seen.deinit();
+        for (ids[0 .. R * K]) |v| seen.set(v);
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ R, ci(K) }, 2, .uint32));
+        const chain = 10;
+        const reps = 9;
+        var t: [reps]f64 = undefined;
+        for (0..reps + 2) |rep| {
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            var xi = x;
+            const t0 = monoUs();
+            for (0..chain) |_| xi = try csc.astype(try routed(&csc, m, ly, xi, idx, r0.wts), m.act);
+            try evalAll(&.{xi});
+            if (rep >= 2) t[rep - 2] = @as(f64, @floatFromInt(monoUs() - t0)) / chain;
+        }
+        std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+        const picks = R * K;
+        std.debug.print("[lone-moe-ubench] rows={d} routes={s} distinct={d} of {d} picks: routed {d:.1} us; distinct bytes {d:.1} MB (floor {d:.1} us), pick bytes {d:.1} MB (floor {d:.1} us)\n", .{ R, ([_][]const u8{ "router", "all-distinct", "rows-share", "one-expert" })[kind], seen.count(), picks, t[reps / 2], @as(f64, @floatFromInt(seen.count() * per_expert)) / 1e6, @as(f64, @floatFromInt(seen.count() * per_expert)) / 1150e3, @as(f64, @floatFromInt(picks * per_expert)) / 1e6, @as(f64, @floatFromInt(picks * per_expert)) / 1150e3 });
+    }
+}
+
+/// Words of `a` that differ from `b`'s (both evaluated, one dtype).
+fn wordsApart(a: A, b: A) !usize {
+    const x = try hostF32(a);
+    defer testing.allocator.free(x);
+    const y = try hostF32(b);
+    defer testing.allocator.free(y);
+    var n: usize = 0;
+    for (x, y) |u, v| n += @intFromBool(@as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
+    return n;
+}
+
+test "dsv41 draft moe plans ubench: a pair rank's stage gate-up and down gathers at 48 rows on other tile plans, their words against today's plan (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[m.n_layers];
+    const e = &ly.experts;
+    const gu = e.gu.?;
+    const R = 48;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const r0 = try route(&sc, m, ly, x, none);
+    const r = try promptRoutes(&sc, m, e, x, r0.idx, r0.wts);
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const lim: u32 = @intFromFloat(m.cfg.dsv4_swiglu_limit);
+    const npairs: c_int = @intCast(dim(r.sidx, 0));
+    const E: c_int = @intCast(dim(e.down.w, 0));
+    const Plan = gather_nax.Plan;
+    const plans = [_]Plan{
+        .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 32, .bk = 64, .gx = 32, .pad = 0 },
+        .{ .sched = .seg, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .seg, .bm = 32, .bk = 128, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 32, .bk = 128, .gx = 0, .pad = 0 },
+        .{ .sched = .db2, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db2, .bm = 32, .bk = 64, .gx = 32, .pad = 0 },
+        .{ .sched = .db2, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .sb, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .sb, .bm = 64, .bk = 64, .gx = 0, .pad = 0 },
+        .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 },
+    };
+    const izero = try sc.keep(mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32));
+    var ref_gu = none;
+    var ref_dn = none;
+    for (plans) |p| {
+        const tiles = try gather_nax.scanTiles(r.sidx, npairs, E, p.bm, sc.s);
+        defer tiles.deinit();
+        const act = (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, tiles, m.pair_line, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, true, p, sc.s)) orelse {
+            std.debug.print("[draft-moe-plans] {s} bm={d} bk={d} gx={d}: gate-up declined\n", .{ @tagName(p.sched), p.bm, p.bk, p.gx });
+            continue;
+        };
+        _ = try sc.keep(act);
+        try evalAll(&.{act});
+        if (ref_gu.ctx == null) ref_gu = act;
+        const dn_opt = try gather_nax.sortedGatherPromptPlanned(ref_gu, e.down.w, e.down.s, e.down.b, r.sidx, tiles, p.bm, e.down.qp.bits, e.down.qp.group_size, true, true, p, sc.s);
+        if (dn_opt) |dn| {
+            _ = try sc.keep(dn);
+            try evalAll(&.{dn});
+            if (ref_dn.ctx == null) ref_dn = dn;
+        }
+        // Times: a chain of 10 a call, each fed the last one's first word times zero.
+        var us: [2]f64 = .{ 0, 0 };
+        for (0..2) |which| {
+            if (which == 1 and dn_opt == null) continue;
+            const chain = 10;
+            const reps = 7;
+            var t: [reps]f64 = undefined;
+            for (0..reps + 2) |rep| {
+                var csc = Scope.init(gpa, m.s);
+                defer csc.deinit();
+                var xi = if (which == 0) r.x3 else ref_gu;
+                const t0 = monoUs();
+                for (0..chain) |_| {
+                    const y = if (which == 0)
+                        (try gather_nax.sortedGateUpFusedPlanned(xi, r.rows, gu.w, gu.s, gu.b, r.sidx, tiles, m.pair_line, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, true, p, csc.s)).?
+                    else
+                        (try gather_nax.sortedGatherPromptPlanned(xi, e.down.w, e.down.s, e.down.b, r.sidx, tiles, p.bm, e.down.qp.bits, e.down.qp.group_size, true, true, p, csc.s)).?;
+                    xi = try soloFeed(&csc, xi, &.{try csc.keep(y)}, izero);
+                }
+                try evalAll(&.{xi});
+                if (rep >= 2) t[rep - 2] = @as(f64, @floatFromInt(monoUs() - t0)) / chain;
+            }
+            std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+            us[which] = t[reps / 2];
+        }
+        const gu_apart = try wordsApart(ref_gu, act);
+        const dn_apart = if (dn_opt) |dn| try wordsApart(ref_dn, dn) else 0;
+        std.debug.print("[draft-moe-plans] {s} bm={d} bk={d} gx={d}: gate-up {d:.1} us ({d} words apart), down {d:.1} us ({d} words apart{s})\n", .{ @tagName(p.sched), p.bm, p.bk, p.gx, us[0], gu_apart, us[1], dn_apart, if (dn_opt == null) ", declined" else "" });
+    }
+}
+
+test "dsv41 moe sb: 16 states' block-3 drafts with the stage MoE's gathers on sb are today's drafts: ids, logit rows and confidences bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    m.ds_group_block = 3;
+    defer {
+        m.ds_group_block = 0;
+        m.moe_sb = false;
+    }
+    // The stage MoE's two gathers at 48 rows take sb under the switch.
+    const ly = &m.layers[m.n_layers];
+    m.moe_sb = true;
+    try testing.expectEqual(gather_nax.Plan{ .sched = .sb, .bm = 32, .bk = 64, .gx = 0, .pad = 0 }, gatherPlan(m, 144, dim(ly.experts.down.w, 0), m.cfg.hidden_size, @divExact(dim(ly.experts.gu.?.w, 1), 2), true).?);
+    try testing.expect(gatherPlan(m, 144, dim(ly.experts.down.w, 0), dim(ly.experts.down.w, 2) * 8, m.cfg.hidden_size, false) != null);
+    const N = 16;
+    var buf: [N - 1]State = undefined;
+    var ptrs: [N]*State = undefined;
+    ptrs[0] = fx.state();
+    try fx.fillWindows(fx.state(), 1024);
+    var made: usize = 0;
+    defer for (buf[0..made]) |*st| st.deinit();
+    for (buf[0..], ptrs[1..], 1..) |*st, *pp, k| {
+        st.* = try initState(m, gpa);
+        made += 1;
+        try fx.fillWindows(st, 1024 + 37 * k);
+        pp.* = st;
+    }
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    var arms: [3][N]DsparkDraft = undefined;
+    var done: usize = 0;
+    defer for (arms[0..done]) |*a| for (a) |*d| d.deinit(gpa);
+    // Today's, sb's, and the control: sb with state 0's first token moved (its draft alone moves).
+    for (0..3) |arm| {
+        m.moe_sb = arm > 0;
+        var t = t1s;
+        if (arm == 2) t[0] = (t[0] + 1) % @as(u32, @intCast(m.vocab));
+        try dsparkDraftBatched(m, gpa, &ptrs, &gens, &t, true, &arms[arm]);
+        done += 1;
+    }
+    for (arms[0], arms[1], arms[2], 0..) |a, b, c, k| {
+        try testing.expectEqualSlices(u32, a.ids, b.ids);
+        try testing.expect(std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+        try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+        const same = std.mem.eql(u32, a.ids, c.ids) and std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(c.logits));
+        if (k == 0) try testing.expect(!same);
+    }
+}
+
+/// Words of `a` that differ from `b`'s (bf16 or f32, evaluated), a NaN against a NaN counted equal.
+fn wordsApartNan(a: A, b: A) !usize {
+    const x = try hostF32(a);
+    defer testing.allocator.free(x);
+    const y = try hostF32(b);
+    defer testing.allocator.free(y);
+    var n: usize = 0;
+    for (x, y) |u, v| n += @intFromBool(!(std.math.isNan(u) and std.math.isNan(v)) and @as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
+    return n;
+}
+
+test "dsv41 moe act rows: every bf16 gate against edge, random and every bf16 up, weighted and not, gives the op chain's words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 4, .vocab = 4096, .ctx = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    try buildActRows(m);
+    const limit = m.cfg.dsv4_swiglu_limit;
+    const R = 256;
+    const N = 256;
+    const bf = struct {
+        fn of(bits: u16) f32 {
+            return @bitCast(@as(u32, bits) << 16);
+        }
+        fn up(l: f32) f32 {
+            return @bitCast(@as(u32, @bitCast(l)) + 0x10000);
+        }
+        fn down(l: f32) f32 {
+            return @bitCast(@as(u32, @bitCast(l)) - 0x10000);
+        }
+    };
+    const edges = [_]f32{ 0, -0.0, 1, -1, limit, -limit, bf.up(limit), bf.down(limit), -bf.up(limit), -bf.down(limit), std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -std.math.nan(f32), bf.of(1), bf.of(0x8001), bf.of(0x7f7f), bf.of(0xff7f), 0.5, -3.25, 1e-30, -1e-30, 88, -88, 0.0078125 };
+    const wedge = [_]f32{ 0, -0.0, 1, 0.25, 1e-40, 3e38, 0.7, 1e-20, 2.5 };
+    const gate = try gpa.alloc(f32, R * N);
+    defer gpa.free(gate);
+    for (gate, 0..) |*v, i| v.* = bf.of(@intCast(i));
+    const upv = try gpa.alloc(f32, R * N);
+    defer gpa.free(upv);
+    var w: [R]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    for (&w, 0..) |*v, i| v.* = if (i < wedge.len) wedge[i] else prng.random().float(f32) * 2;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const g_arr = try sc.keep(mlx.mlx_array_new_data(gate.ptr, &[_]c_int{ R, N }, 2, .float32));
+    const wts = try sc.keep(mlx.mlx_array_new_data(&w, &[_]c_int{R}, 1, .float32));
+    // Ups: the edge values cycled, N(0, 4), and every bf16 value again in another order.
+    for (0..3) |set| {
+        for (upv, 0..) |*v, i| v.* = switch (set) {
+            0 => edges[(i * 7 + i / N) % edges.len],
+            1 => prng.random().floatNorm(f32) * 4,
+            else => bf.of(@intCast((i * 7919) % 65536)),
+        };
+        const u_arr = try sc.keep(mlx.mlx_array_new_data(upv.ptr, &[_]c_int{ R, N }, 2, .float32));
+        const y = try sc.astype(try sc.concat(&.{ g_arr, u_arr }, 1), .bfloat16);
+        const gs = try sc.slice(y, -1, 0, N);
+        const us = try sc.slice(y, -1, N, 2 * N);
+        const chain = try sc.astype(try clampedSwiglu(&sc, gs, us, limit), .bfloat16);
+        const chain_w = try sc.astype(try sc.mul(try clampedSwiglu(&sc, gs, us, limit), try sc.reshape(wts, &.{ R, 1 })), .bfloat16);
+        const got = (try actRows(&sc, m, y, null)) orelse return error.TestUnexpectedResult;
+        const got_w = (try actRows(&sc, m, y, wts)) orelse return error.TestUnexpectedResult;
+        try evalAll(&.{ chain, chain_w, got, got_w });
+        const apart = try wordsApartNan(chain, got);
+        const apart_w = try wordsApartNan(chain_w, got_w);
+        if (apart != 0 or apart_w != 0) std.debug.print("[moe-act-rows] up set {d}: {d} / {d} words apart (unweighted / weighted)\n", .{ set, apart, apart_w });
+        try testing.expectEqual(@as(usize, 0), apart);
+        try testing.expectEqual(@as(usize, 0), apart_w);
+        // The plant: every sigmoid word one ulp up moves some output.
+        if (set == 1) {
+            const kept = m.act_rows_sig;
+            defer m.act_rows_sig = kept;
+            m.act_rows_sig = try sc.view(try sc.add(try sc.view(kept, .uint32), try sc.u(1)), .float32);
+            try testing.expect(try wordsApartNan(chain_w, (try actRows(&sc, m, y, wts)) orelse return error.TestUnexpectedResult) > 0);
+        }
+    }
+}
+
+test "dsv41 moe act rows: a lone draft and a 5-state block-3 draft with the switch are today's drafts: ids, logit rows and confidences bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    try buildActRows(m);
+    const kern = m.act_rows;
+    defer m.act_rows = kern;
+    defer m.ds_group_block = 0;
+    // The stage MoE takes the routed path's fused gate-up and a fused shared expert, where the kernel serves.
+    try testing.expect(m.layers[m.n_layers].experts.gu != null and m.layers[m.n_layers].shared_gu != null);
+    var buf: [4]State = undefined;
+    var ptrs: [5]*State = undefined;
+    ptrs[0] = fx.state();
+    var made: usize = 0;
+    defer for (buf[0..made]) |*st| st.deinit();
+    for (&buf, ptrs[1..], 1..) |*st, *pp, k| {
+        st.* = try initState(m, gpa);
+        made += 1;
+        try fx.fillWindows(st, fx.state().n + 7 * k);
+        pp.* = st;
+    }
+    const gens: [5]u64 = @splat(0);
+    for ([_]usize{ 1, 5 }) |n| {
+        m.ds_group_block = if (n > 1) 3 else 0;
+        var t1s: [5]u32 = undefined;
+        for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+        var arms: [3][5]DsparkDraft = undefined;
+        var done: usize = 0;
+        defer for (arms[0..done]) |*a| for (a[0..n]) |*d| d.deinit(gpa);
+        // Today's, the switch's, and the control: the switch with state 0's first token moved.
+        for (0..3) |arm| {
+            m.act_rows = if (arm == 0) null else kern;
+            var t = t1s;
+            if (arm == 2) t[0] = (t[0] + 1) % @as(u32, @intCast(m.vocab));
+            try dsparkDraftBatched(m, gpa, ptrs[0..n], gens[0..n], t[0..n], true, arms[arm][0..n]);
+            done += 1;
+        }
+        for (arms[0][0..n], arms[1][0..n], arms[2][0..n], 0..) |a, b, c, k| {
+            try testing.expectEqualSlices(u32, a.ids, b.ids);
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+            if (k == 0) try testing.expect(!std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(c.logits)));
+        }
     }
 }
 

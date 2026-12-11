@@ -547,6 +547,63 @@ const MoeAct = struct {
     }
 };
 
+/// The decode op chain's clamped SwiGLU in float64: MLX's minimum and clip, each keeping a NaN first operand.
+fn chainSwiglu(g0: f64, up0: f64, lim: f64) [2]f64 {
+    const g = if (std.math.isNan(g0) or g0 < lim) g0 else lim;
+    const ux = if (std.math.isNan(up0) or up0 > -lim) up0 else -lim;
+    const uc = if (std.math.isNan(ux) or ux < lim) ux else lim;
+    const y = 1 / (1 + @exp(@abs(g)));
+    return .{ g * (if (g < 0) y else 1 - y), uc };
+}
+
+const MoeActRows = struct {
+    pub const Params = struct { lim: f64 = 10, weighted: bool = true };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n), ci(s.rows), 1 }, .tg = .{ ci(@min(s.n, 256)), 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.int("N", s.n);
+        g.int("W", @intFromBool(p.weighted));
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const n = k.shape.rows;
+        const N = k.shape.n;
+        const y = try k.add(act, &.{ n, 2 * N });
+        const wts = try k.add(.float32, &.{n});
+        const sig = try k.add(.float32, &.{65536});
+        const lim = try k.add(.float32, &.{1});
+        kit.uniform(rng, y, -14, 14);
+        kit.uniform(rng, wts, 0, 0.5);
+        // The f32 sigmoid of every bf16 value by its 16 bits, as the wrapper's table holds it.
+        for (sig, 0..) |*v, i| {
+            const x: f64 = @as(f32, @bitCast(@as(u32, @intCast(i)) << 16));
+            const e = 1 / (1 + @exp(@abs(x)));
+            v.* = if (x < 0) e else 1 - e;
+        }
+        lim[0] = k.p.lim;
+        if (f == .nonfinite) kit.plantRows(y, n, 2 * N);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const N = k.shape.n;
+        const lim = k.in(3)[0];
+        for (0..k.shape.rows) |r| for (0..N) |c| {
+            const y = k.in(0)[r * 2 * N ..];
+            const a = chainSwiglu(y[c], y[N + c], lim);
+            out[r * N + c] = a[0] * a[1] * (if (k.p.weighted) k.in(1)[r] else 1);
+        };
+        @memset(mag, 0);
+    }
+};
+
 const MoeCombine = struct {
     pub const Params = struct { k: usize = TOPK };
 
@@ -2541,6 +2598,321 @@ const MarkovStep = struct {
         @memcpy(pairs[0 .. K * MK_NT * 2], k.in(4)[0 .. K * MK_NT * 2]);
         mkPairs(row, K, pairs[K * MK_NT * 2 ..]);
         return std.mem.concat(ar, u8, &.{ try mkPairsBytes(ar, pairs), rb });
+    }
+};
+
+/// The ranks of the shard registrations: a tensor pair.
+const MKS_S: usize = 2;
+
+/// The best of `MKS_S` gathered (value, id) pairs (f32 values, as the op chain's gather hands them): MLX's argmax over
+/// the ranks' values, the lower rank (so the lower id) among equal ones.
+fn mksPick(g: []const f64) u32 {
+    var bv = -std.math.inf(f32);
+    var bi = MK_NONE;
+    for (0..MKS_S) |r| {
+        const v: f32 = @floatCast(g[2 * r]);
+        const i: u32 = @intFromFloat(g[2 * r + 1]);
+        if (mkBetter(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    return bi;
+}
+
+/// kernels/markov_shard_step.metal at step K = rows - 1 (`shape.n` the rank's rows, `shape.k` the rank) on a pair's
+/// rank: the token before (t1, or the best of the gathered pairs), this step's pairs a threadgroup over the rank's rows
+/// (local indices), the tokens so far.
+const MarkovShardStep = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > mplan.max_block) return null;
+        if (mplan.refusal(.{ .act = .bf16, .embed = .bf16, .hout = .bf16, .vocab = s.n, .rank = s.k, .dim = 1, .block = s.rows }) != null) return null;
+        const K = s.rows - 1;
+        var g = metal.Geometry{ .grid = .{ ci(MK_NT * mplan.step_threads), 1, 1 }, .tg = .{ ci(mplan.step_threads), 1, 1 } };
+        g.out(&.{ci(MK_NT * 2)}, .uint32);
+        g.out(&.{ci(@max(K, 1))}, .int32);
+        if (K == 0) g.unread = 0b10;
+        g.dtype("T", act);
+        g.dtype("E", act);
+        g.int("R", s.k);
+        g.int("V", s.n);
+        g.int("K", K);
+        g.int("NT", MK_NT);
+        g.int("S", MKS_S);
+        g.int("ZZ", 1);
+        return g;
+    }
+
+    fn prev(k: anytype) usize {
+        if (k.shape.rows == 1) return @intFromFloat(k.in(3)[0]);
+        return mksPick(k.in(4));
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const K = k.shape.rows - 1;
+        const V = k.shape.n;
+        const R = k.shape.k;
+        const lg = try k.add(.float32, &.{ k.shape.rows, V });
+        const emb = try k.add(act, &.{ MKS_S * V, R });
+        const mh = try k.add(act, &.{ V, R });
+        const t1 = try k.add(.int32, &.{1});
+        const gin = try k.add(.float32, &.{ MKS_S, 2 });
+        const tin = try k.add(.int32, &.{@max(K, 2) - 1});
+        kit.uniform(rng, lg, -4, 4);
+        kit.uniform(rng, emb, -1, 1);
+        kit.uniform(rng, mh, -1, 1);
+        t1[0] = @floatFromInt(rng.uintLessThan(usize, MKS_S * V));
+        for (0..MKS_S) |r| {
+            gin[2 * r] = rng.float(f64) * 20 - 10;
+            gin[2 * r + 1] = @floatFromInt(r * V + rng.uintLessThan(usize, V));
+        }
+        for (tin) |*t| t.* = @floatFromInt(rng.uintLessThan(usize, MKS_S * V));
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                kit.plantRows(lg[K * V ..][0..V], 4, V / 4);
+                kit.plantRows(mh, V, R);
+                if (K > 0) gin[2] = std.math.nan(f64);
+            },
+            // The token's row and every row a stress pair: each bias a small integer, fp32-exact in any order.
+            .stress => {
+                for (lg) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -3, 3));
+                try stressDot(rng, emb[prev(k) * R ..][0..R], mh, V, R, 64, 64, k.scratch());
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return MK_NT * 2 + s.rows - 1;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const K = k.shape.rows - 1;
+        const V = k.shape.n;
+        const R = k.shape.k;
+        @memset(mag, 0);
+        const a = k.scratch();
+        const terms = try a.alloc(f64, R);
+        defer a.free(terms);
+        const row = try a.alloc(f32, V);
+        defer a.free(row);
+        const p = prev(k);
+        const e = k.in(1)[p * R ..][0..R];
+        for (0..V) |v| {
+            for (terms, k.in(2)[v * R ..][0..R], e) |*x, w, ev| x.* = w * ev;
+            row[v] = @floatCast(k.in(0)[K * V + v] + bf(sum.of(terms)));
+        }
+        mkPairs(row, K, out[0 .. MK_NT * 2]);
+        for (0..K) |j| out[MK_NT * 2 + j] = if (j + 1 < K) k.in(5)[j] else @floatFromInt(p);
+    }
+
+    /// The op chain (markov_embed's row of the gathered best in the activation dtype by this rank's markov_head^T, cast
+    /// to f32, plus the logits row), its pairs a threadgroup from that row, the tokens so far.
+    pub fn replaced(k: anytype) ![]const u8 {
+        const K = k.shape.rows - 1;
+        const V = k.shape.n;
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        const p = prev(k);
+        const e = try sc.astype(try sc.slice(k.args[1], 0, p, p + 1), act);
+        const bias = try sc.astype(try sc.matmul(e, try sc.t2(k.args[2])), .float32);
+        const rowa = try sc.add(try sc.slice(k.args[0], 0, K, K + 1), bias);
+        const ar = k.arena.allocator();
+        const rb = try ar.dupe(u8, try k.rig.bytesOf(&.{rowa}));
+        const row = try ar.alloc(f32, V);
+        for (row, 0..) |*x, i| x.* = @bitCast(std.mem.readInt(u32, rb[4 * i ..][0..4], .little));
+        const pairs = try ar.alloc(f64, MK_NT * 2 + K);
+        mkPairs(row, K, pairs[0 .. MK_NT * 2]);
+        for (0..K) |j| pairs[MK_NT * 2 + j] = if (j + 1 < K) k.in(5)[j] else @floatFromInt(p);
+        return mkPairsBytes(ar, pairs);
+    }
+
+    /// The stated rule: every pair and token is the op chain's (its row's argmax order: NaN first, then the larger value,
+    /// then the lower index), a NaN value any NaN.
+    pub fn check(k: anytype, _: spec.Gate) !?[]const u8 {
+        const want = try replaced(k);
+        const got = k.rig.outputBytes();
+        if (got.len != want.len) return "a size apart from the op chain's";
+        for (0..got.len / 4) |i| {
+            const g = std.mem.readInt(u32, got[4 * i ..][0..4], .little);
+            const w = std.mem.readInt(u32, want[4 * i ..][0..4], .little);
+            const nans = i < MK_NT * 2 and i % 2 == 0 and std.math.isNan(@as(f32, @bitCast(g))) and std.math.isNan(@as(f32, @bitCast(w)));
+            if (g != w and !nans) return std.fmt.bufPrint(&k.msg, "word {d} is {x} where the op chain gives {x}", .{ i, g, w }) catch "word";
+        }
+        return null;
+    }
+};
+
+/// kernels/markov_shard_best.metal: a rank's best of one step's threadgroup pairs as the op chain hands it to the
+/// gather, `[max, argmax + LO]` (`shape.n` the rank's first id).
+const MarkovShardBest = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        var g = metal.Geometry{ .grid = .{ ci(mplan.step_threads), 1, 1 }, .tg = .{ ci(mplan.step_threads), 1, 1 } };
+        g.out(&.{ 1, 2 }, .float32);
+        g.int("NT", MK_NT);
+        g.int("LO", s.n);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const pin = try k.add(.uint32, &.{MK_NT * 2});
+        for (0..MK_NT) |j| {
+            const v: f32 = @floatCast(rng.float(f64) * 20 - 10);
+            pin[2 * j] = @floatFromInt(@as(u32, @bitCast(v)));
+            pin[2 * j + 1] = @floatFromInt(rng.uintLessThan(usize, 1 << 16));
+        }
+        switch (f) {
+            .random, .stress => {},
+            .nonfinite => {
+                pin[2 * 300] = @floatFromInt(@as(u32, 0x7F800000));
+                pin[2 * 700] = @floatFromInt(@as(u32, 0x7FC00001));
+                pin[2 * 701] = @floatFromInt(@as(u32, 0xFFC00000));
+            },
+        }
+    }
+
+    pub fn count(_: Params, _: Shape) usize {
+        return 2;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        @memset(mag, 0);
+        var bv = -std.math.inf(f32);
+        var bi = MK_NONE;
+        const p = k.in(0);
+        for (0..MK_NT) |j| {
+            const v = bitsOf(p[2 * j]);
+            const i: u32 = @intFromFloat(p[2 * j + 1]);
+            if (mkBetter(v, i, bv, bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+        out[0] = bv;
+        out[1] = @as(f32, @floatFromInt(bi)) + @as(f32, @floatFromInt(k.shape.n));
+    }
+};
+
+/// kernels/markov_shard_final.metal, CONF: each position's token (the earlier ones as given, the last the best of the
+/// gathered pairs) and the confidence head's logit over [hout, markov_embed of the token before] (`shape.n` the hidden
+/// width, `shape.k` the rank).
+const MarkovShardFinal = struct {
+    pub const Params = struct {};
+    /// markov_embed's rows (the tokens' range).
+    const V = 2048;
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > mplan.max_block or s.n == 0 or s.k == 0 or s.n + s.k > mplan.max_conf_len) return null;
+        var g = metal.Geometry{ .grid = .{ ci(mplan.final_threads), ci(s.rows), 1 }, .tg = .{ ci(mplan.final_threads), 1, 1 } };
+        g.out(&.{ci(s.rows)}, .int32);
+        g.out(&.{ci(s.rows)}, .float32);
+        g.int("B", s.rows);
+        g.int("S", MKS_S);
+        g.int("D", s.n);
+        g.int("R", s.k);
+        g.dtype("H", act);
+        g.dtype("E", act);
+        g.int("CONF", 1);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const B = k.shape.rows;
+        const D = k.shape.n;
+        const R = k.shape.k;
+        const gin = try k.add(.float32, &.{ MKS_S, 2 });
+        const tin = try k.add(.int32, &.{@max(B, 2) - 1});
+        const t1 = try k.add(.int32, &.{1});
+        const hout = try k.add(act, &.{ B, D });
+        const emb = try k.add(act, &.{ V, R });
+        const cw = try k.add(.float32, &.{ 1, D + R });
+        for (0..MKS_S) |r| {
+            gin[2 * r] = rng.float(f64) * 20 - 10;
+            gin[2 * r + 1] = @floatFromInt(rng.uintLessThan(usize, V));
+        }
+        for (tin) |*t| t.* = @floatFromInt(rng.uintLessThan(usize, V));
+        t1[0] = @floatFromInt(rng.uintLessThan(usize, V));
+        kit.uniform(rng, hout, -2, 2);
+        kit.uniform(rng, emb, -2, 2);
+        // The fused logit's claim holds for 16-bit floats' weights (`plan.exact16`).
+        kit.uniform(rng, cw, -0.5, 0.5);
+        for (cw) |*v| v.* = bf(v.*);
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                kit.plantRows(hout, B, D);
+                gin[0] = std.math.nan(f64);
+            },
+            // Every token the same p (also t1): every logit one stress dot over [hout row, emb row p].
+            .stress => {
+                const p = rng.uintLessThan(usize, V);
+                t1[0] = @floatFromInt(p);
+                for (tin) |*t| t.* = @floatFromInt(p);
+                for (0..MKS_S) |r| gin[2 * r + 1] = @floatFromInt(p);
+                const xv = try k.scratch().alloc(f64, D + R);
+                defer k.scratch().free(xv);
+                try stressDot(rng, xv, cw, 1, D + R, 64, 7, k.scratch());
+                for (0..B) |s| @memcpy(hout[s * D ..][0..D], xv[0..D]);
+                @memcpy(emb[p * R ..][0..R], xv[D..]);
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return 2 * s.rows;
+    }
+
+    fn toks(k: anytype, out: []u32) void {
+        const B = k.shape.rows;
+        for (out, 0..) |*t, s| t.* = if (s + 1 < B) @intFromFloat(k.in(1)[s]) else mksPick(k.in(0));
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const B = k.shape.rows;
+        const D = k.shape.n;
+        const R = k.shape.k;
+        var tk: [mplan.max_block]u32 = undefined;
+        toks(k, tk[0..B]);
+        const terms = try k.scratch().alloc(f64, D + R);
+        defer k.scratch().free(terms);
+        @memset(mag, 0);
+        for (0..B) |s| {
+            out[s] = @floatFromInt(tk[s]);
+            const p: usize = if (s == 0) @intFromFloat(k.in(2)[0]) else tk[s - 1];
+            var m: f64 = 0;
+            for (terms, 0..) |*x, i| {
+                x.* = (if (i < D) k.in(3)[s * D + i] else k.in(4)[p * R + i - D]) * k.in(5)[i];
+                m += @abs(x.*);
+            }
+            out[B + s] = sum.of(terms);
+            mag[B + s] = m;
+        }
+    }
+
+    /// The op chain: each token the gathered best (the last) or as given, each logit MLX's matmul of [f32 hout row, f32
+    /// markov_embed row of the token before] by the head.
+    pub fn replaced(k: anytype) ![]const u8 {
+        const B = k.shape.rows;
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        var tk: [mplan.max_block]u32 = undefined;
+        toks(k, tk[0..B]);
+        var ti: [mplan.max_block]i32 = undefined;
+        for (ti[0..B], tk[0..B]) |*x, v| x.* = @intCast(v);
+        const ta = try sc.keep(mlx.mlx_array_new_data(&ti, &[_]c_int{ci(B)}, 1, .int32));
+        const cwt = try sc.t2(k.args[5]);
+        var confs: [mplan.max_block]A = undefined;
+        for (confs[0..B], 0..) |*c, s| {
+            const p: usize = if (s == 0) @intFromFloat(k.in(2)[0]) else tk[s - 1];
+            const h = try sc.astype(try sc.slice(k.args[3], 0, s, s + 1), .float32);
+            const e = try sc.astype(try sc.slice(k.args[4], 0, p, p + 1), .float32);
+            c.* = try sc.matmul(try sc.concat(&.{ h, e }, -1), cwt);
+        }
+        return k.rig.bytesOf(&.{ ta, try sc.concat(confs[0..B], 0) });
     }
 };
 
@@ -4953,6 +5325,9 @@ const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = 
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
+const markov_shard_step_l = launch("dsv41_markov_shard_step", &.{ "lg", "emb", "mh", "t1", "gin", "tin" }, &.{ "pout", "tout" }, markov.shard_step_source, markov.header, 4 * (2 * 8), 1024, false);
+const markov_shard_best_l = launch("dsv41_markov_shard_best", &.{"pin"}, &.{"best"}, markov.shard_best_source, markov.header, 4 * (2 * 8), 1024, false);
+const markov_shard_final_l = launch("dsv41_markov_shard_final", &.{ "gin", "tin", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.shard_final_source, markov.header, 4 * 16, 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
 const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .{ .rows = 2, .n = HEADS, .k = 0 }, .{ .rows = 5, .n = HEADS, .k = 128 } };
 /// A tensor pair rank's heads, which `attnGather` serves too (its own registrations, so every gate runs at 32 heads).
@@ -5001,6 +5376,7 @@ fn GgufMoe(comptime ty: gguf_quants.GgmlType) type {
 }
 const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER, 0, 928, false);
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
+const act_rows_l = launch("dsv41_moe_act_rows", &v41.MOE_ACT_ROWS_INS, &.{"out"}, v41.MOE_ACT_ROWS_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
 
 pub const relu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN q . k dot scores as 0: metal::max(dot, 0) drops NaN where relu (the reference, torch) propagates it" };
@@ -5058,6 +5434,169 @@ test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" 
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract dsv41: moe_act_rows' two forms pass gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try registerActRows(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract dsv41: the Markov chain's tensor-rank kernels pass gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try registerMarkovShard(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+/// A gather of a pair whose ranks hand in the same pair (the drift guard's), and of one rank.
+const MksGather = struct {
+    fn twice(x: A) anyerror!A {
+        const xs = [_]A{ x, x };
+        const v = mlx.mlx_vector_array_new_data(&xs, xs.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, mlx.gpuStream()));
+        return o;
+    }
+    fn alone(x: A) anyerror!A {
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&o, x));
+        return o;
+    }
+};
+
+test "kernel contract dsv41: the Markov chain's tensor-rank launches are markov.chainShard's, and its chain over one rank is markov.chain's" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig = metal.Rig.init(a);
+    defer rig.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rng = prng.random();
+    const B = 3;
+    const V = 8192;
+    const R = 256;
+    const D = 512;
+    const vals = try a.alloc(f64, MKS_S * V * R);
+    defer a.free(vals);
+    kit.uniform(rng, vals[0 .. B * V], -4, 4);
+    const lg = try rig.input(.float32, &.{ B, V }, vals[0 .. B * V]);
+    kit.uniform(rng, vals, -1, 1);
+    const emb = try rig.input(act, &.{ MKS_S * V, R }, vals);
+    kit.uniform(rng, vals[0 .. V * R], -1, 1);
+    const mh = try rig.input(act, &.{ V, R }, vals[0 .. V * R]);
+    kit.uniform(rng, vals[0 .. B * D], -2, 2);
+    const hout = try rig.input(act, &.{ B, D }, vals[0 .. B * D]);
+    kit.uniform(rng, vals[0 .. D + R], -0.5, 0.5);
+    for (vals[0 .. D + R]) |*v| v.* = bf(v.*);
+    const cw = try rig.input(.float32, &.{ 1, D + R }, vals[0 .. D + R]);
+    const t1 = try rig.input(.int32, &.{1}, &.{5});
+    var kept: std.ArrayList(A) = .empty;
+    defer {
+        for (kept.items) |x| _ = mlx.mlx_array_free(x);
+        kept.deinit(a);
+    }
+    const Hold = struct {
+        fn of(l: *std.ArrayList(A), al: std.mem.Allocator, x: A) !A {
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&o, x));
+            try l.append(al, o);
+            return o;
+        }
+    };
+    // Rank 1 of a pair whose ranks gather the same pair, through the declared launches.
+    var gin = try Hold.of(&kept, a, try rig.input(.float32, &.{ MKS_S, 2 }, &@as([4]f64, @splat(0))));
+    var tin = try Hold.of(&kept, a, try rig.input(.int32, &.{1}, &.{0}));
+    for (0..B) |K| {
+        try rig.launch(&markov_shard_step_l, MarkovShardStep.geometry(.{}, .{ .rows = K + 1, .n = V, .k = R }).?, &.{ lg, emb, mh, t1, gin, tin });
+        const pout = try Hold.of(&kept, a, rig.output(0));
+        if (K > 0) tin = try Hold.of(&kept, a, rig.output(1));
+        try rig.launch(&markov_shard_best_l, MarkovShardBest.geometry(.{}, .{ .rows = 1, .n = V, .k = 1 }).?, &.{pout});
+        const g = try MksGather.twice(rig.output(0));
+        try kept.append(a, g);
+        gin = g;
+    }
+    try rig.launch(&markov_shard_final_l, MarkovShardFinal.geometry(.{}, .{ .rows = B, .n = D, .k = R }).?, &.{ gin, tin, t1, hout, emb, cw });
+    const fin = try a.dupe(u8, rig.outputBytes());
+    defer a.free(fin);
+    const o = (try markov.chainShard(rig.stream(), .{ .logits = lg, .hout = hout, .t1 = t1, .emb = emb, .mh = mh, .cw = cw, .want_conf = true, .lo = V, .size = MKS_S, .gather = &MksGather.twice })).?;
+    defer for ([_]A{ o.toks, o.conf.? }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    try std.testing.expectEqualSlices(u8, fin, try rig.bytesOf(&.{ o.toks, o.conf.? }));
+    // One rank holding every row: the whole chain's tokens and logits.
+    var sc = v41.Scope.init(a, rig.stream());
+    defer sc.deinit();
+    const emb1 = try sc.slice(emb, 0, 0, V);
+    const one = (try markov.chainShard(rig.stream(), .{ .logits = lg, .hout = hout, .t1 = t1, .emb = emb1, .mh = mh, .cw = cw, .want_conf = true, .lo = 0, .size = 1, .gather = &MksGather.alone })).?;
+    defer for ([_]A{ one.toks, one.conf.? }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    const whole = (try markov.chain(rig.stream(), .{ .logits = lg, .hout = hout, .t1 = t1, .emb = emb1, .mh = mh, .cw = cw, .want_conf = true, .keep = false })).?;
+    defer for ([_]A{ whole.toks, whole.conf.? }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    const want = try a.dupe(u8, try rig.bytesOf(&.{ whole.toks, whole.conf.? }));
+    defer a.free(want);
+    try std.testing.expectEqualSlices(u8, want, try rig.bytesOf(&.{ one.toks, one.conf.? }));
+}
+
+/// A rank of a pair: its 64,640 rows of the 129,280 cut to 20,000 (the step is vocabulary-generic), positions 0, 1 and 4
+/// of a 5-token block.
+fn registerMarkovShard(set: *kc.Set) !void {
+    try kit.add(set, MarkovShardStep, &markov_shard_step_l, .{}, .{
+        .name = "dsv41 markov_shard_step (a rank's pairs a threadgroup, the tokens so far)",
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 1,
+        .mids = 1,
+        .out = .u32,
+        .outs = &.{ .{ .elem = .u32, .count = mksPairCount }, .{ .elem = .u32, .count = mksToks } },
+        .replaces = "a tensor rank's draft op chain (take, matmul, cast, add) and its row's argmax",
+        .nan = .{ .stated = "the pairs and tokens are the op chain's at planted NaNs and infinities (a NaN value any NaN)" },
+        .served = &.{ .{ .rows = 1, .n = 20000, .k = 256 }, .{ .rows = 2, .n = 20000, .k = 256 }, .{ .rows = 5, .n = 20000, .k = 256 } },
+    });
+    try kit.add(set, MarkovShardBest, &markov_shard_best_l, .{}, .{
+        .name = "dsv41 markov_shard_best (a rank's max and argmax + lo)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .f32,
+        .served = &.{ .{ .rows = 1, .n = 0, .k = 1 }, .{ .rows = 1, .n = 64640, .k = 1 } },
+    });
+    try kit.add(set, MarkovShardFinal, &markov_shard_final_l, .{}, .{
+        .name = "dsv41 markov_shard_final (tokens, confidence logits)",
+        .accum = .f32,
+        .depth = depthNK,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .u32, .count = rowsOnly }, .{ .elem = .f32, .count = rowsOnly } },
+        .replaces = "a tensor rank's draft argmax pick and confidence matmul",
+        .served = &.{ .{ .rows = 1, .n = DIM, .k = 256 }, .{ .rows = 5, .n = DIM, .k = 256 } },
+    });
+}
+
+fn mksPairCount(_: Shape) usize {
+    return MK_NT * 2;
+}
+fn mksToks(s: Shape) usize {
+    return s.rows - 1;
+}
+
+fn registerActRows(set: *kc.Set) !void {
+    inline for (.{ true, false }) |weighted| try kit.add(set, MoeActRows, &act_rows_l, .{ .weighted = weighted }, .{
+        .name = if (weighted) "dsv41 moe_act_rows (decode clamped SwiGLU x weight, the op chain's words)" else "dsv41 moe_act_rows (decode clamped SwiGLU, the shared expert's)",
+        .accum = .none,
+        .depth = depthOne,
+        .ops = 12,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 15, .n = INTER / 2, .k = 1 }, .{ .rows = 5, .n = INTER / 2, .k = 1 }, .{ .rows = 45, .n = INTER / 2, .k = 1 }, .{ .rows = 15, .n = INTER, .k = 1 } },
+    });
 }
 
 pub fn register(set: *kc.Set) !void {
@@ -5426,6 +5965,8 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 102, .n = INTER, .k = 1 }, .{ .rows = 7, .n = 64, .k = 1 } },
         .known = swiglu_nan,
     });
+    try registerActRows(set);
+    try registerMarkovShard(set);
     try kit.add(set, MoeCombine, &combine_l, .{}, .{
         .name = "dsv41 moe_combine (prefill unsort + K-sum + shared)",
         .accum = .f32,
@@ -6275,6 +6816,12 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     {
         const r = try ours(MoeAct, a, &act_l, .{}, .{ .rows = 7, .n = 64, .k = 1 });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_act_kernel, r.c.args[0..3], &.{ 7, 1, 64 }, act, 7 * 64, &.{.{ .name = "N", .v = 64 }})});
+    }
+    {
+        const r = try ours(MoeActRows, a, &act_rows_l, .{}, .{ .rows = 7, .n = 64, .k = 1 });
+        const kern = try v41.buildKernel("dsv41_moe_act_rows", &v41.MOE_ACT_ROWS_INS, &.{"out"}, v41.MOE_ACT_ROWS_SOURCE, "");
+        defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+        try Expect.same(r.c, r.bytes, &.{try v41.launchActRows(&sc, kern, r.c.args[0], r.c.args[1], r.c.args[2], r.c.args[3], 7, 64, true)});
     }
     {
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });

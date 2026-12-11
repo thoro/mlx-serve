@@ -532,7 +532,124 @@ METAL_FUNC void gather_seg(
 // device memory (rows past the tile are clamped to its last row and never
 // stored) and 16-row fragments without rows of the tile are skipped.
 // Requires K % 64 == 0 and N % 64 == 0.
-template <typename T, typename Q, typename G>
+// One 64-deep K step of `gather_db` / `gather_mapped_db` from the weight tile at `wb`: the same fragment loads and MMAs.
+template <typename T, typename WT, int BKP, typename DTile, typename XOff>
+METAL_FUNC void db_step(
+    thread DTile& D,
+    const threadgroup WT* wb,
+    const device T* xs,
+    thread const XOff& x_off,
+    const short m_frags,
+    const int kb) {
+  STEEL_PRAGMA_UNROLL
+  for (short kk1 = 0; kk1 < 64; kk1 += kSK) {
+    NAXTile<WT, kTN, 2> Btile;
+    Btile.template load<WT, BKP, 1>(wb + kk1);
+    const int k = kb * 64 + kk1;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kTM; i++) {
+      if (i < m_frags) {
+        NAXTile<T, 1, 2> Atile;
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; h++) {
+          const device T* xp = xs + x_off[i][h] + k;
+          const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+          const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; c++) {
+            Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+            Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+          }
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short kk = 0; kk < 2; kk++) {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kTN; j += 2) {
+            BaseNAXFrag::mma(
+                D.frag_at(i, j),
+                D.frag_at(i, j + 1),
+                Atile.frag_at(0, kk),
+                metal::bool_constant<false>{},
+                Btile.frag_at(j, kk),
+                Btile.frag_at(j + 1, kk),
+                metal::bool_constant<true>{});
+          }
+        }
+      }
+    }
+  }
+}
+
+// The K loop of a double-buffered gather with two loaders: `la` holds the even steps, `lb` the odd ones, and the
+// fetch of step k + 2 is issued before step k's MMAs. Buffer k & 1 holds step k, written after step k - 1's MMAs.
+template <typename T, typename Q, typename G, typename Loader, typename XOff, typename DTile>
+METAL_FUNC void gather_db_depth2(
+    thread Loader& la,
+    const bool loads,
+    const int K_it,
+    threadgroup typename Q::WT* Ws,
+    const threadgroup typename Q::WT* wsg,
+    const device T* xs,
+    thread const XOff& x_off,
+    const short m_frags,
+    thread DTile& D) {
+  using WT = typename Q::WT;
+  constexpr int BKP = G::kBK + 16 / sizeof(WT);
+  constexpr int kTile = kBN * BKP;
+  Loader lb = la;
+  if (loads) {
+    la.fetch(0);
+    la.store(Ws);
+    if (K_it > 1) lb.fetch(1);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int kb = 0; kb < K_it; kb += 2) {
+    if (loads && kb + 2 < K_it) la.fetch(kb + 2);
+    db_step<T, WT, BKP>(D, wsg, xs, x_off, m_frags, kb);
+    if (loads && kb + 1 < K_it) lb.store(Ws + kTile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kb + 1 >= K_it) break;
+    if (loads && kb + 3 < K_it) lb.fetch(kb + 3);
+    db_step<T, WT, BKP>(D, wsg + kTile, xs, x_off, m_frags, kb + 1);
+    if (loads && kb + 2 < K_it) la.store(Ws);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// The K loop of a gather with one weight buffer (`sb`): the next step's words read into registers before this step's
+// MMAs, stored after a barrier once every simdgroup has read the buffer: db's MMAs and order, half its threadgroup memory.
+template <typename T, typename Q, typename G, typename Loader, typename XOff, typename DTile>
+METAL_FUNC void gather_db_single(
+    thread Loader& la,
+    const bool loads,
+    const int K_it,
+    threadgroup typename Q::WT* Ws,
+    const threadgroup typename Q::WT* wsg,
+    const device T* xs,
+    thread const XOff& x_off,
+    const short m_frags,
+    thread DTile& D) {
+  using WT = typename Q::WT;
+  constexpr int BKP = G::kBK + 16 / sizeof(WT);
+  if (loads) {
+    la.fetch(0);
+    la.store(Ws);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int kb = 0; kb < K_it; kb++) {
+    const bool more = kb + 1 < K_it;
+    if (loads && more) la.fetch(kb + 1);
+    db_step<T, WT, BKP>(D, wsg, xs, x_off, m_frags, kb);
+    if (!more) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (loads) la.store(Ws);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// DEPTH 2: two loaders take turns, so step k + 2's words are read while step k runs (two steps of loads in
+// flight, not one); DEPTH 3: one weight buffer (`gather_db_single`). The same weight tiles and MMAs in the same order.
+template <typename T, typename Q, typename G, int DEPTH = 1>
 METAL_FUNC void gather_db(
     const device T* x,
     const device uint8_t* w,
@@ -584,6 +701,11 @@ METAL_FUNC void gather_db(
   NAXTile<float, kTM, kTN> D;
   D.clear();
 
+  if constexpr (DEPTH == 3) {
+    gather_db_single<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
+  } else if constexpr (DEPTH == 2) {
+    gather_db_depth2<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
+  } else {
   if (loads) {
     loader.fetch(0);
     loader.store(Ws);
@@ -636,6 +758,7 @@ METAL_FUNC void gather_db(
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   }
 
   device T* yb = y + size_t(row_start + m0) * N + y_col + kSN * (sgid % kWN);

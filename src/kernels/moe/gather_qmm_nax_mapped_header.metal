@@ -274,7 +274,8 @@ METAL_FUNC void gather_mapped_seg(
   });
 }
 
-template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false, bool F32ACT = false>
+// DEPTH 2: `gather_db`'s two loaders (`gather_db_depth2`); DEPTH 3: one buffer (`gather_db_single`). The same MMAs.
+template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false, bool F32ACT = false, int DEPTH = 1>
 METAL_FUNC void gather_mapped_db(
     const device T* x,
     const device uint32_t* rmap,
@@ -347,6 +348,11 @@ METAL_FUNC void gather_mapped_db(
   NAXTile<float, kTM, kTN> D;
   D.clear();
 
+  if constexpr (DEPTH == 3) {
+    gather_db_single<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
+  } else if constexpr (DEPTH == 2) {
+    gather_db_depth2<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
+  } else {
   if (loads) {
     loader.fetch(0);
     loader.store(Ws);
@@ -399,6 +405,7 @@ METAL_FUNC void gather_mapped_db(
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   }
 
   if constexpr (kPair) {

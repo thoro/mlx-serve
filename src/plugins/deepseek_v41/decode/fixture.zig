@@ -2985,7 +2985,7 @@ pub const Group = struct {
         return acc;
     }
 
-    fn gather(x: A) anyerror!A {
+    pub fn gather(x: A) anyerror!A {
         const k = try keep(x, .gather);
         var xs: [max]A = undefined;
         var zeros: [max]A = @splat(none);
