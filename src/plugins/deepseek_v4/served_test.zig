@@ -1644,6 +1644,50 @@ test "deepseek_v41 served: dsv41-solo-backoff caps the plain ticks a lone reques
     }
 }
 
+test "deepseek_v41 served: under dsv41-solo-block a lone request's short block drafts its tokens, and a round that verifies them all restores the model's" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const on = env.override(.MLX_SERVE_DSV41_SOLO_COSTS, "1");
+    defer on.restore();
+    const d = env.override(.MLX_SERVE_DIAG, "dsv41-solo-block=2,dsv41-solo-raw-head");
+    defer d.restore();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 };
+    var tok: Tokenizer = undefined;
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+    defer p.close();
+    const m = intree.dsv41(&p.xfm).?;
+    var s: Slot = undefined;
+    try s.init();
+    defer s.kv.deinit();
+    var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, &prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = &prompt });
+    defer gen.deinit(a);
+    const pol = &gen.dspark_pol.?;
+    pol.lone_block = .{ .block = 2 };
+    var rounds: u64 = 0;
+    var ticks: usize = 0;
+    while (ticks < 24) : (ticks += 1) {
+        const before = gen.dspark_stats.rows;
+        const was = pol.lone_block.block;
+        const r = (try gen.nextDspark(a)) orelse return error.RoundsEnded;
+        a.free(r.tokens);
+        try testing.expectEqual(@as(usize, 0), m.lone_block);
+        for (gen.dspark_stats.rows, before, 0..) |n, b, rows| if (n > b) {
+            rounds += 1;
+            // A round at the short block verifies at most its 2 drafts; one that verified both goes back to the model's.
+            if (was == 2) try testing.expect(rows <= 3);
+            if (was == 2 and rows == 3) try testing.expectEqual(@as(u32, 0), pol.lone_block.block);
+        };
+        pol.drafting.owed = 0;
+    }
+    try testing.expect(rounds > 0);
+}
+
 test "deepseek_v41 served: bucketed group rounds of 16 slots price their verify on the table, teach each slot's counts and keep each slot's cache" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");

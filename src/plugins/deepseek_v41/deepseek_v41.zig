@@ -595,6 +595,9 @@ pub const Dsv41Model = struct {
     /// A group draft's block (`dspark-group-block`, rank 0's plan `TpPlan.group_block`; 0: `ds_block`): a measurement of
     /// shorter group drafts. Draft-only: the verified words never read a draft's length.
     ds_group_block: usize = 0,
+    /// The block of the next lone draft rank 0 makes (`dsv41-solo-block`, set by the engine around it; 0: `ds_block`). A
+    /// sharded draft tells the other ranks its block in its message.
+    lone_block: usize = 0,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -2445,8 +2448,8 @@ const ClusterHooksState = struct {
     /// stepped, standing at `n`, its token rank 0's gathered on the GPU (`tpToken`); false when they cannot follow it
     /// and the step goes with its id (`tp_step`). Set by distributed.zig when every worker has a bell.
     tp_pipe: ?*const fn (gen: u64, n: usize) anyerror!bool = null,
-    /// Tensor parallel, rank 0, a sharded draft: the states `gens` at `p0s[k]` draft from `t1s[k]`.
-    tp_draft: ?*const fn (gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void = null,
+    /// Tensor parallel, rank 0, a sharded draft: the states `gens` at `p0s[k]` draft from `t1s[k]`, `block` tokens each.
+    tp_draft: ?*const fn (gens: []const u64, p0s: []const usize, t1s: []const u32, block: usize) anyerror!void = null,
     /// Tensor parallel, rank 0, a group round's verify kept up to `p0s[k]` on the states `gens` (`finishVerifyGroup`).
     tp_commit: ?*const fn (gens: []const u64, p0s: []const usize) anyerror!void = null,
     /// Tensor parallel, rank 0: one batched step over the states `gens`, each from `p0s[k]` with `chunks[k]`.
@@ -13378,6 +13381,8 @@ pub const DraftAhead = struct {
     n: usize,
     gen: u64,
     want_conf: bool,
+    /// The block it drafts (`loneBlockOf` at its launch).
+    block: usize = 0,
     ev: [3]A = .{ none, none, none },
     launch_ns: u64 = 0,
     pub fn deinit(self: *DraftAhead) void {
@@ -13434,13 +13439,16 @@ pub fn launchDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: 
     m.ablation = st.ablation;
     defer m.ablation = ablation_was;
     const t0 = monoUs();
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    m.ds_block = loneBlockOf(m);
     hostEntry(m);
     try tpDraft(m, &.{st}, &.{m.state_gen}, &.{t1});
     engramAhead(m, st, &.{t1});
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, &.{st}, &.{t1}, false);
-    var a: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = wantsConfidence(m) };
+    var a: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = wantsConfidence(m), .block = m.ds_block };
     errdefer a.deinit();
     hold(&a.ev[0], g.ids);
     hold(&a.ev[1], g.conf);
@@ -13459,10 +13467,13 @@ pub fn takeDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u3
     var a = m.ahead orelse return null;
     m.ahead = null;
     defer a.deinit();
-    if (m.dec_state == null or st != &m.dec_state.? or a.gen != m.state_gen or a.n != st.n or a.t1 != t1) {
+    if (m.dec_state == null or st != &m.dec_state.? or a.gen != m.state_gen or a.n != st.n or a.t1 != t1 or a.block != loneBlockOf(m)) {
         m.ahead_dropped += 1;
         return null;
     }
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    m.ds_block = a.block;
     const t0 = monoUs();
     defer m.ds_draft_ns = a.launch_ns + @as(u64, @intCast((monoUs() - t0) * 1000));
     try evalAll(a.ev[0..2]);
@@ -13588,6 +13599,9 @@ pub fn dropGroupAhead(m: *Dsv41Model) void {
 /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
 /// by its gen: only the module's own state drafts alone.
 fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_logits: bool) !DsparkDraft {
+    const block_was = m.ds_block;
+    defer m.ds_block = block_was;
+    m.ds_block = loneBlockOf(m);
     if (m.draft_shard) {
         if (m.dec_state == null or st != &m.dec_state.?) return error.Dsv41TpStateNotLive;
         var out: [1]DsparkDraft = undefined;
@@ -13762,12 +13776,12 @@ fn tpDraft(m: *const Dsv41Model, states: []const *State, gens: []const u64, t1s:
     const send = clusterHooks().tp_draft orelse return error.DsvTpNotJoined;
     var p0s: [region_rows]usize = undefined;
     for (states, p0s[0..states.len]) |st, *p| p.* = st.n;
-    try send(gens, p0s[0..states.len], t1s);
+    try send(gens, p0s[0..states.len], t1s, m.ds_block);
 }
 
 /// Tensor-parallel rank past 0: rank 0's sharded draft over its states `gens`, each first brought to `p0s[k]` as rank
 /// 0 kept its open verify; the draft's sums and gathers meet rank 0's and its drafts are dropped.
-pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, t1s: []const u32) !void {
+pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, t1s: []const u32, sent_block: usize) !void {
     if (!m.draft_shard or gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
     var states: [region_rows]*State = undefined;
     for (gens, states[0..gens.len]) |g, *o| o.* = try tpStateOf(m, parked, g);
@@ -13778,6 +13792,9 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     const block_was = m.ds_block;
     defer m.ds_block = block_was;
     if (!lone and m.ds_group_block != 0) m.ds_block = m.ds_group_block;
+    // Rank 0's block where its message carries one (0: an older rank 0's, the plan's).
+    if (sent_block > block_was) return error.DistPeerDiverged;
+    if (sent_block != 0) m.ds_block = sent_block;
     hostEntry(m);
     if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
@@ -14198,6 +14215,11 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 /// The drafts a group round's staged slot gets (`ds_group_block`, else the model's block).
 pub fn groupBlock(m: *const Dsv41Model) usize {
     return if (m.ds_group_block != 0) m.ds_group_block else m.ds_block;
+}
+
+/// A lone draft's block: `lone_block` where the engine set one, never past the model's.
+pub fn loneBlockOf(m: *const Dsv41Model) usize {
+    return if (m.lone_block != 0) @min(m.lone_block, m.ds_block) else m.ds_block;
 }
 
 pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize) !void {

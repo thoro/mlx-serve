@@ -152,6 +152,27 @@ pub const Drafting = struct {
     }
 };
 
+/// A lone request's draft block under `dsv41-solo-block=short`: `ROUNDS` rounds in a row at the model's block that verify
+/// fewer than `short` drafts draft `short` tokens from then on; a round that verifies all of them goes back to the model's.
+pub const LoneBlock = struct {
+    pub const ROUNDS = 4;
+    /// The next draft's block; 0: the model's.
+    block: u32 = 0,
+    run: u32 = 0,
+
+    pub fn next(self: *LoneBlock, short: u32, verified: u32) void {
+        if (self.block != 0) {
+            if (verified >= self.block) self.block = 0;
+            return;
+        }
+        self.run = if (verified < short) self.run + 1 else 0;
+        if (self.run >= ROUNDS) {
+            self.block = short;
+            self.run = 0;
+        }
+    }
+};
+
 /// Rows one DSpark group round verifies in all: every slot's whole block (the module's `batch_rows`).
 pub const MAX_GROUP_ROWS: u32 = 256;
 
@@ -1146,6 +1167,29 @@ test "Drafting.cap: however long the losses run, a capped backoff owes at most n
     d.cap(2);
     d.record(300, 10);
     try testing.expect(d.shouldDraft());
+}
+
+test "LoneBlock: four short rounds in a row shorten the block, a round that verifies the whole short block restores it" {
+    var b = LoneBlock{};
+    // Prose-like: one or two drafts verified a round.
+    for ([_]u32{ 1, 2, 0 }) |v| {
+        b.next(3, v);
+        try testing.expectEqual(@as(u32, 0), b.block);
+    }
+    // A deep round breaks the run.
+    b.next(3, 4);
+    for (0..3) |_| b.next(3, 2);
+    try testing.expectEqual(@as(u32, 0), b.block);
+    b.next(3, 1);
+    try testing.expectEqual(@as(u32, 3), b.block);
+    // Short rounds keep it short; a round that verifies all 3 goes back to the model's.
+    b.next(3, 2);
+    try testing.expectEqual(@as(u32, 3), b.block);
+    b.next(3, 3);
+    try testing.expectEqual(@as(u32, 0), b.block);
+    // Code-like: deep rounds never shorten it.
+    for (0..20) |k| b.next(3, @intCast(3 + k % 3));
+    try testing.expectEqual(@as(u32, 0), b.block);
 }
 
 test "Drafting: a thin win with scattered misses keeps drafting, because the rounds are weighed by their time" {

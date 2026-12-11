@@ -68,13 +68,15 @@ const Sent = struct {
     var p0s: [dsv41.region_rows]usize = undefined;
     var t1s: [dsv41.region_rows]u32 = undefined;
     var n: usize = 0;
+    var block: usize = 0;
     var sends: usize = 0;
 
-    fn send(gens_: []const u64, p0s_: []const usize, t1s_: []const u32) anyerror!void {
+    fn send(gens_: []const u64, p0s_: []const usize, t1s_: []const u32, block_: usize) anyerror!void {
         n = gens_.len;
         @memcpy(gens[0..n], gens_);
         @memcpy(p0s[0..n], p0s_);
         @memcpy(t1s[0..n], t1s_);
+        block = block_;
         sends += 1;
     }
 };
@@ -102,7 +104,7 @@ fn groupDraft(gpa: std.mem.Allocator, ms: *Models, states: [ranks][]const *dsv41
             for (states[0], Sent.p0s[0..n]) |st, p| try testing.expectEqual(st.n, p);
             continue;
         }
-        try dsv41.tpWorkerDraft(ms.rank[r].m, gpa, &parked[r], Sent.gens[0..n], Sent.p0s[0..n], Sent.t1s[0..n]);
+        try dsv41.tpWorkerDraft(ms.rank[r].m, gpa, &parked[r], Sent.gens[0..n], Sent.p0s[0..n], Sent.t1s[0..n], Sent.block);
     };
     try Group.expectSettled();
     have = false;
@@ -268,6 +270,72 @@ test "dsv41 draft shard: four ranks draft the unsharded draft's ids, one state a
         seconds[0].n += 1;
         for (worker_second) |st| st.n += 1;
     }
+}
+
+/// Rank 0's lone draft of its live state from `t1` at its `lone_block` and the workers' `tpWorkerDraft` of it, the
+/// workers told the block `told` (null: what rank 0 sent); `out` is rank 0's draft. The group checks its collectives.
+fn loneDraft(gpa: std.mem.Allocator, ms: *Models, parked: []dsv41.Parked, t1: u32, told: ?usize, out: *dsv41.DsparkDraft) !void {
+    dsv41.clusterHooks().tp_draft = &Sent.send;
+    defer dsv41.clusterHooks().tp_draft = null;
+    Group.join(ranks);
+    defer Group.leave();
+    var have = false;
+    errdefer if (have) out.deinit(gpa);
+    for (0..2 * ms.whole.m.n_mtp + ms.whole.m.ds_block + 2) |_| for (0..ranks) |r| {
+        Group.begin(r);
+        if (r == 0) {
+            if (have) out.deinit(gpa);
+            have = false;
+            out.* = try dsv41.dsparkDraft(ms.rank[0].m, gpa, ms.rank[0].state(), t1);
+            have = true;
+            continue;
+        }
+        try dsv41.tpWorkerDraft(ms.rank[r].m, gpa, &parked[r], Sent.gens[0..1], Sent.p0s[0..1], Sent.t1s[0..1], told orelse Sent.block);
+    };
+    try Group.expectSettled();
+}
+
+test "dsv41 draft shard: a lone draft at a lone block of 3 (dsv41-solo-block) is the unsharded 3-token draft on every rank, its block in the draft message; control: a worker at the model's block issues other collectives" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{});
+    defer ms.deinit();
+    for (ms.all()) |fx| fx.m.ds_want_conf = fx == ms.whole or fx == ms.rank[0];
+    var parked: [ranks]dsv41.Parked = undefined;
+    for (&parked) |*p| p.* = .init(gpa);
+    defer for (&parked, 0..) |*p, r| if (r == 0) p.deinit() else dsv41.dropParked(p);
+    const block = ms.whole.m.ds_block;
+    const t1: u32 = 77;
+    // The unsharded draft of a 3-token block, and of the model's.
+    var want: [2]dsv41.DsparkDraft = undefined;
+    ms.whole.m.lone_block = 3;
+    want[0] = try dsv41.dsparkDraft(ms.whole.m, gpa, ms.whole.state(), t1);
+    defer want[0].deinit(gpa);
+    ms.whole.m.lone_block = 0;
+    want[1] = try dsv41.dsparkDraft(ms.whole.m, gpa, ms.whole.state(), t1);
+    defer want[1].deinit(gpa);
+    try testing.expectEqual(@as(usize, 4), want[0].ids.len);
+    try testing.expectEqual(block + 1, want[1].ids.len);
+    try testing.expectEqual(block, ms.whole.m.ds_block);
+    for ([_]usize{ 3, 0 }, 0..) |lone, k| {
+        ms.rank[0].m.lone_block = lone;
+        defer ms.rank[0].m.lone_block = 0;
+        var got: dsv41.DsparkDraft = undefined;
+        try loneDraft(gpa, &ms, &parked, t1, null, &got);
+        defer got.deinit(gpa);
+        try testing.expectEqual(if (lone != 0) lone else block, Sent.block);
+        try testing.expectEqual(block, ms.rank[0].m.ds_block);
+        for (ms.rank[1..]) |rf| try testing.expectEqual(block, rf.m.ds_block);
+        try expectSameIds(want[k .. k + 1], (&got)[0..1]);
+    }
+    // Control: rank 0 drafts 3, a worker told no block drafts the model's 5 and meets other collectives.
+    ms.rank[0].m.lone_block = 3;
+    defer ms.rank[0].m.lone_block = 0;
+    var got: dsv41.DsparkDraft = undefined;
+    if (loneDraft(gpa, &ms, &parked, t1, 0, &got)) |_| {
+        got.deinit(gpa);
+        return error.ControlPassed;
+    } else |_| {}
 }
 
 /// What rank 0 tells the workers when a group round accepts (`ClusterHooksState.tp_commit`).
@@ -673,6 +741,36 @@ test "dsv41 draft ahead: a tensor rank's lone draft launched ahead is the lone d
     try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1));
 }
 
+test "dsv41 draft ahead: a lone draft launched at a lone block of 3 is that block's lone draft, taken only at that block" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 1, .size = 2 }, .experts = 8, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    const block = m.ds_block;
+    const st = fx.state();
+    const t1: u32 = 77;
+    m.lone_block = 3;
+    defer m.lone_block = 0;
+    var want = try dsv41.dsparkDraft(m, gpa, st, t1);
+    defer want.deinit(gpa);
+    try testing.expectEqual(@as(usize, 4), want.ids.len);
+    try dsv41.launchDraftAhead(m, gpa, st, t1);
+    var got = (try dsv41.takeDraftAhead(m, gpa, st, t1)).?;
+    defer got.deinit(gpa);
+    try testing.expectEqualSlices(u32, want.ids, got.ids);
+    try testing.expectEqualSlices(u32, @ptrCast(want.confidence), @ptrCast(got.confidence));
+    try testing.expectEqual(block, m.ds_block);
+    // Planted: launched at 3, read where the next draft is the model's block: let go.
+    try dsv41.launchDraftAhead(m, gpa, st, t1);
+    m.lone_block = 0;
+    try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1));
+    try testing.expect(m.ahead == null and m.ahead_dropped == 1 and m.ahead_taken == 1);
+}
+
 test "dsv41 draft ahead: a tensor rank's group draft launched ahead gives each state its group draft, in any order and for a subset; a state it did not draft, or another block, is refused" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1011,7 +1109,7 @@ const Alone = struct {
         try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, mlx.gpuStream()));
         return o;
     }
-    fn send(_: []const u64, _: []const usize, _: []const u32) anyerror!void {}
+    fn send(_: []const u64, _: []const usize, _: []const u32, _: usize) anyerror!void {}
 };
 
 fn draftMs(fx: *fixture.Fixture, n: usize) !f64 {
