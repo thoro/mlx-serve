@@ -576,6 +576,9 @@ pub const Dsv41Model = struct {
     armed: std.AutoHashMapUnmanaged(u64, Armed) = .empty,
     /// The rows the next call brings when this module cut a chunk itself (`extendCold`): what the read-ahead reads.
     next_rows: ?usize = null,
+    /// `dsv41-tail-ahead`: rank 0 reads a prompt's last chunk ahead with the short tail the engine merges into it
+    /// (`wideNextFor`).
+    tail_ahead: bool = false,
     /// The chunk plan (`plan`): the whole layout's rows being read in after a prompt (`WarmWhole`), one at a time.
     warm_job: ?*WarmWhole = null,
     /// A tensor worker's step: whether rank 0's chunk replays its decoder tail (`cedTail`), whatever this rank's own
@@ -2709,6 +2712,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.picks_hide = m.seq_halves and opts.tensor.picks_hide;
     m.plan = opts.tensor.plan;
     m.tail_ride = opts.tensor.tail_ride;
+    m.tail_ahead = env.on(.DSV41_TAIL_AHEAD);
     m.pair_line = line;
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
@@ -2756,6 +2760,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.picks_hide) log.info("deepseek_v41: skewed halves: a half's index picks cross under the other half's work and its own next group (rank 0's plan)\n", .{});
     if (m.plan) log.info("deepseek_v41: chunk plan: a chunk with its Engram rows cached runs whole, halves are cut where they pad the fewest expert rows (rank 0's plan)\n", .{});
     if (m.tail_ride) log.info("deepseek_v41: tail ride: a step past {d} rows keeps no expert call under {d} rows and no router call under {d}, a prompt's tail of {d} to {d} rows is a chunk of its own (rank 0's plan)\n", .{ MOE_ROWS, seq_split.ride_rows, tailAlone(m).?.max, seq_split.ride_rows, tailAlone(m).?.max - 1 });
+    if (m.tail_ahead) log.info("deepseek_v41: tail ahead: rank 0 reads a prompt's last chunk ahead with the tail under {d} rows merged into it (dsv41-tail-ahead)\n", .{seq_split.ride_rows});
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
@@ -12220,12 +12225,14 @@ pub fn leadRows(L: usize, read_ahead: bool) usize {
 const LEAD_MIN: usize = 4096;
 
 /// The rows of the driver's next chunk after one that ends at `p1` where the driver stops it before a tail that runs
-/// alone (`wide_tail.alone` of `own`); else null.
-fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone) ?usize {
+/// alone (`wide_tail.alone` of `own`), or with `merge` where it takes the prompt's tail under `merge` rows; else null.
+fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone, merge: usize) ?usize {
     if (prompt_len < p1 + 2) return null;
     const prefix = prompt_len - 1;
     const rest = @min(p1 + chunk, prefix);
-    const end = wide_tail.alone(own, p1, prefix, rest);
+    // The engine merges a tail under `merge` rows into the prompt's last chunk (`nextChunkEnd`).
+    const merged = if (rest < prefix and prefix - rest < merge) prefix else rest;
+    const end = wide_tail.alone(own, p1, prefix, merged);
     return if (end != rest) end - p1 else null;
 }
 
@@ -12233,7 +12240,7 @@ fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone
 /// is wider than this one.
 fn wideNextRows(m: *const Dsv41Model, st: *const State, p1: usize, chunk: usize) ?usize {
     const a = armedOf(m, st) orelse return null;
-    return wideNextFor(a.prompt.len, p1, chunk, tailAlone(m));
+    return wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0);
 }
 
 fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32, images: bool) usize {
@@ -20980,21 +20987,28 @@ test "dsv41 tail ride: a step past 8192 rows keeps no tail under 512 rows as its
     try testing.expectError(error.DistBadMessage, TpPlan.parse(plan.word() | (1 << 23)));
 }
 
-test "dsv41 tail ride: rank 0 reads ahead at the width of a chunk the driver stops before a tail that runs alone" {
+test "dsv41 tail ride: rank 0 reads ahead at the width of a chunk the driver stops before a tail that runs alone, and with dsv41-tail-ahead of a last chunk that merges a short tail" {
     var m = planModelForTest(0);
     m.half_wide = true;
     m.tail_ride = true;
     const own = tailAlone(&m);
+    const merge = seq_split.ride_rows;
     // 32768 + 8192 + 1000 rows at 32768-row chunks: the second chunk is 8192 rows, and the tail follows as its own.
-    try testing.expectEqual(@as(?usize, 8192), wideNextFor(41961, 32768, 32768, own));
-    try testing.expectEqual(@as(?usize, null), wideNextFor(41961, 40960, 8192, own));
+    try testing.expectEqual(@as(?usize, 8192), wideNextFor(41961, 32768, 32768, own, 0));
+    try testing.expectEqual(@as(?usize, null), wideNextFor(41961, 40960, 8192, own, 0));
     // A tail the engine merges and one on the regular kernels stay in the prompt's rest.
-    try testing.expectEqual(@as(?usize, null), wideNextFor(32768 + 8192 + 300 + 1, 32768, 32768, own));
-    try testing.expectEqual(@as(?usize, null), wideNextFor(32768 + 8192 + 1707 + 1, 32768, 32768, own));
-    // Walk the driver's chunks (`wide_tail.alone` over `wide_tail.end`, the tail bound a first chunk's) for many
-    // prompts. Each chunk after the first is the rows read ahead for it, less the driver's own last token where they
-    // ran into it, and a tail in the range is always the last chunk.
-    {
+    try testing.expectEqual(@as(?usize, null), wideNextFor(32768 + 8192 + 300 + 1, 32768, 32768, own, merge));
+    try testing.expectEqual(@as(?usize, null), wideNextFor(32768 + 8192 + 1707 + 1, 32768, 32768, own, merge));
+    // The 262k prompt: its last chunk takes the 75-row tail; read ahead at 32843 rows only with the merge.
+    try testing.expectEqual(@as(?usize, 32843), wideNextFor(262220, 229376, 32768, own, merge));
+    try testing.expectEqual(@as(?usize, null), wideNextFor(262220, 229376, 32768, own, 0));
+    try testing.expectEqual(@as(?usize, null), wideNextFor(262220 + 512, 229376, 32768, own, merge));
+    // Walk the driver's chunks (`nextChunkEnd`'s merge of a tail under 512 rows, `wide_tail.end` with a first
+    // chunk's bound, `wide_tail.alone`) for many prompts. With the merge each chunk after the first is the rows read
+    // ahead for it, less the driver's own last token where they ran into it; without it a last chunk that merged a
+    // tail is not. A tail in the range is always the last chunk.
+    for ([_]usize{ merge, 0 }) |ahead_merge| {
+        var short: usize = 0;
         var prompt: usize = 16386;
         while (prompt < 200000) : (prompt += 331) {
             const chunk: usize = 32768;
@@ -21004,16 +21018,19 @@ test "dsv41 tail ride: rank 0 reads ahead at the width of a chunk the driver sto
             var last: usize = 0;
             while (pos < prefix) {
                 const bound: usize = if (pos == 0) 16384 else 0;
-                const end = wide_tail.alone(own, pos, prefix, wide_tail.end(pos, prefix, chunk, @min(pos + chunk, prefix), bound));
+                const own_end = @min(pos + chunk, prefix);
+                const merged = if (own_end < prefix and prefix - own_end < merge) prefix else own_end;
+                const end = wide_tail.alone(own, pos, prefix, wide_tail.end(pos, prefix, chunk, merged, bound));
                 const rows = end - pos;
-                if (ahead) |w| try testing.expect(w == rows or (w == rows + 1 and end == prefix));
-                ahead = @min(prompt - end, wideNextFor(prompt, end, rows, own) orelse rows);
+                if (ahead) |w| short += @intFromBool(!(w == rows or (w == rows + 1 and end == prefix)));
+                ahead = @min(prompt - end, wideNextFor(prompt, end, rows, own, ahead_merge) orelse rows);
                 last = pos;
                 pos = end;
             }
             const tail = prefix % MOE_ROWS;
             if (tail >= own.?.min and tail < own.?.max and prefix > tail) try testing.expectEqual(prefix - tail, last);
         }
+        try testing.expectEqual(ahead_merge == 0, short > 0);
     }
 }
 

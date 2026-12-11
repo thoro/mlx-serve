@@ -1138,11 +1138,11 @@ fn planScatters(gpa: std.mem.Allocator, o: Opts, ends: []const usize) !usize {
     return n;
 }
 
-const RideArm = struct { ends: []const usize, ride: bool };
+const RideArm = struct { ends: []const usize, ride: bool, differ: bool = false };
 
 /// Runs `rows` rows on two ranks through the plain path over the steps ending at `plain`, then each arm's. An arm with
 /// the tail ride (`Opts.tail_ride`) must give the plain path's stream and caches word for word; one without it prints
-/// how many stream words it moves.
+/// how many stream words it moves (`differ`: it must move some).
 fn tailRideArms(gpa: std.mem.Allocator, rows: usize, plain: []const usize, arms: []const RideArm) !void {
     // The release's 384 experts: a short call gives them its own tiles, and the shared expert its quantized kernel.
     var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .half_wide = true, .plan = true, .seq_sum_run = 2, .moe_rows = 8192, .out_piece = true, .dense_keep = true, .moe_csort = true };
@@ -1166,6 +1166,7 @@ fn tailRideArms(gpa: std.mem.Allocator, rows: usize, plain: []const usize, arms:
             try std.testing.expect(same);
             try expectSameF32s(plain_caches, caches);
         }
+        if (arm.differ) try std.testing.expect(!same);
     }
 }
 
@@ -1207,6 +1208,19 @@ test "dsv41 tail ride: a tail the driver runs alone and an unsplit step's short 
     try tailRideArms(std.testing.allocator, led, &.{ 8192, 16384, led }, &.{
         .{ .ends = &.{ dsv41.leadRows(led, false), led }, .ride = false },
         .{ .ends = &.{ dsv41.leadRows(led, false), led }, .ride = true },
+    });
+}
+
+test "dsv41 tail ahead: a 32768-row chunk that merged a 75-row tail gives two ranks the plain path's stream and caches whole and led" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // The 262k prompt's last chunk. Read ahead at 32768 rows it leads with 16384 rows and runs the rest after them;
+    // with `dsv41-tail-ahead` all its rows are read ahead and it runs whole. The 8192-row chunks merge the tail into
+    // their last chunk, which leads with 4096 rows. Control: the whole chunk with the tail's experts in a call of their own.
+    const rows = 32768 + 75;
+    try tailRideArms(std.testing.allocator, rows, &.{ 8192, 16384, 24576, 24576 + dsv41.leadRows(8192 + 75, false), rows }, &.{
+        .{ .ends = &.{ dsv41.leadRows(rows, false), rows }, .ride = true },
+        .{ .ends = &.{rows}, .ride = true },
+        .{ .ends = &.{rows}, .ride = false, .differ = true },
     });
 }
 
