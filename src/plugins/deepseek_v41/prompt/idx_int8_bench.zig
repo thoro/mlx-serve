@@ -50,7 +50,7 @@ const Bed = struct {
         b.m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
         b.m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
         b.m.idx_direct_kernel = null;
-        b.m.idx_direct_mode = .direct;
+        b.m.idx_row_pairs = false;
         b.m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
         b.m.idx_i8_code_q_kernel = try dz.buildIdxI8CodeQKernel();
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -669,12 +669,12 @@ pub fn directParity() !void {
             var rsc = Scope.init(gpa, sc.s);
             defer rsc.deinit();
             const t0 = std.Io.Timestamp.now(io, .awake);
-            try dz.evalAll(&.{try dz.indexScoresWideAt(&rsc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl, null)});
+            try dz.evalAll(&.{try dz.indexScoresWideAt(&rsc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl)});
             if (rep > 0) ms[i][rep - 1] = pad_bench.msSince(io, t0);
         };
         for (arm_t[2..], 2..) |tl, i| {
             m.idx_direct_kernel = direct;
-            const wide = try dz.indexScoresWideAt(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl, null);
+            const wide = try dz.indexScoresWideAt(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl);
             m.idx_direct_kernel = null;
             const base = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
             const wd = try wordsDiffer(&sc, base, wide);
@@ -754,8 +754,6 @@ pub fn balanceParity() !void {
     defer _ = mlx.mlx_fast_metal_kernel_free(direct);
     const pairs = try dz.buildIdxPairKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(pairs);
-    const maxima = try dz.buildIdxBlockMaxKernel();
-    defer _ = mlx.mlx_fast_metal_kernel_free(maxima);
     defer {
         m.idx_nax_wide_i8_kernel = plain;
         m.idx_direct_kernel = null;
@@ -767,9 +765,9 @@ pub fn balanceParity() !void {
     try topk.probe(gpa, &tk, bed.sc.s);
     for ([_]usize{ 2, 8, 14 }) |li| {
         const mode = idx8.Balance.layer(li);
-        for ([_]usize{ 1025, 1056, 8192, 65536, 131072 }) |nb| {
+        for ([_]usize{ 1025, 1056, 8192, 131072 }) |nb| {
             const L: usize = if (nb <= 1056) 25 else 128;
-            const p0 = 2 * nb - L - (if (nb == 65536) @as(usize, 1027) else 7);
+            const p0 = 2 * nb - L - 7;
             var sc = Scope.init(gpa, bed.sc.s);
             defer sc.deinit();
             const in = try inputs(&bed, &sc, if (nb == 8192) .mixed else .coded, L, nb, &rare);
@@ -778,23 +776,12 @@ pub fn balanceParity() !void {
             m.idx_direct_kernel = null;
             const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, ref, null, null, in.w, ws, p0, 2);
             const pw = (try topk.selectWideG(&sc, .{}, &tk, want, p0, 2)) orelse return error.Declined;
-            for ([_]?mlx.mlx_fast_metal_kernel{ null, direct, pairs, maxima }, 0..) |dk, arm| {
-                m.idx_direct_mode = switch (arm) { 2 => .pairs, 3 => .block_max, else => .direct };
+            for ([_]?mlx.mlx_fast_metal_kernel{ null, direct, pairs }, 0..) |dk, arm| {
+                m.idx_row_pairs = arm == 2;
                 m.idx_direct_kernel = dk;
-                var peaks: A = .{ .ctx = null };
-                const got = try dz.indexScoresWideAt(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, p0, 2, null, &peaks);
-                try std.testing.expectEqual(arm == 3 and nb % 32 == 0, peaks.ctx != null);
+                const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, p0, 2);
                 try std.testing.expectEqual(0, try wordsDiffer(&sc, want, got));
-                const pg = (try topk.selectWideMax(&sc, .{}, &tk, got, peaks, p0, 2)) orelse return error.Declined;
-                if (peaks.ctx != null) {
-                    const expected = try sc.max(try sc.reshape(want, &.{ @intCast(L), @intCast(nb / 8), 8 }), -1, false);
-                    try std.testing.expectEqual(0, try wordsDiffer(&sc, expected, peaks));
-                    if (nb == 65536) {
-                        const bad = try sc.zeros(&.{ @intCast(L), @intCast(nb / 8) }, .float32);
-                        const moved = (try topk.selectWideMax(&sc, .{}, &tk, got, bad, p0, 2)) orelse return error.Declined;
-                        try std.testing.expect(try elemsDiffer(&sc, pw, moved) > 0);
-                    }
-                }
+                const pg = (try topk.selectWideG(&sc, .{}, &tk, got, p0, 2)) orelse return error.Declined;
                 try std.testing.expectEqual(0, try elemsDiffer(&sc, pw, pg));
             }
             // Plant a one-sided shift by labeling balanced keys as ordinary ones.
@@ -824,7 +811,7 @@ pub fn balanceParity() !void {
         var want: ?A = null;
         for (codes, 0..) |kc, i| {
             const qc = try dz.codeVectors(&sc, m, q, true, kc.balance);
-            m.idx_direct_mode = .direct;
+            m.idx_row_pairs = false;
             m.idx_direct_kernel = direct;
             const scores = try dz.indexScoresWide(&sc, m, q, in.keys, kc, qc, null, in.w, ws, p0, 2);
             try dz.evalAll(&.{scores});
@@ -835,8 +822,8 @@ pub fn balanceParity() !void {
         var times: [6][21]f64 = undefined;
         for (0..reps + 1) |rep| for (0..times.len) |j| {
             const arm = (rep + j) % times.len;
-            m.idx_direct_mode = if (arm >= 4) .pairs else .direct;
-            m.idx_direct_kernel = if (arm >= 4) pairs else if (arm >= 2) direct else null;
+            m.idx_row_pairs = arm >= 4;
+            m.idx_direct_kernel = if (m.idx_row_pairs) pairs else if (arm >= 2) direct else null;
             const kc = codes[arm % 2];
             var rs = Scope.init(gpa, sc.s);
             defer rs.deinit();
@@ -852,7 +839,7 @@ pub fn balanceParity() !void {
         };
         for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] layer={d} direct={} pairs={} balanced={} four scores + picks {d:.3} ms\n", .{ li, arm >= 2, arm >= 4, arm % 2 == 1, pad_bench.median(t[0..reps]) });
     }
-    try pad_bench.balanceSweep(@min(reps, 5), unit, direct, pairs, maxima);
+    try pad_bench.balanceSweep(@min(reps, 5), unit, direct, pairs);
 }
 
 pub fn balanceInput(sc: *Scope, li: usize, comptime L: usize) !A {

@@ -94,7 +94,7 @@ pub const Kernels = struct {
 /// One call: the scores `[R, n]` f32 of rows at positions p0.. (a row r sees the ids below (p0 + r + 1) / ratio), or with
 /// `cand` (the candidate source's blocks `[R, kb]` i32) the `[R, kb * bs]` scores gathered to those blocks.
 /// `made`: this is the candidate source, which also returns its blocks when it has more than `kb`.
-pub const Args = struct { scores: A, peaks: A = none, cand: A = none, p0: usize, ratio: usize, made: bool = false };
+pub const Args = struct { scores: A, cand: A = none, p0: usize, ratio: usize, made: bool = false };
 
 /// `picks` `[R, k]` i32: ids ascending (ties to the lower id), -1 past a row's reach and as padding. `cand` `[R, kb]`
 /// i32: the candidate blocks ascending, -1 padded; `none` unless made.
@@ -221,11 +221,7 @@ pub fn selectWide(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, sco
 }
 
 pub fn selectWideG(sc: *Scope, g: Geom, k: *const Kernels, scores: A, p0: usize, ratio: usize) !?A {
-    return selectWideMax(sc, g, k, scores, none, p0, ratio);
-}
-
-pub fn selectWideMax(sc: *Scope, g: Geom, k: *const Kernels, scores: A, peaks: A, p0: usize, ratio: usize) !?A {
-    const out = (try selectRows(sc, g, k, .{ .scores = scores, .peaks = peaks, .p0 = p0, .ratio = ratio }, wide_rows)) orelse return null;
+    const out = (try selectRows(sc, g, k, .{ .scores = scores, .p0 = p0, .ratio = ratio }, wide_rows)) orelse return null;
     return out.picks;
 }
 
@@ -254,17 +250,7 @@ fn selectRows(sc: *Scope, g: Geom, k: *const Kernels, a: Args, max_rows: usize) 
         out = try run(sc, k.blocks, &.{ a.scores, meta }, plan);
     } else {
         const long = longPlans(g, tg, rows, n, kbl) orelse return null;
-        // The first pass sees one score per block. The merge still picks from the original scores.
-        const pairs = if (a.peaks.ctx != null and g.bs == 8 and !made) blk: {
-            const shape = mlx.getShape(a.peaks);
-            if (n % 8 != 0 or shape.len != 2 or shape[0] != sh[0] or shape[1] != @divExact(sh[1], 8)) return null;
-            const pos = @import("../prompt/idx_int8.zig").blockMeta(a.p0, a.ratio);
-            const pm = try keep(sc, mlx.mlx_array_new_data(&[_]i32{ ci(pos.p0), ci(pos.ratio) }, &[_]c_int{2}, 1, .int32));
-            var single = g;
-            single.bs = 1;
-            const chunks = longPlans(single, tg, rows, n / 8, kbl) orelse return null;
-            break :blk try run(sc, k.chunk, &.{ a.peaks, pm }, chunks.chunk);
-        } else try run(sc, k.chunk, &.{ a.scores, meta }, long.chunk);
+        const pairs = try run(sc, k.chunk, &.{ a.scores, meta }, long.chunk);
         out = try run(sc, k.merge, &.{ a.scores, meta, pairs[0], pairs[1] }, long.merge);
     }
     return .{ .picks = out[0], .cand = if (made) out[1] else none };

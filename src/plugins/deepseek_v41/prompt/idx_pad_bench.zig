@@ -87,7 +87,7 @@ const Bed = struct {
         b.m.idx_nax_wide_gather_kernel = null;
         b.m.idx_nax_wide_i8_kernel = if (b.int8) try dz.buildIdxNaxWideI8Kernel() else null;
         b.m.idx_direct_kernel = null;
-        b.m.idx_direct_mode = .direct;
+        b.m.idx_row_pairs = false;
         b.m.idx_i8_code_kernel = if (b.int8) try dz.buildIdxI8CodeKernel() else null;
         b.m.idx_i8_code_q_kernel = if (b.int8) try dz.buildIdxI8CodeQKernel() else null;
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -160,12 +160,11 @@ const Bed = struct {
         // With key codes the scorer codes the launch's own query rows where the wide scorer casts them.
         const kc: ?dz.IdxCodes = if (codes) |c| .{ .c = try sc.slice(c.c, 0, 0, n), .e = try sc.slice(c.e, 0, 0, n), .n = n, .balance = c.balance } else null;
         const after: ?A = if (chain) |last| (if (last.ctx != null) last.* else null) else null;
-        var peaks: A = .{ .ctx = null };
-        const scores = try dz.indexScoresCoded(sc, &b.m, try sc.slice(b.q, 0, part, dz.SPAN), try sc.slice(b.keys, 0, 0, n), kc, null, after, try sc.slice(b.w, 0, part, dz.SPAN), ws, at, 2, &peaks);
+        const scores = try dz.indexScoresCoded(sc, &b.m, try sc.slice(b.q, 0, part, dz.SPAN), try sc.slice(b.keys, 0, 0, n), kc, null, after, try sc.slice(b.w, 0, part, dz.SPAN), ws, at, 2);
         if (chain) |last| last.* = scores;
         if (scores_only) return scores;
         // A pair picks on the block pipeline, and the int8 arms are a pair's.
-        if (arm == .blocks or onInt8(arm)) return (try dtopk.selectWideMax(sc, .{}, &b.blocks, scores, peaks, at, 2)) orelse return error.Declined;
+        if (arm == .blocks or onInt8(arm)) return (try dtopk.selectWideG(sc, .{}, &b.blocks, scores, at, 2)) orelse return error.Declined;
         return dz.topkRows(sc, &b.m, scores, topk);
     }
 
@@ -396,7 +395,7 @@ pub fn unitBench() !void {
 }
 
 /// A late chunk on one rank. Each layer sees the same keys, with one refused tile in about 44.
-pub fn balanceSweep(reps: usize, unit: mlx.mlx_fast_metal_kernel, direct: mlx.mlx_fast_metal_kernel, pairs: mlx.mlx_fast_metal_kernel, maxima: mlx.mlx_fast_metal_kernel) !void {
+pub fn balanceSweep(reps: usize, unit: mlx.mlx_fast_metal_kernel, direct: mlx.mlx_fast_metal_kernel, pairs: mlx.mlx_fast_metal_kernel) !void {
     const end = (928 * 1024 + chunk) / 2;
     var bed = try Bed.init(end);
     defer bed.deinit();
@@ -407,15 +406,14 @@ pub fn balanceSweep(reps: usize, unit: mlx.mlx_fast_metal_kernel, direct: mlx.ml
     var queries: [layers]A = undefined;
     for (&queries, li) |*q, l| q.* = try i8b.balanceInput(&bed.sc, l, dz.SPAN);
     const io = std.Io.Threaded.global_single_threaded.io();
-    var times: [5][5]f64 = undefined;
+    var times: [4][5]f64 = undefined;
     for (0..reps + 1) |rep| for (0..times.len) |j| {
         const arm = (rep + j) % times.len;
-        bed.m.idx_direct_mode = switch (arm) { 3 => .pairs, 4 => .block_max, else => .direct };
+        bed.m.idx_row_pairs = arm == 3;
         bed.m.idx_direct_kernel = switch (arm) {
             0 => null,
             1, 2 => direct,
-            3 => pairs,
-            else => maxima,
+            else => pairs,
         };
         var elapsed: f64 = 0;
         for (li, queries) |l, q| {
@@ -428,5 +426,5 @@ pub fn balanceSweep(reps: usize, unit: mlx.mlx_fast_metal_kernel, direct: mlx.ml
         }
         if (rep > 0) times[arm][rep - 1] = elapsed;
     };
-    for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] pos=950272 three layers direct={} balanced={} pairs={} maxima={} {d:.1} ms min {d:.1} ms\n", .{ arm != 0, arm >= 2, arm >= 3, arm == 4, median(t[0..reps]), t[0] });
+    for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] pos=950272 three layers direct={} balanced={} pairs={} {d:.1} ms min {d:.1} ms\n", .{ arm != 0, arm >= 2, arm == 3, median(t[0..reps]), t[0] });
 }

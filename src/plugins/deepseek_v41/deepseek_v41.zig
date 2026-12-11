@@ -609,7 +609,7 @@ pub const Dsv41Model = struct {
     /// `dsv41-idx-keys-direct`: the factored scorer reading its key tiles where they lie, taken by launches whose key
     /// count is a multiple of 32 (`idx_nax_wide_i8_kernel` the rest).
     idx_direct_kernel: ?mlx.mlx_fast_metal_kernel = null,
-    idx_direct_mode: enum { direct, pairs, block_max } = .direct,
+    idx_row_pairs: bool = false,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -2436,12 +2436,6 @@ pub fn buildIdxPairKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_pairs", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_PAIR_HEADER);
 }
 
-pub const IDX_BLOCK_MAX_HEADER = IDX_PAIR_HEADER ++ "#define IDX_BLOCK_MAX 1\n";
-
-pub fn buildIdxBlockMaxKernel() !mlx.mlx_fast_metal_kernel {
-    return buildKernel("dsv41_index_nax_wide_i8_max", &IDX_I8_INS, &.{ "scores", "peaks" }, IDX_NAX_WIDE_I8_SOURCE, IDX_BLOCK_MAX_HEADER);
-}
-
 /// Tests only: the direct scorer reading every tile past the first one key early (`IDX_KEYS_DIRECT_PLANT`).
 pub fn buildIdxDirectPlantKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_direct_plant", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_DIRECT_HEADER ++ "#define IDX_KEYS_DIRECT_PLANT 1\n");
@@ -2836,14 +2830,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
         if (opts.pair_line) {
-            m.idx_direct_mode = if (env.on(.DSV41_IDX_BLOCK_MAX)) .block_max else if (env.on(.DSV41_IDX_ROW_PAIRS)) .pairs else .direct;
-            const direct = m.idx_direct_mode != .direct or env.on(.DSV41_IDX_KEYS_DIRECT);
+            m.idx_row_pairs = env.on(.DSV41_IDX_ROW_PAIRS);
+            const direct = m.idx_row_pairs or env.on(.DSV41_IDX_KEYS_DIRECT);
             m.idx_nax_wide_i8_kernel = if (direct or env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
-            if (direct) m.idx_direct_kernel = switch (m.idx_direct_mode) {
-                .direct => try buildIdxDirectKernel(),
-                .pairs => try buildIdxPairKernel(),
-                .block_max => try buildIdxBlockMaxKernel(),
-            };
+            if (direct) m.idx_direct_kernel = if (m.idx_row_pairs) try buildIdxPairKernel() else try buildIdxDirectKernel();
             m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
             m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
         }
@@ -3003,8 +2993,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (m.idx_direct_mode == .block_max) log.info("deepseek_v41: prompt index scorer saves eight-key block maxima for long picks\n", .{});
-    if (m.idx_direct_mode != .direct) log.info("deepseek_v41: prompt index scoring two rows per simdgroup in query order\n", .{});
+    if (m.idx_row_pairs) log.info("deepseek_v41: prompt index scoring two rows per simdgroup in query order\n", .{});
     if (m.idx_nax_wide_i8_kernel != null and env.on(.DSV41_IDX_BALANCE)) log.info("deepseek_v41: balancing encoder index channels in the int8 coder\n", .{});
     if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (m.idx_direct_kernel != null) " (factored key unit, key tiles read where they lie at whole-tile key counts)" else if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
@@ -5000,15 +4989,15 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
 /// a wide block takes the release wide NAX scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
-    return indexScoresCoded(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio, null);
+    return indexScoresCoded(sc, m, q, keys, null, null, null, weights, wscale, p0, ratio);
 }
 
 /// `indexScores` given the keys' int8 codes (`indexCodes`; null: none) and, where the caller made them, the queries'
 /// (`queryCodes`), and the scores `after` which the launch is to run (null: no order).
 /// The wide NAX scorer then runs its coded rows and key tiles on the int8 matrix unit: the same words.
-pub fn indexScoresCoded(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize, peaks: ?*A) !A {
+pub fn indexScoresCoded(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     if (useIndexNaxWide(m, sc.s, q, keys))
-        return indexScoresWideAt(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio, null, peaks);
+        return indexScoresWide(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio);
     if (useIndexNax(m, sc.s, q, keys))
         return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
@@ -5041,19 +5030,16 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
 /// the queries' codes (`qc`, made here when null). The int8 scorer binds `after`, another launch's scores, without
 /// reading it: MLX then runs it after that launch, where two int8 launches side by side slow each other.
 pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
-    return indexScoresWideAt(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio, null, null);
+    return indexScoresWideAt(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio, null);
 }
 
-/// Optional second output `peaks` receives the per-eight-key maxima only when that pipeline runs.
 /// `indexScoresWide` with `tiles` 32-key tiles a threadgroup in place of `idxNaxWideGeom`'s (benches only).
-pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize, tiles: ?usize, peaks: ?*A) !A {
+pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize, tiles: ?usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     var geom = idxNaxWideGeom(L, nb);
     if (tiles) |t| geom = .{ .it = t, .gx = (nb + t * 32 - 1) / (t * 32) * 256, .gy = geom.gy };
-    const direct = kc != null and m.idx_nax_wide_i8_kernel != null and nb % 32 == 0 and m.idx_direct_kernel != null;
-    const save_max = direct and m.idx_direct_mode == .block_max;
-    if (direct and m.idx_direct_mode != .direct) {
+    if (kc != null and m.idx_nax_wide_i8_kernel != null and nb % 32 == 0 and m.idx_direct_kernel != null and m.idx_row_pairs) {
         const grid = idx8.pairGrid(L, geom.gx);
         geom.gx = grid.gx;
         geom.gy = grid.gy;
@@ -5062,7 +5048,6 @@ pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?I
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
-    if (save_max) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb / 8) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     var q_in = q;
@@ -5080,7 +5065,9 @@ pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?I
         n_in = IDX_I8_INS.len;
         kernel = k8;
         // Whole tiles only: the direct reads take a tile's 32 rows from the keys and codes as they lie.
-        if (direct) kernel = m.idx_direct_kernel.?;
+        if (m.idx_direct_kernel) |kd| if (nb % 32 == 0) {
+            kernel = kd;
+        };
     };
     inputs[0] = if (mlx.mlx_array_dtype(q_in) == .bfloat16) q_in else try sc.astype(q_in, .bfloat16);
     const iv = mlx.mlx_vector_array_new_data(&inputs, n_in);
@@ -5088,10 +5075,6 @@ pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?I
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
-    if (save_max) if (peaks) |dest| {
-        var p = mlx.mlx_array_new();
-        dest.* = try sc.res(mlx.mlx_vector_array_get(&p, ov, 1), &p);
-    };
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -6011,8 +5994,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         if (plan.share.use8) kc = .{ .c = try sc.slice(plan.keys.c, 0, 0, width), .e = try sc.slice(plan.keys.e, 0, 0, width), .n = width, .balance = plan.keys.balance };
     };
     const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
-    var peaks = none;
-    var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r, &peaks); // [L, width]
+    var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
     if (sh.idx_chain) |last| last.* = scores;
     try profScores(m, L, nb, scores);
     if (m.idx8_stats) |stats| try Idx8Stats.add(&stats.heads[li], q, sc.s);
@@ -6041,7 +6023,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         const rep = try sc.res(mlx.mlx_repeat_axis(&o, sh.cand, ci(bs), -1, sc.s), &o);
         scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, ninf);
     }
-    const picked = (try blockPicks(sc, m, li, scores, peaks, p0, r, k)) orelse blk: {
+    const picked = (try blockPicks(sc, m, li, scores, p0, r, k)) orelse blk: {
         const idx = try topkRows(sc, m, scores, k);
         // Every pick is a group the query sees once all of the chunk's rows see all nb groups.
         break :blk if (lens_h[0] == nb) idx else try sc.where(try sc.op2(mlx.mlx_less, idx, lens_i), idx, try sc.i(-1));
@@ -6067,9 +6049,9 @@ fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
 /// A wide call's picks from its scores `[L, width]` on the decode top-k's block pipeline (`dkern.topk.selectWide`),
 /// one read of a score where `topkRows` makes six. The ids are `topkRows` and its mask's: the pipeline drops a block
 /// whose scores are all -inf, and every key a row sees scores above -inf. Null: `topkRows`.
-fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, peaks: A, p0: usize, r: usize, k: usize) !?A {
+fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize, r: usize, k: usize) !?A {
     if (!blockPicksOn(m, li, dim(scores, 0), k)) return null;
-    return dkern.topk.selectWideMax(sc, dkern.topk.Geom.of(m), &m.dec.topk.?, scores, peaks, p0, r);
+    return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
 }
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
