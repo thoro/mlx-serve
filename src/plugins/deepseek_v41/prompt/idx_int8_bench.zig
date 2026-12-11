@@ -645,6 +645,10 @@ pub fn directParity() !void {
     }
     const L = dz.SPAN / 2;
     var differ: usize = 0;
+    const topk = @import("../decode/topk.zig");
+    var tk = try topk.Kernels.build();
+    defer tk.deinit();
+    try topk.probe(gpa, &tk, bed.sc.s);
     for ([_]usize{ 262144, 491520 }) |nb| for ([_]Input{ .coded, .rows, .mixed }) |kind| {
         _ = mlx.mlx_clear_cache();
         var sc = Scope.init(gpa, mlx.gpuStream());
@@ -684,6 +688,48 @@ pub fn directParity() !void {
         m.idx_direct_kernel = null;
         const words = try wordsDiffer(&sc, want, got);
         differ += words;
+        if (kind == .coded) {
+            // The picks alone on these scores, as the pair's split layers take them (`blockPicks`).
+            try dz.evalAll(&.{want});
+            var pm: [max_reps]f64 = undefined;
+            for (0..reps + 1) |rep| {
+                var rsc = Scope.init(gpa, sc.s);
+                defer rsc.deinit();
+                const t0 = std.Io.Timestamp.now(io, .awake);
+                try dz.evalAll(&.{(try topk.selectWideG(&rsc, .{}, &tk, want, p0, 2)) orelse return error.Declined});
+                if (rep > 0) pm[rep - 1] = pad_bench.msSince(io, t0);
+            }
+            const t = pad_bench.median(pm[0..reps]);
+            std.debug.print("[direct-bench] keys={d} picks alone (selectWide): {d:.3} ms ({d:.2} ps a cell)\n", .{ nb, t, t * 1e9 / @as(f64, @floatFromInt(L * nb)) });
+            // Four launches chained as a pair's group runs them (each scorer bound to the scores before it, the picks
+            // after each), with the picks and without: what the picks add when the next scorer can run beside them.
+            var cm: [2][max_reps]f64 = undefined;
+            for (0..reps + 1) |rep| for (0..2) |with_picks| {
+                m.idx_direct_kernel = direct;
+                defer m.idx_direct_kernel = null;
+                var rsc = Scope.init(gpa, sc.s);
+                defer rsc.deinit();
+                var outs: [8]A = undefined;
+                var n_out: usize = 0;
+                var last: ?A = null;
+                const t0 = std.Io.Timestamp.now(io, .awake);
+                for (0..4) |_| {
+                    const sc4 = try dz.indexScoresWide(&rsc, m, in.q, in.keys, kc, qc, last, in.w, ws, p0, 2);
+                    last = sc4;
+                    if (with_picks == 1) {
+                        outs[n_out] = (try topk.selectWideG(&rsc, .{}, &tk, sc4, p0, 2)) orelse return error.Declined;
+                        n_out += 1;
+                    }
+                }
+                outs[n_out] = last.?;
+                n_out += 1;
+                try dz.evalAll(outs[0..n_out]);
+                if (rep > 0) cm[with_picks][rep - 1] = pad_bench.msSince(io, t0);
+            };
+            const c0 = pad_bench.median(cm[0][0..reps]);
+            const c1 = pad_bench.median(cm[1][0..reps]);
+            std.debug.print("[direct-bench] keys={d} four chained direct launches: {d:.3} ms scores only, {d:.3} ms with picks (+{d:.3} ms, {d:.2} ps a cell)\n", .{ nb, c0, c1, c1 - c0, (c1 - c0) * 1e9 / @as(f64, @floatFromInt(4 * L * nb)) });
+        }
         const rows = try groupsTaken(&sc, qc.e);
         const tiles = try groupsTaken(&sc, kc.e);
         const cells: f64 = @floatFromInt(L * nb);
