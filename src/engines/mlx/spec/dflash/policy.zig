@@ -598,6 +598,11 @@ pub const GroupMeasured = struct {
     /// Whether the group drafts at all: charged what its drafted rounds kept against their whole draft and rows.
     gate: Drafting = .{},
     window: Window = .{},
+    /// The most rows a verify takes (`dsv41-group-cliff`: `dsv41.dec_rows`, the widest batched decode call; 0: no
+    /// limit): past them it leaves the decode kernels, which costs a step the row line does not price.
+    cliff: usize = 0,
+    /// The most rows a slot verifies (`dsv41-group-slot-rows`: `dsv41.dec_state_rows`; 0: no limit), its t1 included.
+    slot_rows: usize = 0,
 
     /// The rounds since the last info line: their count, those the group's backoff kept plain, and sums.
     pub const Window = struct {
@@ -621,6 +626,9 @@ pub const GroupMeasured = struct {
         kept: usize,
         gained: usize = 0,
         held: bool = false,
+        /// `dsv41-group-gate-plain`: the group's backoff weighs the kept drafts at the plain step's ms a token at
+        /// `slots`, in place of the group's rate.
+        gate_plain: bool = false,
         verify_ms: f32,
         draft_ms: f32 = 0,
         round_ms: f32,
@@ -640,6 +648,17 @@ pub const GroupMeasured = struct {
     pub fn extraCosts(self: *const GroupMeasured, out: []f32) void {
         out[0] = 0;
         self.extra.all(out[1..@min(out.len, EXTRA + 1)]);
+    }
+
+    /// `extra` cut to the draft rows a group of `slots` slots may verify under `cliff`.
+    pub fn underCliff(self: *const GroupMeasured, extra: []const f32, slots: usize) []const f32 {
+        if (self.cliff == 0) return extra;
+        return extra[0 .. @min(extra.len - 1, self.cliff -| slots) + 1];
+    }
+
+    /// A slot's drafts cut to the ones it may verify under `slot_rows`.
+    pub fn slotDrafts(self: *const GroupMeasured, p: []const f32) []const f32 {
+        return if (self.slot_rows == 0) p else p[0..@min(p.len, self.slot_rows -| 1)];
     }
 
     pub fn extraMs(self: *const GroupMeasured, x: usize) f32 {
@@ -694,6 +713,9 @@ pub const GroupMeasured = struct {
 
     /// A round ended: its verify and draft teach the table, its tokens over the whole round the rate, and a drafted
     /// round the group's backoff (the staged slots' kept drafts at the rate against the draft and the rows they added).
+    /// With `Round.gate_plain` the kept drafts are worth the plain step's ms a token at the round's slots: the backoff
+    /// then asks whether the drafted round beat the plain step, whatever rate the group's other rounds ran at (after a
+    /// change of slots the rate is another group's, and a round at the group's average rate reads as a loss half the time).
     /// Each `LOG_ROUNDS`-th round returns the window's sums and starts another.
     pub fn learn(self: *GroupMeasured, r: Round) ?Window {
         self.sample(r.slots, r.rows, r.verify_ms);
@@ -702,7 +724,9 @@ pub const GroupMeasured = struct {
         if (r.staged > 0 and r.rows >= r.slots + r.drafted) {
             const x = r.rows - r.slots;
             const cost = self.draftMs(r.staged, r.block) + self.extraMs(x) - self.extraMs(x - r.drafted);
-            self.gate.charge(@as(f32, @floatFromInt(r.gained)) / self.rateAt(r.slots), cost);
+            const gained: f32 = @floatFromInt(r.gained);
+            const token_ms = if (r.gate_plain) self.plainMs(r.slots) / @as(f32, @floatFromInt(r.slots)) else 1 / self.rateAt(r.slots);
+            self.gate.charge(gained * token_ms, cost);
         }
         const w = &self.window;
         w.rounds += 1;
@@ -743,6 +767,15 @@ pub fn floorMeasured(acc: *const spec_rounds.Acceptance, p: []f32) void {
     const n = @min(p.len, MAX_DRAFTS);
     measuredPlaces(acc, m[0..n]);
     for (p[0..n], m[0..n]) |*x, f| x.* = @max(x.*, f);
+}
+
+/// `p[k]`: draft k's acceptance from its confidence `conf[k]` through `calib`, the request's measured acceptance at its
+/// place (`measuredPlaces`) the floor of its bin's prior (`Calibration.probabilityAbove`), not of the estimate.
+pub fn priorFloored(calib: *const Calibration, acc: *const spec_rounds.Acceptance, conf: []const f32, p: []f32) void {
+    var m: [MAX_DRAFTS]f32 = undefined;
+    const n = @min(p.len, MAX_DRAFTS);
+    measuredPlaces(acc, m[0..n]);
+    for (conf[0..n], p[0..n], m[0..n]) |c, *o, f| o.* = calib.probabilityAbove(c, f);
 }
 
 /// The rows that earn the most over a round: expected tokens less what their verify time earns at the request's own
@@ -1516,7 +1549,9 @@ test "chooseRowsAt: a row is bought when its expected tokens beat its verify tim
 /// (1 - mean[j]) conc). The chooser sees `q * bias` (a head the calibration has not caught up with when below 1), and
 /// with `floor` the request's measured acceptance by place. `solo`: rows on the solo table at the request's rate, else on
 /// the GLM ladder at the round's own rate.
-const Lone = struct { mean: [5]f32, conc: f32 = 4, solo: bool = true, bias: f32 = 1, floor: bool = true };
+/// `bins`: the chooser reads `q * bias` through the request's confidence bins (`Calibration`), which learn from the
+/// drafts it verifies; `prior_floor`: the measured acceptance then floors a bin's prior (`dsv41-solo-prior-floor`).
+const Lone = struct { mean: [5]f32, conc: f32 = 4, solo: bool = true, bias: f32 = 1, floor: bool = true, bins: bool = false, prior_floor: bool = false };
 
 /// `lone`'s ticks until it emits `want` tokens: tokens a ms, and the rows' histogram.
 fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
@@ -1526,6 +1561,7 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
     var rate: RoundRate = .{};
     var acc: spec_rounds.Acceptance = .{ .prior = 0 };
     var back: Drafting = .{};
+    var calib: Calibration = .{ .head = true };
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     var ms: f32 = 0;
@@ -1543,7 +1579,9 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
         measuredPlaces(&acc, &measured);
         for (&q, &p, lone.mean, measured) |*x, *y, m, a| {
             x.* = betaDraw(rnd, m * lone.conc, (1 - m) * lone.conc);
-            y.* = if (lone.floor) @max(x.* * lone.bias, a) else x.* * lone.bias;
+            const read = @min(x.* * lone.bias, 1);
+            const est = if (!lone.bins) read else if (lone.prior_floor) calib.probabilityAbove(read, a) else calib.probability(read);
+            y.* = if (lone.floor and !lone.prior_floor) @max(est, a) else est;
         }
         const choice = if (lone.solo) chooseRowsAt(&p, &cost.costs(), rate.rate(plain)) else chooseRows(&p, &priorCosts(plain));
         const rows = choice.rows;
@@ -1554,6 +1592,10 @@ fn loneTicks(lone: Lone, want: u32, seed: u64, hist: *[7]u32) f32 {
         ms += took;
         tokens += kept + 1;
         acc.observe(rows - 1, kept);
+        for (q[0 .. rows - 1], 0..) |x, k| {
+            if (k > kept) break;
+            calib.observe(@min(x * lone.bias, 1), k < kept);
+        }
         if (lone.solo) {
             cost.sample(rows, verify[rows]);
             cost.sampleDraft(3.4);
@@ -1641,6 +1683,30 @@ test "measuredPlaces: a head the calibration under-rates still verifies code dee
     const right = loneMean(.{ .mean = CODE_PLACES, .floor = false }, 5);
     const right_floored = loneMean(.{ .mean = CODE_PLACES }, 5);
     try testing.expect(right_floored.rate > 0.97 * right.rate);
+}
+
+test "probabilityAbove in a lone request: where rounds differ the head's ranking picks the rows, past the floored estimate and the GLM ladder; prose keeps its gain" {
+    // Code whose rounds differ (acceptance spread wide around each place's mean), read through the confidence bins.
+    const spread: Lone = .{ .mean = .{ 0.84, 0.73, 0.66, 0.82, 0.66 }, .conc = 1, .bins = true };
+    var prior = spread;
+    prior.prior_floor = true;
+    var glm = spread;
+    glm.solo = false;
+    glm.floor = false;
+    const p = loneMean(prior, 6);
+    const floored = loneMean(spread, 6);
+    // The floored estimate verifies the whole block nearly every round; the floored prior only where it pays.
+    try testing.expect(floored.deep > 0.9 and p.deep < 0.6);
+    try testing.expect(p.rate > 1.05 * floored.rate and p.rate > 1.02 * loneMean(glm, 6).rate);
+    // Prose: as the floored estimate within 2%, and past the GLM ladder.
+    const prose: Lone = .{ .mean = PROSE_PLACES, .bins = true };
+    var prose_prior = prose;
+    prose_prior.prior_floor = true;
+    var prose_glm = prose;
+    prose_glm.solo = false;
+    prose_glm.floor = false;
+    const pp = loneMean(prose_prior, 5).rate;
+    try testing.expect(pp > 0.98 * loneMean(prose, 5).rate and pp > 1.04 * loneMean(prose_glm, 5).rate);
 }
 
 test "Drafting.groupStages: a forced depth decides over the buckets and the backoff, and buckets never ask the backoff" {
@@ -1908,13 +1974,50 @@ test "GroupMeasured: a slot is charged what it adds to a drafting group, the gro
     try testing.expect(lost.mayDraft());
 }
 
+test "GroupMeasured gate at the plain step: a wave's tail and the next wave's start draft on, a prose round still loses" {
+    // 40 rounds of 16 code slots (46 tokens in 109 ms), then the tail: 3 slots that keep 6 of their 8 drafts.
+    const wide: GroupMeasured.Round = .{ .slots = 16, .staged = 16, .block = 3, .rows = 62, .drafted = 46, .kept = 46, .gained = 30, .verify_ms = 99, .draft_ms = 8.2, .round_ms = 108.2 };
+    const tail: GroupMeasured.Round = .{ .slots = 3, .staged = 3, .block = 3, .rows = 11, .drafted = 8, .kept = 9, .gained = 6, .verify_ms = 34.3, .draft_ms = 5.7, .round_ms = 41 };
+    for ([_]bool{ false, true }) |plain| {
+        var gm: GroupMeasured = .{};
+        var w = wide;
+        w.gate_plain = plain;
+        var t = tail;
+        t.gate_plain = plain;
+        // The wave's first rounds teach the plain step (43.9 ms), which prices the first draft row.
+        for (0..12) |_| _ = gm.learn(.{ .slots = 16, .block = 3, .rows = 16, .kept = 16, .verify_ms = 43.9, .round_ms = 44.9 });
+        for (0..40) |_| _ = gm.learn(w);
+        // 9 tokens in 41 ms against the plain step's 3 in ~19 ms: the tail's drafted rounds win by 40%.
+        var held: usize = 0;
+        for (0..40) |_| {
+            if (gm.mayDraft()) _ = gm.learn(t) else {
+                held += 1;
+                _ = gm.learn(.{ .slots = 3, .block = 3, .rows = 3, .kept = 3, .held = true, .verify_ms = 19.3, .round_ms = 20 });
+            }
+        }
+        // At the group's rate (left by the 16-slot rounds) the tail's rounds read as losses and most are held plain,
+        // and the debt meets the next wave; at the plain step none is.
+        if (plain) try testing.expectEqual(0, held) else try testing.expect(held > 10);
+        if (plain) try testing.expect(gm.mayDraft());
+    }
+    // 16 prose slots verifying one draft each (0.6 kept): 25.6 tokens in ~74 ms against 16 in 44.9: a loss either way.
+    for ([_]bool{ false, true }) |plain| {
+        var gm: GroupMeasured = .{};
+        for (0..12) |_| _ = gm.learn(.{ .slots = 16, .block = 3, .rows = 16, .kept = 16, .verify_ms = 43.9, .round_ms = 44.9 });
+        for (0..3) |i| _ = gm.learn(.{ .slots = 16, .staged = 16, .block = 3, .rows = 32, .drafted = 16, .kept = 25 + i % 2, .gained = 9 + i % 2, .gate_plain = plain, .verify_ms = 64.4, .draft_ms = 8.2, .round_ms = 73.6 });
+        try testing.expect(!gm.mayDraft());
+    }
+}
+
 /// A 16-slot group on the pair's 16-user costs (window xv: plain verify 49.5 ms, draft rows 3.6 ms for the first and
 /// 1.35 ms each after, the block-3 draft 3.68 + 0.38 ms a staged slot, 1 ms of host a round): slot k's draft j is kept at
 /// q, drawn each round from Beta(mean conc, (1 - mean) conc); the chooser reads q * bias, with `floor` at least the slot's
 /// measured acceptance by place. `depth`: every slot drafts and verifies that many (`dspark-force-depth`). Else
 /// `measured`: the measured policy as `dsv41-group-costs` runs it; else the served one (`GroupCost`, `chooseGroupRows`,
 /// the slot backoff on kept tokens at the plain step a token, no floor).
-const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true, depth: ?u32 = null };
+/// `bins`: the chooser reads `q * bias` through each slot's confidence bins, which learn from the drafts it verifies;
+/// `prior_floor`: the measured acceptance then floors a bin's prior (`dsv41-group-prior-floor`).
+const Group = struct { means: [16][3]f32, conc: f32 = 4, bias: f32 = 1, measured: bool = true, floor: bool = true, depth: ?u32 = null, gate_plain: bool = false, bins: bool = false, prior_floor: bool = false };
 
 /// What a group policy keeps across rounds.
 const GroupRun = struct {
@@ -1922,6 +2025,7 @@ const GroupRun = struct {
     cost: GroupCost = .{},
     back: [16]Drafting = @splat(.{}),
     acc: [16]spec_rounds.Acceptance = @splat(.{ .prior = 0 }),
+    calib: [16]Calibration = @splat(.{ .head = true }),
 };
 
 /// `rounds` rounds of `g` on `run`: tokens a ms, and the mean drafts verified a round.
@@ -1943,8 +2047,10 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
             ps[k] = p[k][0..0];
             if (!stage[k]) continue;
             staged += 1;
-            for (&p[k], q[k]) |*y, x| y.* = x * g.bias;
-            if (measured and g.floor) floorMeasured(&run.acc[k], &p[k]);
+            var read: [3]f32 = undefined;
+            for (&read, q[k]) |*y, x| y.* = @min(x * g.bias, 1);
+            for (&p[k], read) |*y, x| y.* = if (g.bins) run.calib[k].probability(x) else x;
+            if (measured and g.prior_floor) priorFloored(&run.calib[k], &run.acc[k], &read, &p[k]) else if (measured and g.floor) floorMeasured(&run.acc[k], &p[k]);
             ps[k] = &p[k];
         }
         var b: [16]u32 = undefined;
@@ -1963,6 +2069,10 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
             x += b[k];
             gained += a[k];
             if (stage[k]) run.acc[k].observe(b[k], a[k]);
+            for (q[k][0..b[k]], 0..) |v, j| {
+                if (j > a[k]) break;
+                run.calib[k].observe(@min(v * g.bias, 1), j < a[k]);
+            }
         }
         const extra_ms: f32 = if (x == 0) 0 else 3.6 + 1.35 * @as(f32, @floatFromInt(x - 1));
         const verify = 49.5 + extra_ms;
@@ -1973,7 +2083,7 @@ fn groupTicks(g: Group, run: *GroupRun, rounds: usize, rnd: std.Random) struct {
         verified += @floatFromInt(x);
         if (g.depth != null) continue;
         if (measured) {
-            const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
+            const r: GroupMeasured.Round = .{ .slots = 16, .staged = staged, .block = 3, .rows = 16 + x, .drafted = x, .kept = 16 + gained, .gained = gained, .held = !group_drafts, .gate_plain = g.gate_plain, .verify_ms = verify, .draft_ms = draft, .round_ms = round_ms };
             _ = run.gm.learn(r);
             for (0..16) |k| if (stage[k]) run.gm.chargeSlot(&run.back[k], p[k][0..b[k]], r);
         } else {
@@ -2029,6 +2139,35 @@ test "GroupMeasured: code after a prose stretch drafts again, and a head reading
     try testing.expect(groupMean(.{ .means = code.means, .bias = 0.65 }, null) > 1.15 * GROUP_PLAIN);
 }
 
+test "GroupMeasured gate at the plain step, 16 users by text kind: code and mixed no slower, prose still at the plain step" {
+    const code: [16][3]f32 = @splat(CODE3);
+    const prose: [16][3]f32 = @splat(PROSE3);
+    var mixed: [16][3]f32 = code;
+    for (mixed[8..]) |*m| m.* = PROSE3;
+    try testing.expect(groupMean(.{ .means = code, .gate_plain = true }, null) >= 0.995 * groupMean(.{ .means = code }, null));
+    try testing.expect(groupMean(.{ .means = mixed, .gate_plain = true }, null) >= 0.995 * groupMean(.{ .means = mixed }, null));
+    try testing.expect(groupMean(.{ .means = prose, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    try testing.expect(groupMean(.{ .means = prose, .bias = 1.2, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    const low: [16][3]f32 = @splat(.{ 0.45, 0.30, 0.20 });
+    try testing.expect(groupMean(.{ .means = low, .bias = 1.3, .gate_plain = true }, null) > 0.97 * GROUP_PLAIN);
+    // Code after a prose stretch drafts again.
+    try testing.expect(groupMean(.{ .means = code, .gate_plain = true }, .{ .means = prose, .gate_plain = true }) > 1.15 * GROUP_PLAIN);
+}
+
+test "priorFloored at 16 users: where rounds differ the group buys rows by the head's ranking, past the floored estimate; a head reading low or high, and prose, lose nothing" {
+    const ab: [16][3]f32 = @splat(.{ 0.83, 0.79, 0.76 });
+    const prose: [16][3]f32 = @splat(PROSE3);
+    for ([_]f32{ 1, 0.8, 1.2 }) |bias| {
+        // Acceptance spread wide around each place's mean: +8% and more over the floored estimate (= every row bought).
+        const floored = groupMean(.{ .means = ab, .conc = 1, .bias = bias, .bins = true }, null);
+        const prior = groupMean(.{ .means = ab, .conc = 1, .bias = bias, .bins = true, .prior_floor = true }, null);
+        try testing.expect(prior > 1.08 * floored);
+        // Rounds more alike: still ahead.
+        try testing.expect(groupMean(.{ .means = ab, .bias = bias, .bins = true, .prior_floor = true }, null) > 1.02 * groupMean(.{ .means = ab, .bias = bias, .bins = true }, null));
+        try testing.expect(groupMean(.{ .means = prose, .bias = bias, .bins = true, .prior_floor = true }, null) > 0.99 * groupMean(.{ .means = prose, .bias = bias, .bins = true }, null));
+    }
+}
+
 test "floorMeasured: a draft is priced at no less than its slot's measured acceptance at its place, once measured" {
     var acc: spec_rounds.Acceptance = .{ .prior = 0 };
     var p = [3]f32{ 0.3, 0.3, 0.3 };
@@ -2062,4 +2201,102 @@ test "GroupMeasured: by text kind at 16 users: code at forced depth 2's rate, pr
     for (mixed[8..]) |*m| m.* = PROSE3;
     const m = groupMean(.{ .means = mixed }, null);
     try testing.expect(m > forced2(mixed) and m > 1.05 * GROUP_PLAIN);
+}
+
+test "GroupMeasured cliff: a group's draft rows stop at the cliff, all of them without one" {
+    var gm: GroupMeasured = .{ .cliff = 64 };
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    try testing.expectEqual(@as(usize, 49), gm.underCliff(&extra, 16).len);
+    try testing.expectEqual(@as(usize, 51), gm.underCliff(&extra, 14).len);
+    try testing.expectEqual(@as(usize, 1), gm.underCliff(&extra, 64).len);
+    // Four slots copying 15 drafts at 97% beside twelve staging three: under the cliff 64 rows, without it past.
+    var p: [16][]const f32 = undefined;
+    const copy: [15]f32 = @splat(0.97);
+    const stage = [3]f32{ 0.9, 0.85, 0.8 };
+    for (&p, 0..) |*x, k| x.* = if (k < 4) &copy else &stage;
+    var b: [16]u32 = undefined;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    var rows: usize = 16;
+    for (b) |x| rows += x;
+    try testing.expectEqual(@as(usize, 64), rows);
+    gm.cliff = 0;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    rows = 16;
+    for (b) |x| rows += x;
+    try testing.expect(rows > 64);
+}
+
+test "GroupMeasured slot rows: a slot's copy is cut to the drafts a slot may verify, every draft without a limit" {
+    var gm: GroupMeasured = .{ .slot_rows = 4 };
+    const copy: [15]f32 = @splat(0.97);
+    try testing.expectEqual(@as(usize, 3), gm.slotDrafts(&copy).len);
+    try testing.expectEqual(@as(usize, 2), gm.slotDrafts(copy[0..2]).len);
+    // Four copies beside twelve stages, under both caps: every slot at most 1 + 3 rows, 64 rows in all.
+    gm.cliff = 64;
+    var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    var p: [16][]const f32 = undefined;
+    const stage = [3]f32{ 0.9, 0.85, 0.8 };
+    for (&p, 0..) |*x, k| x.* = gm.slotDrafts(if (k < 4) &copy else &stage);
+    var b: [16]u32 = undefined;
+    _ = chooseGroupRowsAt(&p, gm.underCliff(&extra, 16), 0.45, &b);
+    for (b) |x| try testing.expect(x <= 3);
+    gm.slot_rows = 0;
+    try testing.expectEqual(@as(usize, 15), gm.slotDrafts(&copy).len);
+}
+
+/// A 16-slot group on today's pair costs (window za: verify 44 + 1.21 ms a row past 16, +30 ms past 64 rows; block-3
+/// draft 3.3 + 0.38 ms a staged slot): slots `0..copies` hold a copy of 4 to 15 drafts kept at 93% each, the others
+/// stage CODE3 drafts drawn as in `groupTicks`. Tokens a ms over `rounds` rounds of the measured policy under `cliff`.
+fn cliffTicks(cliff: usize, copies: usize, rounds: usize, seed: u64) f32 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var gm: GroupMeasured = .{ .cliff = cliff };
+    var ms: f32 = 0;
+    var tokens: f32 = 0;
+    for (0..rounds) |_| {
+        var q: [16][MAX_DRAFTS]f32 = undefined;
+        var ps: [16][]const f32 = undefined;
+        for (0..16) |k| {
+            if (k < copies) {
+                @memset(&q[k], 0.93);
+                ps[k] = q[k][0 .. 4 + rnd.uintLessThan(usize, 12)];
+            } else {
+                for (q[k][0..3], CODE3) |*x, m| x.* = betaDraw(rnd, m * 4, (1 - m) * 4);
+                ps[k] = q[k][0..3];
+            }
+        }
+        var extra: [GroupMeasured.EXTRA + 1]f32 = undefined;
+        gm.extraCosts(&extra);
+        var b: [16]u32 = undefined;
+        _ = chooseGroupRowsAt(&ps, gm.underCliff(&extra, 16), gm.rateAt(16), &b);
+        var x: usize = 0;
+        var gained: usize = 0;
+        for (0..16) |k| {
+            var a: u32 = 0;
+            while (a < b[k] and rnd.float(f32) < ps[k][a]) a += 1;
+            x += b[k];
+            gained += a;
+        }
+        const rows = 16 + x;
+        const verify = 44 + 1.21 * @as(f32, @floatFromInt(x)) + @as(f32, if (rows > 64) 30 else 0);
+        const draft = 3.3 + 0.38 * @as(f32, @floatFromInt(16 - copies));
+        _ = gm.learn(.{ .slots = 16, .staged = 16 - copies, .block = 3, .rows = rows, .drafted = x, .kept = 16 + gained, .gained = gained, .verify_ms = verify, .draft_ms = draft, .round_ms = verify + draft });
+        ms += verify + draft;
+        tokens += @floatFromInt(16 + gained);
+    }
+    return tokens / ms;
+}
+
+test "GroupMeasured cliff: a group with long copies stays under the cliff and runs faster at today's costs; a group that cannot reach it runs as before" {
+    var on: f32 = 0;
+    var off: f32 = 0;
+    for (0..4) |seed| {
+        on += cliffTicks(64, 4, 300, seed);
+        off += cliffTicks(0, 4, 300, seed);
+        // Stage drafts alone fill 64 rows at most: the same choices, the same rounds.
+        try testing.expectEqual(cliffTicks(0, 0, 200, seed), cliffTicks(64, 0, 200, seed));
+    }
+    try testing.expect(on > 1.005 * off);
 }
