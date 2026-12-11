@@ -289,6 +289,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             cliff_logged = true;
             log.info("[dspark-group] cliff engaged: a group verifies at most {d} rows, a slot at most {d} (0: no limit)\n", .{ gm.cliff, gm.slot_rows });
         }
+        // `dsv41-group-raw-head`: a staged slot's drafts at its confidence head's own reading (the head is calibrated:
+        // a draft is kept at about the sigmoid of its logit), no bins, no floor.
+        if (env.on(.DSV41_GROUP_RAW_HEAD)) {
+            if (!raw_logged) {
+                raw_logged = true;
+                log.info("[dspark-group] raw head engaged: a staged slot's drafts are priced at the head's sigmoid\n", .{});
+            }
+            for (kinds[0..n], drafts[0..n], p[0..n], 0..) |kind, d, pk, k| if (kind == .stage) dflash_policy.headRates(d.confidence[0..pk.len], probs[k][0..pk.len]);
+        }
         for (p[0..n]) |*pk| pk.* = gm.slotDrafts(pk.*);
         expect = dflash_policy.chooseGroupRowsAt(p[0..n], gm.underCliff(&extra, n), gm.rateAt(n), rows_k[0..n]);
     } else {
@@ -438,6 +447,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
 var buckets_logged = false;
 var cliff_logged = false;
+var raw_logged = false;
 
 /// `dflash_policy.planBuckets` over the group's slots: a copy's survival from its match (`CopyStats`), a stage slot's
 /// from its own acceptance counts (`DflashPol.acc`) weighed against the model's (`BucketCost.rates`) over the stages'

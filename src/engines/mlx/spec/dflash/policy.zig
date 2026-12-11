@@ -742,6 +742,11 @@ pub const GroupMeasured = struct {
     }
 };
 
+/// `out[j]`: draft j's acceptance as its confidence head reads it, the sigmoid of its logit (a NaN reads 0).
+pub fn headRates(logits: []const f32, out: []f32) void {
+    for (logits, out) |c, *o| o.* = if (std.math.isNan(c)) 0 else 1 / (1 + @exp(-c));
+}
+
 /// Places a request must have tested before its measured acceptance there floors its drafts' confidence.
 pub const MEASURED_TRIES: f32 = 4;
 
@@ -2176,4 +2181,13 @@ test "GroupMeasured cliff: a group with long copies stays under the cliff and ru
         try testing.expectEqual(cliffTicks(0, 0, 200, seed), cliffTicks(64, 0, 200, seed));
     }
     try testing.expect(on > 1.005 * off);
+}
+
+test "headRates: the head's sigmoid per draft, a NaN none" {
+    var out: [4]f32 = undefined;
+    headRates(&.{ 0, 2.1972246, -2.1972246, std.math.nan(f32) }, &out);
+    try approx(out[0], 0.5);
+    try testing.expect(@abs(out[1] - 0.9) < 1e-5);
+    try testing.expect(@abs(out[2] - 0.1) < 1e-5);
+    try approx(out[3], 0);
 }
