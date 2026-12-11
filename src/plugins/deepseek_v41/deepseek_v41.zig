@@ -8640,7 +8640,8 @@ pub fn tpWorkerPipe(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
 }
 
 /// A prompt chunk's wait for its Engram rows. Under `MLX_SERVE_DIAG=prefill-trace` every rank logs it with its reader's
-/// running time, MLX's memory and the kernel's memory-pressure level: rank 0's log shows neither of a worker's.
+/// running time, MLX's memory and the kernel's memory-pressure level: rank 0's log shows neither of a worker's. `at` is
+/// the host's monotonic ms, so two lines' difference is a chunk's time on that rank.
 fn chunkWaitLog(m: *const Dsv41Model, pf: *const engram.Prefetch, p0: usize, rows: usize) void {
     const past = if (m.engrams[0].table.past_cache.load(.acquire)) ", codes past the page cache" else "";
     if (!env.one(.PREFILL_TRACE)) return log.debug("[dsv41] the chunk waited {d} ms on its Engram rows{s}\n", .{ pf.waited_ms, past });
@@ -8652,7 +8653,7 @@ fn chunkWaitLog(m: *const Dsv41Model, pf: *const engram.Prefetch, p0: usize, row
     const read_from = pf.read_t0_ms.load(.acquire);
     const read_to = pf.read_t1_ms.load(.acquire);
     const read_ms = if (read_from == 0) 0 else (if (read_to != 0) read_to else crt.monotonicMs()) - read_from;
-    log.info("[dsv41] rank={d} pos={d} rows={d}: the chunk waited {d} ms on its Engram rows{s}, their reader {s} {d} ms; MLX active {d} MiB, pool {d} MiB, peak {d} MiB, pool released from {d} MiB, OS memory pressure level {d}\n", .{ rank, p0, rows, pf.waited_ms, past, if (read_to != 0) "ran" else "has run", read_ms, mem.active >> 20, mem.pool >> 20, peak >> 20, gives_back >> 20, system.memoryPressureLevel() });
+    log.info("[dsv41] rank={d} pos={d} rows={d} at={d}: the chunk waited {d} ms on its Engram rows{s}, their reader {s} {d} ms; MLX active {d} MiB, pool {d} MiB, peak {d} MiB, pool released from {d} MiB, OS memory pressure level {d}\n", .{ rank, p0, rows, crt.monotonicMs(), pf.waited_ms, past, if (read_to != 0) "ran" else "has run", read_ms, mem.active >> 20, mem.pool >> 20, peak >> 20, gives_back >> 20, system.memoryPressureLevel() });
 }
 
 fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, want: Want, vision: ?VisionRows) !A {
