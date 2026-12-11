@@ -50,6 +50,7 @@ const Bed = struct {
         b.m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
         b.m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
         b.m.idx_direct_kernel = null;
+        b.m.idx_row_pairs = false;
         b.m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
         b.m.idx_i8_code_q_kernel = try dz.buildIdxI8CodeQKernel();
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -751,6 +752,8 @@ pub fn balanceParity() !void {
     defer _ = mlx.mlx_fast_metal_kernel_free(unit);
     const direct = try dz.buildIdxDirectKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(direct);
+    const pairs = try dz.buildIdxPairKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(pairs);
     defer {
         m.idx_nax_wide_i8_kernel = plain;
         m.idx_direct_kernel = null;
@@ -762,8 +765,8 @@ pub fn balanceParity() !void {
     try topk.probe(gpa, &tk, bed.sc.s);
     for ([_]usize{ 2, 8, 14 }) |li| {
         const mode = idx8.Balance.layer(li);
-        for ([_]usize{ 1025, 8192, 131072 }) |nb| {
-            const L: usize = if (nb == 1025) 25 else 128;
+        for ([_]usize{ 1025, 1056, 8192, 131072 }) |nb| {
+            const L: usize = if (nb <= 1056) 25 else 128;
             const p0 = 2 * nb - L - 7;
             var sc = Scope.init(gpa, bed.sc.s);
             defer sc.deinit();
@@ -773,7 +776,8 @@ pub fn balanceParity() !void {
             m.idx_direct_kernel = null;
             const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, ref, null, null, in.w, ws, p0, 2);
             const pw = (try topk.selectWideG(&sc, .{}, &tk, want, p0, 2)) orelse return error.Declined;
-            for ([_]?mlx.mlx_fast_metal_kernel{ null, direct }) |dk| {
+            for ([_]?mlx.mlx_fast_metal_kernel{ null, direct, pairs }, 0..) |dk, arm| {
+                m.idx_row_pairs = arm == 2;
                 m.idx_direct_kernel = dk;
                 const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, p0, 2);
                 try std.testing.expectEqual(0, try wordsDiffer(&sc, want, got));
@@ -802,22 +806,12 @@ pub fn balanceParity() !void {
         var sc = Scope.init(gpa, bed.sc.s);
         defer sc.deinit();
         const in = try inputs(&bed, &sc, .coded, L, nb, &rare);
-        // Plant high channels on a subset of rows and a smaller number outside the shifted bands.
-        const data = try gpa.alloc(f32, L * heads * ch);
-        defer gpa.free(data);
-        var prng = std.Random.DefaultPrng.init(971);
-        for (data) |*x| x.* = @floatFromInt(prng.random().intRangeAtMost(i32, -8, 8) * 2);
-        for (0..L) |r| {
-            const v = data[(r * heads + r % heads) * ch ..][0..ch];
-            v[64] = 1;
-            if (r % 6 == 1) v[if (li == 2) 118 else 113] = 192;
-            if (r % (if (li == 8) @as(usize, 20) else 120) == 0) v[80] = 192;
-        }
-        const q = try sc.keep(mlx.mlx_array_new_data(data.ptr, &[_]c_int{ L, heads, ch }, 3, .float32));
+        const q = try balanceInput(&sc, li, L);
         const codes = [_]dz.IdxCodes{ try dz.indexCodes(&sc, m, in.keys), try dz.codeVectors(&sc, m, in.keys, false, idx8.Balance.layer(li)) };
         var want: ?A = null;
         for (codes, 0..) |kc, i| {
             const qc = try dz.codeVectors(&sc, m, q, true, kc.balance);
+            m.idx_row_pairs = false;
             m.idx_direct_kernel = direct;
             const scores = try dz.indexScoresWide(&sc, m, q, in.keys, kc, qc, null, in.w, ws, p0, 2);
             try dz.evalAll(&.{scores});
@@ -825,10 +819,11 @@ pub fn balanceParity() !void {
             want = scores;
             std.debug.print("[idx-balance] layer={d} arm={d} coded rows={d}/128 tiles={d}/15360\n", .{ li, i, (try groupsTaken(&sc, qc.e)).taken, (try groupsTaken(&sc, kc.e)).taken });
         }
-        var times: [4][21]f64 = undefined;
-        for (0..reps + 1) |rep| for (0..4) |j| {
-            const arm = (rep + j) % 4;
-            m.idx_direct_kernel = if (arm >= 2) direct else null;
+        var times: [6][21]f64 = undefined;
+        for (0..reps + 1) |rep| for (0..times.len) |j| {
+            const arm = (rep + j) % times.len;
+            m.idx_row_pairs = arm >= 4;
+            m.idx_direct_kernel = if (m.idx_row_pairs) pairs else if (arm >= 2) direct else null;
             const kc = codes[arm % 2];
             var rs = Scope.init(gpa, sc.s);
             defer rs.deinit();
@@ -842,6 +837,22 @@ pub fn balanceParity() !void {
             try dz.evalAll(&out);
             if (rep > 0) times[arm][rep - 1] = pad_bench.msSince(io, t0);
         };
-        for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] layer={d} direct={} balanced={} four scores + picks {d:.3} ms\n", .{ li, arm >= 2, arm % 2 == 1, pad_bench.median(t[0..reps]) });
+        for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] layer={d} direct={} pairs={} balanced={} four scores + picks {d:.3} ms\n", .{ li, arm >= 2, arm >= 4, arm % 2 == 1, pad_bench.median(t[0..reps]) });
     }
+    try pad_bench.balanceSweep(@min(reps, 5), unit, direct, pairs);
+}
+
+pub fn balanceInput(sc: *Scope, li: usize, comptime L: usize) !A {
+    // Plant high channels on a subset of rows and a smaller number outside the shifted bands.
+    const data = try gpa.alloc(f32, L * heads * ch);
+    defer gpa.free(data);
+    var prng = std.Random.DefaultPrng.init(971);
+    for (data) |*x| x.* = @floatFromInt(prng.random().intRangeAtMost(i32, -8, 8) * 2);
+    for (0..L) |r| {
+        const v = data[(r * heads + r % heads) * ch ..][0..ch];
+        v[64] = 1;
+        if (r % 6 == 1) v[if (li == 2) 118 else 113] = 192;
+        if (r % (if (li == 8) @as(usize, 20) else 120) == 0) v[80] = 192;
+    }
+    return sc.keep(mlx.mlx_array_new_data(data.ptr, &[_]c_int{ L, heads, ch }, 3, .float32));
 }

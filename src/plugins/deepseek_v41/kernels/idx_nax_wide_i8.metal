@@ -1,16 +1,26 @@
-constexpr int KN = 32, KSTR = 128, R_PER_SG = 3, RB = 8 * R_PER_SG;
+#ifdef IDX_ROW_PAIRS
+constexpr int R_PER_SG = 2;
+#else
+constexpr int R_PER_SG = 3;
+#endif
+constexpr int KN = 32, KSTR = 128, RB = 8 * R_PER_SG;
 const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
 const ushort lane = thread_index_in_simdgroup;
 const int L = q_shape[0], nb = keys_shape[0];
+const int it_n = meta[2];
+#ifdef IDX_ROW_PAIRS
+const int l0 = int(threadgroup_position_in_grid.x) * RB;
+const int tile0 = int(threadgroup_position_in_grid.y) * (it_n * KN);
+#else
 // A threadgroup takes 24 slots of its block of six threadgroups (144 rows), and the block's refused rows take the
 // block's first slots: coded and refused rows stand apart, so a threadgroup runs one matrix unit and stages one kind
 // of key tile. A row's scores go to the row's own place.
 constexpr int OB = 6;
 const int ty = int(threadgroup_position_in_grid.y);
 const int l0 = ty * RB;
-const int s_max = metal::min(l0 + RB - 1, L - 1);
-const int it_n = meta[2];
 const int tile0 = int(threadgroup_position_in_grid.x) * (it_n * KN);
+#endif
+const int s_max = metal::min(l0 + RB - 1, L - 1);
 // The threadgroup's rows are any of its block's, so the bound is what the launch's last row sees.
 const int max_seen = (meta[0] + L) / meta[1];
 // Past the bound every threadgroup of these tiles only fills, so each fills the rows at its own place.
@@ -21,6 +31,7 @@ if (tile0 >= max_seen) {
   return;
 }
 
+#ifndef IDX_ROW_PAIRS
 // The block's order, the same in each of its threadgroups. Lane i of simdgroup g looks at row b0 + 32 g + i, coded
 // when none of its 32 exponents is -128. The row's slot is its count among the rows of its kind before it, the
 // refused rows first.
@@ -62,6 +73,7 @@ threadgroup uint tg_kind[8][2];
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 }
 
+#endif
 const ushort qid = lane >> 2;
 const short fm = short((qid & 4u) | ((lane >> 1) & 3u));
 const short fn = short(((qid & 2u) | (lane & 1u)) * 4u);
@@ -79,9 +91,13 @@ float sq[R_PER_SG][4];
 uint mix = 0u;
 #pragma clang loop unroll(full)
 for (int rr = 0; rr < R_PER_SG; ++rr) {
+#ifdef IDX_ROW_PAIRS
+  lr[rr] = l0 + int(sg) + rr * 8;
+#else
   const int slot = l0 - b0 + int(sg) + rr * 8;
   lr[rr] = L;
   if (slot < bn) lr[rr] = b0 + int(tg_row[slot]);
+#endif
   r8[rr] = false;
   #pragma clang loop unroll(full)
   for (int h = 0; h < 4; ++h) sq[rr][h] = 0.0f;
@@ -126,6 +142,7 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
     w3[rr] = 0.0f;
   }
 }
+#ifndef IDX_ROW_PAIRS
 // Whether any of the threadgroup's rows runs int8 (bit 0) or bf16 (bit 1): which key tiles it stages.
 threadgroup uint tg_mix[8];
 if (lane == 0) tg_mix[sg] = mix;
@@ -135,6 +152,7 @@ uint all_mix = 0u;
 for (int g = 0; g < 8; ++g) all_mix |= tg_mix[g];
 const bool rows8 = (all_mix & 1u) != 0u, rows16 = (all_mix & 2u) != 0u;
 
+#endif
 using ext_t = metal::dextents<int, 2>;
 using str_t = metal::array<int, 2>;
 constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -207,6 +225,7 @@ auto tile_units = [&](int n0, int buf, thread uint& coded) {
 #ifndef IDX_KEYS_DIRECT
 uint4 nv0 = uint4(0u), nv1 = uint4(0u), n8 = uint4(0u);
 #endif
+#ifndef IDX_ROW_PAIRS
 uint tile_coded = 0u;
 if (tile0 < nb) {
   tile_units(tile0, 0, tile_coded);
@@ -226,6 +245,7 @@ if (tile0 < nb) {
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 #endif
 
+#endif
 for (int it = 0; it < it_n; ++it) {
   const int n0 = tile0 + it * KN;
   if (n0 >= nb) break;
@@ -235,6 +255,12 @@ for (int it = 0; it < it_n; ++it) {
       for (int n = n0 + int(tid); n < end; n += 256) scores[size_t(s) * nb + n] = -INFINITY;
     break;
   }
+#ifdef IDX_ROW_PAIRS
+  const int buf = 0;
+  uint vote = 0u;
+  tile_units(n0, buf, vote);
+  const bool tile8 = metal::simd_min(vote) != 0u;
+#else
   const int buf = it & 1;
   const bool has_next = (it + 1 < it_n) && (n0 + KN < nb) && (n0 + KN < max_seen);
   bool next8 = false, next16 = false;
@@ -249,6 +275,7 @@ for (int it = 0; it < it_n; ++it) {
 #endif
   }
   const bool tile8 = t8[buf];
+#endif
   // Read only by the int8 arm, which runs only where every key of the tile is coded.
 #ifdef IDX_UNIT_WEIGHT_EXP
   const float output_unit = pow2(tile8 ? output_exp[buf] : 0);

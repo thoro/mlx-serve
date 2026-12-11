@@ -120,9 +120,21 @@ const Code = struct {
 /// kernels/idx_nax_wide_i8.metal: the wide scorer's inputs, then the codes and exponents of q and of the keys, and the
 /// scores of a launch before, which it does not read.
 const Score = struct {
-    pub const Params = base.IdxNaxWide.Params;
-    pub const geometry = base.IdxNaxWide.geometry;
-    pub const count = base.IdxNaxWide.count;
+    pub const Params = struct { ih: usize = heads, pairs: bool = false };
+
+    pub fn geometry(p: Params, s: Shape) ?kit.metal.Geometry {
+        var g = base.IdxNaxWide.geometry(.{ .ih = p.ih }, s) orelse return null;
+        if (p.pairs) {
+            const grid = idx8.pairGrid(s.rows, @intCast(g.grid[0]));
+            g.grid = .{ ci(grid.gx), ci(grid.gy), 1 };
+        }
+        return g;
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
     pub const compute = base.IdxNaxWide.compute;
 
     /// A row in five has a head the coder refuses and a key in 131 is refused, so both units run and a threadgroup
@@ -176,7 +188,7 @@ const Score = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         var wide = kit.metal.Rig.init(k.scratch());
         defer wide.deinit();
-        const previous = if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
+        const previous = if (k.launch == &pair_l) &direct_l else if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
         try wide.launch(previous, geometry(.{}, k.shape).?, k.args[0..previous.inputs.len]);
         return k.arena.allocator().dupe(u8, wide.outputBytes());
     }
@@ -211,9 +223,27 @@ const direct_l = direct: {
     break :direct l;
 };
 
+const pair_l = pairs: {
+    var l = direct_l;
+    l.name = "dsv41_index_nax_wide_i8_pairs";
+    l.header = dz.IDX_PAIR_HEADER;
+    l.tg_bytes = 0;
+    break :pairs l;
+};
+
 const refused_rule: kit.spec.Nan = .{ .stated = "a vector holding a NaN or an infinity is refused (exponent -128, codes 0); its bf16 copy keeps the value" };
 
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, Score, &pair_l, .{ .pairs = true }, .{
+        .name = "dsv41 idx row pairs (wide indexer, two rows per simdgroup)",
+        .accum = .f32,
+        .depth = base.depthIdx,
+        .out = .f32,
+        .replaces = "dsv41 idx keys direct (wide indexer, key tiles read where they lie)",
+        .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 64, .step = 32, .min = 32 }, .{} },
+        .served = &.{ .{ .rows = 15, .n = 320, .k = ch }, .{ .rows = 16, .n = 256, .k = ch }, .{ .rows = 17, .n = 64, .k = ch }, .{ .rows = 128, .n = 224, .k = ch }, .{ .rows = 145, .n = 96, .k = ch } },
+        .nax = true,
+    });
     try kit.add(set, Score, &direct_l, .{}, .{
         .name = "dsv41 idx keys direct (wide indexer, key tiles read where they lie)",
         .accum = .f32,
@@ -319,6 +349,7 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
     m.idx_direct_kernel = null;
+    m.idx_row_pairs = false;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_i8_kernel.?);
     m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_kernel.?);
@@ -379,14 +410,22 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
             defer a.free(direct_bytes);
             try d.rig.launch(&unit_l, Score.geometry(.{}, wshape).?, d.args[0..d.n_in]);
             try std.testing.expectEqualSlices(u8, direct_bytes, d.rig.outputBytes());
-            const kd = try dz.buildIdxDirectKernel();
-            defer _ = mlx.mlx_fast_metal_kernel_free(kd);
-            m.idx_direct_kernel = kd;
-            defer m.idx_direct_kernel = null;
             const dk8: dz.IdxCodes = .{ .c = d.args[7], .e = d.args[8], .n = wshape.n };
             const dq8: dz.IdxCodes = .{ .c = d.args[5], .e = d.args[6], .n = wshape.rows * heads, .x = d.args[0] };
-            const via = try dz.indexScoresWide(&sc, &m, d.args[0], d.args[1], dk8, dq8, null, d.args[2], @floatCast(d.in(4)[0]), @intFromFloat(d.in(3)[0]), @intFromFloat(d.in(3)[1]));
-            try std.testing.expectEqualSlices(u8, direct_bytes, try d.rig.bytesOf(&.{via}));
+            for ([_]bool{ false, true }) |pairs| {
+                const kd = if (pairs) try dz.buildIdxPairKernel() else try dz.buildIdxDirectKernel();
+                defer _ = mlx.mlx_fast_metal_kernel_free(kd);
+                m.idx_direct_kernel = kd;
+                defer m.idx_direct_kernel = null;
+                m.idx_row_pairs = pairs;
+                defer m.idx_row_pairs = false;
+                if (pairs) {
+                    try d.rig.launch(&pair_l, Score.geometry(.{ .pairs = true }, wshape).?, d.args[0..d.n_in]);
+                    try std.testing.expectEqualSlices(u8, direct_bytes, d.rig.outputBytes());
+                }
+                const via = try dz.indexScoresWide(&sc, &m, d.args[0], d.args[1], dk8, dq8, null, d.args[2], @floatCast(d.in(4)[0]), @intFromFloat(d.in(3)[0]), @intFromFloat(d.in(3)[1]));
+                try std.testing.expectEqualSlices(u8, direct_bytes, try d.rig.bytesOf(&.{via}));
+            }
         }
         // A planted fault: key 40's unit doubled. Row 0 is coded and sees the key, whose tile is coded, so the int8
         // unit reads the unit and the scores change; a scorer that left the cell to bf16 would not.

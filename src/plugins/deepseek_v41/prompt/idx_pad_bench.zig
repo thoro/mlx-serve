@@ -29,6 +29,7 @@ const device = @import("../../../mlx/device.zig");
 const env = @import("../../../env.zig");
 const igroup = @import("idx_group.zig");
 const dtopk = @import("../decode/topk.zig");
+const idx8 = @import("idx_int8.zig");
 const i8b = @import("idx_int8_bench.zig");
 
 const A = mlx.mlx_array;
@@ -72,6 +73,7 @@ const Bed = struct {
     /// Whether the int8 scorer's kernels and FP4 inputs were made (NAX), and then the whole key buffer's codes.
     int8: bool,
     codes: ?dz.IdxCodes = null,
+    balance: idx8.Balance = .off,
 
     fn init(max_keys: usize) !Bed {
         var b: Bed = .{ .m = undefined, .blocks = try dtopk.Kernels.build(), .sc = Scope.init(gpa, mlx.gpuStream()), .q = undefined, .keys = undefined, .w = undefined, .stream = undefined, .int8 = device.naxAvailable() };
@@ -85,6 +87,7 @@ const Bed = struct {
         b.m.idx_nax_wide_gather_kernel = null;
         b.m.idx_nax_wide_i8_kernel = if (b.int8) try dz.buildIdxNaxWideI8Kernel() else null;
         b.m.idx_direct_kernel = null;
+        b.m.idx_row_pairs = false;
         b.m.idx_i8_code_kernel = if (b.int8) try dz.buildIdxI8CodeKernel() else null;
         b.m.idx_i8_code_q_kernel = if (b.int8) try dz.buildIdxI8CodeQKernel() else null;
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -155,7 +158,7 @@ const Bed = struct {
         const at = 2 * end - chunk + k * dz.SPAN + part;
         const n = width(end, k, arm);
         // With key codes the scorer codes the launch's own query rows where the wide scorer casts them.
-        const kc: ?dz.IdxCodes = if (codes) |c| .{ .c = try sc.slice(c.c, 0, 0, n), .e = try sc.slice(c.e, 0, 0, n), .n = n } else null;
+        const kc: ?dz.IdxCodes = if (codes) |c| .{ .c = try sc.slice(c.c, 0, 0, n), .e = try sc.slice(c.e, 0, 0, n), .n = n, .balance = c.balance } else null;
         const after: ?A = if (chain) |last| (if (last.ctx != null) last.* else null) else null;
         const scores = try dz.indexScoresCoded(sc, &b.m, try sc.slice(b.q, 0, part, dz.SPAN), try sc.slice(b.keys, 0, 0, n), kc, null, after, try sc.slice(b.w, 0, part, dz.SPAN), ws, at, 2);
         if (chain) |last| last.* = scores;
@@ -180,7 +183,7 @@ const Bed = struct {
                 coded = k * 2 / spans;
                 half.deinit();
                 half = Scope.init(gpa, b.sc.s);
-                codes = try dz.indexCodes(&half, &b.m, b.keys);
+                codes = try dz.codeVectors(&half, &b.m, b.keys, false, b.balance);
             }
             var sc = Scope.init(gpa, b.sc.s);
             defer sc.deinit();
@@ -389,4 +392,39 @@ pub fn unitBench() !void {
         const factored = median(times[1][0..reps]);
         std.debug.print("[idx-unit] pos={d} rows={d} end_keys={d} reps={d} plain_ms={d:.1} factored_ms={d:.1} saved_ms={d:.1}\n", .{ p0, chunk, end, reps, baseline, factored, baseline - factored });
     }
+}
+
+/// A late chunk on one rank. Each layer sees the same keys, with one refused tile in about 44.
+pub fn balanceSweep(reps: usize, unit: mlx.mlx_fast_metal_kernel, direct: mlx.mlx_fast_metal_kernel, pairs: mlx.mlx_fast_metal_kernel) !void {
+    const end = (928 * 1024 + chunk) / 2;
+    var bed = try Bed.init(end);
+    defer bed.deinit();
+    const plain = bed.m.idx_nax_wide_i8_kernel;
+    defer bed.m.idx_nax_wide_i8_kernel = plain;
+    bed.m.idx_nax_wide_i8_kernel = unit;
+    const li = [_]usize{ 2, 8, 14 };
+    var queries: [layers]A = undefined;
+    for (&queries, li) |*q, l| q.* = try i8b.balanceInput(&bed.sc, l, dz.SPAN);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var times: [4][5]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..times.len) |j| {
+        const arm = (rep + j) % times.len;
+        bed.m.idx_row_pairs = arm == 3;
+        bed.m.idx_direct_kernel = switch (arm) {
+            0 => null,
+            1, 2 => direct,
+            else => pairs,
+        };
+        var elapsed: f64 = 0;
+        for (li, queries) |l, q| {
+            bed.q = q;
+            bed.balance = if (arm >= 2) idx8.Balance.layer(l) else .off;
+            try bed.others();
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            try bed.layer(end, .int8, spans, false);
+            elapsed += msSince(io, t0);
+        }
+        if (rep > 0) times[arm][rep - 1] = elapsed;
+    };
+    for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] pos=950272 three layers direct={} balanced={} pairs={} {d:.1} ms min {d:.1} ms\n", .{ arm != 0, arm >= 2, arm == 3, median(t[0..reps]), t[0] });
 }

@@ -609,6 +609,7 @@ pub const Dsv41Model = struct {
     /// `dsv41-idx-keys-direct`: the factored scorer reading its key tiles where they lie, taken by launches whose key
     /// count is a multiple of 32 (`idx_nax_wide_i8_kernel` the rest).
     idx_direct_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    idx_row_pairs: bool = false,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -2427,6 +2428,12 @@ pub fn buildIdxDirectKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_direct", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_DIRECT_HEADER);
 }
 
+pub const IDX_PAIR_HEADER = IDX_DIRECT_HEADER ++ "#define IDX_ROW_PAIRS 1\n";
+
+pub fn buildIdxPairKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_nax_wide_i8_pairs", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_PAIR_HEADER);
+}
+
 /// Tests only: the direct scorer reading every tile past the first one key early (`IDX_KEYS_DIRECT_PLANT`).
 pub fn buildIdxDirectPlantKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_direct_plant", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_DIRECT_HEADER ++ "#define IDX_KEYS_DIRECT_PLANT 1\n");
@@ -2821,9 +2828,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
         if (opts.pair_line) {
-            const direct = env.on(.DSV41_IDX_KEYS_DIRECT);
+            m.idx_row_pairs = env.on(.DSV41_IDX_ROW_PAIRS);
+            const direct = m.idx_row_pairs or env.on(.DSV41_IDX_KEYS_DIRECT);
             m.idx_nax_wide_i8_kernel = if (direct or env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
-            if (direct) m.idx_direct_kernel = try buildIdxDirectKernel();
+            if (direct) m.idx_direct_kernel = if (m.idx_row_pairs) try buildIdxPairKernel() else try buildIdxDirectKernel();
             m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
             m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
         }
@@ -2983,6 +2991,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
+    if (m.idx_row_pairs) log.info("deepseek_v41: prompt index scoring two rows per simdgroup in query order\n", .{});
     if (m.idx_nax_wide_i8_kernel != null and env.on(.DSV41_IDX_BALANCE)) log.info("deepseek_v41: balancing encoder index channels in the int8 coder\n", .{});
     if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (m.idx_direct_kernel != null) " (factored key unit, key tiles read where they lie at whole-tile key counts)" else if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
@@ -5028,6 +5037,11 @@ pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?I
     const nb = dim(keys, 0);
     var geom = idxNaxWideGeom(L, nb);
     if (tiles) |t| geom = .{ .it = t, .gx = (nb + t * 32 - 1) / (t * 32) * 256, .gy = geom.gy };
+    if (kc != null and m.idx_nax_wide_i8_kernel != null and nb % 32 == 0 and m.idx_direct_kernel != null and m.idx_row_pairs) {
+        const grid = idx8.pairGrid(L, geom.gx);
+        geom.gx = grid.gx;
+        geom.gy = grid.gy;
+    }
     const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);

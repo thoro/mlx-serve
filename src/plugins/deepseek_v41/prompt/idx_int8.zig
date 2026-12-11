@@ -137,6 +137,11 @@ pub fn worth(rows: u64, rows_coded: u64, tiles: u64, tiles_coded: u64) bool {
 
 // ── The scorer's row order, as kernels/idx_nax_wide_i8.metal makes it ──────────────────────────────────────
 
+/// Eight simdgroups of two rows each. Neighboring groups read the same key tiles.
+pub fn pairGrid(rows: usize, key_threads: usize) struct { gx: usize, gy: usize } {
+    return .{ .gx = (rows + 15) / 16 * 256, .gy = key_threads / 256 };
+}
+
 /// Rows a threadgroup takes, and the threadgroups and rows of an order block.
 pub const tg_rows = 24;
 pub const block_tgs = 6;
@@ -857,5 +862,18 @@ test "dsv41 idx balance: a refused head fits and the original products stay exac
         try testing.expect(qc.taken() and kc.taken());
         for (std.enums.values(Order)) |order| try testing.expectEqual(bits(dotF32(&q, &k, order)), bits(dotCoded(&qc, &kc)));
         try testing.expect(bits(dotCoded(&qc, &encode(&k))) != bits(dotCoded(&qc, &kc)));
+    }
+}
+
+test "dsv41 idx row pairs: the grid covers every row once at either side of a tile boundary" {
+    for ([_]usize{ 1, 15, 16, 17, 127, 128, 145, 256 }) |rows| {
+        const grid = pairGrid(rows, 7 * 256);
+        try testing.expectEqual(7, grid.gy);
+        var hits: [256]u8 = @splat(0);
+        for (0..grid.gx / 256) |x| for (0..8) |sg| for (0..2) |r| {
+            const row = x * 16 + sg + 8 * r;
+            if (row < rows) hits[row] += 1;
+        };
+        for (hits[0..rows]) |n| try testing.expectEqual(1, n);
     }
 }
