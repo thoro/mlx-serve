@@ -546,6 +546,63 @@ const MoeAct = struct {
     }
 };
 
+/// The decode op chain's clamped SwiGLU in float64: MLX's minimum and clip, each keeping a NaN first operand.
+fn chainSwiglu(g0: f64, up0: f64, lim: f64) [2]f64 {
+    const g = if (std.math.isNan(g0) or g0 < lim) g0 else lim;
+    const ux = if (std.math.isNan(up0) or up0 > -lim) up0 else -lim;
+    const uc = if (std.math.isNan(ux) or ux < lim) ux else lim;
+    const y = 1 / (1 + @exp(@abs(g)));
+    return .{ g * (if (g < 0) y else 1 - y), uc };
+}
+
+const MoeActRows = struct {
+    pub const Params = struct { lim: f64 = 10, weighted: bool = true };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n), ci(s.rows), 1 }, .tg = .{ ci(@min(s.n, 256)), 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.int("N", s.n);
+        g.int("W", @intFromBool(p.weighted));
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const n = k.shape.rows;
+        const N = k.shape.n;
+        const y = try k.add(act, &.{ n, 2 * N });
+        const wts = try k.add(.float32, &.{n});
+        const sig = try k.add(.float32, &.{65536});
+        const lim = try k.add(.float32, &.{1});
+        kit.uniform(rng, y, -14, 14);
+        kit.uniform(rng, wts, 0, 0.5);
+        // The f32 sigmoid of every bf16 value by its 16 bits, as the wrapper's table holds it.
+        for (sig, 0..) |*v, i| {
+            const x: f64 = @as(f32, @bitCast(@as(u32, @intCast(i)) << 16));
+            const e = 1 / (1 + @exp(@abs(x)));
+            v.* = if (x < 0) e else 1 - e;
+        }
+        lim[0] = k.p.lim;
+        if (f == .nonfinite) kit.plantRows(y, n, 2 * N);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const N = k.shape.n;
+        const lim = k.in(3)[0];
+        for (0..k.shape.rows) |r| for (0..N) |c| {
+            const y = k.in(0)[r * 2 * N ..];
+            const a = chainSwiglu(y[c], y[N + c], lim);
+            out[r * N + c] = a[0] * a[1] * (if (k.p.weighted) k.in(1)[r] else 1);
+        };
+        @memset(mag, 0);
+    }
+};
+
 const MoeCombine = struct {
     pub const Params = struct { k: usize = TOPK };
 
@@ -5000,6 +5057,7 @@ fn GgufMoe(comptime ty: gguf_quants.GgmlType) type {
 }
 const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER, 0, 928, false);
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
+const act_rows_l = launch("dsv41_moe_act_rows", &v41.MOE_ACT_ROWS_INS, &.{"out"}, v41.MOE_ACT_ROWS_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
 
 pub const relu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN q . k dot scores as 0: metal::max(dot, 0) drops NaN where relu (the reference, torch) propagates it" };
@@ -5057,6 +5115,27 @@ test "kernel contract dsv41: the router gate's registered forms pass gates 1-4" 
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract dsv41: moe_act_rows' two forms pass gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try registerActRows(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+fn registerActRows(set: *kc.Set) !void {
+    inline for (.{ true, false }) |weighted| try kit.add(set, MoeActRows, &act_rows_l, .{ .weighted = weighted }, .{
+        .name = if (weighted) "dsv41 moe_act_rows (decode clamped SwiGLU x weight, the op chain's words)" else "dsv41 moe_act_rows (decode clamped SwiGLU, the shared expert's)",
+        .accum = .none,
+        .depth = depthOne,
+        .ops = 12,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 15, .n = INTER / 2, .k = 1 }, .{ .rows = 5, .n = INTER / 2, .k = 1 }, .{ .rows = 45, .n = INTER / 2, .k = 1 }, .{ .rows = 15, .n = INTER, .k = 1 } },
+    });
 }
 
 pub fn register(set: *kc.Set) !void {
@@ -5425,6 +5504,7 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 102, .n = INTER, .k = 1 }, .{ .rows = 7, .n = 64, .k = 1 } },
         .known = swiglu_nan,
     });
+    try registerActRows(set);
     try kit.add(set, MoeCombine, &combine_l, .{}, .{
         .name = "dsv41 moe_combine (prefill unsort + K-sum + shared)",
         .accum = .f32,
@@ -6272,6 +6352,12 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     {
         const r = try ours(MoeAct, a, &act_l, .{}, .{ .rows = 7, .n = 64, .k = 1 });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_act_kernel, r.c.args[0..3], &.{ 7, 1, 64 }, act, 7 * 64, &.{.{ .name = "N", .v = 64 }})});
+    }
+    {
+        const r = try ours(MoeActRows, a, &act_rows_l, .{}, .{ .rows = 7, .n = 64, .k = 1 });
+        const kern = try v41.buildKernel("dsv41_moe_act_rows", &v41.MOE_ACT_ROWS_INS, &.{"out"}, v41.MOE_ACT_ROWS_SOURCE, "");
+        defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+        try Expect.same(r.c, r.bytes, &.{try v41.launchActRows(&sc, kern, r.c.args[0], r.c.args[1], r.c.args[2], r.c.args[3], 7, 64, true)});
     }
     {
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });

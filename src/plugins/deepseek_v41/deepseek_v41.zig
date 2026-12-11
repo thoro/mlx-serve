@@ -4035,15 +4035,21 @@ fn actRows(sc: *Scope, m: *const Dsv41Model, y: A, wts: ?A) !?A {
     // Without weights the table rides in their slot, unread.
     const w = if (wts) |x| try sc.reshape(try sc.astype(x, .float32), &.{ci(R)}) else m.act_rows_sig;
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32));
+    return try launchActRows(sc, kern, try sc.reshape(y, &.{ ci(R), ci(two_n) }), w, m.act_rows_sig, lim, R, N, wts != null);
+}
+
+/// One `moe_act_rows` launch: `y` `[R, 2 N]` bf16, `w` `[R]` f32 (read where `weighted`), `sig` the sigmoid table, `lim`
+/// `[1]` f32; `[R, N]` bf16 (the contract declares this launch).
+pub fn launchActRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, y: A, w: A, sig: A, lim: A, R: usize, N: usize, weighted: bool) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(R), ci(N) }, 2, .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N), ci(R), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(N, 256)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", @intFromBool(wts != null)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", @intFromBool(weighted)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ try sc.reshape(y, &.{ ci(R), ci(two_n) }), w, m.act_rows_sig, lim }, 4);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ y, w, sig, lim }, 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
