@@ -2498,7 +2498,7 @@ test "dsv41 attn win: a tensor rank's prompt layers keep their stream, mix and c
     defer for (want) |v| {
         _ = mlx.mlx_array_free(v);
     };
-    for ([_]acore.Win{ .{ .qk = true, .pv32 = true }, .{ .qk = true, .pv = true, .pv32 = true }, .{ .frag = true }, .{ .frag = true, .plant = true } }) |win| {
+    for ([_]acore.Win{ .{ .qk = true, .pv32 = true }, .{ .qk = true, .pv = true, .pv32 = true }, .{ .frag = true }, .{ .frag = true, .plant = true }, .{ .frag4 = true }, .{ .frag4 = true, .plant = true } }) |win| {
         const trial = try Fixture.init(gpa, opts);
         defer trial.deinit();
         trial.m.attn_gather.?.deinit();
@@ -2511,7 +2511,7 @@ test "dsv41 attn win: a tensor rank's prompt layers keep their stream, mix and c
         };
         var same = true;
         for (want, got) |w, v| same = same and try sameWords(w, v);
-        std.debug.print("\n[attn-win] a rank's two layers over 2051 rows: scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: same stream and mix {}\n", .{ win.qk, win.pv, win.pv32, win.frag, win.plant, same });
+        std.debug.print("\n[attn-win] a rank's two layers over 2051 rows: scores direct {} heads direct {} heads 32 a call {} fragments {} frag4 {} plant {}: same stream and mix {}\n", .{ win.qk, win.pv, win.pv32, win.frag, win.frag4, win.plant, same });
         try std.testing.expectEqual(!win.plant, same);
         if (!win.plant) try expectSameCaches(base.m, trial.m);
     }
@@ -2532,7 +2532,7 @@ test "dsv41 attn win: two ranks' split chunk keeps its stream and caches with a 
     const want = try tpChunked(gpa, o, in, &.{rows}, scatters, &base);
     defer _ = mlx.mlx_array_free(want);
     defer freeF32s(gpa, base);
-    for ([_]Opts.Attn{ .{ .order = true }, .{ .win = .{ .frag = true } }, .{ .win = .{ .frag = true }, .order = true }, .{ .win = .{ .qk = true, .pv32 = true }, .order = true } }) |attn| {
+    for ([_]Opts.Attn{ .{ .order = true }, .{ .win = .{ .frag = true } }, .{ .win = .{ .frag = true }, .order = true }, .{ .win = .{ .frag4 = true }, .order = true }, .{ .win = .{ .qk = true, .pv32 = true }, .order = true } }) |attn| {
         o.attn = attn;
         var caches: [][]f32 = undefined;
         const commits = dsv41.attn_order_commits;
@@ -2542,7 +2542,7 @@ test "dsv41 attn win: two ranks' split chunk keeps its stream and caches with a 
         defer _ = mlx.mlx_array_free(got);
         defer freeF32s(gpa, caches);
         const same = try sameWords(want, got);
-        std.debug.print("\n[attn-win] two ranks, {d} rows split: fragments {} scores direct {} heads 32 a call {} stage order {}: same stream {}\n", .{ rows, attn.win.frag, attn.win.qk, attn.win.pv32, attn.order, same });
+        std.debug.print("\n[attn-win] two ranks, {d} rows split: fragments {} frag4 {} scores direct {} heads 32 a call {} stage order {}: same stream {}\n", .{ rows, attn.win.frag, attn.win.frag4, attn.win.qk, attn.win.pv32, attn.order, same });
         try std.testing.expect(same);
         try expectSameF32s(base, caches);
     }

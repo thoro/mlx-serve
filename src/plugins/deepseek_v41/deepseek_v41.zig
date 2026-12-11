@@ -17878,9 +17878,8 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     try evalAll(&.{ sink, q, qt, win, inv, comp });
     const ids = try gpa.alloc(i32, rows * K);
     defer gpa.free(ids);
-    // Picks drawn over every key a row sees (no reuse between rows), and a span's rows sharing a list of picks but
-    // for one in 16 (rows that reuse keys, as a real prompt's flat profile along its length says they do).
-    for ([_][]const u8{ "scattered picks", "shared picks" }, 0..) |pick_name, style| {
+    // The middle case has a common core and a changing subset of a pool spread across the prefix.
+    for ([_][]const u8{ "scattered picks", "shared picks", "mixed picks" }, 0..) |pick_name, style| {
         var prng = std.Random.DefaultPrng.init(7);
         for (0..rows) |r| {
             const nb = (p0 + r + 1) / 2;
@@ -17890,6 +17889,13 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
                 for (row, 0..) |*v, i| {
                     if ((i + r) % 16 == 0) v.* = @intCast(prng.random().uintLessThan(usize, nb));
                 }
+            } else if (style == 2) {
+                const start = prng.random().uintLessThan(usize, 12288);
+                for (row, 0..) |*v, i| {
+                    const slot = if (i < 208) i else 208 + (start + i * 97) % 12288;
+                    v.* = @intCast((slot * 8191 + (r / 128) * 12007) % (p0 / 2));
+                }
+                std.mem.sort(i32, row, {}, std.sort.asc(i32));
             } else for (row) |*v| {
                 v.* = @intCast(prng.random().uintLessThan(usize, nb));
             }
