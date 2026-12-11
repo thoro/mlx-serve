@@ -79,19 +79,25 @@ for (int l = r0; l < metal::min(r0 + RT, L); ++l) {
     // The square sums are simdgroup 0's (a uniform branch).
     if (sg == 0) ss += v * v;
   }
-  if constexpr (RS != 0 && MS == 4) {
-    // The four mixes' simd sums as one reduce-scatter in metal::simd_sum's own tree (xor 1, 2, 4, 8, 16: each pair and
-    // each level the same operands): lane (b0, b1) ends with mix 2 b0 + b1's sum, lanes 0-3 store them.
-    const bool b0 = (lane & 1u) != 0, b1 = (lane & 2u) != 0;
-    float k0 = b0 ? d[2] : d[0], k1 = b0 ? d[3] : d[1];
-    k0 += metal::simd_shuffle_xor(b0 ? d[0] : d[2], 1);
-    k1 += metal::simd_shuffle_xor(b0 ? d[1] : d[3], 1);
-    float k = b1 ? k1 : k0;
-    k += metal::simd_shuffle_xor(b1 ? k0 : k1, 2);
-    k += metal::simd_shuffle_xor(k, 4);
-    k += metal::simd_shuffle_xor(k, 8);
-    k += metal::simd_shuffle_xor(k, 16);
-    if (lane < 4) part[(size_t(l) * MIX + m0 + (b0 ? 2 : 0) + (b1 ? 1 : 0)) * G + g] = k;
+  if constexpr (RS != 0 && (MS == 2 || MS == 4 || MS == 8)) {
+    // The MS mixes' simd sums as one reduce-scatter in metal::simd_sum's own tree (xor 1, 2, 4, 8, 16: each pair and
+    // each level the same operands): at xor 2^s a lane keeps the half of its sums its lane bit s names and adds the
+    // partner's copy of them; the lane whose low bits name a mix ends with its sum, lanes below MS store them.
+    int jm = 0;
+    #pragma clang loop unroll(full)
+    for (int s = 0, n = MS / 2; n >= 1; ++s, n /= 2) {
+      const bool b = (lane & (1u << s)) != 0;
+      #pragma clang loop unroll(full)
+      for (int q = 0; q < n; ++q) {
+        const float keep = b ? d[q + n] : d[q], give = b ? d[q] : d[q + n];
+        d[q] = keep + metal::simd_shuffle_xor(give, 1u << s);
+      }
+      if (b) jm += n;
+    }
+    float k = d[0];
+    #pragma clang loop unroll(full)
+    for (uint off = MS; off < 32; off *= 2) k += metal::simd_shuffle_xor(k, off);
+    if (lane < uint(MS)) part[(size_t(l) * MIX + m0 + jm) * G + g] = k;
   } else {
     #pragma clang loop unroll(full)
     for (int j = 0; j < MS; ++j) {

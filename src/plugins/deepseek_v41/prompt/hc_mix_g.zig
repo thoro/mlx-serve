@@ -13,9 +13,9 @@ const dz = @import("../deepseek_v41.zig");
 pub const part_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_part.metal");
 pub const sum_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_sum.metal");
 
-/// A launch's shape: `ms` mixes a simdgroup (24 / ms simdgroups a threadgroup), `rt` rows a threadgroup, `rs`: at 4
-/// mixes a simdgroup their simd sums as one reduce-scatter in `simd_sum`'s own tree (M5: xor 1, 2, 4, 8, 16). The
-/// default is the fastest measured at a rank's 8192 rows.
+/// A launch's shape: `ms` mixes a simdgroup (24 / ms simdgroups a threadgroup), `rt` rows a threadgroup, `rs`: at 2, 4
+/// or 8 mixes a simdgroup their simd sums as one reduce-scatter in `simd_sum`'s own tree (M5: xor 1, 2, 4, 8, 16).
+/// The default is the fastest measured at a rank's 8192 rows.
 pub const Geo = struct { ms: usize = 4, rt: usize = 64, rs: bool = true };
 
 /// Columns a stock thread adds (N = TG x NI): the release stream, 4 x 5120 at 1024 threads.
