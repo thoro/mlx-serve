@@ -11126,7 +11126,8 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
     const bare = kept and std.mem.eql(u8, kept_arm.?, "bare");
     const all = bare or (kept and std.mem.eql(u8, kept_arm.?, "all"));
     const short = all or (kept and std.mem.eql(u8, kept_arm.?, "short"));
-    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .bare = bare, .wide_kept = all }), .head = head };
+    const rb2 = env.on(.DSV41_WO_A_RB2);
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .bare = bare, .wide_kept = all, .wide_rb = if (rb2) 2 else 0 }), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
         // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.
@@ -11137,7 +11138,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
-    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}\n", .{ region_rows, if (head) " and the head" else "", if (bare) " (dsv41-rows-kept=bare: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel)" else if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "" });
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (bare) " (dsv41-rows-kept=bare: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel)" else if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a of 2 rows or more on rows_twin_wide_rb, two rows a lane)" else "" });
 }
 
 /// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes
@@ -11192,8 +11193,13 @@ fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
     // The kept kernel deals 1 to 4 tiles by the rows: one width of each.
     const widths: []const usize = if (m.rows_twin.?.k.tune.kept) &.{ region_rows + 1, 2 * region_rows + 1, 3 * region_rows + 1, 4 * region_rows } else &.{ region_rows + 1, 4 * region_rows };
     for (widths) |r| try warmRowsTwinAt(m, ly, hl, ci(r));
-    // The kept grouped kernel compiles once a vector count: a call of that many rows takes it.
-    if (m.rows_twin.?.k.tune.wide_kept) for (rtwin.wide_nvs) |nv| {
+    // The kept grouped kernels compile once a vector count: a call of that many rows takes it.
+    if (m.rows_twin.?.k.tune.wide_rb != 0) for (rtwin.wide_rb_deals) |d| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const heads = try sc.zeros(&.{ ci(d.nv), ci(dim(ly.wo_a.w, 0)), ci(4 * dim(ly.wo_a.w, -1)) }, .bfloat16);
+        try evalAll(&.{try attnOutTwin(&sc, m, ly, heads) orelse return error.Dsv41RowsTwin});
+    } else if (m.rows_twin.?.k.tune.wide_kept) for (rtwin.wide_nvs) |nv| {
         var sc = Scope.init(m.gpa, m.s);
         defer sc.deinit();
         const heads = try sc.zeros(&.{ ci(nv), ci(dim(ly.wo_a.w, 0)), ci(4 * dim(ly.wo_a.w, -1)) }, .bfloat16);
@@ -11285,7 +11291,20 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
         if (try runTwin(sc, m, li, kind, args, out)) return;
         return runSlices(sc, m, li, kind, args, out);
     }
+    if (kind == .attn_out and dim(args[0], 0) >= 2) if (try attnOutRbSmall(sc, m, &m.layers[li], args[0])) |o| {
+        out[0] = o;
+        return;
+    };
     return runWhole(sc, m, li, kind, args, out);
+}
+
+/// `attnOutRoped` of 2 to `region_rows` rows with wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`), whose words are MLX's
+/// batched `fp_qmv_wide` call's at those rows, then wo_b's own call; null (nothing launched) where it is off.
+fn attnOutRbSmall(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, r: A) !?A {
+    const t = &(m.rows_twin orelse return null);
+    if (t.k.tune.wide_rb == 0 or !mxfp8Lin(&ly.wo_a) or m.act != .bfloat16) return null;
+    const a = try t.k.grouped(sc.s, try sc.reshape(r, &.{ ci(dim(r, 0)), -1 }), ly.wo_a.w, ly.wo_a.s) orelse return null;
+    return try ly.wo_b.apply(sc, try sc.keep(a));
 }
 
 /// `runRegion`'s q_rows or attn_out over every row on `Dsv41Model.rows_twin`; false (nothing launched) where it is off.
@@ -19046,9 +19065,12 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
             // The built twin, the kept deals (`dsv41-rows-kept=all`'s kernels), then the twin off.
             var kept_k: ?rtwin.Rows = if (sliced and built != null) try rtwin.Rows.build(.{ .kept = true, .short = true, .wide_kept = true }) else null;
             defer if (kept_k) |*k| k.deinit();
-            const PathArm = enum { built, kept, off };
-            const arms = [_]PathArm{ .built, .kept, .off };
-            for (arms[if (sliced) 0 else 2..]) |path_arm| for (path_widths) |width| {
+            // And wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`).
+            var rb_k: ?rtwin.Rows = if (sliced and built != null) try rtwin.Rows.build(.{ .kept = true, .short = true, .wide_rb = 2 }) else null;
+            defer if (rb_k) |*k| k.deinit();
+            const PathArm = enum { built, kept, rb, off };
+            const arms = [_]PathArm{ .built, .kept, .rb, .off };
+            for (arms[if (sliced) 0 else 3..]) |path_arm| for (path_widths) |width| {
                 const twin_arm = path_arm != .off;
                 if (sliced and twin_arm and built == null) {
                     if (width == path_widths[0]) std.debug.print("[region-rows] layer={d} region={s}: no rows twin on this GPU\n", .{ li, @tagName(kind) });
@@ -19057,6 +19079,7 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 m.rows_twin = switch (path_arm) {
                     .built => built,
                     .kept => .{ .k = kept_k.?, .head = built.?.head },
+                    .rb => .{ .k = rb_k.?, .head = built.?.head },
                     .off => null,
                 };
                 defer m.rows_twin = built;
@@ -19096,6 +19119,21 @@ test "dsv41 region rows: 16 rows inside a 16-, 32- and 64-row compiled stretch, 
                 if (!same) path_differ += 1;
                 const path = if (!sliced) "whole" else if (twin_arm) "twin" else "slices";
                 std.debug.print("[region-rows] layer={d} region={s} path={s} width={d}:{s}\n", .{ li, @tagName(kind), path, width, w.buffered() });
+            };
+            // attn_out of 2 to 16 rows with wo_a on rows_twin_wide_rb (`dsv41-wo-a-rb2`) against the compiled region.
+            if (comptime kind == .attn_out) if (rb_k) |rk| for ([_]usize{ 2, 3, 5, 6, 8, 11, 16 }) |width| {
+                const args1: [1]A = .{try sc.slice(heads, 0, 0, width)};
+                var whole: [1]A = undefined;
+                m.rows_twin = null;
+                try compiledRegion(&sc, m, li, region, &args1, &whole);
+                m.rows_twin = .{ .k = rk, .head = built.?.head };
+                defer m.rows_twin = built;
+                var got: [1]A = undefined;
+                try runRegion(&sc, m, li, region, &args1, &got);
+                path_cells += 1;
+                const same = try fixture.sameWords(whole[0], got[0]);
+                if (!same) path_differ += 1;
+                std.debug.print("[region-rows] layer={d} region=attn_out path=rb width={d}: ao={s}\n", .{ li, width, if (same) "same" else "differs" });
             };
         }
     }

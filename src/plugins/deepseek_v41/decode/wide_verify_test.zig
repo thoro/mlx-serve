@@ -13,8 +13,9 @@ const A = mlx.mlx_array;
 const N = 16;
 
 test "dsv41 wide verify: 16 states verifying 1 + k rows give each row the logits of k + 1 plain 16-state steps, bit for bit, k = 1..3 (DSV41_WIDE_VERIFY)" {
-    // Also under `dsv41-rows-kept` alone: the load then builds the kept rows twin, and this is its bar in the model.
-    if (env.get(.DSV41_WIDE_VERIFY) == null and env.get(.DSV41_ROWS_KEPT) == null) return error.SkipZigTest;
+    // Also under `dsv41-rows-kept` or `dsv41-wo-a-rb2` alone: the load then builds that rows twin, and this is its bar
+    // in the model.
+    if (env.get(.DSV41_WIDE_VERIFY) == null and env.get(.DSV41_ROWS_KEPT) == null and env.get(.DSV41_WO_A_RB2) == null) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     // Rank 1 of a pair, alone: no rank 0 runs, so each sum is its own part (rank 0 would hand rounds over). Each call

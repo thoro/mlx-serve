@@ -55,6 +55,9 @@ pub const Tune = struct {
     wide_kept: bool = false,
     wide_nv: u32 = 0,
     wide_sg: u32 = 8,
+    /// wo_a on rows_twin_wide_rb.metal at `wide_rb` output rows a lane and `wideRbDealFor` vectors (0: off; it takes
+    /// precedence over `wide_kept`).
+    wide_rb: u32 = 0,
 
     /// The kept kernel with the short dequant (rows_twin_kept_header.metal): the same word for every code and scale.
     short: bool = false,
@@ -78,6 +81,7 @@ pub const Tune = struct {
 
     /// The deal as the tests and the bench name it ("tN" picks the tiles a call).
     pub fn name(t: Tune, buf: *[32]u8) []const u8 {
+        if (t.wide_rb != 0) return std.fmt.bufPrint(buf, "kept{s} wide rb{d}", .{ if (t.short) " short" else "", t.wide_rb }) catch unreachable;
         if (t.kept and t.wide_kept) return std.fmt.bufPrint(buf, "kept{s}{s} wide sg{d}", .{ if (t.short) " short" else "", if (t.bare) " bare" else "", t.wide_sg }) catch unreachable;
         if (t.kept) return std.fmt.bufPrint(buf, "kept{s} nv{d} rb{d}", .{ if (t.short) " short" else "", t.nv, t.rb }) catch unreachable;
         return (if (t.tiles == 0) std.fmt.bufPrint(buf, "tN nv{d} rb{d}", .{ t.nv, t.rb }) else std.fmt.bufPrint(buf, "t{d} nv{d} rb{d}", .{ t.tiles, t.nv, t.rb })) catch unreachable;
@@ -98,6 +102,25 @@ pub fn wideNvFor(m: usize) u32 {
         if (cost < best_ns) {
             best_ns = cost;
             best = nv;
+        }
+    }
+    return best;
+}
+
+/// rows_twin_wide_rb.metal's vectors a threadgroup and words a step, and what a vector slot costs at the deal (ns,
+/// measured on the pair at 40 to 64 rows). One word a step spills past 6 vectors; 8 take two words and 16-byte x reads.
+pub const WideRbDeal = struct { nv: u32, js: u32, slot_ns: u32 };
+pub const wide_rb_deals = [_]WideRbDeal{ .{ .nv = 6, .js = 1, .slot_ns = 2090 }, .{ .nv = 5, .js = 1, .slot_ns = 2120 }, .{ .nv = 8, .js = 2, .slot_ns = 2045 } };
+
+/// rows_twin_wide_rb.metal's deal for a call of `m` rows: the cheapest slots (the rows rounded up to whole threadgroups).
+pub fn wideRbDealFor(m: usize) WideRbDeal {
+    var best = wide_rb_deals[0];
+    var best_ns: usize = std.math.maxInt(usize);
+    for (wide_rb_deals) |d| {
+        const cost = (m + d.nv - 1) / d.nv * d.nv * d.slot_ns;
+        if (cost < best_ns) {
+            best_ns = cost;
+            best = d;
         }
     }
     return best;
@@ -132,6 +155,7 @@ pub fn bareDeal(m: usize, n: usize, k: usize) Deal {
 
 pub fn valid(t: Tune) bool {
     if (t.wide_kept and (wideKeptIndex(t.wide_sg) == null or t.wide_nv > 16)) return false;
+    if (t.wide_rb != 0 and t.wide_rb != 2) return false;
     return (t.tiles <= 2 or t.tiles == 4) and (t.nv == 8 or t.nv == 16 or t.nv == 32 or t.nv == 64) and (t.rb == 1 or t.rb == 2);
 }
 
@@ -144,6 +168,7 @@ pub const tunes = [_]Tune{
     .{ .kept = true },
     .{ .kept = true, .short = true, .wide_kept = true },
     .{ .kept = true, .short = true, .bare = true, .wide_kept = true },
+    .{ .kept = true, .short = true, .wide_kept = true, .wide_rb = 2 },
 };
 
 /// MLX's `get_qmv_batch_limit` (quantized.cpp, MLX 266a9bd0) on the GPU `arch` ("applegpu_g17d"): from this many rows a
@@ -216,6 +241,12 @@ pub fn wideKeptHeader(comptime sg: u32) [:0]const u8 {
     return ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal") ++ std.fmt.comptimePrint("\n#define DSV41_WIDE_SG {d}\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{ sg, 32 * sg }));
 }
 pub const wide_kept_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept.metal") ++ "\n#undef kernel\n");
+/// rows_twin_wide_rb.metal's simdgroups a threadgroup and its word loop's unroll (words a step).
+pub const wide_rb_sg = 8;
+const wide_rb_ju = 8;
+/// rows_twin_wide_rb.metal's header: the readers, the word decode, its simdgroups, unroll and thread count.
+pub const wide_rb_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb_header.metal") ++ std.fmt.comptimePrint("\n#define DSV41_WIDE_SG {d}\n#define DSV41_WIDE_JU {d}\n#define kernel kernel, max_total_threads_per_threadgroup({d})\n", .{ wide_rb_sg, wide_rb_ju, 32 * wide_rb_sg }));
+pub const wide_rb_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb.metal") ++ "\n#undef kernel\n");
 /// The simdgroup counts the kept grouped kernel is built at.
 pub const wide_kept_sgs = [_]u32{ 2, 4, 8, 16 };
 pub const wide_kept_names = [_][*:0]const u8{ "dsv41_rows_wide_kept_sg2", "dsv41_rows_wide_kept_sg4", "dsv41_rows_wide_kept_sg8", "dsv41_rows_wide_kept_sg16" };
@@ -223,8 +254,8 @@ pub const wide_kept_names = [_][*:0]const u8{ "dsv41_rows_wide_kept_sg2", "dsv41
 pub fn wideKeptIndex(sg: u32) ?usize {
     return std.mem.indexOfScalar(u32, &wide_kept_sgs, sg);
 }
-/// The codes test's launch: `dsv41_qmv_e4m3` against its four-at-once form.
-pub const codes_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal"));
+/// The codes test's launch: `dsv41_qmv_e4m3` against its four-at-once forms.
+pub const codes_header: [:0]const u8 = ggemm.sentinel(qtwin.helpers ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_kept_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/rows_twin_wide_rb_header.metal"));
 pub const codes_source: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/rows_twin_codes.metal"));
 
 pub const fp8_ins = [_][*:0]const u8{ "w", "scales", "x" };
@@ -288,6 +319,13 @@ pub fn wideKeptGeometry(t: Tune, m: usize, n: usize, groups: usize) Geometry {
     return .{ .grid = .{ ci(32 * ((m + nv - 1) / nv)), ci(t.wide_sg * ((n + 2 * t.wide_sg - 1) / (2 * t.wide_sg))), ci(groups) }, .tg = .{ 32, ci(t.wide_sg), 1 } };
 }
 
+/// rows_twin_wide_rb.metal's geometry for `m` rows, `groups` groups of `n` outputs at `rb` rows a lane and `nv`
+/// vectors: 2 rb outputs a simdgroup, `wide_rb_sg` simdgroups.
+pub fn wideRbGeometry(rb: u32, nv: u32, m: usize, n: usize, groups: usize) Geometry {
+    const rows_tg = 2 * rb * wide_rb_sg;
+    return .{ .grid = .{ ci(32 * ((m + nv - 1) / nv)), ci(wide_rb_sg * ((n + rows_tg - 1) / rows_tg)), ci(groups) }, .tg = .{ 32, wide_rb_sg, 1 } };
+}
+
 /// The kept kernel's geometry at deal `d`: `sg` simdgroups a 32-column tile and `tiles` 16-row tiles.
 pub fn keptGeometry(d: Deal, m: usize, n: usize) Geometry {
     const groups = (m + 16 * d.tiles - 1) / (16 * d.tiles);
@@ -308,6 +346,8 @@ pub const Rows = struct {
     kept_k: [kept_deals.len]mlx.mlx_fast_metal_kernel,
     /// rows_twin_wide_kept.metal at each of `wide_kept_sgs`.
     wide_kept_k: [wide_kept_sgs.len]mlx.mlx_fast_metal_kernel,
+    /// rows_twin_wide_rb.metal.
+    wide_rb_k: mlx.mlx_fast_metal_kernel,
 
     pub fn build(tune: Tune) !Rows {
         if (!valid(tune)) return error.RowsTwinTune;
@@ -333,12 +373,15 @@ pub const Rows = struct {
             wkept[wmade] = try buildKernel(name, &wide_ins, wide_kept_source, comptime wideKeptHeader(sg));
             wmade += 1;
         }
-        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .wide_kept_k = wkept, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
+        const rb = try buildKernel("dsv41_rows_wide_rb", &wide_ins, wide_rb_source, wide_rb_header);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(rb);
+        return .{ .tune = tune, .fp8_k = f, .affine_k = a, .kept_k = kept, .wide_kept_k = wkept, .wide_rb_k = rb, .wide_k = try buildKernel("dsv41_rows_wide", &wide_ins, wide_source, wide_header) };
     }
 
     pub fn deinit(r: *Rows) void {
         for (r.kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for (r.wide_kept_k) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        _ = mlx.mlx_fast_metal_kernel_free(r.wide_rb_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.fp8_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.affine_k);
         _ = mlx.mlx_fast_metal_kernel_free(r.wide_k);
@@ -421,7 +464,12 @@ pub const Rows = struct {
         const n: usize = @intCast(ws[1]);
         const k: usize = @as(usize, @intCast(ws[2])) * 4;
         if (k % 32 != 0 or @as(usize, @intCast(xs[1])) != b * k or ss[0] != ws[0] or ss[1] != ws[1] or @as(usize, @intCast(ss[2])) * 32 != k) return declined("grouped: w, scales and x do not agree on B, N and K");
-        return try r.launchWide(s, x, w, scales, @intCast(xs[0]), n, b);
+        const m: usize = @intCast(xs[0]);
+        if (r.tune.wide_rb != 0) {
+            const d = wideRbDealFor(m);
+            return try launch(r.wide_rb_k, s, wideRbGeometry(r.tune.wide_rb, d.nv, m, n, b), .{ ci(m), ci(b * n) }, &.{ w, scales, x }, &.{ .{ "NV", ci(d.nv) }, .{ "RB", ci(r.tune.wide_rb) }, .{ "JS", ci(d.js) } });
+        }
+        return try r.launchWide(s, x, w, scales, m, n, b);
     }
 
     /// x `[M, K]` bf16 times a plain mxfp8 weight (w uint32 `[N, K / 4]`, scales uint8 `[N, K / 32]`): y `[M, N]` bf16,
@@ -538,6 +586,26 @@ test "rows twin: the kept grouped kernel's vectors a call waste few slots, and e
     try t.expectEqual(@as(u32, 11), wideNvFor(33));
     try t.expectEqual(@as(u32, 10), wideNvFor(40));
     for (wide_nvs) |nv| try t.expectEqual(nv, wideNvFor(nv));
+}
+
+test "rows twin: rows_twin_wide_rb's grid holds every row and output, at a deal it has, with few slots past the rows" {
+    const t = std.testing;
+    for (1..65) |m| {
+        const d = wideRbDealFor(m);
+        const nv = d.nv;
+        try t.expect(d.js == 1 or d.js == 2);
+        if (m >= 17) try t.expect((m + nv - 1) / nv * nv - m <= 4);
+        const g = wideRbGeometry(2, nv, m, 1024, 4);
+        const vecs: usize = @intCast(@divExact(g.grid[0], 32));
+        const blocks: usize = @intCast(@divExact(g.grid[1], g.tg[1]));
+        try t.expect(vecs * nv >= m and (vecs - 1) * nv < m);
+        try t.expect(blocks * 2 * 2 * wide_rb_sg >= 1024 and (blocks - 1) * 2 * 2 * wide_rb_sg < 1024 and g.grid[2] == 4);
+    }
+    // The load warms each deal with a call of that many rows; as measured, 6 vectors at 58 rows, 8 at 61 and 64.
+    for (wide_rb_deals) |d| try t.expectEqual(d, wideRbDealFor(d.nv));
+    try t.expectEqual(@as(u32, 6), wideRbDealFor(58).nv);
+    try t.expectEqual(@as(u32, 8), wideRbDealFor(61).nv);
+    try t.expectEqual(@as(u32, 8), wideRbDealFor(64).nv);
 }
 
 /// The arrays a test makes, freed together.
@@ -729,7 +797,7 @@ test "dsv41 rows twin: each row of a call of 16 to 64 rows has its 16-row quanti
 test "dsv41 rows twin: the row bar catches a moved row, and MLX's own 32-row call (control)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable()) return error.SkipZigTest;
-    for ([_]Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true }, .{ .kept = true, .short = true, .bare = true, .wide_kept = true } }) |tune| try rowBarControl(tune);
+    for ([_]Tune{ .{}, .{ .kept = true, .short = true, .wide_kept = true }, .{ .kept = true, .short = true, .bare = true, .wide_kept = true }, .{ .kept = true, .short = true, .wide_rb = 2 } }) |tune| try rowBarControl(tune);
 }
 
 fn rowBarControl(tune: Tune) !void {
@@ -797,6 +865,73 @@ fn plantedControl(bare: bool) !void {
     }
 }
 
+test "dsv41 rows twin wide rb: a grouped call of 2 to 16 rows has MLX's own call's words at that width, and a moved row shows (control)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable()) return error.SkipZigTest;
+    var r = try Rows.build(.{ .wide_rb = 2 });
+    defer r.deinit();
+    const c = cases[4];
+    var b: Bag = .{};
+    defer b.deinit();
+    const q = try c.weights(&b, 700);
+    const x = try b.normal(&.{ 16, ci(c.groups * c.k) }, 1, 701);
+    var bad: usize = 0;
+    for (2..17) |width| {
+        const xw = try b.rows(x, 0, width);
+        const off = try rowsOff(&b, &.{try c.mlxCall(&b, xw, q)}, try c.twin(&r, &b, xw, q), c.groups * c.n);
+        if (off > 0) std.debug.print("[rows-twin] wide rb width={d}: {d} rows differ from MLX's call of {d} rows\n", .{ width, off, width });
+        bad += off;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    // Row 3 of an 8-row call takes row 4's input: the bar flags that row alone.
+    const parts = [_]A{ try b.rows(x, 0, 3), try b.rows(x, 4, 5), try b.rows(x, 4, 8) };
+    const pv = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(pv);
+    const moved = try b.op(mlx.mlx_concatenate_axis, .{ pv, @as(c_int, 0) });
+    try std.testing.expectEqual(@as(usize, 1), try rowsOff(&b, &.{try c.mlxCall(&b, try b.rows(x, 0, 8), q)}, try c.twin(&r, &b, moved, q), c.groups * c.n));
+}
+
+test "dsv41 rows twin meter small: wo_a at 2 to 16 rows, MLX's call against rows_twin_wide_rb in a chain of dependent launches (DSV41_DEC_UBENCH)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    var r = try Rows.build(.{ .wide_rb = 2 });
+    defer r.deinit();
+    const c = cases[4];
+    const steps = 320;
+    const sets = 6;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../../sdk/util/io_util.zig");
+    var wb: Bag = .{};
+    defer wb.deinit();
+    var q: [sets][3]A = undefined;
+    for (&q, 0..) |*o, i| o.* = try c.weights(&wb, 800 + i);
+    const x = try wb.normal(&.{ 16, ci(c.groups * c.k) }, 1, 810);
+    try mlx.check(mlx.mlx_array_eval(x));
+    for ([_]usize{ 2, 4, 6, 8, 12, 16 }) |width| {
+        const xw = try wb.rows(x, 0, width);
+        try mlx.check(mlx.mlx_array_eval(xw));
+        // Arm 0 the feeding ops alone, 1 MLX's call, 2 the twin.
+        var us: [3]f64 = @splat(std.math.inf(f64));
+        for (0..4) |rep| for (&us, 0..) |*best, arm| {
+            var b: Bag = .{};
+            defer b.deinit();
+            var last: ?A = null;
+            for (0..steps) |i| {
+                const xi = try fedRows(&b, xw, last);
+                last = switch (arm) {
+                    0 => xi,
+                    1 => try c.mlxCall(&b, xi, q[i % sets]),
+                    else => try c.twin(&r, &b, xi, q[i % sets]),
+                };
+            }
+            const t0 = iou.nowUsMonotonic(io);
+            try mlx.check(mlx.mlx_array_eval(last.?));
+            if (rep > 0) best.* = @min(best.*, @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / steps);
+        };
+        std.debug.print("[rows-kept-meter] wo_a small rows={d}: feed {d:.1} us a step; MLX's call {d:.1} us, rb2 nv{d} {d:.1} us (saved {d:.1})\n", .{ width, us[0], us[1] - us[0], wideRbDealFor(width).nv, us[2] - us[0], us[1] - us[2] });
+    }
+}
+
 /// A chain's step: x plus a zero made from the last step's first column, so each launch waits for the one before it
 /// (MLX runs independent launches at the same time).
 fn fedRows(b: *Bag, x: A, last: ?A) !A {
@@ -809,7 +944,7 @@ fn fedRows(b: *Bag, x: A, last: ?A) !A {
 test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launches at 17 to 64 rows, today's deal and the kept ones (DSV41_DEC_UBENCH)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!device.naxAvailable() or !@import("../../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
-    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }), try Rows.build(.{ .kept = true, .short = true, .bare = true, .wide_kept = true }) };
+    var deals = [_]Rows{ try Rows.build(.{}), try Rows.build(.{ .kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_kept = true }), try Rows.build(.{ .kept = true, .short = true, .bare = true, .wide_kept = true }), try Rows.build(.{ .kept = true, .short = true, .wide_rb = 2 }) };
     defer for (&deals) |*r| r.deinit();
     const names = [_][]const u8{ "q_kv", "wq_b", "wo_b", "wo_a" };
     // A chain long enough (tens of ms) that the GPU leaves its slow state early in it, over `sets` weight sets in
@@ -830,6 +965,8 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
             try mlx.check(mlx.mlx_array_eval(xw));
             var us: [1 + deals.len]f64 = @splat(std.math.inf(f64));
             for (0..4) |rep| for (&us, 0..) |*best, arm| {
+                // The last deal differs from the one before only in wo_a.
+                if (arm == deals.len and c.kind != .grouped) continue;
                 var b: Bag = .{};
                 defer b.deinit();
                 var last: ?A = null;
@@ -844,7 +981,7 @@ test "dsv41 rows twin meter: each mxfp8 projection in a chain of dependent launc
             };
             const d = keptDeal(width, c.n, c.k);
             if (c.kind == .grouped) {
-                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1})\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3] });
+                std.debug.print("[rows-kept-meter] {s} rows={d}: feed {d:.1} us a step; today {d:.1} us, kept wide nv{d} sg{d} {d:.1} us (saved {d:.1}), rb2 nv{d} {d:.1} us (saved {d:.1} against kept wide)\n", .{ name, width, us[0], us[1] - us[0], deals[2].tune.wideNv(width), deals[2].tune.wide_sg, us[3] - us[0], us[1] - us[3], wideRbDealFor(width).nv, us[5] - us[0], us[3] - us[5] });
                 continue;
             }
             const bd = bareDeal(width, c.n, c.k);
@@ -894,7 +1031,7 @@ test "dsv41 rows twin dequant pairs: the short dequant gives today's word for ev
     try std.testing.expect(control > threads / 2);
 }
 
-test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are the byte decode's floats, every code in each place" {
+test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once (both forms) are the byte decode's floats, every code in each place" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var b: Bag = .{};
     defer b.deinit();
@@ -905,7 +1042,7 @@ test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are t
     const threads = 3 * 4 * 256;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 2 }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ threads, 3 }, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
@@ -917,15 +1054,18 @@ test "dsv41 rows twin wide codes: a word's four e4m3 codes decoded at once are t
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     _ = try b.add(y);
     try mlx.check(mlx.mlx_array_eval(y));
-    const w = (mlx.mlx_array_data_uint32(y) orelse return error.NoData)[0 .. 2 * threads];
+    const w = (mlx.mlx_array_data_uint32(y) orelse return error.NoData)[0 .. 3 * threads];
     var off: usize = 0;
+    var off_b: usize = 0;
     var distinct: usize = 0;
     for (0..threads) |i| {
-        off += @intFromBool(w[2 * i] != w[2 * i + 1]);
+        off += @intFromBool(w[3 * i] != w[3 * i + 1]);
+        off_b += @intFromBool(w[3 * i] != w[3 * i + 2]);
         // The bar is not vacuous: a code and its neighbour decode apart (but 0x7e / 0x7f and their negatives' pair rule).
-        if (i % 256 != 0) distinct += @intFromBool(w[2 * i] != w[2 * (i - 1)]);
+        if (i % 256 != 0) distinct += @intFromBool(w[3 * i] != w[3 * (i - 1)]);
     }
-    std.debug.print("[rows-kept] wide codes: {d} of {d} floats differ; {d} neighbouring codes decode apart\n", .{ off, threads, distinct });
+    std.debug.print("[rows-kept] wide codes: {d} (x4) and {d} (x4b) of {d} floats differ; {d} neighbouring codes decode apart\n", .{ off, off_b, threads, distinct });
     try std.testing.expectEqual(@as(usize, 0), off);
+    try std.testing.expectEqual(@as(usize, 0), off_b);
     try std.testing.expect(distinct > threads * 9 / 10);
 }
