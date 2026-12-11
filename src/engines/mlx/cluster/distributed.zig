@@ -594,7 +594,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 8;
+const VERSION: i32 = 10;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -2172,6 +2172,16 @@ test "dsv41 head argmax gather batch header carries the result and plain-slot ma
     for ([_][2]u16{ .{ 0, 0 }, .{ 0x8001, 0 }, .{ 0x8021, 0x108 } }) |slots| {
         const msg = tpBatchHeader(16, 48, true, .{ .slots = slots });
         try std.testing.expectEqual(slots, (try tpBatchPicks(msg)).?.slots);
+    }
+}
+
+test "dist: a worker's hello joins only at this build's protocol version" {
+    const h: Hello = .{ .avail_mib = 1024, .total_mib = 2048, .name_len = 5 };
+    try std.testing.expectEqual(@as(i32, 2048), (try Hello.parse(h.msg())).total_mib);
+    for ([_]i32{ VERSION - 1, VERSION + 1 }) |v| {
+        var m = h.msg();
+        m[1] = v;
+        try std.testing.expectError(error.DistProtocolMismatch, Hello.parse(m));
     }
 }
 
