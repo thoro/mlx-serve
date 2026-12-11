@@ -37,61 +37,9 @@ pub const QuantMode = @import("../quant/params.zig").QuantMode;
 
 pub const LayerBlockType = enum { attention, gated_conv, mamba2, mlp, moe };
 
-/// Sentence-transformers pooling operation for embedding requests (issue
-/// #116): masked mean over real positions, the CLS token (position 0), or the
-/// last real (non-padding) token. Every mode is followed by L2 normalization.
-pub const PoolingMode = enum {
-    mean,
-    cls,
-    last_token,
-
-    pub fn fromString(s: []const u8) ?PoolingMode {
-        if (std.mem.eql(u8, s, "mean")) return .mean;
-        if (std.mem.eql(u8, s, "cls")) return .cls;
-        if (std.mem.eql(u8, s, "last_token")) return .last_token;
-        return null;
-    }
-};
-
-/// Parse a sentence-transformers `1_Pooling/config.json`. Returns the pooling
-/// mode when the file declares one we implement, null when the content isn't a
-/// pooling config at all (malformed JSON, unrelated object — best-effort, like
-/// generation_config.json), and `error.UnsupportedPoolingMode` when the file
-/// DOES declare pooling but only modes we don't implement (weighted-mean,
-/// max): serving those checkpoints mean-pooled would be silent corruption.
-pub fn parsePoolingSidecar(content: []const u8) !?PoolingMode {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}) catch return null;
-    if (parsed != .object) return null;
-    const obj = parsed.object;
-
-    const getBool = struct {
-        fn get(o: std.json.ObjectMap, key: []const u8) bool {
-            if (o.get(key)) |v| {
-                if (v == .bool) return v.bool;
-            }
-            return false;
-        }
-    }.get;
-    // ST configs set exactly one mode true; check ours most-specific first.
-    if (getBool(obj, "pooling_mode_lasttoken")) return .last_token;
-    if (getBool(obj, "pooling_mode_cls_token")) return .cls;
-    if (getBool(obj, "pooling_mode_mean_tokens")) return .mean;
-    // ST 6 names the mode in one string instead of a boolean per mode.
-    if (obj.get("pooling_mode")) |v| if (v == .string) {
-        if (std.mem.eql(u8, v.string, "mean")) return .mean;
-        if (std.mem.eql(u8, v.string, "cls")) return .cls;
-        if (std.mem.eql(u8, v.string, "lasttoken")) return .last_token;
-        return error.UnsupportedPoolingMode;
-    };
-    // Declares pooling, but none we support → refuse rather than mean-pool.
-    var it = obj.iterator();
-    while (it.next()) |e| {
-        if (std.mem.startsWith(u8, e.key_ptr.*, "pooling_mode_")) return error.UnsupportedPoolingMode;
-    }
-    return null;
-}
+const pooling_meta = @import("pooling_meta.zig");
+pub const PoolingMode = pooling_meta.Mode;
+pub const parsePoolingSidecar = pooling_meta.parseSidecar;
 
 /// Known-family pooling fallback for checkpoints that ship neither an explicit
 /// `pooling_mode` nor the ST sidecar (the mlx-community conversions strip it).
@@ -487,6 +435,8 @@ pub const ModelConfig = struct {
     /// capability WITHOUT flipping `is_encoder_only` — the forward stays the
     /// arch's own causal pass.
     pooling_mode: ?PoolingMode = null,
+    /// `pooling_mode` came from the folder name alone (no `pooling_mode` key, no `1_Pooling` sidecar).
+    pooling_named: bool = false,
 
     // Bidirectional-attention embedding models (EmbeddingGemma): a decoder
     // arch (gemma3_text) trained as an encoder. Implies is_encoder_only.
@@ -1736,6 +1686,47 @@ fn declaresExpertStreaming(allocator: std.mem.Allocator, content: []const u8) bo
     return v == .object;
 }
 
+/// `1_Pooling/config.json`'s content up to `pooling_meta.SIDECAR_MAX` (caller frees); null when absent, unreadable or
+/// larger.
+fn poolingSidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
+    const pool_path = try std.fmt.allocPrint(allocator, "{s}/1_Pooling/config.json", .{model_dir});
+    defer allocator.free(pool_path);
+    const pool_file = std.Io.Dir.openFileAbsolute(io, pool_path, .{}) catch return null;
+    defer pool_file.close(io);
+    var pool_buf: [4096]u8 = undefined;
+    var pool_reader = pool_file.reader(io, &pool_buf);
+    return pool_reader.interface.allocRemaining(allocator, .limited(pooling_meta.SIDECAR_MAX)) catch null;
+}
+
+/// A binding's facts alone as the engine's config (`plugin_config.adapted`). Where the plugin could not read the
+/// pack's sidecar (`Caps.pooling_unread`) the host reads it; where it resolved the pooling or asked for that read and
+/// none is declared, the folder name decides, as on the legacy parse.
+fn factsOf(io: std.Io, allocator: std.mem.Allocator, b: *plugin_config.Binding, model_dir: []const u8) !ModelConfig {
+    const reread = if (b.parsed.caps.pooling_unread) try sidecarPooling(io, allocator, model_dir) else null;
+    var cfg = plugin_config.adapted(b);
+    if (reread) |m| cfg.pooling_mode = m;
+    if (b.parsed.caps.pooling_resolved or b.parsed.caps.pooling_unread) namedPooling(&cfg, model_dir);
+    return cfg;
+}
+
+/// The pooling `1_Pooling/config.json` declares (`pooling_meta.resolve`); null when it is absent or unreadable.
+fn sidecarPooling(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !?PoolingMode {
+    const content = try poolingSidecar(io, allocator, model_dir) orelse return null;
+    defer allocator.free(content);
+    const m = try pooling_meta.resolve(null, content);
+    if (m) |mode| log.info("[embed] pooling from 1_Pooling/config.json: {s}\n", .{@tagName(mode)});
+    return m;
+}
+
+/// The known-family pooling of a config that declares none, from the pack's folder name (`pooling_named`).
+fn namedPooling(config: *ModelConfig, model_dir: []const u8) void {
+    if (config.pooling_mode != null) return;
+    const m = poolingFromDirName(std.fs.path.basename(model_dir), config.model_type) orelse return;
+    config.pooling_mode = m;
+    config.pooling_named = true;
+    log.info("[embed] pooling inferred from checkpoint name: {s}\n", .{@tagName(m)});
+}
+
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
     return parseConfigWith(io, allocator, model_dir, true);
 }
@@ -1775,17 +1766,17 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // parse asks for it (`Parsed.engine_config`); otherwise its facts alone.
     const binding = if (served) try plugin_config.bindServed(io, allocator, model_dir, scoped, null) else null;
     errdefer if (binding) |b| b.destroy(allocator);
-    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(plugin_config.adapted(b), &per_model);
+    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(try factsOf(io, allocator, b, model_dir), &per_model);
     var config = parseConfigFromJson(allocator, scoped) catch |e| {
         const b = binding orelse return e;
         log.info("[plugin] {s}: the legacy parse refused {s} ({s}); the engine config is the plugin's facts\n", .{ b.table.name.slice(), b.parsed.shell.model_type.slice(), @errorName(e) });
-        return stamped(plugin_config.adapted(b), &per_model);
+        return stamped(try factsOf(io, allocator, b, model_dir), &per_model);
     };
     // A type the legacy parse knows only as a llama guess is the plugin's facts alone (the layout, the recurrent
     // states), never a full-attention llama.
     if (binding) |b| if (std.mem.eql(u8, config.model_type, "unknown")) {
         config.deinit(allocator);
-        return stamped(plugin_config.adapted(b), &per_model);
+        return stamped(try factsOf(io, allocator, b, model_dir), &per_model);
     };
     errdefer config.deinit(allocator);
     if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
@@ -1823,27 +1814,12 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // (already parsed) > the ST `1_Pooling/config.json` sidecar > the
     // known-family name fallback. A sidecar declaring only unsupported modes
     // fails the load here — explicitly, never a silent mean-pool.
-    if (config.pooling_mode == null) {
-        const pool_path = try std.fmt.allocPrint(allocator, "{s}/1_Pooling/config.json", .{model_dir});
-        defer allocator.free(pool_path);
-        if (std.Io.Dir.openFileAbsolute(io, pool_path, .{})) |pool_file| {
-            defer pool_file.close(io);
-            var pool_buf: [4096]u8 = undefined;
-            var pool_reader = pool_file.reader(io, &pool_buf);
-            if (pool_reader.interface.allocRemaining(allocator, .limited(1024 * 1024))) |pool_content| {
-                defer allocator.free(pool_content);
-                config.pooling_mode = try parsePoolingSidecar(pool_content);
-                if (config.pooling_mode) |m|
-                    log.info("[embed] pooling from 1_Pooling/config.json: {s}\n", .{@tagName(m)});
-            } else |_| {}
-        } else |_| {}
-    }
-    if (config.pooling_mode == null) {
-        if (poolingFromDirName(std.fs.path.basename(model_dir), config.model_type)) |m| {
-            config.pooling_mode = m;
-            log.info("[embed] pooling inferred from checkpoint name: {s}\n", .{@tagName(m)});
-        }
-    }
+    // A pack whose plugin resolved its pooling for the load (`Caps.pooling_resolved`) holds that decision, the one
+    // the GB10 padding is billed by, never a second read of the metadata.
+    const resolved = if (binding) |b| b.parsed.caps.pooling_resolved else false;
+    if (resolved) config.pooling_mode = plugin_config.poolingOf(binding.?.parsed.embed.pooling);
+    if (config.pooling_mode == null and !resolved) config.pooling_mode = try sidecarPooling(io, allocator, model_dir);
+    namedPooling(&config, model_dir);
 
     // Community re-quants often ship NO generation_config.json; fill the
     // still-null truncation knobs with the family's documented defaults so
@@ -2559,12 +2535,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     // config.json marks a checkpoint as an embedding model and picks the pool
     // op. An unknown value is a parse error, never a silent mean-pool —
     // wrong-semantics vectors are harder to detect than a refused load.
-    if (jsonField(root, "pooling_mode")) |v| {
-        if (v == .string) {
-            config.pooling_mode = PoolingMode.fromString(v.string) orelse
-                return error.UnsupportedPoolingMode;
-        }
-    }
+    if (try pooling_meta.resolve(jsonField(root, "pooling_mode"), null)) |m| config.pooling_mode = m;
     if (jsonField(cfg_obj, "bos_token_id")) |v| {
         if (v == .integer and v.integer >= 0) config.bos_token_id = try jsonU32(v);
     }

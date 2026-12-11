@@ -136,10 +136,43 @@ const loadExceedsMemCap = @import("runtime/preflight.zig").loadExceedsMemCap;
 pub const gateEstimateBytes = @import("runtime/preflight.zig").gateEstimateBytes;
 const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
+const embed_gemm_cuda = @import("../../sdk/blocks/linear/embed_gemm_cuda.zig");
+const embed_device = @import("../../sdk/blocks/embed_device.zig");
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
+
+/// What admission and the load's preflight add for an embedding pack's K + 64 row padding (`embed_gemm_cuda.padBytes`):
+/// the packs qwen3's loader pads (`Caps.embed_pads`: headless, untied, bf16, pooling from its metadata) on the measured GPU. The
+/// probe that decides runs only during the load, so it is billed whenever it may; the load then commits what it holds.
+pub fn embedPadBill(cfg: *const ModelConfig) u64 {
+    return embedPadBillOn(cfg, embed_device.defaultMeasured());
+}
+
+pub fn embedPadBillOn(cfg: *const ModelConfig, measured: bool) u64 {
+    // The plugin's own join decision (`Caps.embed_pads`), the one its load acts on.
+    const b = cfg.plugin orelse return 0;
+    if (!b.parsed.caps.embed_pads or !measured) return 0;
+    const q_rows = @as(u64, cfg.num_attention_heads) * cfg.head_dim;
+    const kv_rows = @as(u64, cfg.num_key_value_heads) * cfg.head_dim;
+    return embed_gemm_cuda.padBytes(cfg.num_hidden_layers, cfg.hidden_size, q_rows, kv_rows, cfg.intermediate_size);
+}
+
+test "embedPadBill: a pack whose plugin joins padded (Qwen3-Embedding-8B bf16) bills 171 MiB on the measured GPU; others and other devices bill none" {
+    const Binding = @typeInfo(@typeInfo(@FieldType(ModelConfig, "plugin")).optional.child).pointer.child;
+    var pads: Binding = .{ .table = undefined, .parsed = .{ .caps = .{ .embed_pads = true } } };
+    var plain: Binding = .{ .table = undefined };
+    const qwen8b: ModelConfig = .{ .model_type = "qwen3", .pooling_mode = .last_token, .num_hidden_layers = 36, .hidden_size = 4096, .num_attention_heads = 32, .num_key_value_heads = 8, .head_dim = 128, .intermediate_size = 12_288, .plugin = &pads };
+    try std.testing.expectEqual(@as(u64, 179_306_496), embedPadBillOn(&qwen8b, true));
+    try std.testing.expectEqual(@as(u64, 0), embedPadBillOn(&qwen8b, false));
+    // The host's own reading of the pack does not bill: an unbound config, and a binding that does not join.
+    var unbound = qwen8b;
+    unbound.plugin = null;
+    var no_join = qwen8b;
+    no_join.plugin = &plain;
+    for ([_]ModelConfig{ unbound, no_join }) |cfg| try std.testing.expectEqual(@as(u64, 0), embedPadBillOn(&cfg, true));
+}
 
 test {
     _ = @import("admission/pending.zig");
@@ -897,7 +930,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const discovered_bytes = entry.bytes_on_disk;
     var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
-    if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config, billed), self.registry.max_resident_mem)) {
+    if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config, billed) + embedPadBill(owned.config), self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
     };
     // A Neural Engine load holds int8 copies of the pack's 4- to 8-bit weights, and its KV.
@@ -942,7 +975,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
         const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
-            pleTableBill(self.io, owned.config, gate_model_bytes orelse 0);
+            pleTableBill(self.io, owned.config, gate_model_bytes orelse 0) + embedPadBill(owned.config);
 
         // Reserve this load's estimate BEFORE planning eviction, so a
         // concurrent loader sees the pending allocation in its own gate.
@@ -1000,7 +1033,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .tok = owned.tok,
         .chat_config = owned.chat_config,
         .model_dir = entry.path,
-        .resident_model_bytes = resident_model_bytes,
+        .resident_model_bytes = if (resident_model_bytes) |b| b + embedPadBill(owned.config) else null,
         // `--no-drafter` / `--drafter` / `--draft-block-size` reach cold
         // loads too; the path itself is scoped by `coldLoadDrafterDir`.
         .drafter_dir = coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),

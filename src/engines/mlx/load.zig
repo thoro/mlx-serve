@@ -106,7 +106,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
-        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
+        // A load that skipped admission (the startup model) bills the embedding padding here.
+        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).? + scheduler_mod.embedPadBill(params.config);
     });
     try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
     params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
@@ -1002,8 +1003,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         );
     }
     // Commit the same validated weight estimate used by the eviction gate
-    // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table.
-    const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config, model_bytes);
+    // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table. The embedding padding billed
+    // ahead of the load is replaced by what the load padded (`EmbedHooks.padded_bytes`).
+    const weight_bytes = model_bytes -| scheduler_mod.embedPadBill(params.config) + plugin_driver.paddedBytes(xfm_ptr);
+    const bytes_resident = committedTextBytes(weight_bytes, params.config) + pleTableBill(sch.io, params.config, weight_bytes);
 
     const bytes_live = mlxActiveBytes() -| live_before;
 
@@ -1051,12 +1054,20 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 /// (`declineAccel`); before anything reads the bill. Nothing is unloaded here: the preflight makes room for the bill
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
 fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
+    return fitAccelOn(sch, params, billed, embed_device.defaultMeasured());
+}
+
+/// `fitAccel` with the device's answer for the embedding padding given (`measured`, as `embedPadBillOn`).
+fn fitAccelOn(sch: *Scheduler, params: anytype, billed: u64, measured: bool) !u64 {
     const b = params.config.plugin orelse return billed;
     if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
-    return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    // The accelerators are weighed against the weights alone: the embedding padding `billed` carries goes back on.
+    const pad = scheduler_mod.embedPadBillOn(params.config, measured);
+    const lean = (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed -| pad)) orelse return billed;
+    return lean + pad;
 }
 
 /// The preflight's MTP terms beside the weights: the head's sidecar and its coarse shortlist head.
@@ -1236,12 +1247,18 @@ test "module pack identity follows selected weights and token map precedence" {
 
 // Bar: a load whose accelerators do not fit as memory stands declines them and unloads no idle model for them; the
 // idle model's residency is the registry's, and the load is billed without the accelerators.
-test "fitAccel: a load whose accelerators do not fit declines them, and no idle model is unloaded for them" {
+test "fitAccel: a load whose accelerators do not fit declines them, its padding weighed apart; no idle model is unloaded for them" {
     const abi = @import("../../abi/plugin.zig");
     const system = @import("../../sdk/util/system.zig");
     const T = struct {
         fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
             out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else 4 << 40;
+            return .ok;
+        }
+    };
+    const Flat = struct {
+        fn bill(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = 4 << 40;
             return .ok;
         }
     };
@@ -1255,7 +1272,9 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     const hooks: abi.WeightHooks = .{ .resident_bytes = &T.accel };
     const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
     var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
-    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    // A pack the GB10 join pads: the declined bill keeps its padding.
+    binding.parsed.caps.embed_pads = true;
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .num_attention_heads = 2, .num_key_value_heads = 1, .head_dim = 32, .intermediate_size = 128, .plugin = &binding };
     const billed = try residentModelDiskBytes(a, io, dir, &config);
     try testing.expectEqual(@as(u64, 4 << 40), billed);
 
@@ -1275,8 +1294,23 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     defer system.memoryOverrides().* = saved;
     system.memoryOverrides().load_available = 4 << 30;
 
+    // The bill as admission hands it over, padding included, on the measured GPU whatever runs the test.
+    const pad = scheduler_mod.embedPadBillOn(&config, true);
+    try testing.expect(pad > 0);
     const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
-    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expectEqual(10 + pad, try fitAccelOn(&sch, params, billed + pad, true));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+
+    // Accelerators that cost no weight bytes are kept: the padding alone is no saving.
+    const hooks_flat: abi.WeightHooks = .{ .resident_bytes = &Flat.bill };
+    const table_flat: abi.ModelTable = .{ .name = .of("flat"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks_flat };
+    var binding_flat: @import("plugin/config.zig").Binding = .{ .table = &table_flat };
+    binding_flat.parsed.caps.embed_pads = true;
+    var flat = config;
+    flat.accel_declined = false;
+    flat.plugin = &binding_flat;
+    const params_flat = .{ .config = &flat, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "flat") } };
+    try testing.expectEqual((4 << 40) + pad, try fitAccelOn(&sch, params_flat, (4 << 40) + pad, true));
+    try testing.expect(!flat.accel_declined);
 }

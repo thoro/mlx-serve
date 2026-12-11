@@ -10,6 +10,8 @@ const generation = @import("../../sdk/config/generation.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const json_read = @import("../../sdk/config/json.zig");
+const pooling_meta = @import("../../sdk/config/pooling_meta.zig");
+const weights_meta = @import("weights_meta.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "qwen3",
@@ -41,6 +43,11 @@ pub const Config = struct {
     max_position_embeddings: u32 = 0,
     tie_word_embeddings: bool = false,
     embedding_pack: bool = false,
+    /// The pack's metadata names a pooling mode (`pooling_meta.resolve`, as the host's config reads it): the GB10 join
+    /// and the padding admission bills follow it, never the folder name. Set by the load's parse only.
+    pooling_declared: bool = false,
+    /// The GB10 join pads this pack (`Caps.embed_pads`, what admission bills); the load joins no other.
+    joins: bool = false,
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
     moe_intermediate_size: u32 = 0,
@@ -267,7 +274,26 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
     c.max_position_embeddings = int(field(cfg, "max_position_embeddings")) orelse int(field(root, "max_position_embeddings")) orelse 0;
     if (c.rope == .dynamic and c.max_position_embeddings == 0) c.rope = .unmodeled;
     c.tie_word_embeddings = tied(root, cfg);
-    c.embedding_pack = !moe and !asr and (field(root, "pooling_mode") != null or dir.has("1_Pooling/config.json"));
+    // One lookup of the sidecar serves both the pack's kind and its pooling.
+    const has_sidecar = dir.has("1_Pooling/config.json");
+    c.embedding_pack = !moe and !asr and (field(root, "pooling_mode") != null or has_sidecar);
+    // The load resolves the pack's pooling as the host does and publishes it (`EmbedFacts.pooling`, what the host's
+    // config holds when its own parse refuses the pack); discovery's stub reads no sidecar.
+    var pooling: ?pooling_meta.Mode = null;
+    var resolved = !stub and !moe and !asr;
+    var unread = false;
+    if (c.embedding_pack and !stub) {
+        pooling = declaredPooling(dir, field(root, "pooling_mode"), has_sidecar) catch |e| switch (e) {
+            error.UnsupportedPoolingMode => return unsupported(P, pooling_meta.unsupported_why),
+            // A sidecar it could not read: the host reads it itself.
+            error.SidecarUnread => blk: {
+                resolved = false;
+                unread = true;
+                break :blk null;
+            },
+        };
+        c.pooling_declared = pooling != null;
+    }
     if (moe) {
         c.num_experts = int(field(cfg, "num_experts")) orelse return unsupported(P, "num_experts");
         c.num_experts_per_tok = int(field(cfg, "num_experts_per_tok")) orelse return unsupported(P, "num_experts_per_tok");
@@ -287,6 +313,19 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
     c.quant = quantization(outer) catch return unsupported(P, "quantization");
 
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe } };
+    if (pooling) |m| p.embed.pooling = switch (m) {
+        .mean => .mean,
+        .cls => .cls,
+        .last_token => .last_token,
+    };
+    // The load's parse of a dense pack resolved its pooling metadata (`.unset`: none declared).
+    p.caps.pooling_resolved = resolved;
+    p.caps.pooling_unread = unread;
+    // The GB10 join (`plugin.zig`'s `join_dense`): a pack whose metadata this parse read as declaring a mode, with no
+    // quantization block at all (not even per-weight entries), untied, no chat head and every projection bf16 (read
+    // from the weight headers, which no other pack has read).
+    c.joins = c.pooling_declared and field(outer, "quantization") == null and !c.tie_word_embeddings and padsWeights(dir, &c);
+    p.caps.embed_pads = c.joins;
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
@@ -332,6 +371,140 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
     p.private = null;
 }
 
+/// The pooling the pack's metadata declares (`pooling_meta.resolve`), its sidecar read whole up to the host's bound.
+fn declaredPooling(dir: *const abi.PackDir, key: ?std.json.Value, has_sidecar: bool) error{ UnsupportedPoolingMode, SidecarUnread }!?pooling_meta.Mode {
+    const rel = "1_Pooling/config.json";
+    if (key) |v| if (v == .string) return pooling_meta.resolve(key, null);
+    if (!has_sidecar) return null;
+    const n = dir.fileBytes(rel);
+    if (n > pooling_meta.SIDECAR_MAX) return null;
+    // An existing sidecar it cannot size, allocate or read is not "declares none".
+    if (n == 0) return error.SidecarUnread;
+    const buf = gpa.alloc(u8, @intCast(n)) catch return error.SidecarUnread;
+    defer gpa.free(buf);
+    var why: abi.Verdict = .{};
+    return pooling_meta.resolve(null, dir.readFile(rel, buf, &why) orelse return error.SidecarUnread);
+}
+
+/// Whether the pack's weights are those the GB10 join pads, from the headers of the shards the load opens
+/// (`loadedShards`): no LM head (`weights_meta.headKeys`), every layer's seven projections bf16 of the shape admission
+/// bills from `c`, no scales or bias, no tensor in two shards. False when they do not read.
+fn padsWeights(dir: *const abi.PackDir, c: *const Config) bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shards = loadedShards(a, dir) orelse return false;
+    const buf = a.alloc(u8, 16 << 20) catch return false;
+    // Each tensor name, and its [rows, cols] when it is a 2-D bf16 matrix.
+    var shapes: std.StringHashMapUnmanaged(?[2]u64) = .empty;
+    for (shards) |name| {
+        var len: usize = 0;
+        if (!dir.safetensors_header(dir.ctx, .of(name), buf.ptr, buf.len, &len).isOk()) return false;
+        const h = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..len], .{ .allocate = .alloc_always }) catch return false;
+        if (h != .object) return false;
+        var t = h.object.iterator();
+        while (t.next()) |e| {
+            // Tensors only: every shard carries its own `__metadata__` (safetensors' reserved name).
+            if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) continue;
+            if (e.value_ptr.* != .object or e.value_ptr.object.get("data_offsets") == null) continue;
+            const gop = shapes.getOrPut(a, e.key_ptr.*) catch return false;
+            if (gop.found_existing) return false;
+            gop.value_ptr.* = bf16Matrix(e.value_ptr.*);
+        }
+    }
+    const Map = struct {
+        fn has(m: *const std.StringHashMapUnmanaged(?[2]u64), key: []const u8) bool {
+            return m.contains(key);
+        }
+        fn shapeOf(m: *const std.StringHashMapUnmanaged(?[2]u64), key: []const u8) ?[2]u64 {
+            return m.get(key) orelse null;
+        }
+    };
+    const prefix = weights_meta.prefixOf("model", &shapes, Map.has) orelse return false;
+    var hb: [160]u8 = undefined;
+    for (weights_meta.headKeys(&hb, prefix)) |key| if (shapes.contains(key)) return false;
+    return projectionsMatch(c, prefix, &shapes, Map.shapeOf, Map.has);
+}
+
+/// Whether every layer's seven projections (`weights_meta.projections`) are bf16 matrices of the [out, in] shapes
+/// admission bills from `c`, with no scales or bias: the parse asks the shard headers, the load its resident tensors
+/// before the first padded allocation. `shapeOf`: a bf16 matrix's [rows, cols], else null; `has`: the tensor exists.
+pub fn projectionsMatch(c: *const Config, prefix: []const u8, ctx: anytype, comptime shapeOf: fn (@TypeOf(ctx), []const u8) ?[2]u64, comptime has: fn (@TypeOf(ctx), []const u8) bool) bool {
+    const q: u64 = @as(u64, c.num_attention_heads) * c.head_dim;
+    const kv: u64 = @as(u64, c.num_key_value_heads) * c.head_dim;
+    const hid: u64 = c.hidden_size;
+    const inter: u64 = c.intermediate_size;
+    // `weights_meta.projections`' order: q, k, v, o, gate, up, down, each [out, in].
+    const want = [7][2]u64{ .{ q, hid }, .{ kv, hid }, .{ kv, hid }, .{ hid, q }, .{ inter, hid }, .{ inter, hid }, .{ hid, inter } };
+    var nb: [256]u8 = undefined;
+    for (0..c.num_hidden_layers) |l| for (weights_meta.projections, want) |proj, shape| {
+        const base = std.fmt.bufPrint(&nb, "{s}.layers.{d}.{s}", .{ prefix, l, proj }) catch return false;
+        const at = base.len;
+        const got = shapeOf(ctx, std.fmt.bufPrint(nb[at..], "{s}.weight", .{base}) catch return false) orelse return false;
+        if (got[0] != shape[0] or got[1] != shape[1]) return false;
+        for ([_][]const u8{ "scales", "bias" }) |leaf| {
+            if (has(ctx, std.fmt.bufPrint(nb[at..], "{s}.{s}", .{ base, leaf }) catch return false)) return false;
+        }
+    };
+    return true;
+}
+
+/// The shards the weight loader opens, by its rule (`sdk/weights/load.zig` and `resident.indexShardSet`): the root's
+/// `*.safetensors` files, those the index names when one of its names exists (an index that does not parse, or names
+/// nothing present, is ignored). Null where this parse cannot follow the rule (an absolute name, a folder named like a
+/// shard, an empty or unreadable file) or a live index names an LM head, so the join declines.
+fn loadedShards(a: std.mem.Allocator, dir: *const abi.PackDir) ?[]const []const u8 {
+    const index = "model.safetensors.index.json";
+    var named: ?std.StringHashMapUnmanaged(void) = null;
+    const n = dir.fileBytes(index);
+    if (n > 64 << 20) return null;
+    if (n > 0) parsed: {
+        const raw = a.alloc(u8, @intCast(n)) catch return null;
+        var why: abi.Verdict = .{};
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, dir.readFile(index, raw, &why) orelse return null, .{}) catch break :parsed;
+        const wm = (if (v == .object) v.object.get("weight_map") else null) orelse break :parsed;
+        if (wm != .object) break :parsed;
+        var set: std.StringHashMapUnmanaged(void) = .empty;
+        var live = false;
+        var head = false;
+        var it = wm.object.iterator();
+        while (it.next()) |e| {
+            head = head or std.mem.endsWith(u8, e.key_ptr.*, "lm_head.weight");
+            const name = e.value_ptr.*;
+            if (name != .string) continue;
+            if (std.fs.path.isAbsolute(name.string)) return null;
+            // Each distinct name probed once, until one exists (as `indexShardSet`).
+            const gop = set.getOrPut(a, name.string) catch return null;
+            if (!gop.found_existing and !live) live = dir.has(name.string);
+        }
+        // A chat head a live index names rules the join out before any shard is read.
+        if (live and head) return null;
+        if (live) named = set;
+    }
+    const list_buf = a.alloc(u8, 4 << 20) catch return null;
+    var it = dir.entries("", list_buf) orelse return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    while (it.next()) |name| {
+        if (std.mem.endsWith(u8, name, ".safetensors/")) return null;
+        if (!std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOfScalar(u8, name, '/') != null) continue;
+        if (named) |*set| if (!set.contains(name)) continue;
+        if (dir.fileBytes(name) == 0) return null;
+        out.append(a, name) catch return null;
+    }
+    return out.items;
+}
+
+/// A safetensors header entry's [rows, cols] when it is a 2-D bf16 matrix.
+fn bf16Matrix(v: std.json.Value) ?[2]u64 {
+    if (v != .object) return null;
+    const dt = v.object.get("dtype") orelse return null;
+    const shape = v.object.get("shape") orelse return null;
+    if (dt != .string or !std.mem.eql(u8, dt.string, "BF16") or shape != .array or shape.array.items.len != 2) return null;
+    var out: [2]u64 = undefined;
+    for (shape.array.items, &out) |d, *o| o.* = if (d == .integer and d.integer > 0) @intCast(d.integer) else return null;
+    return out;
+}
+
 pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
 }
@@ -362,6 +535,185 @@ const qwen3_30b_a3b =
     \\ "num_experts_per_tok":8,"moe_intermediate_size":768,"norm_topk_prob":true,"decoder_sparse_step":1,
     \\ "mlp_only_layers":[],"tie_word_embeddings":false,"eos_token_id":151645,"quantization":{"group_size":64,"bits":4}}
 ;
+
+test "qwen3 config: pooling_declared follows the sidecar's content, an empty one declaring nothing (as the host reads it)" {
+    for ([_][]const u8{ "{}", "{\"pooling_mode_lasttoken\": true}" }, [_]bool{ false, true }) |side, want| {
+        const mem: fixture.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = qwen3_8b }, .{ .name = "1_Pooling/config.json", .bytes = side } } };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(qwen3_8b), .{}, null, false, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expect(of(&p).embedding_pack);
+        try testing.expectEqual(want, of(&p).pooling_declared);
+        try testing.expectEqual(want, (try pooling_meta.resolve(null, side)) != null);
+    }
+}
+
+test "qwen3 config: Caps.embed_pads follows the shards the load opens: no LM head, every projection bf16 of the billed shape, untied" {
+    const a = testing.allocator;
+    const dense = try std.mem.replaceOwned(u8, a, qwen3_8b, ",\"quantization\":{\"group_size\":64,\"bits\":4}}", ",\"pooling_mode\":\"last_token\"}");
+    defer a.free(dense);
+    const tied_cfg = try std.mem.replaceOwned(u8, a, dense, "\"tie_word_embeddings\":false", "\"tie_word_embeddings\":true");
+    defer a.free(tied_cfg);
+    const narrow = try std.mem.replaceOwned(u8, a, dense, "\"intermediate_size\":12288", "\"intermediate_size\":8192");
+    defer a.free(narrow);
+    const Shard = struct {
+        const layers = 36;
+        // qwen3_8b's [out, in] per projection, in `weights_meta.projections`' order.
+        const shapes = [7][]const u8{ "4096,4096", "1024,4096", "1024,4096", "4096,4096", "12288,4096", "12288,4096", "4096,12288" };
+        // A safetensors file's header alone (its u64 little-endian length, then the JSON): every layer's projections,
+        // bf16 but for `odd` (layer, projection, dtype), and an LM head when asked.
+        fn of(al: std.mem.Allocator, head: bool, odd: ?struct { usize, usize, []const u8 }) ![]u8 {
+            return part(al, 0, layers, head, odd);
+        }
+        // Layers `from..to` (the embedding with layer 0) behind a `__metadata__` entry, as every real shard has.
+        fn part(al: std.mem.Allocator, from: usize, to: usize, head: bool, odd: ?struct { usize, usize, []const u8 }) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(al);
+            try out.appendSlice(al, "01234567{\"__metadata__\":{\"format\":\"pt\",\"data_offsets\":\"relative\"}");
+            if (from == 0) try out.appendSlice(al, ",\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[151936,4096],\"data_offsets\":[0,2]}");
+            if (head) try out.appendSlice(al, ",\"lm_head.weight\":{\"dtype\":\"BF16\",\"shape\":[1,1],\"data_offsets\":[0,2]}");
+            for (from..to) |l| for (weights_meta.projections, 0..) |proj, k| {
+                const dt = if (odd) |o| (if (o[0] == l and o[1] == k) o[2] else "BF16") else "BF16";
+                const e = try std.fmt.allocPrint(al, ",\"model.layers.{d}.{s}.weight\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[0,2]}}", .{ l, proj, dt, shapes[k] });
+                defer al.free(e);
+                try out.appendSlice(al, e);
+            };
+            try out.append(al, '}');
+            std.mem.writeInt(u64, out.items[0..8], out.items.len - 8, .little);
+            return out.toOwnedSlice(al);
+        }
+        fn header(al: std.mem.Allocator, json: []const u8) ![]u8 {
+            const out = try al.alloc(u8, 8 + json.len);
+            std.mem.writeInt(u64, out[0..8], json.len, .little);
+            @memcpy(out[8..], json);
+            return out;
+        }
+    };
+    const bf16 = try Shard.of(a, false, null);
+    defer a.free(bf16);
+    const mixed = try Shard.of(a, false, .{ 17, 6, "F16" });
+    defer a.free(mixed);
+    const head = try Shard.of(a, true, null);
+    defer a.free(head);
+    const first = try Shard.part(a, 0, 18, false, null);
+    defer a.free(first);
+    const second = try Shard.part(a, 18, Shard.layers, false, null);
+    defer a.free(second);
+    const index2 = "{\"metadata\":{\"total_size\":1},\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001-of-00002.safetensors\",\"model.layers.20.mlp.up_proj.weight\":\"model-00002-of-00002.safetensors\"}}";
+    // A second copy of one projection in another shard (the index may name either).
+    const dup = try Shard.header(a, "{\"model.layers.17.mlp.down_proj.weight\":{\"dtype\":\"F16\",\"shape\":[4096,12288],\"data_offsets\":[0,2]}}");
+    defer a.free(dup);
+    const index = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001.safetensors\"}}";
+    const gone = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001-of-00004.safetensors\",\"model.norm.weight\":\"model-00004-of-00004.safetensors\"}}";
+    const stale = "{\"weight_map\":{\"model.embed_tokens.weight\":\"../x.safetensors\"}}";
+    const index_up = "{\"weight_map\":{\"lm_head.weight\":\"../x.safetensors\",\"model.embed_tokens.weight\":\"model-00001.safetensors\"}}";
+    const File = fixture.File;
+    const Case = struct { cfg: []const u8, files: []const File, pads: bool };
+    for ([_]Case{
+        .{ .cfg = dense, .files = &.{.{ .name = "model.safetensors", .bytes = bf16 }}, .pads = true },
+        // One shard under another name: the load opens every top-level safetensors when there is no index.
+        .{ .cfg = dense, .files = &.{.{ .name = "weights.safetensors", .bytes = bf16 }}, .pads = true },
+        .{ .cfg = dense, .files = &.{.{ .name = "weights.safetensors", .bytes = mixed }}, .pads = false },
+        .{ .cfg = dense, .files = &.{.{ .name = "model.safetensors", .bytes = head }}, .pads = false },
+        .{ .cfg = tied_cfg, .files = &.{.{ .name = "model.safetensors", .bytes = bf16 }}, .pads = false },
+        .{ .cfg = qwen3_8b, .files = &.{.{ .name = "model.safetensors", .bytes = bf16 }}, .pads = false },
+        // An index: its shards only (an extra file with a head is not opened).
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = index }, .{ .name = "model-00001.safetensors", .bytes = bf16 }, .{ .name = "extra.safetensors", .bytes = head } }, .pads = true },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = index }, .{ .name = "model-00001.safetensors", .bytes = mixed } }, .pads = false },
+        // A live index naming a head declines unread; a stale one (the source repo's) is ignored, as the loader does.
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = index_up }, .{ .name = "model-00001.safetensors", .bytes = bf16 }, .{ .name = "../x.safetensors", .bytes = head } }, .pads = false },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"lm_head.weight\":\"model-00004-of-00004.safetensors\"}}" }, .{ .name = "model.safetensors", .bytes = bf16 } }, .pads = true },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"w\":\"/abs.safetensors\"}}" }, .{ .name = "model.safetensors", .bytes = bf16 } }, .pads = false },
+        // Two shards, each with its own `__metadata__` (holding a `data_offsets` string), indexed or not: the 8B's layout.
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = index2 }, .{ .name = "model-00001-of-00002.safetensors", .bytes = first }, .{ .name = "model-00002-of-00002.safetensors", .bytes = second } }, .pads = true },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model-00001-of-00002.safetensors", .bytes = first }, .{ .name = "model-00002-of-00002.safetensors", .bytes = second } }, .pads = true },
+        // The loader's rule: an index that does not parse, or names no file present (the 8B's own index names the
+        // source repo's shards), is ignored; one naming a file present, even outside the root, filters the root.
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":1}" }, .{ .name = "model.safetensors", .bytes = bf16 } }, .pads = true },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = gone }, .{ .name = "model-00001-of-00002.safetensors", .bytes = first }, .{ .name = "model-00002-of-00002.safetensors", .bytes = second } }, .pads = true },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model.safetensors.index.json", .bytes = stale }, .{ .name = "weights.safetensors", .bytes = bf16 }, .{ .name = "../x.safetensors", .bytes = bf16 } }, .pads = false },
+        // Shapes other than those admission bills from the config.
+        .{ .cfg = narrow, .files = &.{.{ .name = "model.safetensors", .bytes = bf16 }}, .pads = false },
+        // A projection in two shards declines, in either listing order.
+        .{ .cfg = dense, .files = &.{ .{ .name = "model-00001.safetensors", .bytes = bf16 }, .{ .name = "model-00002.safetensors", .bytes = dup } }, .pads = false },
+        .{ .cfg = dense, .files = &.{ .{ .name = "model-00002.safetensors", .bytes = dup }, .{ .name = "model-00001.safetensors", .bytes = bf16 } }, .pads = false },
+    }) |case| {
+        var files: [4]File = undefined;
+        files[0] = .{ .name = "config.json", .bytes = case.cfg };
+        @memcpy(files[1 .. 1 + case.files.len], case.files);
+        const mem: fixture.MemDir = .{ .files = files[0 .. 1 + case.files.len] };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(case.cfg), .{}, null, false, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(case.pads, p.caps.embed_pads);
+        try testing.expectEqual(case.pads, of(&p).joins);
+    }
+}
+
+test "qwen3 config: a pooled, untied pack with any quantization block (per-weight entries only) reads no shard header" {
+    const a = testing.allocator;
+    const per_weight = try std.mem.replaceOwned(u8, a, qwen3_8b, ",\"quantization\":{\"group_size\":64,\"bits\":4}}", ",\"pooling_mode\":\"last_token\",\"quantization\":{\"model.layers.0.mlp.gate_proj\":{\"group_size\":64,\"bits\":4}}}");
+    defer a.free(per_weight);
+    const Count = struct {
+        var reads: usize = 0;
+        var inner: abi.PackDir = undefined;
+        fn header(ctx: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+            reads += 1;
+            return inner.safetensors_header(ctx, rel, buf, cap, len);
+        }
+    };
+    // A shard header any read would find, so a read is what the count sees.
+    const st = "\x02\x00\x00\x00\x00\x00\x00\x00{}";
+    const mem: fixture.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = per_weight }, .{ .name = "model.safetensors", .bytes = st } } };
+    Count.inner = mem.packDir();
+    Count.reads = 0;
+    var dir = Count.inner;
+    dir.safetensors_header = Count.header;
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&dir, abi.Str.of(per_weight), .{}, null, false, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).pooling_declared and of(&p).quant.bits == 0 and !of(&p).tie_word_embeddings);
+    try testing.expect(!p.caps.embed_pads);
+    try testing.expectEqual(@as(usize, 0), Count.reads);
+}
+
+test "qwen3 config: a pooling sidecar it cannot read leaves the pooling unresolved, so the host reads it itself" {
+    const Refuse = struct {
+        fn read(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.failed, "unreadable");
+        }
+    };
+    const mem: fixture.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = qwen3_8b }, .{ .name = "1_Pooling/config.json", .bytes = "{\"pooling_mode_lasttoken\": true}" } } };
+    var dir = mem.packDir();
+    dir.read = &Refuse.read;
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&dir, abi.Str.of(qwen3_8b), .{}, null, false, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(!p.caps.pooling_resolved and p.caps.pooling_unread and !p.caps.embed_pads and !of(&p).pooling_declared and p.embed.pooling == .unset);
+}
+
+test "qwen3 config: the load's parse refuses an unsupported explicit pooling mode and reads a sidecar past 4 KiB; discovery's stub resolves none" {
+    const a = testing.allocator;
+    const last = "{\"pooling_mode_lasttoken\": true}";
+    const max = try std.mem.replaceOwned(u8, a, qwen3_8b, "\"quantization\"", "\"pooling_mode\":\"max\",\"quantization\"");
+    defer a.free(max);
+    const big = "{\"pooling_mode_lasttoken\": true, \"note\": \"" ++ @as([5000]u8, @splat('x')) ++ "\"}";
+    for ([_][]const u8{ max, qwen3_8b }, [_][]const u8{ last, big }, [_]bool{ false, true }) |cfg, side, loads| {
+        const mem: fixture.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = cfg }, .{ .name = "1_Pooling/config.json", .bytes = side } } };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        const ok = parse(&dir, abi.Str.of(cfg), .{}, null, false, &p).isOk();
+        defer if (ok) freeParsed(&p);
+        try testing.expectEqual(loads, ok);
+        if (ok) try testing.expect(of(&p).pooling_declared and p.embed.pooling == .last_token and p.caps.pooling_resolved and !p.caps.pooling_unread);
+        var stub: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(cfg), .{}, null, true, &stub).isOk());
+        defer freeParsed(&stub);
+        try testing.expect(!of(&stub).pooling_declared and stub.embed.pooling == .unset and !stub.caps.pooling_resolved);
+    }
+}
 
 test "qwen3 config: a Qwen3-8B pack parses into the shell, batching, the family sampling defaults" {
     var p: abi.Parsed = .{};

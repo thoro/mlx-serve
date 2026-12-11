@@ -166,7 +166,16 @@ pub const Caps = packed struct(u64) {
     /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
-    _: u27 = 0,
+    /// The load's parse resolved the pack's pooling metadata: `EmbedFacts.pooling` is that decision (`.unset`: the
+    /// pack declares none), which the host's config holds instead of reading the metadata again. A reserved bit, so a
+    /// plugin built before it leaves it clear.
+    pooling_resolved: bool = false,
+    /// The load joins and row-pads a headless, untied embedding pack's dense bf16 projections on the measured GPU (qwen3's
+    /// GB10 forward): admission bills that padding from this bit, the plugin's own decision, not the host's reading.
+    embed_pads: bool = false,
+    /// The parse found a pooling sidecar it could not read: the host reads it itself, then the folder name decides.
+    pooling_unread: bool = false,
+    _: u24 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -398,6 +407,7 @@ pub const Parsed = extern struct {
         if (p.size < @offsetOf(Parsed, "mtp_coarse_bits") + @sizeOf(u8)) return 0;
         return p.mtp_coarse_bits;
     }
+
 };
 
 /// A plugin's answer to "how is this pack's rope extended": the JSON object a client deep-merges as the model's
@@ -1369,6 +1379,9 @@ pub const EmbedHooks = extern struct {
     /// from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through
     /// `forwardPooledOf`.
     forward_pooled: ?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict = null,
+    /// The bytes the load added to the model's weights as row padding, which the host commits in place of what it
+    /// billed for it. Read it through `paddedBytesOf`; absent reads as none.
+    padded_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 
     /// The smallest table the loader admits: one built before `forward_pooled`, which reads as absent.
     pub const min_size: u32 = @offsetOf(EmbedHooks, "forward_pooled");
@@ -1377,6 +1390,12 @@ pub const EmbedHooks = extern struct {
     pub fn forwardPooledOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "forward_pooled") {
         if (h.size < @offsetOf(EmbedHooks, "forward_pooled") + @sizeOf(@FieldType(EmbedHooks, "forward_pooled"))) return null;
         return h.forward_pooled;
+    }
+
+    /// `padded_bytes`, null on a table whose `size` ends before it.
+    pub fn paddedBytesOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "padded_bytes") {
+        if (h.size < @offsetOf(EmbedHooks, "padded_bytes") + @sizeOf(@FieldType(EmbedHooks, "padded_bytes"))) return null;
+        return h.padded_bytes;
     }
 };
 
@@ -1390,6 +1409,15 @@ test "abi plugin: EmbedHooks.forward_pooled reads null past an older plugin's ta
     try std.testing.expect(h.forwardPooledOf() != null);
     h.size = @offsetOf(EmbedHooks, "forward_pooled");
     try std.testing.expect(h.forwardPooledOf() == null);
+    const P = struct {
+        fn bytes(_: *anyopaque) callconv(.c) u64 {
+            return 64;
+        }
+    };
+    var p: EmbedHooks = .{ .padded_bytes = &P.bytes };
+    try std.testing.expect(p.paddedBytesOf() != null);
+    p.size = @offsetOf(EmbedHooks, "padded_bytes");
+    try std.testing.expect(p.paddedBytesOf() == null);
     // `Forward` is an array element (`step_group`, `verify_group`): its stride stays the one this version froze.
     try std.testing.expectEqual(std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward)), @sizeOf(Forward));
 }
@@ -1537,12 +1565,12 @@ test "abi plugin: caps fit one word with the generic defaults" {
 }
 
 // Bar: `folds_prompt_tail` follows `lora` and `batches_prefill` follows it, so a caps word from a plugin built before
-// either reads them unset (the engine then runs its chunks and the tail span, and prefills one slot at a time), and no
-// bit after them is a cap.
+// either reads them unset (the engine then runs its chunks and the tail span, and prefills one slot at a time); the
+// embedding bits after them read unset too (the test below).
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "pooling_resolved"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill);
 }
@@ -1568,6 +1596,16 @@ test "abi plugin: a Parsed of an older size ends before engine_config, which it 
     try testing.expect(!p.wantsEngineConfig());
     p = .{};
     try testing.expect(!p.wantsEngineConfig());
+}
+
+test "abi plugin: an older plugin's caps word ends at batches_prefill, and reads pooling_resolved, embed_pads and pooling_unread unset; Parsed keeps its size" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "pooling_resolved") + 1, @bitOffsetOf(Caps, "embed_pads"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "embed_pads") + 1, @bitOffsetOf(Caps, "pooling_unread"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "pooling_unread") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "pooling_resolved")) - 1);
+    try testing.expect(older.batches_prefill and !older.pooling_resolved and !older.embed_pads and !older.pooling_unread);
+    // A plugin built with this kit writes the 776-byte Parsed an older host provides.
+    try testing.expectEqual(@as(usize, 776), @sizeOf(Parsed));
 }
 
 test "abi plugin: a Parsed of an older size ends before scaling, which it reads empty" {

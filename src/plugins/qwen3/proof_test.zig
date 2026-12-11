@@ -18,6 +18,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const twin = @import("twin_test.zig");
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
 const pooling = @import("../../engines/mlx/embed/pooling.zig");
+const scheduler = @import("../../engines/mlx/scheduler.zig");
 const qwen3 = @import("plugin.zig");
 const served_test = @import("../qwen3_5/served_test.zig");
 
@@ -528,6 +529,124 @@ test "qwen3 plugin: missing untied chat head fails without double cleanup" {
 test "qwen3 plugin: a misleading embedding folder does not permit a missing chat head" {
     var b: Both = undefined;
     try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true, .named_embedding_dir = true }, 0x3e02));
+}
+
+test "qwen3 plugin: the host's config and the plugin's parse read one pooling decision (an unsupported mode, a sidecar past 4 KiB, the host's fallback to the plugin's facts, the folder name)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const explicit = try configJson(a, .{ .last_token_pooling = true });
+    defer a.free(explicit);
+    const max = try std.mem.replaceOwned(u8, a, explicit, "\"last_token\"", "\"max\"");
+    defer a.free(max);
+    const plain = try configJson(a, .{});
+    defer a.free(plain);
+    // A window the legacy parse cannot read (-1 into a u32): the host's config is then the plugin's facts.
+    const fallback = try std.mem.replaceOwned(u8, a, plain, "\"sliding_window\":null", "\"sliding_window\":-1");
+    defer a.free(fallback);
+    try testing.expect(std.meta.isError(model.parseConfigFromJson(a, fallback)));
+    const last = "{\"pooling_mode_lasttoken\":true}";
+    const big = "{\"pooling_mode_lasttoken\": true, \"note\": \"" ++ @as([5000]u8, @splat('x')) ++ "\"}";
+    const saved_launch = model.getConfigOverrides();
+    defer model.setConfigOverrides(saved_launch);
+    // A decline for another reason (the MoE layout) is not `UnsupportedPoolingMode`, whatever mode the pack names.
+    const moe_explicit = try configJson(a, .{ .experts = 4, .last_token_pooling = true });
+    defer a.free(moe_explicit);
+    const moe_max = try std.mem.replaceOwned(u8, a, moe_explicit, "\"last_token\"", "\"max\"");
+    defer a.free(moe_max);
+    const Case = struct { cfg: []const u8, side: ?[]const u8, launch: ?[]const u8 = null, folder: []const u8 = "pack", refused: bool = false, named: bool = false, declined: bool = false, unread: bool = false };
+    for ([_]Case{
+        .{ .cfg = max, .side = last, .refused = true },
+        .{ .cfg = moe_max, .side = null, .declined = true },
+        .{ .cfg = plain, .side = "{\"pooling_mode_max_tokens\":true}", .refused = true },
+        // The file names a supported mode; the launch's `--config-overrides` names one the plugin refuses.
+        .{ .cfg = explicit, .side = null, .launch = "{\"pooling_mode\":\"max\"}", .refused = true },
+        .{ .cfg = plain, .side = big },
+        .{ .cfg = fallback, .side = big },
+        // No metadata: the folder name decides, on the legacy parse and on the plugin's facts alike.
+        .{ .cfg = plain, .side = null, .folder = "qwen3-embedding-tiny", .named = true },
+        .{ .cfg = fallback, .side = null, .folder = "qwen3-embedding-tiny", .named = true },
+        // A sidecar the plugin cannot read (zero bytes): the host reads it, finds none, and the folder name decides,
+        // on the legacy parse and on the plugin's facts alike; nothing is billed, as nothing is joined.
+        .{ .cfg = plain, .side = "", .folder = "qwen3-embedding-tiny", .named = true, .unread = true },
+        .{ .cfg = fallback, .side = "", .folder = "qwen3-embedding-tiny", .named = true, .unread = true },
+    }) |case| {
+        model.setConfigOverrides(case.launch);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, case.folder);
+        var sub = try tmp.dir.openDir(io, case.folder, .{});
+        defer sub.close(io);
+        try sub.writeFile(io, .{ .sub_path = "config.json", .data = case.cfg });
+        if (case.side) |side| {
+            try sub.createDirPath(io, "1_Pooling");
+            try sub.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = side });
+        }
+        var path_buf: [512]u8 = undefined;
+        const dir = path_buf[0..try sub.realPath(io, &path_buf)];
+        if (case.declined) {
+            try testing.expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, a, dir));
+            continue;
+        }
+        if (case.refused) {
+            try testing.expectError(error.UnsupportedPoolingMode, model.parseConfig(io, a, dir));
+            continue;
+        }
+        var c = try model.parseConfig(io, a, dir);
+        defer c.deinit(a);
+        try testing.expectEqual(model.PoolingMode.last_token, c.pooling_mode.?);
+        try testing.expectEqual(case.named, c.pooling_named);
+        const parsed = &c.plugin.?.parsed;
+        try testing.expectEqual(!case.named, qwen3.config.of(parsed).pooling_declared);
+        try testing.expectEqual(!case.unread, parsed.caps.pooling_resolved);
+        try testing.expectEqual(case.unread, parsed.caps.pooling_unread);
+        if (!case.named) try testing.expect(parsed.embed.pooling == .last_token);
+        // No weight headers here: the plugin's join pads nothing (`Caps.embed_pads`), so admission bills nothing.
+        try testing.expect(!parsed.caps.embed_pads and scheduler.embedPadBillOn(&c, true) == 0);
+    }
+}
+
+test "qwen3_cuda: a headless embedding pack's load pads K + 64 where it joins; one that keeps a chat head keeps main's projections" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gemm_mode = @import("../../sdk/blocks/linear/embed_gemm_cuda.zig");
+    const joins = @import("padded.zig").joinEnabled(fixture.stream());
+    for ([_]bool{ true, false }) |headless| {
+        const g: Geo = .{ .pooling_sidecar = true, .omit_head = headless };
+        var l: Loose = undefined;
+        try l.open(g, 0x3e04);
+        defer l.close();
+        // The parse's decision from the weight headers (bf16, no lm_head), on every device; the join on GB10 only.
+        try testing.expectEqual(headless, l.cfg.plugin.?.parsed.caps.embed_pads);
+        const m: *const qwen3.Loaded = @ptrCast(@alignCast(l.xfm.plugin.?.model));
+        try testing.expectEqual(headless and joins, m.body.dense.base.shared.embed_fused);
+        const pads = headless and joins and gemm_mode.known();
+        try testing.expectEqual(if (pads) gemm_mode.padBytes(g.layers, g.hidden, g.heads * g.head_dim, g.kv_heads * g.head_dim, g.inter) else 0, driver.paddedBytes(&l.xfm));
+    }
+}
+
+test "qwen3_cuda: a load whose weights differ from the pack admission read joins and pads nothing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("padded.zig").joinEnabled(fixture.stream())) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // The pack admission read: its parse joins and bills the padding.
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true, .omit_head = true }, 0x3e04);
+    defer l.close();
+    try testing.expect(l.cfg.plugin.?.parsed.caps.embed_pads);
+    // The weights the load finds instead: k and v half as wide, under the same parsed config.
+    var p = fixture.Pack.init(0x3e06);
+    defer p.deinit();
+    try writePack(&p, .{ .pooling_sidecar = true, .omit_head = true, .kv_heads = 1 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try p.save(dir);
+    var x = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    defer x.deinit();
+    const m: *const qwen3.Loaded = @ptrCast(@alignCast(x.plugin.?.model));
+    try testing.expect(!m.body.dense.base.shared.embed_fused);
+    try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&x));
 }
 
 test "qwen3 plugin: a pooling sidecar permits a headless embedding pack" {

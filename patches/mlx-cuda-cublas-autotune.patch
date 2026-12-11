@@ -1,0 +1,277 @@
+--- a/mlx/backend/cuda/cublas_utils.cpp
++++ b/mlx/backend/cuda/cublas_utils.cpp
+@@ -5,6 +5,10 @@
+ #include "mlx/backend/gpu/device_info.h"
+ #include "mlx/utils.h"
+ 
++#include <cstdlib>
++#include <mutex>
++#include <unordered_map>
++
+ namespace mlx::core {
+ 
+ namespace cublas_utils {
+@@ -119,6 +123,26 @@
+     int64_t b_batch_stride) {
+   M_ = a_rows;
+   N_ = b_cols;
++  // Batched GEMMs are not tuned: the pointer-array path fills its table in a graph node not launched yet.
++  tune_flops_ = batch_count == 1 ? 2.0 * a_rows * a_cols * b_cols : 0;
++  tune_key_.clear();
++  if (tune_flops_ >= 1e10) {
++    tune_key_ = fmt::format(
++        "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
++        device.cuda_device(),
++        (a_rows + 1023) / 1024,
++        a_cols,
++        b_cols,
++        lda,
++        ldb,
++        a_transposed,
++        b_transposed,
++        batch_count,
++        static_cast<int>(data_type),
++        static_cast<int>(output_type),
++        static_cast<int>(compute_type),
++        a_batch_stride != 0);
++  }
+   scale_type_ = scale_type;
+   std::tie(handle_, pref_) = get_cublas_handles(device);
+   heuristic_.state = CUBLAS_STATUS_NOT_INITIALIZED;
+@@ -166,6 +190,169 @@
+       output_type, b_cols, a_rows, false, b_cols, batch_count, b_cols * a_rows);
+ }
+ 
++namespace {
++
++// MLX_CUBLAS_AUTOTUNE=1: a large GEMM times the heuristic's candidates once per shape (M in buckets of 1024) and
++// keeps the fastest, instead of trusting the top-1. The timing runs eagerly on the encoder's stream before the op is
++// captured; it reads the op's operands (whatever they hold yet) and writes its output, which the op then overwrites.
++// Read at each untuned large GEMM, so a process may set it after its first GEMMs.
++bool autotune_enabled() {
++  const char* v = std::getenv("MLX_CUBLAS_AUTOTUNE");
++  return v && v[0] == '1';
++}
++
++struct TimingEvents {
++  cudaEvent_t e0{nullptr};
++  cudaEvent_t e1{nullptr};
++  ~TimingEvents() {
++    if (e0) {
++      cudaEventDestroy(e0);
++    }
++    if (e1) {
++      cudaEventDestroy(e1);
++    }
++  }
++};
++
++std::mutex& tune_mutex() {
++  static std::mutex m;
++  return m;
++}
++
++std::unordered_map<std::string, cublasLtMatmulAlgo_t>& tune_cache() {
++  static std::unordered_map<std::string, cublasLtMatmulAlgo_t> cache;
++  return cache;
++}
++
++} // namespace
++
++bool CublasMatmulBase::autotune(
++    cu::CommandEncoder& encoder,
++    void* out,
++    const void* a,
++    const void* b,
++    const void* c,
++    const void* alpha_ptr,
++    const void* beta_ptr) {
++  // A consumed C (AddMM) may alias the output, which timing would add into again. The size check comes first so a
++  // small GEMM never latches the environment before the process sets it.
++  if (c != nullptr || tune_flops_ < 1e10 || !autotune_enabled()) {
++    return false;
++  }
++  auto out_or_c_desc = c ? c_desc_ : out_desc_;
++  {
++    std::lock_guard<std::mutex> lock(tune_mutex());
++    auto it = tune_cache().find(tune_key_);
++    if (it != tune_cache().end()) {
++      cublasLtMatmulHeuristicResult_t r{};
++      if (cublasLtMatmulAlgoCheck(
++              handle_,
++              matmul_desc_,
++              a_desc_,
++              b_desc_,
++              out_or_c_desc,
++              out_desc_,
++              &it->second,
++              &r) == CUBLAS_STATUS_SUCCESS) {
++        // The cached winner runs only if its workspace fits now; otherwise the heuristic's top-1 does.
++        void* cached_ws = nullptr;
++        try {
++          cached_ws = allocate_workspace(encoder, r.workspaceSize);
++        } catch (const std::exception&) {
++          return false;
++        }
++        heuristic_ = r;
++        heuristic_.algo = it->second;
++        heuristic_.state = CUBLAS_STATUS_SUCCESS;
++        tuned_ws_ = cached_ws;
++        tuned_ws_size_ = r.workspaceSize;
++        return true;
++      }
++    }
++  }
++  constexpr int kMax = 8;
++  cublasLtMatmulHeuristicResult_t cand[kMax];
++  int ret = 0;
++  if (cublasLtMatmulAlgoGetHeuristic(
++          handle_,
++          matmul_desc_,
++          a_desc_,
++          b_desc_,
++          out_or_c_desc,
++          out_desc_,
++          pref_,
++          kMax,
++          cand,
++          &ret) != CUBLAS_STATUS_SUCCESS ||
++      ret <= 1) {
++    return false;
++  }
++  size_t ws = 0;
++  for (int i = 0; i < ret; ++i) {
++    ws = std::max(ws, cand[i].workspaceSize);
++  }
++  // Timing is optional: without room for the largest candidate's workspace, the heuristic's top-1 runs untuned.
++  void* workspace_ptr = nullptr;
++  try {
++    workspace_ptr = allocate_workspace(encoder, ws);
++  } catch (const std::exception&) {
++    return false;
++  }
++  cudaStream_t stream = encoder.stream();
++  TimingEvents ev;
++  CHECK_CUDA_ERROR(cudaEventCreate(&ev.e0));
++  CHECK_CUDA_ERROR(cudaEventCreate(&ev.e1));
++  int best = -1;
++  float best_ms = 1e30f;
++  for (int i = 0; i < ret; ++i) {
++    auto run = [&]() {
++      return cublasLtMatmul(
++          handle_,
++          matmul_desc_,
++          alpha_ptr,
++          b,
++          a_desc_,
++          a,
++          b_desc_,
++          beta_ptr,
++          c ? c : out,
++          out_or_c_desc,
++          out,
++          out_desc_,
++          &cand[i].algo,
++          workspace_ptr,
++          cand[i].workspaceSize,
++          stream);
++    };
++    if (run() != CUBLAS_STATUS_SUCCESS) {
++      continue;
++    }
++    CHECK_CUDA_ERROR(cudaEventRecord(ev.e0, stream));
++    bool ok = true;
++    for (int r = 0; r < 3 && ok; ++r) {
++      ok = run() == CUBLAS_STATUS_SUCCESS;
++    }
++    CHECK_CUDA_ERROR(cudaEventRecord(ev.e1, stream));
++    CHECK_CUDA_ERROR(cudaEventSynchronize(ev.e1));
++    float ms = 0;
++    CHECK_CUDA_ERROR(cudaEventElapsedTime(&ms, ev.e0, ev.e1));
++    if (ok && ms < best_ms) {
++      best_ms = ms;
++      best = i;
++    }
++  }
++  // Nothing timed: the untuned heuristic's top-1 runs, and the shape is tried again next time.
++  if (best < 0) {
++    return false;
++  }
++  heuristic_ = cand[best];
++  tuned_ws_ = workspace_ptr;
++  tuned_ws_size_ = ws;
++  std::lock_guard<std::mutex> lock(tune_mutex());
++  tune_cache()[tune_key_] = cand[best].algo;
++  return true;
++}
++
+ void CublasMatmulBase::execute_matmul(
+     cu::CommandEncoder& encoder,
+     void* out,
+@@ -174,7 +361,8 @@
+     const void* c,
+     const void* alpha_ptr,
+     const void* beta_ptr) {
+-  if (heuristic_.state != CUBLAS_STATUS_SUCCESS) {
++  if (heuristic_.state != CUBLAS_STATUS_SUCCESS &&
++      !autotune(encoder, out, a, b, c, alpha_ptr, beta_ptr)) {
+     int ret = 0;
+     CHECK_CUBLAS_ERROR(cublasLtMatmulAlgoGetHeuristic(
+         handle_,
+@@ -192,7 +380,11 @@
+     }
+   }
+ 
+-  void* workspace_ptr = allocate_workspace(encoder, heuristic_.workspaceSize);
++  // The timing's workspace (a temporary of this same encoder) serves the run it tuned.
++  void* workspace_ptr = tuned_ws_ && tuned_ws_size_ >= heuristic_.workspaceSize
++      ? tuned_ws_
++      : allocate_workspace(encoder, heuristic_.workspaceSize);
++  tuned_ws_ = nullptr;
+ 
+   // Execute matmul
+   auto capture = encoder.capture_context();
+@@ -219,6 +411,9 @@
+     cu::CommandEncoder& encoder,
+     const array& bias) {
+   encoder.set_input_array(bias);
++  if (!tune_key_.empty()) {
++    tune_key_ += ":bias";
++  }
+   cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+   CHECK_CUBLAS_ERROR(cublasLtMatmulDescSetAttribute(
+       matmul_desc_,
+--- a/mlx/backend/cuda/cublas_utils.h
++++ b/mlx/backend/cuda/cublas_utils.h
+@@ -7,6 +7,8 @@
+ 
+ #include <cublasLt.h>
+ 
++#include <string>
++
+ namespace mlx::core {
+ namespace cublas_utils {
+ 
+@@ -67,6 +69,22 @@
+   cublasLtMatrixLayout_t c_desc_{nullptr};
+   cublasLtMatrixLayout_t out_desc_{nullptr};
+   cublasLtMatmulHeuristicResult_t heuristic_;
++  // MLX_CUBLAS_AUTOTUNE=1: the shape's key (M in buckets of 1024) and FLOPs.
++  std::string tune_key_;
++  double tune_flops_{0};
++  // The timing's workspace, handed to the run that follows it.
++  void* tuned_ws_{nullptr};
++  size_t tuned_ws_size_{0};
++
++  // MLX_CUBLAS_AUTOTUNE: picks heuristic_ by timing; false = not tuned.
++  bool autotune(
++      cu::CommandEncoder& encoder,
++      void* out,
++      const void* a,
++      const void* b,
++      const void* c,
++      const void* alpha_ptr,
++      const void* beta_ptr);
+ 
+   void init_base(
+       cu::Device& device,

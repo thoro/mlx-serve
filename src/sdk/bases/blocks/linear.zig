@@ -13,9 +13,33 @@ const qmv_nax2 = @import("../../blocks/qmm/qmv_nax2.zig");
 const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 const outside = @import("../../quant/outside.zig");
+const gemm_cuda = @import("../../blocks/linear/gemm_bf16_cuda.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
+
+/// The CUDA GEMM over a dense pre-transposed `w` `[in, out]` at prompt width (`gemm_cuda.MIN_ROWS`), for projections
+/// marked `cuda_gemm`, whose `w` the load evaluated (its strides are real); null where it does not serve. A SwiGLU
+/// epilogue reads an 8-row interleaved gate|up.
+pub fn cudaGemm(x: Array, w: Array, epi: gemm_cuda.Epilogue, s: ops.Stream) !?Array {
+    if (mlx.mlx_array_dtype(w) != .bfloat16) return null;
+    const xs = ops.shape(x);
+    if (xs.len < 2) return null;
+    var rows: i64 = 1;
+    for (xs[0 .. xs.len - 1]) |d| rows *= d;
+    if (rows < gemm_rows_min) return null;
+    const st = gemm_cuda.realStrides(w) orelse return null;
+    // A padded plain projection (the load found MLX taking padded views) stays on cuBLAS; an unpadded one takes this
+    // GEMM. Decided by the weight itself, so a later load's probe never moves this model's route.
+    if (epi == .store and st[1] != @as(usize, @intCast(xs[xs.len - 1]))) return null;
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    return gemm_cuda.matmulT(x, wt, .{ st[1], st[0] }, epi, s);
+}
+
+pub const gemm_rows_min: i64 = gemm_cuda.MIN_ROWS;
+pub const CudaGemmEpilogue = gemm_cuda.Epilogue;
 
 /// `x @ w^T` (+ an additive `bias`). A dense `w` is stored pre-transposed `[in, out]` with null scales.
 pub const Linear = struct {
@@ -42,6 +66,8 @@ pub const Linear = struct {
     /// loaded adapter that installed them and must outlive every forward until it clears the field.
     lora_refs: [lora_stack.MAX_LORAS]lora_stack.Ref = @splat(lora_stack.no_ref),
     lora_count: u8 = 0,
+    /// A dense projection that takes the CUDA GEMM at prompt width (`cudaGemm`; an embedding pack's, set at load).
+    cuda_gemm: bool = false,
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
         if (l.bias.ctx == null) return g.adopt(try l.project(g, x));
@@ -97,6 +123,7 @@ pub const Linear = struct {
     }
 
     fn matmul(l: *const Linear, g: *Graph, x: Array) !Array {
+        if (l.cuda_gemm and l.s.ctx == null and l.ext == null and l.rht == null and !l.ternary) if (try cudaGemm(x, l.w, .store, g.s)) |y| return y;
         if (l.ext) |*e| return e.matmul(x, g.s);
         if (l.rht) |reg| return l.rotated(reg, x, g.s);
         if (l.ternary) {
@@ -161,6 +188,9 @@ pub fn eachRows(x: Array, width: c_int, s: ops.Stream, ctx: anytype, comptime f:
 pub const Joined = struct {
     lin: Linear = .{},
     widths: [4]c_int = @splat(0),
+    /// Two equal parts in blocks of 8 rows (part 0's, then part 1's: `gemm_bf16_cuda.interleaveGateUp`), dense: the
+    /// parts have no weights of their own, and `part` takes the blocks apart.
+    interleave8: bool = false,
 
     pub fn built(j: *const Joined) bool {
         return j.lin.w.ctx != null;
@@ -168,6 +198,20 @@ pub const Joined = struct {
 
     /// Columns of part `i` of a joined matmul result `y`.
     pub fn part(j: *const Joined, g: *Graph, y: Array, i: usize) !Array {
+        if (j.interleave8) {
+            const sh = ops.shape(y);
+            var blocks: [8]c_int = undefined;
+            @memcpy(blocks[0 .. sh.len - 1], sh[0 .. sh.len - 1]);
+            blocks[sh.len - 1] = @divExact(sh[sh.len - 1], 16);
+            blocks[sh.len] = 2;
+            blocks[sh.len + 1] = 8;
+            const b4 = try g.reshape(y, blocks[0 .. sh.len + 2]);
+            const half = try g.sliceAxis(b4, @intCast(sh.len), @intCast(i), @intCast(i + 1));
+            var out_shape: [8]c_int = undefined;
+            @memcpy(out_shape[0..sh.len], sh);
+            out_shape[sh.len - 1] = @divExact(sh[sh.len - 1], 2);
+            return g.reshape(half, out_shape[0..sh.len]);
+        }
         var start: c_int = 0;
         for (j.widths[0..i]) |w| start += w;
         var out = mlx.mlx_array_new();
@@ -363,4 +407,29 @@ test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read
     }
     reg.dropMemo();
     try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&one_rows, 1));
+}
+
+test "bases linear: an 8-row interleaved join's parts are its gate and up columns, in order" {
+    const testing = std.testing;
+    var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer g.deinit();
+    var vals: [2][128 * 2]f32 = undefined;
+    for (&vals, 0..) |*v, which| for (v, 0..) |*e, i| {
+        e.* = @floatFromInt(which * 1000 + i);
+    };
+    const gate = try g.fromSlice(f32, &vals[0], &.{ 128, 2 });
+    const up = try g.fromSlice(f32, &vals[1], &.{ 128, 2 });
+    const il = try g.adopt(try gemm_cuda.interleaveGateUp(gate, up, g.s));
+    const y = try g.transpose(il, &.{ 1, 0 }); // [2, 256]: a joined matmul's output columns
+    const j: Joined = .{ .interleave8 = true, .widths = .{ 128, 128, 0, 0 } };
+    for ([_]Array{ gate, up }, 0..) |want_rows, i| {
+        const got = try g.call(mlx.mlx_contiguous, .{ try j.part(&g, y, i), false });
+        const want = try g.call(mlx.mlx_contiguous, .{ try g.transpose(want_rows, &.{ 1, 0 }), false });
+        try ops.eval(got);
+        try ops.eval(want);
+        try testing.expectEqualSlices(c_int, &.{ 2, 128 }, ops.shape(got));
+        const a = mlx.mlx_array_data_float32(got) orelse return error.TestUnexpectedNullData;
+        const b = mlx.mlx_array_data_float32(want) orelse return error.TestUnexpectedNullData;
+        try testing.expectEqualSlices(f32, b[0..256], a[0..256]);
+    }
 }

@@ -1270,6 +1270,14 @@ pub fn servesPooled(xfm: *const Transformer) bool {
     return e.forwardPooledOf() != null;
 }
 
+/// The bytes the model's load added as row padding (`EmbedHooks.padded_bytes`); 0 where the plugin reports none.
+pub fn paddedBytes(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const e = b.table.embed orelse return 0;
+    const f = e.paddedBytesOf() orelse return 0;
+    return f(b.model);
+}
+
 /// Pooled embedding rows through the plugin's projection head (`EmbedHooks.project`), f32; a new reference.
 pub fn embedProject(b: *const Bound, pooled: Array) !Array {
     const project = (b.table.embed orelse return error.NoEmbedProjection).project orelse return error.NoEmbedProjection;

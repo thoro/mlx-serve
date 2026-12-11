@@ -9,6 +9,7 @@ const sdk_plugin = @import("../../../sdk/plugin.zig");
 const registry = @import("../../../plugins/registry.zig");
 const served = @import("served.zig");
 const model = @import("../../../sdk/config/model.zig");
+const pooling_meta = @import("../../../sdk/config/pooling_meta.zig");
 const log = @import("../../../sdk/util/log.zig");
 const env = @import("../../../env.zig");
 const json_text = @import("../../../sdk/util/json_text.zig");
@@ -90,6 +91,16 @@ pub fn parseServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, conf
     return adapted(b);
 }
 
+/// A plugin's published pooling (`EmbedFacts.pooling`) as the engine's; null when unset.
+pub fn poolingOf(p: abi.Pooling) ?model.PoolingMode {
+    return switch (p) {
+        .unset => null,
+        .mean => .mean,
+        .cls => .cls,
+        .last_token => .last_token,
+    };
+}
+
 /// The generic `ModelConfig` of a binding's facts, owning it: for a type the legacy parse cannot read.
 pub fn adapted(b: *Binding) ModelConfig {
     var cfg = modelConfig(&b.parsed);
@@ -112,6 +123,8 @@ pub fn bindServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, confi
     const model_type = sdk_plugin.modelTypeOf(arena.allocator(), config_json) catch return null;
     if (!served.serves(model_type)) return null;
     log.err("[plugin] {s}: {s}; no other path serves it\n", .{ model_type, why });
+    // A pack declined for its pooling metadata fails by that name, as the legacy parse names it.
+    if (std.mem.endsWith(u8, why, pooling_meta.unsupported_why)) return error.UnsupportedPoolingMode;
     return error.PluginDeclinedNoLegacy;
 }
 
@@ -291,12 +304,7 @@ pub fn modelConfig(p: *const abi.Parsed) ModelConfig {
         // Recurrent layers: the slots get SSM entries, the prefix cache keeps checkpoints.
         .has_hybrid_layers = p.cache.ssm_state.entries > 0,
         .ssm_state_f32 = p.cache.ssm_state.dtype == .f32,
-        .pooling_mode = switch (p.embed.pooling) {
-            .unset => null,
-            .mean => .mean,
-            .cls => .cls,
-            .last_token => .last_token,
-        },
+        .pooling_mode = poolingOf(p.embed.pooling),
     };
     if (s.quant.bits > 0) {
         c.quant_bits = s.quant.bits;
@@ -609,8 +617,10 @@ const ToyOutside = struct {
     /// Its caps: `streamed_weights`, and `served_context` (a plugin built before it declares none).
     var streams = false;
     var reports = false;
+    /// The type its facts name (a qwen3 pack it serves names qwen3).
+    var shell_type: []const u8 = "toy";
     fn parse(_: *const abi.PackDir, _: abi.Str, _: abi.Str, _: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-        out.* = .{ .shell = .{ .model_type = .of("toy"), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true, .streamed_weights = streams, .served_context = reports }, .engine_config = engine_config };
+        out.* = .{ .shell = .{ .model_type = .of(shell_type), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true, .streamed_weights = streams, .served_context = reports }, .engine_config = engine_config };
         return .ok;
     }
     fn freeParsed(_: *abi.Parsed) callconv(.c) void {
@@ -621,7 +631,7 @@ const ToyOutside = struct {
         out.* = .{};
     }
     const cache: abi.CacheHooks = .{};
-    const table: abi.ModelTable = .{ .name = .of("toy_outside"), .claims = sdk_plugin.claimsByType(&.{ "glm5_next", "bailing_hybrid", "toy_outside_arch" }), .parse = &parse, .free_parsed = &freeParsed, .bill = &bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = undefined };
+    const table: abi.ModelTable = .{ .name = .of("toy_outside"), .claims = sdk_plugin.claimsByType(&.{ "glm5_next", "bailing_hybrid", "toy_outside_arch", "qwen3" }), .parse = &parse, .free_parsed = &freeParsed, .bill = &bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = undefined };
     const manifest: @import("../../../abi/dylib.zig").Manifest = .{ .name = .of("toy_outside"), .kind = .model, .mlx = .of(""), .table = &table, .fixture = undefined, .fixture_free = undefined };
     /// The same plugin with media hooks (`with_media`).
     const media: abi.MediaHooks = .{ .tower = undefined, .prepare = undefined };
@@ -723,6 +733,16 @@ test "outside model plugin keeps the engine's config: glm5_next streaming pack, 
     }
     // The config's deinit frees the binding once.
     try testing.expectEqual(freed + 1, ToyOutside.freed);
+}
+
+test "outside model plugin keeps the engine's config: a qwen3 pack it serves keeps its explicit pooling (the plugin resolved none)" {
+    ToyOutside.shell_type = "qwen3";
+    defer ToyOutside.shell_type = "toy";
+    const json = "{\"model_type\":\"qwen3\",\"hidden_size\":64,\"num_attention_heads\":8,\"num_hidden_layers\":2,\"pooling_mode\":\"cls\"}";
+    var c = try ToyOutside.parseConfig(json, true);
+    defer c.deinit(testing.allocator);
+    try ToyOutside.expectBound(&c);
+    try testing.expectEqual(model.PoolingMode.cls, c.pooling_mode.?);
 }
 
 test "outside model plugin keeps the engine's config: bailing_hybrid streaming pack, asked" {

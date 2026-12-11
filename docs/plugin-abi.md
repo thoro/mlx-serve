@@ -169,7 +169,10 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
-| `_` | `u27` | `0` |  |
+| `pooling_resolved` | `bool` | `false` | The load's parse resolved the pack's pooling metadata: `EmbedFacts.pooling` is that decision (`.unset`: the pack declares none), which the host's config holds instead of reading the metadata again. A reserved bit, so a plugin built before it leaves it clear. |
+| `embed_pads` | `bool` | `false` | The load joins and row-pads a headless, untied embedding pack's dense bf16 projections on the measured GPU (qwen3's GB10 forward): admission bills that padding from this bit, the plugin's own decision, not the host's reading. |
+| `pooling_unread` | `bool` | `false` | The parse found a pooling sidecar it could not read: the host reads it itself, then the folder name decides. |
+| `_` | `u24` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -1055,6 +1058,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
 | `forward_pooled` | `?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict` | `null` | `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows` holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through `forwardPooledOf`. |
+| `padded_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | The bytes the load added to the model's weights as row padding, which the host commits in place of what it billed for it. Read it through `paddedBytesOf`; absent reads as none. |
 
 ### `DistOps` (extern struct)
 
