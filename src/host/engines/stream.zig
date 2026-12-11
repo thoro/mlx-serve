@@ -422,3 +422,54 @@ test "stream: awaitFinished waits for a cancelled request's finished and its tim
     c.cancel();
     try testing.expect(!c.awaitFinished(10));
 }
+
+test "dsv41 publish ubench: sixteen streaming readers drain 56 token events per tick" {
+    if (!@import("../../env.zig").on(.DSV41_DEC_UBENCH)) return error.SkipZigTest;
+    const Reader = struct {
+        s: *Stream,
+        next: u32 = 0,
+        fn drain(r: *@This()) void {
+            while (true) {
+                const ev = r.s.waitNextTimeout(5000) orelse return;
+                if (ev != .token or ev.token != r.next) return;
+                r.next += 1;
+            }
+        }
+    };
+    const n = 16;
+    const rounds = 128;
+    var readers: [n]Reader = undefined;
+    var threads: [n]std.Thread = undefined;
+    var made: usize = 0;
+    defer for (readers[0..made], threads[0..made]) |*r, th| {
+        r.s.cancel();
+        th.join();
+        r.s.release();
+    };
+    for (&readers, &threads) |*r, *th| {
+        r.* = .{ .s = try Stream.create(std.heap.c_allocator, testing.io) };
+        errdefer r.s.release();
+        th.* = try std.Thread.spawn(.{}, Reader.drain, .{r});
+        made += 1;
+    }
+    var times: [rounds]u64 = undefined;
+    for (&times) |*ns| {
+        crt.sleepMs(2);
+        const sw = @import("../../sdk/util/io_util.zig").Stopwatch.init(testing.io);
+        for (&readers, 0..) |*r, i| {
+            const sk = r.s.sink();
+            for (0..3 + i % 2) |_| {
+                const ev = abi.Event{ .kind = .tokens, .tokens = abi.span(u32, &.{r.s.completion_tokens}) };
+                try testing.expectEqual(abi.Action.go, sk.event(sk.ctx, 0, &ev));
+            }
+        }
+        ns.* = sw.read();
+    }
+    for (&readers) |*r| r.s.markFinished("length");
+    for (threads) |th| th.join();
+    made = 0;
+    defer for (&readers) |*r| r.s.release();
+    for (&readers, 0..) |*r, i| try testing.expectEqual(rounds * (3 + i % 2), r.next);
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    std.debug.print("\n[dsv41-publish] n={d} tokens=56 readers=16 producer_ns median={d} p90={d} max={d}\n", .{ rounds, times[rounds / 2], times[rounds * 9 / 10], times[rounds - 1] });
+}
