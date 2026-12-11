@@ -2467,36 +2467,6 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
     }
 }
 
-test "dsv41 hc mix g keeps a prompt layer stream, mix and caches word for word" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .hc_t = .r8 };
-    const base = try Fixture.init(gpa, opts);
-    defer base.deinit();
-    const in = try Input.of(base, 2051);
-    defer in.deinit();
-    const want = try in.step(gpa, base.m);
-    defer for (want) |v| {
-        _ = mlx.mlx_array_free(v);
-    };
-    const tiles = @import("../prompt/hc_tiles.zig");
-    const saved = tiles.engaged;
-    defer tiles.engaged = saved;
-    tiles.engaged = .initFill(.{});
-    var o = opts;
-    o.hc_t = .g;
-    const trial = try Fixture.init(gpa, o);
-    defer trial.deinit();
-    const got = try in.step(gpa, trial.m);
-    defer for (got) |v| {
-        _ = mlx.mlx_array_free(v);
-    };
-    const stages = tiles.engaged.get(.g);
-    try std.testing.expect(stages.mix and stages.norm);
-    for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
-    try expectSameCaches(base.m, trial.m);
-}
-
 test "dsv41 dense variants keep a prompt layer stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -2528,6 +2498,36 @@ test "dsv41 dense variants keep a prompt layer stream, mix and caches word for w
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
         try expectSameCaches(base.m, trial.m);
     }
+}
+
+test "dsv41 hc mix g keeps a prompt layer stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .hc_t = .r8 };
+    const base = try Fixture.init(gpa, opts);
+    defer base.deinit();
+    const in = try Input.of(base, 2051);
+    defer in.deinit();
+    const want = try in.step(gpa, base.m);
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const tiles = @import("../prompt/hc_tiles.zig");
+    const saved = tiles.engaged;
+    defer tiles.engaged = saved;
+    tiles.engaged = .initFill(.{});
+    var o = opts;
+    o.hc_t = .g;
+    const trial = try Fixture.init(gpa, o);
+    defer trial.deinit();
+    const got = try in.step(gpa, trial.m);
+    defer for (got) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const stages = tiles.engaged.get(.g);
+    try std.testing.expect(stages.mix and stages.norm);
+    for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+    try expectSameCaches(base.m, trial.m);
 }
 
 test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for word" {
