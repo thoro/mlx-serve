@@ -19,11 +19,11 @@ fn ci(v: usize) c_int {
 }
 
 /// `x`'s vectors as the kernels read them (rounded to bf16) through `idx8.encode`: their codes and exponents.
-fn encodeInto(x: []const f64, codes: []f64, exps: []f64) void {
+fn encodeInto(x: []const f64, codes: []f64, exps: []f64, balance: idx8.Balance, query: bool) void {
     var v: [ch]f32 = undefined;
     for (exps, 0..) |*e, i| {
         for (&v, x[i * ch ..][0..ch]) |*d, s| d.* = @floatCast(kc.host.rt(.bfloat16, s));
-        const c = idx8.encode(&v);
+        const c = idx8.encodeBalanced(&v, balance, query);
         e.* = @floatFromInt(c.e);
         for (codes[i * ch ..][0..ch], c.c) |*d, s| d.* = @floatFromInt(s);
     }
@@ -34,7 +34,7 @@ fn encodeInto(x: []const f64, codes: []f64, exps: []f64) void {
 /// kernels/idx_i8_code.metal over `rows * n` vectors (a layer's keys: n 1; a launch's query rows: n 32 heads). With
 /// `cast` it is the query coder, which also writes the vectors as bf16 (kernels/idx_i8_code_xb.metal).
 const Code = struct {
-    pub const Params = struct { dt: mlx.mlx_dtype = .bfloat16, cast: bool = false };
+    pub const Params = struct { dt: mlx.mlx_dtype = .bfloat16, cast: bool = false, balance: idx8.Balance = .off };
 
     fn vectors(s: Shape) usize {
         return s.rows * s.n;
@@ -54,6 +54,8 @@ const Code = struct {
         g.int("NZ", idx8.min_nonzero);
         g.int("SPAN", idx8.span_max);
         g.int("EMAX", idx8.exp_max);
+        g.int("BALANCE", @backingInt(p.balance));
+        g.flag("QUERY", p.cast);
         return g;
     }
 
@@ -88,7 +90,7 @@ const Code = struct {
     /// The codes, the exponents, then (the query coder) the vectors rounded to bf16.
     pub fn compute(k: anytype, out: []f64, _: []f64, _: kit.Sum) !void {
         const n = vectors(k.shape);
-        encodeInto(k.in(0), out[0 .. n * ch], out[n * ch ..][0..n]);
+        encodeInto(k.in(0), out[0 .. n * ch], out[n * ch ..][0..n], k.p.balance, k.p.cast);
         if (k.p.cast) for (out[n * (ch + 1) ..], k.in(0)) |*d, v| {
             d.* = kc.host.rt(.bfloat16, v);
         };
@@ -166,8 +168,8 @@ const Score = struct {
                 for (0..L * heads) |v| @memcpy(q[v * ch ..][0..ch], xs);
             },
         }
-        encodeInto(q, q8, qe);
-        encodeInto(keys, k8, ke);
+        encodeInto(q, q8, qe, .off, true);
+        encodeInto(keys, k8, ke, .off, false);
     }
 
     /// Compare each pipeline with the scorer it replaces on the same inputs.
@@ -223,27 +225,30 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = 320, .k = ch }, .{ .rows = 24, .n = 256, .k = ch }, .{ .rows = 25, .n = 64, .k = ch }, .{ .rows = 128, .n = 224, .k = ch }, .{ .rows = 145, .n = 96, .k = ch } },
         .nax = true,
     });
-    try kit.add(set, Code, &code_l, .{}, .{
-        .name = "dsv41 idx_i8_code (index keys to int8 codes)",
-        .accum = .none,
-        .depth = base.depthOne,
-        .out = .i8,
-        .nan = refused_rule,
-        // A threadgroup codes eight vectors.
-        .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} },
-        .served = &.{ .{ .rows = 300, .n = 1, .k = ch }, .{ .rows = 4131, .n = 1, .k = ch } },
-        .nax = true,
-    });
-    try kit.add(set, Code, &code_q_l, .{ .dt = .float32, .cast = true }, .{
-        .name = "dsv41 idx_i8_code_q (a launch's query rows to int8 codes and bf16)",
-        .accum = .none,
-        .depth = base.depthOne,
-        .out = .i8,
-        .outs = &.{ .{ .elem = .i8, .count = codeBytes }, .{ .elem = .bf16, .count = castValues } },
-        .nan = refused_rule,
-        .served = &.{ .{ .rows = 128, .n = heads, .k = ch }, .{ .rows = 17, .n = heads, .k = ch }, .{ .rows = 1, .n = heads, .k = ch } },
-        .nax = true,
-    });
+    inline for (std.enums.values(idx8.Balance)) |balance| {
+        const suffix = if (balance == .off) "" else " " ++ @tagName(balance);
+        try kit.add(set, Code, &code_l, .{ .balance = balance }, .{
+            .name = "dsv41 idx_i8_code (index keys to int8 codes)" ++ suffix,
+            .accum = .none,
+            .depth = base.depthOne,
+            .out = .i8,
+            .nan = refused_rule,
+            // A threadgroup codes eight vectors.
+            .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} },
+            .served = &.{ .{ .rows = 300, .n = 1, .k = ch }, .{ .rows = 4131, .n = 1, .k = ch } },
+            .nax = true,
+        });
+        try kit.add(set, Code, &code_q_l, .{ .balance = balance, .dt = .float32, .cast = true }, .{
+            .name = "dsv41 idx_i8_code_q (a launch's query rows to int8 codes and bf16)" ++ suffix,
+            .accum = .none,
+            .depth = base.depthOne,
+            .out = .i8,
+            .outs = &.{ .{ .elem = .i8, .count = codeBytes }, .{ .elem = .bf16, .count = castValues } },
+            .nan = refused_rule,
+            .served = &.{ .{ .rows = 128, .n = heads, .k = ch }, .{ .rows = 17, .n = heads, .k = ch }, .{ .rows = 1, .n = heads, .k = ch } },
+            .nax = true,
+        });
+    }
     for ([_]*const kit.metal.Launch{ &score_l, &unit_l }) |launch| try kit.add(set, Score, launch, .{}, .{
         .name = if (launch == &score_l) "dsv41 idx_nax_wide_i8 (wide indexer, int8 where coded)" else "dsv41 idx unit scale (wide indexer, bounded head sum)",
         .accum = .f32,
@@ -321,24 +326,24 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_q_kernel.?);
     var sc = dz.Scope.init(a, mlx.gpuStream());
     defer sc.deinit();
-    {
-        var c = kit.Case(Code).init(a, &code_l, .{});
+    for (std.enums.values(idx8.Balance)) |balance| {
+        var c = kit.Case(Code).init(a, &code_l, .{ .balance = balance });
         defer c.deinit();
         try std.testing.expect(try c.prepare(.{ .rows = 300, .n = 1, .k = ch }, .random, 7));
         try c.run();
         const mine = try a.dupe(u8, c.outBytes());
         defer a.free(mine);
-        const theirs = try dz.indexCodes(&sc, &m, c.args[0]);
+        const theirs = try dz.codeVectors(&sc, &m, c.args[0], false, balance);
         try std.testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{ theirs.c, theirs.e }), mine);
     }
-    {
-        var c = kit.Case(Code).init(a, &code_q_l, .{ .dt = .float32, .cast = true });
+    for (std.enums.values(idx8.Balance)) |balance| {
+        var c = kit.Case(Code).init(a, &code_q_l, .{ .balance = balance, .dt = .float32, .cast = true });
         defer c.deinit();
         try std.testing.expect(try c.prepare(.{ .rows = 17, .n = heads, .k = ch }, .random, 7));
         try c.run();
         const mine = try a.dupe(u8, c.outBytes());
         defer a.free(mine);
-        const theirs = try dz.queryCodes(&sc, &m, c.args[0]);
+        const theirs = try dz.codeVectors(&sc, &m, c.args[0], true, balance);
         try std.testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{ theirs.c, theirs.e, theirs.x }), mine);
     }
     {

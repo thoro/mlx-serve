@@ -739,3 +739,109 @@ pub fn directParity() !void {
     };
     try std.testing.expectEqual(@as(usize, 0), differ);
 }
+
+pub fn balanceParity() !void {
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var bed = try Bed.init();
+    defer bed.deinit();
+    const m = &bed.m;
+    const plain = m.idx_nax_wide_i8_kernel.?;
+    const unit = try dz.buildIdxUnitKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(unit);
+    const direct = try dz.buildIdxDirectKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(direct);
+    defer {
+        m.idx_nax_wide_i8_kernel = plain;
+        m.idx_direct_kernel = null;
+    }
+    m.idx_nax_wide_i8_kernel = unit;
+    const topk = @import("../decode/topk.zig");
+    var tk = try topk.Kernels.build();
+    defer tk.deinit();
+    try topk.probe(gpa, &tk, bed.sc.s);
+    for ([_]usize{ 2, 8, 14 }) |li| {
+        const mode = idx8.Balance.layer(li);
+        for ([_]usize{ 1025, 8192, 131072 }) |nb| {
+            const L: usize = if (nb == 1025) 25 else 128;
+            const p0 = 2 * nb - L - 7;
+            var sc = Scope.init(gpa, bed.sc.s);
+            defer sc.deinit();
+            const in = try inputs(&bed, &sc, if (nb == 8192) .mixed else .coded, L, nb, &rare);
+            const ref = try dz.indexCodes(&sc, m, in.keys);
+            const kc = try dz.codeVectors(&sc, m, in.keys, false, mode);
+            m.idx_direct_kernel = null;
+            const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, ref, null, null, in.w, ws, p0, 2);
+            const pw = (try topk.selectWideG(&sc, .{}, &tk, want, p0, 2)) orelse return error.Declined;
+            for ([_]?mlx.mlx_fast_metal_kernel{ null, direct }) |dk| {
+                m.idx_direct_kernel = dk;
+                const got = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, null, null, in.w, ws, p0, 2);
+                try std.testing.expectEqual(0, try wordsDiffer(&sc, want, got));
+                const pg = (try topk.selectWideG(&sc, .{}, &tk, got, p0, 2)) orelse return error.Declined;
+                try std.testing.expectEqual(0, try elemsDiffer(&sc, pw, pg));
+            }
+            // Plant a one-sided shift by labeling balanced keys as ordinary ones.
+            var wrong = kc;
+            wrong.balance = .off;
+            const moved = try dz.indexScoresWide(&sc, m, in.q, in.keys, wrong, null, null, in.w, ws, p0, 2);
+            try std.testing.expect(try wordsDiffer(&sc, want, moved) > 0);
+        }
+    }
+    const spec = env.span(.DSV41_BENCH_IDX_BALANCE) orelse return;
+    const reps = std.math.clamp(try std.fmt.parseInt(usize, spec, 10), 1, 21);
+    const cap_was = pad_bench.setCap(16 << 30);
+    defer {
+        _ = pad_bench.setCap(cap_was);
+        _ = mlx.mlx_clear_cache();
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const L = 128;
+    const nb = 491520;
+    const p0 = 2 * nb - L;
+    for ([_]usize{ 2, 8, 14 }) |li| {
+        var sc = Scope.init(gpa, bed.sc.s);
+        defer sc.deinit();
+        const in = try inputs(&bed, &sc, .coded, L, nb, &rare);
+        // Plant high channels on a subset of rows and a smaller number outside the shifted bands.
+        const data = try gpa.alloc(f32, L * heads * ch);
+        defer gpa.free(data);
+        var prng = std.Random.DefaultPrng.init(971);
+        for (data) |*x| x.* = @floatFromInt(prng.random().intRangeAtMost(i32, -8, 8) * 2);
+        for (0..L) |r| {
+            const v = data[(r * heads + r % heads) * ch ..][0..ch];
+            v[64] = 1;
+            if (r % 6 == 1) v[if (li == 2) 118 else 113] = 192;
+            if (r % (if (li == 8) @as(usize, 20) else 120) == 0) v[80] = 192;
+        }
+        const q = try sc.keep(mlx.mlx_array_new_data(data.ptr, &[_]c_int{ L, heads, ch }, 3, .float32));
+        const codes = [_]dz.IdxCodes{ try dz.indexCodes(&sc, m, in.keys), try dz.codeVectors(&sc, m, in.keys, false, idx8.Balance.layer(li)) };
+        var want: ?A = null;
+        for (codes, 0..) |kc, i| {
+            const qc = try dz.codeVectors(&sc, m, q, true, kc.balance);
+            m.idx_direct_kernel = direct;
+            const scores = try dz.indexScoresWide(&sc, m, q, in.keys, kc, qc, null, in.w, ws, p0, 2);
+            try dz.evalAll(&.{scores});
+            if (want) |ref| try std.testing.expectEqual(0, try wordsDiffer(&sc, ref, scores));
+            want = scores;
+            std.debug.print("[idx-balance] layer={d} arm={d} coded rows={d}/128 tiles={d}/15360\n", .{ li, i, (try groupsTaken(&sc, qc.e)).taken, (try groupsTaken(&sc, kc.e)).taken });
+        }
+        var times: [4][21]f64 = undefined;
+        for (0..reps + 1) |rep| for (0..4) |j| {
+            const arm = (rep + j) % 4;
+            m.idx_direct_kernel = if (arm >= 2) direct else null;
+            const kc = codes[arm % 2];
+            var rs = Scope.init(gpa, sc.s);
+            defer rs.deinit();
+            var out: [4]A = undefined;
+            var last: ?A = null;
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            for (&out) |*p| {
+                last = try dz.indexScoresWide(&rs, m, q, in.keys, kc, null, last, in.w, ws, p0, 2);
+                p.* = (try topk.selectWideG(&rs, .{}, &tk, last.?, p0, 2)) orelse return error.Declined;
+            }
+            try dz.evalAll(&out);
+            if (rep > 0) times[arm][rep - 1] = pad_bench.msSince(io, t0);
+        };
+        for (&times, 0..) |*t, arm| std.debug.print("[idx-balance] layer={d} direct={} balanced={} four scores + picks {d:.3} ms\n", .{ li, arm >= 2, arm % 2 == 1, pad_bench.median(t[0..reps]) });
+    }
+}

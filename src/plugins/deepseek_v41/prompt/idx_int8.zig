@@ -44,6 +44,38 @@ pub const Code = struct {
     }
 };
 
+/// Reciprocal powers of two on channels where the encoder's queries have outliers.
+/// Each product is unchanged, so the exact-dot argument applies to the original bf16 inputs.
+pub const Balance = enum(c_int) {
+    off,
+    outer,
+    inner,
+
+    pub fn layer(li: usize) Balance {
+        return switch (li) {
+            2 => .outer,
+            8, 14 => .inner,
+            else => .off,
+        };
+    }
+
+    pub fn shifts(mode: Balance, c: usize) bool {
+        return switch (mode) {
+            .off => false,
+            .outer => c < 64 or c >= 118,
+            .inner => c >= 96 and c < 114,
+        };
+    }
+};
+
+pub fn encodeBalanced(v: *const [channels]f32, mode: Balance, query: bool) Code {
+    var scaled: [channels]f32 = undefined;
+    for (&scaled, v, 0..) |*out, x, i| {
+        out.* = if (mode.shifts(i)) x * (if (query) @as(f32, 0.5) else 2) else x;
+    }
+    return encode(&scaled);
+}
+
 /// A vector's int8 codes and unit, as `kernels/idx_i8_code.metal` writes them.
 pub fn encode(v: *const [channels]f32) Code {
     var out: Code = .{ .e = refused, .c = @splat(0), .why = .taken, .nonzero = 0 };
@@ -810,4 +842,20 @@ test "dsv41 idx unit scale: the exponent bounds preserve score words and reject 
     }
     try testing.expect(unitWeightOk(pow2(-40), 0) and unitWeightOk(pow2(40), 0));
     try testing.expect(!unitWeightOk(pow2(-41), 0) and !unitWeightOk(pow2(41), 0));
+}
+
+test "dsv41 idx balance: a refused head fits and the original products stay exact in every order" {
+    for ([_]usize{ 2, 8, 14 }) |li| {
+        const mode = Balance.layer(li);
+        var q: [channels]f32 = @splat(2);
+        q[64] = 1;
+        q[if (li == 2) 118 else 113] = 192;
+        const k: [channels]f32 = @splat(1);
+        try testing.expect(!encode(&q).taken());
+        const qc = encodeBalanced(&q, mode, true);
+        const kc = encodeBalanced(&k, mode, false);
+        try testing.expect(qc.taken() and kc.taken());
+        for (std.enums.values(Order)) |order| try testing.expectEqual(bits(dotF32(&q, &k, order)), bits(dotCoded(&qc, &kc)));
+        try testing.expect(bits(dotCoded(&qc, &encode(&k))) != bits(dotCoded(&qc, &kc)));
+    }
 }
