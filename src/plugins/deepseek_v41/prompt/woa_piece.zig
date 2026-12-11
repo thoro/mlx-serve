@@ -21,6 +21,7 @@ pub const Tile = ggemm.Tile;
 /// The most spans one launch reads (woa_piece.metal's inputs): a piece of up to four spans a rank; a longer piece keeps
 /// a matmul a span.
 pub const max_parts = 8;
+pub const wide_parts = 16;
 
 /// MLX's own pick on the Ultra at a piece's 1,024 rows by 1,024 columns (`steel_matmul_regular_axpby_nax`).
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 2 };
@@ -48,8 +49,10 @@ comptime {
 /// prompt's first ragged tail compiles nothing.
 pub const body: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/woa_piece.metal") ++ "\n#undef kernel\n");
 pub const inputs = [_][*:0]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "w", "meta" };
+const wider_inputs = inputs[0..8].* ++ [_][*:0]const u8{ "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "w", "meta" };
 pub const header = ggemm.dense_header;
 
+var wide_cache: ?mlx.mlx_fast_metal_kernel = null;
 var cached: ?mlx.mlx_fast_metal_kernel = null;
 /// The first launch's line in the log, the engagement a pair's arm is checked by.
 var noted = false;
@@ -58,18 +61,23 @@ var noted = false;
 pub fn dropKernel() void {
     if (cached) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     cached = null;
+    if (wide_cache) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    wide_cache = null;
 }
 
-fn kernel() !mlx.mlx_fast_metal_kernel {
-    if (cached) |k| return k;
+fn kernel(wide: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = if (wide) &wide_cache else &cached;
+    if (slot.*) |k| return k;
+    const names: []const [*:0]const u8 = if (wide) &wider_inputs else &inputs;
     const outs = [_][*:0]const u8{"y"};
-    const iv = mlx.mlx_vector_string_new_data(&inputs, inputs.len);
+    const iv = mlx.mlx_vector_string_new_data(names.ptr, names.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("dsv41_woa_piece", iv, ov, body.ptr, ggemm.denseHeader().ptr, true, false);
+    const code = if (wide) comptime ggemm.sentinel("\n#define DSV41_WIDE_PARTS 1\n" ++ body) else body;
+    const k = mlx.mlx_fast_metal_kernel_new(if (wide) "dsv41_woa_piece_16" else "dsv41_woa_piece", iv, ov, code.ptr, ggemm.denseHeader().ptr, true, false);
     if (k.ctx == null) return error.WoaPieceKernel;
-    cached = k;
+    slot.* = k;
     return k;
 }
 
@@ -83,7 +91,7 @@ pub fn serves(w: A, rows: usize, t: Tile) bool {
 
 /// `serves`, and `parts` (at most `max_parts`) are grouped heads `[og, rows, in]` alike in bf16.
 pub fn fits(parts: []const A, w: A, t: Tile) bool {
-    if (parts.len == 0 or parts.len > max_parts) return false;
+    if (parts.len == 0 or parts.len > (if (@import("builtin").is_test) wide_parts else max_parts)) return false;
     const ws = mlx.getShape(w);
     const xs = mlx.getShape(parts[0]);
     if (xs.len != 3 or xs[1] <= 0 or !serves(w, @intCast(xs[1]), t)) return false;
@@ -134,15 +142,17 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     // The inputs past the piece's parts are bound to its last one and never read.
     const meta = mlx.mlx_array_new_data(&[_]u32{@intCast(parts.len)}, &[_]c_int{1}, 1, .uint32);
     defer _ = mlx.mlx_array_free(meta);
-    var ins: [max_parts + 2]A = undefined;
-    for (ins[0..max_parts], 0..) |*x, i| x.* = parts[@min(i, parts.len - 1)];
-    ins[max_parts] = w;
-    ins[max_parts + 1] = meta;
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const wide = parts.len > max_parts;
+    const capacity: usize = if (wide) wide_parts else max_parts;
+    var ins: [wide_parts + 2]A = undefined;
+    for (ins[0..capacity], 0..) |*x, i| x.* = parts[@min(i, parts.len - 1)];
+    ins[capacity] = w;
+    ins[capacity + 1] = meta;
+    const iv = mlx.mlx_vector_array_new_data(&ins, capacity + 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(wide), iv, cfg, s));
     var y = mlx.mlx_array_new();
     mlx.check(mlx.mlx_vector_array_get(&y, ov, 0)) catch |e| {
         _ = mlx.mlx_array_free(y);

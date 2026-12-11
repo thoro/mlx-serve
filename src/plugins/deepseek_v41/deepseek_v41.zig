@@ -23920,3 +23920,81 @@ fn routedLaps(comptime tag: []const u8, comptime options: anytype) !void {
         }
     }
 }
+
+test "dsv41 late scatter: output grouping with a CPU consumer and GPU relay (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const L = 16384;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .half_wide = true, .out_piece = true, .dense_keep = true, .dense_t = dense_tiles.pair });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    wpiece.group_y = .on;
+    defer wpiece.group_y = null;
+    const dev = mlx.mlx_device_new_type(.cpu, 0);
+    defer _ = mlx.mlx_device_free(dev);
+    const cpu = mlx.mlx_stream_new_device(dev);
+    defer _ = mlx.mlx_stream_free(cpu);
+    var top = Scope.init(gpa, m.s);
+    defer top.deinit();
+    var heads: [L / SPAN]A = undefined;
+    for (&heads) |*a| a.* = try top.keep(try fx.normal(&.{ 4, SPAN, 4096 }, .bfloat16, 0, 1));
+    const wd = try ly.wo_a.dense(&top, m.act);
+    const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.WoaPieceDeclined;
+    const wob = try ly.wo_b.dense(&top, m.act);
+    try evalAll(&heads);
+    try evalAll(&.{ ww, wob });
+    const reps = 15;
+    const runs = [_]usize{ 2, 4, 8 };
+    try testing.expectEqual(@as(usize, 16), wpiece.wide_parts);
+    for ([_]bool{ false, true }) |relay| {
+        var samples: [runs.len][reps]f64 = undefined;
+        var want: A = none;
+        for (0..reps + 3) |rep| for (0..runs.len) |j| {
+            const a = (rep + j) % runs.len;
+            const run = runs[a];
+            const pc = seq_split.Pieces.init(L, SPAN, L / 2, run);
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            var host = Scope.init(gpa, cpu);
+            defer host.deinit();
+            var outs: [32]A = undefined;
+            var raw: [32]A = undefined;
+            const t0 = monoUs();
+            for (0..pc.count()) |i| {
+                const sent = try sc.keep(try seqSumInputJoined(m, gpa, ly, pc, i, &heads, wob, ww));
+                raw[i] = sent;
+                if (relay) {
+                    const local = try host.slice(sent, 0, 0, SPAN * run);
+                    const peer = try host.slice(sent, 0, SPAN * run, 2 * SPAN * run);
+                    outs[i] = try halfHop(&sc, try host.add(local, peer));
+                } else {
+                    try asyncEval(sent);
+                    outs[i] = sent;
+                }
+            }
+            const result = try sc.concat(outs[0..pc.count()], 0);
+            try evalAll(&.{result});
+            if (rep >= 3) samples[a][rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
+            if (rep == 0) {
+                var ordered: [64]A = undefined;
+                for (raw[0..pc.count()], 0..) |v, i| for (0..2) |r| {
+                    ordered[r * pc.count() + i] = try sc.slice(v, 0, r * SPAN * run, (r + 1) * SPAN * run);
+                };
+                const both = try sc.concat(ordered[0 .. pc.count() * 2], 0);
+                if (a == 0) {
+                    want = try top.keep(sc.out(both));
+                    try evalAll(&.{want});
+                } else {
+                    try expectBf16Words(want, both);
+                    try testing.expect(!try fixture.sameWords(want, try sc.concat(raw[0..pc.count()], 0)));
+                }
+            }
+        };
+        for (&samples, runs) |*s, run| {
+            std.mem.sort(f64, s, {}, std.sort.asc(f64));
+            std.debug.print("\n[late-scatter] relay={} run={d} min={d:.3} q1={d:.3} median={d:.3} q3={d:.3} max={d:.3}\n", .{ relay, run, s[0], s[3], s[reps/2], s[11], s[reps-1] });
+        }
+    }
+}
