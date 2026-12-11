@@ -682,7 +682,7 @@ const StageSoftmax = struct {
     pub const Params = struct {};
 
     pub fn geometry(_: Params, s: kit.Shape) ?kit.metal.Geometry {
-        if (s.rows == 0 or s.n == 0 or s.rows % s.n != 0 or !softmaxServes(s.k)) return null;
+        if (s.rows == 0 or s.n == 0 or !softmaxServes(s.k)) return null;
         var g = kit.metal.Geometry{ .grid = .{ 32, ci(s.rows), 1 }, .tg = .{ 32, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(s.k) }, .float32);
         g.out(&.{ci(s.rows)}, .float32);
@@ -733,17 +733,19 @@ const StageSoftmax = struct {
         }
     }
 
-    /// MLX's ops over the rows, as `heads` runs them without the launch.
+    /// MLX's ops over the rows, as `heads` runs them without the launch (each row against its head's sink).
     pub fn replaced(c: anytype) ![]const u8 {
         var sc = Scope.init(c.rig.a, c.rig.stream());
         defer sc.deinit();
         const R = c.shape.rows;
         const H = c.shape.n;
-        // Rows are whole blocks of heads at the shapes the contract runs: [R / H, H, W] against the sink [H, 1].
-        const l3 = try sc.reshape(c.args[0], &.{ ci(R / H), ci(H), ci(c.shape.k) });
-        const sink = try sc.reshape(c.args[1], &.{ ci(H), 1 });
-        const mx = try sc.op2(mlx.mlx_maximum, try sc.max(l3, -1, true), sink);
-        const p = try sc.op1(mlx.mlx_exp, try sc.sub(l3, mx));
+        const hs = try c.scratch().alloc(i32, R);
+        defer c.scratch().free(hs);
+        for (hs, 0..) |*h, r| h.* = @intCast(r % H);
+        const sink = try sc.reshape(try sc.take(c.args[1], try sc.ints(hs, &.{ci(R)}), 0), &.{ ci(R), 1 });
+        const l = c.args[0];
+        const mx = try sc.op2(mlx.mlx_maximum, try sc.max(l, -1, true), sink);
+        const p = try sc.op1(mlx.mlx_exp, try sc.sub(l, mx));
         const den = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(sink, mx)));
         return c.rig.bytesOf(&.{ p, den });
     }
