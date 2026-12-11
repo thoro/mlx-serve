@@ -21397,6 +21397,63 @@ test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSp
     }
 }
 
+test "dsv41 plain commit ubench: a lone state's plain steps' window rows, one commit a step against 8 in one batch with the same words (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    var rig = try CommitRig.init(gpa, .{});
+    defer rig.deinit();
+    const m = rig.fx.m;
+    const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+    const K = 8;
+    const p0 = 1024;
+    var mhs: [K]A = undefined;
+    for (&mhs) |*x| x.* = try rig.fx.normal(&.{ 1, ci(width) }, m.act, 0, 1);
+    defer for (mhs) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var sts: [2]State = undefined;
+    for (&sts) |*st| {
+        st.* = try initState(m, gpa);
+        try rig.fx.fillWindows(st, p0);
+    }
+    defer for (&sts) |*st| st.deinit();
+    var same: [K]*State = undefined;
+    for (&same) |*x| x.* = &sts[1];
+    var p0s: [K]usize = undefined;
+    for (&p0s, 0..) |*x, k| x.* = p0 + k;
+    const reps = 15;
+    var t: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        const t0 = monoUs();
+        if (arm == 0) {
+            // One commit a step, each handed over and finished as a step's is.
+            for (mhs, 0..) |x, k| {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                try commitMain(&sc, m, &sts[0], x, p0 + k);
+                var ev: [8]A = undefined;
+                for (sts[0].ds, 0..) |r, i| ev[i] = r.buf;
+                try evalAll(ev[0..sts[0].ds.len]);
+            }
+        } else {
+            var sc = Scope.init(gpa, m.s);
+            defer sc.deinit();
+            try testing.expect(try commitMainBatch(&sc, m, &same, &mhs, &p0s));
+            var ev: [8]A = undefined;
+            for (sts[1].ds, 0..) |r, i| ev[i] = r.buf;
+            try evalAll(ev[0..sts[1].ds.len]);
+        }
+        if (rep >= 3) t[arm][rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000 / K;
+    };
+    for (&t) |*ta| std.mem.sort(f64, ta, {}, std.sort.asc(f64));
+    // The batch's window rows are the step-by-step commits' rows, word for word.
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    for (sts[0].ds, sts[1].ds) |*a, *b| try testing.expect(try @import("decode/fixture.zig").sameWords(try a.read(&sc, p0, p0 + K), try b.read(&sc, p0, p0 + K)));
+    std.debug.print("[plain-commit-ubench] rows={d}: one commit a step {d:.3} ms a row, one batch {d:.3} ms a row; window rows word for word\n", .{ K, t[0][reps / 2], t[1][reps / 2] });
+}
+
 test "dsv41 commit exact ubench: 16 states' group commit a state at a time, exact in one batch, and on one-row words (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
