@@ -217,17 +217,18 @@ fn runGate(exact_on: bool) !Tally {
 }
 
 test "dsv41 exact: verify rows and the state they leave equal plain steps bit for bit (DSV41_EXACT_GATE)" {
-    if (env.get(.DSV41_EXACT_GATE) == null) return error.SkipZigTest;
+    if (env.get(.DSV41_EXACT_GATE) == null and env.get(.DSV41_EXACT_GATE_OFF) == null) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Exact is the non-NAX kernels' (`Dsv41Model.exact` stays off on NAX): on an M5, run it with
     // MLX_SERVE_DIAG=force-gpu-family-fallback=1, which takes this plugin's non-NAX kernels (MLX's own stay NAX's).
-    if (device.naxAvailable()) {
-        std.debug.print("[exact-gate] skipped: NAX GPU (set MLX_SERVE_DIAG=force-gpu-family-fallback=1)\n", .{});
-        return error.SkipZigTest;
-    }
+    // With exact off it only prints how far a verify is from the plain steps: on a NAX GPU too, by layer range.
     if (env.get(.DSV41_EXACT_GATE_OFF) != null) {
         _ = try runGate(false);
         return;
+    }
+    if (device.naxAvailable()) {
+        std.debug.print("[exact-gate] skipped: NAX GPU (set MLX_SERVE_DIAG=force-gpu-family-fallback=1)\n", .{});
+        return error.SkipZigTest;
     }
     const t = try runGate(true);
     try std.testing.expectEqual(@as(usize, 0), t.row_diffs);
