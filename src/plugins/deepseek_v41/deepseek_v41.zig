@@ -968,6 +968,8 @@ pub const Dec = struct {
     in_proj: ?dkern.in_proj.Kernels = null,
     idx_score: ?dkern.idx_score.Kernels = null,
     topk: ?dkern.topk.Kernels = null,
+    /// `dsv41-picks-agg`: the prompt's block picks (`blockPicks`) on the top-k with aggregated histograms.
+    topk_wide: ?dkern.topk.Kernels = null,
     wq_b: ?mlx.mlx_fast_metal_kernel = null,
     attn: ?mlx.mlx_fast_metal_kernel = null,
     wo_a: ?mlx.mlx_fast_metal_kernel = null,
@@ -986,6 +988,10 @@ pub const Dec = struct {
         var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
+        if (env.on(.DSV41_PICKS_AGG)) {
+            d.topk_wide = try dkern.topk.Kernels.buildAgg();
+            try dkern.topk.probe(gpa, &d.topk_wide.?, mlx.gpuStream());
+        }
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
             if (e != error.Declined) return e;
             _ = mlx.mlx_fast_metal_kernel_free(kd);
@@ -999,6 +1005,7 @@ pub const Dec = struct {
         if (d.in_proj) |k| k.deinit();
         if (d.idx_score) |*k| k.deinit();
         if (d.topk) |*k| k.deinit();
+        if (d.topk_wide) |*k| k.deinit();
         if (d.moe_up) |k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
@@ -5925,7 +5932,7 @@ fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
 /// whose scores are all -inf, and every key a row sees scores above -inf. Null: `topkRows`.
 fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize, r: usize, k: usize) !?A {
     if (!blockPicksOn(m, li, dim(scores, 0), k)) return null;
-    return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
+    return dkern.topk.selectWide(sc, m, if (m.dec.topk_wide) |*kw| kw else &m.dec.topk.?, scores, p0, r);
 }
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
@@ -17071,6 +17078,10 @@ test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
 
 test "dsv41 idx keys direct: the factored scorer reading its key tiles where they lie keeps its words and picks, and is timed against the staged one (DSV41_BENCH_IDX_DIRECT)" {
     try @import("prompt/idx_int8_bench.zig").directParity();
+}
+
+test "dsv41 picks agg: the wide picks with aggregated radix histograms are today's on every route, ties and short reach included" {
+    try @import("prompt/idx_int8_bench.zig").picksAggParity();
 }
 
 test "dsv41 idx unit bench: one tensor rank at 520 and 928 Ki tokens" {

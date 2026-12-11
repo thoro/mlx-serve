@@ -649,6 +649,9 @@ pub fn directParity() !void {
     var tk = try topk.Kernels.build();
     defer tk.deinit();
     try topk.probe(gpa, &tk, bed.sc.s);
+    var tka = try topk.Kernels.buildAgg();
+    defer tka.deinit();
+    try topk.probe(gpa, &tka, bed.sc.s);
     for ([_]usize{ 262144, 491520 }) |nb| for ([_]Input{ .coded, .rows, .mixed }) |kind| {
         _ = mlx.mlx_clear_cache();
         var sc = Scope.init(gpa, mlx.gpuStream());
@@ -701,10 +704,26 @@ pub fn directParity() !void {
             }
             const t = pad_bench.median(pm[0..reps]);
             std.debug.print("[direct-bench] keys={d} picks alone (selectWide): {d:.3} ms ({d:.2} ps a cell)\n", .{ nb, t, t * 1e9 / @as(f64, @floatFromInt(L * nb)) });
+            {
+                var am: [max_reps]f64 = undefined;
+                for (0..reps + 1) |rep| {
+                    var rsc = Scope.init(gpa, sc.s);
+                    defer rsc.deinit();
+                    const t0 = std.Io.Timestamp.now(io, .awake);
+                    try dz.evalAll(&.{(try topk.selectWideG(&rsc, .{}, &tka, want, p0, 2)) orelse return error.Declined});
+                    if (rep > 0) am[rep - 1] = pad_bench.msSince(io, t0);
+                }
+                const ta = pad_bench.median(am[0..reps]);
+                const pa = (try topk.selectWideG(&sc, .{}, &tka, want, p0, 2)) orelse return error.Declined;
+                const pt = (try topk.selectWideG(&sc, .{}, &tk, want, p0, 2)) orelse return error.Declined;
+                const pd = try elemsDiffer(&sc, pa, pt);
+                differ += pd;
+                std.debug.print("[direct-bench] keys={d} picks alone, aggregated histograms: {d:.3} ms ({d:.2} ps a cell), picks_differ={d}\n", .{ nb, ta, ta * 1e9 / @as(f64, @floatFromInt(L * nb)), pd });
+            }
             // Four launches chained as a pair's group runs them (each scorer bound to the scores before it, the picks
             // after each), with the picks and without: what the picks add when the next scorer can run beside them.
-            var cm: [2][max_reps]f64 = undefined;
-            for (0..reps + 1) |rep| for (0..2) |with_picks| {
+            var cm: [3][max_reps]f64 = undefined;
+            for (0..reps + 1) |rep| for (0..3) |with_picks| {
                 m.idx_direct_kernel = direct;
                 defer m.idx_direct_kernel = null;
                 var rsc = Scope.init(gpa, sc.s);
@@ -716,8 +735,8 @@ pub fn directParity() !void {
                 for (0..4) |_| {
                     const sc4 = try dz.indexScoresWide(&rsc, m, in.q, in.keys, kc, qc, last, in.w, ws, p0, 2);
                     last = sc4;
-                    if (with_picks == 1) {
-                        outs[n_out] = (try topk.selectWideG(&rsc, .{}, &tk, sc4, p0, 2)) orelse return error.Declined;
+                    if (with_picks > 0) {
+                        outs[n_out] = (try topk.selectWideG(&rsc, .{}, if (with_picks == 2) &tka else &tk, sc4, p0, 2)) orelse return error.Declined;
                         n_out += 1;
                     }
                 }
@@ -729,6 +748,8 @@ pub fn directParity() !void {
             const c0 = pad_bench.median(cm[0][0..reps]);
             const c1 = pad_bench.median(cm[1][0..reps]);
             std.debug.print("[direct-bench] keys={d} four chained direct launches: {d:.3} ms scores only, {d:.3} ms with picks (+{d:.3} ms, {d:.2} ps a cell)\n", .{ nb, c0, c1, c1 - c0, (c1 - c0) * 1e9 / @as(f64, @floatFromInt(4 * L * nb)) });
+            const c2 = pad_bench.median(cm[2][0..reps]);
+            std.debug.print("[direct-bench] keys={d} four chained direct launches with aggregated picks: {d:.3} ms (+{d:.3} ms, {d:.2} ps a cell)\n", .{ nb, c2, c2 - c0, (c2 - c0) * 1e9 / @as(f64, @floatFromInt(4 * L * nb)) });
         }
         const rows = try groupsTaken(&sc, qc.e);
         const tiles = try groupsTaken(&sc, kc.e);
@@ -738,4 +759,58 @@ pub fn directParity() !void {
         std.debug.print("[direct-bench] keys={d} input={s} rows_taken={d}/{d} tiles_taken={d}/{d} staged_ms={d:.3} direct_ms={d:.3} staged_ps_cell={d:.2} direct_ps_cell={d:.2} ratio={d:.4} words_differ={d} reps={d}\n", .{ nb, @tagName(kind), rows.taken, rows.of, tiles.taken, tiles.of, t, d, t * 1e9 / cells, d * 1e9 / cells, d / t, words, reps });
     };
     try std.testing.expectEqual(@as(usize, 0), differ);
+}
+
+// ── picks agg (`dsv41-picks-agg`) ───────────────────────────────────────────────────────────────
+
+/// The wide picks with aggregated radix histograms against today's, on every route `selectWide` takes (one launch a
+/// row, whole rows of blocks, chunks and their merge): normal scores, scores on a few values (ties at the cut), and rows
+/// whose early keys lie past the reach. Planted control: a row's best score lowered must move its picks.
+pub fn picksAggParity() !void {
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const topk = @import("../decode/topk.zig");
+    var today = try topk.Kernels.build();
+    defer today.deinit();
+    var agg = try topk.Kernels.buildAgg();
+    defer agg.deinit();
+    var sc0 = Scope.init(gpa, mlx.gpuStream());
+    defer sc0.deinit();
+    try topk.probe(gpa, &today, sc0.s);
+    try topk.probe(gpa, &agg, sc0.s);
+    const Case = struct { rows: usize, n: usize };
+    var checked: usize = 0;
+    for ([_]Case{ .{ .rows = 7, .n = 3000 }, .{ .rows = 9, .n = 20000 }, .{ .rows = 33, .n = 40000 }, .{ .rows = 128, .n = 131072 }, .{ .rows = 128, .n = 491520 } }) |cs| for (0..3) |kind| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 31 + kind));
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, &[_]c_int{ ci(cs.rows), ci(cs.n) }, 2, .float32, -80, 20, key, sc.s));
+        var x = try sc.keep(r);
+        // Kind 1: scores on a few values, so the cut falls inside long runs of ties. Kind 2: a reach short of n.
+        if (kind == 1) x = try sc.op1(mlx.mlx_floor, try sc.div(x, try sc.f(16)));
+        const p0: usize = if (kind == 2) cs.n / 2 else 2 * cs.n;
+        const a = (try topk.selectWideG(&sc, .{}, &today, x, p0, 2)) orelse return error.Declined;
+        const b = (try topk.selectWideG(&sc, .{}, &agg, x, p0, 2)) orelse return error.Declined;
+        try std.testing.expectEqual(@as(usize, 0), try elemsDiffer(&sc, a, b));
+        checked += 1;
+        if (kind == 0) {
+            // Row 0's largest score lowered to the row's least: its picks must move (the selection reads the keys).
+            const xh = try dz.hostF32(x);
+            defer gpa.free(xh);
+            var at: usize = 0;
+            var lo: f32 = xh[0];
+            for (xh[0..cs.n], 0..) |v, i| {
+                if (v > xh[at]) at = i;
+                lo = @min(lo, v);
+            }
+            xh[at] = lo - 1;
+            const moved = try sc.keep(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ ci(cs.rows), ci(cs.n) }, 2, .float32));
+            const c = (try topk.selectWideG(&sc, .{}, &agg, moved, p0, 2)) orelse return error.Declined;
+            try std.testing.expect(try elemsDiffer(&sc, a, c) > 0);
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 15), checked);
 }

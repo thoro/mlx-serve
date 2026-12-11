@@ -24,9 +24,30 @@ inline void dec_radix(const thread uint (&kk)[N], uint krem, threadgroup atomic_
     threadgroup atomic_uint* h = hist + (pass & 1) * 256;
     threadgroup atomic_uint* next = hist + ((pass + 1) & 1) * 256;
     for (uint b = tid; b < 256; b += TG) metal::atomic_store_explicit(next + b, 0u, metal::memory_order_relaxed);
+#ifdef DEC_RADIX_AGG
+    // A simdgroup adds each bin its lanes hit once, with the count of those lanes: the same counts with far fewer
+    // atomics where a row's keys share a few top digits.
+    #pragma clang loop unroll(full)
+    for (int e = 0; e < N; ++e) {
+      bool todo = (kk[e] & hmask) == prefix;
+      const uint bin = (kk[e] >> shift) & 255u;
+      // A simdgroup is 32 lanes: the ballot's low word holds every lane.
+      while (true) {
+        const uint want = uint(metal::simd_vote::vote_t(metal::simd_ballot(todo)));
+        if (want == 0u) break;
+        const ushort lead = ushort(metal::ctz(want));
+        const uint lb = metal::simd_shuffle(bin, lead);
+        const bool mine = todo && bin == lb;
+        const uint same = uint(metal::simd_vote::vote_t(metal::simd_ballot(mine)));
+        if (lane == uint(lead)) metal::atomic_fetch_add_explicit(h + lb, metal::popcount(same), metal::memory_order_relaxed);
+        todo = todo && !mine;
+      }
+    }
+#else
     #pragma clang loop unroll(full)
     for (int e = 0; e < N; ++e)
       if ((kk[e] & hmask) == prefix) metal::atomic_fetch_add_explicit(h + ((kk[e] >> shift) & 255u), 1u, metal::memory_order_relaxed);
+#endif
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     if (tid < 32) {
       // Bins from 255 down, 8 a lane: the digit where the count from the top reaches krem.

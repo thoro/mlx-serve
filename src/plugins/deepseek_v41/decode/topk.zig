@@ -73,14 +73,23 @@ pub const Kernels = struct {
     absent: A,
 
     pub fn build() !Kernels {
+        return buildAs("", "");
+    }
+
+    /// `dsv41-picks-agg`: the radix select's histograms filled one atomic a bin a simdgroup (`DEC_RADIX_AGG`).
+    pub fn buildAgg() !Kernels {
+        return buildAs("_agg", "#define DEC_RADIX_AGG 1\n");
+    }
+
+    fn buildAs(comptime tag: []const u8, comptime defs: []const u8) !Kernels {
         const b = dsv41.buildKernel;
-        const single = try b("dsv41_dec_topk", &pick_ins, &pick_outs, PICK_SOURCE, HEADER);
+        const single = try b("dsv41_dec_topk" ++ tag, &pick_ins, &pick_outs, PICK_SOURCE, defs ++ HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(single);
-        const whole = try b("dsv41_dec_topk_blocks", &scores_ins, &blocks_outs, BLOCKS_SOURCE, HEADER);
+        const whole = try b("dsv41_dec_topk_blocks" ++ tag, &scores_ins, &blocks_outs, BLOCKS_SOURCE, defs ++ HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(whole);
-        const chunk = try b("dsv41_dec_topk_chunk", &scores_ins, &chunk_outs, CHUNK_SOURCE, HEADER);
+        const chunk = try b("dsv41_dec_topk_chunk" ++ tag, &scores_ins, &chunk_outs, CHUNK_SOURCE, defs ++ HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(chunk);
-        const merge = try b("dsv41_dec_topk_merge", &merge_ins, &blocks_outs, MERGE_SOURCE, HEADER);
+        const merge = try b("dsv41_dec_topk_merge" ++ tag, &merge_ins, &blocks_outs, MERGE_SOURCE, defs ++ HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(merge);
         return .{ .pick = single, .blocks = whole, .chunk = chunk, .merge = merge, .absent = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32) };
     }
