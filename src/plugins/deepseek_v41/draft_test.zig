@@ -1278,3 +1278,43 @@ test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, 
     };
     for (&td, 0..) |*ta, arm| std.debug.print("[markov-shard-ubench] pair-rank0 lone draft markov={s}: {d:.3} ms\n", .{ if (arm == 1) "fused" else "chain", median(ta) / 1e3 });
 }
+
+test "dsv41 lone stack ubench: a pair rank's lone draft with the MoE act rows and the fused Markov chain, alone and together (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    hooks.tp_draft = &Alone.send;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try dsv41.buildActRows(m);
+    const kern = m.act_rows;
+    defer {
+        m.act_rows = kern;
+        m.markov_shard = false;
+    }
+    var st = try dsv41.initState(m, gpa);
+    defer st.deinit();
+    try fx.fillWindows(&st, 1024);
+    const reps = 30;
+    const names = [_][]const u8{ "none", "act-rows", "markov-shard", "both" };
+    var t: [names.len][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..names.len) |arm| {
+        m.act_rows = if (arm & 1 != 0) kern else null;
+        m.markov_shard = arm & 2 != 0;
+        var out: [1]dsv41.DsparkDraft = undefined;
+        const t0 = nowUs();
+        try dsv41.dsparkDraftBatched(m, gpa, &.{&st}, &.{0}, &.{42}, false, &out);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+        freeDrafts(gpa, &out);
+    };
+    for (&t, names) |*ta, name| std.debug.print("[lone-stack-ubench] pair-rank0 lone draft {s}: {d:.3} ms\n", .{ name, median(ta) / 1e3 });
+}
