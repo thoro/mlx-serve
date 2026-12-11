@@ -14,6 +14,7 @@ pub const Verdict = common.Verdict;
 pub const Array = common.Array;
 pub const Stream = common.Stream;
 pub const Claim = common.Claim;
+pub const FilePresence = common.FilePresence;
 pub const PackDir = common.PackDir;
 
 /// Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a
@@ -170,7 +171,16 @@ pub const Caps = packed struct(u64) {
     /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a
     /// vector armed, by name, before reading a weight: never served bare.
     glp: bool = false,
-    _: u26 = 0,
+    /// The load's parse resolved the pack's pooling metadata: `EmbedFacts.pooling` is that decision (`.unset`: the
+    /// pack declares none), which the host's config holds instead of reading the metadata again. A reserved bit, so a
+    /// plugin built before it leaves it clear.
+    pooling_resolved: bool = false,
+    /// The parse requests row padding for a headless, untied embedding pack's dense bf16 projections on GB10.
+    /// Admission bills it from this bit. If the host clears it before load, the plugin must use tight rows.
+    embed_pads: bool = false,
+    /// The pooling sidecar lookup or read failed. The host retries the read before using the folder name.
+    pooling_unread: bool = false,
+    _: u23 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -402,6 +412,7 @@ pub const Parsed = extern struct {
         if (p.size < @offsetOf(Parsed, "mtp_coarse_bits") + @sizeOf(u8)) return 0;
         return p.mtp_coarse_bits;
     }
+
 };
 
 /// A plugin's answer to "how is this pack's rope extended": the JSON object a client deep-merges as the model's
@@ -1392,6 +1403,9 @@ pub const EmbedHooks = extern struct {
     /// from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through
     /// `forwardPooledOf`.
     forward_pooled: ?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict = null,
+    /// The bytes the load added to the model's weights as row padding, which the host commits in place of what it
+    /// billed for it. Read it through `paddedBytesOf`; absent reads as none.
+    padded_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 
     /// The smallest table the loader admits: one built before `forward_pooled`, which reads as absent.
     pub const min_size: u32 = @offsetOf(EmbedHooks, "forward_pooled");
@@ -1400,6 +1414,12 @@ pub const EmbedHooks = extern struct {
     pub fn forwardPooledOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "forward_pooled") {
         if (h.size < @offsetOf(EmbedHooks, "forward_pooled") + @sizeOf(@FieldType(EmbedHooks, "forward_pooled"))) return null;
         return h.forward_pooled;
+    }
+
+    /// `padded_bytes`, null on a table whose `size` ends before it.
+    pub fn paddedBytesOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "padded_bytes") {
+        if (h.size < @offsetOf(EmbedHooks, "padded_bytes") + @sizeOf(@FieldType(EmbedHooks, "padded_bytes"))) return null;
+        return h.padded_bytes;
     }
 };
 
@@ -1413,6 +1433,15 @@ test "abi plugin: EmbedHooks.forward_pooled reads null past an older plugin's ta
     try std.testing.expect(h.forwardPooledOf() != null);
     h.size = @offsetOf(EmbedHooks, "forward_pooled");
     try std.testing.expect(h.forwardPooledOf() == null);
+    const P = struct {
+        fn bytes(_: *anyopaque) callconv(.c) u64 {
+            return 64;
+        }
+    };
+    var p: EmbedHooks = .{ .padded_bytes = &P.bytes };
+    try std.testing.expect(p.paddedBytesOf() != null);
+    p.size = @offsetOf(EmbedHooks, "padded_bytes");
+    try std.testing.expect(p.paddedBytesOf() == null);
     // `Forward` is an array element (`step_group`, `verify_group`): its stride stays the one this version froze.
     try std.testing.expectEqual(std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward)), @sizeOf(Forward));
 }
@@ -1559,13 +1588,10 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
 }
@@ -1591,6 +1617,17 @@ test "abi plugin: a Parsed of an older size ends before engine_config, which it 
     try testing.expect(!p.wantsEngineConfig());
     p = .{};
     try testing.expect(!p.wantsEngineConfig());
+}
+
+test "abi plugin: an older plugin's caps word ends at glp with embedding bits unset and Parsed keeps its size" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "pooling_resolved"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "pooling_resolved") + 1, @bitOffsetOf(Caps, "embed_pads"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "embed_pads") + 1, @bitOffsetOf(Caps, "pooling_unread"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "pooling_unread") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "pooling_resolved")) - 1);
+    try testing.expect(older.glp and !older.pooling_resolved and !older.embed_pads and !older.pooling_unread);
+    // A plugin built with this kit writes the 776-byte Parsed an older host provides.
+    try testing.expectEqual(@as(usize, 776), @sizeOf(Parsed));
 }
 
 test "abi plugin: a Parsed of an older size ends before scaling, which it reads empty" {

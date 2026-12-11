@@ -13,6 +13,7 @@ const hadamard = @import("../../sdk/quant/hadamard/format.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const daq = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
 const log = @import("../../sdk/util/log.zig");
+const weights_meta = @import("weights_meta.zig");
 
 const Array = mlx.mlx_array;
 pub const Linear = bases.blocks.linear.Linear;
@@ -159,11 +160,11 @@ pub const Reader = struct {
         return embed;
     }
 
+    /// Whether the pack carries an LM head (`weights_meta.headKeys`, the names the parse checks too).
     pub fn hasHead(r: *Reader) bool {
         var nb: [160]u8 = undefined;
-        const nested = if (std.mem.eql(u8, r.prefix, "language_model.model")) "language_model" else r.prefix;
-        const key = std.fmt.bufPrint(&nb, "{s}.lm_head.weight", .{nested}) catch return false;
-        return r.src.tensor(key).ctx != null or r.src.tensor("lm_head.weight").ctx != null;
+        for (weights_meta.headKeys(&nb, r.prefix)) |key| if (r.src.tensor(key).ctx != null) return true;
+        return false;
     }
 };
 
@@ -188,12 +189,11 @@ pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
 /// `weight_prefix`: the config's `preferred` when the checkpoint has its embedding there, else the first layout
 /// mlx-lm writes that it does have (the engine's `resolveWeightPrefix`).
 pub fn probePrefix(src: *const quant_abi.Source, preferred: []const u8) ?[]const u8 {
-    for ([_][]const u8{ preferred, "language_model.model", "model.language_model", "model" }) |p| {
-        var nb: [96]u8 = undefined;
-        const key = std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{p}) catch continue;
-        if (src.tensor(key).ctx != null) return p;
-    }
-    return null;
+    return weights_meta.prefixOf(preferred, src, struct {
+        fn has(s: *const quant_abi.Source, key: []const u8) bool {
+            return s.tensor(key).ctx != null;
+        }
+    }.has);
 }
 
 /// The decode-only requantized copy of an attention projection (`--decode-attn-quant`), owned by `o`; empty where

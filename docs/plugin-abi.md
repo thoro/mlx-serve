@@ -21,6 +21,7 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `Array` | `common.Array` |  |
 | `Stream` | `common.Stream` |  |
 | `Claim` | `common.Claim` |  |
+| `FilePresence` | `common.FilePresence` |  |
 | `PackDir` | `common.PackDir` |  |
 | `version` | `u32 = 2` | Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a plugin never writes past the host's shorter struct; this host takes every older table, whose structs it reads by size. |
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
@@ -170,7 +171,10 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare. |
-| `_` | `u26` | `0` |  |
+| `pooling_resolved` | `bool` | `false` | The load's parse resolved the pack's pooling metadata: `EmbedFacts.pooling` is that decision (`.unset`: the pack declares none), which the host's config holds instead of reading the metadata again. A reserved bit, so a plugin built before it leaves it clear. |
+| `embed_pads` | `bool` | `false` | The parse requests row padding for a headless, untied embedding pack's dense bf16 projections on GB10. Admission bills it from this bit. If the host clears it before load, the plugin must use tight rows. |
+| `pooling_unread` | `bool` | `false` | The pooling sidecar lookup or read failed. The host retries the read before using the folder name. |
+| `_` | `u23` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -1057,6 +1061,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
 | `forward_pooled` | `?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict` | `null` | `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows` holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through `forwardPooledOf`. |
+| `padded_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | The bytes the load added to the model's weights as row padding, which the host commits in place of what it billed for it. Read it through `paddedBytesOf`; absent reads as none. |
 
 ### `DistOps` (extern struct)
 
@@ -2174,6 +2179,14 @@ How a plugin claims a pack, in rank order: a marker file or field beats a `model
 
 The one claimant of a pack: the highest rank wins, two claims at that rank are ambiguous, null = nobody claims it.
 
+### `FilePresence` (enum(u8))
+
+| Member | Value | |
+|---|---|---|
+| `present` | |  |
+| `absent` | |  |
+| `unknown` | |  |
+
 ### `PackDir` (extern struct)
 
 A pack directory as discovery sees it: existence and bounded reads, paths relative to the pack root, no MLX.
@@ -2187,6 +2200,7 @@ A pack directory as discovery sees it: existence and bounded reads, paths relati
 | `safetensors_header` | `*const fn (ctx: ?*anyopaque, rel: Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) Verdict` |  | Reads the JSON header of the safetensors file `rel` into `buf` (the same bounds as `read`). |
 | `list` | `*const fn (ctx: ?*anyopaque, rel: Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) Verdict` |  | The entries of folder `rel` ("" = the root) as NUL-separated names, a folder's name ending in '/'; symlinks followed. The same bounds as `read`. |
 | `file_bytes` | `*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) u64` |  | `rel`'s size in bytes through symlinks; 0 when it is missing or not a file. |
+| `lookup` | `?*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) FilePresence` | `null` | Like `exists`, with `unknown` for a failed lookup. Use `presence` when absence decides a fallback. |
 
 ### `Entries` (struct)
 

@@ -73,6 +73,8 @@ pub fn pick(claims: []const Claim) error{Ambiguous}!?usize {
     return best;
 }
 
+pub const FilePresence = enum(u8) { present, absent, unknown };
+
 /// A pack directory as discovery sees it: existence and bounded reads, paths relative to the pack root, no MLX.
 pub const PackDir = extern struct {
     size: u32 = @sizeOf(PackDir),
@@ -88,9 +90,18 @@ pub const PackDir = extern struct {
     list: *const fn (ctx: ?*anyopaque, rel: Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) Verdict,
     /// `rel`'s size in bytes through symlinks; 0 when it is missing or not a file.
     file_bytes: *const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) u64,
+    /// Like `exists`, with `unknown` for a failed lookup. Use `presence` when absence decides a fallback.
+    lookup: ?*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) FilePresence = null,
 
     pub fn has(self: *const PackDir, rel: []const u8) bool {
         return self.exists(self.ctx, Str.of(rel));
+    }
+    /// A negative answer from the older boolean hook cannot establish absence.
+    pub fn presence(self: *const PackDir, rel: []const u8) FilePresence {
+        if (self.size >= @offsetOf(PackDir, "lookup") + @sizeOf(@FieldType(PackDir, "lookup"))) {
+            if (self.lookup) |f| return f(self.ctx, Str.of(rel));
+        }
+        return if (self.has(rel)) .present else .unknown;
     }
     /// `rel`'s bytes, read into `buf`; null with `why` set when the read is refused.
     pub fn readFile(self: *const PackDir, rel: []const u8, buf: []u8, why: *Verdict) ?[]u8 {
