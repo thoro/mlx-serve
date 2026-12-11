@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ops = @import("../../mlx/ops.zig");
+const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
 
 pub const Array = ops.Array;
@@ -26,12 +27,10 @@ pub const Shared = struct {
     post_eps_arr: Array,
 
     pub fn init(eps: f32, post_eps: f32) Shared {
-        const mlx = @import("../../mlx/ffi.zig");
         return .{ .eps = eps, .eps_arr = mlx.mlx_array_new_float(eps), .post_eps = post_eps, .post_eps_arr = mlx.mlx_array_new_float(post_eps) };
     }
 
     pub fn deinit(self: *Shared) void {
-        const mlx = @import("../../mlx/ffi.zig");
         _ = mlx.mlx_array_free(self.eps_arr);
         _ = mlx.mlx_array_free(self.post_eps_arr);
     }
@@ -92,6 +91,9 @@ pub const Ctx = struct {
     offload: ?*const abi.Offload = null,
     /// A verify whose rows form a draft tree (`Forward.tree`); null = a chain.
     tree: ?Tree = null,
+    /// Set by the decoder for its last layer only (`EmbedHooks.forward_pooled`): the flat rows `[slots]` past which nothing
+    /// is read. A mixer may keep just these rows of its output (`[slots, 1, width]`); null = all.
+    keep_rows: Array = .{},
 
     pub fn stream(c: *const Ctx) ops.Stream {
         return c.g.s;
@@ -148,6 +150,14 @@ pub const Ctx = struct {
         return c.remember(key, try c.g.astype(x, dt));
     }
 };
+
+/// Rows `rows` (flat indices `[n]` into `[slots * rows]`) of `x` `[slots, rows, width]`, as `[n, 1, width]`.
+pub fn keepRows(g: *Graph, x: Array, rows: Array) !Array {
+    const sh = ops.shape(x);
+    const flat = try g.reshape(x, &.{ sh[0] * sh[1], sh[2] });
+    const taken = try g.call(mlx.mlx_take_axis, .{ flat, rows, @as(c_int, 0) });
+    return g.reshape(taken, &.{ ops.shape(rows)[0], 1, sh[2] });
+}
 
 /// A seam's middle: the new residual and the next block's normed input.
 pub const Mid = struct { h: Array, normed: Array };
@@ -300,8 +310,19 @@ test "bases block: batched rows hold only when every block serves them; Either c
     try testing.expect(Either(Good, Good).supports_batched_rows);
 }
 
+test "bases block: keepRows takes the named flat rows of [slots, rows, width] as [n, 1, width]" {
+    var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer g.deinit();
+    const x = try g.fromSlice(f32, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, &.{ 2, 3, 2 });
+    const rows = try g.fromSlice(i32, &.{ 2, 3 }, &.{2});
+    const y = try keepRows(&g, x, rows);
+    try ops.eval(y);
+    try testing.expectEqualSlices(c_int, &.{ 2, 1, 2 }, ops.shape(y));
+    const d = mlx.mlx_array_data_float32(y) orelse return error.TestUnexpectedNullData;
+    try testing.expectEqualSlices(f32, &.{ 4, 5, 6, 7 }, d[0..4]);
+}
+
 test "bases block: a forward's memo builds once and keeps it past the layer's graph; without one every call builds" {
-    const mlx = @import("../../mlx/ffi.zig");
     var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer g.deinit();
     var shared = Shared.init(1e-6, 1e-6);

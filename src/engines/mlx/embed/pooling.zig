@@ -5,6 +5,9 @@ const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("../plugin/driver.zig");
+const env = @import("../../../env.zig");
+const log = @import("../../../sdk/util/log.zig");
+const embed_device = @import("../../../sdk/blocks/embed_device.zig");
 const testing = std.testing;
 
 
@@ -22,9 +25,10 @@ pub fn computeEmbedding(
     return rows[0];
 }
 
-/// GPU batch-size cap for encoder embedding forwards: bounds padded-batch
-/// memory while keeping the GPU saturated.
-pub const EMBED_MAX_BATCH: usize = 64;
+/// GPU batch-size cap for encoder embedding forwards on the measured GPU (`planFor`; elsewhere 64): bounds
+/// padded-batch memory while keeping the GPU saturated. The token budget binds first for all but short texts (128
+/// texts of ~230 tokens ride one forward).
+pub const EMBED_MAX_BATCH: usize = 512;
 
 /// Padded-token budget per embedding sub-batch (issue #117): the item cap
 /// alone lets ONE long input inflate the whole padded allocation (64 rows
@@ -32,7 +36,95 @@ pub const EMBED_MAX_BATCH: usize = 64;
 /// rows × padded length at the historical worst case (64 rows × 512 — every
 /// legacy BERT batch is unchanged); long-context inputs simply ride smaller
 /// sub-batches. A single over-budget input still runs, alone.
-pub const EMBED_TOKEN_BUDGET: usize = EMBED_MAX_BATCH * 512;
+pub const EMBED_TOKEN_BUDGET: usize = 64 * 512;
+
+var trim_logged = false;
+
+/// How a device batches embedding texts. On the measured GPU (`embed_device`): sorted longest first, up to
+/// `EMBED_MAX_BATCH` per forward within `embedTokenBudget()`. Elsewhere main's: input order, 64 per forward, 32,768
+/// padded rows (on Metal the sorted plan measured slower).
+pub const Plan = struct { sort: bool, max_items: usize, budget: usize };
+
+pub fn planFor(measured: bool) Plan {
+    if (measured) return .{ .sort = true, .max_items = EMBED_MAX_BATCH, .budget = embedTokenBudget() };
+    return .{ .sort = false, .max_items = 64, .budget = EMBED_TOKEN_BUDGET };
+}
+
+/// The padded-row budget per forward on the measured GPU: `MLX_SERVE_EMBED_TOKENS`, else `EMBED_TOKEN_BUDGET`.
+pub fn embedTokenBudget() usize {
+    const v = env.int(.MLX_SERVE_EMBED_TOKENS, usize, EMBED_TOKEN_BUDGET);
+    return if (v == 0) EMBED_TOKEN_BUDGET else v;
+}
+
+/// On the measured GPU (`embed_device`, where shared forwards and their retries run) an attempt's MLX errors are its
+/// own: the stream is settled first, so an earlier forward's late error lands before the attempt, then an error
+/// latched before it is held aside while it runs and put back exactly as it was at `end`, and an error it latched
+/// itself is dropped once it is answered. Elsewhere the scope leaves MLX's latch as main does.
+pub const LatchScope = struct {
+    on: bool,
+    foreign: mlx.StashedError = .{},
+
+    /// What an attempt waits for before its scope opens: its stream (synchronized), or a test's wait.
+    pub const Settle = union(enum) { none, stream: mlx.mlx_stream, wait: *const fn () void };
+
+    pub fn begin(on: bool, settle: Settle) LatchScope {
+        var scope: LatchScope = .{ .on = on };
+        if (!on) return scope;
+        switch (settle) {
+            .none => {},
+            .stream => |st| _ = mlx.mlx_synchronize(st),
+            .wait => |f| f(),
+        }
+        mlx.stashError(&scope.foreign);
+        return scope;
+    }
+
+    /// Whether the attempt has latched an error so far (never off the measured GPU, where main delivers regardless).
+    pub fn latched(self: *const LatchScope) bool {
+        return self.on and mlx.errorPending();
+    }
+
+    /// `end` for a warm-up, whether it ended clean. On the measured GPU its own error is dropped; elsewhere nothing is
+    /// (main's latch), and any error pending then, its own or not, means not clean.
+    pub fn endClean(self: *const LatchScope, drain: ?mlx.mlx_stream) bool {
+        if (self.on) return !self.end(drain);
+        return !mlx.errorPending();
+    }
+
+    /// Whether the attempt latched an error, which is dropped once `drain` (the attempt's stream; null: the default GPU
+    /// stream) has finished, so the rest of a failed eval's command buffers report before the drop. Then the error
+    /// held aside is put back.
+    pub fn end(self: *const LatchScope, drain: ?mlx.mlx_stream) bool {
+        if (!self.on) return false;
+        const own = mlx.errorPending();
+        if (own) {
+            if (drain) |d| _ = mlx.mlx_synchronize(d) else mlx.drainGpu();
+            mlx.dropLatchedErrorUnless(false);
+        }
+        mlx.restoreError(&self.foreign);
+        return own;
+    }
+};
+
+/// A single text takes the masked batch path only where its last layer is trimmed; elsewhere main's maskless forward.
+fn singleBatch(n: usize, max_items: usize, trims: bool) bool {
+    return n == 1 and max_items > 1 and trims;
+}
+
+/// Indices of `seqs` longest first (ties in input order): sub-batches cut from this order pad each text only to
+/// texts of nearly its own length.
+pub fn lengthOrder(allocator: std.mem.Allocator, seqs: []const []const u32) ![]usize {
+    const order = try allocator.alloc(usize, seqs.len);
+    for (order, 0..) |*o, i| o.* = i;
+    const Cmp = struct {
+        fn longer(ctx: []const []const u32, a: usize, b: usize) bool {
+            if (ctx[a].len != ctx[b].len) return ctx[a].len > ctx[b].len;
+            return a < b;
+        }
+    };
+    std.mem.sort(usize, order, seqs, Cmp.longer);
+    return order;
+}
 
 /// End index (exclusive) of the embedding sub-batch starting at `start`:
 /// grows while under BOTH the item cap and the padded-footprint budget
@@ -49,6 +141,57 @@ pub fn embedSubBatchEnd(seqs: []const []const u32, start: usize, max_items: usiz
         end += 1;
     }
     return end;
+}
+
+/// The padded rows `lengths` cost as the forwards cut them (longest first, `embedSubBatchEnd`'s rule): each
+/// sub-batch pays its longest text per text, at most `max_items` texts. Sorts `lengths` longest first.
+pub fn paddedRows(lengths: []u32, budget: usize, max_items: usize) usize {
+    std.mem.sort(u32, lengths, {}, std.sort.desc(u32));
+    var rows: usize = 0;
+    var i: usize = 0;
+    while (i < lengths.len) {
+        const max_len: usize = @max(lengths[i], 1);
+        var n: usize = 1;
+        while (i + n < lengths.len and n < max_items and (n + 1) * max_len <= budget) n += 1;
+        rows += n * max_len;
+        i += n;
+    }
+    return rows;
+}
+
+/// An embedding pack's load-time warm-up (its decode-shape warm-up has no head to run): one 16-text batch, or with
+/// `full` (`--warmup-full`) batches of 16 to 128 texts, so the custom kernels compile and those row counts' GEMM
+/// shapes are tuned before the first request. Id 0 (a row every table has), positions within the declared limit.
+/// Returns rows.
+pub fn embedWarmup(xfm: *Transformer, full: bool) !usize {
+    const a = std.heap.c_allocator;
+    const len = warmupLen(xfm.config.max_position_embeddings);
+    const ids = try a.alloc(u32, len);
+    defer a.free(ids);
+    @memset(ids, 0);
+    var total: usize = 0;
+    const counts = [_]usize{ 16, 32, 48, 64, 128 };
+    for (if (full) counts[0..] else counts[0..1]) |n| {
+        const seqs = try a.alloc([]const u32, n);
+        defer a.free(seqs);
+        for (seqs) |*q| q.* = ids;
+        const rows = try computeEmbeddingsBatchWith(a, xfm, seqs, null);
+        for (rows) |r| a.free(r);
+        a.free(rows);
+        total += n * len;
+    }
+    return total;
+}
+
+/// The warm-up's text length: 232 tokens, or the model's position limit when smaller. An undeclared limit (0) proves
+/// only position 0, whatever the loaded position table holds.
+pub fn warmupLen(max_positions: u32) usize {
+    return if (max_positions == 0) 1 else @min(232, @as(usize, max_positions));
+}
+
+/// Each right-padded sequence's last real row, flat into `[lengths.len * max_len]`.
+pub fn lastTokenRows(lengths: []const usize, max_len: usize, out: []i32) void {
+    for (lengths, out, 0..) |len, *o, b| o.* = @intCast(b * max_len + @max(len, 1) - 1);
 }
 
 /// One padded batch of token sequences ready for an encoder forward.
@@ -210,6 +353,9 @@ pub fn l2NormalizeRows(allocator: std.mem.Allocator, pooled: mlx.mlx_array, s: m
 
     try mlx.check(mlx.mlx_array_eval(normalized));
     const data_ptr = mlx.mlx_array_data_float32(normalized) orelse return error.MlxError;
+    // A non-finite row never reaches a client (JSON has no NaN): the request fails by name, and a shared forward's
+    // retry runs each request alone.
+    for (data_ptr[0 .. batch * dim]) |v| if (!std.math.isFinite(v)) return error.NonFiniteEmbedding;
 
     const rows = try allocator.alloc([]f32, batch);
     var done: usize = 0;
@@ -226,7 +372,7 @@ pub fn l2NormalizeRows(allocator: std.mem.Allocator, pooled: mlx.mlx_array, s: m
 }
 
 /// Compute embeddings for many token sequences in GPU batches: each chunk of
-/// up to `EMBED_MAX_BATCH` sequences is padded to its own max length,
+/// up to `planFor`'s texts per forward is padded to its own max length,
 /// forwarded ONCE through the encoder with a key-padding mask,
 /// masked-mean-pooled, and L2-normalized. Input order preserved. Caller
 /// frees every returned row and the outer slice.
@@ -249,9 +395,10 @@ pub fn computeEmbeddingsBatchWith(
     // The rows are consumed in sequence order by one scatter: they belong to a single prompt.
     if (vision != null and seqs.len != 1) return error.MultimodalNeedsOneSequence;
     const results = try allocator.alloc([]f32, seqs.len);
-    var filled: usize = 0;
+    // Rows land in input order, not fill order: empty until filled, so the errdefer frees exactly what was filled.
+    @memset(results, &.{});
     errdefer {
-        for (results[0..filled]) |r| allocator.free(r);
+        for (results) |r| allocator.free(r);
         allocator.free(results);
     }
     defer {
@@ -259,13 +406,26 @@ pub fn computeEmbeddingsBatchWith(
         xfm.resetCache() catch {};
         _ = mlx.mlx_clear_cache();
     }
-    const max_items: usize = if (plugin_driver.batchesEmbeddings(&xfm.config)) EMBED_MAX_BATCH else 1;
+    const fast = embed_device.measured(xfm.s);
+    const plan = planFor(fast);
+    const max_items: usize = if (plugin_driver.batchesEmbeddings(&xfm.config)) plan.max_items else 1;
+    // Longest first, so each sub-batch pads to texts of about its own length; results go back to input order. Main's
+    // plan reads `seqs` as they are.
+    const order: ?[]usize = if (plan.sort) try lengthOrder(allocator, seqs) else null;
+    defer if (order) |o| allocator.free(o);
+    const sorted: []const []const u32 = if (order) |o| blk: {
+        const buf = try allocator.alloc([]const u32, seqs.len);
+        for (o, 0..) |idx, i| buf[i] = seqs[idx];
+        break :blk buf;
+    } else seqs;
+    defer if (order != null) allocator.free(sorted);
+    const budget = plan.budget;
     var start: usize = 0;
-    while (start < seqs.len) {
+    while (start < sorted.len) {
         // A decoder-arch embedder (Qwen3-Embedding) forwards through the KV
         // cache: without a reset, a sub-batch attends to earlier sub-batches' rows.
         try xfm.resetCache();
-        const sub = seqs[start..embedSubBatchEnd(seqs, start, max_items, EMBED_TOKEN_BUDGET)];
+        const sub = sorted[start..embedSubBatchEnd(sorted, start, max_items, budget)];
         var pb = try buildPaddedBatch(allocator, sub);
         defer pb.deinit(allocator);
 
@@ -273,14 +433,33 @@ pub fn computeEmbeddingsBatchWith(
         const input = mlx.mlx_array_new_data(pb.ids.ptr, &shape, 2, .int32);
         defer _ = mlx.mlx_array_free(input);
 
-        // A single sequence has no padding, so it needs no mask.
+        // A single sequence has no padding, so it needs no mask; on the measured GPU it takes the batch path anyway
+        // (all-zero mask).
         var mask: ?mlx.mlx_array = null;
         defer if (mask) |m| {
             _ = mlx.mlx_array_free(m);
         };
-        if (sub.len > 1) mask = try buildKeyPadMask(allocator, pb.lengths, pb.max_len, xfm.s);
+        // Last-token pooling reads one row per text: on the measured GPU the forward may run its last layer from the
+        // output projection on those only (q, k, v and attention see every row). Elsewhere every row runs, as main's
+        // do: the trim moves the GEMMs' rounding.
+        const trims = vision == null and fast and xfm.config.effectivePooling() == .last_token and plugin_driver.servesPooled(xfm);
+        const single_batch = singleBatch(sub.len, max_items, trims);
+        if (sub.len > 1 or single_batch) mask = try buildKeyPadMask(allocator, pb.lengths, pb.max_len, xfm.s);
 
-        const hidden = try xfm.forwardEmbeddingMasked(input, mask, vision);
+        var pool_rows: ?mlx.mlx_array = null;
+        defer if (pool_rows) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        if ((sub.len > 1 or single_batch) and trims) {
+            var idx: [EMBED_MAX_BATCH]i32 = undefined;
+            lastTokenRows(pb.lengths, pb.max_len, idx[0..sub.len]);
+            pool_rows = mlx.mlx_array_new_data(&idx, &[_]c_int{@intCast(sub.len)}, 1, .int32);
+            if (!trim_logged) {
+                trim_logged = true;
+                log.info("[embed] last-layer trim engaged: {d} texts x {d} rows\n", .{ sub.len, pb.max_len });
+            }
+        }
+        const hidden = try xfm.forwardEmbeddingPooled(input, mask, vision, pool_rows);
         defer _ = mlx.mlx_array_free(hidden);
 
         // Sentence-transformers pipeline order: pool (per the checkpoint's
@@ -299,8 +478,7 @@ pub fn computeEmbeddingsBatchWith(
         } else try l2NormalizeRows(allocator, pooled, xfm.s);
         defer allocator.free(rows);
         for (rows, 0..) |r, i| {
-            results[start + i] = r;
-            filled += 1;
+            results[if (order) |o| o[start + i] else start + i] = r;
         }
         start += sub.len;
     }
@@ -440,4 +618,112 @@ test "gatherTokenPool: mean mode is not a gather — callers must dispatch it to
     defer _ = mlx.mlx_array_free(hidden);
     const lengths = [_]usize{1};
     try testing.expectError(error.InvalidPoolingMode, gatherTokenPool(testing.allocator, hidden, &lengths, .mean, s));
+}
+
+test "lengthOrder: longest first, equal lengths keep input order" {
+    const a = [_]u32{ 1, 2 };
+    const b4 = [_]u32{ 1, 2, 3, 4 };
+    const c1 = [_]u32{1};
+    const seqs = [_][]const u32{ &a, &b4, &c1, &a, &b4 };
+    const order = try lengthOrder(testing.allocator, &seqs);
+    defer testing.allocator.free(order);
+    try testing.expectEqualSlices(usize, &.{ 1, 4, 0, 3, 2 }, order);
+}
+
+test "LatchScope: on the measured GPU an attempt's own MLX error is caught and dropped and one latched before it is held aside and put back exactly; elsewhere nothing is touched, and a warm-up with an error pending is not clean" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(a);
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    mlx.dropLatchedErrorUnless(false);
+    const scope = LatchScope.begin(true, .none);
+    _ = mlx.mlx_reshape(&out, a, &[_]c_int{ 2, 3 }, 2, s); // one element into six: MLX latches an error
+    if (!mlx.errorPending()) return error.SkipZigTest; // no latching handler in this process
+    try testing.expect(scope.latched());
+    try testing.expect(scope.end(s));
+    try testing.expect(!mlx.errorPending());
+    // A foreign error: not seen inside, its own error still caught, the foreign one back as it was.
+    const foreign = "[METAL] Command buffer execution failed: Insufficient Memory (a media job's)";
+    mlx.latchErrorForTest(foreign);
+    defer mlx.dropLatchedErrorUnless(false);
+    const inner = LatchScope.begin(true, .none);
+    try testing.expect(!inner.latched());
+    _ = mlx.mlx_reshape(&out, a, &[_]c_int{ 2, 3 }, 2, s);
+    try testing.expect(inner.latched());
+    try testing.expect(inner.end(s));
+    // Off the measured GPU, main's behaviour: the foreign error is not held aside, an own one is neither caught nor
+    // dropped, and the latch keeps the first error.
+    const off = LatchScope.begin(false, .none);
+    try testing.expect(mlx.errorPending() and !off.latched());
+    _ = mlx.mlx_reshape(&out, a, &[_]c_int{ 2, 3 }, 2, s);
+    try testing.expect(!off.latched());
+    try testing.expect(!off.end(s));
+    // A warm-up there with an error pending is not clean, and leaves it.
+    try testing.expect(!off.endClean(s));
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings(foreign, mlx.takeError(&buf).?);
+    // Off it, a warm-up's own error makes it not clean and stays latched, as main leaves it; one without errors is clean.
+    const quiet = LatchScope.begin(false, .none);
+    _ = mlx.mlx_reshape(&out, a, &[_]c_int{ 2, 3 }, 2, s);
+    try testing.expect(!quiet.latched() and !quiet.end(s) and mlx.errorPending());
+    try testing.expect(!quiet.endClean(s) and mlx.errorPending());
+    mlx.dropLatchedErrorUnless(false);
+    const clean = LatchScope.begin(false, .none);
+    try testing.expect(clean.endClean(s));
+    const own = LatchScope.begin(true, .none);
+    _ = mlx.mlx_reshape(&out, a, &[_]c_int{ 2, 3 }, 2, s);
+    try testing.expect(!own.endClean(s) and !mlx.errorPending());
+}
+
+test "singleBatch: one text takes the masked batch path only where the trim engages" {
+    try testing.expect(singleBatch(1, 512, true));
+    try testing.expect(!singleBatch(1, 512, false) and !singleBatch(1, 1, true) and !singleBatch(2, 512, true));
+}
+
+test "planFor: off the measured GPU an embedding batch takes main's plan (input order, 64 texts, 32,768 padded rows)" {
+    try testing.expectEqual(Plan{ .sort = false, .max_items = 64, .budget = 32_768 }, planFor(false));
+    const p = planFor(true);
+    try testing.expect(p.sort);
+    try testing.expectEqual(EMBED_MAX_BATCH, p.max_items);
+}
+
+test "paddedRows: one long text pads the short ones of its sub-batch" {
+    var lens: [225]u32 = undefined;
+    lens[0] = 4096;
+    @memset(lens[1..], 128);
+    // Longest first: 4,096 and seven 128s pad to 8 x 4,096; the other 217 texts run at 128.
+    try testing.expectEqual(@as(usize, 8 * 4096 + 217 * 128), paddedRows(&lens, 32_768, EMBED_MAX_BATCH));
+}
+
+test "l2NormalizeRows: a non-finite row fails by name; finite rows on the same stream then normalize" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const bad_data = [_]f32{ 1, 2, std.math.nan(f32), 4 };
+    const bad = mlx.mlx_array_new_data(&bad_data, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(bad);
+    try testing.expectError(error.NonFiniteEmbedding, l2NormalizeRows(testing.allocator, bad, s));
+    const good_data = [_]f32{ 3, 4, 0, 2 };
+    const good = mlx.mlx_array_new_data(&good_data, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(good);
+    const rows = try l2NormalizeRows(testing.allocator, good, s);
+    defer {
+        for (rows) |r| testing.allocator.free(r);
+        testing.allocator.free(rows);
+    }
+    try testing.expectApproxEqAbs(@as(f32, 0.6), rows[0][0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), rows[1][1], 1e-6);
+}
+
+test "lastTokenRows: each sequence's last real row in the flat padded batch" {
+    var out: [3]i32 = undefined;
+    lastTokenRows(&.{ 5, 1, 3 }, 5, &out);
+    try testing.expectEqualSlices(i32, &.{ 4, 5, 12 }, &out);
+}
+
+test "embedWarmup inputs: length within the declared positions, one position when none is declared" {
+    try testing.expectEqual(@as(usize, 128), warmupLen(128));
+    try testing.expectEqual(@as(usize, 232), warmupLen(40960));
+    try testing.expectEqual(@as(usize, 1), warmupLen(0));
 }

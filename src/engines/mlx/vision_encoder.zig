@@ -110,12 +110,27 @@ pub const EmbeddingCache = struct {
 
     /// A new handle to the cached rows (caller frees), or null.
     pub fn get(self: *EmbeddingCache, key: u64) ?mlx.mlx_array {
-        for (self.entries.items) |*e| {
+        return self.getRetaining(key, mlx.mlx_array_set);
+    }
+
+    /// `get`, the caller's handle taken by `retain` (`mlx_array_set`): one it fails to take is a miss.
+    fn getRetaining(self: *EmbeddingCache, key: u64, comptime retain: anytype) ?mlx.mlx_array {
+        for (self.entries.items, 0..) |*e, i| {
             if (e.key != key) continue;
+            var out = mlx.mlx_array_new();
+            const had = mlx.errorPending();
+            if (retain(&out, e.emb) != 0) {
+                // An entry it cannot hand out is removed, so the piece is encoded and cached again; the error the
+                // retain raised is consumed, one latched before it kept.
+                mlx.dropLatchedErrorUnless(had);
+                _ = mlx.mlx_array_free(out);
+                _ = mlx.mlx_array_free(e.emb);
+                self.bytes -= e.bytes;
+                _ = self.entries.swapRemove(i);
+                return null;
+            }
             self.clock += 1;
             e.last_used = self.clock;
-            var out = mlx.mlx_array_new();
-            _ = mlx.mlx_array_set(&out, e.emb);
             return out;
         }
         return null;
@@ -133,6 +148,11 @@ pub const EmbeddingCache = struct {
     /// the entry the next turn needs first. When nothing is evictable the new
     /// entry is not kept. Best effort: a failure only skips the cache.
     pub fn put(self: *EmbeddingCache, allocator: std.mem.Allocator, key: u64, emb: mlx.mlx_array, cap: usize, epoch: u64) void {
+        self.putRetaining(allocator, key, emb, cap, epoch, mlx.mlx_array_set);
+    }
+
+    /// `put`, the cache's handle taken by `retain` (`mlx_array_set`): an entry whose handle it fails to take is not kept.
+    fn putRetaining(self: *EmbeddingCache, allocator: std.mem.Allocator, key: u64, emb: mlx.mlx_array, cap: usize, epoch: u64, comptime retain: anytype) void {
         if (mlx.mlx_array_eval(emb) != 0) return;
         const bytes = mlx.mlx_array_size(emb) * mlx.mlx_array_itemsize(emb);
         if (bytes > cap) return;
@@ -148,7 +168,12 @@ pub const EmbeddingCache = struct {
             self.bytes -= gone.bytes;
         }
         var held = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&held, emb);
+        const had = mlx.errorPending();
+        if (retain(&held, emb) != 0) {
+            mlx.dropLatchedErrorUnless(had);
+            _ = mlx.mlx_array_free(held);
+            return;
+        }
         self.clock += 1;
         self.entries.append(allocator, .{ .key = key, .emb = held, .bytes = bytes, .last_used = self.clock }) catch {
             _ = mlx.mlx_array_free(held);
@@ -1887,6 +1912,51 @@ test "quantLinear dense fallback computes x @ Wᵀ for a bf16 projector" {
     try testing.expectApproxEqAbs(@as(f32, 1.0), ptr[0], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 2.0), ptr[1], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 3.0), ptr[2], 1e-4);
+}
+
+test "EmbeddingCache: a failed retain keeps nothing and consumes only the error it raised; a hit whose handle cannot be taken is removed, a miss" {
+    const t = std.testing;
+    // A retain failing as `mlx_array_set` does: an MLX error raised, then a non-zero return.
+    const Fail = struct {
+        fn set(_: *mlx.mlx_array, _: mlx.mlx_array) c_int {
+            const s = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(s);
+            const one = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(one);
+            var out = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(out);
+            _ = mlx.mlx_reshape(&out, one, &[_]c_int{ 2, 3 }, 2, s); // one element into six: MLX latches an error
+            return 1;
+        }
+    };
+    mlx.dropLatchedErrorUnless(false);
+    var probe = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probe);
+    _ = Fail.set(&probe, probe);
+    if (!mlx.errorPending()) return error.SkipZigTest; // no latching handler in this process
+    mlx.dropLatchedErrorUnless(false);
+    var cache: EmbeddingCache = .{};
+    defer cache.deinit(t.allocator);
+    const emb = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(emb);
+    cache.putRetaining(t.allocator, 7, emb, EmbeddingCache.CAP_BYTES, cache.beginRequest(), Fail.set);
+    try t.expect(cache.get(7) == null and cache.bytes == 0 and !mlx.errorPending());
+    cache.put(t.allocator, 7, emb, EmbeddingCache.CAP_BYTES, cache.beginRequest());
+    // A hit whose handle cannot be taken is a miss and leaves the cache, so the key is cached again once.
+    try t.expect(cache.getRetaining(7, Fail.set) == null and !mlx.errorPending());
+    try t.expect(cache.entries.items.len == 0 and cache.bytes == 0);
+    cache.put(t.allocator, 7, emb, EmbeddingCache.CAP_BYTES, cache.beginRequest());
+    // An error latched before the failed retain is kept.
+    const foreign = "[METAL] Command buffer execution failed: Insufficient Memory (someone else's)";
+    mlx.latchErrorForTest(foreign);
+    defer mlx.dropLatchedErrorUnless(false);
+    try t.expect(cache.getRetaining(7, Fail.set) == null);
+    var buf: [512]u8 = undefined;
+    try t.expectEqualStrings(foreign, mlx.takeError(&buf).?);
+    cache.put(t.allocator, 7, emb, EmbeddingCache.CAP_BYTES, cache.beginRequest());
+    const hit = cache.get(7) orelse return error.TestExpectedCached;
+    _ = mlx.mlx_array_free(hit);
+    try t.expectEqual(@as(usize, 1), cache.entries.items.len);
 }
 
 test "EmbeddingCache keeps what the current request uses: a history past the cap still hits" {

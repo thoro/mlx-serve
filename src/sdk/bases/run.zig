@@ -64,6 +64,8 @@ pub const Run = struct {
     /// `Forward.ssm_checkpoints`: absolute positions after which a prompt forward files its recurrent state through
     /// `CacheOps.checkpoint`. Read by the model that serves it (`Caps.folds_prompt_tail`).
     prompt_checkpoints: []const u64 = &.{},
+    /// `EmbedHooks.forward_pooled`'s rows: the rows the last layer keeps from its output projection; null = all.
+    pool_rows: Array = .{},
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
         return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
@@ -182,6 +184,14 @@ pub fn declares(comptime Base: type, mode: abi.Mode) bool {
 /// `ModelTable.forward` over a model of `Base`: checks the mode and the shapes, runs the forward in its own graph and
 /// hands every result out as a new reference.
 pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
+    return tableForwardPooled(Base, m, f, .{}, out);
+}
+
+/// `tableForward` keeping only `pool_rows` past the last layer's attention (`EmbedHooks.forward_pooled`); an encoder
+/// batch only.
+pub fn tableForwardPooled(comptime Base: type, m: *Model(Base), f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut) abi.Verdict {
+    if (pool_rows.ctx != null and (f.cache_ops != null or f.caches.len != 0 or f.logits != .none))
+        return abi.Verdict.refuse(.failed, "pooled rows are an encoder batch's hidden rows");
     if (!declares(Base, f.mode)) return abi.Verdict.refuse(.unsupported, "forward mode not declared");
     // An encoder batch (no cache) carries one position per sequence.
     const slots: usize = if (f.mode == .batched_rows) f.caches.len else if (f.cache_ops == null) @max(1, f.positions.len) else 1;
@@ -189,7 +199,7 @@ pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward,
     if (f.rows == 0 or n_ids != slots * f.rows or f.positions.len < slots) return abi.Verdict.refuse(.failed, "tokens, rows and positions disagree");
     if (f.mode == .decode and f.rows != 1) return abi.Verdict.refuse(.failed, "a decode step is one row");
     if (f.tree.table.ctx != null and f.mode != .verify) return abi.Verdict.refuse(.failed, "a draft tree is a solo verify");
-    run(Base, m, f, out, slots) catch |e| return failed(e);
+    run(Base, m, f, pool_rows, out, slots) catch |e| return failed(e);
     return .ok;
 }
 
@@ -216,7 +226,7 @@ fn mropeHalf(g: *Graph, x: Array, i: c_int) !Array {
     return g.reshape(try g.sliceAxis(x, 0, i, i + 1), ops.shape(x)[1..]);
 }
 
-fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize) !void {
+fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut, slots: usize) !void {
     const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
     if (bidirectional) {
         if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
@@ -261,6 +271,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         },
         .pipeline_every = f.pipeline_every,
         .prompt_checkpoints = promptCheckpoints(f),
+        .pool_rows = .{ .ctx = pool_rows.ctx },
     };
     const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
     if (caps.len > 0) {

@@ -6,6 +6,8 @@ const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
+const embed_pooling = @import("embed/pooling.zig");
+const embed_device = @import("../../sdk/blocks/embed_device.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
 const drafter_mod = @import("../../plugins/gemma4/assistant_drafter.zig");
 const mtp_graft = @import("../../plugins/prism_hadamard_qwen35/mtp_graft.zig");
@@ -761,6 +763,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var warm_marker_buf: [1280]u8 = undefined;
     var warm_marker: ?[:0]const u8 = null;
     var verify_rows: u32 = 0;
+
     if (params.warmup_eager) {
         params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
         const warmup_start = std.Io.Timestamp.now(sch.io, .awake);
@@ -771,14 +774,35 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         else
             0;
         verify_rows = @max(8, sidecar_rows, head_rows) + 1;
-        warm_marker = warm_requests.owed(&warm_marker_buf, if (params.warmup_full) .full else .minimal, .{
+        const warm_state = warm_requests.owedState(&warm_marker_buf, if (params.warmup_full) .full else .minimal, .{
             .model_path = params.entry.path,
             .model_type = params.config.model_type,
             .verify_rows = verify_rows,
             .kv_bits = kv_quant_config.bits,
         });
-        // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
-        xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0) catch |err| {
+        warm_marker = switch (warm_state) {
+            .owed => |p| p,
+            else => null,
+        };
+        // The decode sweep runs here only ahead of the full plan (the minimal one runs it once the model is ready); an
+        // embedding pack's batch sweep runs here at either.
+        if (params.config.hasEmbeddingCapability() and plugin_driver.batchesEmbeddings(params.config)) {
+            // An embedding pack runs no decode step: warm its batch path instead. Its plan owns the warm marker of
+            // either kind, written only once it succeeded, and no decode or chat plan is owed after it.
+            const full = warm_requests.sweepOwed(params.warmup_full, warm_state);
+            const scope = embed_pooling.LatchScope.begin(embed_device.measured(xfm_ptr.s), .{ .stream = xfm_ptr.s });
+            const rows = embed_pooling.embedWarmup(xfm_ptr, full) catch |err| blk: {
+                log.warn("Embedding warmup failed ({s}); the first requests pay the kernel compiles.\n", .{@errorName(err)});
+                break :blk 0;
+            };
+            // A failed final synchronize, or an MLX error the warm-up latched (dropped once reported) or could not be
+            // told from one pending before it, is no warm-up to remember.
+            const synced = mlx.mlx_synchronize(xfm_ptr.s) == 0;
+            const clean = scope.endClean(xfm_ptr.s);
+            if (rows > 0) log.info("Embedding warmup: {d} rows\n", .{rows});
+            if (rows > 0 and synced and clean) if (warm_marker) |marker| warm_requests.remember(marker);
+            warm_marker = null;
+        } else xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0) catch |err| {
             log.warn("Warmup failed ({s}); continuing without it — first request may be slow.\n", .{@errorName(err)});
         };
         const warmup_ns: u64 = @intCast(warmup_start.untilNow(sch.io, .awake).nanoseconds);

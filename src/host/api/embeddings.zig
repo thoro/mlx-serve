@@ -15,6 +15,7 @@ const imageUrlOfPart = @import("media_gate.zig").imageUrlOfPart;
 const echoModelName = @import("request_text.zig").echoModelName;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
+const sendErrorResponseWithReason = @import("../http/errors.zig").sendErrorResponseWithReason;
 const jsonEscape = @import("format.zig").jsonEscape;
 const MediaItem = @import("../media/placeholders.zig").MediaItem;
 const mediaRunTokens = @import("../media/placeholders.zig").mediaRunTokens;
@@ -219,7 +220,7 @@ fn embeddingLimitReject(buf: []u8, config: *const model_mod.ModelConfig, index: 
 }
 
 /// A request's pooled rows and the forward's wall time.
-const Rows = struct { rows: [][]f32, forward_ns: u64 };
+const Rows = struct { rows: [][]f32, forward_ns: u64, elapsed_ns: u64 = 0 };
 
 /// The encoder forward runs on the GPU thread (the one MLX caller); every sub-batch resets the KV cache. `vision` (one
 /// prompt's soft tokens) passes to the request, whose GPU-thread side frees it. Null after the 500.
@@ -237,16 +238,27 @@ fn embeddingRows(
         .allocator = allocator,
     };
     const rows = http_server.launch().global_scheduler.?.computeEmbeddings(&req) catch |err| {
-        if (req.error_name) |e| {
-            log.err("  embedding error: {s}\n", .{e});
-            allocator.free(e);
-        } else {
-            log.err("  embedding error: {}\n", .{err});
-        }
-        try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "Failed to compute embedding", null);
+        defer if (req.error_name) |e| allocator.free(e);
+        if (req.error_name) |e| log.err("  embedding error: {s}\n", .{e}) else log.err("  embedding error: {}\n", .{err});
+        try sendEmbeddingError(allocator, stream, req.error_name);
         return null;
     };
-    return .{ .rows = rows, .forward_ns = req.forward_ns };
+    return .{ .rows = rows, .forward_ns = req.forward_ns, .elapsed_ns = req.elapsed_ns };
+}
+
+/// The 500 for a failed embedding forward: a non-finite row is named (`reason` NonFiniteEmbedding), so a client can
+/// tell it from any other failure.
+fn sendEmbeddingError(allocator: std.mem.Allocator, stream: *Conn, error_name: ?[]const u8) !void {
+    const e = embeddingError(error_name);
+    try sendErrorResponseWithReason(allocator, stream, "500 Internal Server Error", "server_error", e.message, null, e.reason);
+}
+
+const EmbeddingError = struct { message: []const u8, reason: ?[]const u8 = null };
+
+fn embeddingError(error_name: ?[]const u8) EmbeddingError {
+    const non_finite = if (error_name) |e| std.mem.eql(u8, e, "NonFiniteEmbedding") else false;
+    if (non_finite) return .{ .message = "The model produced a non-finite embedding", .reason = "NonFiniteEmbedding" };
+    return .{ .message = "Failed to compute embedding" };
 }
 
 /// The response for `out`; once it is written the request counts in `row`'s usage (`Metrics.recordEmbedding`).
@@ -311,7 +323,7 @@ fn sendEmbeddings(
     try resp_buf.appendSlice(allocator, "}}");
 
     try sendResponse(stream, "200 OK", "application/json", resp_buf.items);
-    if (http_server.g_metrics) |m| m.recordEmbedding(row, total_tokens, out.forward_ns);
+    if (http_server.g_metrics) |m| m.recordEmbedding(row, total_tokens, out.forward_ns, out.elapsed_ns);
     log.info("  <- {d} embeddings ({d} tokens)\n", .{ embeddings.len, total_tokens });
 }
 
@@ -534,6 +546,32 @@ fn appendEmbeddingText(allocator: std.mem.Allocator, tok: anytype, ids: *std.Arr
 }
 
 // ── tests ──
+
+test "sendEmbeddingError: a non-finite row reaches the client by name; another failure stays generic" {
+    const named_err = embeddingError("NonFiniteEmbedding");
+    try std.testing.expectEqualStrings("NonFiniteEmbedding", named_err.reason.?);
+    const generic_err = embeddingError("OutOfMemory");
+    try std.testing.expect(generic_err.reason == null);
+    try std.testing.expectEqualStrings("Failed to compute embedding", generic_err.message);
+    // The response as written, off a socketpair (none on Windows).
+    if (comptime @import("builtin").os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const test_conn = @import("../media_jobs/plugin/test_conn.zig");
+    const Run = struct {
+        fn f(conn: *Conn, al: std.mem.Allocator, name: ?[]const u8) !void {
+            return sendEmbeddingError(al, conn, name);
+        }
+    };
+    const named = try test_conn.capture(a, Run.f, .{ a, @as(?[]const u8, "NonFiniteEmbedding") });
+    defer a.free(named);
+    try std.testing.expect(std.mem.startsWith(u8, named, "HTTP/1.1 500"));
+    try std.testing.expect(std.mem.indexOf(u8, named, "\"reason\":\"NonFiniteEmbedding\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, named, "\"type\":\"server_error\"") != null);
+    const generic = try test_conn.capture(a, Run.f, .{ a, @as(?[]const u8, "OutOfMemory") });
+    defer a.free(generic);
+    try std.testing.expect(std.mem.indexOf(u8, generic, "reason") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generic, "Failed to compute embedding") != null);
+}
 
 test "sendEmbeddings counts a request once its 200 is written, a dimensions refusal nowhere" {
     const a = testing.allocator;

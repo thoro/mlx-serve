@@ -57,6 +57,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{},
     .spec = &.{ .trunk_weight = &trunkWeight },
+    .embed = &.{ .forward_pooled = &forwardPooled },
     .weights = &.{},
 };
 
@@ -340,6 +341,17 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     };
 }
 
+/// `forward` for a last-token-pooled encoder batch (`EmbedHooks.forward_pooled`).
+fn forwardPooled(mp: *anyopaque, f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.logits != .none) return Verdict.refuse(.unsupported, "a pooled forward returns hidden rows only");
+    if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
+    return switch (m.body) {
+        .dense => |*d| run_mod.tableForwardPooled(Dense, &d.base, f, pool_rows, out),
+        .moe => |*e| run_mod.tableForwardPooled(Moe, &e.base, f, pool_rows, out),
+    };
+}
+
 /// The tiny pack the conformance suite runs: two layers, width 64, seeded random f32 weights.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return fixtureOf(a, 0);
@@ -420,4 +432,57 @@ test "qwen3 plugin: a qwen3_moe pack streams its experts with the logits of the 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4), null);
+}
+
+test "qwen3 plugin: an embedding batch's forward_pooled returns the full encoder forward's hidden at the pooled rows" {
+    // On the GPU stream: there an encoder batch's rows repeat run to run (on the CPU stream the full forward's own
+    // rows do not, so nothing could be compared).
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const conf = @import("../../sdk/testing/conformance.zig");
+    var l = try conf.Loaded.openWith(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 0), .{ .gpu = true });
+    defer l.close();
+    // An encoder batch of two texts, 5 and 3 tokens, right-padded: their last tokens are flat rows 4 and 7. Every id
+    // lies inside the fixture's 64-row vocabulary.
+    const tokens = [_]u32{ 5, 9, 33, 40, 2, 8, 2, 7, 0, 0 };
+    const zeros = [_]u32{ 0, 0 };
+    const f: abi.Forward = .{ .mode = .prefill, .logits = .none, .want_hidden = true, .rows = 5, .tokens = .of(&tokens), .positions = .of(&zeros) };
+    var full: abi.ForwardOut = .{};
+    try std.testing.expect(table.forward(l.model, &f, &full).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = full.hidden.ctx });
+    const idx_host = [_]i32{ 4, 7 };
+    const idx = mlx.mlx_array_new_data(&idx_host, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    const fwd = table.embed.?.forwardPooledOf() orelse return error.NoPooledForward;
+    var pooled: abi.ForwardOut = .{};
+    try std.testing.expect(fwd(l.model, &f, .{ .ctx = idx.ctx }, &pooled).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = pooled.hidden.ctx });
+    const p: Array = .{ .ctx = pooled.hidden.ctx };
+    const h: Array = .{ .ctx = full.hidden.ctx };
+    const hid = mlx.getShape(h)[2];
+    try std.testing.expectEqualSlices(c_int, &.{ 2, 1, hid }, mlx.getShape(p));
+    for ([_]Array{ h, p }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    var hf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hf);
+    try mlx.check(mlx.mlx_astype(&hf, h, .float32, l.stream));
+    var pf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pf);
+    try mlx.check(mlx.mlx_astype(&pf, p, .float32, l.stream));
+    try mlx.check(mlx.mlx_array_eval(hf));
+    try mlx.check(mlx.mlx_array_eval(pf));
+    const hd = mlx.mlx_array_data_float32(hf) orelse return error.TestUnexpectedNullData;
+    const pd = mlx.mlx_array_data_float32(pf) orelse return error.TestUnexpectedNullData;
+    const n: usize = @intCast(hid);
+    for (idx_host, 0..) |row, slot| {
+        const want = hd[@as(usize, @intCast(row)) * n ..][0..n];
+        const got = pd[slot * n ..][0..n];
+        for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-3 * @max(1, @abs(w)));
+    }
+    // The SDK's pooled forward refuses a logits request by name: its trimmed rows are hidden rows only.
+    const m: *Loaded = @ptrCast(@alignCast(l.model));
+    var with_logits = f;
+    with_logits.logits = .all_rows;
+    var refused: abi.ForwardOut = .{};
+    try std.testing.expect(!run_mod.tableForwardPooled(Dense, &m.body.dense.base, &with_logits, .{ .ctx = idx.ctx }, &refused).isOk());
 }
