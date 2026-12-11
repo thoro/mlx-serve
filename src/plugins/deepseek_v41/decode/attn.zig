@@ -59,14 +59,64 @@ const pv_ops =
     \\
 ;
 
-/// How a guarded text wraps those ops in a condition that always holds (`live`): a destination's two ops together,
-/// each op alone, or (the bit test's control) the two ops of a destination in the other order.
-pub const Guard = struct { name: [:0]const u8, live: []const u8, per_op: bool = false, plant: bool = false };
+/// The Q K step's operand fill and the P V step's, one bf16 a load, as `SOURCE` writes them.
+const qk_fill =
+    \\    for (short j = 0; j < 4; ++j) {
+    \\      qa[j] = qr0[kk + j];
+    \\      qa[4 + j] = qr1[kk + j];
+    \\    }
+    \\    for (short tn = 0; tn < 2; ++tn)
+    \\      for (short i = 0; i < 2; ++i)
+    \\        for (short j = 0; j < 4; ++j) kb[tn * 8 + i * 4 + j] = kr[tn][i][kk + j];
+    \\
+;
+const pv_fill =
+    \\      for (short j = 0; j < 4; ++j) {
+    \\        pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
+    \\        pb[tn * 8 + 4 + j] = v1[np * 32 + tn * 16 + j];
+    \\      }
+    \\
+;
+/// The same elements into the same slots from four-wide loads (every run starts on a multiple of four elements).
+const qk_fill4 =
+    \\    {
+    \\      const metal::vec<T, 4> q0v = *(const device metal::vec<T, 4>*)(qr0 + kk);
+    \\      const metal::vec<T, 4> q1v = *(const device metal::vec<T, 4>*)(qr1 + kk);
+    \\      for (short j = 0; j < 4; ++j) {
+    \\        qa[j] = q0v[j];
+    \\        qa[4 + j] = q1v[j];
+    \\      }
+    \\    }
+    \\    for (short tn = 0; tn < 2; ++tn)
+    \\      for (short i = 0; i < 2; ++i) {
+    \\        const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)(kr[tn][i] + kk);
+    \\        for (short j = 0; j < 4; ++j) kb[tn * 8 + i * 4 + j] = kv[j];
+    \\      }
+    \\
+;
+const pv_fill4 =
+    \\      {
+    \\        const metal::vec<T, 4> x0 = *(const device metal::vec<T, 4>*)(v0 + np * 32 + tn * 16);
+    \\        const metal::vec<T, 4> x1 = *(const device metal::vec<T, 4>*)(v1 + np * 32 + tn * 16);
+    \\        for (short j = 0; j < 4; ++j) {
+    \\          pb[tn * 8 + j] = x0[j];
+    \\          pb[tn * 8 + 4 + j] = x1[j];
+    \\        }
+    \\      }
+    \\
+;
+
+/// A variant text of the kernel, the same statements a word: the P V ops inside a condition that always holds
+/// (`live`; a destination's two ops together, or each op alone), the operands filled from four-wide loads (`vec`), or
+/// (the bit test's control) the two ops of a destination in the other order.
+pub const Guard = struct { name: [:0]const u8, live: ?[]const u8 = null, per_op: bool = false, vec: bool = false, plant: bool = false };
 pub const guards = [_]Guard{
     .{ .name = "dsv41_dec_attn_gk", .live = "ks * 16 < tile_keys" },
     .{ .name = "dsv41_dec_attn_gn", .live = "nc >= 0" },
-    .{ .name = "dsv41_dec_attn_gko", .live = "ks * 16 < tile_keys", .per_op = true },
     .{ .name = "dsv41_dec_attn_gno", .live = "nc >= 0", .per_op = true },
+    .{ .name = "dsv41_dec_attn_v", .vec = true },
+    .{ .name = "dsv41_dec_attn_vgn", .live = "nc >= 0", .vec = true },
+    .{ .name = "dsv41_dec_attn_vgno", .live = "nc >= 0", .per_op = true, .vec = true },
     .{ .name = "dsv41_dec_attn_plant", .live = "nc >= 0", .plant = true },
 };
 
@@ -79,14 +129,16 @@ pub fn guardedSource(comptime g: Guard) [:0]const u8 {
             const first = if (g.plant) "pm_" else "pa";
             const second = if (g.plant) "pa" else "pm_";
             text = text ++ (if (np == 0) "    if" else " else if") ++ std.fmt.comptimePrint(" (np == {d}) {{\n", .{np});
+            const live = if (g.live) |l| "if (" ++ l ++ ") " else "";
             if (g.per_op) {
-                text = text ++ "      if (" ++ g.live ++ ") pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n      if (" ++ g.live ++ ") pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n";
+                text = text ++ "      " ++ live ++ "pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n      " ++ live ++ "pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n";
             } else {
-                text = text ++ "      if (" ++ g.live ++ ") {\n        pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n        pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n      }\n";
+                text = text ++ "      " ++ live ++ "{\n        pv_op.run(" ++ first ++ ", pb, " ++ d ++ ");\n        pv_op.run(" ++ second ++ ", pb, " ++ d ++ ");\n      }\n";
             }
             text = text ++ "    }";
         }
-        return dsv41.patched(SOURCE, pv_ops, text ++ "\n");
+        const ops = dsv41.patched(SOURCE, pv_ops, text ++ "\n");
+        return if (g.vec) dsv41.patched(dsv41.patched(ops, qk_fill, qk_fill4), pv_fill, pv_fill4) else ops;
     }
 }
 
@@ -1267,6 +1319,6 @@ test "dsv41 dec attn guard: each guarded text gives the kernel's partials byte f
                 u.* = @min(u.*, try decode.chainUs(&gc, 400));
             }
         }
-        std.debug.print("[attn-guard-meter] K={d} R={d} (64 heads): kernel {d:.1} us a step; gk {d:.1}, gn {d:.1}, gko {d:.1}, gno {d:.1}\n", .{ k, R, base_us, us[0], us[1], us[2], us[3] });
+        std.debug.print("[attn-guard-meter] K={d} R={d} (64 heads): kernel {d:.1} us a step; gk {d:.1}, gn {d:.1}, gno {d:.1}, v {d:.1}, vgn {d:.1}, vgno {d:.1}\n", .{ k, R, base_us, us[0], us[1], us[2], us[3], us[4], us[5] });
     };
 }

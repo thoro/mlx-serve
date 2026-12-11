@@ -1922,6 +1922,15 @@ const rows_kept_l = blk: {
     const final = l;
     break :blk final;
 };
+/// rows_twin_kept.metal reading an affine weight at each of `rtwin.head_deals`.
+const rows_head_l = blk: {
+    var l: [rtwin.head_deals.len]metal.Launch = undefined;
+    for (&l, rtwin.head_deals, rtwin.head_names) |*o, d, name| {
+        o.* = .{ .name = std.mem.span(name), .inputs = &rtwin.affine_ins, .outputs = &.{"y"}, .source = rtwin.kept_source, .header = rtwin.headHeader(d), .tg_bytes = if (d.sg == 1) 4 else if (d.sg == 8) rows_ps_bytes else (8 - 8 / d.sg) * d.tiles * 16 * 32 * 4, .offline = false, .min_gen = 17 };
+    }
+    const final = l;
+    break :blk final;
+};
 /// rows_twin_wide_kept.metal at each of `rtwin.wide_kept_sgs`.
 const rows_wide_kept_l = blk: {
     var l: [rtwin.wide_kept_sgs.len]metal.Launch = undefined;
@@ -2076,6 +2085,28 @@ const RowsAffine = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         return rowsReplaced(k, 3, k.args[2], @intCast(k.p.gs), @intCast(k.p.bits), "affine", 1);
     }
+};
+
+/// The kept kernel reading the affine head at one deal (`rtwin.head_deals`): RowsAffine's inputs, formula and baseline.
+const RowsAffineKept = struct {
+    pub const Params = struct { bits: u32 = 8, gs: usize = 64, sg: u32 = 1, tiles: u32 = 2 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or !rtwin.affineServes(true, s.k, s.n, p.bits, @intCast(p.gs))) return null;
+        const geo = rtwin.keptGeometry(.{ .sg = p.sg, .tiles = p.tiles, .pairs = true }, s.rows, s.n);
+        var g = metal.Geometry{ .grid = geo.grid, .tg = geo.tg };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.dtype("T", act);
+        g.int("GS", p.gs);
+        g.int("BITS", p.bits);
+        g.int("PLANT", 0);
+        return g;
+    }
+
+    pub const fill = RowsAffine.fill;
+    pub const count = RowsAffine.count;
+    pub const compute = RowsAffine.compute;
+    pub const replaced = RowsAffine.replaced;
 };
 
 /// The kept grouped twin (wo_a) at a deal's vectors and simdgroups a threadgroup: RowsGrouped's inputs, formula and
@@ -6197,6 +6228,18 @@ fn registerBatch(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 17, .n = 1024, .k = 1024 }, .{ .rows = 64, .n = 1024, .k = 1280 } },
         });
     };
+    inline for (rtwin.head_deals, 0..) |d, di| {
+        try kit.add(set, RowsAffineKept, &rows_head_l[di], .{ .sg = d.sg, .tiles = d.tiles }, .{
+            .name = std.fmt.comptimePrint("dsv41 rows_affine_kept sg{d} t{d} paired (affine_qmv_nax over 16-row tiles, 8 bits, groups of 64)", .{ d.sg, d.tiles }),
+            .nax = true,
+            .accum = .f32,
+            .depth = depthK,
+            .out = .bf16,
+            .replaces = "MLX's affine quantized matmul over the call's 16-row slices",
+            .tiles = .{ .{ .size = 16 * d.tiles, .min = 17 }, .{ .size = 32, .step = 32, .min = 512 }, .{ .size = 1024, .step = 128, .min = 1024 } },
+            .served = &.{ .{ .rows = 17, .n = 512, .k = 1024 }, .{ .rows = 64, .n = 512, .k = 1280 } },
+        });
+    }
     inline for (rtwin.wide_kept_sgs, 0..) |sg, si| {
         try kit.add(set, RowsGroupedKept, &rows_wide_kept_l[si], .{ .sg = sg }, .{
             .name = std.fmt.comptimePrint("dsv41 rows_wide_kept sg{d} (batched fp_qmv_wide over a call's rows, 4 groups, {d} simdgroups a threadgroup)", .{ sg, sg }),

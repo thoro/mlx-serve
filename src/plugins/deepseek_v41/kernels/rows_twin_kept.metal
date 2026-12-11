@@ -6,10 +6,16 @@
 // dealt, keeps its 16-row op); DSV41_KEPT_BARE a one-tile threadgroup's op outside the tile guard. An output's words do
 // not move: each partial takes its K steps in the kernel's order, and the partials are summed first to last
 // (simdgroup 0's running sum, then the staged ones in order). PLANT 1 takes the partials last to first: the bit
-// test's control.
+// test's control. DSV41_KEPT_AFFINE reads an affine weight (GS, BITS) with rows_twin_affine.metal's statements.
 using Frag = BaseNAXFrag;
 using Wtype = bfloat;
+#if DSV41_KEPT_AFFINE
+constexpr int group_size = GS;
+constexpr int bits = BITS;
+constexpr uint mask = (1 << bits) - 1;
+#else
 constexpr int group_size = 32;
+#endif
 constexpr int WK = 8;
 constexpr int BN = 32;
 constexpr int BK = 128;
@@ -41,8 +47,15 @@ const int row_scales = K / group_size;
 
 const int y_col = int(tid.x) * BN;
 const int m0 = int(tid.y) * 16 * TILES;
+#if DSV41_KEPT_AFFINE
+const int row_words = K / 32 * bits;
+const device uint32_t* wl = w + (y_col + fm) * static_cast<int64_t>(row_words) + k_lane / 32 * bits;
+const device T* sl = scales + (y_col + fm) * static_cast<int64_t>(row_scales);
+const device T* bl = biases + (y_col + fm) * static_cast<int64_t>(row_scales);
+#else
 const device uint8_t* wl = (const device uint8_t*)w + (y_col + fm) * static_cast<int64_t>(K) + k_lane;
 const device uint8_t* sl = scales + (y_col + fm) * static_cast<int64_t>(row_scales) + k_lane / group_size;
+#endif
 const device T* xl = x + (m0 + fm) * static_cast<int64_t>(K) + k_lane;
 
 // BaseNAXFrag::mma's op and operand layout (a 16-row A fragment, two 16-column B fragments transposed).
@@ -139,6 +152,38 @@ for (int pp = 0; pp < PPG; pp++) {
   DSV41_KEPT_TILES(DSV41_KEPT_CLEAR)
 #endif
   for (int k = p * BK; k < K; k += WK * BK) {
+#if DSV41_KEPT_AFFINE
+    const int g = (k + k_lane) / group_size;
+    uint ws[TN][2][bits];
+    float ss[TN][2];
+    float bs[TN][2];
+    STEEL_PRAGMA_UNROLL
+    for (short n = 0; n < TN; n++) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        const int row = 16 * n + 8 * r;
+        const device uint32_t* wt = wl + row * static_cast<int64_t>(row_words) + k / 32 * bits;
+        if constexpr (bits % 4 == 0) {
+          STEEL_PRAGMA_UNROLL
+          for (short l = 0; l < bits; l += 4) {
+            const uint4 v = *(const device uint4*)(wt + l);
+            ws[n][r][l] = v.x;
+            ws[n][r][l + 1] = v.y;
+            ws[n][r][l + 2] = v.z;
+            ws[n][r][l + 3] = v.w;
+          }
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short l = 0; l < bits; l++) {
+            ws[n][r][l] = wt[l];
+          }
+        }
+        const int64_t sg = row * static_cast<int64_t>(row_scales) + g;
+        ss[n][r] = float(sl[sg]);
+        bs[n][r] = float(bl[sg]);
+      }
+    }
+#else
     uint4 ws[TN][2][2];
     uint8_t ss[TN][2];
     STEEL_PRAGMA_UNROLL
@@ -152,6 +197,7 @@ for (int pp = 0; pp < PPG; pp++) {
         ss[n][r] = sl[row * static_cast<int64_t>(row_scales) + k / group_size];
       }
     }
+#endif
 
     STEEL_PRAGMA_UNROLL
     for (short f = 0; f < TK; f++) {
@@ -159,7 +205,21 @@ for (int pp = 0; pp < PPG; pp++) {
       for (short n = 0; n < TN; n++) {
         STEEL_PRAGMA_UNROLL
         for (short r = 0; r < 2; r++) {
-#if DSV41_KEPT_SHORT
+#if DSV41_KEPT_AFFINE
+          // Values 4 f to 4 f + 3 of the thread's 32, which can span two words.
+          const short bit = 4 * f * bits;
+          const short word = bit / 32;
+          const short shift = bit % 32;
+          uint q = ws[n][r][word] >> shift;
+          if (shift + 4 * bits > 32) {
+            q |= ws[n][r][word + 1] << (32 - shift);
+          }
+          vec<Wtype, 4> v;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 4; j++) {
+            v[j] = static_cast<Wtype>(ss[n][r] * float((q >> (bits * j)) & mask) + bs[n][r]);
+          }
+#elif DSV41_KEPT_SHORT
           const vec<Wtype, 4> v = dsv41_rows_fp8_x4_short(ws[n][r][f / 4][f % 4], ss[n][r]);
 #else
           const vec<Wtype, 4> v = dsv41_rows_fp8_x4<Wtype>(ws[n][r][f / 4][f % 4], ss[n][r]);
@@ -254,3 +314,4 @@ if (SG == 8) {
 #undef DSV41_KEPT_SHORT
 #undef DSV41_KEPT_PAIRS
 #undef DSV41_KEPT_BARE
+#undef DSV41_KEPT_AFFINE

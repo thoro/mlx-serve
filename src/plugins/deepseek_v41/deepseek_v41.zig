@@ -11447,12 +11447,14 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
     if (hl != null and !head) rtwin.say("deepseek_v41: rows twin: the head is not an affine linear `affine_qmv_nax` serves; it keeps its 16-row calls\n", .{});
     const kept_arm = env.span(.DSV41_ROWS_KEPT);
     const kept = kept_arm != null and !std.mem.eql(u8, kept_arm.?, "0");
-    // `short`: the short dequant too; `all`: that and wo_a's kept kernel; `bare`: `all` at `rtwin.bareDeal`'s deals.
-    const bare = kept and std.mem.eql(u8, kept_arm.?, "bare");
+    // `short`: the short dequant too; `all`: that and wo_a's kept kernel; `bare`: `all` at `rtwin.bareDeal`'s deals;
+    // `head`: `bare` and the head on the kept kernel.
+    const head_kept = kept and std.mem.eql(u8, kept_arm.?, "head");
+    const bare = head_kept or (kept and std.mem.eql(u8, kept_arm.?, "bare"));
     const all = bare or (kept and std.mem.eql(u8, kept_arm.?, "all"));
     const short = all or (kept and std.mem.eql(u8, kept_arm.?, "short"));
     const rb2 = env.on(.DSV41_WO_A_RB2);
-    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .bare = bare, .wide_kept = all, .wide_rb = if (rb2) 2 else 0 }), .head = head };
+    m.rows_twin = .{ .k = try rtwin.Rows.build(.{ .kept = kept, .short = short, .bare = bare, .head_kept = head_kept and head, .wide_kept = all, .wide_rb = if (rb2) 2 else 0 }), .head = head };
     const had = mlx.errorPending();
     warmRowsTwin(m, ly, hl) catch |e| {
         // MLX's message (a kernel that does not compile, a refused pipeline), unless it was another's.
@@ -11463,7 +11465,7 @@ fn buildRowsTwin(m: *Dsv41Model) !void {
         rtwin.say("deepseek_v41: rows twin off: a warm-up launch failed ({s}: {s}); a stretch past {d} rows runs its projections in 16-row calls\n", .{ @errorName(e), why, region_rows });
         return;
     };
-    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (bare) " (dsv41-rows-kept=bare: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel)" else if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a of 2 rows or more on rows_twin_wide_rb, two rows a lane)" else "" });
+    log.info("deepseek_v41: rows twin on: a stretch past {d} rows runs q_rows, attn_out{s} in one launch each{s}{s}\n", .{ region_rows, if (head) " and the head" else "", if (head_kept and head) " (dsv41-rows-kept=head: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel, the head on the kept kernel's pair deals)" else if (bare) " (dsv41-rows-kept=bare: q_kv, wq_b and wo_b on the kept kernel's bare one-tile deals with the short dequant, wo_a on the kept grouped kernel)" else if (all) " (dsv41-rows-kept=all: q_kv, wq_b and wo_b on the kept kernel with the short dequant, wo_a on the kept grouped kernel)" else if (short) " (dsv41-rows-kept=short: q_kv, wq_b and wo_b on the kept kernel with the short dequant)" else if (kept) " (dsv41-rows-kept: q_kv, wq_b and wo_b on the kept kernel)" else "", if (rb2) " (dsv41-wo-a-rb2: wo_a of 2 rows or more on rows_twin_wide_rb, two rows a lane)" else "" });
 }
 
 /// The first held trunk layer, once every held layer's q_kv, wq_b, wo_a and wo_b are what the twin reads at shapes
@@ -11515,8 +11517,8 @@ fn rowsTwinOff(e: anyerror) []const u8 {
 /// One evaluated launch of each twin kernel on zeros of `region_rows + 1` and `4 region_rows` rows (each tile count a call
 /// takes, `rtwin.Tune.tilesFor`) against layer `ly`'s weights and the head's.
 fn warmRowsTwin(m: *const Dsv41Model, ly: *const Layer, hl: ?*const Lin) !void {
-    // The kept kernel deals 1 to 4 tiles by the rows: one width of each.
-    const widths: []const usize = if (m.rows_twin.?.k.tune.kept) &.{ region_rows + 1, 2 * region_rows + 1, 3 * region_rows + 1, 4 * region_rows } else &.{ region_rows + 1, 4 * region_rows };
+    // The kept kernel deals by the rows: one width of each deal (`keptDeal`, `bareDeal`, `headDeal`).
+    const widths: []const usize = if (m.rows_twin.?.k.tune.kept) &.{ region_rows + 1, 2 * region_rows + 1, 2 * region_rows + 9, 3 * region_rows + 1, 4 * region_rows } else &.{ region_rows + 1, 4 * region_rows };
     for (widths) |r| try warmRowsTwinAt(m, ly, hl, ci(r));
     // The kept grouped kernels compile once a vector count: a call of that many rows takes it.
     if (m.rows_twin.?.k.tune.wide_rb != 0) for (rtwin.wide_rb_deals) |d| {
@@ -19687,17 +19689,21 @@ test "dsv41 region rows: a batched round's head gives every row of a 17- to 64-r
     // The head on the rows twin where this GPU takes it, in `rowSlices`, and whole (today's call, printed only).
     var twin: ?rtwin.Rows = if (device.naxAvailable()) try rtwin.Rows.build(.{}) else null;
     defer if (twin) |*t| t.deinit();
-    const Arm = enum { twin, slices, whole };
+    // The head on the kept kernel's deals (`dsv41-rows-kept=head`).
+    var kept: ?rtwin.Rows = if (device.naxAvailable()) try rtwin.Rows.build(.{ .kept = true, .head_kept = true }) else null;
+    defer if (kept) |*t| t.deinit();
+    const Arm = enum { twin, kept, slices, whole };
     var differ: usize = 0;
     var calls: usize = 0;
-    for (path_widths) |width| for ([_]Arm{ .twin, .slices, .whole }) |arm| {
-        if (arm == .twin and twin == null) continue;
-        m.rows_twin = if (arm == .twin) .{ .k = twin.?, .head = true } else null;
+    for (path_widths) |width| for ([_]Arm{ .twin, .kept, .slices, .whole }) |arm| {
+        const on_twin = arm == .twin or arm == .kept;
+        if (on_twin and twin == null) continue;
+        m.rows_twin = if (arm == .twin) .{ .k = twin.?, .head = true } else if (arm == .kept) .{ .k = kept.?, .head = true } else null;
         defer m.rows_twin = null;
         const sliced = arm != .whole;
         const rows = try sc.slice(h, 0, 0, width);
         // The twin arm fails where the twin declines (the line before names the check), not on the slices' words.
-        const got = if (arm == .twin and rowSlices(width) > 1)
+        const got = if (on_twin and rowSlices(width) > 1)
             try sc.astype(try headTwin(&sc, &m, rows) orelse return error.RowsTwinDeclined, .float32)
         else
             try headLogits(&sc, &m, rows, sliced);
