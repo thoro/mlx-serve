@@ -721,13 +721,13 @@ test "dsv41 tensor parallel: two ranks under an ablation give the whole ablated 
         defer in.deinit();
         const plain = try streamOf(gpa, whole, in);
         defer gpa.free(plain);
-        try armPass(whole.m, dir);
+        try armPass(whole.m, ablationSpec(dir));
         const want = try streamOf(gpa, whole, in);
         defer gpa.free(want);
         disarmPass(whole.m);
         // As the plain test's: layer 20's second span may score its picks in parts.
         var gathered: usize = 0;
-        const got = try tpStreamSeen(gpa, base, in, 2, 1, null, &gathered, dir);
+        const got = try tpStreamSeen(gpa, base, in, 2, 1, null, &gathered, ablationSpec(dir));
         defer gpa.free(got);
         var peak: f32 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
@@ -742,6 +742,54 @@ test "dsv41 tensor parallel: two ranks under an ablation give the whole ablated 
         }
         try std.testing.expect(moved > 0);
         try std.testing.expect(off <= moved / 8);
+    }
+}
+
+test "dsv41 tensor parallel: on the fused decode kernels a layered profile empties the column only at the writes its sites name, alone and on two ranks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const base: Opts = .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true };
+    const whole = try Fixture.init(gpa, base);
+    defer whole.deinit();
+    defer disarmPass(whole.m);
+    // A step ablates in `blockTail` only where the fused kernels take its layers.
+    for (base.lo..base.hi) |li| if (decode.in_proj.planRows(whole.m, whole.layer(li), 1) == null) return error.SkipZigTest;
+    const hidden = whole.m.cfg.hidden_size;
+    const col = 3;
+    // Layers 20 and 21 read and write the unit vector along `col` (rows 21 and 22); the rows before them are zero.
+    const rows: u32 = base.hi + 1;
+    const host = try gpa.alloc(f32, rows * hidden);
+    defer gpa.free(host);
+    @memset(host, 0);
+    for (base.lo..base.hi) |li| host[(li + 1) * hidden + col] = 1;
+    const table = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(hidden) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(table);
+    const attn = @intFromEnum(abl.Site.attn);
+    const ffn = @intFromEnum(abl.Site.ffn);
+    for ([_]usize{ 1, decode.max_rows }) |n| {
+        const raw = try Input.of(whole, n);
+        defer raw.deinit();
+        // The stream enters without the column, so it leaves without it only when every write loses it.
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const keep = try sc.astype(try sc.sub(try sc.f(1), try sc.keep(try oneHot(gpa, hidden, col))), .bfloat16);
+        const in: Input = .{ .x = sc.out(try sc.mul(raw.x, keep)), .pre = raw.pre };
+        defer _ = mlx.mlx_array_free(in.x);
+        for ([_]u8{ attn | ffn, ffn, attn }) |sites| {
+            const spec: abl.Spec = .{ .directions = .{ .ctx = table.ctx }, .strength = 1, .key = 0x1a1e, .deep = true, .rows = rows, .reads = .{ .ctx = table.ctx }, .sites = sites };
+            try armPass(whole.m, spec);
+            const one = try streamOf(gpa, whole, in);
+            defer gpa.free(one);
+            disarmPass(whole.m);
+            const two = try tpStreamSeen(gpa, base, in, 2, 0, null, null, spec);
+            defer gpa.free(two);
+            for ([_][]const f32{ one, two }) |out| {
+                var peak: f32 = 0;
+                var i: usize = col;
+                while (i < out.len) : (i += hidden) peak = @max(peak, @abs(out[i]));
+                try std.testing.expectEqual(sites == attn | ffn, peak == 0);
+            }
+        }
     }
 }
 
@@ -2360,9 +2408,9 @@ fn ablationSpec(dir: A) abl.Spec {
     return .{ .directions = .{ .ctx = dir.ctx }, .strength = 1, .key = 0x5eed };
 }
 
-/// `m`'s passes under `dir`'s ablation at strength 1 (`Dsv41Model.ablation`), until `disarmPass`.
-fn armPass(m: *dsv41.Dsv41Model, dir: A) !void {
-    m.ablation = try abl.armed(ablationSpec(dir), m.cfg.hidden_size, mlx.gpuStream());
+/// `m`'s passes under `spec`'s ablation (`Dsv41Model.ablation`), until `disarmPass`.
+fn armPass(m: *dsv41.Dsv41Model, spec: abl.Spec) !void {
+    m.ablation = try abl.armed(spec, m.cfg.hidden_size, mlx.gpuStream());
 }
 
 fn disarmPass(m: *dsv41.Dsv41Model) void {
@@ -2391,8 +2439,8 @@ fn tpStreamWithCaches(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, g
 }
 
 /// `tpStreamWithCaches`; with `seen`, the gathers are counted into it and `gathers` only bounds them (the passes it
-/// takes to settle them all); every rank's pass under `dir`'s ablation when there is one.
-fn tpStreamSeen(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, gathers: usize, caches: ?*[][]f32, seen: ?*usize, dir: ?A) ![]f32 {
+/// takes to settle them all); every rank's pass under `spec`'s ablation when there is one.
+fn tpStreamSeen(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, gathers: usize, caches: ?*[][]f32, seen: ?*usize, spec: ?abl.Spec) ![]f32 {
     var ranks: [Group.max]*Fixture = undefined;
     var made: usize = 0;
     defer for (ranks[0..made]) |r| r.deinit();
@@ -2402,7 +2450,7 @@ fn tpStreamSeen(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, gathers
         o.tp = .{ .rank = @intCast(i), .size = @intCast(n) };
         r.* = try Fixture.init(gpa, o);
         made += 1;
-        if (dir) |d| try armPass(r.*.m, d);
+        if (spec) |a| try armPass(r.*.m, a);
     }
     Group.join(n);
     defer Group.leave();
