@@ -97,7 +97,39 @@ fn runGroupTick(sch: *Scheduler, group: []*Slot) !void {
     if (inner_err) |e| return e;
 }
 
+const Previous = @import("group_tick.zig").Previous;
+
+const Tick = struct {
+    io: std.Io,
+    last: i64,
+    stage: i64 = 0,
+    draft: i64 = 0,
+    pick: i64 = 0,
+    build: i64 = 0,
+    wait: i64 = 0,
+    accept: i64 = 0,
+    commit: i64 = 0,
+    slots: i64 = 0,
+    policy: i64 = 0,
+    launch: i64 = 0,
+    taken: bool = false,
+
+    fn lap(t: *Tick) i64 {
+        const now = io_util.nowUsMonotonic(t.io);
+        defer t.last = now;
+        return now - t.last;
+    }
+};
+
 fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
+    const Trace = struct {
+        var previous: Previous = .{};
+    };
+    const trace = env.on(.DSV41_TICK);
+    const start = if (trace) io_util.nowUsMonotonic(sch.io) else 0;
+    var tick = Tick{ .io = sch.io, .last = start };
+    const prev = if (trace) Trace.previous else undefined;
+    if (trace) Trace.previous.end = 0;
     var live: [MAX_SLOTS]*Slot = undefined;
     var gens: [MAX_SLOTS]*Generator = undefined;
     var allocs: [MAX_SLOTS]std.mem.Allocator = undefined;
@@ -123,10 +155,22 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     if (n == 0) return;
     if (n == 1) return runSingleDecodeTick(sch, live[0]);
     var results: [MAX_SLOTS]DrafterStepResult = undefined;
-    try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results[0..n] });
+    const timed = trace and n == 16;
+    const guards = if (timed) tick.lap() else 0;
+    try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results[0..n], if (timed) &tick else null });
+    const cleanup = if (timed) tick.lap() else 0;
     for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
         publishSpeculativeBlock(sch, slot, gen, r.tokens);
+    }
+    if (timed) {
+        const publish = tick.lap();
+        var ids: [16]u64 = undefined;
+        for (live[0..n], &ids) |slot, *id| id.* = slot.request_id;
+        log.info("[dspark-group] tick_us sched={d} guards={d} stage={d} draft={d} taken={d} pick={d} build={d} wait={d} accept={d} commit={d} slots={d} policy={d} launch={d} cleanup={d} publish={d}\n", .{
+            prev.interval(ids, start), guards, tick.stage, tick.draft, @intFromBool(tick.taken), tick.pick, tick.build, tick.wait, tick.accept, tick.commit, tick.slots, tick.policy, tick.launch, cleanup, publish,
+        });
+        Trace.previous = .{ .ids = ids, .end = io_util.nowUsMonotonic(sch.io) };
     }
 }
 
@@ -168,6 +212,11 @@ fn greedyHeadPicks(gens: []const *Generator, depths: []const u32, vocab: usize) 
 /// verify rows the group's pricing buys, one batched verify, its accept under its own sampling, its kept prefix.
 /// `out[k]` is `gens[k]`'s committed block, its tokens owned through `allocs[k]`.
 pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult) !void {
+    return moduleGroupRoundTimed(gens, allocs, out, null);
+}
+
+/// The timer crosses the engine/module boundary with the call, including in a split build.
+pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult, tick: ?*Tick) !void {
     const round_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const n = gens.len;
     const xfm = gens[0].xfm;
@@ -235,6 +284,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         staged[n_stage] = k;
         n_stage += 1;
     };
+    if (tick) |t| t.stage = t.lap();
     var draft_ms: f32 = 0;
     if (n_stage < 2) dsv41_mod.dropGroupAhead(mdl);
     if (n_stage > 0) {
@@ -249,7 +299,9 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             t1s[i] = gens[k].next_token_id;
         }
         var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        if (!try dsv41_mod.takeGroupAhead(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], blocks[0..n_stage]))
+        const taken = try dsv41_mod.takeGroupAhead(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], blocks[0..n_stage]);
+        if (tick) |t| t.taken = taken;
+        if (!taken)
             try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
         for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
             drafts[k].deinit(gpa);
@@ -257,6 +309,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         }
     }
     // From the drafts on the host to the verify's call: the GPU waits.
+    if (tick) |t| t.draft = t.lap();
     const pick_watch = io_util.Stopwatch.init(gens[0].timer.io);
 
     // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
@@ -301,14 +354,17 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const drafted = rows > n;
     const picks = if (mdl.head_argmax_gather) greedyHeadPicks(gens, rows_k[0..n], mdl.vocab) else null;
+    if (tick) |t| t.pick = t.lap();
     const head = try dsv41_mod.extendBatchedOutput(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted, picks);
     defer _ = mlx.mlx_array_free(head);
+    if (tick) |t| t.build = t.lap();
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
     // plain batched tick does.
     var greedy = false;
     for (gens, rows_k[0..n]) |g, b| greedy = greedy or (b > 0 and !g.dspark_stochastic);
     const best: []const i32 = if (picks != null) try readIds(gpa, head) else if (greedy) try argmaxRows(gpa, head, mdl.s) else &.{};
     defer gpa.free(best);
+    if (tick) |t| t.wait = t.lap();
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
     var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
@@ -354,6 +410,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             gens[k].sampling.draw = sp.draw;
         }
     }
+    if (tick) |t| t.accept = t.lap();
     dsv41_mod.hostRead(mdl, if (drafted) .group_verify else .group_plain);
     const verify_ms = msOf(verify_watch.read());
     cost.sample(n, rows, verify_ms);
@@ -376,6 +433,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (keeps[0..n], accepted[0..n]) |*kp, a| kp.* = a + 1;
         try dsv41_mod.finishVerifyGroup(mdl, gpa, states[0..n], ids[0..n], keeps[0..n]);
     }
+    if (tick) |t| t.commit = t.lap();
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);
         out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
@@ -405,6 +463,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         if (bucketed and kind != .stage) if (gen.dspark_pol) |*pol| pol.acc.idle();
         gen.dspark_group_rounds += 1;
     }
+    if (tick) |t| t.slots = t.lap();
     if (bucketed) {
         if (n_stage == 0) bcost.quiet();
         return;
@@ -421,7 +480,9 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             log.info("[dspark-group] measured costs: plain {d:.1} ms at 16 slots, draft rows add {d:.1} ms for the first and {d:.2} ms a row after, draft {d:.1} ms at 16 staged (block {d}); last {d} rounds a round: {d:.1} slots, {d:.1} rows, {d:.1} kept, {d:.1} staged, {d} held plain by the group; {d:.0} tok/s\n", .{ gm.plainMs(16), gm.extraMs(1), gm.rowSlope(32), gm.draftMs(16, block), block, w.rounds, w.slots / per, w.rows / per, w.kept / per, w.staged / per, w.held, 1000 * gm.rateAt(n) });
         }
         for (gens, kinds[0..n], p[0..n], rows_k[0..n]) |gen, kind, pk, b| if (kind == .stage) if (gen.dspark_pol) |*pol| gm.chargeSlot(&pol.drafting, pk[0..b], r);
+        if (tick) |t| t.policy = t.lap();
         if (env.on(.DSV41_DRAFT_AHEAD)) launchNextGroupDraft(gens, allocs, states[0..n], ids[0..n], mdl, gm);
+        if (tick) |t| t.launch = t.lap();
         return;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));

@@ -2288,9 +2288,13 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker ready ({d} MiB resident)\n", .{active >> 20});
     const d: c_int = @intCast(config.hidden_size);
+    const trace = env.on(.DSV41_TICK);
+    var tick: @import("../spec/group_tick.zig").Worker = .{};
     var steps: u64 = 0;
     while (true) {
         const msg = try recvMsg(link, 0);
+        const received = if (trace) io_util.nowUsMonotonic(io) else 0;
+        if (trace and msg[0] != OP_DSV41_TP_DRAFT and msg[0] != OP_DSV41_TP_COMMIT and msg[0] != OP_DSV41_TP_BATCH) tick = .{};
         switch (msg[0]) {
             OP_STOP => break,
             OP_RELEASE => return true,
@@ -2367,6 +2371,13 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     if (bits != 0) mask.* = try queuedRecv(link, &.{@intCast(m.vocab)}, .bool_, 0);
                 };
                 try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0, picks);
+                if (trace) {
+                    if (n != 16 or msg[3] == 0) {
+                        tick = .{};
+                    } else if (tick.batch(received, io_util.nowUsMonotonic(io), rows)) |t| {
+                        log.info("[dspark-group] worker_us rows={d} staged={d} tail={d} commit={d} bell={d} draft={d} next={d} build={d}\n", .{ t.rows, t.staged, t.tail, t.commit, t.bell, t.draft, t.next, t.build });
+                    }
+                }
                 steps += 1;
             },
             OP_DSV41_TP_DRAFT => {
@@ -2387,6 +2398,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 }
                 noteTpStep(p0s[0], 0);
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
+                if (trace) tick.draft(received, io_util.nowUsMonotonic(io), n);
             },
             OP_DSV41_TP_COMMIT => {
                 const n: usize = @intCast(msg[1]);
@@ -2403,6 +2415,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     p0s[k] = e.p0;
                 }
                 try dsv41_mod.tpWorkerCommit(m, allocator, &parked, gens[0..n], p0s[0..n]);
+                if (trace) tick.commit(received, io_util.nowUsMonotonic(io));
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
             OP_DSV41_TP_PROMPT => {
