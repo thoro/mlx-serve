@@ -17545,6 +17545,18 @@ test "dsv41 woa piece: one launch's wo_a rows are a matmul a span's regrouped wo
     try woaPieceWords();
 }
 
+test "dsv41 woa piece group y: the group as the slow part of threadgroup y gives the span matmuls' words at every tile; the planted control's next group's weight does not" {
+    defer wpiece.group_y = null;
+    wpiece.group_y = .on;
+    std.debug.print("[woa-piece] the lines below: the group as the slow part of threadgroup y (dsv41-woa-group-y)\n", .{});
+    try woaPieceWords();
+    // Planted: each group's rows on the next group's weight must fail the words check, so the launch took the mapping.
+    wpiece.group_y = .planted;
+    const planted = woaPieceWords();
+    std.debug.print("[woa-piece] planted control (the next group's weight): {s}\n", .{if (planted) |_| "the words did NOT move: the mapping was not taken" else |err| @errorName(err)});
+    if (planted) |_| return error.GroupYNotTaken else |err| if (err == error.SkipZigTest) return err;
+}
+
 test "dsv41 woa piece memfed: the same words and timings with the dense launches' full tiles on memory-fed matrix-unit calls" {
     ggemm.memfed = true;
     ggemm.dropKernels();

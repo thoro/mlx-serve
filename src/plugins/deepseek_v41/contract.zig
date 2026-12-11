@@ -2457,12 +2457,13 @@ const CombineEpi = struct {
 /// `rows` spans of grouped heads `[groups, rs, K]` (a piece's parts) by the weight `[groups, n, K]`, stored at
 /// `[rows rs, groups n]`: each output one f32 dot over K, rounded once to bf16, as MLX's matmul a span and the regroup.
 const WoaPiece = struct {
-    pub const Params = struct { tile: wpiece.Tile = wpiece.tile, rs: usize = 128, groups: usize = 2 };
+    /// `gy`: woa_piece.metal's `GY` (1: the group as the slow part of threadgroup y, `dsv41-woa-group-y`).
+    pub const Params = struct { tile: wpiece.Tile = wpiece.tile, rs: usize = 128, groups: usize = 2, gy: u32 = 0 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const t = p.tile;
         if (s.rows == 0 or s.rows > wpiece.max_parts or p.rs % t.bm != 0 or s.n == 0 or s.n % t.bn != 0 or s.k == 0 or s.k % t.bk != 0) return null;
-        var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
+        var g = metal.Geometry{ .grid = wpiece.grid(t, s.rows * p.rs, s.n, p.groups, p.gy != 0), .tg = .{ 32, ci(t.wn), ci(t.wm) } };
         g.out(&.{ ci(s.rows * p.rs), ci(p.groups * s.n) }, act);
         g.dtype("T", act);
         g.int("BM", t.bm);
@@ -2471,6 +2472,7 @@ const WoaPiece = struct {
         g.int("WM", t.wm);
         g.int("WN", t.wn);
         g.int("SWZ", t.swz);
+        g.int("GY", p.gy);
         return g;
     }
 
@@ -6068,6 +6070,15 @@ fn registerStreamed(set: *kc.Set) !void {
             .served = woa_shapes,
         });
     }
+    try kit.add(set, WoaPiece, &woa_piece_l, .{ .tile = wpiece.sweep[0], .gy = 1 }, .{
+        .name = "dsv41 woa piece (the group in threadgroup y: dsv41-woa-group-y, 64 x 128)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .nax = true,
+        .replaces = "MLX's regular NAX matmul a span, then the regroup",
+        .served = woa_shapes,
+    });
     inline for (.{ gather_served, gather_served_rank }, .{ "", ", a tensor rank's 32 heads" }) |served, at| try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
         .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail" ++ at ++ ")",
         .accum = .f32,

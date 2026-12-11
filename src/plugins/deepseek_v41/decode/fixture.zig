@@ -2568,6 +2568,42 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
+test "dsv41 woa group y keeps both ranks' prompt stream, mix and caches word for word; the planted control's next group's weight does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const dense = @import("../prompt/dense_tiles.zig");
+    const woa = @import("../prompt/woa_piece.zig");
+    const gpa = std.testing.allocator;
+    defer woa.group_y = null;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .dense_t = dense.pair };
+    const rows = 8192;
+    const in = blk: {
+        const f = try Fixture.init(gpa, opts);
+        defer f.deinit();
+        break :blk try Input.of(f, rows);
+    };
+    defer in.deinit();
+    const scatters = splitScatters(opts, rows);
+    woa.group_y = .off;
+    var reference: [][]f32 = undefined;
+    const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, reference);
+    for ([_]woa.GroupY{ .on, .planted }) |gy| {
+        woa.group_y = gy;
+        var caches: [][]f32 = undefined;
+        const got = try tpChunked(gpa, opts, in, &.{rows}, scatters, &caches);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, caches);
+        const same = try sameStream(gpa, if (gy == .on) "woa group y" else "woa group y planted", want, got);
+        if (gy == .planted) {
+            try std.testing.expect(!same);
+            continue;
+        }
+        try std.testing.expect(same);
+        try expectSameF32s(reference, caches);
+    }
+}
+
 test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
