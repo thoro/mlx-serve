@@ -61,6 +61,8 @@ pub const Opts = struct {
     plan: bool = false,
     /// A step's short expert tail rides the call before it (`Dsv41Model.tail_ride`).
     tail_ride: bool = false,
+    /// A split layer's compressor spans in one launch (`Dsv41Model.comp_mem16`), where MLX's TF32 matmul runs on NAX.
+    comp_mem16: bool = false,
     moe_rows: ?usize = null,
     /// The prompt paths a tensor pair's load takes, set on the model here: `Dsv41Model.out_piece`, `combine_epi`,
     /// `moe_csort`, `hc_t` and `dense_t`. `dense_keep`: the encoder layers' dense weights kept from the load.
@@ -72,8 +74,6 @@ pub const Opts = struct {
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
-    /// A split layer's compressor spans in one launch (`Dsv41Model.comp_mem16`), where MLX's TF32 matmul runs on NAX.
-    comp_mem16: bool = false,
 };
 
 /// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
@@ -2571,6 +2571,32 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
     }
 }
 
+test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192 };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    for ([_]usize{ 8192, 16384, 7001 }) |rows| {
+        const in = try Input.of(source, rows);
+        defer in.deinit();
+        for ([_]bool{ false, true }) |pair| {
+            var plain: [][]f32 = undefined;
+            const want = try csortStream(gpa, o, in, rows, pair, &plain);
+            defer _ = mlx.mlx_array_free(want);
+            defer freeF32s(gpa, plain);
+            var counting = o;
+            counting.moe_csort = true;
+            var counted: [][]f32 = undefined;
+            const got = try csortStream(gpa, counting, in, rows, pair, &counted);
+            defer _ = mlx.mlx_array_free(got);
+            defer freeF32s(gpa, counted);
+            try std.testing.expect(try sameWords(want, got));
+            try expectSameF32s(plain, counted);
+        }
+    }
+}
+
 test "dsv41 comp mem16 keeps both ranks' prompt stream and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
     const csplit = @import("../prompt/comp_split.zig");
@@ -2599,32 +2625,6 @@ test "dsv41 comp mem16 keeps both ranks' prompt stream and caches word for word"
     try std.testing.expect(csplit.engaged);
     try std.testing.expect(try sameStream(gpa, "comp mem16", want, got));
     try expectSameF32s(reference, caches);
-}
-
-test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    const o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_sum_run = 2, .moe_rows = 8192 };
-    const source = try Fixture.init(gpa, o);
-    defer source.deinit();
-    for ([_]usize{ 8192, 16384, 7001 }) |rows| {
-        const in = try Input.of(source, rows);
-        defer in.deinit();
-        for ([_]bool{ false, true }) |pair| {
-            var plain: [][]f32 = undefined;
-            const want = try csortStream(gpa, o, in, rows, pair, &plain);
-            defer _ = mlx.mlx_array_free(want);
-            defer freeF32s(gpa, plain);
-            var counting = o;
-            counting.moe_csort = true;
-            var counted: [][]f32 = undefined;
-            const got = try csortStream(gpa, counting, in, rows, pair, &counted);
-            defer _ = mlx.mlx_array_free(got);
-            defer freeF32s(gpa, counted);
-            try std.testing.expect(try sameWords(want, got));
-            try expectSameF32s(plain, counted);
-        }
-    }
 }
 
 test "dsv41 pool hold: a prompt chunk over the buffers another chunk left in MLX's pool keeps one and two ranks' stream, mix and caches word for word" {
