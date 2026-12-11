@@ -2728,6 +2728,21 @@ const MarkovShardStep = struct {
         for (0..K) |j| pairs[MK_NT * 2 + j] = if (j + 1 < K) k.in(5)[j] else @floatFromInt(p);
         return mkPairsBytes(ar, pairs);
     }
+
+    /// The stated rule: every pair and token is the op chain's (its row's argmax order: NaN first, then the larger value,
+    /// then the lower index), a NaN value any NaN.
+    pub fn check(k: anytype, _: spec.Gate) !?[]const u8 {
+        const want = try replaced(k);
+        const got = k.rig.outputBytes();
+        if (got.len != want.len) return "a size apart from the op chain's";
+        for (0..got.len / 4) |i| {
+            const g = std.mem.readInt(u32, got[4 * i ..][0..4], .little);
+            const w = std.mem.readInt(u32, want[4 * i ..][0..4], .little);
+            const nans = i < MK_NT * 2 and i % 2 == 0 and std.math.isNan(@as(f32, @bitCast(g))) and std.math.isNan(@as(f32, @bitCast(w)));
+            if (g != w and !nans) return std.fmt.bufPrint(&k.msg, "word {d} is {x} where the op chain gives {x}", .{ i, g, w }) catch "word";
+        }
+        return null;
+    }
 };
 
 /// kernels/markov_shard_best.metal: a rank's best of one step's threadgroup pairs as the op chain hands it to the
@@ -2736,7 +2751,6 @@ const MarkovShardBest = struct {
     pub const Params = struct {};
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.rows != 1) return null;
         var g = metal.Geometry{ .grid = .{ ci(mplan.step_threads), 1, 1 }, .tg = .{ ci(mplan.step_threads), 1, 1 } };
         g.out(&.{ 1, 2 }, .float32);
         g.int("NT", MK_NT);
@@ -5546,6 +5560,7 @@ fn registerMarkovShard(set: *kc.Set) !void {
         .out = .u32,
         .outs = &.{ .{ .elem = .u32, .count = mksPairCount }, .{ .elem = .u32, .count = mksToks } },
         .replaces = "a tensor rank's draft op chain (take, matmul, cast, add) and its row's argmax",
+        .nan = .{ .stated = "the pairs and tokens are the op chain's at planted NaNs and infinities (a NaN value any NaN)" },
         .served = &.{ .{ .rows = 1, .n = 20000, .k = 256 }, .{ .rows = 2, .n = 20000, .k = 256 }, .{ .rows = 5, .n = 20000, .k = 256 } },
     });
     try kit.add(set, MarkovShardBest, &markov_shard_best_l, .{}, .{
