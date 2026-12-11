@@ -25,8 +25,9 @@ inline void dec_radix(const thread uint (&kk)[N], uint krem, threadgroup atomic_
     threadgroup atomic_uint* next = hist + ((pass + 1) & 1) * 256;
     for (uint b = tid; b < 256; b += TG) metal::atomic_store_explicit(next + b, 0u, metal::memory_order_relaxed);
 #ifdef DEC_RADIX_AGG
-    // A simdgroup adds each bin its lanes hit once, with the count of those lanes: the same counts with far fewer
-    // atomics where a row's keys share a few top digits.
+    // Pass 0 (the top digit, which a row's keys mostly share): a simdgroup adds each bin its lanes hit once, with the
+    // count of those lanes; the same counts with far fewer atomics. Later passes as below.
+    if (pass == 0) {
     #pragma clang loop unroll(full)
     for (int e = 0; e < N; ++e) {
       bool todo = (kk[e] & hmask) == prefix;
@@ -42,6 +43,11 @@ inline void dec_radix(const thread uint (&kk)[N], uint krem, threadgroup atomic_
         if (lane == uint(lead)) metal::atomic_fetch_add_explicit(h + lb, metal::popcount(same), metal::memory_order_relaxed);
         todo = todo && !mine;
       }
+    }
+    } else {
+    #pragma clang loop unroll(full)
+    for (int e = 0; e < N; ++e)
+      if ((kk[e] & hmask) == prefix) metal::atomic_fetch_add_explicit(h + ((kk[e] >> shift) & 255u), 1u, metal::memory_order_relaxed);
     }
 #else
     #pragma clang loop unroll(full)
