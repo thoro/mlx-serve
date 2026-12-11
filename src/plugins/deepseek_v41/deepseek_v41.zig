@@ -21690,6 +21690,7 @@ test "dsv41 moe act rows: every bf16 gate against edge, random and every bf16 up
     defer fx.deinit();
     const m = fx.m;
     try buildActRows(m);
+    std.debug.print("[moe-act-rows] built\n", .{});
     const limit = m.cfg.dsv4_swiglu_limit;
     const R = 256;
     const N = 256;
@@ -21731,9 +21732,14 @@ test "dsv41 moe act rows: every bf16 gate against edge, random and every bf16 up
         const us = try sc.slice(y, -1, N, 2 * N);
         const chain = try sc.astype(try clampedSwiglu(&sc, gs, us, limit), .bfloat16);
         const chain_w = try sc.astype(try sc.mul(try clampedSwiglu(&sc, gs, us, limit), try sc.reshape(wts, &.{ R, 1 })), .bfloat16);
-        const got = (try actRows(&sc, m, y, null)).?;
-        const got_w = (try actRows(&sc, m, y, wts)).?;
-        try evalAll(&.{ chain, chain_w, got, got_w });
+        std.debug.print("[moe-act-rows] set {d}: built the chain\n", .{set});
+        const got = (try actRows(&sc, m, y, null)) orelse return error.TestUnexpectedResult;
+        const got_w = (try actRows(&sc, m, y, wts)) orelse return error.TestUnexpectedResult;
+        std.debug.print("[moe-act-rows] set {d}: launched\n", .{set});
+        try evalAll(&.{ chain, chain_w });
+        std.debug.print("[moe-act-rows] set {d}: chain evaluated\n", .{set});
+        try evalAll(&.{ got, got_w });
+        std.debug.print("[moe-act-rows] set {d}: kernel evaluated\n", .{set});
         const apart = try wordsApartNan(chain, got);
         const apart_w = try wordsApartNan(chain_w, got_w);
         if (apart != 0 or apart_w != 0) std.debug.print("[moe-act-rows] up set {d}: {d} / {d} words apart (unweighted / weighted)\n", .{ set, apart, apart_w });
@@ -21744,7 +21750,7 @@ test "dsv41 moe act rows: every bf16 gate against edge, random and every bf16 up
             const kept = m.act_rows_sig;
             defer m.act_rows_sig = kept;
             m.act_rows_sig = try sc.keep(try sc.view(try sc.add(try sc.view(kept, .uint32), try sc.u(1)), .float32));
-            try testing.expect(try wordsApartNan(chain_w, (try actRows(&sc, m, y, wts)).?) > 0);
+            try testing.expect(try wordsApartNan(chain_w, (try actRows(&sc, m, y, wts)) orelse return error.TestUnexpectedResult) > 0);
         }
     }
 }
@@ -21787,6 +21793,7 @@ test "dsv41 moe act rows: a lone draft and a 5-state block-3 draft with the swit
             m.act_rows = if (arm == 0) null else kern;
             var t = t1s;
             if (arm == 2) t[0] = (t[0] + 1) % @as(u32, @intCast(m.vocab));
+            std.debug.print("[moe-act-rows] draft states={d} arm={d}\n", .{ n, arm });
             try dsparkDraftBatched(m, gpa, ptrs[0..n], gens[0..n], t[0..n], true, arms[arm][0..n]);
             done += 1;
         }
