@@ -1948,8 +1948,9 @@ fn dsv41DraftShard(io: std.Io, config: *const model_mod.ModelConfig, model_dir: 
     return cfg.dsparkStages() > 0 and dsv41_mod.dsparkWanted(cfg, null, config.mtp_override) and dsv41_mod.packShipsStages(io, model_dir);
 }
 
-/// Host: a sharded DSpark draft over the states `gens`, each at `p0s[k]` drafting from `t1s[k]` (a batch body with one
-/// id a state). Its sums are not a step's: the tally restarts with no rows, so the next step logs only its own.
+/// Host: a sharded DSpark draft over the states `gens`, each at `p0s[k]` drafting `block` tokens from `t1s[k]` (a batch
+/// body with one id a state, the block in the header). Its sums are not a step's: the tally restarts with no rows, so
+/// the next step logs only its own.
 fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32, block: usize) anyerror!void {
     const self = try tpPeer();
     noteTpStep(p0s[0], 0);
