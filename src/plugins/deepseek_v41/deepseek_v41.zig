@@ -24799,6 +24799,118 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
     }
 }
 
+test "dsv41 verify sizes ubench: a tensor rank's 16-state verify at 33 row counts, each first at a new count and then again, MLX's pool after each, and a second sweep in another order: what a round at a row count the pool has not seen costs (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const diag = env.override(.MLX_SERVE_DIAG, xa_decode_diag);
+    defer diag.restore();
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const lo = 2;
+    const hi = 14;
+    const nl = hi - lo;
+    const lens: [region_rows]usize = .{ 40, 64, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 400, 410, 420 };
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    var sts: [region_rows]State = undefined;
+    var made: usize = 0;
+    defer for (sts[0..made]) |*st| st.deinit();
+    try verifyStatesAtForTest(fx, gpa, lens, &sts, &made);
+    var states: [region_rows]*State = undefined;
+    for (&states, &sts) |*p, *st| p.* = st;
+    var marks: [region_rows][nl]LayerMark = undefined;
+    for (states, &marks) |st, *row| for (row, lo..hi) |*mk, li| {
+        mk.* = LayerMark.of(&st.layers[li]);
+    };
+    defer for (&marks) |*row| for (row) |*mk| mk.deinit();
+    const held = try gpa.alloc(A, 4 * region_rows + 2);
+    defer freeHeld(gpa, held);
+    @memset(held, none);
+    const Pass = struct {
+        /// The 12 layers over `R` rows (state k takes R / 16 rows, one more for the first R % 16), each layer handed to
+        /// the GPU as it is built, to the end: us.
+        fn run(f: anytype, mm: *Dsv41Model, g: std.mem.Allocator, sts_: *const [region_rows]*State, mks: *[region_rows][nl]LayerMark, hd: []A, R: usize) !f64 {
+            var offs: [region_rows + 1]usize = undefined;
+            offs[0] = 0;
+            for (0..region_rows) |k| offs[k + 1] = offs[k] + R / region_rows + @intFromBool(k < R % region_rows);
+            var sp = spansOf(hd, region_rows, 0, 1, R, 0);
+            sp.whole = hd[hd.len - 2 ..][0..2];
+            sp.offs = &offs;
+            const x = try f.stream(R);
+            defer _ = mlx.mlx_array_free(x);
+            const pre0 = try f.cpre(R);
+            defer _ = mlx.mlx_array_free(pre0);
+            try evalAll(&.{ x, pre0 });
+            var sc = Scope.init(g, mm.s);
+            defer sc.deinit();
+            hold(&sp.whole[0], x);
+            hold(&sp.whole[1], pre0);
+            for (0..region_rows) |k| {
+                const a, const z = sp.bounds(k);
+                hold(&sp.xs[k], try sc.slice(x, 0, a, z));
+                hold(&sp.pres[k], try sc.slice(pre0, 0, a, z));
+                hold(&sp.topks[k], none);
+                hold(&sp.cands[k], none);
+            }
+            const t0 = monoUs();
+            for (lo..hi) |li| {
+                try batchedLayer(mm, g, sts_, &sp, li, null);
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(g);
+                for (hd[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(g, v);
+                for (sts_) |st| try appendLayerState(g, &ev, &st.layers[li]);
+                const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_async_eval(vec));
+            }
+            try evalAll(sp.whole);
+            const us: f64 = @floatFromInt(monoUs() - t0);
+            for (sts_, mks) |st, *row| for (row, lo..hi) |*mk, li| mk.rewind(&st.layers[li]);
+            for (hd) |*v| holdOwned(v, none);
+            return us;
+        }
+    };
+    // Warm every kernel at the widths first (a compile is not a pool miss), then return the pool.
+    for (33..66) |R| _ = try Pass.run(fx, m, gpa, &states, &marks, held, R);
+    _ = mlx.mlx_clear_cache();
+    var cold: [33]f64 = undefined;
+    var warm: [33]f64 = undefined;
+    var pool_mb: [33]usize = undefined;
+    for (33..66, 0..) |R, i| {
+        cold[i] = try Pass.run(fx, m, gpa, &states, &marks, held, R);
+        warm[i] = try Pass.run(fx, m, gpa, &states, &marks, held, R);
+        var pool: usize = 0;
+        _ = mlx.mlx_get_cache_memory(&pool);
+        pool_mb[i] = pool >> 20;
+    }
+    // Again in another order, every count seen.
+    var again: [33]f64 = undefined;
+    for (0..33) |j| {
+        const i = (j * 7) % 33;
+        again[i] = try Pass.run(fx, m, gpa, &states, &marks, held, 33 + i);
+    }
+    var sc_: f64 = 0;
+    var sw: f64 = 0;
+    var sa: f64 = 0;
+    for (cold, warm, again) |c, w, a| {
+        sc_ += c;
+        sw += w;
+        sa += a;
+    }
+    var line: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    for (pool_mb, 33..) |p, R| if (R % 4 == 1) w.print(" {d}:{d}", .{ R, p }) catch break;
+    std.debug.print("\n[verify-sizes] layers {d}..{d}, R 33..65: a pass at a new count {d:.3} ms, again {d:.3} ms, a second sweep {d:.3} ms (means)\n", .{ lo, hi - 1, sc_ / 33e3, sw / 33e3, sa / 33e3 });
+    var cap: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cap, std.math.maxInt(usize) >> 1);
+    var cap_was: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cap_was, cap);
+    std.debug.print("\n[verify-sizes] MLX pool MB after each count (cap {d} MB):{s}\n", .{ cap >> 20, w.buffered() });
+}
+
 test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 and 6 rows, the short picks against today (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
