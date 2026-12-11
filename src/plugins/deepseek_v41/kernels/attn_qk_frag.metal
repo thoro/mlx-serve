@@ -10,8 +10,12 @@ constexpr int HS = 32;
 const int l = int(threadgroup_position_in_grid.y);
 const int kt = int(threadgroup_position_in_grid.x);
 const int wp = meta[0], W = meta[1], Wk = meta[2], K = meta[3];
+#ifdef DSV41_FRAG4
+constexpr int H = 32, D = 512;
+#else
 const int H = q_shape[1];
 const int D = q_shape[2];
+#endif
 const int NK = W + K;
 const int n0 = int(simdgroup_index_in_threadgroup) * 32;
 const ushort lane = ushort(thread_index_in_simdgroup);
@@ -42,6 +46,9 @@ auto kb = op.template get_right_input_cooperative_tensor<T, T, float>();
 auto cT = op.template get_destination_cooperative_tensor<decltype(q0), metal::remove_addrspace_t<decltype(kb)>, float>();
 #pragma clang loop unroll(full)
 for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
+#ifdef DSV41_FRAG4
+#pragma clang loop unroll_count(4)
+#endif
 for (int d = 0; d < D; d += 32) {
 #pragma clang loop unroll(full)
   for (int kq = 0; kq < 4; ++kq) {

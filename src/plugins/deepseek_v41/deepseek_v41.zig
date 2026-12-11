@@ -1972,21 +1972,22 @@ pub const GatherAttn = struct {
         qk: mlx.mlx_fast_metal_kernel,
         qk_ring: mlx.mlx_fast_metal_kernel,
         pv: Pv32,
+        four: bool,
 
-        fn init(plant: bool) !Frag {
+        fn init(plant: bool, comptime four: bool) !Frag {
             const pa = std.heap.page_allocator;
             const v: u2 = if (plant) 2 else 0;
-            const qk_text = try acore.rewrite(pa, acore.qk_frag_source, if (plant) &acore.qk_frag_plant else &.{});
+            const qk_text = try acore.rewrite(pa, if (four) acore.qk_frag4_source else acore.qk_frag_source, if (plant) &acore.qk_frag_plant else &.{});
             defer pa.free(qk_text);
-            const pv_text = try acore.rewrite(pa, acore.pv_frag_source, if (plant) &acore.pv_frag_plant else &.{});
+            const pv_text = try acore.rewrite(pa, if (four) acore.pv_frag4_source else acore.pv_frag_source, if (plant) &acore.pv_frag_plant else &.{});
             defer pa.free(pv_text);
-            const qk = try buildKernel(kname("dsv41_attn_qk_frag", v), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qk_text.ptr, MPP_HEADER);
+            const qk = try buildKernel(kname(if (four) "dsv41_attn_qk_frag4" else "dsv41_attn_qk_frag", v), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qk_text.ptr, MPP_HEADER);
             errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
             const t_ring = try sat.twins.derive(pa, qk_text, MPP_HEADER, &.{.{ .name = "s", .mtype = "float" }}, &.{});
             defer pa.free(t_ring);
-            const qk_ring = try buildKernel(kname("dsv41_attn_qk_frag_ring", v), &.{ "q", "kw", "comp", "picks", "meta", "qt", "s_dst", "dep", "soff" }, &.{"carrier"}, t_ring.ptr, MPP_HEADER);
+            const qk_ring = try buildKernel(kname(if (four) "dsv41_attn_qk_frag4_ring" else "dsv41_attn_qk_frag_ring", v), &.{ "q", "kw", "comp", "picks", "meta", "qt", "s_dst", "dep", "soff" }, &.{"carrier"}, t_ring.ptr, MPP_HEADER);
             errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_ring);
-            return .{ .qk = qk, .qk_ring = qk_ring, .pv = try Pv32.initText(pv_text, "dsv41_attn_pv_frag", v) };
+            return .{ .qk = qk, .qk_ring = qk_ring, .four = four, .pv = try Pv32.initText(pv_text, if (four) "dsv41_attn_pv_frag4" else "dsv41_attn_pv_frag", v) };
         }
         fn deinit(k: *Frag) void {
             _ = mlx.mlx_fast_metal_kernel_free(k.qk);
@@ -2086,6 +2087,7 @@ pub const GatherAttn = struct {
     pub fn init() !GatherAttn {
         const win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
         if (win.qk or win.pv or win.pv32) log.info("deepseek_v41: attention reads window keys where they lie: scores {}, heads {}; a 32-head rank's heads in one call: {} (dsv41-attn-win)\n", .{ win.qk, win.pv, win.pv32 });
+        if (win.frag4) log.info("deepseek_v41: attention unrolls four score steps and stores grouped heads four channels at a time (dsv41-attn-win=frag4)\n", .{});
         if (win.frag) log.info("deepseek_v41: a 32-head rank's attention scores and heads load their keys as fragments, nothing staged (dsv41-attn-win=frag)\n", .{});
         var g = try initWin(win);
         g.order = env.on(.DSV41_ATTN_ORDER);
@@ -2144,7 +2146,7 @@ pub const GatherAttn = struct {
         };
         var pv32: ?Pv32 = if (win.pv32) try Pv32.init(pv_src, if (win.plant) 2 else if (win.pv) 1 else 0, win.plant) else null;
         errdefer if (pv32) |*k| k.deinit();
-        var frag: ?Frag = if (win.frag) try Frag.init(win.plant) else null;
+        var frag: ?Frag = if (win.frag4) try Frag.init(win.plant, true) else if (win.frag) try Frag.init(win.plant, false) else null;
         errdefer if (frag) |*k| k.deinit();
         return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .flash = flash, .flash_heads = flash_heads, .pv32 = pv32, .frag = frag, .ring = try RingTwins.init(pv_src, qkt_text, vq, vp) };
     }
@@ -4736,7 +4738,7 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
     // attn_core.zig: pv's launch, the stock four simdgroups of 16 heads or a 32-head rank's two of 32.
-    const frag: ?*const GatherAttn.Frag = if (g.frag) |*k| (if (GatherAttn.Frag.serves(H, D, NK)) k else null) else null;
+    const frag: ?*const GatherAttn.Frag = if (g.frag) |*k| (if (GatherAttn.Frag.serves(H, D, NK) and (!k.four or acore.frag4Shape(D, og, m.cfg.dsv4_rope_head_dim))) k else null) else null;
     const pv32: ?*const GatherAttn.Pv32 = if (frag) |k| &k.pv else if (g.pv32) |*k| (if (H == acore.pv32_heads) k else null) else null;
     const pv_ln = if (frag != null) acore.launchSgs(ci(D / acore.frag_tile), ci(L), 4) else if (pv32 != null) acore.launchSgs(ci(D / 64), ci(L), 2) else acore.launch(.{ ci(D / 64 * 128), ci(L) }, true);
     const pv_hs: c_int = if (pv32 != null) acore.pv32_heads else hs;
@@ -17779,6 +17781,8 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
         .{ .win = .{ .pv32 = true, .plant = true }, .same = false },
         .{ .win = .{ .frag = true }, .same = true },
         .{ .win = .{ .frag = true, .plant = true }, .same = false },
+        .{ .win = .{ .frag4 = true }, .same = true },
+        .{ .win = .{ .frag4 = true, .plant = true }, .same = false },
     };
     // An arm whose kernels do not build is named and skipped, so the others still report; the test then fails.
     var ms: [arms.len]?Dsv41Model = @splat(null);
@@ -17786,7 +17790,7 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
     var unbuilt: usize = 0;
     for (arms, &ms) |arm, *m| {
         m.* = attnWinModel(arm.win) catch |e| blk: {
-            std.debug.print("\n[attn-win] scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: not built ({s})\n", .{ arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.plant, @errorName(e) });
+            std.debug.print("\n[attn-win] scores direct {} heads direct {} heads 32 a call {} fragments {} frag4 {} plant {}: not built ({s})\n", .{ arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.frag4, arm.win.plant, @errorName(e) });
             unbuilt += 1;
             break :blk null;
         };
@@ -17843,7 +17847,7 @@ test "dsv41 attn win: window keys read where they lie give the staged kernels' h
             }
             const same = try fixture.sameWords(want, o);
             // A read one key off moves the words wherever a window is read directly: every case has such rows.
-            std.debug.print("\n[attn-win] rows {d} wp {d} picks {d}: scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: same words {} (want {})\n", .{ c.rows, c.wp, c.picks, arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.plant, same, arm.same });
+            std.debug.print("\n[attn-win] rows {d} wp {d} picks {d}: scores direct {} heads direct {} heads 32 a call {} fragments {} frag4 {} plant {}: same words {} (want {})\n", .{ c.rows, c.wp, c.picks, arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.frag4, arm.win.plant, same, arm.same });
             wrong += @intFromBool(same != arm.same);
         }
     }
@@ -17858,9 +17862,9 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     defer sc.deinit();
     // `ordered`: every four spans' scores committed, then their probabilities, before their heads (`AttnStages`, as a
     // piece of the pair's split does under dsv41-attn-order); every arm commits its heads four spans at a time.
-    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .pv32 = true }, .{ .qk = true, .pv32 = true }, .{ .frag = true }, .{}, .{ .qk = true, .pv32 = true }, .{ .frag = true } };
-    const ordered = [_]bool{ false, false, false, false, false, false, false, true, true, true };
-    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "heads 32 a call", "scores direct, heads 32 a call", "fragments", "staged, stage by stage", "scores direct, heads 32 a call, stage by stage", "fragments, stage by stage" };
+    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .pv32 = true }, .{ .qk = true, .pv32 = true }, .{ .frag = true }, .{}, .{ .qk = true, .pv32 = true }, .{ .frag = true }, .{ .frag4 = true }, .{ .frag4 = true } };
+    const ordered = [_]bool{ false, false, false, false, false, false, false, true, true, true, false, true };
+    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "heads 32 a call", "scores direct, heads 32 a call", "fragments", "staged, stage by stage", "scores direct, heads 32 a call, stage by stage", "fragments, stage by stage", "frag4", "frag4, stage by stage" };
     var ms: [wins.len]?Dsv41Model = @splat(null);
     defer for (&ms) |*m| if (m.*) |*v| v.attn_gather.?.deinit();
     for (wins, &ms) |w, *m| m.* = attnWinModel(w) catch null;
@@ -17887,7 +17891,7 @@ test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the w
     const q = try rnd.f(&sc, key, &.{ rows, H, D }, .bfloat16, 4);
     const qt = try rnd.f(&sc, key, &.{ rows, H, 64 }, .bfloat16, 4);
     const win = try rnd.f(&sc, key, &.{ rows + W - 1, D }, .bfloat16, 1);
-    const p0 = 98304;
+    const p0 = 950272;
     const comp = try rnd.f(&sc, key, &.{ (p0 + rows) / 2, D }, .bfloat16, 1);
     try evalAll(&.{ sink, q, qt, win, inv, comp });
     const ids = try gpa.alloc(i32, rows * K);

@@ -67,7 +67,7 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
     return rewrite(a, stock, &pv64_subs);
 }
 
-/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all|frag`: which launches read a row's window keys
+/// `MLX_SERVE_DIAG=dsv41-attn-win=qk|pv|both|pv32|pv32win|qkpv32|all|frag|frag4`: which launches read a row's window keys
 /// where they lie (`qk`, `pv`), whether a 32-head rank's heads take all 32 heads in one tensor-op call (`pv32`), or
 /// (`frag`, in place of the others) a 32-head rank's scores and heads run on the fragment kernels below.
 /// `qkpv32` = qk + pv32. `plant`: a test's control, the direct read one key off, the 32-head call's staged keys in
@@ -77,6 +77,7 @@ pub const Win = struct {
     pv: bool = false,
     pv32: bool = false,
     frag: bool = false,
+    frag4: bool = false,
     plant: bool = false,
 
     pub fn parse(v: ?[]const u8) ?Win {
@@ -88,6 +89,7 @@ pub const Win = struct {
         if (std.mem.eql(u8, t, "pv32win")) return .{ .pv = true, .pv32 = true };
         if (std.mem.eql(u8, t, "qkpv32")) return .{ .qk = true, .pv32 = true };
         if (std.mem.eql(u8, t, "all")) return .{ .qk = true, .pv = true, .pv32 = true };
+        if (std.mem.eql(u8, t, "frag4")) return .{ .frag4 = true };
         if (std.mem.eql(u8, t, "frag")) return .{ .frag = true };
         return null;
     }
@@ -103,6 +105,14 @@ pub const frag_heads = 32;
 pub const frag_tile = 128;
 pub const qk_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_frag.metal");
 pub const pv_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_pv_frag.metal");
+pub const qk_frag4_source = "#define DSV41_FRAG4 1\n" ++ qk_frag_source;
+pub const pv_frag4_source = "#define DSV41_FRAG4 1\n" ++ pv_frag_source;
+
+/// The grouped store rotates full groups of four adjacent channels.
+pub fn frag4Shape(d: usize, groups: usize, rope: usize) bool {
+    return d == 512 and groups == 4 and rope <= d and rope % 4 == 0;
+}
+
 /// The planted controls: a lane's four keys loaded in the reverse order.
 pub const qk_frag_plant = [_]Sub{.{ .old = "  const int c = kt * KT + n0 + r8 + 8 * kq;\n", .new = "  const int c = kt * KT + n0 + r8 + 8 * (3 - kq);\n" }};
 pub const pv_frag_plant = [_]Sub{.{ .old = "    const int c = ks * 32 + r8 + 8 * kq;\n", .new = "    const int c = ks * 32 + r8 + 8 * (3 - kq);\n" }};
@@ -345,4 +355,13 @@ test "attn_core win: the window reads rewrite the stock texts once, pv still der
     try testing.expectEqual(Win{ .qk = true, .pv = true }, Win.parse("both").?);
     try testing.expectEqual(Win{}, Win.parse(null).?);
     try testing.expectEqual(@as(?Win, null), Win.parse("1"));
+}
+
+test "attn_core frag4: only the 512-channel shape with complete groups of four uses vector stores" {
+    const w = Win.parse("frag4") orelse return error.MissingFrag4;
+    try testing.expect(w.frag4 and !Win.parse("frag").?.frag4);
+    try testing.expect(frag4Shape(512, 4, 64));
+    try testing.expect(!frag4Shape(256, 4, 64));
+    try testing.expect(!frag4Shape(512, 8, 64));
+    try testing.expect(!frag4Shape(512, 4, 62));
 }

@@ -5418,7 +5418,9 @@ const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 /// attn_core.zig's fragment kernels: nothing in threadgroup memory.
 const qk_frag_l = metal.Launch{ .name = "dsv41_attn_qk_frag", .inputs = qk_t_l.inputs, .outputs = &.{"s"}, .source = acore.qk_frag_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const qk_frag4_l = metal.Launch{ .name = "dsv41_attn_qk_frag4", .inputs = qk_t_l.inputs, .outputs = &.{"s"}, .source = acore.qk_frag4_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_frag_l = metal.Launch{ .name = "dsv41_attn_pv_frag", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = acore.pv_frag_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const pv_frag4_l = metal.Launch{ .name = "dsv41_attn_pv_frag4", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = acore.pv_frag4_source, .header = v41.MPP_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
 /// pv as the model serves it: attn_core.zig's DT-64 rewrite of the stock text (`derivePv64`, at load), made here at
@@ -6275,6 +6277,33 @@ fn registerStreamed(set: *kc.Set) !void {
     });
     try kit.add(set, AttnPv, &pv_frag_l, .{ .frag = true, .grouped = true, .og = 4 }, .{
         .name = "dsv41 attn_pv_frag grouped (inverse rope, wo_a layout)",
+        .accum = .f32,
+        .depth = depthGather,
+        .ops = 4,
+        .out = .bf16,
+        .nax = true,
+        .served = gather_served_rank,
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
+    });
+    try kit.add(set, AttnQkT, &qk_frag4_l, .{ .frag = true }, .{
+        .name = "dsv41 attn_qk_frag4 (a tensor rank's 32 heads, the keys loaded as fragments)",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .nax = true,
+        .replaces = "attn_qk over the whole roped heads",
+        .served = gather_served_rank,
+    });
+    try kit.add(set, AttnPv, &pv_frag4_l, .{ .frag = true }, .{
+        .name = "dsv41 attn_pv_frag4 (a tensor rank's 32 heads, the keys loaded as fragments)",
+        .accum = .f32,
+        .depth = depthGather,
+        .out = .bf16,
+        .nax = true,
+        .served = gather_served_rank,
+    });
+    try kit.add(set, AttnPv, &pv_frag4_l, .{ .frag = true, .grouped = true, .og = 4 }, .{
+        .name = "dsv41 attn_pv_frag4 grouped (inverse rope, wo_a layout)",
         .accum = .f32,
         .depth = depthGather,
         .ops = 4,
