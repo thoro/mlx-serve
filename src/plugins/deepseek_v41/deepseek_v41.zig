@@ -713,6 +713,8 @@ pub const Dsv41Model = struct {
     moe_sb: bool = false,
     /// `dsv41-markov-shard`: a tensor rank's lone draft runs its Markov chain on `markov.chainShard` (`draftTail`).
     markov_shard: bool = false,
+    /// `dsv41-plain-commit-late`: a plain step's DSpark window rows evaluated after its logits' (`finishStep`).
+    plain_commit_late: bool = false,
     /// `dsv41-moe-act-rows`: a decode-width MoE's activation in one launch (`actRows`), and the f32 sigmoid of every
     /// bf16 value it reads; null: the op chain.
     act_rows: ?mlx.mlx_fast_metal_kernel = null,
@@ -2557,6 +2559,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.plan) log.info("deepseek_v41: chunk plan: a chunk with its Engram rows cached runs whole, halves are cut where they pad the fewest expert rows (rank 0's plan)\n", .{});
     if (m.tail_ride) log.info("deepseek_v41: tail ride: a step past {d} rows keeps no expert call under {d} rows and no router call under {d}, a prompt's tail of {d} to {d} rows is a chunk of its own (rank 0's plan)\n", .{ MOE_ROWS, seq_split.ride_rows, tailAlone(m).?.max, seq_split.ride_rows, tailAlone(m).?.max - 1 });
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
+    m.plain_commit_late = env.on(.DSV41_PLAIN_COMMIT_LATE);
+    if (m.plain_commit_late) log.info("deepseek_v41: dsv41-plain-commit-late: a plain step's DSpark window rows go to the GPU in an evaluation of their own after its logits'\n", .{});
     m.markov_shard = env.on(.DSV41_MARKOV_SHARD) and m.draft_shard and mlx.streamIsGpu(s);
     if (m.markov_shard) log.info("deepseek_v41: dsv41-markov-shard: a tensor rank's lone draft runs its Markov chain in two launches a position and one more, around the same gathers\n", .{});
     m.streamed_experts = opts.streamed_experts;
@@ -8436,12 +8440,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     const logits = if (exact_head) try headRows(&sc, m, h) else if (want == .greedy_ids) try headIds(&sc, m, h, false, .{}, &.{}) else try headLogits(&sc, m, h, false);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
-    try ev.append(gpa, logits);
-    for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
-    for (st.ds) |r| try ev.append(gpa, r.buf);
-    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_async_eval(vec));
+    try finishStep(gpa, m, st, logits, L, &ev);
     if (prof) |*p| {
         try p.lap(.final, ev.items);
         p.report(if (m.tp) |t| t.rank else 0, p0, L, if (prefetch) |pf| pf.waited_ms else null);
@@ -8453,6 +8452,21 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         digestLog(m, dg.items);
     }
     return sc.out(logits);
+}
+
+/// A step's last evaluation (its list left in `ev`): the logits, the layers' state and the DSpark windows. With
+/// `plain_commit_late` a decode-width step without an open verify hands the window rows over in an evaluation of their
+/// own right after: the same ops, but the logits' signal no longer waits for the window commit, which runs while the
+/// host reads the token.
+fn finishStep(gpa: std.mem.Allocator, m: *const Dsv41Model, st: *State, logits: A, L: usize, ev: *std.ArrayList(A)) !void {
+    try ev.append(gpa, logits);
+    for (st.layers) |*ls| try appendLayerState(gpa, ev, ls);
+    const late = m.plain_commit_late and L <= region_rows and st.verify == null;
+    if (!late) for (st.ds) |r| try ev.append(gpa, r.buf);
+    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_async_eval(vec));
+    if (late) try evalWindows(gpa, &.{st});
 }
 
 fn monoUs() i64 {
@@ -21394,6 +21408,101 @@ test "dsv41 commit exact: 2, 7 and 16 states' keeps of 1 to 5 rows write the DSp
                 try testing.expectEqual(!(arm == 1 and k == 1), same);
             }
         };
+    }
+}
+
+/// A plain step's tail on the commit rig (`finishStep` as `extendChunk` runs it): the head's logits over `h`, the
+/// window commit of `mh` at `p0`, the step's evaluation; then the logits and each stage's window row at `p0` read back.
+const PlainTail = struct { logits: []f32, rows: []f32 };
+fn plainTail(gpa: std.mem.Allocator, m: *Dsv41Model, st: *State, h: A, mh: A, p0: usize, at: usize) !PlainTail {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const logits = try headLogits(&sc, m, h, false);
+    try commitMain(&sc, m, st, mh, at);
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    try finishStep(gpa, m, st, logits, 1, &ev);
+    var rows: [8]A = undefined;
+    for (st.ds, 0..) |*r, si| rows[si] = try r.read(&sc, p0, p0 + 1);
+    return .{ .logits = try hostF32(try sc.astype(logits, .float32)), .rows = try hostF32(try sc.astype(try sc.concat(rows[0..st.ds.len], 0), .float32)) };
+}
+
+test "dsv41 plain commit late: a plain step's logits and window rows are the same words with its windows evaluated after the logits (a row one position late moves them)" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var rig = try CommitRig.init(gpa, .{});
+    defer rig.deinit();
+    const m = rig.fx.m;
+    defer m.plain_commit_late = false;
+    const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+    const h = try rig.fx.normal(&.{ 1, ci(m.cfg.hidden_size) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(h);
+    const mh = try rig.fx.normal(&.{ 1, ci(width) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(mh);
+    const p0 = 1024;
+    // Arms: windows in the logits' evaluation (today), after it, and after it with the row written one position late.
+    var got: [3]PlainTail = undefined;
+    var made: usize = 0;
+    defer for (got[0..made]) |g| {
+        gpa.free(g.logits);
+        gpa.free(g.rows);
+    };
+    for (0..3) |arm| {
+        m.plain_commit_late = arm > 0;
+        var st = try initState(m, gpa);
+        defer st.deinit();
+        try rig.fx.fillWindows(&st, p0);
+        got[arm] = try plainTail(gpa, m, &st, h, mh, p0, if (arm == 2) p0 + 1 else p0);
+        made += 1;
+    }
+    const w = std.mem.sliceAsBytes;
+    try testing.expectEqualSlices(u8, w(got[0].logits), w(got[1].logits));
+    try testing.expectEqualSlices(u8, w(got[0].rows), w(got[1].rows));
+    try testing.expect(!std.mem.eql(u8, w(got[0].rows), w(got[2].rows)));
+}
+
+test "dsv41 plain commit late ubench: a plain step's tail, how long the host waits for its logits with the window commit in their evaluation and after it (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    var rig = try CommitRig.init(gpa, .{});
+    defer rig.deinit();
+    const m = rig.fx.m;
+    defer m.plain_commit_late = false;
+    const width = m.cfg.dsv4_n_dspark_target_layers * m.cfg.hidden_size;
+    const h = try rig.fx.normal(&.{ 1, ci(m.cfg.hidden_size) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(h);
+    const mh = try rig.fx.normal(&.{ 1, ci(width) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(mh);
+    var st = try initState(m, gpa);
+    defer st.deinit();
+    try rig.fx.fillWindows(&st, 1024);
+    const reps = 25;
+    var wait: [2][reps]f64 = undefined;
+    var whole: [2][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..2) |arm| {
+        m.plain_commit_late = arm == 1;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const logits = try headLogits(&sc, m, h, false);
+        try commitMain(&sc, m, &st, mh, 1024 + rep % 8);
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        const t0 = monoUs();
+        try finishStep(gpa, m, &st, logits, 1, &ev);
+        try evalAll(&.{logits});
+        const t1 = monoUs();
+        try evalWindows(gpa, &.{&st});
+        try evalAll(&.{st.ds[0].buf});
+        if (rep >= 3) {
+            wait[arm][rep - 3] = @floatFromInt(t1 - t0);
+            whole[arm][rep - 3] = @floatFromInt(monoUs() - t0);
+        }
+    };
+    for (&wait, &whole, 0..) |*wa, *wh, arm| {
+        std.mem.sort(f64, wa, {}, std.sort.asc(f64));
+        std.mem.sort(f64, wh, {}, std.sort.asc(f64));
+        std.debug.print("[plain-commit-late-ubench] windows {s}: logits back after {d:.3} ms, windows done after {d:.3} ms\n", .{ if (arm == 1) "after the logits" else "with the logits", wa[reps / 2] / 1e3, wh[reps / 2] / 1e3 });
     }
 }
 
