@@ -21537,6 +21537,60 @@ test "dsv41 draft moe ubench: a pair rank's stage MoE at a group draft's 48 rows
     }
 }
 
+test "dsv41 lone moe ubench: a pair rank's stage routed experts at a lone draft's 5 rows, by how many experts the rows share (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try buildActRows(m);
+    const ly = &m.layers[m.n_layers];
+    const e = &ly.experts;
+    const E: usize = @intCast(dim(e.down.w, 0));
+    const gu = e.gu.?;
+    const per_expert: usize = @intCast((arrayBytes(gu.w) + arrayBytes(gu.s) + arrayBytes(gu.b) + arrayBytes(e.down.w) + arrayBytes(e.down.s) + arrayBytes(e.down.b)) / E);
+    const R = 5;
+    const K = ly.top_k;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.keep(try fx.normal(&.{ R, ci(m.cfg.hidden_size) }, m.act, 0, 1));
+    const r0 = try route(&sc, m, ly, x, none);
+    try evalAll(&.{ r0.idx, r0.wts });
+    const nat = try hostI32(try sc.astype(r0.idx, .int32));
+    defer gpa.free(nat);
+    // Routes: the router's; every pick its own expert; every row the same K experts; every pick one expert.
+    for (0..4) |kind| {
+        var ids: [R * 8]u32 = undefined;
+        for (ids[0 .. R * K], 0..) |*o, i| o.* = switch (kind) {
+            0 => @intCast(nat[i]),
+            1 => @intCast((i * 37) % E),
+            2 => @intCast(((i % K) * 37) % E),
+            else => 5,
+        };
+        var seen = try std.DynamicBitSet.initEmpty(gpa, E);
+        defer seen.deinit();
+        for (ids[0 .. R * K]) |v| seen.set(v);
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ R, ci(K) }, 2, .uint32));
+        const chain = 10;
+        const reps = 9;
+        var t: [reps]f64 = undefined;
+        for (0..reps + 2) |rep| {
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            var xi = x;
+            const t0 = monoUs();
+            for (0..chain) |_| xi = try csc.astype(try routed(&csc, m, ly, xi, idx, r0.wts), m.act);
+            try evalAll(&.{xi});
+            if (rep >= 2) t[rep - 2] = @as(f64, @floatFromInt(monoUs() - t0)) / chain;
+        }
+        std.mem.sort(f64, &t, {}, std.sort.asc(f64));
+        const picks = R * K;
+        std.debug.print("[lone-moe-ubench] rows={d} routes={s} distinct={d} of {d} picks: routed {d:.1} us; distinct bytes {d:.1} MB (floor {d:.1} us), pick bytes {d:.1} MB (floor {d:.1} us)\n", .{ R, ([_][]const u8{ "router", "all-distinct", "rows-share", "one-expert" })[kind], seen.count(), picks, t[reps / 2], @as(f64, @floatFromInt(seen.count() * per_expert)) / 1e6, @as(f64, @floatFromInt(seen.count() * per_expert)) / 1150e3, @as(f64, @floatFromInt(picks * per_expert)) / 1e6, @as(f64, @floatFromInt(picks * per_expert)) / 1150e3 });
+    }
+}
+
 /// Words of `a` that differ from `b`'s (both evaluated, one dtype).
 fn wordsApart(a: A, b: A) !usize {
     const x = try hostF32(a);
