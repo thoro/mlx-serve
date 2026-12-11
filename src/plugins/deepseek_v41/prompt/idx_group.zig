@@ -36,6 +36,16 @@ pub fn groupSpans(n_spans: usize, span: usize, nb: usize) usize {
     return @intCast(@max(1, bound_bytes / per));
 }
 
+/// `groupSpans` for a tensor rank's split layer before the candidate source (`Dsv41Model.idx_group_real`): a span's
+/// scratch is at most `rows` (the span's, as a span that does not split is scored whole) of f32 scores over its padded
+/// `width` keys, with no candidate mask, not 9 B a cell over the last row's keys. The same bound: a 928k prompt's layer
+/// takes 26 evaluations and picks gathers a chunk where `groupSpans` takes 64.
+pub fn groupSplitSpans(n_spans: usize, rows: usize, width: usize) usize {
+    const per: u64 = @as(u64, rows) * width * 4;
+    if (per == 0 or @as(u64, n_spans) * per <= bound_bytes) return n_spans;
+    return @intCast(@max(1, bound_bytes / per));
+}
+
 /// Whether span `k` (0-based) of `n_spans` ends a group of `g` before the layer's own evaluation: its picks and the ones
 /// before it in the group are evaluated there (the last group is the layer's own evaluation).
 pub fn endsGroup(k: usize, g: usize, n_spans: usize) bool {
@@ -456,4 +466,14 @@ test "idx_group: the ranks' rows of a group, stacked and read back, are the unsp
         for (whole) |v| unseen += @intFromBool(v == -1);
         if (p0 == 0) try testing.expect(unseen > 0);
     }
+}
+
+test "groupSplitSpans: a split layer's f32 scores alone, 5 spans a group at a 928k prompt where groupSpans takes 2" {
+    // 256 rows of f32 scores over a 491,520-key span (a 928 Ki-token chunk): 503 MB a span, 5 under 2.5 GiB.
+    try testing.expectEqual(@as(usize, 2), groupSpans(128, 256, 491520));
+    try testing.expectEqual(@as(usize, 5), groupSplitSpans(128, 256, 491520));
+    // A short prompt's layer stays one group; never under one span.
+    try testing.expectEqual(@as(usize, 128), groupSplitSpans(128, 256, 16384));
+    try testing.expectEqual(@as(usize, 1), groupSplitSpans(128, 256, 1 << 30));
+    try testing.expectEqual(@as(usize, 128), groupSplitSpans(128, 0, 491520));
 }

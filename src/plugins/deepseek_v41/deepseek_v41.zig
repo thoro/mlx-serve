@@ -653,6 +653,9 @@ pub const Dsv41Model = struct {
     /// (`idxSplitGroup`). The same picks either way. Rank 0's choice on every rank (`TpPlan`): the ranks issue the
     /// gathers together.
     idx_split: bool = false,
+    /// `TpPlan.idx_group_real` (rank 0's plan): a split layer before the candidate source groups its spans by the
+    /// rank's real score scratch (`igroup.groupSplitSpans`), fewer evaluations and picks gathers a long chunk.
+    idx_group_real: bool = false,
     seq_split: bool = false,
     compress_run: bool = false,
     engram_run: bool = false,
@@ -2678,6 +2681,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp_sum = opts.tensor.sum;
     m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
     m.idx_split = opts.tp != null and opts.tensor.idx_split;
+    m.idx_group_real = m.idx_split and opts.tensor.idx_group_real;
     m.seq_split = if (opts.tp) |tp| tp.size == 2 and opts.tensor.seq_split else false;
     m.engram_run = m.seq_split and mlx.streamIsGpu(s) and device.naxAvailable();
     m.engram_ragged = m.seq_split;
@@ -2734,6 +2738,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
     if (m.tail_hide) log.info("deepseek_v41: skewed halves: a replaying chunk gathers CED's compressor rows and the replayed rows instead of the stream (rank 0's plan)\n", .{});
     if (m.half_wide) log.info("deepseek_v41: skewed halves: a chunk past {d} rows runs halves of up to {d} rows, one expert call each (rank 0's plan)\n", .{ 2 * MOE_ROWS, halfMax(m, 2 * MOE_ROWS + 1) });
+    if (m.idx_group_real) log.info("deepseek_v41: split index layers group their spans by a rank's real score scratch (rank 0's plan)\n", .{});
     if (m.picks_hide) log.info("deepseek_v41: skewed halves: a half's index picks cross under the other half's work and its own next group (rank 0's plan)\n", .{});
     if (m.plan) log.info("deepseek_v41: chunk plan: a chunk with its Engram rows cached runs whole, halves are cut where they pad the fewest expert rows (rank 0's plan)\n", .{});
     if (m.tail_ride) log.info("deepseek_v41: tail ride: a step past {d} rows keeps no expert call under {d} rows and no router call under {d}, a prompt's tail of {d} to {d} rows is a chunk of its own (rank 0's plan)\n", .{ MOE_ROWS, seq_split.ride_rows, tailAlone(m).?.max, seq_split.ride_rows, tailAlone(m).?.max - 1 });
@@ -6752,6 +6757,8 @@ pub const TpPlan = struct {
     sum: TpSumMode = .auto,
     /// `Dsv41Model.idx_split`.
     idx_split: bool = false,
+    /// `Dsv41Model.idx_group_real`; needs `idx_split`.
+    idx_group_real: bool = false,
     seq_split: bool = false,
     /// `Dsv41Model.seq_pack` and `Dsv41Model.seq_sum_run` (0 to `max_seq_sum_run`); both need `seq_split`.
     seq_pack: bool = false,
@@ -6781,7 +6788,7 @@ pub const TpPlan = struct {
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, _unused: u3 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, idx_group_real: bool = false, _unused: u2 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
@@ -6789,6 +6796,7 @@ pub const TpPlan = struct {
         return .{
             .sum = try tpSumWanted(),
             .dec_sum_split = pair and env.on(.DSV41_DEC_SUM_SPLIT),
+            .idx_group_real = pair and env.on(.DSV41_IDX_GROUP_REAL),
             .head_argmax = pair and env.on(.DSV41_HEAD_ARGMAX_GATHER),
             .idx_split = true,
             .seq_split = pair,
@@ -6812,6 +6820,7 @@ pub const TpPlan = struct {
             .head_argmax = p.head_argmax,
             .dec_sum_split = p.dec_sum_split,
             .idx_split = p.idx_split,
+            .idx_group_real = p.idx_group_real,
             .seq_split = p.seq_split,
             .seq_pack = p.seq_pack,
             .seq_halves = p.seq_halves,
@@ -6830,8 +6839,8 @@ pub const TpPlan = struct {
     /// A worker's read of rank 0's word: a mode or a bit it does not know refuses the plan.
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
-        if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
+        if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or (w.idx_group_real and !w.idx_split) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
+        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .idx_group_real = w.idx_group_real, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
     }
 };
 
@@ -10052,7 +10061,12 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // an index layer's span picks evaluated a group at a time once the layer's indexer
     // scratch would pass the bound (a short prompt's layer: one group, its evaluation as before).
     const ig_r = m.ratio(li);
-    const ig_g: usize = if (ly.idx != null and ig_r > 0) test_index_group orelse igroup.groupSpans(n_spans, sp.span, (sp.p0 + sp.L) / ig_r) else n_spans;
+    const ig_split_real = m.idx_group_real and m.tp != null and ly.idx != null and ig_r > 0 and
+        (m.cfg.dsv41_candidate_source < 0 or li < @as(usize, @intCast(m.cfg.dsv41_candidate_source)));
+    const ig_g: usize = if (ly.idx != null and ig_r > 0) test_index_group orelse if (ig_split_real)
+        igroup.groupSplitSpans(n_spans, sp.span, idxWidth(m, st, li, (sp.p0 + sp.L) / ig_r))
+    else
+        igroup.groupSpans(n_spans, sp.span, (sp.p0 + sp.L) / ig_r) else n_spans;
     var ig_start: usize = 0;
     // idx_group.zig's split: a tensor group makes an index group's picks in parts at the group's first span
     // (`idxSplitGroup`), one gather a group; `ig_split[k]` is set where span k's picks came that way.
@@ -21592,6 +21606,17 @@ test "dsv41 tensor plan: rank 0 takes the sum mode, and a tensor pair the sequen
     try testing.expectEqual(line, try TpPlan.parse(line.word()));
     // Elsewhere a group scores split index spans and runs none of the pair's paths.
     try testing.expectEqual(TpPlan{ .sum = .f32, .idx_split = true }, try TpPlan.forLeader(false));
+}
+
+test "dsv41 tensor plan: rank 0's real-scratch index grouping rides the word, off unless asked, refused without the split" {
+    try testing.expect(!(try TpPlan.forLeader(true)).idx_group_real);
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-idx-group-real");
+    defer diag.restore();
+    const plan = try TpPlan.forLeader(true);
+    try testing.expect(plan.idx_group_real);
+    try testing.expectEqual(plan, try TpPlan.parse(plan.word()));
+    try testing.expect(!(try TpPlan.forLeader(false)).idx_group_real);
+    try testing.expectError(error.DistBadMessage, TpPlan.parse((TpPlan{ .idx_group_real = true }).word()));
 }
 
 test "dsv41 tensor plan: rank 0's group draft block rides the word apart from the other bits, 0 when unset" {
