@@ -237,6 +237,21 @@ pub fn selectG(sc: *Scope, g: Geom, k: *const Kernels, a: Args) !?Out {
     return .{ .picks = out[0], .cand = if (made) out[1] else none };
 }
 
+/// `select`'s picks where every key is a pick: a call of `rows` rows at positions p0.. over `n` keys at `ratio`, no
+/// candidate blocks, `n` at most `g.k`. The direct pick keeps min(k, n) = n keys whatever their scores, so row r holds
+/// the ids it reaches, (p0 + r + 1) / ratio of them, ascending, then -1. Null where `select` would not take the call.
+pub fn reachPicks(sc: *Scope, g: Geom, k: *const Kernels, rows: usize, n: usize, p0: usize, ratio: usize) !?A {
+    if (!mlx.streamIsGpu(sc.s) or rows < 1 or rows > decode.max_rows or n < 1 or n > g.k or g.k > 1024 or g.bs == 0 or g.kb == 0 or ratio == 0) return null;
+    const tg: usize = @intCast(k.tg);
+    if (ceilDiv(n, g.bs) > g.kb or n > route_ept * tg or pickPlan(g, tg, rows, n, false) == null) return null;
+    var buf: [decode.max_rows * 1024]i32 = undefined;
+    for (0..rows) |r| {
+        const lens = (p0 + r + 1) / ratio;
+        for (buf[r * g.k ..][0..g.k], 0..) |*o, s| o.* = if (s < lens and s < n) @intCast(s) else -1;
+    }
+    return try keep(sc, mlx.mlx_array_new_data(&buf, &[_]c_int{ ci(rows), ci(g.k) }, 2, .int32));
+}
+
 /// One launch of `kern` on `ins`, the outputs' arrays kept by the scope.
 fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, plan: Plan) ![2]A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
