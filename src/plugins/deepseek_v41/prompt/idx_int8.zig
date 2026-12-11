@@ -73,6 +73,41 @@ pub fn pow2(e: i32) f32 {
     return @bitCast(@as(u32, @intCast(e + 127)) << 23);
 }
 
+/// `dsv41-idx-split7`: a query vector one binade past `span_max` (every code at most 254 in magnitude, unit at most
+/// `split_unit_max`) is split: its codes c are c - (c >> 1) and c >> 1, both int8, and its exponent byte is the unit
+/// plus `split_bias`, which lands in [`split_first`, 127], apart from the taken units and `refused`.
+pub const split_bias = 97;
+pub const split_unit_max = 30;
+pub const split_first = exp_max + 1;
+
+/// A split vector's two int8 parts and its exponent byte, as kernels/idx_i8_code.metal writes them under IDX_SPLIT7;
+/// null where the vector is taken whole or refused.
+pub const Split = struct { hi: [channels]i8, lo: [channels]i8, byte: i8, unit: i32 };
+
+pub fn encodeSplit(v: *const [channels]f32) ?Split {
+    const whole = encode(v);
+    if (whole.taken() or whole.why != .range) return null;
+    var unit: i32 = 1000;
+    var top: i32 = -1000;
+    for (v) |x| {
+        const mag = @as(u32, @bitCast(x)) & 0x7fff_ffff;
+        if (mag == 0) continue;
+        const ex: i32 = @intCast(mag >> 23);
+        unit = @min(unit, ex - 150 + @as(i32, @ctz(mag | 0x80_0000)));
+        top = @max(top, ex - 127);
+    }
+    if (top - unit != span_max + 1 or unit < -exp_max or unit > split_unit_max) return null;
+    var out: Split = .{ .hi = undefined, .lo = undefined, .byte = @intCast(unit + split_bias), .unit = unit };
+    const s = pow2(-unit);
+    for (v, &out.hi, &out.lo) |x, *h, *l| {
+        const c: i32 = @intFromFloat(x * s);
+        if (@abs(c) > 254) return null;
+        h.* = @intCast(c - (c >> 1));
+        l.* = @intCast(c >> 1);
+    }
+    return out;
+}
+
 /// Every folded weight lies on the 2^-63 lattice. Even after a key's ±48 shift, every nonzero
 /// partial sum is normal and its magnitude is bounded by 32 heads times 2^21 times 2^41 times 2^48.
 pub const unit_weight_exp = 40;
@@ -810,4 +845,61 @@ test "dsv41 idx unit scale: the exponent bounds preserve score words and reject 
     }
     try testing.expect(unitWeightOk(pow2(-40), 0) and unitWeightOk(pow2(40), 0));
     try testing.expect(!unitWeightOk(pow2(-41), 0) and !unitWeightOk(pow2(41), 0));
+}
+
+test "dsv41 idx split7 proof: a split vector's two parts add to its codes, its byte sits apart, and the factored head sum keeps its words up to 2^22" {
+    var prng = std.Random.DefaultPrng.init(0x5917);
+    const rng = prng.random();
+    // The bytes: taken units, split units and `refused` never meet.
+    try testing.expect(split_first == exp_max + 1 and -exp_max + split_bias >= split_first and split_unit_max + split_bias <= 127);
+    var n_split: usize = 0;
+    for (0..20000) |i| {
+        // FP4 rows whose blocks lie 0..5 binades apart: some taken, some one binade past the span, some refused.
+        var v: [channels]f32 = undefined;
+        for (&v) |*x| x.* = @floatCast(rng.floatNorm(f64));
+        var b: usize = 0;
+        while (b < channels) : (b += block) for (v[b..][0..block]) |*x| {
+            x.* *= pow2(@as(i32, @intCast((i + b / block) % 6)) - 3);
+        };
+        fp4(&v);
+        const whole = encode(&v);
+        const sp = encodeSplit(&v) orelse continue;
+        n_split += 1;
+        try testing.expect(!whole.taken());
+        const s = pow2(-sp.unit);
+        var dot_parts: i64 = 0;
+        var dot_whole: f64 = 0;
+        var k: [channels]i8 = undefined;
+        for (&k) |*x| x.* = @intCast(rng.intRangeAtMost(i32, -127, 127));
+        for (v, sp.hi, sp.lo, k) |x, h, l, kk| {
+            try testing.expectEqual(@as(f32, @floatFromInt(@as(i32, h) + l)), x * s);
+            try testing.expect(@abs(@as(i32, h)) <= 127 and @abs(@as(i32, l)) <= 127);
+            dot_parts += @as(i64, h) * kk + @as(i64, l) * kk;
+            dot_whole += @as(f64, x * s) * @as(f64, @floatFromInt(kk));
+        }
+        try testing.expectEqual(dot_whole, @as(f64, @floatFromInt(dot_parts)));
+        try testing.expect(@abs(dot_parts) < (1 << 22));
+        try testing.expectEqual(@as(i8, @intCast(sp.unit + split_bias)), sp.byte);
+        try testing.expect(sp.byte >= split_first);
+    }
+    try testing.expect(n_split > 1000);
+    // The unit-scale proof's words at dots up to 128 x 254 x 127 (a split row's c . k), both bounds in force.
+    var dots: [heads]f32 = undefined;
+    var scaled: [heads]f32 = undefined;
+    var weights: [heads]f32 = undefined;
+    var folded: [heads]f32 = undefined;
+    for (0..4096) |i| {
+        const ek: i32 = if (i % 2 == 0) -exp_max else exp_max;
+        for (0..heads) |h| {
+            const eq = rng.intRangeAtMost(i32, -exp_max, split_unit_max);
+            const fw_exp = rng.intRangeAtMost(i32, -40, 40);
+            weights[h] = (if (rng.boolean()) @as(f32, 1) else -1) * (1 + rng.float(f32)) * pow2(fw_exp - eq);
+            try testing.expect(unitWeightOk(weights[h], eq));
+            folded[h] = weights[h] * pow2(eq);
+            dots[h] = @floatFromInt(rng.intRangeAtMost(i32, -128 * 254 * 127, 128 * 254 * 127));
+            scaled[h] = dots[h] * pow2(eq) * pow2(ek);
+        }
+        for ([_]bool{ false, true }) |fused|
+            try testing.expectEqual(orderKey(scoreWide(&scaled, &weights, fused)), orderKey(scoreWide(&dots, &folded, fused) * pow2(ek)));
+    }
 }

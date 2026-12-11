@@ -84,6 +84,7 @@ const Bed = struct {
         b.m.idx_nax_wide_kernel = if (device.naxAvailable()) try dz.buildIdxNaxWideKernel() else null;
         b.m.idx_nax_wide_gather_kernel = null;
         b.m.idx_nax_wide_i8_kernel = if (b.int8) try dz.buildIdxNaxWideI8Kernel() else null;
+        b.m.idx_split7 = false;
         b.m.idx_i8_code_kernel = if (b.int8) try dz.buildIdxI8CodeKernel() else null;
         b.m.idx_i8_code_q_kernel = if (b.int8) try dz.buildIdxI8CodeQKernel() else null;
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);

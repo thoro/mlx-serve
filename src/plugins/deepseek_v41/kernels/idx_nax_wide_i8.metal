@@ -76,6 +76,11 @@ float w0[R_PER_SG], w1[R_PER_SG], w2[R_PER_SG], w3[R_PER_SG];
 // sq holds four query units, or four unit-scaled weights in the factored build.
 bool r8[R_PER_SG];
 float sq[R_PER_SG][4];
+#ifdef IDX_SPLIT7
+// Which 16-head half holds the row's split heads (1 low, 2 high; 0 none): one 16-row call of their `q8lo` codes a tile
+// starts the row's destination. A row with both halves split takes the bf16 arm, as a refused row.
+uint split[R_PER_SG];
+#endif
 uint mix = 0u;
 #pragma clang loop unroll(full)
 for (int rr = 0; rr < R_PER_SG; ++rr) {
@@ -83,6 +88,9 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
   lr[rr] = L;
   if (slot < bn) lr[rr] = b0 + int(tg_row[slot]);
   r8[rr] = false;
+#ifdef IDX_SPLIT7
+  split[rr] = 0u;
+#endif
   #pragma clang loop unroll(full)
   for (int h = 0; h < 4; ++h) sq[rr][h] = 0.0f;
   if (lr[rr] < L) {
@@ -94,9 +102,19 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
     w3[rr] = float(w[wb + fm + 24]) * sc;
     int e[4];
     uint coded = 1u;
+#ifdef IDX_SPLIT7
+    uint split_lo = 0u, split_hi = 0u;
+#endif
     #pragma clang loop unroll(full)
     for (int h = 0; h < 4; ++h) {
       e[h] = int(qe[wb + fm + 8 * h]);
+#ifdef IDX_SPLIT7
+      // The lane's heads fm and fm + 8 are the low half, fm + 16 and fm + 24 the high half.
+      if (e[h] >= IDX_SPLIT_FIRST) {
+        e[h] -= IDX_SPLIT_BIAS;
+        if (h < 2) split_lo = 1u; else split_hi = 1u;
+      }
+#endif
       coded &= uint(e[h] != -128);
     }
 #ifdef IDX_UNIT_WEIGHT_EXP
@@ -106,6 +124,13 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
       const uint mag = as_type<uint>(weights[h]) & 0x7fffffffu;
       const int ex = int(mag >> 23) - 127 + e[h];
       coded &= uint(mag == 0u || (ex >= -IDX_UNIT_WEIGHT_EXP && ex <= IDX_UNIT_WEIGHT_EXP));
+    }
+#endif
+#ifdef IDX_SPLIT7
+    split[rr] = (metal::simd_max(split_lo) != 0u ? 1u : 0u) | (metal::simd_max(split_hi) != 0u ? 2u : 0u);
+    if (split[rr] == 3u) {
+      coded = 0u;
+      split[rr] = 0u;
     }
 #endif
     r8[rr] = metal::simd_min(coded) != 0u;
@@ -141,6 +166,14 @@ constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
     32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk8_op;
+#ifdef IDX_SPLIT7
+constexpr auto lo_desc = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<lo_desc, metal::execution_simdgroup> lo8_op;
+constexpr auto acc_desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<acc_desc, metal::execution_simdgroup> acc8_op;
+#endif
 
 alignas(16) threadgroup bfloat kt[2][KN * KSTR];
 alignas(16) threadgroup int8_t kt8[2][KN * KSTR];
@@ -265,6 +298,45 @@ for (int it = 0; it < it_n; ++it) {
           tensor<device int8_t, ext_t, metal::tensor_inline> q8_t(
               (device int8_t*)(q8 + size_t(l) * 32 * 128), ext_t(128, 32), str_t{1, 128});
           auto q80 = q8_t.template slice<128, 32>(0, 0);
+#ifdef IDX_SPLIT7
+          if (split[rr] != 0u) {
+            // A split head's codes are a here and b in `q8lo` (c = a + b): the 16-row call of the half's b codes lands
+            // on the elements the 32-row call keeps for that half (elements 0-15 rows 0-15, 16-31 rows 16-31), and
+            // the 32-row call adds the a codes' products to it. Whole numbers under 2^22: the same c . k.
+            tensor<device int8_t, ext_t, metal::tensor_inline> lo_t(
+                (device int8_t*)(q8lo + size_t(l) * 32 * 128 + (split[rr] == 2u ? 16 * 128 : 0)), ext_t(128, 16), str_t{1, 128});
+            auto lo0 = lo_t.template slice<128, 16>(0, 0);
+            auto cl = lo8_op.template get_destination_cooperative_tensor<decltype(lo0), decltype(k80), int32_t>();
+            lo8_op.run(lo0, k80, cl);
+            auto cs = acc8_op.template get_destination_cooperative_tensor<decltype(q80), decltype(k80), int32_t>();
+#ifdef IDX_SPLIT7_PLANT
+            const uint half = 3u - split[rr];
+#else
+            const uint half = split[rr];
+#endif
+            if (half == 1u) {
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 16; ++i) {
+                cs[i] = cl[i];
+                cs[16 + i] = 0;
+              }
+            } else {
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 16; ++i) {
+                cs[i] = 0;
+                cs[16 + i] = cl[i];
+              }
+            }
+            acc8_op.run(q80, k80, cs);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 32; ++i) d[i] = float(cs[i]);
+          } else {
+            auto ci = qk8_op.template get_destination_cooperative_tensor<decltype(q80), decltype(k80), int32_t>();
+            qk8_op.run(q80, k80, ci);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 32; ++i) d[i] = float(ci[i]);
+          }
+#else
           auto ci = qk8_op.template get_destination_cooperative_tensor<decltype(q80), decltype(k80), int32_t>();
           qk8_op.run(q80, k80, ci);
           // The sum is a whole number under 2^21, so the conversion and both scales are exact.
@@ -274,6 +346,7 @@ for (int it = 0; it < it_n; ++it) {
 #else
           for (int i = 0; i < 32; ++i)
             d[i] = float(ci[i]) * sq[rr][((i >> 2) & 1) | ((i >> 4) << 1)] * sk[((i >> 3) & 1) * 4 + (i & 3)];
+#endif
 #endif
         } else {
           tensor<device bfloat, ext_t, metal::tensor_inline> qt_t(

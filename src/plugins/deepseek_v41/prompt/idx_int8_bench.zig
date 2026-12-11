@@ -49,6 +49,7 @@ const Bed = struct {
         b.m.idx_nax_wide_gather_kernel = null;
         b.m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
         b.m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
+        b.m.idx_split7 = false;
         b.m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
         b.m.idx_i8_code_q_kernel = try dz.buildIdxI8CodeQKernel();
         b.m.topk_kernel = try dz.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dz.TOPK_SOURCE, dz.TOPK_HEADER);
@@ -577,5 +578,245 @@ pub fn bench() !void {
         std.debug.print("[idx8-bench] cap_gib={d} keys={d} input={s} rows_taken={d}/{d} tiles_taken={d}/{d} wide_ms={d:.3} int8_ms={d:.3} wide_ps_cell={d:.1} int8_ps_cell={d:.1} ratio={d:.3} words_differ={d} picks_differ={d} key_code_ms={d:.2} reps={d}\n", .{ gib, nb, @tagName(kind), rows.taken, rows.of, tiles.taken, tiles.of, wide, int8, wide * 1e9 / cells, int8 * 1e9 / cells, int8 / wide, words, picks, code_ms, reps });
     };
     // Every line is printed first.
+    try std.testing.expectEqual(@as(usize, 0), differ);
+}
+
+// ── split7 (`dsv41-idx-split7`) ──────────────────────────────────────────────────────────────
+
+/// Block scales for `L` query rows of 32 heads: by `row % 8`, a row is coded (0, 4-7), has one head with a block 2^`up`
+/// larger in the low half (1), the high half (2) or both (3); every row with `row % 13 == 5` also has head 10's block
+/// 2^10 larger (refused for range). `up` 4 puts a head one binade past the span on most draws, some take or refuse.
+fn splitScales(L: usize, up: i32, every: usize) ![]f32 {
+    const s = try gpa.alloc(f32, L * heads * 4);
+    @memset(s, 1.0);
+    for (0..L) |r| {
+        const kind = (r / every) % 8;
+        const hs: []const usize = switch (kind) {
+            1 => &.{3},
+            2 => &.{21},
+            3 => &.{ 3, 21 },
+            else => &.{},
+        };
+        for (hs) |h| s[4 * (r * heads + h) + (r + h) % 4] = idx8.pow2(up);
+        if (r % 13 == 5) s[4 * (r * heads + 10) + 1] = idx8.pow2(10);
+    }
+    return s;
+}
+
+/// The split kernels on a bed, and today's factored scorer and query coder to switch back to.
+const SplitArms = struct {
+    plain_q: mlx.mlx_fast_metal_kernel,
+    unit: mlx.mlx_fast_metal_kernel,
+    split: mlx.mlx_fast_metal_kernel,
+    plant: mlx.mlx_fast_metal_kernel,
+    coder: mlx.mlx_fast_metal_kernel,
+
+    fn init(m: *const dz.Dsv41Model) !SplitArms {
+        return .{ .plain_q = m.idx_i8_code_q_kernel.?, .unit = try dz.buildIdxUnitKernel(), .split = try dz.buildIdxSplitKernel(false), .plant = try dz.buildIdxSplitKernel(true), .coder = try dz.buildIdxI8CodeQSplitKernel() };
+    }
+
+    /// Back to the bed's own kernels (its deinit frees `plain` and `plain_q`), then frees the arms'.
+    fn deinit(a: *SplitArms, m: *dz.Dsv41Model, plain: mlx.mlx_fast_metal_kernel) void {
+        m.idx_split7 = false;
+        m.idx_i8_code_q_kernel = a.plain_q;
+        m.idx_nax_wide_i8_kernel = plain;
+        for ([_]mlx.mlx_fast_metal_kernel{ a.unit, a.split, a.plant, a.coder }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+
+    const Arm = enum { today, split, plant };
+
+    /// `today` is the factored scorer with today's coder (the switch off).
+    fn use(a: *const SplitArms, m: *dz.Dsv41Model, arm: Arm) void {
+        m.idx_split7 = arm != .today;
+        m.idx_i8_code_q_kernel = if (arm == .today) a.plain_q else a.coder;
+        m.idx_nax_wide_i8_kernel = switch (arm) {
+            .today => a.unit,
+            .split => a.split,
+            .plant => a.plant,
+        };
+    }
+};
+
+/// Query rows whose exponent bytes hold a split head in one half only, of all rows.
+fn rowsSplitOneHalf(sc: *Scope, exps: A) !usize {
+    const e = try dz.hostI32(try sc.astype(try sc.reshape(exps, &.{-1}), .int32));
+    defer gpa.free(e);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + heads <= e.len) : (i += heads) {
+        var lo = false;
+        var hi = false;
+        var refused = false;
+        for (e[i..][0..heads], 0..) |b, h| {
+            if (b >= idx8.split_first) {
+                if (h < 16) lo = true else hi = true;
+            }
+            refused = refused or b == idx8.refused;
+        }
+        n += @intFromBool(!refused and lo != hi);
+    }
+    return n;
+}
+
+pub fn split7Parity() !void {
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var bed = try Bed.init();
+    defer bed.deinit();
+    const m = &bed.m;
+    const plain = m.idx_nax_wide_i8_kernel.?;
+    var arms = try SplitArms.init(m);
+    defer arms.deinit(m, plain);
+    const topk = @import("../decode/topk.zig");
+    var picks = try topk.Kernels.build();
+    defer picks.deinit();
+    try topk.probe(gpa, &picks, bed.sc.s);
+
+    const Case = struct { L: usize, nb: usize, p0: usize };
+    const cases = [_]Case{
+        .{ .L = 25, .nb = 33, .p0 = 10 },
+        .{ .L = 70, .nb = 130, .p0 = 37 },
+        .{ .L = 128, .nb = 4131, .p0 = 8192 },
+        .{ .L = 128, .nb = 16416, .p0 = 2 * 16416 },
+        .{ .L = 128, .nb = 65568, .p0 = 2 * 65536 - 128 },
+    };
+    var split_rows: usize = 0;
+    for (cases) |cs| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const qsc = try splitScales(cs.L, 4, 1);
+        defer gpa.free(qsc);
+        const ksc = try blockScales(cs.nb, 10, &rare);
+        defer gpa.free(ksc);
+        const q = try bed.fp4(&sc, &.{ ci(cs.L), heads, ch }, qsc, .float32);
+        const keys = try bed.fp4(&sc, &.{ ci(cs.nb), ch }, ksc, .bfloat16);
+        const w = (try inputs(&bed, &sc, .plain, cs.L, cs.nb, &all)).w;
+        const kc = try dz.indexCodes(&sc, m, keys);
+        arms.use(m, .today);
+        const want = try dz.indexScoresWide(&sc, m, q, keys, kc, null, null, w, ws, cs.p0, 2);
+        arms.use(m, .split);
+        const qs = try dz.queryCodes(&sc, m, q);
+        try std.testing.expect(qs.lo.ctx != null);
+        const got = try dz.indexScoresWide(&sc, m, q, keys, kc, qs, null, w, ws, cs.p0, 2);
+        try std.testing.expectEqual(@as(usize, 0), try wordsDiffer(&sc, want, got));
+        const k = @min(512, cs.nb);
+        if (cs.L == 128 and cs.nb >= 16416) {
+            const wp = (try topk.selectWideG(&sc, .{}, &picks, want, cs.p0, 2)) orelse return error.Declined;
+            const gp = (try topk.selectWideG(&sc, .{}, &picks, got, cs.p0, 2)) orelse return error.Declined;
+            try std.testing.expectEqual(@as(usize, 0), try elemsDiffer(&sc, wp, gp));
+        } else {
+            const pw = try dz.hostI32(try dz.topkRows(&sc, m, want, k));
+            defer gpa.free(pw);
+            const pg = try dz.hostI32(try dz.topkRows(&sc, m, got, k));
+            defer gpa.free(pg);
+            try std.testing.expectEqualSlices(i32, pw, pg);
+        }
+        // The split coder's bytes are the host's: split vectors as `encodeSplit`, the rest as `encode`, `qlo` 0.
+        const qb = try dz.hostF32(qs.x);
+        defer gpa.free(qb);
+        const c_h = try dz.hostI32(try sc.astype(try sc.reshape(qs.c, &.{-1}), .int32));
+        defer gpa.free(c_h);
+        const l_h = try dz.hostI32(try sc.astype(try sc.reshape(qs.lo, &.{-1}), .int32));
+        defer gpa.free(l_h);
+        const e_h = try dz.hostI32(try sc.astype(try sc.reshape(qs.e, &.{-1}), .int32));
+        defer gpa.free(e_h);
+        for (e_h, 0..) |e, v| {
+            const x = qb[v * ch ..][0..ch];
+            if (idx8.encodeSplit(x)) |sp| {
+                try std.testing.expectEqual(@as(i32, sp.byte), e);
+                for (sp.hi, sp.lo, c_h[v * ch ..][0..ch], l_h[v * ch ..][0..ch]) |a, b, ga, gb| {
+                    try std.testing.expectEqual(@as(i32, a), ga);
+                    try std.testing.expectEqual(@as(i32, b), gb);
+                }
+            } else {
+                const host = idx8.encode(x);
+                try std.testing.expectEqual(@as(i32, host.e), e);
+                for (host.c, c_h[v * ch ..][0..ch], l_h[v * ch ..][0..ch]) |a, ga, gb| {
+                    try std.testing.expectEqual(@as(i32, a), ga);
+                    try std.testing.expectEqual(@as(i32, 0), gb);
+                }
+            }
+        }
+        const n_split = try rowsSplitOneHalf(&sc, qs.e);
+        split_rows += n_split;
+        // A planted control: a row's 16-row call lands on the other half. Rows that run it change their words.
+        if (n_split > 0) {
+            arms.use(m, .plant);
+            const moved = try dz.indexScoresWide(&sc, m, q, keys, kc, qs, null, w, ws, cs.p0, 2);
+            try std.testing.expect(try wordsDiffer(&sc, want, moved) > 0);
+        }
+        arms.use(m, .today);
+        std.debug.print("[split7] L={d} keys={d} rows split in one half {d}, words and picks equal\n", .{ cs.L, cs.nb, n_split });
+    }
+    try std.testing.expect(split_rows > 20);
+}
+
+/// `DSV41_BENCH_IDX_SPLIT7` = reps: a rank's 128 rows of a span over 262k and 491k keys, today's factored scorer against
+/// the split one, on coded rows only (the split build's cost where it takes nothing) and on rows with one split head
+/// in one of eight (`splitScales`, every row kind in runs of 4): ms and ps a cell, words that differ.
+pub fn split7Bench() !void {
+    const spec = env.span(.DSV41_BENCH_IDX_SPLIT7) orelse return error.SkipZigTest;
+    if (skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const max_reps = 31;
+    const reps = std.math.clamp(try std.fmt.parseInt(usize, spec, 10), 1, max_reps);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var bed = try Bed.init();
+    defer bed.deinit();
+    const m = &bed.m;
+    const plain = m.idx_nax_wide_i8_kernel.?;
+    var arms = try SplitArms.init(m);
+    defer arms.deinit(m, plain);
+    const cap_was = pad_bench.setCap(16 << 30);
+    defer {
+        _ = pad_bench.setCap(cap_was);
+        _ = mlx.mlx_clear_cache();
+    }
+    const L = dz.SPAN / 2;
+    var differ: usize = 0;
+    for ([_]usize{ 262144, 491520 }) |nb| for ([_]bool{ false, true }) |with_split| {
+        _ = mlx.mlx_clear_cache();
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const qsc = try splitScales(L, if (with_split) 4 else 0, 4);
+        defer gpa.free(qsc);
+        if (!with_split) @memset(qsc, 1.0);
+        const ksc = try blockScales(nb, 10, &rare);
+        defer gpa.free(ksc);
+        const q = try bed.fp4(&sc, &.{ ci(L), heads, ch }, qsc, .float32);
+        const keys = try bed.fp4(&sc, &.{ ci(nb), ch }, ksc, .bfloat16);
+        const w = (try inputs(&bed, &sc, .plain, L, nb, &all)).w;
+        const kc = try dz.indexCodes(&sc, m, keys);
+        try dz.evalAll(&.{ q, keys, w, kc.c, kc.e });
+        const p0 = 2 * nb;
+        var codes: [2]dz.IdxCodes = undefined;
+        for ([_]SplitArms.Arm{ .today, .split }, &codes) |arm, *c| {
+            arms.use(m, arm);
+            c.* = try dz.queryCodes(&sc, m, q);
+            try dz.evalAll(&.{ c.c, c.e });
+        }
+        var ms: [2][max_reps]f64 = undefined;
+        for (0..reps + 1) |rep| for ([_]SplitArms.Arm{ .today, .split }, 0..) |arm, i| {
+            arms.use(m, arm);
+            var rsc = Scope.init(gpa, sc.s);
+            defer rsc.deinit();
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            try dz.evalAll(&.{try dz.indexScoresWide(&rsc, m, q, keys, kc, codes[i], null, w, ws, p0, 2)});
+            if (rep > 0) ms[i][rep - 1] = pad_bench.msSince(io, t0);
+        };
+        arms.use(m, .today);
+        const want = try dz.indexScoresWide(&sc, m, q, keys, kc, codes[0], null, w, ws, p0, 2);
+        arms.use(m, .split);
+        const got = try dz.indexScoresWide(&sc, m, q, keys, kc, codes[1], null, w, ws, p0, 2);
+        arms.use(m, .today);
+        const words = try wordsDiffer(&sc, want, got);
+        differ += words;
+        const rows_today = try groupsTaken(&sc, codes[0].e);
+        const split_rows = try rowsSplitOneHalf(&sc, codes[1].e);
+        const cells: f64 = @floatFromInt(L * nb);
+        const t = pad_bench.median(ms[0][0..reps]);
+        const s = pad_bench.median(ms[1][0..reps]);
+        std.debug.print("[split7-bench] keys={d} input={s} rows_taken_today={d}/{d} rows_split={d} today_ms={d:.3} split_ms={d:.3} today_ps_cell={d:.2} split_ps_cell={d:.2} ratio={d:.4} words_differ={d} reps={d}\n", .{ nb, if (with_split) "split" else "coded", rows_today.taken, rows_today.of, split_rows, t, s, t * 1e9 / cells, s * 1e9 / cells, s / t, words, reps });
+    };
     try std.testing.expectEqual(@as(usize, 0), differ);
 }
