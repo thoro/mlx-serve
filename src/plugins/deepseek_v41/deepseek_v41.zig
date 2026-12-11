@@ -15923,7 +15923,7 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
-        if (calls == .two_wrong) {
+        if (calls == .two_wrong or calls == .fringe_wrong) {
             try testing.expect(!try fixture.sameWords(act, act2));
             try testing.expect(!try fixture.sameWords(dn, dn2));
             return;
@@ -15931,7 +15931,7 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         if (calls != .swapped and calls != .memfed_swapped and calls != .ahead_wrong and calls != .square_wrong) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
-            if (calls == .two64 or calls == .two96 or calls == .one192) return;
+            if (calls == .two64 or calls == .two96 or calls == .one192 or calls == .fringe or calls == .fringe_early) return;
         }
     }
     var moved: [2]usize = .{ 0, 0 };
@@ -23856,6 +23856,15 @@ test "dsv41 expert depth: wide weight buffers keep both segmented gathers exact"
 
 test "dsv41 expert depth: barriers per 128 rows (DSV41_DEC_UBENCH)" {
     try routedLaps("expert-depth", .{ .memfed, .two64, .two96, .one192 });
+}
+
+test "dsv41 expert fringes: only the stored rows of the final fragment contribute" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_]gather_nax.Calls{ .fringe, .fringe_wrong, .fringe_early }) |arm| try promptExpertsPlanWords(arm);
+}
+
+test "dsv41 expert fringes: routed tile ends at half width (DSV41_DEC_UBENCH)" {
+    try routedLaps("expert-fringes", .{ .memfed, .fringe, .fringe_early });
 }
 
 fn routedLaps(comptime tag: []const u8, comptime options: anytype) !void {

@@ -656,7 +656,18 @@ METAL_FUNC void gather_seg(
   const device T* xn = x + tm * K;
   const threadgroup WT* ws = Ws + tn * BKP;
 
-  dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
+  #ifdef MSV_NAX_FRINGE
+  // Only the stored rows count. The last fragment can read ahead inside the same activation matrix.
+  const short rounded = (sgp_sm + 15) & ~15;
+  const int left = int(desc.w) - row_start - tm;
+  const short fetched = rounded <= left ? rounded : sgp_sm;
+#if MSV_NAX_FRINGE == 2
+  if (fetched > sgp_sm && fetched < left) xn += K;
+#endif
+#else
+  const short fetched = sgp_sm;
+#endif
+  dispatch_bool(fetched == kSM, [&](auto kAlignedM) {
 #if MSV_NAX_BUFFERS >= 2
     if (loads && K_it > 0) {
       if (row_live) {
@@ -717,7 +728,7 @@ METAL_FUNC void gather_seg(
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           sub_step<T, WT, BKP, kAlignedM.value>(
-              Dtile, xn + kk1, current + kk1, K, sgp_sm);
+              Dtile, xn + kk1, current + kk1, K, fetched);
         }
       }
       xn += G::kBK;
@@ -739,12 +750,12 @@ METAL_FUNC void gather_seg(
       for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
         if (sg_active) {
           sub_step<T, WT, BKP, kAlignedM.value>(
-              Dtile, xn + kk1, ws + kk1, K, sgp_sm);
+              Dtile, xn + kk1, ws + kk1, K, fetched);
         }
       }
     }
 
-    if (kAlignedM.value && sgp_sn == kSN) {
+    if (sgp_sm == kSM && sgp_sn == kSN) {
       Dtile.store(y + tm * N + tn, N);
     } else if (sg_active) {
       Dtile.store_safe(y + tm * N + tn, N, short2(sgp_sn, sgp_sm));

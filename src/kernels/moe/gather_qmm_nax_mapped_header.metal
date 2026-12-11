@@ -69,6 +69,9 @@ METAL_FUNC void sub_step_map(
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
         load_a_map<T, 1>(Arow, xk, a_off, mm);
+#if MSV_NAX_FRINGE == 2
+        if (sgp_sm < 16) Arow.clear();
+#elif !defined(MSV_NAX_FRINGE)
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; h++) {
           if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
@@ -81,6 +84,7 @@ METAL_FUNC void sub_step_map(
             }
           }
         }
+#endif
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
 #if defined(MSV_NAX_MEMFED)
