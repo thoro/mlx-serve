@@ -1766,7 +1766,7 @@ test "dsv41 dec proj: 1, 2, 7 and 16 states, plain and verifying, decode the log
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 
-test "dsv41 verify comp batch, idx short and proj verify: 16 states verifying 1 to 4 rows decode today's logits and state with every state's groups pooled at once, picks unscored where every key is one, verify rows on the one-row twins, and together, bit for bit" {
+test "dsv41 verify comp batch, idx short, proj verify and hc h first: 16 states verifying 1 to 4 rows decode today's logits and state with every state's groups pooled at once, picks unscored where every key is one, verify rows on the one-row twins, the HC norm beside its mix, and together, bit for bit" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const fx = try Fixture.initCedRankOf(gpa, 2, 8);
@@ -1789,11 +1789,29 @@ test "dsv41 verify comp batch, idx short and proj verify: 16 states verifying 1 
     const plain_rows = wkv.s.ctx == null or try twin.warm(m.s, wkv.w, wkv.s);
     if (wkv.s.ctx != null and plain_rows) m.qmv_twin = twin;
     std.debug.print("[verify-comp-batch] fixture: ratio-1 compressor {s} bits {d}, one-row words for a plain step {}\n", .{ @tagName(wkv.qp.mode), wkv.qp.bits, plain_rows });
-    for ([_][3]bool{ .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, false, true }, .{ true, true, true } }) |arm| try compBatchArm(m, gpa, batch, arm[0], arm[1], arm[2], plain_rows);
+    defer m.hc_h_first = false;
+    for ([_]VerifyArm{ .{ .comp = true }, .{ .short = true }, .{ .proj = true }, .{ .hc = true }, .{ .comp = true, .proj = true }, .{ .comp = true, .short = true, .proj = true, .hc = true } }) |arm| try compBatchArm(m, gpa, batch, arm, plain_rows);
 }
 
-/// One arm of the comp batch / idx short / proj verify test: fresh states, today's path against the arm's switches.
-fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, comp: bool, short: bool, proj: bool, plain_rows: bool) !void {
+/// The switches an arm of the comp batch test turns on.
+const VerifyArm = struct {
+    comp: bool = false,
+    short: bool = false,
+    proj: bool = false,
+    hc: bool = false,
+
+    fn set(a: VerifyArm, m: *dsv41.Dsv41Model) void {
+        m.verify_comp_batch = a.comp;
+        m.idx_short = a.short;
+        m.dec_proj_verify = a.proj;
+        m.hc_h_first = a.hc;
+    }
+};
+
+/// One arm of the comp batch / idx short / proj verify / hc h first test: fresh states, today's path against the arm's.
+fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, arm: VerifyArm, plain_rows: bool) !void {
+    const comp = arm.comp;
+    const proj = arm.proj;
     m.dec_batch = batch;
     var p: BatchStates = .{};
     defer p.deinit();
@@ -1812,14 +1830,10 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
             ch.* = b[0..w];
             kp.* = (w + 1) / 2;
         }
-        m.verify_comp_batch = false;
-        m.idx_short = false;
-        m.dec_proj_verify = false;
+        VerifyArm.set(.{}, m);
         const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(want);
-        m.verify_comp_batch = comp;
-        m.idx_short = short;
-        m.dec_proj_verify = proj;
+        arm.set(m);
         const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expect(try sameWords(want, got));
@@ -1834,14 +1848,10 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
         id[0] = @intCast((k * 29 + 5) % 1000);
         ch.* = id;
     }
-    m.verify_comp_batch = false;
-    m.idx_short = false;
-    m.dec_proj_verify = false;
+    VerifyArm.set(.{}, m);
     const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &ones, false);
     defer _ = mlx.mlx_array_free(want);
-    m.verify_comp_batch = comp;
-    m.idx_short = short;
-    m.dec_proj_verify = proj;
+    arm.set(m);
     const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &ones, false);
     defer _ = mlx.mlx_array_free(got);
     try std.testing.expect(try sameWords(want, got));

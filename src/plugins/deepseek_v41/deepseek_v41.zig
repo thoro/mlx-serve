@@ -793,9 +793,19 @@ pub const Dsv41Model = struct {
     /// `compressBatch` engaged once at a ratio-2 and at a ratio-1 source (its lines logged).
     verify_comp_said: bool = false,
     verify_rows_said: bool = false,
+    /// `dsv41-hc-h-first`: a verify's HC stage hands over its normed input without waiting for its mixes
+    /// (`hcPreNormWide`). The same words, so each rank reads its own.
+    hc_h_first: bool = false,
     /// `dsv41-idx-short`: an index source whose rows reach at most `index_topk` keys takes its picks without scoring
     /// them (`indexerFused`, `topk.reachPicks`). The same picks, so each rank reads its own.
     idx_short: bool = false,
+    /// `dsv41-engram-wire` (0: off), a tensor rank's batched round with `dec_engram` and `qmv_twin`: the Engram
+    /// projections in launches of this many output columns, one carried by each cross-rank sum of the layers before
+    /// theirs (`engramWirePiece`), so it runs while the sum is on the wire; the rest at the layer (`engramWireJoin`).
+    /// A column's words are its weight row's, whichever launch holds it, so each rank reads its own.
+    engram_wire: usize = 0,
+    /// The weight views those launches read, an Engram layer each.
+    engram_wires: [edec.max_tables]EngramWire = @splat(.{}),
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -888,6 +898,7 @@ pub const Dsv41Model = struct {
         var armed = self.armed.valueIterator();
         while (armed.next()) |a| a.deinit(self.gpa);
         self.armed.deinit(self.gpa);
+        for (&self.engram_wires) |*w| w.deinit();
         for (self.engrams) |*e| e.table.close();
         if (self.embed_tab) |*t| t.close();
         self.gpa.free(self.engrams);
@@ -2603,6 +2614,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (@as(u2, @bitCast(m.round_cuts)) != 0) log.info("deepseek_v41: group draft cuts: draft_early={} draft_free={}\n", .{ m.round_cuts.draft, m.round_cuts.free });
     m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
     if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
+    m.hc_h_first = env.on(.DSV41_HC_H_FIRST) and mlx.streamIsGpu(s);
+    if (m.hc_h_first) log.info("deepseek_v41: dsv41-hc-h-first: a verify's HC norm runs beside its mix, the split from the mixes after\n", .{});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
     if (m.verify_comp_batch) log.info("deepseek_v41: dsv41-verify-comp-batch: a batched round pools every state's groups at a ratio-2 KV source in one launch a step\n", .{});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
@@ -2828,6 +2841,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // verify.
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
     if (m.dec_engram or m.dec_batch != null) try warmQmvTwin(m);
+    if (m.verify_comp_batch) try warmCompBatch(m);
+    try buildEngramWire(m, env.int(.DSV41_ENGRAM_WIRE, usize, 0));
     // After `evalWeights`: the rows twin reads only evaluated weights.
     try buildRowsTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
@@ -2915,6 +2930,22 @@ fn warmQmvTwin(m: *Dsv41Model) !void {
     }
     m.qmv_twin = t;
 }
+/// `Dsv41Model.engram_wire` at `cols` columns a launch (0: off): a tensor rank's sums carry the launches, the
+/// mxfp8 twin runs them, and a split sum (`dec_sum_split`) would drop them.
+fn buildEngramWire(m: *Dsv41Model, cols: usize) !void {
+    if (cols == 0 or m.tp == null or !m.dec_engram or m.qmv_twin == null or m.dec_sum_split or m.engrams.len > edec.max_tables) return;
+    for (m.engrams, 0..) |*e, ek| {
+        m.engram_wires[ek] = if (mxfp8Lin(&e.wkv)) try EngramWire.build(m.gpa, m.s, &e.wkv, cols) else .{};
+        if (m.engram_wires[ek].n == 0) {
+            for (&m.engram_wires) |*w| w.deinit();
+            log.info("deepseek_v41: dsv41-engram-wire={d}: an Engram projection does not split in launches of a multiple of 256 output columns; off\n", .{cols});
+            return;
+        }
+    }
+    m.engram_wire = cols;
+    log.info("deepseek_v41: dsv41-engram-wire={d}: a batched round's Engram projections run in launches of {d} output columns, one beside each cross-rank sum of the layers before theirs, the rest at the layer\n", .{ cols, cols });
+}
+
 /// Whether `l` is an mxfp8 weight as MLX packs it: 8-bit codes, an e8m0 scale per 32 columns, no biases.
 fn mxfp8Lin(l: *const Lin) bool {
     return l.ext == null and l.s.ctx != null and l.b.ctx == null and l.qp.mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32;
@@ -3611,10 +3642,21 @@ pub fn hcPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const Hc,
 }
 
 /// `hcPreNorm` for blocks of many rows, where throughput rules: the mix and norm kernels.
+/// `Dsv41Model.hc_h_first`, at a verify's widths: hc_norm's collapse and norm read the stream and `cpre`, never the
+/// mixes, so they run on a stand-in for the mixes and the split on `hc_split` (hc_norm's split statements). The same
+/// words, and the normed input no longer waits for the mix.
 pub fn hcPreNormWide(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const Hc, norm_w: A) !Normed {
     const eps = try hcEps(sc, m);
-    return hcNorm(sc, m, try hcMixWide(sc, m, x, hc, eps), x, cpre, norm_w, eps);
+    const z = try hcMixWide(sc, m, x, hc, eps);
+    const L = dim(x, 0);
+    const mix = (2 + m.cfg.dsv4_hc_mult) * m.cfg.dsv4_hc_mult;
+    if (m.hc_h_first and L > region_rows and L <= dec_rows and L * mix <= hc_stand_in.len) {
+        const stand_in = try sc.keep(mlx.mlx_array_new_data(&hc_stand_in, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+        return .{ .sp = try hcSplitWide(sc, m, z, eps), .h = (try hcNorm(sc, m, stand_in, x, cpre, norm_w, eps)).h };
+    }
+    return hcNorm(sc, m, z, x, cpre, norm_w, eps);
 }
+const hc_stand_in: [dec_rows * 24]f32 = @splat(0);
 
 fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Plan {
     if (m.hc_t == .off or mixes != 24) return .off;
@@ -5481,6 +5523,29 @@ fn compressBatchAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []con
     return true;
 }
 
+/// `compressBatch`'s launches that today's verify does not run (the gather of the pairs, the pool over them, both
+/// ropes at a position a row on `DecBatch.rope` with their round trips) compiled now on zeros, not in a request's
+/// first rounds.
+fn warmCompBatch(m: *Dsv41Model) !void {
+    const b = &(m.dec_batch orelse return);
+    const ly = for (m.layers[0..m.n_layers]) |*l| {
+        if (l.comp != null and l.ratio == 2) break l;
+    } else return;
+    const hd: c_int = @intCast(m.cfg.head_dim);
+    var sc = Scope.init(std.heap.page_allocator, m.s);
+    defer sc.deinit();
+    const src = try sc.zeros(&.{ 3, hd }, .float32);
+    const ix = try sc.ints(&.{ 0, 1, 2, 0 }, &.{4});
+    const pair = try sc.reshape(try sc.take(try sc.concat(&.{ try sc.slice(src, 0, 0, 1), src }, 0), ix, 0), &.{ 2, 2, hd });
+    const pooled = try sc.sum(try sc.mul(pair, try sc.softmax(pair, 1)), 1, false);
+    const latent = try sc.rms(try sc.astype(pooled, m.act), ly.comp.?.norm, m.cfg.rms_norm_eps);
+    const pos = try sc.ints(&.{ 0, 1 }, &.{2});
+    var outs: [2]A = undefined;
+    outs[0] = try ropeQatOn(&sc, m, b.rope, latent, m.rope_yarn.fwd, pos, 2.0, .fp4_e4m3, null);
+    outs[1] = try ropeQatOn(&sc, m, b.rope, try sc.zeros(&.{ 2, ci(m.cfg.dsv4_index_head_dim) }, m.act), m.rope_yarn.fwd, pos, 2.0, .fp4_ue8m0, null);
+    try evalAll(&outs);
+}
+
 /// The `k` largest scores of each row as int32 indices (ascending, ties to
 /// the lower index); `Scope.topk` off the GPU.
 pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
@@ -6615,16 +6680,23 @@ pub fn tpSumAsIs(mode: TpSumMode, size: usize) bool {
 }
 
 fn tpDecodeSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
-    return tpSumWith(sc, m, x, m.dec_sum_split);
+    return tpSumWith(sc, m, x, m.dec_sum_split, none);
+}
+
+/// `tpDecodeSum` that also waits for `tie` (none: nothing), an array the sum does not read: in the evaluation MLX
+/// encodes `tie`'s launches after the sum's input goes to the CPU stream and before the GPU waits for the sum, so
+/// they run while the sum is on the wire (`Dsv41Model.engram_wire`).
+fn tpDecodeSumTied(sc: *Scope, m: *const Dsv41Model, x: A, tie: A) !A {
+    return tpSumWith(sc, m, x, m.dec_sum_split, tie);
 }
 
 /// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once,
 /// unless `m.tp_sum` sums it as it is.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
-    return tpSumWith(sc, m, x, false);
+    return tpSumWith(sc, m, x, false, none);
 }
 
-fn tpSumWith(sc: *Scope, m: *const Dsv41Model, x: A, split: bool) !A {
+fn tpSumWith(sc: *Scope, m: *const Dsv41Model, x: A, split: bool, tie: A) !A {
     if (m.tp == null) return sc.astype(x, m.act);
     // Two ranks' bf16 parts sum as they are: one rounding of their f32 sum, as the cast back makes (JACCL rounds on the
     // CPU, so a tie can land apart). A wider part sums wider at decode width.
@@ -6634,7 +6706,8 @@ fn tpSumWith(sc: *Scope, m: *const Dsv41Model, x: A, split: bool) !A {
     if (split and mlx.mlx_array_dtype(part) == .bfloat16 and sum_split.serves(dim(part, 0), dim(part, 1))) {
         return sc.keep(try sum_split.reduce(sc.a, part, clusterHooks()));
     }
-    return sc.astype(try sc.keep(try clusterHooks().allSum(part)), m.act);
+    const summed = try sc.keep(try clusterHooks().allSum(part));
+    return sc.astype(if (tie.ctx != null) try sc.after(summed, &.{tie}) else summed, m.act);
 }
 
 fn padRows(sc: *Scope, x: A, rows: usize) !A {
@@ -7421,6 +7494,11 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 /// summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
+    return tpFfnTied(sc, m, li, x, ao, sa, pre, ahead, none);
+}
+
+/// `tpFfn` whose MoE sum carries `tie` (`tpDecodeSumTied`).
+fn tpFfnTied(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A, tie: A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
@@ -7430,7 +7508,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     if (lapped) try dlap(m, .ffn_pre, &p);
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
     if (lapped) try dlap(m, .experts, &.{part});
-    const sum = try tpDecodeSum(sc, m, part);
+    const sum = try tpDecodeSumTied(sc, m, part, tie);
     if (lapped) try dlap(m, .moe_sum, &.{sum});
     const sp: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
     if (ahead) |a| {
@@ -10776,6 +10854,9 @@ pub const EngramEarly = struct {
     issued: [edec.max_tables]usize = @splat(0),
     /// How many of them went ahead of the layer's own turn (`engramLaunchAhead`); the tests' count.
     ahead: [edec.max_tables]usize = @splat(0),
+    /// `Dsv41Model.engram_wire`: its projection's launches of columns carried by sums, the first `wired` of them.
+    wire_kv: [edec.max_tables][EngramWire.max_pieces]A = @splat(@splat(none)),
+    wired: [edec.max_tables]usize = @splat(0),
 
     pub fn deinit(ee: *EngramEarly) void {
         for (ee.rows) |x| if (x.ctx != null) {
@@ -10784,8 +10865,100 @@ pub const EngramEarly = struct {
         for (ee.kv) |layer| for (layer) |x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x);
         };
+        for (ee.wire_kv) |layer| for (layer) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
     }
 };
+
+/// `Dsv41Model.engram_wire`: an Engram layer's projection weight as views of its output rows, evaluated at load (the
+/// twin reads only evaluated arrays): launch `i` reads rows `i * cols` up to launch `i + 1`'s, `tail` `i` from there
+/// to the end.
+pub const EngramWire = struct {
+    pub const max_pieces = 64;
+    n: usize = 0,
+    w: [max_pieces]A = @splat(none),
+    s: [max_pieces]A = @splat(none),
+    tail_w: [max_pieces]A = @splat(none),
+    tail_s: [max_pieces]A = @splat(none),
+
+    /// The views of `l` (mxfp8) in launches of `cols` output rows; none (`n` 0) where the rows do not split in
+    /// launches of a multiple of 256.
+    pub fn build(gpa: std.mem.Allocator, s: S, l: *const Lin, cols: usize) !EngramWire {
+        const N = dim(l.w, 0);
+        var wr: EngramWire = .{};
+        if (cols == 0 or cols % 256 != 0 or N % 256 != 0 or (N + cols - 1) / cols > max_pieces) return wr;
+        errdefer wr.deinit();
+        var sc = Scope.init(gpa, s);
+        defer sc.deinit();
+        var all: [4 * max_pieces]A = undefined;
+        var n: usize = 0;
+        while (wr.n * cols < N) : (wr.n += 1) {
+            const lo = wr.n * cols;
+            const hi = @min(N, lo + cols);
+            for ([_]*A{ &wr.w[wr.n], &wr.s[wr.n], &wr.tail_w[wr.n], &wr.tail_s[wr.n] }, [_]A{ l.w, l.s, l.w, l.s }, [_]usize{ hi, hi, N, N }) |o, src, end| {
+                o.* = sc.out(try sc.slice(src, 0, lo, end));
+                all[n] = o.*;
+                n += 1;
+            }
+        }
+        try evalAll(all[0..n]);
+        return wr;
+    }
+
+    pub fn deinit(wr: *EngramWire) void {
+        for ([_][]A{ &wr.w, &wr.s, &wr.tail_w, &wr.tail_s }) |xs| for (xs) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = none;
+        };
+        wr.n = 0;
+    }
+};
+
+/// `Dsv41Model.engram_wire`, with layer `li` building a cross-rank sum: the next launch of the next Engram layer's
+/// projection past `li` whose rows the reader has read, for the sum to carry (`tpDecodeSumTied`); none where there
+/// is none.
+fn engramWirePiece(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize) !A {
+    if (m.engram_wire == 0) return none;
+    const ee = sp.early orelse return none;
+    if (!engramJoins(m, sp)) return none;
+    const pf = sp.prefetch.?;
+    for (m.engrams, 0..) |*e, ek| {
+        if (e.layer <= li or engramAt(m, e.layer) == null) continue;
+        const wire = &m.engram_wires[ek];
+        const c = ee.wired[ek];
+        if (c >= wire.n) continue;
+        if (ee.rows[ek].ctx == null) {
+            for (0..sp.xs.len) |k| if (!pf.ready(k, ek, 0)) return none;
+            try engramEarlyRows(m, gpa, sp, ee, pf, ek);
+        }
+        const kv = (try m.qmv_twin.?.linear(sc.s, ee.rows[ek], wire.w[c], wire.s[c])) orelse return none;
+        ee.wire_kv[ek][c] = kv;
+        ee.wired[ek] = c + 1;
+        return kv;
+    }
+    return none;
+}
+
+/// Engram layer `ek`'s projection under `Dsv41Model.engram_wire`: the launches the sums carried joined, then the
+/// columns left in one launch; null where the twin does not take the rows.
+fn engramWireJoin(sc: *Scope, m: *const Dsv41Model, ee: *const EngramEarly, ek: usize) !?A {
+    const wire = &m.engram_wires[ek];
+    if (wire.n == 0) return null;
+    const c = ee.wired[ek];
+    var parts: [EngramWire.max_pieces + 1]A = undefined;
+    @memcpy(parts[0..c], ee.wire_kv[ek][0..c]);
+    var n = c;
+    if (c < wire.n) {
+        parts[n] = (try m.qmv_twin.?.linear(sc.s, ee.rows[ek], wire.tail_w[c], wire.tail_s[c])) orelse {
+            if (c != 0) return error.Dsv41EngramWire;
+            return null;
+        };
+        _ = try sc.keep(parts[n]);
+        n += 1;
+    }
+    return if (n == 1) parts[0] else try sc.concat(parts[0..n], 1);
+}
 
 /// `EngramEarly`: Engram layer `ek`'s rows taken off the prefetch and held, and its launches counted.
 fn engramEarlyRows(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, ee: *EngramEarly, pf: *engram.Prefetch, ek: usize) !void {
@@ -10829,6 +11002,7 @@ fn engramEarlyIssue(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spa
 /// follow `li`, ahead of their own. A layer whose rows are not read yet waits for a later call or its own turn.
 fn engramLaunchAhead(m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize) !void {
     const ee = sp.early orelse return;
+    if (m.engram_wire > 0) return;
     if (!engramJoins(m, sp)) return;
     const pf = sp.prefetch.?;
     const after = if (sp.whole.len == 2 and sp.whole[0].ctx != null) sp.whole[0] else sp.xs[0];
@@ -10856,6 +11030,7 @@ fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *co
     if (sp.early) |ee| if (ee.rows[ek].ctx == null) try engramEarlyRows(m, gpa, sp, ee, pf, ek);
     const rows = if (sp.early) |ee| ee.rows[ek] else try engramBatchRows(sc, m, gpa, sp, pf, ek);
     const launched: ?A = if (sp.early) |ee| blk: {
+        if (m.engram_wire > 0) break :blk try engramWireJoin(sc, m, ee, ek);
         _ = try engramEarlyIssue(m, gpa, sp, ee, ek, EngramEarly.max_chunks, null);
         break :blk if (ee.n[ek] > 0) try sc.concat(ee.kv[ek][0..ee.n[ek]], 0) else null;
     } else null;
@@ -12255,7 +12430,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     sp.prefetch = prefetch;
     var early: EngramEarly = .{ .chunk = m.engram_early_rows };
     defer early.deinit();
-    if (m.engram_early > 0 and m.engrams.len <= edec.max_tables) sp.early = &early;
+    if ((m.engram_early > 0 or m.engram_wire > 0) and m.engrams.len <= edec.max_tables) sp.early = &early;
     {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
@@ -12411,13 +12586,13 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     try dlap(m, .attn_out, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        const s = try tpDecodeSum(&sc, m, ao[0]);
+        const s = try tpDecodeSumTied(&sc, m, ao[0], try engramWirePiece(&sc, m, gpa, sp, li));
         try dlap(m, .attn_sum, &.{s});
         if (m.dprof) |*p| p.in_ffn = true;
         defer if (m.dprof) |*p| {
             p.in_ffn = false;
         };
-        o[0] = try tpFfn(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead);
+        o[0] = try tpFfnTied(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead, try engramWirePiece(&sc, m, gpa, sp, li));
         try dlap(m, .hc_expand, &o);
     } else {
         o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
@@ -16974,6 +17149,7 @@ test "dsv41 bench: one hyper-connection stage as a dependent chain (DSV41_BENCH_
 /// A model with only the hc kernels built, at the release's widths.
 fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_t = .off;
+    m.hc_h_first = false;
     m.hc_mix_decode = false;
     m.hc_mix_pad = false;
     m.cfg = .{};
@@ -16992,6 +17168,56 @@ fn hcTestModel(m: *Dsv41Model) !void {
 
 fn hcTestModelFree(m: *Dsv41Model) void {
     for ([_]mlx.mlx_fast_metal_kernel{ m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+}
+
+test "dsv41 verify hc h first: a verify's HC stage of 17 to 64 rows, its normed input off a stand-in for the mixes and its split from hc_split, gives today's h, pre, post and comb, bit for bit; a planted cpre moves h" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    try hcTestModel(&m);
+    defer hcTestModelFree(&m);
+    try probeHcThreads(gpa, &m);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 41));
+    var checked: usize = 0;
+    // Today's mix geometry and the best string's (hc-mix-decode=pad).
+    for ([_]bool{ false, true }) |pad| for ([_]c_int{ 17, 24, 33, 48, 58, 61, 64 }) |L| {
+        m.hc_mix_decode = pad;
+        m.hc_mix_pad = pad;
+        var t: [7]A = undefined;
+        for ([_][]const c_int{ &.{ L, 4, 5120 }, &.{ L, 4 }, &.{ 24, 20480 }, &.{24}, &.{5120}, &.{ L, 4 }, &.{ L, 4, 5120 } }, &t, 0..) |sh, *o, i| {
+            var r = mlx.mlx_array_new();
+            const dt: mlx.mlx_dtype = if (i == 0 or i == 4 or i == 6) .bfloat16 else .float32;
+            try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, dt, 0, if (i == 2) 0.01 else 1, key, sc.s));
+            o.* = try sc.keep(r);
+        }
+        const hc: Hc = .{ .fn_w = t[2], .scale = t[3], .base = t[3] };
+        for ([_]A{ t[0], t[6] }) |x| {
+            m.hc_h_first = false;
+            const want = try hcPreNormWide(&sc, &m, x, t[5], &hc, t[4]);
+            m.hc_h_first = true;
+            const got = try hcPreNormWide(&sc, &m, x, t[5], &hc, t[4]);
+            const plant = try hcPreNormWide(&sc, &m, x, t[1], &hc, t[4]);
+            m.hc_h_first = false;
+            for ([_][2]A{ .{ want.h, got.h }, .{ want.sp.pre, got.sp.pre }, .{ want.sp.post, got.sp.post }, .{ want.sp.comb, got.sp.comb } }) |pr| try testing.expect(try sameWordsHc(&sc, pr[0], pr[1]));
+            try testing.expect(!try sameWordsHc(&sc, want.h, plant.h));
+            checked += 1;
+        }
+    };
+    std.debug.print("[hc-h-first] {d} stages: h, pre, post and comb the same words; the planted cpre moved h each time\n", .{checked});
+}
+
+fn sameWordsHc(sc: *Scope, a: A, b: A) !bool {
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, sc.s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return same;
 }
 
 test "dsv41 state bytes: snapshots bill window, compressed and index capacities until transferred" {
@@ -20864,12 +21090,14 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
 /// What `engramArm` ran: the batch's rows after the write, whether `batchedEngram` joined them, the ms from
 /// building the write to its evaluated rows, and under `engram_early` the projection's launches and how many of them
 /// went ahead of the layer.
-const EngramArm = struct { x: A, joined: bool, ms: f64, launches: usize = 0, ahead: usize = 0 };
+const EngramArm = struct { x: A, joined: bool, ms: f64, launches: usize = 0, ahead: usize = 0, wired: usize = 0 };
 
 /// `engramArm` under `Dsv41Model.engram_early`: `n` launches behind each earlier layer (0: the switch off) of `rows`
 /// rows; `swap` trades the first two launches' rows before the layer reads them (a planted control); `work`: the
 /// layers before the Engram layer as stand-ins that run (`EarlyWork`), else two that hand over nothing but launches.
-const EarlyArm = struct { n: u8 = 0, rows: usize = EngramEarly.min_chunk, swap: bool = false, work: ?*const EarlyWork = null };
+/// `wire`: under `Dsv41Model.engram_wire`, the launches of columns handed over before the layer (with `work`, one
+/// carried by each stand-in's wait); `swap` then trades the first two.
+const EarlyArm = struct { n: u8 = 0, rows: usize = EngramEarly.min_chunk, swap: bool = false, work: ?*const EarlyWork = null, wire: usize = 0 };
 
 /// Stand-in layers for the early Engram bench: each runs `gemms` small dependent GEMM pairs over the stream on the
 /// GPU, then waits for the CPU stream (a sum over `big` that starts once the GEMMs wrote their rows), as a trunk
@@ -20884,8 +21112,9 @@ const EarlyWork = struct {
     big: A,
     cpu: S,
 
-    /// The stream after one stand-in layer over `x` `[R, hc, D]`, unevaluated.
-    fn layer(w: *const EarlyWork, sc: *Scope, x: A) !A {
+    /// The stream after one stand-in layer over `x` `[R, hc, D]`, unevaluated; its wait carries `tie` (none:
+    /// nothing) as a cross-rank sum carries an Engram launch (`tpDecodeSumTied`).
+    fn layer(w: *const EarlyWork, sc: *Scope, x: A, tie: A) !A {
         const R = dim(x, 0);
         const d = dim(x, -1);
         var y = try sc.reshape(x, &.{ -1, ci(d) });
@@ -20895,7 +21124,8 @@ const EarlyWork = struct {
         // The CPU's work reads one element the GPU wrote, so it starts behind the GEMMs; the GPU then reads its zero.
         const y0 = try cs.astype(try cs.slice(try cs.reshape(y, &.{-1}), 0, 0, 1), .float32);
         const zero = try cs.mul(try cs.sum(try cs.mul(w.big, y0), 0, false), try cs.f(0));
-        const waited = try sc.add(y, try sc.astype(zero, mlx.mlx_array_dtype(y)));
+        const tied = if (tie.ctx != null) try cs.after(zero, &.{tie}) else zero;
+        const waited = try sc.add(y, try sc.astype(tied, mlx.mlx_array_dtype(y)));
         return sc.reshape(waited, &.{ ci(R), -1, ci(d) });
     }
 };
@@ -20951,12 +21181,13 @@ fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const 
     const early_was = m.engram_early;
     defer m.engram_early = early_was;
     m.engram_early = early.n;
-    if (early.n > 0 and batched) sp.early = &ee;
+    if ((early.n > 0 or m.engram_wire > 0) and batched) sp.early = &ee;
     const t0 = monoUs();
     if (early.work) |w| {
         // The stand-in layers, each handed to the GPU as `extendBatched` hands a layer, the launches behind it.
         for (0..w.layers) |before| {
-            const x = try w.layer(&sc, sp.whole[0]);
+            const tie = if (ee.wired[0] < early.wire) try engramWirePiece(&sc, m, gpa, &sp, before) else none;
+            const x = try w.layer(&sc, sp.whole[0], tie);
             try asyncEval(x);
             hold(&sp.whole[0], x);
             try engramLaunchAhead(m, gpa, &sp, before);
@@ -20964,7 +21195,12 @@ fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const 
     } else if (sp.early != null) {
         for (0..2) |before| try engramLaunchAhead(m, gpa, &sp, before);
         if (early.swap and ee.issued[0] >= 2) std.mem.swap(A, &ee.kv[0][0], &ee.kv[0][1]);
+        for (0..early.wire) |_| {
+            const piece = try engramWirePiece(&sc, m, gpa, &sp, 0);
+            if (piece.ctx != null) try asyncEval(piece);
+        }
     }
+    if (early.swap and ee.wired[0] >= 2) std.mem.swap(A, &ee.wire_kv[0][0], &ee.wire_kv[0][1]);
     var joined = false;
     const x = if (try batchedEngram(&sc, m, gpa, &sp, li, parts)) |y| blk: {
         joined = y.ctx != null;
@@ -20976,7 +21212,7 @@ fn engramArm(out: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, table: *const 
     try evalAll(&.{x});
     const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
     if (joined) try testing.expect(try @import("decode/fixture.zig").sameWords(x, try sc.concat(parts, 0)));
-    return .{ .x = try out.keep(sc.out(x)), .joined = joined, .ms = ms, .launches = ee.issued[0], .ahead = ee.ahead[0] };
+    return .{ .x = try out.keep(sc.out(x)), .joined = joined, .ms = ms, .launches = ee.issued[0], .ahead = ee.ahead[0], .wired = ee.wired[0] };
 }
 
 test "dsv41 dec engram: one-row and verify states up to 64 rows in one projection and one gate launch get each row's one-row stream, bit for bit" {
@@ -21170,7 +21406,124 @@ test "dsv41 dec engram early: the projection in launches of 16 rows ahead of its
     }
 }
 
-test "dsv41 engram early proxy: the launches run under stand-in layers that wait on the CPU stream, the same words (DSV41_BENCH_DEC_ENGRAM)" {
+/// `Dsv41Model.engram_wire` at `cols` over the model's first Engram layer, for a test (`engramWireOff` puts it back).
+fn engramWireOn(m: *Dsv41Model, cols: usize) !void {
+    m.engram_wires[0] = try EngramWire.build(m.gpa, m.s, &m.engrams[0].wkv, cols);
+    m.engram_wire = cols;
+}
+fn engramWireOff(m: *Dsv41Model) void {
+    m.engram_wires[0].deinit();
+    m.engram_wire = 0;
+}
+
+test "dsv41 dec engram wire: the projection in launches of output columns, some handed over ahead of its layer, gives each row its one-row stream, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    var layers = [_]EngramLayer{try fixture.makeEngramLayer(fx, &sc, dir, 3)};
+    defer layers[0].table.close();
+    m.engrams = &layers;
+    defer m.engrams = &.{};
+    const was = m.dec_engram;
+    defer m.dec_engram = was;
+    var twin = try qtwin.Twin.build();
+    defer twin.deinit();
+    try testing.expect(try twin.warm(m.s, layers[0].wkv.w, layers[0].wkv.s));
+    const was_twin = m.qmv_twin;
+    defer m.qmv_twin = was_twin;
+    defer engramWireOff(m);
+    const nc = 6144 / 64;
+    // 2, 16, 40 and 58 rows: two-row, one-row and verify states.
+    const one: [dec_rows]usize = @splat(1);
+    var mixed: [region_rows]usize = undefined;
+    for (&mixed, 0..) |*w, k| w.* = 1 + k % 4;
+    var wide: [region_rows]usize = @splat(4);
+    for (wide[10..]) |*w| w.* = 3;
+    const batches = [_][]const usize{ &.{2}, one[0..16], &mixed, &wide };
+    for (batches, 0..) |widths, bi| {
+        var R: usize = 0;
+        for (widths) |w| R += w;
+        const ids = try gpa.alloc(u32, R * nc);
+        defer gpa.free(ids);
+        var rng = std.Random.DefaultPrng.init(377 + bi);
+        for (ids) |*id| id.* = rng.random().uintLessThan(u32, 4);
+        var outer = Scope.init(gpa, m.s);
+        defer outer.deinit();
+        const stream = try outer.keep(try fx.stream(R));
+        // Each row as its own one-row state on MLX's one-row kernel: plain decode's words for the row.
+        m.qmv_twin = null;
+        const want = (try engramArm(&outer, m, gpa, &layers[0].table, stream, ids, nc, one[0..R], false, false, .{})).x;
+        m.qmv_twin = twin;
+        for ([_]usize{ 512, 1024, 4096 }) |cols| {
+            try engramWireOn(m, cols);
+            defer engramWireOff(m);
+            const n = m.engram_wires[0].n;
+            try testing.expectEqual((25600 + cols - 1) / cols, n);
+            for ([_]usize{ 0, 1, 2, n - 1, n }) |ahead| {
+                var arm_sc = Scope.init(gpa, m.s);
+                defer arm_sc.deinit();
+                const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, widths, true, false, .{ .wire = ahead });
+                try testing.expect(got.joined);
+                try testing.expectEqual(ahead, got.wired);
+                try testing.expect(try fixture.sameWords(want, got.x));
+            }
+            // Planted control: the first two launches traded before the layer joins them.
+            var csc = Scope.init(gpa, m.s);
+            defer csc.deinit();
+            const got = try engramArm(&csc, m, gpa, &layers[0].table, stream, ids, nc, widths, true, false, .{ .wire = 2, .swap = true });
+            try testing.expect(got.joined);
+            try testing.expect(!(try fixture.sameWords(want, got.x)));
+        }
+        std.debug.print("\n[engram-wire] {d} states, {d} rows: launches of 512, 1024 and 4096 columns, 0 to all ahead, the one-row words; traded launches differ\n", .{ widths.len, R });
+    }
+}
+
+test "dsv41 engram wire: a tensor rank's sum that carries a launch is the same sum, and the launch runs" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const d: c_int = @intCast(m.cfg.hidden_size);
+    for ([_]c_int{ 16, 58 }) |R| {
+        const x = try sc.keep(try fx.normal(&.{ R, d }, m.act, 0, 1));
+        const a = try sc.keep(try fx.normal(&.{ R, 256 }, m.act, 0, 1));
+        const b = try sc.keep(try fx.normal(&.{ 256, 1024 }, m.act, 0, 0.0625));
+        try evalAll(&.{ x, a, b });
+        const want = try tpDecodeSum(&sc, m, x);
+        try evalAll(&.{want});
+        const tie = try sc.matmul(a, b);
+        const got = try tpDecodeSumTied(&sc, m, x, tie);
+        try evalAll(&.{got});
+        try testing.expect(try fixture.sameWords(want, got));
+        // The launch ran in the sum's evaluation: nothing else evaluated it.
+        try mlx.check(mlx.mlx_synchronize(m.s));
+        try testing.expect(mlx.arrayIsAvailable(tie));
+        // Planted: one element of the part moved; its sum must differ.
+        const n: usize = @intCast(R * d);
+        const one = try sc.astype(try sc.op2(mlx.mlx_equal, try sc.reshape(try sc.arange(0, n), &.{ R, d }), try sc.i(0)), m.act);
+        const moved = try sc.astype(try sc.add(x, one), m.act);
+        try testing.expect(!(try fixture.sameWords(want, try tpDecodeSumTied(&sc, m, moved, try sc.matmul(a, b)))));
+    }
+}
+
+test "dsv41 engram early proxy, engram wire arms: the launches run under stand-in layers that wait on the CPU stream, the same words (DSV41_BENCH_DEC_ENGRAM)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
@@ -21232,8 +21585,17 @@ test "dsv41 engram early proxy: the launches run under stand-in layers that wait
         t.* = monoUs() - t0;
     }
     std.mem.sort(i64, &probe_us, {}, std.sort.asc(i64));
-    const arms = [_]EarlyArm{ .{}, .{ .n = 1 }, .{ .n = 2 }, .{ .n = 1, .rows = 32 }, .{ .n = 1, .rows = 64 } };
-    const names = [_][]const u8{ "one launch at the layer", "16-row launches, 1 behind each layer", "16-row launches, 2 behind each layer", "32-row launches, 1 behind each layer", "one 64-row launch behind the first layer" };
+    // `dsv41-engram-wire`: a launch of 1024 or 2048 output columns carried by each stand-in's wait.
+    const wire_cols = [_]usize{ 1024, 2048 };
+    var wires: [wire_cols.len]EngramWire = undefined;
+    for (&wires, wire_cols) |*w, cols| w.* = try EngramWire.build(gpa, m.s, &layers[0].wkv, cols);
+    defer for (&wires) |*w| w.deinit();
+    defer {
+        m.engram_wires[0] = .{};
+        m.engram_wire = 0;
+    }
+    const arms = [_]EarlyArm{ .{}, .{ .n = 1 }, .{ .n = 2 }, .{ .n = 1, .rows = 32 }, .{ .n = 1, .rows = 64 }, .{ .wire = before }, .{ .wire = before } };
+    const names = [_][]const u8{ "one launch at the layer", "16-row launches, 1 behind each layer", "16-row launches, 2 behind each layer", "32-row launches, 1 behind each layer", "one 64-row launch behind the first layer", "launches of 1024 columns, one in each wait", "launches of 2048 columns, one in each wait" };
     for ([_]usize{ 150, 90 }) |wait_us| {
         const big_n = @max(1024, probe_n * wait_us / @as(usize, @intCast(@max(1, probe_us[2]))));
         const big = try cs.slice(ones, 0, 0, @min(probe_n, big_n));
@@ -21248,6 +21610,9 @@ test "dsv41 engram early proxy: the launches run under stand-in layers that wait
             const arm = (rep + i) % arms.len;
             var e = arms[arm];
             e.work = &work;
+            const wi = arm -| (arms.len - wire_cols.len);
+            m.engram_wires[0] = if (e.wire > 0) wires[wi] else .{};
+            m.engram_wire = if (e.wire > 0) wire_cols[wi] else 0;
             var arm_sc = Scope.init(gpa, m.s);
             defer arm_sc.deinit();
             const got = try engramArm(&arm_sc, m, gpa, &layers[0].table, stream, ids, nc, &widths, true, true, e);
@@ -21256,7 +21621,9 @@ test "dsv41 engram early proxy: the launches run under stand-in layers that wait
             // The same words whichever way the projection was launched.
             try testing.expect(got.joined);
             if (arm == 0) want = try outer.keep(sc.out(got.x)) else try testing.expect(try fixture.sameWords(want, got.x));
-            try testing.expectEqual(if (arm == 0) 0 else (R + e.rows - 1) / e.rows, got.launches);
+            if (e.wire > 0) {
+                try testing.expectEqual(@min(before, wires[wi].n), got.wired);
+            } else try testing.expectEqual(if (arm == 0) 0 else (R + e.rows - 1) / e.rows, got.launches);
         };
         // The stand-in layers alone: no Engram layer after them.
         work.layers = before;
@@ -21267,7 +21634,7 @@ test "dsv41 engram early proxy: the launches run under stand-in layers that wait
             const t0 = monoUs();
             var x = stream;
             for (0..before) |_| {
-                x = try work.layer(&lsc, x);
+                x = try work.layer(&lsc, x, none);
                 try asyncEval(x);
             }
             try evalAll(&.{x});
@@ -22917,8 +23284,8 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     const R = 58;
     const reps = 8;
     const span = 20;
-    const Arm = struct { name: []const u8, comp: bool, short: bool, proj: bool = false };
-    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "all three (+ proj verify)", .comp = true, .short = true, .proj = true } };
+    const Arm = struct { name: []const u8, comp: bool, short: bool, proj: bool = false, hc: bool = false };
+    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "+ proj verify", .comp = true, .short = true, .proj = true }, .{ .name = "hc h first", .comp = false, .short = false, .hc = true }, .{ .name = "all four", .comp = true, .short = true, .proj = true, .hc = true } };
     // Short: the 16-user windows' prompts (~34 tokens) and up to 384 new; long: 512 picks everywhere.
     const Ctx = struct { name: []const u8, lens: [region_rows]usize };
     const ctxs = [_]Ctx{
@@ -22938,6 +23305,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
             m.verify_comp_batch = false;
             m.idx_short = false;
             m.dec_proj_verify = false;
+            m.hc_h_first = false;
         }
         for (ctxs) |cx| {
             var sts: [region_rows]State = undefined;
@@ -22989,6 +23357,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
                     m.dec_proj_verify = arm.proj;
+                    m.hc_h_first = arm.hc;
                     {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
@@ -23020,6 +23389,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = false;
                     m.idx_short = false;
                     m.dec_proj_verify = false;
+                    m.hc_h_first = false;
                     var sc = Scope.init(gpa, m.s);
                     defer sc.deinit();
                     var start: [2 + 2 * region_rows]A = @splat(none);
@@ -23046,7 +23416,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 const comp_applies = m.isKvSource(tli);
                 const short_applies = m.isIndexSource(tli);
                 var on: [arms.len]bool = undefined;
-                for (arms, &on) |arm, *o| o.* = !((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.proj and !comp_applies and !short_applies));
+                for (arms, &on) |arm, *o| o.* = !((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.proj and !comp_applies and !short_applies)) or (arm.hc and !arm.comp);
                 // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built; and the
                 // attention side alone (the layer cut after its attention). Every sample runs each arm in turn.
                 var served: [arms.len][5]f64 = undefined;
@@ -23056,6 +23426,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
                     m.dec_proj_verify = arm.proj;
+                    m.hc_h_first = arm.hc;
                     {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
