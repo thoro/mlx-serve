@@ -7642,7 +7642,14 @@ fn cpuRead(sc: *Scope, m: *Dsv41Model, x: A) !A {
 pub fn hostRead(m: *Dsv41Model, kind: hgaps.Kind) void {
     if (m.gaps.every != 0) {
         var buf: [2048]u8 = undefined;
-        if (m.gaps.read(kind, monoUs(), &buf)) |lines| log.info("{s}", .{lines});
+        if (m.gaps.read(kind, monoUs(), &buf)) |lines| {
+            // MLX's buffer pool and live arrays as the line is written: a pool held at its cap trims as it allocates.
+            var pool: usize = 0;
+            var active: usize = 0;
+            _ = mlx.mlx_get_cache_memory(&pool);
+            _ = mlx.mlx_get_active_memory(&active);
+            log.info("{s}[dsv41-host-gaps] rank={d} pool_mb={d} active_mb={d}\n", .{ lines, m.gaps.rank, pool >> 20, active >> 20 });
+        }
     }
     if (kind != .plain) if (m.gap_spin) |*g| g.start();
 }
