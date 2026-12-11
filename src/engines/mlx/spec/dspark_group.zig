@@ -236,10 +236,12 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         n_stage += 1;
     };
     var draft_ms: f32 = 0;
+    // `dsv41-draft-ahead`: the host time of a taken draft's launch, which ran after the round before it was timed; the
+    // round and its draft owe it, so the rate its rows are priced at counts every round's time but the engine's tick.
+    var launch_ms: f32 = 0;
     if (n_stage < 2) dsv41_mod.dropGroupAhead(mdl);
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
-        var launch_ms: f32 = 0;
         defer draft_ms = launch_ms + msOf(draft_watch.read());
         var sts: [MAX_SLOTS]*dsv41_mod.State = undefined;
         var t1s: [MAX_SLOTS]u32 = undefined;
@@ -413,7 +415,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
     if (measured) {
         // The table, the rate and the group's backoff learn the round; each staged slot's backoff is charged its drafts.
-        var r: dflash_policy.GroupMeasured.Round = .{ .slots = n, .staged = n_stage, .block = block, .rows = rows, .kept = kept, .held = !group_drafts, .verify_ms = verify_ms, .draft_ms = draft_ms, .round_ms = msOf(round_watch.read()) };
+        var r: dflash_policy.GroupMeasured.Round = .{ .slots = n, .staged = n_stage, .block = block, .rows = rows, .kept = kept, .held = !group_drafts, .verify_ms = verify_ms, .draft_ms = draft_ms, .round_ms = launch_ms + msOf(round_watch.read()) };
         for (kinds[0..n], rows_k[0..n], accepted[0..n]) |kind, b, a| if (kind == .stage) {
             r.drafted += b;
             r.gained += a;
