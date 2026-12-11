@@ -21000,7 +21000,7 @@ test "dsv41 engram wire: a tensor rank's sum that carries a launch is the same s
     }
 }
 
-test "dsv41 engram early proxy: the launches run under stand-in layers that wait on the CPU stream, the same words (DSV41_BENCH_DEC_ENGRAM)" {
+test "dsv41 engram early proxy, engram wire arms: the launches run under stand-in layers that wait on the CPU stream, the same words (DSV41_BENCH_DEC_ENGRAM)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const reps = if (env.span(.DSV41_BENCH_DEC_ENGRAM)) |v| std.math.clamp(try std.fmt.parseInt(usize, v, 10), 1, 32) else return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
