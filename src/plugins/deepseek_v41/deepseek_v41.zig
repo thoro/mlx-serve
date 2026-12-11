@@ -724,6 +724,21 @@ pub const Dsv41Model = struct {
     /// A batched DSpark draft's stage attention over a run of states (`stageHeads`), built with the stages on a GPU
     /// stream; null: each state's own `dsparkHeads`.
     stage_attn: ?dkern.stage_attn.Kernels = null,
+    /// `dsv41-draft-attn-join`: the run's states take one batched product each for the logits (`qk`) and the values
+    /// (`pv`) instead of one a state. Each rank reads its own.
+    stage_join: dkern.stage_attn.Join = .{},
+    /// `dsv41-draft-attn-ragged`: a run of states whose windows differ (contexts under the sliding window) takes the
+    /// batched stage attention too, each state's logits padded to the run's longest row (`stage_attn.heads`). Each rank
+    /// reads its own. `stage_ragged_plant`: the pad is +inf, not -inf (the bit test's control, never served).
+    stage_ragged: bool = false,
+    stage_ragged_plant: bool = false,
+    /// `dsv41-draft-attn-gemm`: a run's two products run as one launch each of MLX's NAX GEMM statements on every
+    /// state's own shapes (`stage_attn.products`), where MLX runs a state's on those kernels (`gemmServes`); windows
+    /// of different lengths join as with `stage_ragged`, the logits' pad written by the launch. Each rank reads its own.
+    stage_gemm: dkern.stage_attn.Gemm = .off,
+    /// `dsv41-draft-attn-gemm=sm`: with `stage_gemm`, the softmax's terms over the joined rows in one launch
+    /// (`stage_attn.softmax`: MLX's statements for the max, the sink, the exps and the row sum in its order).
+    stage_softmax: dkern.stage_attn.Gemm = .off,
     /// `MLX_SERVE_DSV41_DEC_ENGRAM`: at an Engram layer a batched decode call's one-row states take one dequantize,
     /// projection and gate launch together (`batchedEngram`). Each row keeps its own call's words: the projection
     /// runs MLX's one-row statements a row. On by default on a tensor pair; no collective changes, so each rank reads
@@ -2733,6 +2748,22 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         };
         m.n_mtp = n_stages;
         if (mlx.streamIsGpu(s)) m.stage_attn = try dkern.stage_attn.Kernels.build();
+        m.stage_join = dkern.stage_attn.Join.parse(env.span(.DSV41_DRAFT_ATTN_JOIN));
+        if (env.on(.DSV41_DRAFT_ATTN_GEMM)) if (m.stage_attn) |*k| {
+            // A run asks `gemmServes` at its own rows; here what no run can change, and the pipelines built.
+            const hd: usize = m.cfg.head_dim;
+            const ms: usize = @as(usize, m.cfg.dsv4_dspark_block_size) * m.cfg.num_attention_heads;
+            if (!device.naxAvailable() or !device.tf32Matmul() or hd != 512) {
+                log.info("deepseek_v41: dsv41-draft-attn-gemm off: MLX does not run a state's products on the NAX kernels the launch copies here (NAX {}, TF32 {}, head width {d})\n", .{ device.naxAvailable(), device.tf32Matmul(), hd });
+            } else if (dkern.stage_attn.warmProducts(gpa, s, k, hd, ms)) |_| {
+                m.stage_gemm = .on;
+                if (std.mem.eql(u8, env.span(.DSV41_DRAFT_ATTN_GEMM) orelse "", "sm")) m.stage_softmax = .on;
+                log.info("deepseek_v41: dsv41-draft-attn-gemm: a batched draft's stage attention runs each of its two products as one launch over its states (MLX's NAX GEMM statements on each state's shapes){s}\n", .{if (m.stage_softmax == .on) ", and its softmax terms as one (sm)" else ""});
+            } else |e| log.warn("deepseek_v41: dsv41-draft-attn-gemm off: a warm-up launch failed ({s})\n", .{@errorName(e)});
+        };
+        m.stage_ragged = (env.on(.DSV41_DRAFT_ATTN_RAGGED) or m.stage_gemm == .on) and m.stage_attn != null;
+        if (m.stage_ragged) log.info("deepseek_v41: dsv41-draft-attn-ragged: a batched draft's states with windows of different lengths share the stage attention's softmax (rows of one sum class a call)\n", .{});
+        if (m.stage_join.qk or m.stage_join.pv) log.info("deepseek_v41: dsv41-draft-attn-join: a batched draft's stage attention takes one product over its states for{s}{s}\n", .{ if (m.stage_join.qk) " the logits" else "", if (m.stage_join.pv) " the values" else "" });
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
@@ -12957,15 +12988,15 @@ fn shardArgmax(sc: *Scope, p: *const HeadPart, row: A) !A {
 /// states with one window length takes one batched call (`dkern.stage_attn.heads`), the words of each state's own
 /// `dsparkHeads`; a state alone, or a run the call declines, takes its own.
 pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, states: []const *State, rows: Proj, B: usize) !A {
-    if (states.len == 1) return stateHeads(sc, m, ly, si, states[0], rows);
+    // A state alone keeps its own chain unless both of the run's launches are on (`stage_attn.heads`).
+    if (states.len == 1 and m.stage_softmax == .off) return stateHeads(sc, m, ly, si, states[0], rows);
     const parts = try m.gpa.alloc(A, states.len);
     defer m.gpa.free(parts);
     var n: usize = 0;
     var lo: usize = 0;
     while (lo < states.len) {
-        const w = dkern.stage_attn.window(m, states[lo]);
         var hi = lo + 1;
-        while (hi < states.len and hi - lo < dkern.stage_attn.MAX_STATES and dkern.stage_attn.window(m, states[hi]) == w) hi += 1;
+        while (hi < states.len and hi - lo < dkern.stage_attn.MAX_STATES and dkern.stage_attn.joins(m, states[lo], states[hi], B)) hi += 1;
         if (m.stage_attn) |*k| if (try dkern.stage_attn.heads(sc, m, k, ly, si, states[lo..hi], try projRows(sc, rows, lo * B, hi * B), B)) |h| {
             parts[n] = h;
             n += 1;
@@ -12978,7 +13009,7 @@ pub fn stageHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, si: usize, state
         }
         lo = hi;
     }
-    return sc.concat(parts[0..n], 0);
+    return if (n == 1) parts[0] else sc.concat(parts[0..n], 0);
 }
 
 /// One state's `dsparkHeads` against stage `si`'s window of its committed main rows.

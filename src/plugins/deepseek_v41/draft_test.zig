@@ -1305,3 +1305,736 @@ test "dsv41 host gaps ubench: a pair rank's draft and group verify, whole and ha
         m.gaps = .{};
     }
 }
+
+/// One profiled-or-not draft split on the host's clock: the graph built, handed to the GPU, and read.
+const HostSplit = struct { build: f64, submit: f64, wait: f64 };
+
+fn draftHostSplit(fx: *fixture.Fixture, states: []const *dsv41.State, t1s: []const u32) !HostSplit {
+    const reps = 20;
+    var b: [reps]f64 = undefined;
+    var s: [reps]f64 = undefined;
+    var w: [reps]f64 = undefined;
+    for (0..reps + 3) |i| {
+        var sc = dsv41.Scope.init(fx.gpa, fx.m.s);
+        defer sc.deinit();
+        const t0 = nowUs();
+        const g = try dsv41.batchGraph(&sc, fx.m, fx.gpa, states, t1s, false);
+        const t1 = nowUs();
+        const v = mlx.mlx_vector_array_new_data(&[_]A{g.ids}, 1);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_async_eval(v));
+        const t2 = nowUs();
+        try mlx.check(mlx.mlx_eval(v));
+        const t3 = nowUs();
+        if (i >= 3) {
+            b[i - 3] = @floatFromInt(t1 - t0);
+            s[i - 3] = @floatFromInt(t2 - t1);
+            w[i - 3] = @floatFromInt(t3 - t2);
+        }
+    }
+    return .{ .build = median(&b) / 1e3, .submit = median(&s) / 1e3, .wait = median(&w) / 1e3 };
+}
+
+test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by host step, 1 to 16 states at blocks of 3 and 5 (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var gens: [N]u64 = undefined;
+    var t1s: [N]u32 = undefined;
+    for (&gens, &t1s, 0..) |*g, *t, k| {
+        g.* = k;
+        t.* = @intCast((k * 7919 + 13) % m.vocab);
+    }
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    // The best decode string's `dsv41-hc-mix-decode=pad`: it reaches the draft's 17 to 64 rows too.
+    m.hc_mix_decode = true;
+    m.hc_mix_pad = true;
+    const Case = struct { n: usize, b: usize, join: decode.stage_attn.Join = .{}, ctx: ?usize = null, ragged: bool = false, gemm: bool = false, sm: bool = false };
+    const both: decode.stage_attn.Join = .{ .qk = true, .pv = true };
+    defer m.stage_join = .{};
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 16, .b = 3, .join = .{ .qk = true } }, .{ .n = 16, .b = 3, .join = .{ .pv = true } }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = both }, .{ .n = 12, .b = 3 }, .{ .n = 8, .b = 3 }, .{ .n = 8, .b = 3, .join = both }, .{ .n = 4, .b = 3 }, .{ .n = 16, .b = 5 }, .{ .n = 16, .b = 5, .join = both }, .{ .n = 1, .b = 5 }, .{ .n = 16, .b = 3, .ctx = 24 }, .{ .n = 16, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 70 }, .{ .n = 16, .b = 3, .ctx = 70, .ragged = true }, .{ .n = 16, .b = 3, .ctx = 48 }, .{ .n = 16, .b = 3, .ctx = 48, .ragged = true }, .{ .n = 8, .b = 3, .ctx = 24 }, .{ .n = 8, .b = 3, .ctx = 24, .ragged = true }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 8, .b = 3, .gemm = true }, .{ .n = 16, .b = 5, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 24, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 70, .gemm = true }, .{ .n = 16, .b = 3, .ctx = 48, .gemm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 16, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 3, .ctx = 24, .gemm = true, .sm = true }, .{ .n = 16, .b = 3, .ctx = 70, .gemm = true, .sm = true }, .{ .n = 8, .b = 3, .gemm = true, .sm = true }, .{ .n = 16, .b = 5, .gemm = true, .sm = true }, .{ .n = 1, .b = 5 }, .{ .n = 1, .b = 5, .gemm = true, .sm = true }, .{ .n = 1, .b = 5 }, .{ .n = 1, .b = 5, .gemm = true, .sm = true } }) |c| {
+        m.ds_block = c.b;
+        m.stage_join = c.join;
+        m.stage_ragged = c.ragged or c.gemm;
+        m.stage_gemm = if (c.gemm) .on else .off;
+        m.stage_softmax = if (c.sm) .on else .off;
+        defer m.stage_ragged = false;
+        defer m.stage_gemm = .off;
+        defer m.stage_softmax = .off;
+        // `ctx`: contexts under the window, two tokens apart from it (a wave's early rounds); else full windows.
+        for (ptrs[0..N], 0..) |st, k| try fx.fillWindows(st, if (c.ctx) |c0| c0 + 2 * k else at[k]);
+        m.ds_group_block = 0;
+        const states = ptrs[0..c.n];
+        var out: [N]dsv41.DsparkDraft = undefined;
+        const reps = 30;
+        var t: [reps]f64 = undefined;
+        for (0..reps + 4) |i| {
+            const t0 = nowUs();
+            try dsv41.dsparkDraftBatched(m, gpa, states, gens[0..c.n], t1s[0..c.n], false, out[0..c.n]);
+            if (i >= 4) t[i - 4] = @floatFromInt(nowUs() - t0);
+            freeDrafts(gpa, out[0..c.n]);
+        }
+        const hs = try draftHostSplit(fx, states, t1s[0..c.n]);
+        m.draft_prof = .{ .gpa = gpa, .label = "dsv41-draft-prof" };
+        defer m.draft_prof = null;
+        const profiled = 12;
+        for (0..profiled) |_| {
+            try dsv41.dsparkDraftBatched(m, gpa, states, gens[0..c.n], t1s[0..c.n], false, out[0..c.n]);
+            freeDrafts(gpa, out[0..c.n]);
+        }
+        const p = &m.draft_prof.?;
+        std.debug.print("[draft-stages] ctx={d} ragged={} gemm={} sm={} states={d} block={d} rows={d} join={s}{s} ms_per_draft={d:.3} build={d:.3} submit={d:.3} wait={d:.3} | profiled:", .{ c.ctx orelse 1024, c.ragged, c.gemm, c.sm, c.n, c.b, c.n * c.b, if (c.join.qk) "qk" else "-", if (c.join.pv) "pv" else "-", median(&t) / 1e3, hs.build, hs.submit, hs.wait });
+        var total: f64 = 0;
+        for (std.enums.values(dsv41.DecodeProf.Stage)) |stage| {
+            const us = p.us.get(stage);
+            if (us == 0 or stage == .between) continue;
+            const ms = @as(f64, @floatFromInt(us)) / 1e3 / profiled;
+            total += ms;
+            std.debug.print(" {s}={d:.3}", .{ @tagName(stage), ms });
+        }
+        std.debug.print(" total={d:.3}\n", .{total});
+    }
+}
+
+/// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.
+fn wordsApart(a: []const f32, b: []const f32) struct { usize, f32 } {
+    var n: usize = 0;
+    var gap: f32 = 0;
+    for (a, b) |x, y| {
+        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) n += 1;
+        gap = @max(gap, @abs(x - y));
+    }
+    return .{ n, gap };
+}
+
+test "dsv41 draft words: a stage's linears at a draft's row counts against the rows twin and against MLX's own call on other row counts (DSV41_DEC_UBENCH)" {
+    // A measurement: it prints which calls give a row the same words; it fails on nothing.
+    if (env.get(.DSV41_DEC_UBENCH) == null or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = &m.layers[m.n_layers];
+    var twin = try rtwin.Rows.build(.{});
+    defer twin.deinit();
+    var kept = try rtwin.Rows.build(.{ .kept = true, .wide_kept = true });
+    defer kept.deinit();
+    const Named = struct { name: []const u8, l: *const dsv41.Lin };
+    var lins: [4]Named = undefined;
+    var nl: usize = 0;
+    if (ly.q_kv) |*f| {
+        lins[nl] = .{ .name = "q_kv", .l = f };
+        nl += 1;
+    } else {
+        lins[0] = .{ .name = "wq_a", .l = &ly.wq_a };
+        lins[1] = .{ .name = "wkv", .l = &ly.wkv };
+        nl = 2;
+    }
+    lins[nl] = .{ .name = "wq_b", .l = &ly.wq_b };
+    nl += 1;
+    lins[nl] = .{ .name = "wo_b", .l = &ly.wo_b };
+    nl += 1;
+    for (lins[0..nl]) |ln| {
+        const K: usize = @intCast(4 * mlx.getShape(ln.l.w)[1]);
+        for ([_]usize{ 5, 6, 9, 15, 16, 17, 24, 32, 45, 48, 80 }) |R| {
+            var sc = dsv41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const x = try sc.keep(try fx.normal(&.{ @intCast(R), @intCast(K) }, .bfloat16, 0, 1));
+            const whole = try dsv41.hostF32(try ln.l.apply(&sc, x));
+            defer gpa.free(whole);
+            const N = whole.len / R;
+            // The same rows from MLX's call on the first 16 of them, on the last R - 1, and on rows doubled to 2 R.
+            const head_rows = @min(R, 16);
+            const first = try dsv41.hostF32(try ln.l.apply(&sc, try sc.slice(x, 0, 0, head_rows)));
+            defer gpa.free(first);
+            const tail = try dsv41.hostF32(try ln.l.apply(&sc, try sc.slice(x, 0, 1, R)));
+            defer gpa.free(tail);
+            const twice = try dsv41.hostF32(try ln.l.apply(&sc, try sc.concat(&.{ x, x }, 0)));
+            defer gpa.free(twice);
+            const a16 = wordsApart(whole[0 .. head_rows * N], first);
+            const a1 = wordsApart(whole[N..], tail);
+            const a2 = wordsApart(whole, twice[0 .. R * N]);
+            std.debug.print("[draft-words] {s} K={d} N={d} rows={d}: vs MLX first {d} rows apart {d} (gap {e:.2}); vs MLX rows 1.. apart {d}; vs MLX 2x rows apart {d}", .{ ln.name, K, N, R, head_rows, a16[0], a16[1], a1[0], a2[0] });
+            inline for (.{ &twin, &kept }, .{ "twin", "kept" }) |t, tname| {
+                if (try t.fp8(m.s, x, ln.l.w, ln.l.s)) |y| {
+                    const got = try dsv41.hostF32(try sc.keep(y));
+                    defer gpa.free(got);
+                    const d = wordsApart(whole, got);
+                    std.debug.print("; vs {s} apart {d} (gap {e:.2})", .{ tname, d[0], d[1] });
+                } else std.debug.print("; {s} declined", .{tname});
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+}
+
+test "dsv41 draft attn join: which of the stage attention's batched products give each state its own call's words, whole and on a pair rank, blocks of 3 and 5" {
+    // A measurement: one line an arm, the states whose heads differ from the per-state products'. It fails on nothing.
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    const spreads = [_][N]usize{
+        .{ 1024, 1061, 1098, 1135, 1172, 1209, 1246, 1283, 1320, 1357, 1394, 1431, 1468, 1505, 1542, 1579 },
+        .{ 60, 60, 60, 60, 100, 100, 100, 100, 7, 7, 7, 7, 127, 127, 127, 127 },
+    };
+    for ([_]fixture.DraftOpts{ .{ .experts = 16, .vocab = 4096 }, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } } }) |o| {
+        const fx = try fixture.Fixture.initDraft(gpa, o);
+        defer fx.deinit();
+        const m = fx.m;
+        const block = m.ds_block;
+        defer m.ds_block = block;
+        defer m.stage_join = .{};
+        for ([_]usize{ 3, 5, 1, 2, 4 }) |B| for (spreads, 0..) |at, case| for ([_]usize{ 16, 9, 2 }) |n| {
+            m.ds_block = B;
+            var buf: [N - 1]dsv41.State = undefined;
+            var ptrs: [N]*dsv41.State = undefined;
+            const made = try statesAt(fx, &buf, &ptrs, &at);
+            defer for (buf[0..made]) |*st| st.deinit();
+            // The mixed case in runs of four equal windows: the first run of `n` states.
+            const run = if (case == 0) n else @min(n, 4);
+            var sc = dsv41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            const rows = try stageRows(fx, &sc, 0, run);
+            m.stage_join = .{};
+            const want = try stageHeadsHost(fx, &sc, 0, ptrs[0..run], rows, true);
+            defer gpa.free(want);
+            for ([_]decode.stage_attn.Join{ .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true } }) |jn| {
+                m.stage_join = jn;
+                const got = try stageHeadsHost(fx, &sc, 0, ptrs[0..run], rows, true);
+                defer gpa.free(got);
+                var differ: usize = 0;
+                for (0..run) |k| differ += @intFromBool(!sameState(want, got, run, k));
+                const d = wordsApart(want, got);
+                std.debug.print("[draft-attn-join] tp={s} B={d} window={d} states={d} join={s}{s}: states that differ {d}, words {d} of {d} (gap {e:.2})\n", .{ if (o.tp != null) "pair" else "whole", B, @min(at[0], m.cfg.sliding_window), run, if (jn.qk) "qk" else "", if (jn.pv) "pv" else "", differ, d[0], want.len, d[1] });
+            }
+        };
+    }
+}
+
+/// What one draft piece builds from the prepared inputs: the arrays its evaluation ends on (at most 3).
+const Piece = enum { pre_norm, qkv, heads, attn_out, expand_norm, route, shared, experts, moe, expand, tail };
+
+const PieceCtx = struct {
+    fx: *fixture.Fixture,
+    states: []const *dsv41.State,
+    B: usize,
+    x: A,
+    pre: A,
+    pa: dsv41.Normed,
+    rows: dsv41.Proj,
+    heads: A,
+    h: A,
+    pf: dsv41.Staged,
+    y: A,
+    firsts: A,
+
+    fn build(c: *const PieceCtx, sc: *dsv41.Scope, piece: Piece, out: *[3]A) !usize {
+        const m = c.fx.m;
+        const li = m.n_layers;
+        const ly = &m.layers[li];
+        switch (piece) {
+            .pre_norm => {
+                const r = try dsv41.hcPreNorm(sc, m, c.x, c.pre, &ly.hc_attn, ly.attn_norm);
+                out.* = .{ r.h, r.sp.pre, r.sp.comb };
+                return 3;
+            },
+            .qkv => {
+                const r = try dsv41.qkvRows(sc, m, ly, c.pa.h);
+                out.* = .{ r.q, r.kv, r.qr };
+                return 3;
+            },
+            .heads => out[0] = try dsv41.stageHeads(sc, m, ly, 0, c.states, c.rows, c.B),
+            .attn_out => out[0] = try dsv41.attnOutRoped(sc, m, ly, c.heads),
+            .expand_norm => {
+                const r = try dsv41.hcExpandPreNorm(sc, m, c.x, c.h, &c.pa.sp, c.pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+                out.* = .{ r.x1, r.h, r.sp.comb };
+                return 3;
+            },
+            .route => {
+                const r = try dsv41.route(sc, m, ly, c.pf.h, .{ .ctx = null });
+                out.* = .{ r.idx, r.wts, r.wts };
+                return 2;
+            },
+            .shared => out[0] = try dsv41.shared(sc, m, ly, c.pf.h),
+            .experts => {
+                const r = try dsv41.route(sc, m, ly, c.pf.h, .{ .ctx = null });
+                out[0] = try dsv41.moePartial(sc, m, ly, c.pf.h, r.idx, r.wts);
+            },
+            .moe => out[0] = try dsv41.moe(sc, m, li, c.pf.h, .{ .ctx = null }),
+            .expand => out[0] = try dsv41.hcExpand(sc, c.pf.x1, c.y, &c.pf.sp),
+            .tail => {
+                const g = try dsv41.draftTail(sc, m, c.x, c.pre, c.firsts, false, false);
+                out[0] = g.ids;
+            },
+        }
+        return 1;
+    }
+
+    /// Median us of one `piece`: `n` instances built and evaluated together.
+    fn us(c: *const PieceCtx, piece: Piece, n: usize) !f64 {
+        var times: [9]f64 = undefined;
+        for (0..3 + times.len) |rep| {
+            var sc = dsv41.Scope.init(c.fx.gpa, c.fx.m.s);
+            defer sc.deinit();
+            var ev: [3 * 8]A = undefined;
+            var k: usize = 0;
+            const t0 = nowUs();
+            for (0..n) |_| {
+                var out: [3]A = undefined;
+                const got = try c.build(&sc, piece, &out);
+                @memcpy(ev[k..][0..got], out[0..got]);
+                k += got;
+            }
+            try dsv41.evalAll(ev[0..k]);
+            if (rep >= 3) times[rep - 3] = @as(f64, @floatFromInt(nowUs() - t0)) / @as(f64, @floatFromInt(n));
+        }
+        return median(&times);
+    }
+};
+
+test "dsv41 draft pieces ubench: each piece of a pair rank's draft stage alone, 16 states at a block of 3 and one state at 5 (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const N = 16;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    var at: [N]usize = undefined;
+    for (&at, 0..) |*n, k| n.* = 1024 + 37 * k;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &at);
+    defer for (buf[0..made]) |*st| st.deinit();
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    defer m.stage_join = .{};
+    // The best decode string's `dsv41-hc-mix-decode=pad`: it reaches the draft's 17 to 64 rows too.
+    m.hc_mix_decode = true;
+    m.hc_mix_pad = true;
+    const Case = struct { n: usize, b: usize, join: bool = false, gemm: bool = false };
+    defer m.stage_gemm = .off;
+    defer m.stage_ragged = false;
+    for ([_]Case{ .{ .n = 16, .b = 3 }, .{ .n = 16, .b = 3, .join = true }, .{ .n = 16, .b = 3, .gemm = true }, .{ .n = 8, .b = 3 }, .{ .n = 5, .b = 3 }, .{ .n = 1, .b = 5 } }) |cs| {
+        m.ds_block = cs.b;
+        m.stage_join = if (cs.join) .{ .qk = true, .pv = true } else .{};
+        m.stage_gemm = if (cs.gemm) .on else .off;
+        m.stage_ragged = cs.gemm;
+        const R = cs.n * cs.b;
+        const c = &m.cfg;
+        const ly = &m.layers[m.n_layers];
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const x = try sc.keep(try fx.normal(&.{ @intCast(R), @intCast(c.dsv4_hc_mult), @intCast(c.hidden_size) }, m.act, 0, 1));
+        const pre = try dsv41.onehotPre(&sc, m, R);
+        const pa = try dsv41.hcPreNorm(&sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
+        const rows = try dsv41.qkvRows(&sc, m, ly, pa.h);
+        const heads = try dsv41.stageHeads(&sc, m, ly, 0, ptrs[0..cs.n], rows, cs.b);
+        const h = try dsv41.tpSum(&sc, m, try dsv41.attnOutRoped(&sc, m, ly, heads));
+        const pf = try dsv41.hcExpandPreNorm(&sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+        const y = try dsv41.moe(&sc, m, m.n_layers, pf.h, .{ .ctx = null });
+        var firsts_v: [N]i32 = undefined;
+        for (&firsts_v, 0..) |*f, k| f.* = @intCast((k * 7919 + 13) % m.vocab);
+        const firsts = try sc.ints(firsts_v[0..cs.n], &.{@intCast(cs.n)});
+        try dsv41.evalAll(&.{ x, pre, pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb, rows.q, rows.kv, rows.qr, heads, h, pf.x1, pf.h, pf.sp.pre, pf.sp.post, pf.sp.comb, y, firsts });
+        const ctx: PieceCtx = .{ .fx = fx, .states = ptrs[0..cs.n], .B = cs.b, .x = x, .pre = pre, .pa = pa, .rows = rows, .heads = heads, .h = h, .pf = pf, .y = y, .firsts = firsts };
+        std.debug.print("[draft-pieces] states={d} block={d} rows={d} join={} gemm={}:", .{ cs.n, cs.b, R, cs.join, cs.gemm });
+        var stage: f64 = 0;
+        for (std.enums.values(Piece)) |piece| {
+            const one = try ctx.us(piece, 1);
+            const four = try ctx.us(piece, 4);
+            std.debug.print(" {s}={d:.0}/{d:.0}", .{ @tagName(piece), one, four });
+            if (piece != .tail and piece != .route and piece != .shared and piece != .experts) stage += four;
+        }
+        std.debug.print(" us (alone / each of 4 at once); a stage's pieces sum {d:.0} us\n", .{stage});
+    }
+}
+
+/// Positions whose windows differ: short contexts (rows of at most 64 keys at a block of 3 or 5), ones between that
+/// and the full window, and a mix of both with full windows.
+const ragged_spreads = [_][16]usize{
+    .{ 5, 9, 14, 20, 23, 27, 31, 36, 40, 44, 47, 51, 53, 55, 57, 59 },
+    .{ 62, 66, 71, 75, 80, 84, 89, 93, 98, 102, 107, 111, 116, 120, 125, 127 },
+    .{ 30, 45, 59, 60, 61, 62, 70, 100, 127, 128, 500, 20, 21, 58, 1024, 90 },
+    .{ 1, 2, 3, 300, 300, 126, 127, 128, 129, 64, 63, 62, 61, 60, 59, 58 },
+};
+
+test "dsv41 draft attn ragged: states whose windows differ take the batched stage attention with each state's own heads, bit for bit, whole and on a pair rank, blocks of 3 and 5" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    for ([_]fixture.DraftOpts{ .{ .experts = 16, .vocab = 4096 }, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } } }) |o| {
+        const fx = try fixture.Fixture.initDraft(gpa, o);
+        defer fx.deinit();
+        const m = fx.m;
+        const block = m.ds_block;
+        defer m.ds_block = block;
+        defer m.stage_ragged = false;
+        for ([_]usize{ 3, 5 }) |B| for (ragged_spreads, 0..) |at, case| {
+            m.ds_block = B;
+            var buf: [N - 1]dsv41.State = undefined;
+            var ptrs: [N]*dsv41.State = undefined;
+            const made = try statesAt(fx, &buf, &ptrs, &at);
+            defer for (buf[0..made]) |*st| st.deinit();
+            for (0..m.n_mtp) |si| {
+                var sc = dsv41.Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const rows = try stageRows(fx, &sc, si, N);
+                m.stage_ragged = false;
+                const want = try stageHeadsHost(fx, &sc, si, &ptrs, rows, false);
+                defer gpa.free(want);
+                m.stage_ragged = true;
+                // The first two cases are one sum class each: the whole run is one call.
+                if (case < 2) try testing.expect(try decode.stage_attn.heads(&sc, m, &m.stage_attn.?, &m.layers[m.n_layers + si], si, &ptrs, rows, B) != null);
+                const got = try stageHeadsHost(fx, &sc, si, &ptrs, rows, true);
+                defer gpa.free(got);
+                try testing.expectEqual(want.len, got.len);
+                for (0..N) |k| if (!sameState(want, got, N, k)) {
+                    std.debug.print("[draft-attn-ragged] tp={any} B={d} case {d} stage {d}: state {d} (n {d}) differs\n", .{ o.tp, B, case, si, k, at[k] });
+                    return error.TestUnexpectedResult;
+                };
+            }
+        };
+    }
+}
+
+test "dsv41 draft attn ragged: 16 states' drafts with windows that differ are the state-by-state drafts: ids, logit rows and confidences bit for bit" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    const N = 16;
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    defer m.stage_ragged = false;
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    for ([_]usize{ 3, 5 }) |B| for (ragged_spreads) |at| {
+        m.ds_block = B;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const made = try statesAt(fx, &buf, &ptrs, &at);
+        defer for (buf[0..made]) |*st| st.deinit();
+        m.stage_ragged = false;
+        var want: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &want);
+        defer freeDrafts(gpa, &want);
+        m.stage_ragged = true;
+        var got: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &got);
+        defer freeDrafts(gpa, &got);
+        for (want, got) |a, b| {
+            try testing.expectEqualSlices(u32, a.ids, b.ids);
+            try testing.expectEqual(a.len, b.len);
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+        }
+    };
+}
+
+test "dsv41 draft attn ragged control: a pad of +inf instead of -inf moves the heads of the padded states and of no other" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    const N = 16;
+    defer m.stage_ragged = false;
+    defer m.stage_ragged_plant = false;
+    for (ragged_spreads[0..2]) |at| {
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const made = try statesAt(fx, &buf, &ptrs, &at);
+        defer for (buf[0..made]) |*st| st.deinit();
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const rows = try stageRows(fx, &sc, 0, N);
+        m.stage_ragged = true;
+        m.stage_ragged_plant = false;
+        const want = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+        defer gpa.free(want);
+        m.stage_ragged_plant = true;
+        const got = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+        defer gpa.free(got);
+        // The run's longest window (the last state's) has no pad; every other state has one.
+        for (0..N) |k| try testing.expectEqual(k == N - 1, sameState(want, got, N, k));
+    }
+}
+
+const full_spread = [16]usize{ 1024, 1061, 1098, 1135, 1172, 1209, 1246, 1283, 1320, 1357, 1394, 1431, 1468, 1505, 1542, 1579 };
+
+test "dsv41 draft attn gemm: the products' launch gives every state its own heads, bit for bit, whole and on a pair rank, blocks of 3 and 5, windows full and of several lengths" {
+    if (gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    for ([_]fixture.DraftOpts{ .{ .experts = 16, .vocab = 4096 }, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } } }) |o| {
+        const fx = try fixture.Fixture.initDraft(gpa, o);
+        defer fx.deinit();
+        const m = fx.m;
+        const block = m.ds_block;
+        defer m.ds_block = block;
+        defer m.stage_ragged = false;
+        defer m.stage_gemm = .off;
+        const H = m.cfg.num_attention_heads;
+        for ([_]usize{ 3, 5 }) |B| for ([_][N]usize{full_spread} ++ ragged_spreads, 0..) |at, case| {
+            m.ds_block = B;
+            var buf: [N - 1]dsv41.State = undefined;
+            var ptrs: [N]*dsv41.State = undefined;
+            const made = try statesAt(fx, &buf, &ptrs, &at);
+            defer for (buf[0..made]) |*st| st.deinit();
+            for (0..m.n_mtp) |si| {
+                var sc = dsv41.Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const rows = try stageRows(fx, &sc, si, N);
+                m.stage_ragged = false;
+                m.stage_gemm = .off;
+                const want = try stageHeadsHost(fx, &sc, si, &ptrs, rows, false);
+                defer gpa.free(want);
+                m.stage_ragged = true;
+                m.stage_gemm = .on;
+                const calls = decode.stage_attn.gemm_calls;
+                const got = try stageHeadsHost(fx, &sc, si, &ptrs, rows, true);
+                defer gpa.free(got);
+                const served = decode.stage_attn.gemmServes(true, device.tf32Matmul(), B * H, m.cfg.sliding_window + B, m.cfg.head_dim);
+                try testing.expectEqual(served, decode.stage_attn.gemm_calls > calls);
+                for (0..N) |k| if (!sameState(want, got, N, k)) {
+                    std.debug.print("[draft-attn-gemm] tp={any} B={d} case {d} stage {d}: state {d} (n {d}) differs\n", .{ o.tp, B, case, si, k, at[k] });
+                    return error.TestUnexpectedResult;
+                };
+                // The softmax's terms in one launch too.
+                m.stage_softmax = .on;
+                defer m.stage_softmax = .off;
+                const fused = try stageHeadsHost(fx, &sc, si, &ptrs, rows, true);
+                defer gpa.free(fused);
+                for (0..N) |k| if (!sameState(want, fused, N, k)) {
+                    std.debug.print("[draft-attn-gemm] softmax: tp={any} B={d} case {d} stage {d}: state {d} (n {d}) differs\n", .{ o.tp, B, case, si, k, at[k] });
+                    return error.TestUnexpectedResult;
+                };
+            }
+        };
+    }
+}
+
+test "dsv41 draft attn gemm: 16 states' drafts through the products' launch are the state-by-state drafts: ids, logit rows and confidences bit for bit" {
+    if (gpuUnavailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    const N = 16;
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    defer m.stage_ragged = false;
+    defer m.stage_gemm = .off;
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    for ([_][N]usize{ full_spread, ragged_spreads[0], ragged_spreads[2] }) |at| {
+        m.ds_block = 3;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        const made = try statesAt(fx, &buf, &ptrs, &at);
+        defer for (buf[0..made]) |*st| st.deinit();
+        const kernels = m.stage_attn;
+        m.stage_attn = null;
+        m.stage_ragged = false;
+        m.stage_gemm = .off;
+        var want: [N]dsv41.DsparkDraft = undefined;
+        dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &want) catch |e| {
+            m.stage_attn = kernels;
+            return e;
+        };
+        defer freeDrafts(gpa, &want);
+        m.stage_attn = kernels;
+        m.stage_ragged = true;
+        m.stage_gemm = .on;
+        m.stage_softmax = .on;
+        defer m.stage_softmax = .off;
+        const calls = decode.stage_attn.gemm_calls;
+        var got: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, true, &got);
+        defer freeDrafts(gpa, &got);
+        try testing.expect(decode.stage_attn.gemm_calls > calls);
+        for (want, got) |a, b| {
+            try testing.expectEqualSlices(u32, a.ids, b.ids);
+            try testing.expectEqual(a.len, b.len);
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.logits), @ptrCast(b.logits)));
+            try testing.expect(std.mem.eql(u32, @ptrCast(a.confidence), @ptrCast(b.confidence)));
+        }
+    }
+}
+
+test "dsv41 draft attn gemm control: the logits summed in one pass over K, not MLX's two halves, move some state's heads" {
+    if (gpuUnavailable() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const N = 16;
+    defer m.stage_gemm = .off;
+    var buf: [N - 1]dsv41.State = undefined;
+    var ptrs: [N]*dsv41.State = undefined;
+    const made = try statesAt(fx, &buf, &ptrs, &full_spread);
+    defer for (buf[0..made]) |*st| st.deinit();
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const rows = try stageRows(fx, &sc, 0, N);
+    m.stage_gemm = .on;
+    const want = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+    defer gpa.free(want);
+    m.stage_gemm = .plant;
+    const got = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+    defer gpa.free(got);
+    var moved: usize = 0;
+    for (0..N) |k| moved += @intFromBool(!sameState(want, got, N, k));
+    std.debug.print("[draft-attn-gemm] control: {d} of {d} states' heads moved\n", .{ moved, N });
+    try testing.expect(moved > 0);
+    // The softmax's control: every row's sum doubled moves every state.
+    m.stage_gemm = .on;
+    m.stage_softmax = .plant;
+    defer m.stage_softmax = .off;
+    const no_sink = try stageHeadsHost(fx, &sc, 0, &ptrs, rows, true);
+    defer gpa.free(no_sink);
+    for (0..N) |k| try testing.expect(!sameState(want, no_sink, N, k));
+}
+
+test "dsv41 draft attn gemm switch: a load under the switch builds the launch, joins windows of several lengths and drafts the ids of a load without it" {
+    if (gpuUnavailable() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 16;
+    const opts: fixture.DraftOpts = .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 0, .size = 2 } };
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const gens: [N]u64 = @splat(0);
+    var t1s: [N]u32 = undefined;
+    for (&t1s, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % opts.vocab);
+    var ids: [2][N * 4]u32 = undefined;
+    for ([_][:0]const u8{ "", "dsv41-draft-attn-gemm=sm" }, 0..) |diag, arm| {
+        const d = env.override(.MLX_SERVE_DIAG, diag);
+        defer d.restore();
+        const fx = try fixture.Fixture.initDraft(gpa, opts);
+        defer fx.deinit();
+        const m = fx.m;
+        try testing.expectEqual(arm == 1, m.stage_gemm == .on);
+        try testing.expectEqual(arm == 1, m.stage_softmax == .on);
+        try testing.expectEqual(arm == 1, m.stage_ragged);
+        m.ds_block = 3;
+        var buf: [N - 1]dsv41.State = undefined;
+        var ptrs: [N]*dsv41.State = undefined;
+        // Seeded alike in both loads: the same windows.
+        const made = try statesAt(fx, &buf, &ptrs, &ragged_spreads[2]);
+        defer for (buf[0..made]) |*st| st.deinit();
+        const calls = decode.stage_attn.gemm_calls;
+        var out: [N]dsv41.DsparkDraft = undefined;
+        try dsv41.dsparkDraftBatched(m, gpa, &ptrs, &gens, &t1s, false, &out);
+        defer freeDrafts(gpa, &out);
+        try testing.expectEqual(arm == 1, decode.stage_attn.gemm_calls > calls);
+        for (out, 0..) |o, k| @memcpy(ids[arm][k * 4 ..][0..4], o.ids[0..4]);
+    }
+    try testing.expectEqualSlices(u32, &ids[0], &ids[1]);
+}
+
+test "dsv41 draft attn gemm lone: one state's heads and draft through the two launches are its own chain's, bit for bit, whole and on a pair rank" {
+    if (gpuUnavailable() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    for ([_]fixture.DraftOpts{ .{ .experts = 16, .vocab = 4096 }, .{ .experts = 16, .vocab = 4096, .tp = .{ .rank = 1, .size = 2 } } }) |o| {
+        const fx = try fixture.Fixture.initDraft(gpa, o);
+        defer fx.deinit();
+        const m = fx.m;
+        const block = m.ds_block;
+        defer m.ds_block = block;
+        defer m.stage_ragged = false;
+        defer m.stage_gemm = .off;
+        defer m.stage_softmax = .off;
+        const H = m.cfg.num_attention_heads;
+        for ([_]usize{ 5, 3 }) |B| for ([_]usize{ 1024, 127, 64, 59, 20, 3, 1 }) |n| {
+            m.ds_block = B;
+            try fx.fillWindows(fx.state(), n);
+            const one = [_]*dsv41.State{fx.state()};
+            const served = decode.stage_attn.gemmServes(true, true, B * H, @min(n, m.cfg.sliding_window) + B, m.cfg.head_dim);
+            for (0..m.n_mtp) |si| {
+                var sc = dsv41.Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const rows = try stageRows(fx, &sc, si, 1);
+                m.stage_ragged = false;
+                m.stage_gemm = .off;
+                m.stage_softmax = .off;
+                const want = try stageHeadsHost(fx, &sc, si, &one, rows, true);
+                defer gpa.free(want);
+                m.stage_ragged = true;
+                m.stage_gemm = .on;
+                m.stage_softmax = .on;
+                const calls = decode.stage_attn.gemm_calls;
+                const got = try stageHeadsHost(fx, &sc, si, &one, rows, true);
+                defer gpa.free(got);
+                try testing.expectEqual(served, decode.stage_attn.gemm_calls > calls);
+                if (!sameState(want, got, 1, 0)) {
+                    std.debug.print("[draft-attn-gemm] lone: tp={any} B={d} n={d} stage {d} differs\n", .{ o.tp, B, n, si });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        };
+        // The whole lone draft at the model's block and at 3 (a rank's with its collectives stubbed).
+        dsv41.clusterHooks().tp_sum = &Alone.sum;
+        dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+        dsv41.clusterHooks().tp_draft = &Alone.send;
+        defer {
+            dsv41.clusterHooks().tp_sum = null;
+            dsv41.clusterHooks().tp_gather = null;
+            dsv41.clusterHooks().tp_draft = null;
+        }
+        m.ds_want_conf = true;
+        for ([_]usize{ block, 3 }) |B| {
+            m.ds_block = B;
+            try fx.fillWindows(fx.state(), 300);
+            m.stage_ragged = false;
+            m.stage_gemm = .off;
+            m.stage_softmax = .off;
+            var want = try dsv41.dsparkDraft(m, gpa, fx.state(), 42);
+            defer want.deinit(gpa);
+            m.stage_ragged = true;
+            m.stage_gemm = .on;
+            m.stage_softmax = .on;
+            var got = try dsv41.dsparkDraft(m, gpa, fx.state(), 42);
+            defer got.deinit(gpa);
+            try testing.expectEqualSlices(u32, want.ids, got.ids);
+            try testing.expect(std.mem.eql(u32, @ptrCast(want.confidence), @ptrCast(got.confidence)));
+        }
+    }
+}
+
