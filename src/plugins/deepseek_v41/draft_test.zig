@@ -1646,6 +1646,45 @@ test "dsv41 draft stages ubench: a pair rank's batched draft by stage and by hos
     }
 }
 
+test "dsv41 lone draft block ubench: a pair rank's lone draft at blocks of 5, 4, 3 and 2 under the served lone switches (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    dsv41.clusterHooks().tp_sum = &Alone.sum;
+    dsv41.clusterHooks().tp_gather = &AlonePair.gather;
+    dsv41.clusterHooks().tp_draft = &Alone.send;
+    defer {
+        dsv41.clusterHooks().tp_sum = null;
+        dsv41.clusterHooks().tp_gather = null;
+        dsv41.clusterHooks().tp_draft = null;
+    }
+    const diag = env.override(.MLX_SERVE_DIAG, "dsv41-markov-shard,dsv41-moe-act-rows");
+    defer diag.restore();
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const block = m.ds_block;
+    defer m.ds_block = block;
+    const blocks = [_]usize{ 5, 4, 3, 2 };
+    const passes = 3;
+    var med: [passes][blocks.len]f64 = undefined;
+    for (0..passes) |pass| for (blocks, 0..) |b, bi| {
+        m.ds_block = b;
+        const reps = 30;
+        var t: [reps]f64 = undefined;
+        for (0..reps + 4) |i| {
+            const t0 = nowUs();
+            var d = try dsv41.dsparkDraft(m, gpa, fx.state(), @intCast((i * 7919 + 13) % m.vocab));
+            if (i >= 4) t[i - 4] = @floatFromInt(nowUs() - t0);
+            try testing.expect(d.len <= b);
+            d.deinit(gpa);
+        }
+        med[pass][bi] = median(&t) / 1e3;
+    };
+    std.debug.print("\n[lone-block] markov_shard={} ms by block 5/4/3/2, pass by pass:", .{m.markov_shard});
+    for (med) |row| std.debug.print(" {d:.3}/{d:.3}/{d:.3}/{d:.3}", .{ row[0], row[1], row[2], row[3] });
+    std.debug.print("\n", .{});
+}
+
 /// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.
 fn wordsApart(a: []const f32, b: []const f32) struct { usize, f32 } {
     var n: usize = 0;
