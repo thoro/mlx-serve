@@ -12755,13 +12755,14 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     if (m.route_dump) |*rd| rd.begin(gpa, m.cfg.num_experts);
     defer if (m.route_dump) |*rd| rd.end();
     errdefer if (m.route_dump) |*rd| rd.drop();
+    hostStep(m, 0);
     if (m.tp) |t| if (t.rank == 0) {
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
         try batch(gens, p0s[0..N], chunks, verify, picks);
     };
-    hostStep(m, 0);
+    hostStep(m, 1);
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // Each state's Engram row ids off its own look-back, laid out by row as one chunk's.
     const ncols: usize = if (m.hash) |*hs| hs.cols() else 0;
@@ -12793,7 +12794,6 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
         prefetch = try engram.Prefetch.startBatch(gpa, tables[0..m.engrams.len], specs[0..N], ncols, widest);
     }
-    hostStep(m, 1);
     // (+ 2: `Spans.whole`'s slots, the stream and mix a layer wrote over the batch, under `dec_batch`)
     const held = try gpa.alloc(A, N * (4 + targets) + 2);
     defer {

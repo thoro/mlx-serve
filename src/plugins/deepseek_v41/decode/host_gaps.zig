@@ -3,7 +3,7 @@
 //! `gap` runs from the read-back before it to its first commit (nothing is queued on the GPU, but see `Kind.plain`),
 //! `build` from its first commit to its last, `wait` from its last commit to its read-back (how far ahead of the GPU
 //! the host was). `entry` splits the gap where the plugin starts the pass, `mark` where its prologue ends (a batched
-//! call: its layers start), and `step` 0 / 1 at two points of that prologue. One info line a kind every N passes. No kernel, input or commit point changes.
+//! call: its layers start), and `step` 0 / 1 at two points of that prologue (a batched call: before and after rank 0's batch message). One info line a kind every N passes. No kernel, input or commit point changes.
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
