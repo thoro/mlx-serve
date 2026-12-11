@@ -1,6 +1,7 @@
 // dec_moe_fp4_twin_up: `dec_moe_fp4_up` over up to 64 rows, expert-major. Item u * (N / CS) + column block: u < SG the
 // shared expert (SPLIT: a pass of RG rows an item, else one item over every row), then the plan's entries over their
 // slots. The grid's simdgroups take the items in turn; a pass decodes CS columns' codes once for up to RG rows.
+// PE: how a routed pass closes its outputs (`moe_fp4.Tune.close`).
 const uint lane = thread_index_in_simdgroup;
 const uint R = x_shape[0];
 const uint S = R * TOPK;
@@ -28,6 +29,6 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
       sl[i] = plan[2 + S + s + min(i, m - 1)];
       wt[i] = wts[sl[i]];
     }
-    dec_twin_up_slots_m<RG, CS, K, N, TOPK, PAIR, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m);
+    dec_twin_up_slots_m<RG, CS, K, N, TOPK, PAIR, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE != 0);
   }
 }
