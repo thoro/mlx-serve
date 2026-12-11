@@ -713,8 +713,9 @@ test "dsv41 draft ahead: a tensor rank's group draft launched ahead gives each s
         t.* = t1s[k];
     }
     var got: [order.len]dsv41.DsparkDraft = undefined;
-    try testing.expect(try dsv41.takeGroupAhead(m, gpa, &sts, &sg, &st1, &got));
+    const launch_ms = (try dsv41.takeGroupAhead(m, gpa, &sts, &sg, &st1, &got)) orelse return error.TestUnexpectedResult;
     defer freeDrafts(gpa, &got);
+    try testing.expect(launch_ms > 0);
     for (order, got) |k, g| {
         try testing.expectEqualSlices(u32, want[k].ids, g.ids);
         try testing.expectEqualSlices(u32, @ptrCast(want[k].confidence), @ptrCast(g.confidence));
@@ -726,11 +727,11 @@ test "dsv41 draft ahead: a tensor rank's group draft launched ahead gives each s
     var none_got: [order.len]dsv41.DsparkDraft = undefined;
     try dsv41.launchGroupAhead(m, gpa, ptrs[0..8], gens[0..8], t1s[0..8]);
     st1[0] +%= 1;
-    try testing.expect(!try dsv41.takeGroupAhead(m, gpa, sts[0..2], sg[0..2], st1[0..2], none_got[0..2]));
+    try testing.expect(try dsv41.takeGroupAhead(m, gpa, sts[0..2], sg[0..2], st1[0..2], none_got[0..2]) == null);
     st1[0] -%= 1;
     try dsv41.launchGroupAhead(m, gpa, ptrs[0..8], gens[0..8], t1s[0..8]);
     m.ds_group_block = 2;
-    try testing.expect(!try dsv41.takeGroupAhead(m, gpa, sts[1..3], sg[1..3], st1[1..3], none_got[0..2]));
+    try testing.expect(try dsv41.takeGroupAhead(m, gpa, sts[1..3], sg[1..3], st1[1..3], none_got[0..2]) == null);
     m.ds_group_block = 3;
     try testing.expect(m.group_ahead == null and m.group_ahead_dropped == 2);
 }
