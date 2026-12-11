@@ -144,6 +144,12 @@ pub const Drafting = struct {
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
     }
+
+    /// At most `n` plain rounds owed, now and after the next losing round (0: none ever).
+    pub fn cap(self: *Drafting, n: u32) void {
+        self.owed = @min(self.owed, n);
+        self.period = @max(1, @min(self.period, n));
+    }
 };
 
 /// Rows one DSpark group round verifies in all: every slot's whole block (the module's `batch_rows`).
@@ -1119,6 +1125,27 @@ test "Drafting: a losing draft owes plain rounds, doubling to a cap; a winning p
     d.record(60, 10);
     try testing.expect(d.shouldDraft());
     try testing.expect(d.probes > 0 and d.skipped > 0);
+}
+
+test "Drafting.cap: however long the losses run, a capped backoff owes at most n plain rounds, and none at 0" {
+    for ([_]u32{ 0, 1, 2, 32 }) |n| {
+        var d = Drafting{};
+        var longest: u32 = 0;
+        for (0..12) |_| {
+            d.record(5, 10);
+            d.cap(n);
+            var owed: u32 = 0;
+            while (!d.shouldDraft()) owed += 1;
+            longest = @max(longest, owed);
+        }
+        try testing.expectEqual(n, longest);
+    }
+    // A capped debt is still cleared by a probe that pays.
+    var d = Drafting{};
+    for (0..4) |_| d.record(5, 10);
+    d.cap(2);
+    d.record(300, 10);
+    try testing.expect(d.shouldDraft());
 }
 
 test "Drafting: a thin win with scattered misses keeps drafting, because the rounds are weighed by their time" {

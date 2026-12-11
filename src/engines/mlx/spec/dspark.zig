@@ -124,6 +124,19 @@ fn soloRawHead(rate: ?f32) ?f32 {
     return r;
 }
 
+var backoff_logged = false;
+
+/// `dsv41-solo-backoff=N`: the most plain ticks a lone round's charge leaves owed. Null: the backoff's own (up to 32).
+fn soloBackoff() ?u32 {
+    const n = env.int(.DSV41_SOLO_BACKOFF, i32, -1);
+    if (n < 0) return null;
+    if (!backoff_logged) {
+        backoff_logged = true;
+        log.info("[dspark-solo] backoff capped: a lone round leaves at most {d} plain ticks owed (dsv41-solo-backoff)\n", .{n});
+    }
+    return @intCast(n);
+}
+
 /// The verify ladder a lone request's rounds are priced on, at its plain step `plain_ms`.
 fn verifyCosts(self: *const Generator, plain_ms: f32) dflash_policy.Costs {
     if (!soloCosts()) return dflash_policy.priorCosts(plain_ms);
@@ -765,6 +778,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         spent = solo.draftMs() + solo.verifyMs(d.len + 1);
     }
     pol.drafting.record(gain, spent);
+    if (soloBackoff()) |n| pol.drafting.cap(n);
     const res = try self.commitDsparkRound(allocator, round, st.n);
     if (env.on(.DSV41_DRAFT_AHEAD)) launchAhead(self, allocator, mdl);
     return res;
