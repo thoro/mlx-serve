@@ -5755,6 +5755,7 @@ const Shell = struct {
         m.cfg.moe_route_norm = true;
         m.act = act;
         m.qat_off = false;
+        m.router16 = false;
         m.hc_tg = 1024;
         m.hc_t = .off;
         m.pair = null;
@@ -5765,7 +5766,6 @@ const Shell = struct {
         m.idx_score_kernel = try v41.buildIdxScoreKernel();
         m.idx_tile_kernel = try b("dsv41_index_tile", &v41.IDX_INS, &.{"scores"}, v41.IDX_TILE_SOURCE, "");
         m.router_twin = null;
-        m.router16 = false;
         // The gate kernel reads the twin deal (experts and rows a simdgroup); a shell left undefined asks for 0.
         m.twin_tune = mfp4.twin_tune;
         m.gate_kernel = try b("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "");
