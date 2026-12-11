@@ -694,9 +694,8 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
         const per = try sc.keep(upload(&periods, &.{RD / 2}));
         for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 1, 4 }, .{ 3, 1 }, .{ 4, 8 }, .{ 5, 8 }, .{ 6, 8 }, .{ 6, 4 } }) |rs| {
             const R, const S = rs;
-            // On the matrix units (4 to 6 rows) a deal of one pass, as served: 2, 4 or 8 passes give other f32 words (M,
-            // job 20261211-104223-o1o-lever: 8x1x2 at 4 rows), so the deal's third number is not served.
-            const nax_sweep = [_]Deal{ .{ .nax_np = 1 }, .{ .nsg = 8, .np = 4 } };
+            // On the matrix units (4 to 6 rows) the deal is its passes.
+            const nax_sweep = [_]Deal{ .{ .nax_np = 1 }, .{ .nax_np = 2 }, .{ .nax_np = 4 }, .{ .nax_np = 8 } };
             const deals: []const Deal = if (useNax(ci(R))) &nax_sweep else &sweep;
             const parts = try makeParts(gpa, 300 + R * 10 + S, R, H, S, HD);
             defer gpa.free(parts.pacc);
@@ -708,10 +707,14 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
             const meta = try sc.ints(&.{ 3001, @intCast(R), 512, 128, 144, 0 }, &.{6});
             const ins: [8]A = .{ pacc, pm, pl, sinka, meta, per, copies[0].w, copies[0].s };
             // In f32 (the sums themselves: the planted head order shows there) and in the served bf16.
+            // Each launch evaluated before the next: they share the arrival counter, and two launches with no data
+            // between them would run at once and race on it (a chain's launches never do).
             for ([_]mlx.mlx_dtype{ .float32, act }) |odt| {
                 const want = (try launch(&sc, kern, RD, odt, ins, counter, null)) orelse return error.Declined;
+                try mlx.check(mlx.mlx_array_eval(want));
                 for (deals) |d| {
                     const got = (try launchDeal(&sc, kern, RD, odt, ins, counter, null, d)) orelse return error.Declined;
+                    try mlx.check(mlx.mlx_array_eval(got));
                     if (!try fixture.sameWords(want, got)) {
                         std.debug.print("\n[wo-a-deal] G={d} R={d} S={d} deal {d}x{d}x{d} {s}: DIFFERS from the default deal\n", .{ G, R, S, d.nsg, d.np, d.nax_np, @tagName(odt) });
                         return error.TestUnexpectedResult;
@@ -719,17 +722,19 @@ test "dsv41 wo_a deal: every threadgroup deal gives the default deal's words at 
                 }
                 if (odt != .float32) continue;
                 const off = (try launch(&sc, planted, RD, odt, ins, counter, null)) orelse return error.Declined;
+                try mlx.check(mlx.mlx_array_eval(off));
                 if (try fixture.sameWords(want, off)) {
                     std.debug.print("\n[wo-a-deal] G={d} R={d} S={d}: the planted head order did NOT move the f32 sums\n", .{ G, R, S });
                     return error.TestUnexpectedResult;
                 }
                 // The planted text on a swept deal is caught too: the deal's own sum is what the test reads.
                 const off2 = (try launchDeal(&sc, planted, RD, odt, ins, counter, null, .{ .nsg = 8, .np = 8, .nax_np = 4 })) orelse return error.Declined;
+                try mlx.check(mlx.mlx_array_eval(off2));
                 try testing.expect(!try fixture.sameWords(want, off2));
             }
         }
     }
-    std.debug.print("\n[wo-a-deal] {d} deals at 1 to 3 rows and the served one-pass deals at 4 to 6 rows, x 2 shapes: the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
+    std.debug.print("\n[wo-a-deal] {d} deals at 1 to 3 rows and 1 / 2 / 4 / 8 matrix-unit passes at 4 to 6 rows, x 2 shapes: the default deal's words in f32 and bf16; the planted head order moves the f32 sums\n", .{sweep.len});
 }
 
 test "dsv41 wo_a deal: a deal's text parses, and a deal that does not cut the outputs is declined" {
