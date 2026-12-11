@@ -277,7 +277,10 @@ pub fn DecoderAttention(comptime opts: Options) type {
             if (out == null) out = try own(g, try sdpa.splitCausalSdpa(g.s, q_rope, kvs[0], kvs[1], geo.scale));
             if (out == null) out = try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "causal", .{}, sdpa.sdpaForceFused(q_rope, kvs[0]));
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            return w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(out.?), g_pre));
+            const merged = try g.mergeHeads(out.?);
+            // The last layer of a pooled batch: o_proj (and all after it) on the pooled rows only.
+            if (c.keep_rows.ctx != null and opts.gate == .none) return w.o.forward(g, try block.keepRows(g, merged, c.keep_rows));
+            return w.o.forward(g, try outGate(w, g, x, merged, g_pre));
         }
 
         /// N one-row slots: projections at width N, each slot roped at its own position, keys appended per slot

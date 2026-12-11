@@ -421,6 +421,162 @@ test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" 
     try testing.expectEqual(@as(usize, 0), pooled);
 }
 
+test "qwen3 plugin: a padded, length-sorted batch (its last layer trimmed on CUDA) returns each text's row where that text was" {
+    const a = testing.allocator;
+    var b: Both = undefined;
+    try b.open(.{ .quantized = true, .last_token_pooling = true }, 0x3e01);
+    defer b.close();
+    const seqs = embed_batches[1];
+    const batch = try pooling.computeEmbeddingsBatch(a, &b.xfm, seqs);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    for (seqs, batch) |q, got| {
+        const alone = try pooling.computeEmbeddingsBatch(a, &b.xfm, &.{q});
+        defer {
+            for (alone) |r| a.free(r);
+            a.free(alone);
+        }
+        var dot: f32 = 0;
+        for (got, alone[0]) |x, y| dot += x * y;
+        try testing.expect(dot > 0.999);
+    }
+}
+
+/// A tiny pack served by its plugin without a proof tape (`Both` opens one, which skips off Metal): for GB10 checks.
+const Loose = struct {
+    tmp: testing.TmpDir,
+    path_buf: [512]u8,
+    cfg: model.ModelConfig,
+    xfm: Transformer,
+
+    fn open(l: *Loose, g: Geo, comptime seed: u64) !void {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var p = fixture.Pack.init(seed);
+        defer p.deinit();
+        try writePack(&p, g);
+        const json = try configJson(a, g);
+        defer a.free(json);
+        l.tmp = testing.tmpDir(.{});
+        errdefer l.tmp.cleanup();
+        try l.tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        if (g.pooling_sidecar) {
+            try l.tmp.dir.createDirPath(io, "1_Pooling");
+            try l.tmp.dir.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const dir = l.path_buf[0..try l.tmp.dir.realPath(io, &l.path_buf)];
+        try p.save(dir);
+        l.cfg = try model.parseConfig(io, a, dir);
+        errdefer l.cfg.deinit(a);
+        l.xfm = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    }
+
+    fn close(l: *Loose) void {
+        l.xfm.deinit();
+        l.cfg.deinit(testing.allocator);
+        l.tmp.cleanup();
+    }
+};
+
+test "qwen3 plugin: a headless embedding pack's load warms its batch path, not main's decode step" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true, .omit_head = true }, 0x3e04);
+    defer l.close();
+    // Main's decode warm-up fails on this pack (no LM head) and warms no embedding rows; no marker storage here.
+    const w = @import("../../engines/mlx/load.zig").warmLoaded(&l.xfm, &l.cfg, false, .unavailable, 9);
+    try testing.expect(w.embed_rows > 0);
+}
+
+test "qwen3 plugin: an embedding pack's load keeps the decode warm-up and chat marker for a tied or separate head" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |tied| {
+        var l: Loose = undefined;
+        try l.open(.{ .pooling_sidecar = true, .tied = tied }, 0x3e04);
+        defer l.close();
+        try expectChatWarmup(&l, &l.xfm);
+    }
+}
+
+fn expectChatWarmup(l: *Loose, x: *Transformer) !void {
+    try testing.expect(l.cfg.hasEmbeddingCapability());
+    var buf: [640]u8 = undefined;
+    const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/warm", .{dir}, 0);
+    const w = @import("../../engines/mlx/load.zig").warmLoaded(x, &l.cfg, false, .{ .owed = path }, 9);
+    try testing.expectEqual(0, w.embed_rows);
+    try testing.expectEqualStrings(path, w.marker orelse return error.MissingChatMarker);
+    try testing.expectError(error.FileNotFound, l.tmp.dir.access(testing.io, "warm", .{}));
+}
+
+test "qwen3 plugin: an embedding pack's load keeps chat warm-up when trunk_weight refuses or is absent" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const abi = @import("../../abi/plugin.zig");
+    const T = struct {
+        fn refuse(m: *anyopaque, which: abi.TrunkWeight, out: *@import("../../abi/quant.zig").Weight) callconv(.c) abi.Verdict {
+            if (which == .head) return abi.Verdict.refuse(.unsupported, "private chat head");
+            return qwen3.table.spec.?.trunk_weight.?(m, which, out);
+        }
+    };
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true }, 0x3e04);
+    defer l.close();
+    const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+    var table = qwen3.table;
+    const original = l.cfg.plugin.?.table;
+    l.cfg.plugin.?.table = &table;
+    defer l.cfg.plugin.?.table = original;
+    for ([_]?*const abi.SpecHooks{ &.{ .trunk_weight = &T.refuse }, null }) |spec| {
+        table.spec = spec;
+        var x = try driver.load(testing.io, testing.allocator, &l.cfg, dir, fixture.stream());
+        defer x.deinit();
+        try testing.expect(!x.plugin.?.drafters);
+        try expectChatWarmup(&l, &x);
+    }
+}
+
+test "qwen3_cuda: sorted sub-batches put each text's row back where that text was (unequal lengths, each against itself alone)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var l: Loose = undefined;
+    try l.open(.{ .last_token_pooling = true }, 0x3e05);
+    defer l.close();
+    // Texts are sorted, and their rows scattered back to input order, on the measured GPU only.
+    if (!@import("../../sdk/blocks/embed_device.zig").measured(l.xfm.s)) return error.SkipZigTest;
+    const a = testing.allocator;
+    const seqs = [_][]const u32{ &.{ 7, 9 }, &.{ 5, 9, 33, 40, 2, 8, 11 }, &.{3}, &.{ 12, 13, 14, 15 } };
+    const batch = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &seqs, null);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    var alone: [seqs.len][]f32 = undefined;
+    var n_alone: usize = 0;
+    defer for (alone[0..n_alone]) |r| a.free(r);
+    for (seqs, 0..) |q, i| {
+        const r = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &.{q}, null);
+        defer a.free(r);
+        alone[i] = r[0];
+        n_alone += 1;
+    }
+    // Rows are unit-normalized: each batch row matches its own text alone, and no other text's as well.
+    for (batch, 0..) |row, i| {
+        var best: usize = 0;
+        var best_dot: f32 = -2;
+        for (alone, 0..) |r, j| {
+            var dot: f32 = 0;
+            for (row, r) |x, y| dot += x * y;
+            if (dot > best_dot) {
+                best_dot = dot;
+                best = j;
+            }
+        }
+        try testing.expectEqual(i, best);
+        try testing.expect(best_dot > 0.999);
+    }
+}
+
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {
     var b: Both = undefined;
     try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true }, 0x3e02));
