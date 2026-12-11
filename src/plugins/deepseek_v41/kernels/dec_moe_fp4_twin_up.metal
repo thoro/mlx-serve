@@ -29,6 +29,6 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
       sl[i] = plan[2 + S + s + min(i, m - 1)];
       wt[i] = wts[sl[i]];
     }
-    dec_twin_up_slots_m<RG, CS, K, N, TOPK, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE == 1, PE == 2);
+    dec_twin_up_slots_m<RG, CS, K, N, TOPK, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE != 0);
   }
 }

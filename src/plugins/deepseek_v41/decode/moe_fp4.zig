@@ -90,8 +90,8 @@ pub const Tune = struct {
     /// In entry order (`dmix` 2, or 3 where it picks 2) a routed down pass loads its codes 4 bank rows x 128 B at a
     /// time and moves a step's codes to the lane whose chain they are (2 columns a lane, 8 lanes a column only).
     dld: bool = false,
-    /// How a routed gate/up pass closes its outputs (SwiGLU, weight, bf16): 0 all on lane 0 after a simd_sum each;
-    /// 1 a lane each after the simd_sums; 2 a lane each after one transposed butterfly in simd_sum's own order.
+    /// How a routed gate/up pass closes its outputs (SwiGLU, weight, bf16): 0 all on lane 0; 1 a lane each (every
+    /// lane holds the same simd_sum bits).
     close: u8 = 0,
     /// The fewest rows a tensor rank runs on the twin (`moeFused`); fewer take the launches.
     from: u8 = twin_from,
