@@ -441,13 +441,13 @@ fn launchNextGroupDraft(gens: []const *Generator, allocs: []const std.mem.Alloca
     var sids: [MAX_SLOTS]u64 = undefined;
     var t1s: [MAX_SLOTS]u32 = undefined;
     var n: usize = 0;
-    const block = dsv41_mod.groupBlock(mdl);
     for (gens, allocs, states, ids) |gen, alloc, st, id| {
+        // A slot that ends before the next round leaves its group: the take matches the rest.
         if (gen.done) continue;
         const pol = if (gen.dspark_pol) |*pol| pol else continue;
         if (pol.drafting.owed != 0) continue;
         const t1 = gen.next_token_id;
-        if (gen.step + block + 1 >= gen.max_tokens or std.mem.indexOfScalar(u32, gen.eos_token_ids, t1) != null) continue;
+        if (std.mem.indexOfScalar(u32, gen.eos_token_ids, t1) != null) continue;
         const idx = gen.mtpLookupIndex(alloc) catch return;
         if (dsparkCopyLen(idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl))), gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block) > 0) continue;
         sts[n] = st;

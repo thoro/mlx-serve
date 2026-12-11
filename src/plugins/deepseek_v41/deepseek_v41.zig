@@ -13433,6 +13433,8 @@ pub fn launchDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: 
 /// The draft `launchDraftAhead` launched, read as `draftRows` reads its own, where it is `st`'s at its position from
 /// `t1`; null otherwise (it is let go: the other ranks ran it and dropped it, as they drop every draft).
 pub fn takeDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !?DsparkDraft {
+    // A lone round: a group's launched draft has no round to take it.
+    if (m.group_ahead != null) dropGroupAhead(m);
     var a = m.ahead orelse return null;
     m.ahead = null;
     defer a.deinit();
