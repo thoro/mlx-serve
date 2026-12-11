@@ -747,6 +747,14 @@ pub fn headRates(logits: []const f32, out: []f32) void {
     for (logits, out) |c, *o| o.* = if (std.math.isNan(c)) 0 else 1 / (1 + @exp(-c));
 }
 
+/// `chooseRowsAt` on the drafts' confidence head readings (`headRates`): the rows that earn the most at `rate`.
+pub fn headChoice(logits: []const f32, costs: *const Costs, rate: f32) Choice {
+    var p: [MAX_DRAFTS]f32 = undefined;
+    const n = @min(logits.len, MAX_DRAFTS);
+    headRates(logits[0..n], p[0..n]);
+    return chooseRowsAt(p[0..n], costs, rate);
+}
+
 /// Places a request must have tested before its measured acceptance there floors its drafts' confidence.
 pub const MEASURED_TRIES: f32 = 4;
 
@@ -2190,4 +2198,16 @@ test "headRates: the head's sigmoid per draft, a NaN none" {
     try testing.expect(@abs(out[1] - 0.9) < 1e-5);
     try testing.expect(@abs(out[2] - 0.1) < 1e-5);
     try approx(out[3], 0);
+}
+
+test "headChoice: the rows the head's own readings buy at the request's rate" {
+    // Today's lone verify by rows (zb O1): two sure drafts and a weak one verify the sure two.
+    const costs: Costs = .{ 0, 13.1, 15.4, 17.7, 19.7, 21.9, 23.1, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43 };
+    const c = headChoice(&.{ 3, 3, -3, 2, 2 }, &costs, 0.14);
+    try testing.expectEqual(@as(u32, 3), c.rows);
+    var p: [5]f32 = undefined;
+    headRates(&.{ 3, 3, -3, 2, 2 }, &p);
+    try testing.expectEqual(chooseRowsAt(&p, &costs, 0.14).rows, c.rows);
+    // Five sure drafts at a code request's rate: all six rows.
+    try testing.expectEqual(@as(u32, 6), headChoice(&.{ 4, 4, 4, 4, 4 }, &costs, 0.14).rows);
 }
