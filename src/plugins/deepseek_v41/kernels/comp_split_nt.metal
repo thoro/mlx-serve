@@ -1,6 +1,6 @@
-    // A ratio-2 compressor's kv and gate projections of every span at once: y [L, 2N] f32 = a [L, K] by b [N, K]
-    // (columns 0..N) and c [N, K] (columns N..2N), each element widened to T as it loads. MLX's chain per span is
-    // astype f32 and its large-K NAX split (steel_gemm_splitk_nax.h `gemm_splitk_nax`, then `gemm_splitk_accum`):
+    // A ratio-2 compressor's kv and gate projections of every span at once: y [L, N] f32 = a [L, K] by b [N, K] (the
+    // loader's kv and gate rows joined), each element widened to T as it loads. MLX's chain per span is astype f32 and
+    // its large-K NAX split (steel_gemm_splitk_nax.h `gemm_splitk_nax`, then `gemm_splitk_accum`):
     // partition p of PART k's from k = 0 through gemm_loop into its own f32 tile, then out = 0 and out += tile p for
     // p in order. Here a threadgroup runs its tile's partitions one after another and adds them the same way, so each
     // output's words are the chain's whatever the tile (each partition's k order is MLX's 16 x 32 x 16 MMA from its
@@ -10,8 +10,8 @@
     const int N = int(b_shape[0]);
     const int lda = K;
     const int ldb = K;
-    const int ldd = 2 * N;
-    const int tiles_n = (2 * N + BN - 1) / BN;
+    const int ldd = N;
+    const int tiles_n = (N + BN - 1) / BN;
     const int tiles_m = (M + BM - 1) / BM;
     const int swizzle_log = SWZ;
     constexpr bool align_M = AM != 0;
@@ -24,9 +24,9 @@
     }
     const int c_row = tid_y * BM;
     const int c_col = tid_x * BN;
-    // N is a multiple of BN (the wrapper's check): a tile's columns are all kv or all gate.
+    // N is a multiple of BN (the wrapper's check): every tile is whole in N.
     const device TA* A = a + size_t(c_row) * lda;
-    const device TB* B = (c_col < N ? b + size_t(c_col) * ldb : c + size_t(c_col - N) * ldb);
+    const device TB* B = b + size_t(c_col) * ldb;
     device float* D = y + size_t(c_row) * ldd + c_col;
     constexpr short SM = BM / WM;
     constexpr short SN = BN / WN;

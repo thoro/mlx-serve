@@ -5519,18 +5519,18 @@ fn compressFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A, p0:
 }
 
 /// The partition MLX's split takes for every span of `x` (`lens`: each span's rows, in order) through layer `li`'s
-/// ratio-2 compressor, where its weights are plain bf16 and comp_split.zig's launch takes them; null: the chain.
+/// ratio-2 compressor, whose kv and gate rows the loader joined in `wkv` (`poolLin`, plain bf16); null: the chain. A
+/// span of `region_rows` or fewer takes `denseF32x`'s own kernel.
 fn compPart(m: *const Dsv41Model, li: usize, x: A, lens: []const usize) ?u32 {
     const ly = &m.layers[li];
-    if (ly.comp == null) return null;
+    if (ly.ratio <= 1 or ly.comp == null) return null;
     const cw = &ly.comp.?;
-    const g = cw.wgate orelse return null;
-    if (ly.ratio == 1 or cw.wkv.s.ctx != null or g.s.ctx != null or cw.wkv.ext != null or g.ext != null) return null;
-    if (!csplit.shapeServes(x, cw.wkv.w, g.w)) return null;
+    if (cw.wgate != null or cw.wkv.s.ctx != null or cw.wkv.ext != null or !csplit.shapeServes(x, cw.wkv.w)) return null;
     const n: u32 = @intCast(dim(cw.wkv.w, 0));
     const k: u32 = @intCast(dim(x, 1));
     var part: ?u32 = null;
     for (lens) |rows| {
+        if (rows <= region_rows) return null;
         const p = csplit.partSize(m.comp_ultra, @intCast(rows), n, k) orelse return null;
         if (part != null and part.? != p) return null;
         part = p;
@@ -10421,10 +10421,7 @@ fn seqSpanLocal(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r: seq_
         const run_lo, _ = sp.bounds(first);
         _, const run_hi = sp.bounds(end - 1);
         const x = try sc.slice(h, 0, run_lo - r.start, run_hi - r.start);
-        if (compPart(m, li, x, lens)) |part| {
-            const cw = &m.layers[li].comp.?;
-            return try sc.keep(try csplit.launch(sc.s, x, cw.wkv.w, cw.wgate.?.w, .mem16, part));
-        }
+        if (compPart(m, li, x, lens)) |part| return try sc.keep(try csplit.launch(sc.s, x, m.layers[li].comp.?.wkv.w, .mem16, part));
     }
     const parts = try sc.a.alloc(A, end - first);
     defer sc.a.free(parts);
@@ -18004,7 +18001,8 @@ test "dsv41 comp mem16: a ratio-2 compressor's spans in one launch are the per-s
     defer sc.deinit();
     var ly: Layer = undefined;
     ly.ratio = 2;
-    ly.comp = .{ .wkv = .{ .w = try bfRandom(&sc, 81, &.{ 512, 5120 }, 0, 0.02) }, .norm = none, .wgate = .{ .w = try bfRandom(&sc, 82, &.{ 512, 5120 }, 0, 0.02) } };
+    // The loader's layout: kv and gate rows joined in `wkv` (`poolLin`).
+    ly.comp = .{ .wkv = .{ .w = try bfRandom(&sc, 81, &.{ 1024, 5120 }, 0, 0.02) }, .norm = none };
     var m: Dsv41Model = undefined;
     m.layers = (&ly)[0..1];
     m.comp_ultra = gpuUltra();
@@ -18024,10 +18022,10 @@ test "dsv41 comp mem16: a ratio-2 compressor's spans in one launch are the per-s
         const want = try sc.concat(parts[0..n], 0);
         const part = compPart(&m, 0, x, lens[0..n]).?;
         inline for (.{ csplit.Kind.f32, csplit.Kind.mem16 }) |kind| {
-            try @import("../../mlx/ops.zig").expectBitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, kind, part)), want);
+            try @import("../../mlx/ops.zig").expectBitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, kind, part)), want);
         }
         const other: u32 = if (part == 2048) 4096 else 2048;
-        try testing.expect(!try f32BitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, .mem16, other)), want, s));
+        try testing.expect(!try f32BitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, .mem16, other)), want, s));
     }
     if (!dkern.ubenchOn()) return;
     // A rank's 16384 rows of a split layer: 64 spans.
@@ -18044,7 +18042,7 @@ test "dsv41 comp mem16: a ratio-2 compressor's spans in one launch are the per-s
                 var parts: [64]A = undefined;
                 for (&parts, 0..) |*p, i| p.* = try compressorProjection(&bsc, &m, 0, cw, try bsc.slice(x, 0, i * 256, i * 256 + 256));
                 break :blk try bsc.concat(&parts, 0);
-            } else try bsc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, if (arm == 1) .f32 else .mem16, part));
+            } else try bsc.keep(try csplit.launch(s, x, cw.wkv.w, if (arm == 1) .f32 else .mem16, part));
             _ = mlx.mlx_synchronize(s);
             const t0 = monoUs();
             try evalAll(&outs);

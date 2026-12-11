@@ -1,6 +1,7 @@
 //! A ratio-2 compressor's kv and gate projections of a wide layer's spans in one launch (`Dsv41Model.comp_mem16`,
 //! `DSV41_COMP_MEM16`). The chain projects each span apart (`compressorProjection`: the span cast to f32, MLX's matmul by
-//! each bf16 weight, so MLX widens the weight at every call), and at the release's shape (256 x 512 x 5120) MLX takes
+//! the loader's joined kv and gate rows, bf16, so MLX widens them at every call), and at the release's shape
+//! (256 x 1024 x 5120) MLX takes
 //! its large-K NAX split (matmul.cpp `steel_gemm_splitk_axpby_nax`, MLX 0.32.3): K cut in partitions, each through
 //! gemm_loop into its own f32 tile, then summed from 0 in partition order (`gemm_splitk_accum`).
 //! kernels/comp_split_nt.metal runs every span's tiles in one launch, each threadgroup its tile's partitions in turn
@@ -44,7 +45,7 @@ pub fn partSize(ultra: bool, m: u32, n: u32, k: u32) ?u32 {
 fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     const slot = &kernels[@intFromEnum(kind)];
     if (slot.*) |k| return k;
-    const ins = [_][*:0]const u8{ "a", "b", "c" };
+    const ins = [_][*:0]const u8{ "a", "b" };
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
@@ -58,27 +59,25 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-/// Whether the launch takes x [M, K] by wkv and wgate [N, K], all bf16: N a multiple of the tile's columns.
-pub fn shapeServes(x: A, wkv: A, wgate: A) bool {
-    for ([_]A{ x, wkv, wgate }) |a| if (mlx.mlx_array_dtype(a) != .bfloat16 or mlx.mlx_array_ndim(a) != 2) return false;
-    const n = mlx.getShape(wkv)[0];
-    const k = mlx.getShape(x)[1];
-    return mlx.getShape(wgate)[0] == n and mlx.getShape(wkv)[1] == k and mlx.getShape(wgate)[1] == k and n > 0 and
-        @as(u32, @intCast(n)) % ggemm.tile.bn == 0 and mlx.getShape(x)[0] > 0;
+/// Whether the launch takes x [M, K] by w [N, K], both bf16: N a multiple of the tile's columns.
+pub fn shapeServes(x: A, w: A) bool {
+    for ([_]A{ x, w }) |a| if (mlx.mlx_array_dtype(a) != .bfloat16 or mlx.mlx_array_ndim(a) != 2) return false;
+    const n = mlx.getShape(w)[0];
+    return mlx.getShape(w)[1] == mlx.getShape(x)[1] and n > 0 and @as(u32, @intCast(n)) % ggemm.tile.bn == 0 and
+        mlx.getShape(x)[0] > 0;
 }
 
-/// y [M, 2N] f32: x by wkv in columns 0..N, by wgate in N..2N, K in partitions of `part` summed in order (lazy, the
-/// caller owns it). `shapeServes` first.
-pub fn launch(s: mlx.mlx_stream, x: A, wkv: A, wgate: A, kind: Kind, part: u32) !A {
+/// y [M, N] f32 = x by w, K in partitions of `part` summed in order (lazy, the caller owns it). `shapeServes` first.
+pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
     const t = ggemm.tile;
     const m: u32 = @intCast(mlx.getShape(x)[0]);
-    const n2: u32 = 2 * @as(u32, @intCast(mlx.getShape(wkv)[0]));
+    const n: u32 = @intCast(mlx.getShape(w)[0]);
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
     const tiles_m = (m + t.bm - 1) / t.bm;
-    const tiles_n = (n2 + t.bn - 1) / t.bn;
+    const tiles_n = (n + t.bn - 1) / t.bn;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const ys = [_]c_int{ @intCast(m), @intCast(n2) };
+    const ys = [_]c_int{ @intCast(m), @intCast(n) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(tiles_n * swz * 32), @intCast(((tiles_m + swz - 1) / swz) * t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));
@@ -90,7 +89,7 @@ pub fn launch(s: mlx.mlx_stream, x: A, wkv: A, wgate: A, kind: Kind, part: u32) 
         .{ "WN", t.wn }, .{ "SWZ", t.swz }, .{ "AM", @intFromBool(m % t.bm == 0) }, .{ "PART", part },
     };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, wkv, wgate }, 3);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -108,11 +107,11 @@ pub fn launch(s: mlx.mlx_stream, x: A, wkv: A, wgate: A, kind: Kind, part: u32) 
 }
 
 test "dsv41 comp mem16 partSize: MLX's large-K NAX split partitions" {
-    // The release's span: 256 x 512 x 5120 (three partitions on an Ultra, two elsewhere).
-    try std.testing.expectEqual(@as(?u32, 2048), partSize(true, 256, 512, 5120));
-    try std.testing.expectEqual(@as(?u32, 4096), partSize(false, 256, 512, 5120));
+    // The release's span: 256 x 1024 x 5120 (three partitions on an Ultra, two elsewhere).
+    try std.testing.expectEqual(@as(?u32, 2048), partSize(true, 256, 1024, 5120));
+    try std.testing.expectEqual(@as(?u32, 4096), partSize(false, 256, 1024, 5120));
     // A short last span takes the same split.
-    try std.testing.expectEqual(@as(?u32, 2048), partSize(true, 7, 512, 5120));
+    try std.testing.expectEqual(@as(?u32, 2048), partSize(true, 17, 1024, 5120));
     // K at most 4096, 2048, 1024: MLX's own sizes whatever the GPU.
     try std.testing.expectEqual(@as(?u32, 2048), partSize(false, 256, 512, 4096));
     try std.testing.expectEqual(@as(?u32, 1024), partSize(true, 128, 256, 2048));
