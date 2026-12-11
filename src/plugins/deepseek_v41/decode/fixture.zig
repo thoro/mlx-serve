@@ -1760,7 +1760,7 @@ test "dsv41 dec proj: 1, 2, 7 and 16 states, plain and verifying, decode the log
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 
-test "dsv41 verify comp batch and idx short: 16 states verifying 1 to 4 rows decode today's logits and state with every state's groups pooled at once, picks unscored where every key is one, and both, bit for bit" {
+test "dsv41 verify comp batch, idx short and proj verify: 16 states verifying 1 to 4 rows decode today's logits and state with every state's groups pooled at once, picks unscored where every key is one, verify rows on the one-row twins, and together, bit for bit" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const fx = try Fixture.initCedRankOf(gpa, 2, 8);
@@ -1772,7 +1772,7 @@ test "dsv41 verify comp batch and idx short: 16 states verifying 1 to 4 rows dec
     defer m.dec_batch = null;
     defer m.verify_comp_batch = false;
     defer m.idx_short = false;
-    defer m.verify_row_groups = false;
+    defer m.dec_proj_verify = false;
     // The one-row mxfp8 twin on the ratio-1 source's compressor, as a pair's load warms it: a plain step's rows are
     // then each state's own one-row calls.
     var twin = try @import("qmv_twin.zig").Twin.build();
@@ -1782,14 +1782,12 @@ test "dsv41 verify comp batch and idx short: 16 states verifying 1 to 4 rows dec
     const wkv = &m.layers[1].comp.?.wkv;
     const plain_rows = wkv.s.ctx == null or try twin.warm(m.s, wkv.w, wkv.s);
     if (wkv.s.ctx != null and plain_rows) m.qmv_twin = twin;
-    // Row groups take a quantized compressor only (MLX's batched quantized call).
-    const grouped_rows = wkv.s.ctx != null and wkv.ext == null;
-    std.debug.print("[verify-comp-batch] fixture: ratio-1 compressor {s}, one-row words for a plain step {}, row groups {}\n", .{ @tagName(wkv.qp.mode), plain_rows, grouped_rows });
-    for ([_][3]bool{ .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, false, true }, .{ true, true, true } }) |arm| try compBatchArm(m, gpa, batch, arm[0], arm[1], arm[2], plain_rows, grouped_rows);
+    std.debug.print("[verify-comp-batch] fixture: ratio-1 compressor {s} bits {d}, one-row words for a plain step {}\n", .{ @tagName(wkv.qp.mode), wkv.qp.bits, plain_rows });
+    for ([_][3]bool{ .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, false, true }, .{ true, true, true } }) |arm| try compBatchArm(m, gpa, batch, arm[0], arm[1], arm[2], plain_rows);
 }
 
-/// One arm of the comp batch / idx short / row groups test: fresh states, today's path against the arm's switches.
-fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, comp: bool, short: bool, groups: bool, plain_rows: bool, grouped_rows: bool) !void {
+/// One arm of the comp batch / idx short / proj verify test: fresh states, today's path against the arm's switches.
+fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, comp: bool, short: bool, proj: bool, plain_rows: bool) !void {
     m.dec_batch = batch;
     var p: BatchStates = .{};
     defer p.deinit();
@@ -1810,19 +1808,19 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
         }
         m.verify_comp_batch = false;
         m.idx_short = false;
-        m.verify_row_groups = false;
+        m.dec_proj_verify = false;
         const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(want);
         m.verify_comp_batch = comp;
         m.idx_short = short;
-        m.verify_row_groups = groups;
+        m.dec_proj_verify = proj;
         const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &chunks, true);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expect(try sameWords(want, got));
         try p.finish(m, gpa, &keep);
     }
     try std.testing.expectEqual(comp, m.verify_comp_said);
-    try std.testing.expectEqual(comp and groups and grouped_rows, m.verify_rows_said);
+    try std.testing.expectEqual(comp and proj, m.verify_rows_said);
     // A plain step over every state: one row each, so a ratio-1 source's rows are each state's own call's.
     var ids: [16][1]u32 = undefined;
     var ones: [16][]const u32 = undefined;
@@ -1832,16 +1830,16 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
     }
     m.verify_comp_batch = false;
     m.idx_short = false;
-    m.verify_row_groups = false;
+    m.dec_proj_verify = false;
     const want = try dsv41.extendBatched(m, gpa, &p.want, &gens, &ones, false);
     defer _ = mlx.mlx_array_free(want);
     m.verify_comp_batch = comp;
     m.idx_short = short;
-    m.verify_row_groups = groups;
+    m.dec_proj_verify = proj;
     const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &ones, false);
     defer _ = mlx.mlx_array_free(got);
     try std.testing.expect(try sameWords(want, got));
-    try std.testing.expectEqual(comp and ((groups and grouped_rows) or plain_rows), m.verify_rows_said);
+    try std.testing.expectEqual(comp and (proj or plain_rows), m.verify_rows_said);
     try std.testing.expect(try p.sameStates(m, gpa));
 }
 

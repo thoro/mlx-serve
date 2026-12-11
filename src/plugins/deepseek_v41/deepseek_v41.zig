@@ -736,9 +736,6 @@ pub const Dsv41Model = struct {
     /// `compressBatch` engaged once at a ratio-2 and at a ratio-1 source (its lines logged).
     verify_comp_said: bool = false,
     verify_rows_said: bool = false,
-    /// `dsv41-verify-row-groups`: a batched round's per-state few-row projections of a KV and index source (the
-    /// ratio-1 compressor's, the index queries') as one call a row count (`stateCalls`), each state its own call's words.
-    verify_row_groups: bool = false,
     /// `dsv41-idx-short`: an index source whose rows reach at most `index_topk` keys takes its picks without scoring
     /// them (`indexerFused`, `topk.reachPicks`). The same picks, so each rank reads its own.
     idx_short: bool = false,
@@ -2520,8 +2517,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
-    m.verify_row_groups = env.on(.DSV41_VERIFY_ROW_GROUPS) and mlx.streamIsGpu(s) and m.dec_batch != null;
-    if (m.verify_row_groups) log.info("deepseek_v41: dsv41-verify-row-groups: a batched round's few-row compressor and index query projections run as one call a row count\n", .{});
     m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
     if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
@@ -5188,7 +5183,7 @@ fn compressBatch(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const
 }
 
 /// `compressBatch` at a ratio-1 KV source: a row is a group and there is no open group. `proj` `[R, head_dim]` is the
-/// batch's compressor rows, a state's its own call's words (`stateCalls`); rms-normed, the index keys on the gemv
+/// batch's compressor rows (`batchProj`'s, a row its state's call's words); rms-normed, the index keys on the gemv
 /// twin, both roped at the row's position, each state's rows appended.
 fn compressRows(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []const *State, sp: *const Spans, li: usize, proj: A) !bool {
     const c = &m.cfg;
@@ -12161,22 +12156,18 @@ fn batchProj(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, sp: *const Spans, l
             p.comp = try denseF32xRows(sc, m, &cw.wkv, try sc.astype(h, .float32));
             p.rows_comp = true;
         }
-    } else if (if (m.verify_row_groups) try stateCalls(sc, &cw.wkv, h, sp) else null) |y| {
-        p.comp = y;
-        p.rows_comp = true;
     } else if (twins) if (try oneRowWords(sc, m, &cw.wkv, h)) |y| {
         p.comp = y;
         p.rows_comp = all or ones == n;
     };
     if (ly.idx) |*iw| {
         p.iw = (try gemvRows(sc, &iw.weights_proj, h)) orelse none;
-        const grouped = if (m.verify_row_groups) try stateCalls(sc, &iw.wq_b, qr, sp) else null;
-        if (grouped orelse if (twins) try qmvRows(sc, m, &iw.wq_b, qr) else null) |y| {
+        if (twins) if (try qmvRows(sc, m, &iw.wq_b, qr)) |y| {
             const c = &m.cfg;
             const q = try sc.reshape(y, &.{ ci(sp.L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) });
             p.iq = try ropeQatOn(sc, m, b.rope, q, m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32);
-            p.rows_iq = all or grouped != null;
-        }
+            p.rows_iq = all;
+        };
     }
     if (!m.dec_proj_said and (p.comp.ctx != null or p.iq.ctx != null or p.iw.ctx != null)) {
         m.dec_proj_said = true;
@@ -12187,58 +12178,6 @@ fn batchProj(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, sp: *const Spans, l
 
 fn onOff(a: A) []const u8 {
     return if (a.ctx != null) "batched" else "per state";
-}
-
-/// A quantized linear `l` over every state's rows of `x` `[R, K]`, each state's rows the words of `l`'s own call over
-/// them: the states of one row count in one call `[n, M, K]` through a strided view (each state's M rows then a row of
-/// padding), which is not row-contiguous, so MLX keeps the batch axis and runs every state on the kernel of an M-row
-/// call. The rows come back in the batch's order. Null where it does not serve.
-fn stateCalls(sc: *Scope, l: *const Lin, x: A, sp: *const Spans) !?A {
-    return stateCallsAt(sc, l, x, sp, false);
-}
-
-/// `stateCalls` with each state's padding row first, so a state's call reads its rows one back (a planted control's).
-fn stateCallsAt(sc: *Scope, l: *const Lin, x: A, sp: *const Spans, pad_first: bool) !?A {
-    const R = sp.L;
-    const N = sp.xs.len;
-    if (l.ext != null or l.s.ctx == null or N < 2 or R > dec_rows or dim(x, 0) != R or l.denseAt(R, mlx.mlx_array_dtype(x))) return null;
-    var count: [VERIFY_MAX_DRAFTS + 2]usize = @splat(0);
-    for (0..N) |k| {
-        const lo, const hi = sp.bounds(k);
-        if (hi - lo >= count.len) return null;
-        count[hi - lo] += 1;
-    }
-    var gather: [dec_rows + region_rows]i32 = undefined;
-    var order: [dec_rows]i32 = undefined;
-    var parts: [count.len]A = undefined;
-    var n_parts: usize = 0;
-    var out_at: usize = 0;
-    for (count, 0..) |n, M| {
-        if (n == 0 or M == 0) continue;
-        // A state's slot of M + 1 gathered rows: its rows, then a padding row (first, planted).
-        var at: usize = 0;
-        var si: usize = 0;
-        for (0..N) |k| {
-            const lo, const hi = sp.bounds(k);
-            if (hi - lo != M) continue;
-            const first = at + @intFromBool(pad_first);
-            gather[if (pad_first) at else at + M] = @intCast(lo);
-            for (lo..hi, 0..) |r, j| {
-                gather[first + j] = @intCast(r);
-                order[r] = @intCast(out_at + si * M + j);
-            }
-            at += M + 1;
-            si += 1;
-        }
-        const g = try sc.reshape(try sc.take(x, try sc.ints(gather[0..at], &.{ci(at)}), 0), &.{ ci(n), ci(M + 1), ci(dim(x, 1)) });
-        const view = try sc.slice(g, 1, 0, M);
-        const y = try l.apply(sc, view);
-        parts[n_parts] = try sc.reshape(y, &.{ ci(n * M), -1 });
-        n_parts += 1;
-        out_at += n * M;
-    }
-    const joined = if (n_parts == 1) parts[0] else try sc.concat(parts[0..n_parts], 0);
-    return try sc.take(joined, try sc.ints(order[0..R], &.{ci(R)}), 0);
 }
 
 /// `l` over rows `x` with each row the words MLX's matmul gives it alone: a plain half-type weight on the gemv twin, an
@@ -21582,7 +21521,7 @@ test "dsv41 verify idx short: a decode call whose rows reach at most 512 index k
     }
 }
 
-test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 1 to 6 rows against each row's one-row words (probe)" {
+test "dsv41 verify proj rows: MLX's call of 1 to 6 rows of a ratio-1 compressor and of the index queries gives each row its one-row twin's words, so dsv41-dec-proj-verify keeps today's words; planted rows move them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -21591,94 +21530,30 @@ test "dsv41 verify few rows: a KV and index source's projections, MLX's call of 
     const m = fx.m;
     const ly = &m.layers[20];
     const Probe = struct { name: []const u8, l: *const Lin };
-    const probes = [_]Probe{ .{ .name = "compressor wkv", .l = &ly.comp.?.wkv }, .{ .name = "index wq_b", .l = &ly.idx.?.wq_b }, .{ .name = "index weights_proj", .l = &ly.idx.?.weights_proj }, .{ .name = "index wk", .l = &ly.idx.?.wk.? } };
-    for (probes) |pr| {
-        var sc = Scope.init(gpa, m.s);
-        defer sc.deinit();
+    for ([_]Probe{ .{ .name = "compressor wkv", .l = &ly.comp.?.wkv }, .{ .name = "index wq_b", .l = &ly.idx.?.wq_b } }) |pr| {
         const k = 32 * dim(pr.l.w, -1) / (if (pr.l.qp.bits == 0) 32 else pr.l.qp.bits);
-        const x = try sc.keep(try fx.normal(&.{ 6, ci(k) }, m.act, 0, 1));
-        var line: [256]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&line);
-        for (1..7) |rows| {
-            const xr = try sc.slice(x, 0, 0, rows);
-            const call = try pr.l.apply(&sc, xr);
-            var ones: [6]A = undefined;
-            for (&ones, 0..) |*o, r| o.* = try pr.l.apply(&sc, try sc.slice(x, 0, r, r + 1));
-            const same = try fixture.sameWords(call, try sc.concat(ones[0..rows], 0));
-            const twin = if (try oneRowWords(&sc, m, pr.l, xr)) |y| (if (try fixture.sameWords(y, call)) "=" else "x") else "-";
-            // Four states of `rows` rows each in one call `[4, rows, in]`: each state's slice against its own call.
-            const xs = try sc.keep(try fx.normal(&.{ 4, ci(rows), ci(k) }, m.act, 0, 1));
-            const joint = try pr.l.apply(&sc, xs);
-            var batched = true;
-            for (0..4) |b| {
-                const xb = try sc.reshape(try sc.slice(xs, 0, b, b + 1), &.{ ci(rows), ci(k) });
-                const yb = try sc.reshape(try sc.slice(joint, 0, b, b + 1), &.{ ci(rows), -1 });
-                batched = batched and try fixture.sameWords(yb, try pr.l.apply(&sc, xb));
-            }
-            // The same four states as a strided view (a row of padding between states): not row-contiguous, so MLX
-            // keeps the batch axis instead of folding it into the rows.
-            const xp = try sc.keep(try fx.normal(&.{ 4, ci(rows + 1), ci(k) }, m.act, 0, 1));
-            const xv = try sc.slice(xp, 1, 0, rows);
-            const jv = try pr.l.apply(&sc, xv);
-            var strided = true;
-            for (0..4) |b| {
-                const xb = try sc.reshape(try sc.slice(xv, 0, b, b + 1), &.{ ci(rows), ci(k) });
-                const yb = try sc.reshape(try sc.slice(jv, 0, b, b + 1), &.{ ci(rows), -1 });
-                strided = strided and try fixture.sameWords(yb, try pr.l.apply(&sc, xb));
-            }
-            try w.print(" {d}:{s}{s}{s}{s}", .{ rows, if (same) "same" else "DIFF", twin, if (batched) "b" else "B", if (strided) "v" else "V" });
-            if (rows == 1) try testing.expect(same);
-        }
-        std.debug.print("[few-rows] {s} ({s}, bits {d}, {d} in): MLX's call against its rows' one-row calls{s} (=/x: the one-row twin's words equal / differ from the call; b/B: a [4, rows, in] call gives each state its own call's words / not; v/V: the same as a strided view)\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k, w.buffered() });
-    }
-}
-
-test "dsv41 verify row groups: a ratio-1 KV source's compressor rows and its index queries as one call a row count give each state its own call's words, bit for bit; a planted read moves them" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const fixture = @import("decode/fixture.zig");
-    const gpa = testing.allocator;
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 8, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
-    defer fx.deinit();
-    const m = fx.m;
-    const ly = &m.layers[20];
-    // Rows a state: every count from 1 to 6, two states of most, in a mixed order.
-    const shapes = [_][]const usize{ &.{ 4, 4, 3, 4, 3, 1, 6, 2, 5, 4, 4, 3, 1, 2, 4, 3 }, &.{ 1, 1, 1, 1 }, &.{ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 } };
-    for (shapes) |rows| {
-        var offs: [region_rows + 1]usize = undefined;
-        offs[0] = 0;
-        for (rows, 0..) |r, k| offs[k + 1] = offs[k] + r;
-        const R = offs[rows.len];
-        var held: [4 * region_rows]A = @splat(none);
-        var sp = spansOf(held[0 .. 4 * rows.len], rows.len, 0, 1, R, 0);
-        sp.offs = offs[0 .. rows.len + 1];
-        for ([_]*const Lin{ &ly.comp.?.wkv, &ly.idx.?.wq_b }) |l| {
-            // Row groups take a quantized linear only.
-            if (l.s.ctx == null or l.ext != null) {
-                std.debug.print("[row-groups] a {s} linear: not grouped\n", .{@tagName(l.qp.mode)});
-                continue;
-            }
+        for (0..4) |seed| {
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
-            const k = 32 * dim(l.w, -1) / l.qp.bits;
-            const x = try sc.keep(try fx.normal(&.{ ci(R), ci(k) }, m.act, 0, 1));
-            const got = (try stateCalls(&sc, l, x, &sp)) orelse return error.TestUnexpectedResult;
-            const off = (try stateCallsAt(&sc, l, x, &sp, true)).?;
-            var own: [region_rows]A = undefined;
-            for (own[0..rows.len], 0..) |*o, s_| {
-                const lo, const hi = sp.bounds(s_);
-                o.* = try l.apply(&sc, try sc.slice(x, 0, lo, hi));
+            const x = try sc.keep(try fx.normal(&.{ 7, ci(k) }, m.act, 0, 1 + @as(f32, @floatFromInt(seed))));
+            for (2..dkern.max_rows + 1) |rows| {
+                const xr = try sc.slice(x, 0, 0, rows);
+                const call = try pr.l.apply(&sc, xr);
+                const twin = (try oneRowWords(&sc, m, pr.l, xr)) orelse return error.TestUnexpectedResult;
+                try testing.expect(try fixture.sameWords(call, twin));
+                // Planted: the twin over the rows one on.
+                const off = (try oneRowWords(&sc, m, pr.l, try sc.slice(x, 0, 1, rows + 1))).?;
+                try testing.expect(!try fixture.sameWords(call, off));
             }
-            const want = try sc.concat(own[0..rows.len], 0);
-            try testing.expect(try fixture.sameWords(want, got));
-            try testing.expect(!try fixture.sameWords(want, off));
         }
+        std.debug.print("[proj-rows] {s} ({s}, {d} bits, {d} in): MLX's call of 2 to 6 rows = the one-row twin, four inputs\n", .{ pr.name, @tagName(pr.l.qp.mode), pr.l.qp.bits, k });
     }
 }
 
 /// The best decode config's switch string (COORD round 2), as the pair's load reads it.
 const best_decode_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=all,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m4f5,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64";
 
-test "dsv41 verify cut ubench: a tensor rank's batched verify layer of 16 states at 16 to 64 rows on the best config, served and cut after each stage, and the lone layer at 1, 5 and 6 rows (DSV41_DEC_UBENCH)" {
+test "dsv41 batched cut ubench: a tensor rank's batched verify layer of 16 states at 16 to 64 rows on the best config, served and cut after each stage, and the lone layer at 1, 5 and 6 rows (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
@@ -21840,27 +21715,27 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
     const R = 58;
     const reps = 8;
     const span = 20;
-    const Arm = struct { name: []const u8, comp: bool, short: bool, groups: bool = false };
-    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "all three (+ row groups)", .comp = true, .short = true, .groups = true } };
+    const Arm = struct { name: []const u8, comp: bool, short: bool, proj: bool = false };
+    const arms = [_]Arm{ .{ .name = "today", .comp = false, .short = false }, .{ .name = "comp batch", .comp = true, .short = false }, .{ .name = "idx short", .comp = false, .short = true }, .{ .name = "comp batch + idx short", .comp = true, .short = true }, .{ .name = "all three (+ proj verify)", .comp = true, .short = true, .proj = true } };
     // Short: the 16-user windows' prompts (~34 tokens) and up to 384 new; long: 512 picks everywhere.
     const Ctx = struct { name: []const u8, lens: [region_rows]usize };
     const ctxs = [_]Ctx{
         .{ .name = "short", .lens = .{ 40, 64, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 400, 410, 420 } },
         .{ .name = "long", .lens = .{ 1500, 2300, 3100, 4000, 1800, 2700, 3500, 4400, 2000, 2900, 3800, 1600, 2500, 3300, 4200, 2100 } },
     };
-    // 2, 8, 14: the ratio-2 KV and index sources; 20: the ratio-1 one and the candidate source; 24, 36: index sources
-    // on 20's keys; the rest plain.
-    const Range = struct { lo: usize, timed: []const usize };
-    const ranges = [_]Range{ .{ .lo = 2, .timed = &.{ 2, 3, 8, 20, 21 } }, .{ .lo = 20, .timed = &.{ 24, 25 } } };
+    // 2, 8: ratio-2 KV and index sources (14 too, but it is an Engram layer, which a worker fixture cannot hold); 20:
+    // the ratio-1 one and the candidate source; 24: an index source on 20's keys; the rest plain.
+    const Range = struct { lo: usize, hi: usize, timed: []const usize };
+    const ranges = [_]Range{ .{ .lo = 2, .hi = 14, .timed = &.{ 2, 3, 8 } }, .{ .lo = 20, .hi = 40, .timed = &.{ 20, 21, 24, 25 } } };
     for (ranges) |rg| {
-        const hi = rg.lo + span;
+        const hi = rg.hi;
         const fx = try fixture.Fixture.init(gpa, .{ .lo = rg.lo, .hi = hi, .experts = 64, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
         defer fx.deinit();
         const m = fx.m;
         defer {
             m.verify_comp_batch = false;
             m.idx_short = false;
-            m.verify_row_groups = false;
+            m.dec_proj_verify = false;
         }
         for (ctxs) |cx| {
             var sts: [region_rows]State = undefined;
@@ -21870,10 +21745,10 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
             var states: [region_rows]*State = undefined;
             for (&states, &sts) |*p, *st| p.* = st;
             var marks: [region_rows][span]LayerMark = undefined;
-            for (states, &marks) |st, *row| for (row, rg.lo..hi) |*mk, li| {
+            for (states, &marks) |st, *row| for (row[0 .. hi - rg.lo], rg.lo..hi) |*mk, li| {
                 mk.* = LayerMark.of(&st.layers[li]);
             };
-            defer for (&marks) |*row| for (row) |*mk| mk.deinit();
+            defer for (&marks) |*row| for (row[0 .. hi - rg.lo]) |*mk| mk.deinit();
             var offs: [region_rows + 1]usize = undefined;
             offs[0] = 0;
             for (0..region_rows) |k| offs[k + 1] = offs[k] + @as(usize, if (k < 10) 4 else 3);
@@ -21906,13 +21781,13 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 defer for (&in) |*v| holdOwned(v, none);
                 in[0] = ref(x);
                 in[1] = ref(pre0);
-                var base: f64 = 0;
-                for (arms) |arm| {
+                // Every sample runs each arm in turn (another job may share the Mac).
+                var t: [arms.len][7]f64 = undefined;
+                for (0..3 + t[0].len) |rep| for (arms, 0..) |arm, ai| {
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
-                    m.verify_row_groups = arm.groups;
-                    var t: [5]f64 = undefined;
-                    for (0..3 + t.len) |rep| {
+                    m.dec_proj_verify = arm.proj;
+                    {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
                         try Restart.f(&sp, &in, &sc);
@@ -21928,13 +21803,12 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                             try mlx.check(mlx.mlx_async_eval(vec));
                         }
                         try evalAll(sp.whole);
-                        if (rep >= 3) t[rep - 3] = @floatFromInt(monoUs() - t0);
-                        for (states, &marks) |st, *row| for (row, rg.lo..hi) |*mk, li| mk.rewind(&st.layers[li]);
+                        if (rep >= 3) t[ai][rep - 3] = @floatFromInt(monoUs() - t0);
+                        for (states, &marks) |st, *row| for (row[0 .. hi - rg.lo], rg.lo..hi) |*mk, li| mk.rewind(&st.layers[li]);
                     }
-                    std.mem.sort(f64, &t, {}, std.sort.asc(f64));
-                    if (base == 0) base = t[t.len / 2];
-                    std.debug.print("[verify-layer] {s} R={d} layers {d}..{d} {s}: {d:.3} ms the call (least {d:.3}), {d:.3} ms against today\n", .{ cx.name, R, rg.lo, hi - 1, arm.name, t[t.len / 2] / 1e3, t[0] / 1e3, (t[t.len / 2] - base) / 1e3 });
-                }
+                };
+                for (&t) |*ta| std.mem.sort(f64, ta, {}, std.sort.asc(f64));
+                for (arms, &t) |arm, ta| std.debug.print("[verify-layer] {s} R={d} layers {d}..{d} {s}: {d:.3} ms the call (least {d:.3}), {d:.3} ms against today\n", .{ cx.name, R, rg.lo, hi - 1, arm.name, ta[ta.len / 2] / 1e3, ta[0] / 1e3, (ta[ta.len / 2] - t[0][t[0].len / 2]) / 1e3 });
             }
             for (rg.timed) |tli| {
                 // The layers before it once, as the call runs them: its input and the picks and candidate blocks it reads.
@@ -21943,7 +21817,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 {
                     m.verify_comp_batch = false;
                     m.idx_short = false;
-                    m.verify_row_groups = false;
+                    m.dec_proj_verify = false;
                     var sc = Scope.init(gpa, m.s);
                     defer sc.deinit();
                     var start: [2 + 2 * region_rows]A = @splat(none);
@@ -21969,14 +21843,18 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                 }
                 const comp_applies = m.isKvSource(tli);
                 const short_applies = m.isIndexSource(tli);
-                for (arms) |arm| {
-                    if ((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.groups and !comp_applies and !short_applies)) continue;
+                var on: [arms.len]bool = undefined;
+                for (arms, &on) |arm, *o| o.* = !((arm.comp and !comp_applies) or (arm.short and !short_applies) or (arm.proj and !comp_applies and !short_applies));
+                // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built; and the
+                // attention side alone (the layer cut after its attention). Every sample runs each arm in turn.
+                var served: [arms.len][5]f64 = undefined;
+                var gpu: [arms.len][5]f64 = undefined;
+                for (0..3 + served[0].len) |rep| for (arms, 0..) |arm, ai| {
+                    if (!on[ai]) continue;
                     m.verify_comp_batch = arm.comp;
                     m.idx_short = arm.short;
-                    m.verify_row_groups = arm.groups;
-                    // Served: the layer `reps` times over the same positions, each handed to the GPU as it is built.
-                    var served: [5]f64 = undefined;
-                    for (0..3 + served.len) |rep| {
+                    m.dec_proj_verify = arm.proj;
+                    {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
                         try Restart.f(&sp, &in, &sc);
@@ -21993,12 +21871,9 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                             try mlx.check(mlx.mlx_async_eval(vec));
                         }
                         try evalAll(sp.whole);
-                        if (rep >= 3) served[rep - 3] = @floatFromInt(monoUs() - t0);
+                        if (rep >= 3) served[ai][rep - 3] = @floatFromInt(monoUs() - t0);
                     }
-                    std.mem.sort(f64, &served, {}, std.sort.asc(f64));
-                    // The attention side alone: the layer cut after its attention, repeated.
-                    var gpu: [5]f64 = undefined;
-                    for (0..3 + gpu.len) |rep| {
+                    {
                         var sc = Scope.init(gpa, m.s);
                         defer sc.deinit();
                         try Restart.f(&sp, &in, &sc);
@@ -22015,10 +21890,14 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                         for (sp.topks) |v| if (v.ctx != null) try ev.append(gpa, v);
                         const t1 = monoUs();
                         try evalAll(ev.items);
-                        if (rep >= 3) gpu[rep - 3] = @floatFromInt(monoUs() - t1);
+                        if (rep >= 3) gpu[ai][rep - 3] = @floatFromInt(monoUs() - t1);
                     }
-                    std.mem.sort(f64, &gpu, {}, std.sort.asc(f64));
-                    std.debug.print("[verify-layer] {s} R={d} layer {d} (ratio {d}, kv source {}, index source {}) {s}: served {d:.1} us (least {d:.1}), through the attention {d:.1} us\n", .{ cx.name, R, tli, m.layers[tli].ratio, m.isKvSource(tli), m.isIndexSource(tli), arm.name, served[served.len / 2] / reps, served[0] / reps, gpu[gpu.len / 2] / reps });
+                };
+                for (arms, &served, &gpu, on) |arm, *sv, *gv, o| {
+                    if (!o) continue;
+                    std.mem.sort(f64, sv, {}, std.sort.asc(f64));
+                    std.mem.sort(f64, gv, {}, std.sort.asc(f64));
+                    std.debug.print("[verify-layer] {s} R={d} layer {d} (ratio {d}, kv source {}, index source {}) {s}: served {d:.1} us (least {d:.1}), through the attention {d:.1} us\n", .{ cx.name, R, tli, m.layers[tli].ratio, m.isKvSource(tli), m.isIndexSource(tli), arm.name, sv[sv.len / 2] / reps, sv[0] / reps, gv[gv.len / 2] / reps });
                 }
             }
         }
@@ -22034,9 +21913,10 @@ test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 
     if (env.get(.MLX_METAL_FAST_SYNCH) == null) env.set(.MLX_METAL_FAST_SYNCH, "1");
     fixture.Loop.join();
     defer fixture.Loop.leave();
-    // Layers 2..21 hold the index sources 2, 8, 14 and 20; 20..39 hold 20, 24, 28, 32 and 36.
-    for ([_]usize{ 2, 20 }) |lo| {
-        const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = lo + 20, .experts = 64, .ctx = 300, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    // Layers 2..13 hold the index sources 2 and 8 (14 is an Engram layer); 20..39 hold 20, 24, 28, 32 and 36.
+    for ([_][2]usize{ .{ 2, 14 }, .{ 20, 40 } }) |range| {
+        const lo, const hi = range;
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 64, .ctx = 300, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
         defer fx.deinit();
         const m = fx.m;
         defer m.idx_short = false;
@@ -22057,7 +21937,7 @@ test "dsv41 verify lone ubench: a tensor rank's lone step at a short context, 1 
                 p0 += rows;
             };
             for (&served) |*t| std.mem.sort(f64, t, {}, std.sort.asc(f64));
-            std.debug.print("[verify-lone] layers {d}..{d} R={d} at ~{d} positions: today {d:.1} us a step, idx short {d:.1} ({d:.1}; medians of 7, host and GPU)\n", .{ lo, lo + 19, rows, p0, served[0][3], served[1][3], served[1][3] - served[0][3] });
+            std.debug.print("[verify-lone] layers {d}..{d} R={d} at ~{d} positions: today {d:.1} us a step, idx short {d:.1} ({d:.1}; medians of 7, host and GPU)\n", .{ lo, hi - 1, rows, p0, served[0][3], served[1][3], served[1][3] - served[0][3] });
         }
     }
 }
