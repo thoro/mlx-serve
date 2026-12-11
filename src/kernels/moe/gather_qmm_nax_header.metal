@@ -616,8 +616,39 @@ METAL_FUNC void gather_db_depth2(
   }
 }
 
+// The K loop of a gather with one weight buffer (`sb`): the next step's words read into registers before this step's
+// MMAs, stored after a barrier once every simdgroup has read the buffer: db's MMAs and order, half its threadgroup memory.
+template <typename T, typename Q, typename G, typename Loader, typename XOff, typename DTile>
+METAL_FUNC void gather_db_single(
+    thread Loader& la,
+    const bool loads,
+    const int K_it,
+    threadgroup typename Q::WT* Ws,
+    const threadgroup typename Q::WT* wsg,
+    const device T* xs,
+    thread const XOff& x_off,
+    const short m_frags,
+    thread DTile& D) {
+  using WT = typename Q::WT;
+  constexpr int BKP = G::kBK + 16 / sizeof(WT);
+  if (loads) {
+    la.fetch(0);
+    la.store(Ws);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int kb = 0; kb < K_it; kb++) {
+    const bool more = kb + 1 < K_it;
+    if (loads && more) la.fetch(kb + 1);
+    db_step<T, WT, BKP>(D, wsg, xs, x_off, m_frags, kb);
+    if (!more) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (loads) la.store(Ws);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // DEPTH 2: two loaders take turns, so step k + 2's words are read while step k runs (two steps of loads in
-// flight, not one); the same weight tiles and the same MMAs in the same order.
+// flight, not one); DEPTH 3: one weight buffer (`gather_db_single`). The same weight tiles and MMAs in the same order.
 template <typename T, typename Q, typename G, int DEPTH = 1>
 METAL_FUNC void gather_db(
     const device T* x,
@@ -670,7 +701,9 @@ METAL_FUNC void gather_db(
   NAXTile<float, kTM, kTN> D;
   D.clear();
 
-  if constexpr (DEPTH == 2) {
+  if constexpr (DEPTH == 3) {
+    gather_db_single<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
+  } else if constexpr (DEPTH == 2) {
     gather_db_depth2<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
   } else {
   if (loads) {
