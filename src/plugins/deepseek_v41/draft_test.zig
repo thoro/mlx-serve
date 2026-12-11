@@ -13,6 +13,7 @@ const device = @import("../../mlx/device.zig");
 const env = @import("../../env.zig");
 const qtwin = @import("decode/qmv_twin.zig");
 const rtwin = @import("decode/rows_twin.zig");
+const markov = @import("spec/markov.zig");
 
 const A = mlx.mlx_array;
 const testing = std.testing;
@@ -1089,4 +1090,53 @@ test "dsv41 moe act rows ubench: a pair rank's lone and 5-state drafts with the 
         };
         for (&t, 0..) |*ta, arm| std.debug.print("[moe-act-rows-ubench] pair-rank0 states={d} block={d} act={s}: draft {d:.3} ms\n", .{ n, if (n > 1) @as(usize, 3) else m.ds_block, if (arm == 1) "rows" else "chain", median(ta) / 1e3 });
     }
+}
+
+test "dsv41 markov shard ubench: a pair rank's lone draft tail: the head alone, today's chain, the fused chain over the rank's rows (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Alone.sum;
+    hooks.tp_gather = &AlonePair.gather;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_gather = null;
+    }
+    std.debug.print("\n", .{});
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 0, .size = 2 }, .pair_line = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ds = &m.dspark.?;
+    const B = m.ds_block;
+    const x = try fx.normal(&.{ @intCast(B), @intCast(m.cfg.dsv4_hc_mult), @intCast(m.cfg.hidden_size) }, m.act, 0, 1);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(B);
+    defer _ = mlx.mlx_array_free(pre);
+    const reps = 30;
+    const arms = [_][]const u8{ "head", "chain", "fused-half", "chain-noconf", "fused-half-noconf" };
+    var t: [arms.len][reps]f64 = undefined;
+    for (0..reps + 3) |rep| for (0..arms.len) |arm| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const t1 = try sc.ints(&.{42}, &.{1});
+        const conf = arm < 3;
+        const t0 = nowUs();
+        var ev: [2]A = undefined;
+        if (arm == 1 or arm == 3) {
+            const g = try dsv41.draftTail(&sc, m, x, pre, t1, conf, false);
+            ev = .{ g.ids, g.conf };
+        } else {
+            const flat = try dsv41.hcCollapse(&sc, x, pre);
+            const logits = try sc.astype(try m.head_part.?.lin.apply(&sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32);
+            if (arm == 0) ev = .{ logits, logits } else {
+                const o = (try markov.chain(sc.s, .{ .logits = logits, .hout = flat, .t1 = t1, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = conf, .keep = false })) orelse return error.SkipZigTest;
+                _ = try sc.keep(o.toks);
+                if (o.conf) |c| _ = try sc.keep(c);
+                ev = .{ o.toks, o.conf orelse o.toks };
+            }
+        }
+        try dsv41.evalAll(&ev);
+        if (rep >= 3) t[arm][rep - 3] = @floatFromInt(nowUs() - t0);
+    };
+    for (&t, arms) |*ta, name| std.debug.print("[markov-shard-ubench] pair-rank0 block={d} {s}: {d:.3} ms\n", .{ B, name, median(ta) / 1e3 });
 }
