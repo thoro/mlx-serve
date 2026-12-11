@@ -7658,6 +7658,11 @@ fn hostEntry(m: *Dsv41Model) void {
     if (m.gaps.every != 0) m.gaps.entry(monoUs());
 }
 
+/// The pass's prologue ends: its layers start.
+fn hostMark(m: *Dsv41Model) void {
+    if (m.gaps.every != 0) m.gaps.mark(monoUs());
+}
+
 /// The fewest rows MLX runs an mxfp8 linear's call on `fp_qmv_nax` (16-row tiles), the kernel the rows twin copies.
 const solo_wo_b_from = 6;
 
@@ -12719,6 +12724,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    hostEntry(m);
     if (m.dprof) |*p| p.begin(N, R);
     defer if (m.dprof) |*p| {
         p.on = false;
@@ -12818,6 +12824,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         }
     }
     try dlap(m, .setup, held);
+    hostMark(m);
     var next_attn: [4]A = @splat(none);
     const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
     defer for (&next_attn) |*v| hold(v, none);
