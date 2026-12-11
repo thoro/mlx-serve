@@ -806,6 +806,11 @@ pub const Dsv41Model = struct {
     engram_wire: usize = 0,
     /// The weight views those launches read, an Engram layer each.
     engram_wires: [edec.max_tables]EngramWire = @splat(.{}),
+    /// `dsv41-draft-ahead` (rank 0 of a pair, lone rounds): the next round's draft, launched as the round before it
+    /// ended (`launchDraftAhead`), taken by the next draft of the same state, position and token (`takeDraftAhead`).
+    ahead: ?DraftAhead = null,
+    ahead_taken: u64 = 0,
+    ahead_dropped: u64 = 0,
     /// With `dec_engram`: the kernels that run an mxfp8 projection over a batch's rows with the weight read once
     /// (`qmvRows`), each row MLX's one-row words. Null where the pack's wkv or the GPU does not take them.
     qmv_twin: ?qtwin.Twin = null,
@@ -980,6 +985,7 @@ pub const Dsv41Model = struct {
         self.freeQuant();
         if (self.rows_twin) |*t| t.k.deinit();
         if (self.gap_spin) |*g| g.deinit();
+        if (self.ahead) |*a| a.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
     }
@@ -11726,6 +11732,7 @@ pub fn resetForForward(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
 
 /// A fresh request's empty state.
 pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
+    dropDraftAhead(m);
     var fresh = try initState(m, gpa);
     // The armed prompt moves to the fresh state with its snapshot point (the request's first forward resets again).
     const kept = if (m.dec_state != null) m.armed.fetchRemove(m.state_gen) else null;
@@ -13329,6 +13336,62 @@ pub fn dsparkDraftCollect(m: *Dsv41Model, gpa: std.mem.Allocator, a: *DraftAhead
     try evalAll(&a.ev);
     return draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
 }
+/// `dsv41-draft-ahead`: rank 0 hands its live state's next lone draft from `t1` to the GPU and the other ranks now, as
+/// `draftBatchedUnder` does for one state up to its read-back; `takeDraftAhead` reads it. A sharded draft only.
+pub fn launchDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !void {
+    dropDraftAhead(m);
+    if (!m.draft_shard or m.dec_state == null or st != &m.dec_state.? or st.decoder_stale) return;
+    const ablation_was = m.ablation;
+    m.ablation = st.ablation;
+    defer m.ablation = ablation_was;
+    const t0 = monoUs();
+    hostEntry(m);
+    try tpDraft(m, &.{st}, &.{m.state_gen}, &.{t1});
+    engramAhead(m, st, &.{t1});
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const g = try batchGraph(&sc, m, gpa, &.{st}, &.{t1}, false);
+    var a: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = wantsConfidence(m) };
+    errdefer a.deinit();
+    hold(&a.ev[0], g.ids);
+    hold(&a.ev[1], g.conf);
+    try asyncEvalAll(a.ev[0..2]);
+    hostCommit(m);
+    m.solo.lateFree();
+    a.launch_ns = @intCast((monoUs() - t0) * 1000);
+    m.ahead = a;
+}
+
+/// The draft `launchDraftAhead` launched, read as `draftRows` reads its own, where it is `st`'s at its position from
+/// `t1`; null otherwise (it is let go: the other ranks ran it and dropped it, as they drop every draft).
+pub fn takeDraftAhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !?DsparkDraft {
+    var a = m.ahead orelse return null;
+    m.ahead = null;
+    defer a.deinit();
+    if (m.dec_state == null or st != &m.dec_state.? or a.gen != m.state_gen or a.n != st.n or a.t1 != t1) {
+        m.ahead_dropped += 1;
+        return null;
+    }
+    const t0 = monoUs();
+    defer m.ds_draft_ns = a.launch_ns + @as(u64, @intCast((monoUs() - t0) * 1000));
+    try evalAll(a.ev[0..2]);
+    hostRead(m, .draft);
+    engramAheadDrafted(m, st, t1, a.ev[0], 0);
+    var out: [1]DsparkDraft = undefined;
+    try readDrafts(m, gpa, .{ .ids = a.ev[0], .conf = a.ev[1], .logits = a.ev[0] }, &.{t1}, false, &out);
+    if (m.ahead_taken == 0) log.info("[dsv41-draft-ahead] engaged: a lone round's draft launched as the round before it ended\n", .{});
+    m.ahead_taken += 1;
+    return out[0];
+}
+
+fn dropDraftAhead(m: *Dsv41Model) void {
+    if (m.ahead) |*a| {
+        a.deinit();
+        m.ahead_dropped += 1;
+    }
+    m.ahead = null;
+}
+
 /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
 /// by its gen: only the module's own state drafts alone.
 fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_logits: bool) !DsparkDraft {

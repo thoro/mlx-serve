@@ -634,6 +634,45 @@ test "dsv41 draft cuts: control: an early hand-over that also commits the rows i
     try testing.expect(try roundCutArms(testing.allocator, true) > 0);
 }
 
+test "dsv41 draft ahead: a tensor rank's lone draft launched ahead is the lone draft, with the same collectives; another token or state generation is refused and drafted afresh" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    fixture.Loop.join();
+    defer fixture.Loop.leave();
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .tp = .{ .rank = 1, .size = 2 }, .experts = 8, .vocab = 4096 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    const st = fx.state();
+    const t1: u32 = 77;
+    fixture.Loop.calls = 0;
+    fixture.Loop.committed = 0;
+    var want = try dsv41.dsparkDraft(m, gpa, st, t1);
+    defer want.deinit(gpa);
+    const calls = fixture.Loop.calls;
+    try testing.expect(calls > 0);
+    try dsv41.launchDraftAhead(m, gpa, st, t1);
+    try testing.expect(m.ahead != null);
+    var got = (try dsv41.takeDraftAhead(m, gpa, st, t1)).?;
+    defer got.deinit(gpa);
+    try testing.expectEqualSlices(u32, want.ids, got.ids);
+    try testing.expectEqualSlices(u32, @ptrCast(want.confidence), @ptrCast(got.confidence));
+    try testing.expectEqual(want.len, got.len);
+    try testing.expectEqual(2 * calls, fixture.Loop.calls);
+    try testing.expectEqual(@as(usize, 0), fixture.Loop.committed);
+    try testing.expect(m.ahead == null and m.ahead_taken == 1);
+    // Planted: a launched draft read for another token, or after the state's generation moved, is not taken.
+    try dsv41.launchDraftAhead(m, gpa, st, t1);
+    try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1 + 1));
+    try dsv41.launchDraftAhead(m, gpa, st, t1);
+    m.state_gen +%= 1;
+    try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1));
+    m.state_gen -%= 1;
+    try testing.expect(m.ahead == null and m.ahead_dropped == 2 and m.ahead_taken == 1);
+    // Nothing launched: the next draft is a fresh one.
+    try testing.expectEqual(@as(?dsv41.DsparkDraft, null), try dsv41.takeDraftAhead(m, gpa, st, t1));
+}
+
 test "dsv41 draft block switch: a group draft at a group block of k is the draft of a k-token block, a lone draft keeps the model's" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;

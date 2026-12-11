@@ -708,7 +708,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const pol = &self.dspark_pol.?;
     const st = &mdl.dec_state.?;
     const t1 = self.next_token_id;
-    var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
+    var d = (try dsv41_mod.takeDraftAhead(mdl, allocator, st, t1)) orelse try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
     const draft_ms = msSince(&watch);
     const costs = verifyCosts(self, pol.plain.ms);
@@ -750,7 +750,22 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         spent = solo.draftMs() + solo.verifyMs(d.len + 1);
     }
     pol.drafting.record(gain, spent);
-    return self.commitDsparkRound(allocator, round, st.n);
+    const res = try self.commitDsparkRound(allocator, round, st.n);
+    if (env.on(.DSV41_DRAFT_AHEAD)) launchAhead(self, allocator, mdl);
+    return res;
+}
+
+/// `dsv41-draft-ahead`: a lone greedy request whose next tick drafts from its stages (its backoff owes no plain step, no
+/// copy round is due, its budget and stops leave a round) launches that draft now, before the engine's tick.
+fn launchAhead(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) void {
+    const pol = &self.dspark_pol.?;
+    if (self.done or self.dspark_stochastic or pol.pin_rows != 0 or pol.timing != null or pol.drafting.owed != 0 or forcedDepth() != null) return;
+    if (self.step + mdl.ds_block + 1 >= self.max_tokens) return;
+    const t1 = self.next_token_id;
+    if (std.mem.indexOfScalar(u32, self.eos_token_ids, t1) != null) return;
+    const idx = self.mtpLookupIndex(allocator) catch return;
+    if (dsparkCopyLen(idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl))), self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl)) > 0) return;
+    dsv41_mod.launchDraftAhead(mdl, allocator, &mdl.dec_state.?, t1) catch |e| log.warn("[dsv41-draft-ahead] not launched: {s}\n", .{@errorName(e)});
 }
 
 pub fn sigmoid(x: f32) f32 {
