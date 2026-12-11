@@ -136,6 +136,9 @@ Attention + KV:
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block (#110), skipped only while a model whose caps keep the prefill pool has room for it, between its chunks and through the last-token step (`prefillPoolLimit`); `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
+- **MLX's pool serves a buffer only within two pages of its size, and every new or released buffer commits a residency
+  set**: a shape that moves each step (a verify's rows) keeps a copy per size until the cap, then churns; a return of the
+  pool costs the next passes. `dsv41-pool-hold`, `dsv41-pool-hold-idle`, the pair's cap (`MLX_SERVE_CACHE_LIMIT`).
 - **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
   the pinned width, KV, sampling key, spec mode, solo rounds; `moved=` where live memory or company ran it narrower): equal
   digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.

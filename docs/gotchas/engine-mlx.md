@@ -1949,3 +1949,14 @@ Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: 
 (`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
 issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
 tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
+
+### A pair's 16-user rounds stalled 10-40 ms every ~70 rounds, and its worker churned at the pool cap
+Defect: rank 0 stalled before one group draft in ~70 (9-40 ms) and both ranks lost ~1-2% of each 16-user round.
+Cause: `advanceStep` returned MLX's buffer pool every 256 tokens of a slot (8.7 GB on rank 0); the next passes then
+allocated every buffer again, and MLX commits a residency set per new or released buffer. MLX reuses a pooled buffer
+only within two pages of the request, and a verify's transients scale with its rows, which move every round, so the
+pool holds a copy per row count: ~0.8 GB each, ~22 GB in all on the worker, which never returns its pool and sat at the
+pair's 16 GB cap, releasing and allocating again every round. Fix: `dsv41-pool-hold=<MB>` (the cadence keeps the pool
+under <MB>), `dsv41-pool-hold-idle`, and a 32 GB cap (`MLX_SERVE_CACHE_LIMIT`). Guards: `held pool` (the decision),
+`dsv41 verify sizes ubench` (a pass at a new row count +0.7 ms / 12 layers; at an equivalent cap +1.5%).
+
