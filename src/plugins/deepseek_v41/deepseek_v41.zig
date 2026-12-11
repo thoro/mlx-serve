@@ -23338,6 +23338,16 @@ test "dsv41 route one barrier: the one-barrier top-k gives the route kernel's pi
     const ly = &m.layers[20];
     const E = dim(ly.gate_w, 0);
     const kern = m.dec.route_one_barrier.?;
+    // A zero bias, so equal logits are equal choices (the fixture's random bias breaks every tie the control needs).
+    const bias0 = ly.gate_bias;
+    const zeros = try std.testing.allocator.alloc(f32, E);
+    defer std.testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    ly.gate_bias = mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ 1, ci(E) }, 2, .float32);
+    defer {
+        _ = mlx.mlx_array_free(ly.gate_bias);
+        ly.gate_bias = bias0;
+    }
     // The control: among simdgroups with the same best score, the highest index wins.
     const planted = try buildKernel("dsv41_route_one_barrier_planted", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, comptime patched(ROUTE_ONE_BARRIER_SOURCE, "const int pick = metal::simd_min(gl == gv ? il : 0x7fffffff);", "const int pick = metal::simd_max(gl == gv ? il : -1);"), "");
     defer _ = mlx.mlx_fast_metal_kernel_free(planted);

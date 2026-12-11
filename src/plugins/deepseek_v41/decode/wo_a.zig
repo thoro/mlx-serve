@@ -803,7 +803,9 @@ fn randomCopies(gpa: std.mem.Allocator, n: usize, G: usize, KW: usize) ![]Copy {
     defer gpa.free(sbuf);
     var prng = std.Random.DefaultPrng.init(7);
     const rnd = prng.random();
-    for (wbuf) |*v| v.* = rnd.int(u32);
+    // No e4m3 NaN code (exponent and mantissa all ones): one NaN weight in an output's 4096 makes it NaN in every order,
+    // which would leave the words tests nothing to compare.
+    for (wbuf) |*v| v.* = rnd.int(u32) & 0xF6F6F6F6;
     for (sbuf) |*v| v.* = 118 + rnd.uintLessThan(u8, 18);
     const out = try gpa.alloc(Copy, n);
     for (out) |*c| c.* = .{
