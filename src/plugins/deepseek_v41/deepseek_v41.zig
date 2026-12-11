@@ -2727,6 +2727,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // verify.
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
     if (m.dec_engram or m.dec_batch != null) try warmQmvTwin(m);
+    if (m.verify_comp_batch) try warmCompBatch(m);
     // After `evalWeights`: the rows twin reads only evaluated weights.
     try buildRowsTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
@@ -5317,6 +5318,29 @@ fn compressBatchAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []con
         log.info("[verify-comp-batch] engaged layer={d} states={d} rows={d} groups={d}\n", .{ li, N, sp.L, G });
     }
     return true;
+}
+
+/// `compressBatch`'s launches that today's verify does not run (the gather of the pairs, the pool over them, both
+/// ropes at a position a row on `DecBatch.rope` with their round trips) compiled now on zeros, not in a request's
+/// first rounds.
+fn warmCompBatch(m: *Dsv41Model) !void {
+    const b = &(m.dec_batch orelse return);
+    const ly = for (m.layers[0..m.n_layers]) |*l| {
+        if (l.comp != null and l.ratio == 2) break l;
+    } else return;
+    const hd: c_int = @intCast(m.cfg.head_dim);
+    var sc = Scope.init(std.heap.page_allocator, m.s);
+    defer sc.deinit();
+    const src = try sc.zeros(&.{ 3, hd }, .float32);
+    const ix = try sc.ints(&.{ 0, 1, 2, 0 }, &.{4});
+    const pair = try sc.reshape(try sc.take(try sc.concat(&.{ try sc.slice(src, 0, 0, 1), src }, 0), ix, 0), &.{ 2, 2, hd });
+    const pooled = try sc.sum(try sc.mul(pair, try sc.softmax(pair, 1)), 1, false);
+    const latent = try sc.rms(try sc.astype(pooled, m.act), ly.comp.?.norm, m.cfg.rms_norm_eps);
+    const pos = try sc.ints(&.{ 0, 1 }, &.{2});
+    var outs: [2]A = undefined;
+    outs[0] = try ropeQatOn(&sc, m, b.rope, latent, m.rope_yarn.fwd, pos, 2.0, .fp4_e4m3, null);
+    outs[1] = try ropeQatOn(&sc, m, b.rope, try sc.zeros(&.{ 2, ci(m.cfg.dsv4_index_head_dim) }, m.act), m.rope_yarn.fwd, pos, 2.0, .fp4_ue8m0, null);
+    try evalAll(&outs);
 }
 
 /// The `k` largest scores of each row as int32 indices (ascending, ties to
