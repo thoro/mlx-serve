@@ -294,7 +294,6 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
-    m.idx_split7 = false;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_i8_kernel.?);
     m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_kernel.?);

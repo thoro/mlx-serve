@@ -605,9 +605,6 @@ pub const Dsv41Model = struct {
     idx_nax_wide_i8_kernel: ?mlx.mlx_fast_metal_kernel = null,
     idx_i8_code_kernel: ?mlx.mlx_fast_metal_kernel = null,
     idx_i8_code_q_kernel: ?mlx.mlx_fast_metal_kernel = null,
-    /// `dsv41-idx-split7`: the two kernels above are the split builds (the query coder's fourth output `qlo`, the
-    /// scorer's input `q8lo`).
-    idx_split7: bool = false,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     router_twin: ?mlx.mlx_fast_metal_kernel = null,
     topk_kernel: mlx.mlx_fast_metal_kernel,
@@ -2409,21 +2406,6 @@ pub fn buildIdxUnitKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_i8_unit", &IDX_I8_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER);
 }
 
-/// `dsv41-idx-split7` (prompt/idx_int8.zig `encodeSplit`): the coder's split range and its exponent bytes.
-pub const IDX_SPLIT_DEFS = std.fmt.comptimePrint("\n#define IDX_SPLIT7 1\n#define IDX_SPLIT_BIAS {d}\n#define IDX_SPLIT_UNIT_MAX {d}\n#define IDX_SPLIT_FIRST {d}\n", .{ idx8.split_bias, idx8.split_unit_max, idx8.split_first });
-pub const IDX_I8_SPLIT_INS = IDX_I8_INS ++ [_][*:0]const u8{"q8lo"};
-
-/// The factored scorer with split query rows (`IDX_SPLIT7`); `plant` (tests only) lands a row's 16-row call on the
-/// other half's elements.
-pub fn buildIdxSplitKernel(plant: bool) !mlx.mlx_fast_metal_kernel {
-    if (plant) return buildKernel("dsv41_index_nax_wide_i8_split_plant", &IDX_I8_SPLIT_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER ++ IDX_SPLIT_DEFS ++ "#define IDX_SPLIT7_PLANT 1\n");
-    return buildKernel("dsv41_index_nax_wide_i8_split", &IDX_I8_SPLIT_INS, &.{"scores"}, IDX_NAX_WIDE_I8_SOURCE, IDX_UNIT_HEADER ++ IDX_SPLIT_DEFS);
-}
-
-pub fn buildIdxI8CodeQSplitKernel() !mlx.mlx_fast_metal_kernel {
-    return buildKernel("dsv41_index_i8_code_q_split", &.{"x"}, &.{ "codes", "exps", "xb", "qlo" }, IDX_I8_CODE_Q_SOURCE, IDX_SPLIT_DEFS);
-}
-
 pub fn buildIdxI8CodeKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_i8_code", &.{"x"}, &.{ "codes", "exps" }, IDX_I8_CODE_SOURCE, "");
 }
@@ -2810,11 +2792,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
         if (opts.pair_line) {
-            m.idx_split7 = env.on(.DSV41_IDX_SPLIT7);
-            m.idx_nax_wide_i8_kernel = if (m.idx_split7) try buildIdxSplitKernel(false) else if (env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
+            m.idx_nax_wide_i8_kernel = if (env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
             m.idx_i8_code_kernel = try buildIdxI8CodeKernel();
-            m.idx_i8_code_q_kernel = if (m.idx_split7) try buildIdxI8CodeQSplitKernel() else try buildIdxI8CodeQKernel();
-            if (m.idx_split7) log.info("deepseek_v41: index query rows one binade past the int8 span, in one 16-head half, scored as two int8 parts (dsv41-idx-split7, factored scorer)\n", .{});
+            m.idx_i8_code_q_kernel = try buildIdxI8CodeQKernel();
         }
     }
     if (worker) {
@@ -2966,7 +2946,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
-    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (m.idx_split7) " (factored key unit, split rows)" else if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
+    if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
 }
@@ -4952,7 +4932,7 @@ pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?Idx
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(geom.gx), ci(geom.gy), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     var q_in = q;
-    var inputs = [_]A{ none, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)), none, none, none, none, none, none };
+    var inputs = [_]A{ none, keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)), none, none, none, none, none };
     var n_in: usize = IDX_INS.len;
     var kernel = m.idx_nax_wide_kernel.?;
     if (kc) |k| if (m.idx_nax_wide_i8_kernel) |k8| {
@@ -4964,12 +4944,6 @@ pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?Idx
         inputs[n_in..][0..5].* = .{ qk.c, qk.e, k.c, k.e, after orelse try sc.keep(mlx.mlx_array_new_data(&head, &[_]c_int{8}, 1, .float32)) };
         n_in = IDX_I8_INS.len;
         kernel = k8;
-        // The split scorer reads the split heads' second codes; codes made without them are of another coder.
-        if (m.idx_split7) {
-            if (qk.lo.ctx == null) return error.Dsv41IdxSplitCodes;
-            inputs[n_in] = qk.lo;
-            n_in = IDX_I8_SPLIT_INS.len;
-        }
     };
     inputs[0] = if (mlx.mlx_array_dtype(q_in) == .bfloat16) q_in else try sc.astype(q_in, .bfloat16);
     const iv = mlx.mlx_vector_array_new_data(&inputs, n_in);
@@ -4984,20 +4958,20 @@ pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?Idx
 /// Int8 codes of 128-channel vectors (`c`, shaped like the vectors) and each vector's unit exponent (`e`), -128 where
 /// the integer route leaves the vector to the bf16 scorer (prompt/idx_int8.zig `encode`). `n`: the leading vectors
 /// the codes stand for. `x`: the vectors as bf16, where `queryCodes` made them.
-pub const IdxCodes = struct { c: A, e: A, n: usize, x: A = none, lo: A = none };
+pub const IdxCodes = struct { c: A, e: A, n: usize, x: A = none };
 
 /// `x`'s vectors coded on the GPU (`IDX_I8_CODE_SOURCE`); `x` is `[.., 128]`.
 pub fn indexCodes(sc: *Scope, m: *const Dsv41Model, x: A) !IdxCodes {
-    return codeVectors(sc, m.idx_i8_code_kernel.?, x, false, false);
+    return codeVectors(sc, m.idx_i8_code_kernel.?, x, false);
 }
 
 /// A launch's query rows `q` `[L, 32, 128]` coded, with the rows as bf16 (`IDX_I8_CODE_Q_SOURCE`): one kernel where the
 /// wide scorer casts them, so the int8 scorer's launch has no step the wide scorer's lacks.
 pub fn queryCodes(sc: *Scope, m: *const Dsv41Model, q: A) !IdxCodes {
-    return codeVectors(sc, m.idx_i8_code_q_kernel.?, q, true, m.idx_split7);
+    return codeVectors(sc, m.idx_i8_code_q_kernel.?, q, true);
 }
 
-fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool, split: bool) !IdxCodes {
+fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool) !IdxCodes {
     const sh = mlx.getShape(x);
     const n = mlx.mlx_array_size(x) / idx8.channels;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -5005,7 +4979,6 @@ fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool, 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .int8));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len - 1, .int8));
     if (cast) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .bfloat16));
-    if (split) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, .int8));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n * 32), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(@min(n * 32, 256)), 1, 1));
     inline for (.{ .{ "NZ", idx8.min_nonzero }, .{ "SPAN", idx8.span_max }, .{ "EMAX", idx8.exp_max } }) |kv| {
@@ -5023,10 +4996,6 @@ fn codeVectors(sc: *Scope, kernel: mlx.mlx_fast_metal_kernel, x: A, cast: bool, 
     if (cast) {
         var xb = mlx.mlx_array_new();
         codes_of.x = try sc.res(mlx.mlx_vector_array_get(&xb, ov, 2), &xb);
-    }
-    if (split) {
-        var lo = mlx.mlx_array_new();
-        codes_of.lo = try sc.res(mlx.mlx_vector_array_get(&lo, ov, 3), &lo);
     }
     return codes_of;
 }
@@ -17069,14 +17038,6 @@ test "dsv41 idx int8 picks: an encoder index layer's split spans scored with cod
 
 test "dsv41 idx unit scale: long score words, picks and extreme head weights" {
     try @import("prompt/idx_int8_bench.zig").unitParity();
-}
-
-test "dsv41 idx split7: split query rows keep the factored scorer's words and picks, the coder's bytes are the host's, a planted half moves them" {
-    try @import("prompt/idx_int8_bench.zig").split7Parity();
-}
-
-test "dsv41 idx split7 bench: a rank's rows of a span, today's factored scorer against the split one (DSV41_BENCH_IDX_SPLIT7)" {
-    try @import("prompt/idx_int8_bench.zig").split7Bench();
 }
 
 test "dsv41 idx unit bench: one tensor rank at 520 and 928 Ki tokens" {
