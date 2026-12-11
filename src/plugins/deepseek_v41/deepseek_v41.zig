@@ -1878,6 +1878,59 @@ pub const ATTN_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_sm.me
 pub const ATTN_PV_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_pv.metal");
 pub const MPP_HEADER = kernelSource("kernels/common/mpp_tensor.metal");
 
+/// `MLX_SERVE_DIAG=dsv41-attn-order`: a full piece's spans' attention evaluated stage by stage. A piece's sum is
+/// committed at its last span, and MLX encodes what it needs span by span: scores, softmax, heads, then the next
+/// span's, each softmax and heads launch behind a barrier (it reads what the launch before wrote). Here the piece
+/// first commits its spans' scores, then their probabilities: the launches of a stage read nothing a launch of the
+/// same stage wrote, so they share an epoch and their tails overlap. The arrays, the launches and their inputs are
+/// the same; only the order MLX encodes them in changes, so the words are the same.
+/// Stages `AttnStages.commit` has committed (a test reads it to see the order engage).
+pub var attn_order_commits: usize = 0;
+
+pub const AttnStages = struct {
+    /// Span k's scores and probabilities (retained; none where its attention kept none, or once its piece took them).
+    s: []A,
+    p: []A,
+    /// The span whose attention is being built.
+    k: usize = 0,
+
+    fn init(gpa: std.mem.Allocator, spans: usize) !AttnStages {
+        const s = try gpa.alloc(A, 2 * spans);
+        @memset(s, none);
+        return .{ .s = s[0..spans], .p = s[spans..] };
+    }
+    fn deinit(st: *AttnStages, gpa: std.mem.Allocator) void {
+        for (st.s) |*x| holdOwned(x, none);
+        for (st.p) |*x| holdOwned(x, none);
+        gpa.free(st.s.ptr[0 .. 2 * st.s.len]);
+    }
+    /// The gather's lazy scores and probabilities of span `k`.
+    fn keep(st: *AttnStages, s: A, p: A) void {
+        if (st.k >= st.s.len) return;
+        hold(&st.s[st.k], s);
+        hold(&st.p[st.k], p);
+    }
+    /// Spans [first, end): their scores committed, then their probabilities; the handles dropped.
+    fn commit(st: *AttnStages, gpa: std.mem.Allocator, ranges: []const [2]usize) !void {
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        for ([_][]A{ st.s, st.p }) |stage| {
+            ev.clearRetainingCapacity();
+            for (ranges) |r| for (stage[r[0]..@min(r[1], stage.len)]) |x| {
+                if (x.ctx != null) try ev.append(gpa, x);
+            };
+            if (ev.items.len > 0) {
+                try asyncEvalAll(ev.items);
+                attn_order_commits += 1;
+            }
+        }
+        for (ranges) |r| for (r[0]..@min(r[1], st.s.len)) |k| {
+            holdOwned(&st.s[k], none);
+            holdOwned(&st.p[k], none);
+        };
+    }
+};
+
 pub const GatherAttn = struct {
     qk: mlx.mlx_fast_metal_kernel,
     sm: mlx.mlx_fast_metal_kernel,
@@ -1891,7 +1944,74 @@ pub const GatherAttn = struct {
     /// (the run region); null off.
     flash: ?mlx.mlx_fast_metal_kernel = null,
     flash_heads: ?mlx.mlx_fast_metal_kernel = null,
+    /// `dsv41-attn-win`'s `pv32` (attn_core.zig): pv with a 32-head rank's heads in one call, fresh and as its twins.
+    pv32: ?Pv32 = null,
+    /// `dsv41-attn-win=frag` (attn_core.zig): a 32-head rank's scores and heads on the fragment kernels.
+    frag: ?Frag = null,
+    /// `dsv41-attn-order` (`AttnStages`), and the layer's spans' scores and probabilities kept for its pieces to
+    /// commit stage by stage (null outside such a layer).
+    order: bool = false,
+    stages: ?*AttnStages = null,
     pub const FLASH_INS = [_][*:0]const u8{ "q", "kw", "comp", "picks", "meta", "qt", "sink", "scal", "periods" };
+    pub const Frag = struct {
+        qk: mlx.mlx_fast_metal_kernel,
+        qk_ring: mlx.mlx_fast_metal_kernel,
+        pv: Pv32,
+
+        fn init(plant: bool) !Frag {
+            const pa = std.heap.page_allocator;
+            const v: u2 = if (plant) 2 else 0;
+            const qk_text = try acore.rewrite(pa, acore.qk_frag_source, if (plant) &acore.qk_frag_plant else &.{});
+            defer pa.free(qk_text);
+            const pv_text = try acore.rewrite(pa, acore.pv_frag_source, if (plant) &acore.pv_frag_plant else &.{});
+            defer pa.free(pv_text);
+            const qk = try buildKernel(kname("dsv41_attn_qk_frag", v), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qk_text.ptr, MPP_HEADER);
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
+            const t_ring = try sat.twins.derive(pa, qk_text, MPP_HEADER, &.{.{ .name = "s", .mtype = "float" }}, &.{});
+            defer pa.free(t_ring);
+            const qk_ring = try buildKernel(kname("dsv41_attn_qk_frag_ring", v), &.{ "q", "kw", "comp", "picks", "meta", "qt", "s_dst", "dep", "soff" }, &.{"carrier"}, t_ring.ptr, MPP_HEADER);
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_ring);
+            return .{ .qk = qk, .qk_ring = qk_ring, .pv = try Pv32.initText(pv_text, "dsv41_attn_pv_frag", v) };
+        }
+        fn deinit(k: *Frag) void {
+            _ = mlx.mlx_fast_metal_kernel_free(k.qk);
+            _ = mlx.mlx_fast_metal_kernel_free(k.qk_ring);
+            k.pv.deinit();
+        }
+        /// Whether a span of `H` heads of `D` channels over `NK` keys takes the fragment kernels.
+        fn serves(H: usize, D: usize, NK: usize) bool {
+            return H == acore.frag_heads and D % acore.frag_tile == 0 and NK % acore.frag_tile == 0;
+        }
+    };
+    pub const Pv32 = struct {
+        pv: mlx.mlx_fast_metal_kernel,
+        ring: mlx.mlx_fast_metal_kernel,
+        heads: mlx.mlx_fast_metal_kernel,
+
+        /// From pv's served DT-64 text `pv_src`; `v` names the text (`kname`).
+        fn init(pv_src: []const u8, v: u2, plant: bool) !Pv32 {
+            const pa = std.heap.page_allocator;
+            const t32 = try acore.rewrite(pa, pv_src, &acore.pv32_subs);
+            defer pa.free(t32);
+            const text = try acore.rewrite(pa, t32, if (plant) &acore.pv32_plant else &.{});
+            defer pa.free(text);
+            return initText(text, "dsv41_attn_pv64_h32", v);
+        }
+        /// A pv text's fresh kernel, ring twin and heads twin, named from `base` and `v` (`kname`).
+        fn initText(text: [:0]const u8, comptime base: []const u8, v: u2) !Pv32 {
+            const pa = std.heap.page_allocator;
+            const pv = try buildKernel(kname(base, v), &.{ "p", "kw", "comp", "picks", "meta", "periods" }, &.{"o"}, text.ptr, MPP_HEADER);
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
+            const t_ring = try sat.twins.derive(pa, text, MPP_HEADER, &.{}, &.{.{ .name = "p", .mtype = "float16_t" }});
+            defer pa.free(t_ring);
+            const ring = try buildKernel(kname(base ++ "_ring", v), &.{ "p_rg", "kw", "comp", "picks", "meta", "periods", "dep", "soff" }, &.{ "o", "carrier" }, t_ring.ptr, MPP_HEADER);
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(ring);
+            return .{ .pv = pv, .ring = ring, .heads = try RingTwins.headsTwinNamed(text, kname(base ++ "_heads", v)) };
+        }
+        fn deinit(k: *Pv32) void {
+            for ([_]mlx.mlx_fast_metal_kernel{ k.pv, k.ring, k.heads }) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        }
+    };
     pub const RingTwins = struct {
         qk: mlx.mlx_fast_metal_kernel,
         qk_t: mlx.mlx_fast_metal_kernel,
@@ -1900,14 +2020,14 @@ pub const GatherAttn = struct {
         /// pv's twin writing a span's grouped heads into its run's region.
         pv_heads: mlx.mlx_fast_metal_kernel,
         /// Each twin's text from the stock one (a missed anchor refuses the load by name), then built. `pv_src`: pv's
-        /// text as served (attn_core.zig's DT-64 one).
-        fn init(pv_src: []const u8) !RingTwins {
+        /// text as served (attn_core.zig's DT-64 one), `qkt_src` qk_t's.
+        fn init(pv_src: []const u8, qkt_src: []const u8, vq: u2, vp: u2) !RingTwins {
             const a = std.heap.page_allocator;
             const s_io = [_]sat.twins.Io{.{ .name = "s", .mtype = "float" }};
             const p_io = [_]sat.twins.Io{.{ .name = "p", .mtype = "float16_t" }};
             const t_qk = try sat.twins.derive(a, ATTN_QK_SOURCE, MPP_HEADER, &s_io, &.{});
             defer a.free(t_qk);
-            const t_qkt = try sat.twins.derive(a, qtail.attn_qk_t_source, MPP_HEADER, &s_io, &.{});
+            const t_qkt = try sat.twins.derive(a, qkt_src, MPP_HEADER, &s_io, &.{});
             defer a.free(t_qkt);
             const t_sm = try sat.twins.derive(a, ATTN_SM_SOURCE, "", &p_io, &s_io);
             defer a.free(t_sm);
@@ -1915,19 +2035,22 @@ pub const GatherAttn = struct {
             defer a.free(t_pv);
             const qk = try buildKernel("dsv41_attn_qk_ring", &.{ "q", "kw", "comp", "picks", "meta", "s_dst", "dep", "soff" }, &.{"carrier"}, t_qk.ptr, MPP_HEADER);
             errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
-            const qk_t = try buildKernel("dsv41_attn_qk_t_ring", &.{ "q", "kw", "comp", "picks", "meta", "qt", "s_dst", "dep", "soff" }, &.{"carrier"}, t_qkt.ptr, MPP_HEADER);
+            const qk_t = try buildKernel(kname("dsv41_attn_qk_t_ring", vq), &.{ "q", "kw", "comp", "picks", "meta", "qt", "s_dst", "dep", "soff" }, &.{"carrier"}, t_qkt.ptr, MPP_HEADER);
             errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_t);
             const sm = try buildKernel("dsv41_attn_sm_ring", &.{ "s_rg", "picks", "sink", "meta", "scal", "p_dst", "dep", "soff" }, &.{"carrier"}, t_sm.ptr, "");
             errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
-            const pv = try buildKernel("dsv41_attn_pv64_ring", &.{ "p_rg", "kw", "comp", "picks", "meta", "periods", "dep", "soff" }, &.{ "o", "carrier" }, t_pv.ptr, MPP_HEADER);
+            const pv = try buildKernel(kname("dsv41_attn_pv64_ring", vp), &.{ "p_rg", "kw", "comp", "picks", "meta", "periods", "dep", "soff" }, &.{ "o", "carrier" }, t_pv.ptr, MPP_HEADER);
             errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
-            return .{ .qk = qk, .qk_t = qk_t, .sm = sm, .pv = pv, .pv_heads = try headsTwin(pv_src) };
+            return .{ .qk = qk, .qk_t = qk_t, .sm = sm, .pv = pv, .pv_heads = try headsTwin(pv_src, vp) };
         }
         /// pv's twin with its p from the ring's slot (`soff[0]`) and its grouped heads
         /// stored into its run's region (`o_dst`, `[rows, og, in]`, the span's first row `soff[1]`): the stock grouped
         /// store moved to that layout (the same values; a missed statement refuses the load by name), `dep2` the
         /// region's last reader.
-        fn headsTwin(pv_src: []const u8) !mlx.mlx_fast_metal_kernel {
+        fn headsTwin(pv_src: []const u8, vp: u2) !mlx.mlx_fast_metal_kernel {
+            return headsTwinNamed(pv_src, kname("dsv41_attn_pv64_heads", vp));
+        }
+        fn headsTwinNamed(pv_src: []const u8, name: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
             const a = std.heap.page_allocator;
             const subs = [_]sat.twins.Sub{.{
                 .old = "    device OT* dst = o + (size_t(h / hg) * L + l) * size_t(hg * D) + size_t(h % hg) * D + d;\n",
@@ -1935,7 +2058,7 @@ pub const GatherAttn = struct {
             }};
             const t = try sat.twins.deriveWith(a, pv_src, MPP_HEADER, &.{.{ .name = "o", .mtype = "OT", .off = null }}, &.{.{ .name = "p", .mtype = "float16_t" }}, &subs, &.{"dep2"});
             defer a.free(t);
-            return buildKernel("dsv41_attn_pv64_heads", &.{ "p_rg", "kw", "comp", "picks", "meta", "periods", "dep", "soff", "o_dst", "dep2" }, &.{"carrier"}, t.ptr, MPP_HEADER);
+            return buildKernel(name, &.{ "p_rg", "kw", "comp", "picks", "meta", "periods", "dep", "soff", "o_dst", "dep2" }, &.{"carrier"}, t.ptr, MPP_HEADER);
         }
         fn deinit(self: *RingTwins) void {
             _ = mlx.mlx_fast_metal_kernel_free(self.qk);
@@ -1946,18 +2069,49 @@ pub const GatherAttn = struct {
         }
     };
     pub fn init() !GatherAttn {
+        const win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
+        if (win.qk or win.pv or win.pv32) log.info("deepseek_v41: attention reads window keys where they lie: scores {}, heads {}; a 32-head rank's heads in one call: {} (dsv41-attn-win)\n", .{ win.qk, win.pv, win.pv32 });
+        if (win.frag) log.info("deepseek_v41: a 32-head rank's attention scores and heads load their keys as fragments, nothing staged (dsv41-attn-win=frag)\n", .{});
+        var g = try initWin(win);
+        g.order = env.on(.DSV41_ATTN_ORDER);
+        if (g.order) log.info("deepseek_v41: a full piece's spans' attention is evaluated stage by stage (dsv41-attn-order)\n", .{});
+        return g;
+    }
+
+    /// A kernel's name by its text: the stock one, the window read (1), its planted control (2).
+    fn kname(comptime base: []const u8, v: u2) [*:0]const u8 {
+        return switch (v) {
+            0 => base ++ "",
+            1 => base ++ "_win",
+            else => base ++ "_plant",
+        };
+    }
+
+    /// `init` with attn_core.zig's window reads as `win` names them.
+    pub fn initWin(win: acore.Win) !GatherAttn {
+        const pa = std.heap.page_allocator;
+        const vq: u2 = if (!win.qk) 0 else if (win.plant) 2 else 1;
+        const vp: u2 = if (!win.pv) 0 else if (win.plant) 2 else 1;
         const qk = try buildKernel("dsv41_attn_qk", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SOURCE, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
         const sm = try buildKernel("dsv41_attn_sm", &.{ "s", "picks", "sink", "meta", "scal" }, &.{"p"}, ATTN_SM_SOURCE, "");
         errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
-        const qk_t = try buildKernel("dsv41_attn_qk_t", &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qtail.attn_qk_t_source, MPP_HEADER);
+        const qkt_src = try acore.rewrite(pa, qtail.attn_qk_t_source, if (win.qk) &acore.win_qk_subs else &.{});
+        defer pa.free(qkt_src);
+        const qkt_text = try acore.rewrite(pa, qkt_src, if (win.qk and win.plant) &acore.win_qk_plant else &.{});
+        defer pa.free(qkt_text);
+        const qk_t = try buildKernel(kname("dsv41_attn_qk_t", vq), &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, qkt_text.ptr, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_t);
         // attn_core.zig: pv's text at 64 output columns a threadgroup, derived from the stock one here (a missed
         // statement refuses the load by name), for its fresh launch and the ring's twins.
-        const pv_src = try acore.derivePv64(std.heap.page_allocator, ATTN_PV_SOURCE);
-        defer std.heap.page_allocator.free(pv_src);
+        const pv_win = try acore.rewrite(pa, ATTN_PV_SOURCE, if (win.pv) &acore.win_pv_subs else &.{});
+        defer pa.free(pv_win);
+        const pv_stock = try acore.rewrite(pa, pv_win, if (win.pv and win.plant) &acore.win_pv_plant else &.{});
+        defer pa.free(pv_stock);
+        const pv_src = try acore.derivePv64(pa, pv_stock);
+        defer pa.free(pv_src);
         const pv_ins = [_][*:0]const u8{ "p", "kw", "comp", "picks", "meta", "periods" };
-        const pv = try buildKernel("dsv41_attn_pv64", &pv_ins, &.{"o"}, pv_src.ptr, MPP_HEADER);
+        const pv = try buildKernel(kname("dsv41_attn_pv64", vp), &pv_ins, &.{"o"}, pv_src.ptr, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
         // MLX_SERVE_DSV41_FLASH_ATTN (flash_attn.zig): the flash kernel and its heads-region twin (a missed anchor
         // refuses the load by name).
@@ -1973,10 +2127,16 @@ pub const GatherAttn = struct {
         errdefer if (flash_heads) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
-        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .flash = flash, .flash_heads = flash_heads, .ring = try RingTwins.init(pv_src) };
+        var pv32: ?Pv32 = if (win.pv32) try Pv32.init(pv_src, if (win.plant) 2 else if (win.pv) 1 else 0, win.plant) else null;
+        errdefer if (pv32) |*k| k.deinit();
+        var frag: ?Frag = if (win.frag) try Frag.init(win.plant) else null;
+        errdefer if (frag) |*k| k.deinit();
+        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .flash = flash, .flash_heads = flash_heads, .pv32 = pv32, .frag = frag, .ring = try RingTwins.init(pv_src, qkt_text, vq, vp) };
     }
 
     pub fn deinit(self: *GatherAttn) void {
+        if (self.pv32) |*k| k.deinit();
+        if (self.frag) |*k| k.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.qk);
         _ = mlx.mlx_fast_metal_kernel_free(self.sm);
         _ = mlx.mlx_fast_metal_kernel_free(self.pv);
@@ -4458,6 +4618,14 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     // scratch_attn.zig: a wide span's scores and probabilities in the ring's slot j, each launch its stock text's
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
+    // attn_core.zig: pv's launch, the stock four simdgroups of 16 heads or a 32-head rank's two of 32.
+    const frag: ?*const GatherAttn.Frag = if (g.frag) |*k| (if (GatherAttn.Frag.serves(H, D, NK)) k else null) else null;
+    const pv32: ?*const GatherAttn.Pv32 = if (frag) |k| &k.pv else if (g.pv32) |*k| (if (H == acore.pv32_heads) k else null) else null;
+    const pv_ln = if (frag != null) acore.launchSgs(ci(D / acore.frag_tile), ci(L), 4) else if (pv32 != null) acore.launchSgs(ci(D / 64), ci(L), 2) else acore.launch(.{ ci(D / 64 * 128), ci(L) }, true);
+    const pv_hs: c_int = if (pv32 != null) acore.pv32_heads else hs;
+    // The fragment texts name their own HS and NP.
+    const pv_skip: usize = if (frag != null) 2 else 0;
+    const qk_ln = acore.launchSgs(ci(NK / acore.frag_tile), ci(L), 4);
     const ring_slot: ?u1 = if (grouped != null) sat.take(L, H, NK) else null;
     if (ring_slot) |j| {
         var r_carrier: [2]A = .{ none, none };
@@ -4469,36 +4637,46 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
         const r_qk_t = [_]A{ q, keys_w, comp, picks, meta, qt, sat.ps().s_region.arr, sat.depFor(j), r_off };
         const r_qk = [_]A{ q, keys_w, comp, picks, meta, sat.ps().s_region.arr, sat.depFor(j), r_off };
         const r_ins: []const A = if (qt.ctx != null) &r_qk_t else &r_qk;
-        try runKernel(sc, if (qt.ctx != null) r_k.qk_t else r_k.qk, r_ins, &.{.{ .shape = r_one, .dt = .uint32 }}, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, r_carrier[0..1], true);
+        if (frag != null and qt.ctx != null)
+            try runKernelAt(sc, frag.?.qk_ring, r_ins, &.{.{ .shape = r_one, .dt = .uint32 }}, qk_ln, &.{}, &.{.{ "T", .bfloat16 }}, r_carrier[0..1])
+        else
+            try runKernel(sc, if (qt.ctx != null) r_k.qk_t else r_k.qk, r_ins, &.{.{ .shape = r_one, .dt = .uint32 }}, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, r_carrier[0..1], true);
         try runKernel(sc, r_k.sm, &.{ sat.ps().s_region.arr, picks, sink, meta, r_scal, sat.ps().p_region.arr, r_carrier[0], r_off }, &.{.{ .shape = r_one, .dt = .uint32 }}, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, r_carrier[1..2], false);
         // The span's grouped heads straight into its run's region at its rows (`[rows, og, in]`, its `wo_a` reading the
         // region): its carrier stands for the heads (the run is joined from the region, never from them).
         if (sat.headsTarget()) |r_hb| {
             const r_hoff = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ sat.slotWord(j), r_hb.row }, &[_]c_int{2}, 1, .uint32));
             var r_hc: [1]A = .{none};
-            try runKernel(sc, r_k.pv_heads, &.{ sat.ps().p_region.arr, keys_w, comp, picks, meta, grouped.?.periods, r_carrier[1], r_hoff, r_hb.region, r_hb.dep2 }, &.{.{ .shape = r_one, .dt = .uint32 }}, .{ ci(D / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = 1 }, .{ .name = "RD", .v = r_rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &r_hc, true);
+            try runKernelAt(sc, if (pv32) |k| k.heads else r_k.pv_heads, &.{ sat.ps().p_region.arr, keys_w, comp, picks, meta, grouped.?.periods, r_carrier[1], r_hoff, r_hb.region, r_hb.dep2 }, &.{.{ .shape = r_one, .dt = .uint32 }}, pv_ln, ([_]Tmpl{ .{ .name = "HS", .v = pv_hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = 1 }, .{ .name = "RD", .v = r_rd } })[pv_skip..], &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &r_hc);
             try sat.headsWrote(j, r_hc[0]);
             try sat.readBy(j, r_hc[0]);
             return r_hc[0];
         }
         var r_pv: [2]A = .{ none, none };
-        try runKernel(sc, r_k.pv, &.{ sat.ps().p_region.arr, keys_w, comp, picks, meta, grouped.?.periods, r_carrier[1], r_off }, &.{ .{ .shape = &.{ ci(og), ci(L), ci(H / og * D) }, .dt = m.act }, .{ .shape = r_one, .dt = .uint32 } }, .{ ci(D / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = 1 }, .{ .name = "RD", .v = r_rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &r_pv, true);
+        try runKernelAt(sc, if (pv32) |k| k.ring else r_k.pv, &.{ sat.ps().p_region.arr, keys_w, comp, picks, meta, grouped.?.periods, r_carrier[1], r_off }, &.{ .{ .shape = &.{ ci(og), ci(L), ci(H / og * D) }, .dt = m.act }, .{ .shape = r_one, .dt = .uint32 } }, pv_ln, ([_]Tmpl{ .{ .name = "HS", .v = pv_hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = 1 }, .{ .name = "RD", .v = r_rd } })[pv_skip..], &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &r_pv);
         try sat.readBy(j, r_pv[1]);
         return r_pv[0];
     }
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const p = fused: {
-        const s = if (qt.ctx != null)
+        const s = if (frag != null and qt.ctx != null) fs: {
+            var got: [1]A = .{none};
+            try runKernelAt(sc, frag.?.qk, &.{ q, keys_w, comp, picks, meta, qt }, &.{.{ .shape = &.{ ci(L), ci(H), ci(NK) }, .dt = .float32 }}, qk_ln, &.{}, &.{.{ "T", .bfloat16 }}, &got);
+            break :fs got[0];
+        } else if (qt.ctx != null)
             try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true)
         else
             try run(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true);
-        break :fused try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+        const pr = try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+        if (g.stages) |stages| stages.keep(s, pr);
+        break :fused pr;
     };
     const periods = if (grouped) |gr| gr.periods else scal;
     const shape: []const c_int = if (grouped != null) &.{ ci(og), ci(L), ci(H / og * D) } else &.{ ci(L), ci(H), ci(D) };
     const rd: c_int = @intCast(m.cfg.dsv4_rope_head_dim);
-    const o = try run(sc, g.pv, &.{ p, keys_w, comp, picks, meta, periods }, shape, m.act, .{ ci(D / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, true);
-    return o;
+    var o: [1]A = .{none};
+    try runKernelAt(sc, if (pv32) |k| k.pv else g.pv, &.{ p, keys_w, comp, picks, meta, periods }, &.{.{ .shape = shape, .dt = m.act }}, pv_ln, ([_]Tmpl{ .{ .name = "HS", .v = pv_hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } })[pv_skip..], &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &o);
+    return o[0];
 }
 
 /// scratch_attn.zig: one launch of `k` with outputs `outs` (shape, dtype), each kept in the scope and written to
@@ -4506,10 +4684,14 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
 pub const KOut = struct { shape: []const c_int, dt: mlx.mlx_dtype };
 const KType = struct { [*:0]const u8, mlx.mlx_dtype };
 fn runKernel(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, grid: [2]c_int, ints: []const Tmpl, types: []const KType, got: []A, three: bool) !void {
+    return runKernelAt(sc, k, ins, outs, acore.launch(grid, three), ints, types, got);
+}
+
+/// `runKernel` at a launch of its own.
+fn runKernelAt(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, ln: acore.Launch, ints: []const Tmpl, types: []const KType, got: []A) !void {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
-    const ln = acore.launch(grid, three);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ln.grid[0], ln.grid[1], ln.grid[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ln.tg[0], ln.tg[1], ln.tg[2]));
     for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t.name, t.v));
@@ -9924,7 +10106,15 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const hide = m.picks_hide and sp.half != null and ig_parts;
     var ig_local: A = none;
     defer holdOwned(&ig_local, none);
+    // `AttnStages`: where full pieces commit their own spans (`piece_woa`: one `wo_a` launch after a piece's heads).
+    var stages: ?AttnStages = if (piece_woa != null and m.attn_gather != null and m.attn_gather.?.order) try AttnStages.init(gpa, n_spans) else null;
+    defer if (stages) |*sg| {
+        m.attn_gather.?.stages = null;
+        sg.deinit(gpa);
+    };
+    if (stages) |*sg| m.attn_gather.?.stages = sg;
     for (0..n_spans) |k| {
+        if (stages) |*sg| sg.k = k;
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
@@ -9998,6 +10188,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
             const joined = piece_join and pc.full(n_sums, sp.L);
+            if (stages) |*sg| try sg.commit(gpa, &.{ pc.spansOf(n_sums, 0), pc.spansOf(n_sums, 1) });
             sums[n_sums] = try seqSumCross(sc, try sc.keep(if (joined)
                 try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
@@ -17355,6 +17546,206 @@ test "dsv41 bench: a tensor rank's 32-head attention core per 8192-row chunk, th
     };
 }
 
+/// The attention gather's stub model of a tensor rank (32 heads of 512, window 128), its gather built with `win`.
+fn attnWinModel(win: acore.Win) !Dsv41Model {
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.sliding_window = 128;
+    m.cfg.dsv4_o_groups = 4;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.qat_off = false;
+    m.act = .bfloat16;
+    m.attn_gather = try GatherAttn.initWin(win);
+    return m;
+}
+
+test "dsv41 attn win: window keys read where they lie give the staged kernels' heads, word for word; a read one key off does not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const Arm = struct { win: acore.Win, same: bool };
+    const arms = [_]Arm{
+        .{ .win = .{}, .same = true },
+        .{ .win = .{ .qk = true }, .same = true },
+        .{ .win = .{ .pv = true }, .same = true },
+        .{ .win = .{ .qk = true, .pv = true }, .same = true },
+        .{ .win = .{ .qk = true, .plant = true }, .same = false },
+        .{ .win = .{ .pv = true, .plant = true }, .same = false },
+        .{ .win = .{ .pv32 = true }, .same = true },
+        .{ .win = .{ .qk = true, .pv = true, .pv32 = true }, .same = true },
+        .{ .win = .{ .pv32 = true, .plant = true }, .same = false },
+        .{ .win = .{ .frag = true }, .same = true },
+        .{ .win = .{ .frag = true, .plant = true }, .same = false },
+    };
+    // An arm whose kernels do not build is named and skipped, so the others still report; the test then fails.
+    var ms: [arms.len]?Dsv41Model = @splat(null);
+    defer for (&ms) |*m| if (m.*) |*v| v.attn_gather.?.deinit();
+    var unbuilt: usize = 0;
+    for (arms, &ms) |arm, *m| {
+        m.* = attnWinModel(arm.win) catch |e| blk: {
+            std.debug.print("\n[attn-win] scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: not built ({s})\n", .{ arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.plant, @errorName(e) });
+            unbuilt += 1;
+            break :blk null;
+        };
+    }
+    var wrong: usize = 0;
+    const H = 32;
+    const D = 512;
+    const W = 128;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 11));
+    const rnd = struct {
+        fn f(sc_: *Scope, key_: A, shape: []const c_int, dt: mlx.mlx_dtype, sd: f32) !A {
+            var o = mlx.mlx_array_new();
+            return sc_.res(mlx.mlx_random_normal(&o, shape.ptr, shape.len, dt, 0, sd, key_, sc_.s), &o);
+        }
+    };
+    var per: [32]f32 = undefined;
+    for (&per, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
+    const inv = try sc.keep(mlx.mlx_array_new_data(&per, &[_]c_int{32}, 1, .float32));
+    const sink = try rnd.f(&sc, key, &.{ 1, H, 1 }, .float32, 1);
+    const scale = 1.0 / @sqrt(@as(f32, D));
+    // A span whose every window is there; a prompt's first rows (windows short of 128 keys: staged tiles and direct
+    // ones in one launch); a ragged span; a layer without picks, plain heads; picks with absent ones (-1).
+    const Case = struct { rows: usize, wp: usize, picks: usize, grouped: bool, absent: bool = false };
+    for ([_]Case{
+        .{ .rows = 256, .wp = W - 1, .picks = 512, .grouped = true },
+        .{ .rows = 256, .wp = 0, .picks = 512, .grouped = true },
+        .{ .rows = 37, .wp = 100, .picks = 512, .grouped = true },
+        .{ .rows = 64, .wp = W - 1, .picks = 0, .grouped = false },
+        .{ .rows = 64, .wp = 300, .picks = 512, .grouped = false, .absent = true },
+    }) |c| {
+        var csc = Scope.init(gpa, sc.s);
+        defer csc.deinit();
+        const q = try rnd.f(&csc, key, &.{ ci(c.rows), H, D }, .bfloat16, 4);
+        const qt = try rnd.f(&csc, key, &.{ ci(c.rows), H, 64 }, .bfloat16, 4);
+        const kw = try rnd.f(&csc, key, &.{ ci(c.wp + c.rows), D }, .bfloat16, 1);
+        const nb = 3000;
+        const comp = try rnd.f(&csc, key, &.{ nb, D }, .bfloat16, 1);
+        const ids = try gpa.alloc(i32, c.rows * @max(c.picks, 1));
+        defer gpa.free(ids);
+        var prng = std.Random.DefaultPrng.init(3);
+        for (ids, 0..) |*v, i| v.* = if (c.absent and i % 7 == 3) -1 else @intCast(prng.random().uintLessThan(usize, nb));
+        const topk = if (c.picks > 0) try csc.ints(ids, &.{ ci(c.rows), ci(c.picks) }) else none;
+        try evalAll(&.{ q, qt, kw, comp, sink, inv });
+        var want: A = none;
+        for (arms, &ms) |arm, *mo| {
+            const m = if (mo.*) |*v| v else continue;
+            const o = (try attnGather(&csc, m, sink, q, qt, kw, c.wp, if (c.picks > 0) comp else none, topk, scale, if (c.grouped) .{ .periods = inv, .p0 = 4096 } else null)) orelse return error.TestUnexpectedResult;
+            try evalAll(&.{o});
+            if (want.ctx == null) {
+                want = o;
+                continue;
+            }
+            const same = try fixture.sameWords(want, o);
+            // A read one key off moves the words wherever a window is read directly: every case has such rows.
+            std.debug.print("\n[attn-win] rows {d} wp {d} picks {d}: scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: same words {} (want {})\n", .{ c.rows, c.wp, c.picks, arm.win.qk, arm.win.pv, arm.win.pv32, arm.win.frag, arm.win.plant, same, arm.same });
+            wrong += @intFromBool(same != arm.same);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+    try testing.expectEqual(@as(usize, 0), unbuilt);
+}
+
+test "dsv41 attn win ubench: a tensor rank's attention over 8192 rows with the window keys staged and read where they lie (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    // `ordered`: every four spans' scores committed, then their probabilities, before their heads (`AttnStages`, as a
+    // piece of the pair's split does under dsv41-attn-order); every arm commits its heads four spans at a time.
+    const wins = [_]acore.Win{ .{}, .{ .qk = true }, .{ .pv = true }, .{ .qk = true, .pv = true }, .{ .pv32 = true }, .{ .qk = true, .pv32 = true }, .{ .frag = true }, .{}, .{ .qk = true, .pv32 = true }, .{ .frag = true } };
+    const ordered = [_]bool{ false, false, false, false, false, false, false, true, true, true };
+    const names = [_][]const u8{ "staged", "scores direct", "heads direct", "both direct", "heads 32 a call", "scores direct, heads 32 a call", "fragments", "staged, stage by stage", "scores direct, heads 32 a call, stage by stage", "fragments, stage by stage" };
+    var ms: [wins.len]?Dsv41Model = @splat(null);
+    defer for (&ms) |*m| if (m.*) |*v| v.attn_gather.?.deinit();
+    for (wins, &ms) |w, *m| m.* = attnWinModel(w) catch null;
+    const H = 32;
+    const D = 512;
+    const W = 128;
+    const K = 512;
+    const span = 256;
+    const rows = 8192;
+    const scale = 1.0 / @sqrt(@as(f32, D));
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 5));
+    const rnd = struct {
+        fn f(sc_: *Scope, key_: A, shape: []const c_int, dt: mlx.mlx_dtype, sd: f32) !A {
+            var o = mlx.mlx_array_new();
+            return sc_.res(mlx.mlx_random_normal(&o, shape.ptr, shape.len, dt, 0, sd, key_, sc_.s), &o);
+        }
+    };
+    var per: [32]f32 = undefined;
+    for (&per, 0..) |*v, i| v.* = -std.math.pow(f32, 10000, @as(f32, @floatFromInt(i)) / 32);
+    const inv = try sc.keep(mlx.mlx_array_new_data(&per, &[_]c_int{32}, 1, .float32));
+    const sink = try rnd.f(&sc, key, &.{ 1, H, 1 }, .float32, 1);
+    const q = try rnd.f(&sc, key, &.{ rows, H, D }, .bfloat16, 4);
+    const qt = try rnd.f(&sc, key, &.{ rows, H, 64 }, .bfloat16, 4);
+    const win = try rnd.f(&sc, key, &.{ rows + W - 1, D }, .bfloat16, 1);
+    const p0 = 98304;
+    const comp = try rnd.f(&sc, key, &.{ (p0 + rows) / 2, D }, .bfloat16, 1);
+    try evalAll(&.{ sink, q, qt, win, inv, comp });
+    const ids = try gpa.alloc(i32, rows * K);
+    defer gpa.free(ids);
+    // Picks drawn over every key a row sees (no reuse between rows), and a span's rows sharing a list of picks but
+    // for one in 16 (rows that reuse keys, as a real prompt's flat profile along its length says they do).
+    for ([_][]const u8{ "scattered picks", "shared picks" }, 0..) |pick_name, style| {
+        var prng = std.Random.DefaultPrng.init(7);
+        for (0..rows) |r| {
+            const nb = (p0 + r + 1) / 2;
+            const row = ids[r * K ..][0..K];
+            if (style == 1 and r % span != 0) {
+                @memcpy(row, ids[(r - 1) * K ..][0..K]);
+                for (row, 0..) |*v, i| {
+                    if ((i + r) % 16 == 0) v.* = @intCast(prng.random().uintLessThan(usize, nb));
+                }
+            } else for (row) |*v| {
+                v.* = @intCast(prng.random().uintLessThan(usize, nb));
+            }
+        }
+        var psc = Scope.init(gpa, sc.s);
+        defer psc.deinit();
+        const picks = try psc.ints(ids, &.{ rows, K });
+        try evalAll(&.{picks});
+        const reps = 9;
+        var t: [wins.len][reps]f64 = undefined;
+        for (0..reps + 1) |rep| for (0..wins.len) |o| {
+            const arm = (rep + o) % wins.len;
+            const m = if (ms[arm]) |*v| v else continue;
+            var asc = Scope.init(gpa, sc.s);
+            defer asc.deinit();
+            var outs: [rows / span]A = undefined;
+            var stages = try AttnStages.init(gpa, outs.len);
+            defer stages.deinit(gpa);
+            m.attn_gather.?.stages = if (ordered[arm]) &stages else null;
+            defer m.attn_gather.?.stages = null;
+            const t0 = monoUs();
+            for (&outs, 0..) |*o_k, k| {
+                const lo = k * span;
+                stages.k = k;
+                o_k.* = (try attnGather(&asc, m, sink, try asc.slice(q, 0, lo, lo + span), try asc.slice(qt, 0, lo, lo + span), try asc.slice(win, 0, lo, lo + W - 1 + span), W - 1, try asc.slice(comp, 0, 0, (p0 + lo + span) / 2), try asc.slice(picks, 0, lo, lo + span), scale, .{ .periods = inv, .p0 = p0 + lo })) orelse return error.TestUnexpectedResult;
+                if (k % 4 == 3) {
+                    if (ordered[arm]) try stages.commit(gpa, &.{.{ k - 3, k + 1 }});
+                    try asyncEvalAll(outs[k - 3 .. k + 1]);
+                }
+            }
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(mlx.gpuStream());
+            if (rep > 0) t[arm][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+        };
+        for (&t) |*a| std.mem.sort(f64, a, {}, std.sort.asc(f64));
+        std.debug.print("\n", .{});
+        for (&t, names, ms) |*a, name, m| {
+            if (m == null) continue;
+            std.debug.print("[attn-win] {s}, {s}: {d:.2} ms an {d}-row layer ({d:.2}-{d:.2}, n={d}), {d:.3}x staged, {d:.0} ms a 32768-row chunk's 18 layers\n", .{ pick_name, name, a[reps / 2], rows, a[0], a[reps - 1], reps, a[reps / 2] / t[0][reps / 2], a[reps / 2] * 4 * 18 });
+        }
+    }
+}
+
 /// A piece test's arm: span by span (`seqSumInput`), one `wo_b` a full piece (`seqSumInputJoined`), or that with the
 /// piece's `wo_a` as one launch (woa_piece.zig, `wideAttention`'s `piece_woa`).
 const OutArm = enum { span, piece, launch };
@@ -21800,6 +22191,117 @@ test "dsv41 prof: a profiled chunk times its index scan's scores and picks apart
     }
     try testing.expectEqual(cells, prof.idx_cells);
     try testing.expect(prof.us.get(.idx_score) > 0 and prof.us.get(.idx_topk) > 0);
+}
+
+test "dsv41 flat stages ubench: a tensor rank's two wide encoder layers over a 32768-row chunk, whole and stage by stage (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    // Rank 0 of a pair on the plan and the prompt paths a NAX pair's load takes; layer 2 is an index source, layer 3
+    // reads its picks. The other rank's parts never arrive: a sum is this rank's part, a gather pads with zeros.
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_ced = true, .tail_hide = true, .half_wide = true, .picks_hide = true, .plan = true, .tail_ride = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .hc_t = .r8, .dense_t = dense_tiles.pair });
+    defer fx.deinit();
+    const m = fx.m;
+    const rows = 32768;
+    const x = try fx.stream(rows);
+    defer _ = mlx.mlx_array_free(x);
+    const pre = try fx.cpre(rows);
+    defer _ = mlx.mlx_array_free(pre);
+    fixture.Group.join(2);
+    defer fixture.Group.leave();
+    const reps = 5;
+    const Stage = PrefillProf.Stage;
+    var whole: [2][reps]f64 = undefined;
+    var hooks: [2][2][reps]f64 = undefined;
+    var stage_ms: std.EnumArray(Stage, [reps]f64) = .initFill(@splat(0));
+    // The arms in turn, each from position 0 on a fresh state; the first run of each warms.
+    for (0..2 * (reps + 1)) |k| {
+        const arm = k % 2;
+        var prof: PrefillProf = .{ .gpa = gpa, .t_chunk = monoUs() };
+        m.prof = if (arm == 1) &prof else null;
+        defer m.prof = null;
+        fixture.Group.begin(0);
+        const t0 = monoUs();
+        const out = try workerStep(m, gpa, x, pre, 0, false, false);
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        const ms = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+        for (out) |o| _ = mlx.mlx_array_free(o);
+        _ = mlx.mlx_clear_cache();
+        if (k < 2) continue;
+        const rep = k / 2 - 1;
+        whole[arm][rep] = ms;
+        hooks[arm][0][rep] = @as(f64, @floatFromInt(fixture.Group.wait_us)) / 1e3;
+        hooks[arm][1][rep] = @as(f64, @floatFromInt(fixture.Group.meet_us)) / 1e3;
+        if (arm == 1) for (std.enums.values(Stage)) |s| {
+            stage_ms.getPtr(s)[rep] = @as(f64, @floatFromInt(prof.us.get(s))) / 1e3;
+        };
+    }
+    std.debug.print("\n", .{});
+    for (&whole, &hooks, [_][]const u8{ "whole", "profiled" }) |*t, *h, name| {
+        for (h) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
+        std.debug.print("[flat-stages] {s}: in the pair's hooks {d:.1} ms waiting for parts and {d:.1} ms meeting them, two layers\n", .{ name, h[0][reps / 2], h[1][reps / 2] });
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        std.debug.print("[flat-stages] {s}: {d:.1} ms two layers ({d:.1}-{d:.1}, n={d}), {d:.1} ms a layer\n", .{ name, t[reps / 2], t[0], t[reps - 1], reps, t[reps / 2] / 2 });
+    }
+    var sum: f64 = 0;
+    for (std.enums.values(Stage)) |s| {
+        const t = stage_ms.getPtr(s);
+        std.mem.sort(f64, t, {}, std.sort.asc(f64));
+        sum += t[reps / 2];
+    }
+    for (std.enums.values(Stage)) |s| {
+        const t = stage_ms.getPtr(s);
+        if (t[reps - 1] == 0) continue;
+        std.debug.print("[flat-stages] stage {s}: {d:.1} ms a layer ({d:.1}-{d:.1}), {d:.1}% of the stages\n", .{ @tagName(s), t[reps / 2] / 2, t[0] / 2, t[reps - 1] / 2, 100 * t[reps / 2] / sum });
+    }
+    std.debug.print("[flat-stages] stages {d:.1} ms a layer of the profiled {d:.1}\n", .{ sum / 2, whole[1][reps / 2] / 2 });
+    // The last run's collectives by kind and size: what a pair puts on the wire for these two layers.
+    const Seen = struct { kind: fixture.Group.Kind, dtype: mlx.mlx_dtype, words: usize, n: usize };
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(gpa);
+    next: for (fixture.Group.issued(0)) |c| {
+        var words: usize = 1;
+        for (c.shape[0..c.ndim]) |v| words *= @intCast(v);
+        for (seen.items) |*e| if (e.kind == c.kind and e.dtype == c.dtype and e.words == words) {
+            e.n += 1;
+            continue :next;
+        };
+        try seen.append(gpa, .{ .kind = c.kind, .dtype = c.dtype, .words = words, .n = 1 });
+    }
+    for (seen.items) |e| std.debug.print("[flat-stages] collective {s}: {d} of {d} {s} words\n", .{ @tagName(e.kind), e.n, e.words, @tagName(e.dtype) });
+}
+
+test "dsv41 route ubench: a tensor rank's router over a half's 8192 own rows, its logits and its picks (DSV41_DEC_UBENCH)" {
+    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .experts = 384, .ctx = 0, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .dense_keep = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(2);
+    const rows = 8192;
+    const x = try fx.normal(&.{ rows, ci(m.cfg.hidden_size) }, .bfloat16, 0, 1);
+    defer _ = mlx.mlx_array_free(x);
+    const reps = 15;
+    var t: [3][reps]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..3) |o| {
+        const arm = (rep + o) % 3;
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const t0 = monoUs();
+        const logits = try sc.keep((try ggemm.router(sc.s, x, ly.gate_w, true)) orelse return error.TestUnexpectedResult);
+        if (arm == 0) try evalAll(&.{logits}) else {
+            const r = try routeFrom(&sc, m, ly, logits, none);
+            // The routes as the halves hand them on: both evaluated; arm 2 as their int64 / f32 pair joined for a gather.
+            if (arm == 1) try evalAll(&.{ r.idx, r.wts }) else try evalAll(&.{ try sc.astype(r.idx, .int32), r.wts, logits });
+        }
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        if (rep > 0) t[arm][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3;
+    };
+    for (&t) |*a| std.mem.sort(f64, a, {}, std.sort.asc(f64));
+    const tflop = 2.0 * @as(f64, @floatFromInt(rows * dim(ly.gate_w, 0) * m.cfg.hidden_size)) / 1e12;
+    std.debug.print("\n[route-ub] {d} rows by {d} experts: logits {d:.3} ms ({d:.3}-{d:.3}, {d:.1} TFLOP/s)\n", .{ rows, dim(ly.gate_w, 0), t[0][reps / 2], t[0][0], t[0][reps - 1], tflop / (t[0][reps / 2] / 1e3) });
+    std.debug.print("\n[route-ub] logits + picks {d:.3} ms ({d:.3}-{d:.3}), with the cast and the logits kept {d:.3} ms; 40 half-layers a chunk: {d:.0} ms\n", .{ t[1][reps / 2], t[1][0], t[1][reps - 1], t[2][reps / 2], t[1][reps / 2] * 40 });
 }
 
 test "dsv41 engram run keeps the projection and masked stream words on a rank's prefetched rows" {

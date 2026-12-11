@@ -72,6 +72,10 @@ pub const Opts = struct {
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
+    /// The attention gather rebuilt on attn_core.zig's variants, with `dsv41-attn-order` as given; null: the load's.
+    attn: ?Attn = null,
+
+    pub const Attn = struct { win: @import("../prompt/attn_core.zig").Win = .{}, order: bool = false };
 };
 
 /// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
@@ -151,6 +155,12 @@ pub const Fixture = struct {
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = opts.dense_keep });
         errdefer fx.m.deinit();
         applyOpts(fx.m, opts);
+        if (opts.attn) |a| if (fx.m.attn_gather != null) {
+            fx.m.attn_gather.?.deinit();
+            fx.m.attn_gather = null;
+            fx.m.attn_gather = try dsv41.GatherAttn.initWin(a.win);
+            fx.m.attn_gather.?.order = a.order;
+        };
         if (!opts.fused) fx.m.dec.deinit();
         if (opts.moe_rows) |rows| fx.m.moe_rows = rows;
         var p0: usize = 0;
@@ -2467,6 +2477,74 @@ test "dsv41 HC tiles keep a prompt layer stream, mix and caches word for word" {
     }
 }
 
+test "dsv41 attn win: a tensor rank's prompt layers keep their stream, mix and caches word for word on each attention variant" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const acore = @import("../prompt/attn_core.zig");
+    // Rank 0 of a pair alone (32 heads; a sum is its own part): layer 2 an index source, layer 3 reads its picks.
+    const opts: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .dense_keep = true, .tp = .{ .rank = 0, .size = 2 } };
+    Group.join(2);
+    defer Group.leave();
+    const base = try Fixture.init(gpa, opts);
+    defer base.deinit();
+    // Full spans and a ragged last one, past the rows a prompt's first windows are short in.
+    const in = try Input.of(base, 2051);
+    defer in.deinit();
+    Group.begin(0);
+    const want = try in.step(gpa, base.m);
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    for ([_]acore.Win{ .{ .qk = true, .pv32 = true }, .{ .qk = true, .pv = true, .pv32 = true }, .{ .frag = true }, .{ .frag = true, .plant = true } }) |win| {
+        const trial = try Fixture.init(gpa, opts);
+        defer trial.deinit();
+        trial.m.attn_gather.?.deinit();
+        trial.m.attn_gather = null;
+        trial.m.attn_gather = try dsv41.GatherAttn.initWin(win);
+        Group.begin(0);
+        const got = try in.step(gpa, trial.m);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        var same = true;
+        for (want, got) |w, v| same = same and try sameWords(w, v);
+        std.debug.print("\n[attn-win] a rank's two layers over 2051 rows: scores direct {} heads direct {} heads 32 a call {} fragments {} plant {}: same stream and mix {}\n", .{ win.qk, win.pv, win.pv32, win.frag, win.plant, same });
+        try std.testing.expectEqual(!win.plant, same);
+        if (!win.plant) try expectSameCaches(base.m, trial.m);
+    }
+}
+
+test "dsv41 attn win: two ranks' split chunk keeps its stream and caches with a piece's attention committed stage by stage, on today's and the fragment kernels" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // The pair's split with pieced sums and a piece's `wo_a` as one launch: 16 spans, 4 full pieces.
+    var o: Opts = .{ .lo = 2, .hi = 4, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .out_piece = true, .dense_keep = true };
+    const source = try Fixture.init(gpa, o);
+    defer source.deinit();
+    const rows = 4096;
+    const in = try Input.of(source, rows);
+    defer in.deinit();
+    const scatters = splitScatters(o, rows);
+    var base: [][]f32 = undefined;
+    const want = try tpChunked(gpa, o, in, &.{rows}, scatters, &base);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, base);
+    for ([_]Opts.Attn{ .{ .order = true }, .{ .win = .{ .frag = true } }, .{ .win = .{ .frag = true }, .order = true }, .{ .win = .{ .qk = true, .pv32 = true }, .order = true } }) |attn| {
+        o.attn = attn;
+        var caches: [][]f32 = undefined;
+        const commits = dsv41.attn_order_commits;
+        const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
+        // The order engages where asked, and only there.
+        try std.testing.expectEqual(attn.order, dsv41.attn_order_commits > commits);
+        defer _ = mlx.mlx_array_free(got);
+        defer freeF32s(gpa, caches);
+        const same = try sameWords(want, got);
+        std.debug.print("\n[attn-win] two ranks, {d} rows split: fragments {} scores direct {} heads 32 a call {} stage order {}: same stream {}\n", .{ rows, attn.win.frag, attn.win.qk, attn.win.pv32, attn.order, same });
+        try std.testing.expect(same);
+        try expectSameF32s(base, caches);
+    }
+}
+
 test "dsv41 dense variants keep a prompt layer stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -2879,8 +2957,8 @@ test "dsv41 seq split: gather of the rank slices restores every summed row" {
 /// every rank sums, so the ranks agree to the bit.
 pub const Group = struct {
     pub const max = 4;
-    const Kind = enum { sum, gather, scatter };
-    const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
+    pub const Kind = enum { sum, gather, scatter };
+    pub const Call = struct { kind: Kind, shape: [8]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
     var rank: usize = 0;
     var size: usize = max;
     var parts: [max]std.ArrayList(A) = @splat(.empty);
@@ -2910,12 +2988,19 @@ pub const Group = struct {
         }
     }
 
+    /// The collectives rank `r` issued since its last `begin`, in order.
+    pub fn issued(r: usize) []const Call {
+        return calls[r].items;
+    }
+
     /// Rank `r` starts its program again.
     pub fn begin(r: usize) void {
         rank = r;
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
         calls[r].clearRetainingCapacity();
+        wait_us = 0;
+        meet_us = 0;
     }
 
     fn clear(l: *std.ArrayList(A)) void {
@@ -2923,8 +3008,23 @@ pub const Group = struct {
         l.clearRetainingCapacity();
     }
 
+    /// Microseconds the hooks spent since `begin`: waiting for a part (`wait_us`, the GPU work before it), and meeting
+    /// it with the other ranks' (`meet_us`: what stands in for the wire here).
+    pub var wait_us: i64 = 0;
+    pub var meet_us: i64 = 0;
+    var t_kept: i64 = 0;
+
+    fn met(o: A) !A {
+        try mlx.check(mlx.mlx_array_eval(o));
+        meet_us += nowUs() - t_kept;
+        return o;
+    }
+
     fn keep(x: A, kind: Kind) !usize {
+        const t0 = nowUs();
         try mlx.check(mlx.mlx_array_eval(x));
+        t_kept = nowUs();
+        wait_us += t_kept - t0;
         var kept = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&kept, x);
         try parts[rank].append(std.testing.allocator, kept);
@@ -2944,7 +3044,7 @@ pub const Group = struct {
     }
 
     fn sum(x: A) anyerror!A {
-        return reduce(x, .sum);
+        return met(try reduce(x, .sum));
     }
 
     fn scatter(x: A) anyerror!A {
@@ -2955,7 +3055,7 @@ pub const Group = struct {
         const all = try sc.keep(try reduce(x, .scatter));
         const rows: usize = @intCast(mlx.getShape(x)[0]);
         const width = @divExact(rows, size);
-        return sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width));
+        return met(sc.out(try sc.slice(all, 0, rank * width, (rank + 1) * width)));
     }
 
     fn reduce(x: A, kind: Kind) !A {
@@ -2995,7 +3095,7 @@ pub const Group = struct {
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
         try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu));
-        return o;
+        return met(o);
     }
 
     /// Whether no rank's part moved in the last pass.
