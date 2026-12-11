@@ -142,6 +142,7 @@ constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
 mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk8_op;
 
+#ifndef IDX_KEYS_DIRECT
 alignas(16) threadgroup bfloat kt[2][KN * KSTR];
 alignas(16) threadgroup int8_t kt8[2][KN * KSTR];
 const int k_local = int(tid) >> 3;
@@ -170,6 +171,7 @@ auto load8 = [&](int n0, thread uint4& v) {
 auto store8 = [&](int buf, uint4 v) {
   *(threadgroup uint4*)(kt8[buf] + k_local * KSTR + c_sub * 16) = v;
 };
+#endif
 #ifdef IDX_UNIT_WEIGHT_EXP
 int output_exp[2];
 #else
@@ -202,11 +204,14 @@ auto tile_units = [&](int n0, int buf, thread uint& coded) {
 #endif
 };
 
+#ifndef IDX_KEYS_DIRECT
 uint4 nv0 = uint4(0u), nv1 = uint4(0u), n8 = uint4(0u);
+#endif
 uint tile_coded = 0u;
 if (tile0 < nb) {
   tile_units(tile0, 0, tile_coded);
   t8[0] = metal::simd_min(tile_coded) != 0u;
+#ifndef IDX_KEYS_DIRECT
   if (t8[0] && rows8) {
     load8(tile0, n8);
     store8(0, n8);
@@ -215,8 +220,11 @@ if (tile0 < nb) {
     load_raw(tile0, nv0, nv1);
     store_kt(0, nv0, nv1);
   }
+#endif
 }
+#ifndef IDX_KEYS_DIRECT
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+#endif
 
 for (int it = 0; it < it_n; ++it) {
   const int n0 = tile0 + it * KN;
@@ -235,8 +243,10 @@ for (int it = 0; it < it_n; ++it) {
     t8[buf ^ 1] = metal::simd_min(tile_coded) != 0u;
     next8 = t8[buf ^ 1] && rows8;
     next16 = !t8[buf ^ 1] || rows16;
+#ifndef IDX_KEYS_DIRECT
     if (next8) load8(n0 + KN, n8);
     if (next16) load_raw(n0 + KN, nv0, nv1);
+#endif
   }
   const bool tile8 = t8[buf];
   // Read only by the int8 arm, which runs only where every key of the tile is coded.
@@ -247,9 +257,22 @@ for (int it = 0; it < it_n; ++it) {
   #pragma clang loop unroll(full)
   for (int i = 0; i < 8; ++i) sk[i] = pow2(ek[buf][i]);
 #endif
+#ifdef IDX_KEYS_DIRECT
+  // The tile read where it lies: the launch's key count is a multiple of 32 (the wrapper's rule), so every tile is
+  // whole, and the codes and bf16 keys are the rows the staged tile copies.
+#ifdef IDX_KEYS_DIRECT_PLANT
+  // Tests only: every tile but the first read one key early.
+  const int kd0 = n0 > 0 ? n0 - 1 : n0;
+#else
+  const int kd0 = n0;
+#endif
+  tensor<device bfloat, ext_t, metal::tensor_inline> kt_t((device bfloat*)(keys + size_t(kd0) * KSTR), ext_t(128, 32), str_t{1, KSTR});
+  tensor<device int8_t, ext_t, metal::tensor_inline> kt8_t((device int8_t*)(k8 + size_t(kd0) * KSTR), ext_t(128, 32), str_t{1, KSTR});
+#else
   tensor<threadgroup bfloat, ext_t, metal::tensor_inline> kt_t(kt[buf], ext_t(128, 32), str_t{1, KSTR});
-  auto k0 = kt_t.template slice<128, 32>(0, 0);
   tensor<threadgroup int8_t, ext_t, metal::tensor_inline> kt8_t(kt8[buf], ext_t(128, 32), str_t{1, KSTR});
+#endif
+  auto k0 = kt_t.template slice<128, 32>(0, 0);
   auto k80 = kt8_t.template slice<128, 32>(0, 0);
   #pragma clang loop unroll(full)
   for (int rr = 0; rr < R_PER_SG; ++rr) {
@@ -332,9 +355,11 @@ for (int it = 0; it < it_n; ++it) {
       }
     }
   }
+#ifndef IDX_KEYS_DIRECT
   if (has_next) {
     if (next8) store8(buf ^ 1, n8);
     if (next16) store_kt(buf ^ 1, nv0, nv1);
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+#endif
 }

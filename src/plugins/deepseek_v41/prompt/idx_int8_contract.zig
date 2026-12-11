@@ -174,7 +174,7 @@ const Score = struct {
     pub fn replaced(k: anytype) ![]const u8 {
         var wide = kit.metal.Rig.init(k.scratch());
         defer wide.deinit();
-        const previous = if (k.launch == &unit_l) &score_l else &base.idx_nax_wide_l;
+        const previous = if (k.launch == &unit_l) &score_l else if (k.launch == &direct_l) &unit_l else &base.idx_nax_wide_l;
         try wide.launch(previous, geometry(.{}, k.shape).?, k.args[0..previous.inputs.len]);
         return k.arena.allocator().dupe(u8, wide.outputBytes());
     }
@@ -201,9 +201,28 @@ const unit_l = unit: {
     break :unit l;
 };
 
+/// `dsv41-idx-keys-direct`: the factored scorer reading its key tiles where they lie, at key counts in whole tiles.
+const direct_l = direct: {
+    var l = unit_l;
+    l.name = "dsv41_index_nax_wide_i8_direct";
+    l.header = dz.IDX_DIRECT_HEADER;
+    break :direct l;
+};
+
 const refused_rule: kit.spec.Nan = .{ .stated = "a vector holding a NaN or an infinity is refused (exponent -128, codes 0); its bf16 copy keeps the value" };
 
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, Score, &direct_l, .{}, .{
+        .name = "dsv41 idx keys direct (wide indexer, key tiles read where they lie)",
+        .accum = .f32,
+        .depth = base.depthIdx,
+        .out = .f32,
+        .replaces = "dsv41 idx unit scale (wide indexer, bounded head sum)",
+        // Key counts in whole tiles only (the wrapper takes the staged scorer for the rest).
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 64, .step = 32, .min = 32 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 320, .k = ch }, .{ .rows = 24, .n = 256, .k = ch }, .{ .rows = 25, .n = 64, .k = ch }, .{ .rows = 128, .n = 224, .k = ch }, .{ .rows = 145, .n = 96, .k = ch } },
+        .nax = true,
+    });
     try kit.add(set, Code, &code_l, .{}, .{
         .name = "dsv41 idx_i8_code (index keys to int8 codes)",
         .accum = .none,
@@ -294,6 +313,7 @@ test "kernel contract dsv41 idx int8: each declared launch is the shipped wrappe
     m.idx_nax_wide_kernel = try dz.buildIdxNaxWideKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_kernel.?);
     m.idx_nax_wide_i8_kernel = try dz.buildIdxNaxWideI8Kernel();
+    m.idx_direct_kernel = null;
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_nax_wide_i8_kernel.?);
     m.idx_i8_code_kernel = try dz.buildIdxI8CodeKernel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_i8_code_kernel.?);
