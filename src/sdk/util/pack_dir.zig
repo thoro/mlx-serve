@@ -39,7 +39,7 @@ pub const FsPackDir = struct {
     }
 
     pub fn packDir(self: *const FsPackDir) PackDir {
-        return .{ .ctx = @constCast(self), .exists = exists, .read = read, .safetensors_header = header, .list = list, .file_bytes = fileBytes };
+        return .{ .ctx = @constCast(self), .exists = exists, .read = read, .safetensors_header = header, .list = list, .file_bytes = fileBytes, .lookup = lookup };
     }
 
     fn of(ctx: ?*anyopaque) *const FsPackDir {
@@ -52,9 +52,16 @@ pub const FsPackDir = struct {
     }
 
     fn exists(ctx: ?*anyopaque, rel: Str) callconv(.c) bool {
+        return lookup(ctx, rel) == .present;
+    }
+
+    fn lookup(ctx: ?*anyopaque, rel: Str) callconv(.c) common.FilePresence {
         const self = of(ctx);
-        _ = self.root.statFile(self.io, inside(rel) orelse return false, .{}) catch return false;
-        return true;
+        _ = self.root.statFile(self.io, inside(rel) orelse return .unknown, .{}) catch |err| return switch (err) {
+            error.FileNotFound => .absent,
+            else => .unknown,
+        };
+        return .present;
     }
 
     fn read(ctx: ?*anyopaque, rel: Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) Verdict {
@@ -136,6 +143,10 @@ test "pack dir: a folder on disk lists, sizes and reads like the in-memory pack"
     defer fs.close();
     const dir = fs.packDir();
     try testing.expect(dir.has("config.json") and dir.has("vae") and !dir.has("nope"));
+    try testing.expect(dir.presence("config.json") == .present and dir.presence("nope") == .absent);
+    var older = dir;
+    older.size = @offsetOf(PackDir, "lookup");
+    try testing.expect(older.presence("config.json") == .present and older.presence("nope") == .unknown);
     try testing.expectEqual(@as(u64, st.len), dir.fileBytes("vae/w.safetensors"));
     try testing.expectEqual(@as(u64, 0), dir.fileBytes("vae"));
     var buf: [64]u8 = undefined;

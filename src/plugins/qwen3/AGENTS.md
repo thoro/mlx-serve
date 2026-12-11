@@ -19,6 +19,12 @@ the JSON readers in `config.zig` are the Qwen family's shared load/parse (qwen3_
   config is the legacy parse, so pooling stays the engine's; one sequence rides the slot path, a padded batch the
   dense attention's cache-less arm (`embedBatchForward`: causal over its own rows, the key mask unread since padding
   is on the right). Pooled rows bit-equal to the legacy dense forward (`proof_test.zig`, 4-bit and bf16 hd 256).
+  GB10 joins and pads dense bf16 projections (`padded.zig`), preserving MLX's bf16 rounding at each step.
+  That join takes a headless, untied pack whose every projection is bf16 of the shape admission bills, decided once by
+  the parse from the headers of the shards the load opens (`config.loadedShards`, the weight loader's rule: a
+  stale or unparsed index is ignored; what it cannot follow declines), with `Config.joins` and `Caps.embed_pads` (a tensor in two
+  shards declines); the load re-checks its resident tensors against that geometry (`config.projectionsMatch`) before
+  any padded allocation; a tied pack keeps main's projections.
 - Parse declines (`unsupported`, legacy keeps the pack): an embedding pack on the MoE layout, vision/audio/linear
   keys, `layer_types` other than all-full, any rope scaling but llama3 (llama3 on the MoE layout too), a partial
   rotary factor, non-silu, MoE without `head_dim` (legacy keeps a stale 256), `mlp_only_layers`, a shared expert,

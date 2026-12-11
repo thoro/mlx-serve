@@ -36,6 +36,9 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **QSA's mask arm hands MLX's SDPA an additive mask on CUDA** (`qsaMaskArm`): MLX broadcasts a bool mask over the heads, then fills two `[B, H, S, kv]` arrays to select 0 / -inf into a third (~7 ms per layer against a 5 ms attention at 7k tokens); the same values over one head reach cuDNN as a view.
 - **The compute capability is `mlx.cudaComputeCapability(.major / .minor)`** (MLX's `device_info`): sm_120 is `12.0`, GB10 is `12.1`.
 
+- **A GEMM operand gets a non-power-of-two row stride on GB10**: K = 4096 bf16 rows (8 KiB) on physically contiguous memory alias DRAM channels and run a prompt GEMM 15-20 % slower; an embedding pack's weights and the activations feeding them sit at stride K + 64 (`plugins/qwen3/padded.zig`), which MLX's matmul takes only with `patches/mlx-cuda-matmul-row-stride.patch`, on sm_121 alone (without it every padded operand is copied, so the padding is decided by a load-time probe, `sdk/blocks/linear/embed_gemm_cuda.zig`).
+- **GB10 embedding fusions preserve MLX's bf16 rounding.** Both SwiGLU paths use MLX's sigmoid table. The QKV epilogue follows the full warp reduction in MLX's `rms_norm_small` before RoPE. Compare the same batch shape, since changing the number of rows can change cuBLAS rounding.
+
 ## Per-device defaults
 
 - **A fast path is on by default only where it was MEASURED**; one whose verdict differs per device keeps an env switch to measure the next device.
