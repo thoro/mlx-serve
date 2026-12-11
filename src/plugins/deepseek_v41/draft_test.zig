@@ -1773,13 +1773,14 @@ test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switch
     std.debug.print("\n[draft-pace] config: group block {d}, host early {s}, stage gemm {s}, softmax {s}, draft free {}\n", .{ m.ds_group_block, @tagName(m.early.draft), @tagName(m.stage_gemm), @tagName(m.stage_softmax), m.round_cuts.free });
     const reps = 15;
     const busy_n = 12;
-    // Arm 3: served right after MLX's pool is returned, as the engine does every 256 tokens a slot.
-    var t: [4][reps]f64 = undefined;
+    // Arm 3: served right after MLX's pool is returned, as the engine does every 256 tokens a slot. Arm 4: served right
+    // after the products ran to their end, the GPU's clock up and its queue empty (a busy round's next pass).
+    var t: [5][reps]f64 = undefined;
     var clear_us: [reps]f64 = undefined;
     var pool_mb: [reps]f64 = undefined;
     var first: [reps]f64 = undefined;
     var host: [reps]f64 = undefined;
-    for (0..reps + 4) |i| for (0..4) |arm| {
+    for (0..reps + 4) |i| for (0..5) |arm| {
         var out: [N]dsv41.DsparkDraft = undefined;
         var busy: A = .{ .ctx = null };
         defer if (busy.ctx != null) {
@@ -1794,6 +1795,11 @@ test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switch
                 clear_us[i - 4] = @floatFromInt(nowUs() - c0);
                 pool_mb[i - 4] = @as(f64, @floatFromInt(pool)) / (1 << 20);
             }
+        }
+        if (arm == 4) {
+            const warm = try dsv41.busyChainForTest(fx, m.s, busy_n);
+            defer _ = mlx.mlx_array_free(warm);
+            try dsv41.evalAll(&.{warm});
         }
         const t0 = nowUs();
         if (arm == 1 or arm == 2) busy = try dsv41.busyChainForTest(fx, m.s, busy_n);
@@ -1818,6 +1824,7 @@ test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switch
     const behind = median(&t[2]);
     std.debug.print("\n[draft-pace] states={d} rows={d}: served {d:.3} ms, first commit {d:.3}, last {d:.3}\n", .{ N, N * m.ds_group_block, served / 1e3, median(&first) / 1e3, median(&host) / 1e3 });
     std.debug.print("\n[draft-pace] behind {d} products {d:.3} ms, alone {d:.3}: GPU and read {d:.3} ms, idle {d:.3} ms\n", .{ busy_n, behind / 1e3, busy / 1e3, (behind - busy) / 1e3, (served - (behind - busy)) / 1e3 });
+    std.debug.print("\n[draft-pace] warm (right after {d} products ran): served {d:.3} ms, {d:.3} over the GPU and read\n", .{ busy_n, median(&t[4]) / 1e3, (median(&t[4]) - (behind - busy)) / 1e3 });
     std.debug.print("\n[draft-pace] pool {d:.0} MB returned in {d:.0} us, then served {d:.3} ms ({d:.3} over served)\n", .{ median(&pool_mb), median(&clear_us), median(&t[3]) / 1e3, (median(&t[3]) - served) / 1e3 });
 }
 
