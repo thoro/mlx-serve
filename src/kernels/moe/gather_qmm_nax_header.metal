@@ -615,12 +615,23 @@ METAL_FUNC void gather_seg(
   const threadgroup WT* ws = Ws + tn * BKP;
 
   dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
+#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
+    if (loads && row_live && K_it > 0) loader.fetch(0);
+#endif
     for (int k = 0; k < K_it; k++) {
+#if MSV_NAX_AHEAD == 3
+      if (loads && row_live) loader.fetch(k);
+#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
+#ifndef MSV_NAX_AHEAD
           loader.fetch(k);
+#endif
           loader.store(Ws);
+#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
+          if (k + 1 < K_it) loader.fetch(MSV_NAX_AHEAD == 2 ? k : k + 1);
+#endif
         } else {
           loader.zero(Ws);
         }
