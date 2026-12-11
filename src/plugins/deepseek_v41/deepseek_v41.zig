@@ -4941,9 +4941,15 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
 /// the queries' codes (`qc`, made here when null). The int8 scorer binds `after`, another launch's scores, without
 /// reading it: MLX then runs it after that launch, where two int8 launches side by side slow each other.
 pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWideAt(sc, m, q, keys, kc, qc, after, weights, wscale, p0, ratio, null);
+}
+
+/// `indexScoresWide` with `tiles` 32-key tiles a threadgroup in place of `idxNaxWideGeom`'s (benches only).
+pub fn indexScoresWideAt(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize, tiles: ?usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
-    const geom = idxNaxWideGeom(L, nb);
+    var geom = idxNaxWideGeom(L, nb);
+    if (tiles) |t| geom = .{ .it = t, .gx = (nb + t * 32 - 1) / (t * 32) * 256, .gy = geom.gy };
     const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio), @intCast(geom.it) }, &.{3});
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);

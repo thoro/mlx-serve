@@ -655,15 +655,28 @@ pub fn directParity() !void {
         const qc = try dz.queryCodes(&sc, m, in.q);
         try dz.evalAll(&.{ in.q, in.keys, in.w, kc.c, kc.e, qc.c, qc.e, qc.x });
         const p0 = 2 * nb;
-        var ms: [2][max_reps]f64 = undefined;
-        for (0..reps + 1) |rep| for ([_]?mlx.mlx_fast_metal_kernel{ null, direct }, 0..) |dk, i| {
+        // Arms: staged and direct at the geometry's 8 tiles a threadgroup, direct at 16 and 32.
+        const arm_k = [_]?mlx.mlx_fast_metal_kernel{ null, direct, direct, direct };
+        const arm_t = [_]?usize{ null, null, 16, 32 };
+        var ms: [arm_k.len][max_reps]f64 = undefined;
+        for (0..reps + 1) |rep| for (arm_k, arm_t, 0..) |dk, tl, i| {
             m.idx_direct_kernel = dk;
             var rsc = Scope.init(gpa, sc.s);
             defer rsc.deinit();
             const t0 = std.Io.Timestamp.now(io, .awake);
-            try dz.evalAll(&.{try dz.indexScoresWide(&rsc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2)});
+            try dz.evalAll(&.{try dz.indexScoresWideAt(&rsc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl)});
             if (rep > 0) ms[i][rep - 1] = pad_bench.msSince(io, t0);
         };
+        for (arm_t[2..], 2..) |tl, i| {
+            m.idx_direct_kernel = direct;
+            const wide = try dz.indexScoresWideAt(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2, tl);
+            m.idx_direct_kernel = null;
+            const base = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
+            const wd = try wordsDiffer(&sc, base, wide);
+            differ += wd;
+            const tm = pad_bench.median(ms[i][0..reps]);
+            std.debug.print("[direct-bench] keys={d} input={s} direct tiles_a_tg={d}: {d:.3} ms ({d:.2} ps a cell), words_differ={d}\n", .{ nb, @tagName(kind), tl.?, tm, tm * 1e9 / @as(f64, @floatFromInt(L * nb)), wd });
+        }
         m.idx_direct_kernel = null;
         const want = try dz.indexScoresWide(&sc, m, in.q, in.keys, kc, qc, null, in.w, ws, p0, 2);
         m.idx_direct_kernel = direct;
