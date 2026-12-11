@@ -67,6 +67,7 @@ const sx1 = @import("prompt/scratch_x1.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_tiles = @import("prompt/hc_tiles.zig");
 const hc_mix_g = @import("prompt/hc_mix_g.zig");
+const csplit = @import("prompt/comp_split.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
@@ -739,6 +740,12 @@ pub const Dsv41Model = struct {
     hc_mix_pad: bool = false,
     /// `DSV41_ROUTER_16`: a wide router's operands to the matrix unit in their stored 16-bit types (gate_gemm.zig).
     router16: bool = false,
+    /// `DSV41_ROPE_PAIRS`: a wide layer's query tails roped by pair (q_tail.zig `rope_tail_pairs_source`).
+    rope_pairs: bool = false,
+    /// `DSV41_COMP_MEM16`: a split layer's ratio-2 compressor projections of this rank's spans in one launch (comp_split.zig);
+    /// `comp_ultra`: MLX's split partitions for a GPU whose architecture ends in `d`.
+    comp_mem16: bool = false,
+    comp_ultra: bool = false,
     /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
     /// `gapStop`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
@@ -2853,6 +2860,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.router16 = opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable() and env.on(.DSV41_ROUTER_16);
     if (m.router16) log.info("[dsv41] wide routers take bf16 rows and f16 weights on the matrix unit (dsv41-router-16)\n", .{});
+    m.rope_pairs = opts.pair_line and mlx.streamIsGpu(s) and env.on(.DSV41_ROPE_PAIRS);
+    if (m.rope_pairs) log.info("[dsv41] wide query tails roped by pair, one angle a row and pair (dsv41-rope-pairs)\n", .{});
+    // MLX takes the f32 projections to the matrix unit only with TF32 on; its other split is not this one.
+    m.comp_mem16 = opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable() and device.tf32Matmul() and env.on(.DSV41_COMP_MEM16);
+    m.comp_ultra = gpuUltra();
+    if (m.comp_mem16) log.info("[dsv41] split layers' compressor spans in one launch on bf16 operands (dsv41-comp-mem16)\n", .{});
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
@@ -3726,6 +3739,39 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
+var rope_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// `ropeTailOnly`'s output by rope pair (kernels/rope_tail_pairs.metal): the same words, an angle a row and pair.
+pub fn ropeTailPairs(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A) !A {
+    const L = dim(x, 0);
+    const H = dim(x, 1);
+    const rd: usize = @intCast(m.cfg.dsv4_rope_head_dim);
+    if (rope_pairs_kernel == null) rope_pairs_kernel = try buildKernel("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "");
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{1.0}, &[_]c_int{1}, 1, .float32));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const dt = mlx.mlx_array_dtype(x);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), ci(rd) }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(rd / 2), ci(L), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(rd / 2), 8, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", ci(rd)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HH", ci(H)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", dt));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, periods, offset, scal }, 4);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, rope_pairs_kernel.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// A wide layer's query tails (q_tail.zig): by pair with `Dsv41Model.rope_pairs`, else `ropeTailOnly`.
+fn ropeQTail(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A) !A {
+    return if (m.rope_pairs and dim(x, 0) >= 256) ropeTailPairs(sc, m, x, periods, offset) else ropeTailOnly(sc, m, x, periods, offset);
+}
+
 pub fn ropeFor(m: *const Dsv41Model, li: usize) *const Rope {
     return if (m.ratio(li) > 0) &m.rope_yarn else &m.rope_plain;
 }
@@ -3842,13 +3888,13 @@ fn hcMixWideGeo(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, t
 
 /// hc_mix_g.zig: `hcMixWide`'s mixes by the stock launch's simdgroups, two launches (the sums by g, then over g).
 fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool) !A {
-    return (try hcMixGWith(sc, m, x, hc, eps, geo, plant, null)).z;
+    return (try hcMixGWith(sc, m, x, hc, eps, geo, plant, null, false)).z;
 }
 
 /// The attention side's norm `hcMixGWith` runs beside the mixes: `hcMixNormFused`'s collapse with `cpre` normed by `w`
 /// (and `w2`).
 pub const HcGNorm = struct { cpre: A, w: A, w2: ?A };
-const HcGOut = struct { z: A, h: A = none, h2: A = none };
+const HcGOut = struct { z: A, h: A = none, h2: A = none, sp: ?Split = null };
 
 /// `hcMixGWith`'s first launch: the simdgroup sums `part` [L, mix, TG / 32] and square sums `pss` [L, TG / 32] (and with
 /// `norm` the normed rows `h`, `h2`), in `.z` / `.h` order: part, pss, h, h2.
@@ -3906,11 +3952,13 @@ pub fn hcMixGParts(sc: *Scope, m: *const Dsv41Model, x: A, fn_w: A, eps: A, geo:
     return outs;
 }
 
-/// `hcMixGWith`'s second launch: the mixes `[L, mix]` from the simdgroup sums (`plant`: a test's control).
-pub fn hcMixGSum(sc: *Scope, m: *const Dsv41Model, part: A, pss: A, hc: *const Hc, eps: A, plant: bool) !A {
+/// `hcMixGWith`'s second launch: the mixes `[L, mix]` from the simdgroup sums (`plant`: a test's control); with `split`
+/// also hc_split's pre, post and comb of them (`hcSplitWide`'s words), else `.sp` unset.
+pub fn hcMixGSum(sc: *Scope, m: *const Dsv41Model, part: A, pss: A, hc: *const Hc, eps: A, plant: bool, split: bool) !struct { z: A, sp: ?Split } {
     const L = dim(part, 0);
     const mix = dim(part, 1);
     const n = dim(hc.fn_w, 1);
+    const nh = m.cfg.dsv4_hc_mult;
     const tg = m.hc_tg;
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);
@@ -3918,22 +3966,47 @@ pub fn hcMixGSum(sc: *Scope, m: *const Dsv41Model, part: A, pss: A, hc: *const H
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+        if (split) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh) }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh) }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh), ci(nh) }, 3, .float32));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, ci(L), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
+        if (split) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(nh)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", @intCast(m.cfg.dsv4_hc_sinkhorn_iters)));
+        }
         const iv = mlx.mlx_vector_array_new_data(&[_]A{ part, pss, hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, try hc_mix_g.sumKernel(plant), iv, cfg, sc.s));
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, try hc_mix_g.sumKernel(plant, split), iv, cfg, sc.s));
     }
-    var z = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
+    var outs: [4]A = .{ none, none, none, none };
+    for (outs[0..if (split) 4 else 1], 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(o, zv, i));
+        _ = try sc.keep(o.*);
+    }
+    return .{ .z = outs[0], .sp = if (split) .{ .pre = outs[1], .post = outs[2], .comb = outs[3] } else null };
 }
 
-fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool, norm: ?HcGNorm) !HcGOut {
+/// `split`: the sums' launch also makes hc_split's outputs (`.sp`).
+fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, geo: hc_mix_g.Geo, plant: bool, norm: ?HcGNorm, split: bool) !HcGOut {
     const outs = try hcMixGParts(sc, m, x, hc.fn_w, eps, geo, norm);
-    const z = try hcMixGSum(sc, m, outs[0], outs[1], hc, eps, plant);
-    return .{ .z = z, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none };
+    const r = try hcMixGSum(sc, m, outs[0], outs[1], hc, eps, plant, split);
+    return .{ .z = r.z, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none, .sp = r.sp };
+}
+
+/// The split of a wide layer's mixes: made in the simdgroup sums' launch where the plan is `.g`, else `hcMixWide`
+/// then `hcSplitWide`.
+fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
+    if (hcMixPlan(m, x, dim(x, 0), dim(hc.fn_w, 0)) == .g) {
+        hc_tiles.note(.g, false);
+        return (try hcMixGWith(sc, m, x, hc, eps, .{}, false, null, true)).sp.?;
+    }
+    return hcSplitWide(sc, m, try hcMixWide(sc, m, x, hc, eps), eps);
 }
 
 /// Metal caps a register-heavy kernel's threadgroup below 1024 on some GPUs (M1/M2): launches every hc kernel once at
@@ -4239,8 +4312,8 @@ pub fn hcMixNormFused(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *cons
     const tile = hcMixPlan(m, x, L, mix);
     if (tile == .g) {
         hc_tiles.note(tile, true);
-        const r = try hcMixGWith(sc, m, x, hc, eps, .{}, false, .{ .cpre = cpre, .w = norm_w, .w2 = w2 });
-        return .{ .n = .{ .sp = try hcSplitWide(sc, m, r.z, eps), .h = r.h }, .h2 = r.h2, .z = r.z };
+        const r = try hcMixGWith(sc, m, x, hc, eps, .{}, false, .{ .cpre = cpre, .w = norm_w, .w2 = w2 }, true);
+        return .{ .n = .{ .sp = r.sp.?, .h = r.h }, .h2 = r.h2, .z = r.z };
     }
     const rows = tile.rows();
     const threads = tile.threads(tg);
@@ -4333,8 +4406,7 @@ pub fn hcExpandNormFused(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *cons
         try sx1.ps().x1.wrote(f.carrier);
         break :blk try sc.keep(try sx1.ps().x1.publish(sc.s));
     } else f.x1;
-    const z = try hcMixWide(sc, m, x1, hc, eps);
-    return .{ .x1 = x1, .sp = try hcSplitWide(sc, m, z, eps), .h = f.h, .in_region = region != null };
+    return .{ .x1 = x1, .sp = try hcMixSplitWide(sc, m, x1, hc, eps), .h = f.h, .in_region = region != null };
 }
 
 /// Collapse the hc copies `[L, hc, D]` with `pre` `[L, hc]`, in f32.
@@ -5314,7 +5386,7 @@ pub fn qkvProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: A, p
 pub fn qkvProjWith(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: A, pos: A, tail: bool) !Proj {
     const rows = try qkvRows(sc, m, ly, x);
     if (tail) {
-        const qt = try ropeTailOnly(sc, m, rows.q, periods, pos);
+        const qt = try ropeQTail(sc, m, rows.q, periods, pos);
         const row = try kvRow(sc, m, ly, periods, rows.kv, pos);
         return .{ .q = rows.q, .kv = row, .qr = rows.qr, .qt = qt };
     }
@@ -5377,7 +5449,7 @@ fn seqHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, qr: A, kv:
     const heads = try queryHeads(sc, m, ly, qr);
     const pos = try sc.i(ci(p0));
     return if (tail)
-        .{ .q = heads, .qt = try ropeTailOnly(sc, m, heads, periods, pos), .kv = kv, .qr = qr }
+        .{ .q = heads, .qt = try ropeQTail(sc, m, heads, periods, pos), .kv = kv, .qr = qr }
     else
         .{ .q = try ropeTail(sc, m, heads, periods, pos, 1.0), .kv = kv, .qr = qr };
 }
@@ -5631,6 +5703,33 @@ fn compressFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A, p0:
     if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, sc.s);
     if (p.comp.ctx != null) try ls.comp.?.append(p.comp, sc.s);
     return true;
+}
+
+/// The partition MLX's split takes for every span of `x` (`lens`: each span's rows, in order) through layer `li`'s
+/// ratio-2 compressor, whose kv and gate rows the loader joined in `wkv` (`poolLin`, plain bf16); null: the chain. A
+/// span of `region_rows` or fewer takes `denseF32x`'s own kernel.
+fn compPart(m: *const Dsv41Model, li: usize, x: A, lens: []const usize) ?u32 {
+    const ly = &m.layers[li];
+    if (ly.ratio <= 1 or ly.comp == null) return null;
+    const cw = &ly.comp.?;
+    if (cw.wgate != null or cw.wkv.s.ctx != null or cw.wkv.ext != null or !csplit.shapeServes(x, cw.wkv.w)) return null;
+    const n: u32 = @intCast(dim(cw.wkv.w, 0));
+    const k: u32 = @intCast(dim(x, 1));
+    var part: ?u32 = null;
+    for (lens) |rows| {
+        if (rows <= region_rows) return null;
+        const p = csplit.partSize(m.comp_ultra, @intCast(rows), n, k) orelse return null;
+        if (part != null and part.? != p) return null;
+        part = p;
+    }
+    return part;
+}
+
+/// A GPU whose architecture ends in `d` (MLX's own test: `get_architecture().back()`).
+pub fn gpuUltra() bool {
+    var buf: [64]u8 = undefined;
+    const arch = device.gpuArchitecture(&buf) orelse return false;
+    return arch[arch.len - 1] == 'd';
 }
 
 /// Pooling pairs fixes the f32 addition order. Keep the span call for an open group or a short tail.
@@ -10517,6 +10616,18 @@ fn seqSpanProjection(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r:
 fn seqSpanLocal(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r: seq_split.Rows, h: A, which: SeqSpanProjection) !A {
     const first = r.start / sp.span;
     const end = (r.end + sp.span - 1) / sp.span;
+    if (which == .compress and m.comp_mem16) {
+        const lens = try sc.a.alloc(usize, end - first);
+        defer sc.a.free(lens);
+        for (lens, first..) |*n, k| {
+            const s_lo, const s_hi = sp.bounds(k);
+            n.* = s_hi - s_lo;
+        }
+        const run_lo, _ = sp.bounds(first);
+        _, const run_hi = sp.bounds(end - 1);
+        const x = try sc.slice(h, 0, run_lo - r.start, run_hi - r.start);
+        if (compPart(m, li, x, lens)) |part| return try sc.keep(try csplit.launch(sc.s, x, m.layers[li].comp.?.wkv.w, .mem16, part));
+    }
     const parts = try sc.a.alloc(A, end - first);
     defer sc.a.free(parts);
     const ly = &m.layers[li];
@@ -18254,6 +18365,113 @@ test "dsv41 router twin: every row keeps the stock f32 words at verify widths" {
     }
 }
 
+test "dsv41 rope pairs: a query tail roped by pair is rope_tail_only's, word for word, at 8192, 300 and 256 rows; another offset moves it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
+    // Periods as a yarn table spans them: 1 to ~1e5.
+    var pv: [32]f32 = undefined;
+    for (&pv, 0..) |*v, i| v.* = std.math.pow(f32, 160000.0, @as(f32, @floatFromInt(i)) / 32.0);
+    const periods = try sc.keep(mlx.mlx_array_new_data(&pv, &[_]c_int{32}, 1, .float32));
+    for ([_]c_int{ 8192, 300, 256 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 90 + k, &.{ rows, 32, 512 }, 0, 1);
+        const pos = try sc.i(ci(950272 + 7 * k));
+        const want = try ropeTailOnly(&sc, &m, x, periods, pos);
+        try @import("../../mlx/ops.zig").expectBitEqual(try ropeTailPairs(&sc, &m, x, periods, pos), want);
+        try testing.expect(!try @import("../../sdk/testing/parity.zig").bf16BitEqual(try ropeTailPairs(&sc, &m, x, periods, try sc.i(ci(950273 + 7 * k))), want, s));
+    }
+    if (!dkern.ubenchOn()) return;
+    const x = try bfRandom(&sc, 99, &.{ 16384, 32, 512 }, 0, 1);
+    const pos = try sc.i(ci(950272));
+    for ([_]bool{ false, true, false, true }) |pairs| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [8]A = undefined;
+            for (&outs) |*o| o.* = if (pairs) try ropeTailPairs(&bsc, &m, x, periods, pos) else try ropeTailOnly(&bsc, &m, x, periods, pos);
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 8;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        std.debug.print("[rope-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at 16384 rows x 32 heads\n", .{ if (pairs) "pairs" else "rope_tail_only", ms[2], ms[0], ms[4] });
+    }
+}
+
+test "dsv41 comp mem16: a ratio-2 compressor's spans in one launch are the per-span f32 chain's words; another partition moves them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    var ly: Layer = undefined;
+    ly.ratio = 2;
+    // The loader's layout: kv and gate rows joined in `wkv` (`poolLin`).
+    ly.comp = .{ .wkv = .{ .w = try bfRandom(&sc, 81, &.{ 1024, 5120 }, 0, 0.02) }, .norm = none };
+    var m: Dsv41Model = undefined;
+    m.layers = (&ly)[0..1];
+    m.comp_ultra = gpuUltra();
+    const cw = &ly.comp.?;
+    // Whole 256-row spans, then a short last one.
+    for ([_]usize{ 2048, 1000 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 83 + k, &.{ ci(rows), 5120 }, 0, 1);
+        const n = (rows + 255) / 256;
+        var lens: [8]usize = undefined;
+        var parts: [8]A = undefined;
+        for (0..n) |i| {
+            const lo = i * 256;
+            const hi = @min(rows, lo + 256);
+            lens[i] = hi - lo;
+            parts[i] = try compressorProjection(&sc, &m, 0, cw, try sc.slice(x, 0, lo, hi));
+        }
+        const want = try sc.concat(parts[0..n], 0);
+        const part = compPart(&m, 0, x, lens[0..n]).?;
+        inline for (.{ csplit.Kind.f32, csplit.Kind.mem16 }) |kind| {
+            try @import("../../mlx/ops.zig").expectBitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, kind, part)), want);
+        }
+        const other: u32 = if (part == 2048) 4096 else 2048;
+        try testing.expect(!try f32BitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, .mem16, other)), want, s));
+    }
+    if (!dkern.ubenchOn()) return;
+    // A rank's 16384 rows of a split layer: 64 spans.
+    const x = try bfRandom(&sc, 89, &.{ 16384, 5120 }, 0, 1);
+    var lens: [64]usize = @splat(256);
+    const part = compPart(&m, 0, x, &lens).?;
+    for (0..3) |arm| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [2]A = undefined;
+            for (&outs) |*o| o.* = if (arm == 0) blk: {
+                var parts: [64]A = undefined;
+                for (&parts, 0..) |*p, i| p.* = try compressorProjection(&bsc, &m, 0, cw, try bsc.slice(x, 0, i * 256, i * 256 + 256));
+                break :blk try bsc.concat(&parts, 0);
+            } else try bsc.keep(try csplit.launch(s, x, cw.wkv.w, if (arm == 1) .f32 else .mem16, part));
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 2;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        const name = [_][]const u8{ "chain (64 spans)", "one launch f32", "one launch mem16" };
+        std.debug.print("\n[comp-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a layer's 16384 rows, partitions of {d}\n", .{ name[arm], ms[2], ms[0], ms[4], part });
+    }
+}
+
 test "dsv41 router mem16: bf16 rows by f16 weights straight into the unit give the f32 launch's words; swapped halves move them" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     mlx.installErrorHandler();
@@ -18496,18 +18714,32 @@ test "dsv41 hc mix g: the mixes by stock simdgroup are the stock words at 8192, 
             try @import("../../mlx/ops.zig").expectBitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = rs }, false), want);
         };
         try testing.expect(!try f32BitEqual(try hcMixG(&sc, &m, in.x, &in.hc, in.eps, .{}, true), want, sc.s));
+        // The split in the sums' launch: `hcSplitWide`'s words of the stock mixes; of the planted sums, others.
+        const sp = try hcSplitWide(&sc, &m, want, in.eps);
+        const gs = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{}, false, null, true);
+        try @import("../../mlx/ops.zig").expectBitEqual(gs.z, want);
+        try expectSplitBitEqual(gs.sp.?, sp);
+        try testing.expect(!try f32BitEqual((try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{}, true, null, true)).sp.?.comb, sp.comb, sc.s));
         // The attention side: the mixes with the collapse normed by `w` (and `w2`), against the fused stock launch.
         const stock = try hcMixNormFused(&sc, &m, in.x, in.sp.pre, &in.hc, in.w, in.y_w, in.eps);
+        const stock_sp = try hcSplitWide(&sc, &m, stock.z, in.eps);
         for ([_]usize{ 3, 4, 6 }) |ms| for ([_]usize{ 32, 64 }) |rt| {
-            const got = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = ms == 4 }, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = in.y_w });
+            const got = try hcMixGWith(&sc, &m, in.x, &in.hc, in.eps, .{ .ms = ms, .rt = rt, .rs = ms == 4 }, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = in.y_w }, ms == 4);
             try @import("../../mlx/ops.zig").expectBitEqual(got.z, stock.z);
             try @import("../../mlx/ops.zig").expectBitEqual(got.h, stock.n.h);
             try @import("../../mlx/ops.zig").expectBitEqual(got.h2, stock.h2);
+            if (got.sp) |g| try expectSplitBitEqual(g, stock_sp);
         };
     }
 }
 
-const HcArm = union(enum) { stock, tiled: HcMixGeo, g: hc_mix_g.Geo, g_norm: hc_mix_g.Geo, mix_norm, expand_norm, split, expand };
+fn expectSplitBitEqual(got: Split, want: Split) !void {
+    try @import("../../mlx/ops.zig").expectBitEqual(got.pre, want.pre);
+    try @import("../../mlx/ops.zig").expectBitEqual(got.post, want.post);
+    try @import("../../mlx/ops.zig").expectBitEqual(got.comb, want.comb);
+}
+
+const HcArm = union(enum) { stock, tiled: HcMixGeo, g: hc_mix_g.Geo, g_split: hc_mix_g.Geo, g_norm: hc_mix_g.Geo, mix_norm, expand_norm, split, expand };
 
 /// One launch of `arm` over `in` (its outputs, `none` past them).
 fn hcArmRun(sc: *Scope, m: *const Dsv41Model, arm: HcArm, in: *const HcWideIn, z: A) ![2]A {
@@ -18515,8 +18747,12 @@ fn hcArmRun(sc: *Scope, m: *const Dsv41Model, arm: HcArm, in: *const HcWideIn, z
         .stock => .{ try hcMixWideGeo(sc, m, in.x, &in.hc, in.eps, .off, null), none },
         .tiled => |geo| .{ try hcMixWideGeo(sc, m, in.x, &in.hc, in.eps, .r8, if (geo.rows == 8 and geo.cols == 6) null else geo), none },
         .g => |geo| .{ try hcMixG(sc, m, in.x, &in.hc, in.eps, geo, false), none },
+        .g_split => |geo| blk: {
+            const r = try hcMixGWith(sc, m, in.x, &in.hc, in.eps, geo, false, null, true);
+            break :blk .{ r.z, r.sp.?.comb };
+        },
         .g_norm => |geo| blk: {
-            const r = try hcMixGWith(sc, m, in.x, &in.hc, in.eps, geo, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = null });
+            const r = try hcMixGWith(sc, m, in.x, &in.hc, in.eps, geo, false, .{ .cpre = in.sp.pre, .w = in.w, .w2 = null }, false);
             break :blk .{ r.z, r.h };
         },
         .mix_norm => blk: {
@@ -18557,7 +18793,7 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         .{ .tiled = .{ .rows = 4, .cols = 12 } }, .{ .tiled = .{ .rows = 16, .cols = 6 } },
         .{ .tiled = .{ .rows = 16, .cols = 4 } }, .{ .tiled = .{ .rows = 12, .cols = 6 } },
         .{ .g = .{ .ms = 3, .rt = 64, .rs = false } }, .{ .g = .{ .ms = 4, .rt = 64, .rs = false } },
-        .{ .g = .{} }, .{ .g = .{ .rt = 32 } }, .{ .g = .{ .rt = 128 } },
+        .{ .g = .{} }, .{ .g = .{ .rt = 32 } }, .{ .g = .{ .rt = 128 } }, .{ .g_split = .{} },
         .mix_norm, .{ .g_norm = .{} }, .{ .g_norm = .{ .rt = 32 } }, .{ .g_norm = .{ .ms = 6, .rs = false } }, .{ .g_norm = .{ .ms = 3, .rs = false } },
         .expand_norm, .split, .expand,
     };
@@ -18572,7 +18808,7 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         // A bit check of each mix shape against the served one, then 1 + 5 timed batches of k launches.
         var ok = true;
         switch (arm) {
-            .stock, .tiled, .g, .g_norm => {
+            .stock, .tiled, .g, .g_split, .g_norm => {
                 var csc = Scope.init(gpa, s);
                 defer csc.deinit();
                 const o = try hcArmRun(&csc, &m, arm, &in, want);
@@ -18600,6 +18836,7 @@ test "dsv41 hc prompt ubench: a rank's 8192 own rows of a half, each hc launch a
         const name = switch (arm) {
             .tiled => |g| try std.fmt.allocPrint(gpa, "mix tiled r{d} m{d}{s}", .{ g.rows, g.cols, @as([]const u8, if (g.rows == 8 and g.cols == 6) " (served)" else "") }),
             .g => |g| try std.fmt.allocPrint(gpa, "mix g ms{d} rt{d} rs{d}", .{ g.ms, g.rt, @intFromBool(g.rs) }),
+            .g_split => |g| try std.fmt.allocPrint(gpa, "mix+split g ms{d} rt{d} rs{d}", .{ g.ms, g.rt, @intFromBool(g.rs) }),
             .g_norm => |g| try std.fmt.allocPrint(gpa, "mix_norm g ms{d} rt{d} rs{d}", .{ g.ms, g.rt, @intFromBool(g.rs) }),
             else => try std.fmt.allocPrint(gpa, "{s}", .{@tagName(arm)}),
         };
