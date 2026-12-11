@@ -2528,10 +2528,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.gap_spin != null) log.info("deepseek_v41: dsv41-gap-spin: a lone round's host gaps keep one GPU thread spinning, {d} us at most a launch\n", .{gap_us});
     }
     if (m.solo_wo_b) log.info("deepseek_v41: dsv41-solo-wo-b: a lone decode call of {d} rows runs wo_b on the rows twin\n", .{solo_wo_b_from});
-    m.hc_h_first = env.on(.DSV41_HC_H_FIRST) and mlx.streamIsGpu(s);
-    if (m.hc_h_first) log.info("deepseek_v41: dsv41-hc-h-first: a verify's HC norm runs beside its mix, the split from the mixes after\n", .{});
     m.idx_short = env.on(.DSV41_IDX_SHORT) and mlx.streamIsGpu(s);
     if (m.idx_short) log.info("deepseek_v41: dsv41-idx-short: a decode call whose rows reach at most {d} index keys takes them all as its picks, unscored\n", .{cfg.dsv4_index_topk});
+    m.hc_h_first = env.on(.DSV41_HC_H_FIRST) and mlx.streamIsGpu(s);
+    if (m.hc_h_first) log.info("deepseek_v41: dsv41-hc-h-first: a verify's HC norm runs beside its mix, the split from the mixes after\n", .{});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
     if (m.verify_comp_batch) log.info("deepseek_v41: dsv41-verify-comp-batch: a batched round pools every state's groups at a ratio-2 KV source in one launch a step\n", .{});
     if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
@@ -7018,7 +7018,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
             pre.* = p[1];
             return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
         }
-        if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre, null, none);
+        if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre, null);
         return ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
@@ -7074,7 +7074,7 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try woBSmall(sc, m, ly, v) orelse try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
     try m.solo.commitEarly(li, .sum_rows, &ao);
-    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre, null, none);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre, null);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
 
@@ -7237,7 +7237,12 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 /// A tensor split's FFN over a stretch of rows (a decode batch, or a batched verify of up to `batch_rows`), from the
 /// summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
-fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A, tie: A) !A {
+fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
+    return tpFfnTied(sc, m, li, x, ao, sa, pre, ahead, none);
+}
+
+/// `tpFfn` whose MoE sum carries `tie` (`tpDecodeSumTied`).
+fn tpFfnTied(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A, tie: A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
@@ -12263,7 +12268,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         defer if (m.dprof) |*p| {
             p.in_ffn = false;
         };
-        o[0] = try tpFfn(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead, try engramWirePiece(&sc, m, gpa, sp, li));
+        o[0] = try tpFfnTied(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead, try engramWirePiece(&sc, m, gpa, sp, li));
         try dlap(m, .hc_expand, &o);
     } else {
         o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
@@ -12497,7 +12502,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         p.in_ffn = false;
     };
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, s, &w.sa, &pre, null, none);
+    const y = try tpFfn(sc, m, li, x, s, &w.sa, &pre, null);
     try dlap(m, .hc_expand, &.{ y, pre });
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
