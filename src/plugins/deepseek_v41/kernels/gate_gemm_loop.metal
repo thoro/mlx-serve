@@ -105,10 +105,12 @@ auto f3_gemm_loop(
       }
 #endif
 #ifdef DSV41_ROUTER_MEM16
-      // The router: bf16 rows by f16 weights straight into the unit, at the 16-bit operands' rate. Both are whole
-      // floats of the f32 calls' operands, so each product is exact either way and the unit adds them in its order.
+      // The router (bf16 rows by f16 weights) and the compressor (bf16 by bf16) straight into the unit, at the 16-bit
+      // operands' rate. Both are whole floats of the f32 calls' operands, so each product is exact either way and the
+      // unit adds them in its order.
       if constexpr (kAlignedM && kAlignedN && !transpose_a && transpose_b && SK == 32 && TN % 2 == 0 &&
-                    f3_same<T, float>::value && f3_same<TA, bfloat16_t>::value && f3_same<TB, half>::value) {
+                    f3_same<T, float>::value && f3_same<TA, bfloat16_t>::value &&
+                    (f3_same<TB, half>::value || f3_same<TB, bfloat16_t>::value)) {
         STEEL_PRAGMA_UNROLL
         for (short m = 0; m < TM; m++) {
           STEEL_PRAGMA_UNROLL

@@ -72,6 +72,8 @@ pub const Opts = struct {
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
+    /// A split layer's compressor spans in one launch (`Dsv41Model.comp_mem16`), where MLX's TF32 matmul runs on NAX.
+    comp_mem16: bool = false,
 };
 
 /// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
@@ -81,6 +83,7 @@ fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
     m.moe_csort = opts.moe_csort;
     m.hc_t = opts.hc_t;
     m.dense_t = opts.dense_t;
+    m.comp_mem16 = opts.comp_mem16 and device.naxAvailable() and device.tf32Matmul();
     if (opts.split_runs) |on| {
         m.compress_run = on and m.seq_split;
         m.engram_run = on and m.engram_run;
@@ -2566,6 +2569,36 @@ test "dsv41 dense tiles keep both ranks' prompt stream, mix and caches word for 
         try std.testing.expect(try sameStream(gpa, label, want, got));
         try expectSameF32s(reference, caches);
     }
+}
+
+test "dsv41 comp mem16 keeps both ranks' prompt stream and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    const csplit = @import("../prompt/comp_split.zig");
+    const gpa = std.testing.allocator;
+    // Layer 2 pools pairs through its compressor; rank 1's last span is short.
+    const rows = 4091;
+    const opts: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2 };
+    const in = blk: {
+        const f = try Fixture.init(gpa, opts);
+        defer f.deinit();
+        break :blk try Input.of(f, rows);
+    };
+    defer in.deinit();
+    const scatters = splitScatters(opts, rows);
+    var reference: [][]f32 = undefined;
+    const want = try tpChunked(gpa, opts, in, &.{rows}, scatters, &reference);
+    defer _ = mlx.mlx_array_free(want);
+    defer freeF32s(gpa, reference);
+    csplit.engaged = false;
+    var o = opts;
+    o.comp_mem16 = true;
+    var caches: [][]f32 = undefined;
+    const got = try tpChunked(gpa, o, in, &.{rows}, scatters, &caches);
+    defer _ = mlx.mlx_array_free(got);
+    defer freeF32s(gpa, caches);
+    try std.testing.expect(csplit.engaged);
+    try std.testing.expect(try sameStream(gpa, "comp mem16", want, got));
+    try expectSameF32s(reference, caches);
 }
 
 test "dsv41 MoE counting sort keeps one and two ranks' prompt stream, mix and caches word for word" {

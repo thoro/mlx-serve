@@ -21,6 +21,7 @@ const qtwin = @import("decode/qmv_twin.zig");
 const rtwin = @import("decode/rows_twin.zig");
 const mfp4 = @import("decode/moe_fp4.zig");
 const ggemm = @import("prompt/gate_gemm.zig");
+const csplit = @import("prompt/comp_split.zig");
 const wpiece = @import("prompt/woa_piece.zig");
 const markov = @import("spec/markov.zig");
 const mplan = @import("spec/markov_plan.zig");
@@ -2385,6 +2386,99 @@ const GateGemm = struct {
         const dt: mlx.mlx_dtype = if (k.p.bf16) act else .float32;
         const w = try sc.astype(k.args[1], dt);
         return k.rig.bytesOf(&.{try sc.matmul(try sc.astype(k.args[0], dt), try sc.transpose(w, &.{ 1, 0 }))});
+    }
+};
+
+// ── prompt/comp_split.zig: a ratio-2 compressor's kv and gate projections of every 256-row span in one launch ──
+
+/// x [rows, k] by wkv and wgate [n, k] (bf16) into [rows, 2n] f32, K in MLX's split partitions for a span (`ultra`:
+/// the partitions of a GPU whose architecture ends in `d`), summed in its order; `mem16`: the operands straight into
+/// the unit.
+const CompSplit = struct {
+    pub const Params = struct { mem16: bool = false, ultra: bool = false };
+
+    /// The partition every span's chain takes (the whole spans' and the short last one's alike); null otherwise.
+    fn partOf(p: Params, s: Shape) ?u32 {
+        if (s.rows == 0 or s.n == 0 or s.n % ggemm.tile.bn != 0 or s.k == 0) return null;
+        const first = csplit.partSize(p.ultra, @intCast(@min(s.rows, 256)), @intCast(s.n), @intCast(s.k)) orelse return null;
+        const tail = s.rows % 256;
+        if (tail != 0 and (csplit.partSize(p.ultra, @intCast(tail), @intCast(s.n), @intCast(s.k)) orelse return null) != first) return null;
+        return first;
+    }
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const part = partOf(p, s) orelse return null;
+        const t = ggemm.tile;
+        const swz: usize = @as(usize, 1) << @intCast(t.swz);
+        const tiles_m = (s.rows + t.bm - 1) / t.bm;
+        const tiles_n = (2 * s.n + t.bn - 1) / t.bn;
+        var g = metal.Geometry{ .grid = .{ ci(tiles_n * swz * 32), ci((tiles_m + swz - 1) / swz * t.wn), ci(t.wm) }, .tg = .{ 32, ci(t.wn), ci(t.wm) } };
+        g.out(&.{ ci(s.rows), ci(2 * s.n) }, .float32);
+        g.dtype("T", .float32);
+        g.dtype("TA", act);
+        g.dtype("TB", act);
+        g.int("BM", t.bm);
+        g.int("BN", t.bn);
+        g.int("BK", t.bk);
+        g.int("WM", t.wm);
+        g.int("WN", t.wn);
+        g.int("SWZ", t.swz);
+        g.int("AM", @intFromBool(s.rows % t.bm == 0));
+        g.int("PART", part);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const M = k.shape.rows;
+        const K = k.shape.k;
+        const x = try k.add(act, &.{ M, K });
+        const wkv = try k.add(act, &.{ k.shape.n, K });
+        const wgate = try k.add(act, &.{ k.shape.n, K });
+        kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, wkv, -2, 2);
+        kit.uniform(rng, wgate, -2, 2);
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, M, K),
+            .stress => {
+                try stressDot(rng, x[0..K], wkv, k.shape.n, K, 64, 7, k.scratch());
+                @memcpy(wgate, wkv);
+                for (1..M) |r| @memcpy(x[r * K ..][0..K], x[0..K]);
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * 2 * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const K = k.shape.k;
+        const N = k.shape.n;
+        const t = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(t);
+        for (0..k.shape.rows) |l| for (0..2 * N) |j| {
+            const w = if (j < N) k.in(1)[j * K ..][0..K] else k.in(2)[(j - N) * K ..][0..K];
+            for (t, w, 0..) |*v, wv, i| v.* = k.in(0)[l * K + i] * wv;
+            out[l * 2 * N + j] = sum.of(t);
+            for (t) |v| mag[l * 2 * N + j] += @abs(v);
+        };
+    }
+
+    /// `compressorProjection`'s chain a 256-row span at a time: the span widened to f32, MLX's matmul by each bf16
+    /// weight, kv then gate; the spans joined.
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        const L = k.shape.rows;
+        var parts: std.ArrayList(A) = .empty;
+        defer parts.deinit(k.scratch());
+        var lo: usize = 0;
+        while (lo < L) : (lo += 256) {
+            const xf = try sc.astype(try sc.slice(k.args[0], 0, lo, @min(L, lo + 256)), .float32);
+            try parts.append(k.scratch(), try sc.concat(&.{ try sc.matmul(xf, try sc.t2(k.args[1])), try sc.matmul(xf, try sc.t2(k.args[2])) }, -1));
+        }
+        return k.rig.bytesOf(&.{try sc.concat(parts.items, 0)});
     }
 };
 
@@ -5295,6 +5389,8 @@ const dense_gemm_l = metal.Launch{ .name = "dsv41_dense_gemm", .inputs = &.{ "a"
 const combine_epi_l = metal.Launch{ .name = "dsv41_combine_epi_gemm", .inputs = &.{ "a", "b", "dn", "inv" }, .outputs = &.{"y"}, .source = ggemm.combine_body, .header = ggemm.dense_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const woa_piece_l = metal.Launch{ .name = "dsv41_woa_piece", .inputs = &wpiece.inputs, .outputs = &.{"y"}, .source = wpiece.body, .header = wpiece.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const comp_split_l = metal.Launch{ .name = "dsv41_comp_split", .inputs = &.{ "a", "b", "c" }, .outputs = &.{"y"}, .source = csplit.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const comp16_split_l = metal.Launch{ .name = "dsv41_comp16_split", .inputs = &.{ "a", "b", "c" }, .outputs = &.{"y"}, .source = csplit.body, .header = ggemm.gate16_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gate16_gemm_l = metal.Launch{ .name = "dsv41_gate16_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.gate16_header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
@@ -6080,6 +6176,16 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
         .served = gemm_shapes,
     });
+    const comp_shapes: []const Shape = &.{ .{ .rows = 64, .n = 128, .k = 1024 }, .{ .rows = 300, .n = 128, .k = 1536 } };
+    inline for (.{ false, true }) |mem16| try kit.add(set, CompSplit, if (mem16) &comp16_split_l else &comp_split_l, .{ .mem16 = mem16, .ultra = v41.gpuUltra() }, .{
+        .name = if (mem16) "dsv41 comp16_split (a compressor's spans in one launch on bf16 operands, dsv41-comp-mem16)" else "dsv41 comp_split (a compressor's spans in one launch, operands widened as they load)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .nax = true,
+        .replaces = "astype f32 and MLX's matmul by each weight a 256-row span (its large-K NAX split), joined",
+        .served = comp_shapes,
+    });
     try kit.add(set, GateGemm, &gate16_gemm_l, .{}, .{
         .name = "dsv41 gate16_gemm (the router's bf16 x and f16 gate_w straight into the unit, dsv41-router-16)",
         .accum = .f32,
@@ -6439,6 +6545,12 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (@import("../../mlx/device.zig").naxAvailable()) {
         const r = try ours(GateGemm, a, &gate_gemm_l, .{}, .{ .rows = 100, .n = 384, .k = 768 });
         const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], true)).?;
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
+    }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        const r = try ours(CompSplit, a, &comp16_split_l, .{ .mem16 = true, .ultra = v41.gpuUltra() }, .{ .rows = 300, .n = 128, .k = 1536 });
+        const y = try csplit.launch(m.s, r.c.args[0], r.c.args[1], r.c.args[2], .mem16, 1024);
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
     }

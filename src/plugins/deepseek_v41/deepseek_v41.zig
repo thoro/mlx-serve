@@ -67,6 +67,7 @@ const sx1 = @import("prompt/scratch_x1.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_tiles = @import("prompt/hc_tiles.zig");
 const hc_mix_g = @import("prompt/hc_mix_g.zig");
+const csplit = @import("prompt/comp_split.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
@@ -738,6 +739,10 @@ pub const Dsv41Model = struct {
     router16: bool = false,
     /// `DSV41_ROPE_PAIRS`: a wide layer's query tails roped by pair (q_tail.zig `rope_tail_pairs_source`).
     rope_pairs: bool = false,
+    /// `DSV41_COMP_MEM16`: a split layer's ratio-2 compressor projections of this rank's spans in one launch (comp_split.zig);
+    /// `comp_ultra`: MLX's split partitions for a GPU whose architecture ends in `d`.
+    comp_mem16: bool = false,
+    comp_ultra: bool = false,
     /// `dsv41-gap-spin`: a lone DSpark round's host gaps keep one GPU thread spinning on a second stream (`gapStart`,
     /// `gapStop`). Each rank reads its own.
     gap_spin: ?gspin.Spin = null,
@@ -2692,6 +2697,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.router16) log.info("[dsv41] wide routers take bf16 rows and f16 weights on the matrix unit (dsv41-router-16)\n", .{});
     m.rope_pairs = opts.pair_line and mlx.streamIsGpu(s) and env.on(.DSV41_ROPE_PAIRS);
     if (m.rope_pairs) log.info("[dsv41] wide query tails roped by pair, one angle a row and pair (dsv41-rope-pairs)\n", .{});
+    // MLX takes the f32 projections to the matrix unit only with TF32 on; its other split is not this one.
+    m.comp_mem16 = opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable() and device.tf32Matmul() and env.on(.DSV41_COMP_MEM16);
+    m.comp_ultra = gpuUltra();
+    if (m.comp_mem16) log.info("[dsv41] split layers' compressor spans in one launch on bf16 operands (dsv41-comp-mem16)\n", .{});
     m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
@@ -5507,6 +5516,33 @@ fn compressFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A, p0:
     if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, sc.s);
     if (p.comp.ctx != null) try ls.comp.?.append(p.comp, sc.s);
     return true;
+}
+
+/// The partition MLX's split takes for every span of `x` (`lens`: each span's rows, in order) through layer `li`'s
+/// ratio-2 compressor, where its weights are plain bf16 and comp_split.zig's launch takes them; null: the chain.
+fn compPart(m: *const Dsv41Model, li: usize, x: A, lens: []const usize) ?u32 {
+    const ly = &m.layers[li];
+    if (ly.comp == null) return null;
+    const cw = &ly.comp.?;
+    const g = cw.wgate orelse return null;
+    if (ly.ratio == 1 or cw.wkv.s.ctx != null or g.s.ctx != null or cw.wkv.ext != null or g.ext != null) return null;
+    if (!csplit.shapeServes(x, cw.wkv.w, g.w)) return null;
+    const n: u32 = @intCast(dim(cw.wkv.w, 0));
+    const k: u32 = @intCast(dim(x, 1));
+    var part: ?u32 = null;
+    for (lens) |rows| {
+        const p = csplit.partSize(m.comp_ultra, @intCast(rows), n, k) orelse return null;
+        if (part != null and part.? != p) return null;
+        part = p;
+    }
+    return part;
+}
+
+/// A GPU whose architecture ends in `d` (MLX's own test: `get_architecture().back()`).
+pub fn gpuUltra() bool {
+    var buf: [64]u8 = undefined;
+    const arch = device.gpuArchitecture(&buf) orelse return false;
+    return arch[arch.len - 1] == 'd';
 }
 
 /// Pooling pairs fixes the f32 addition order. Keep the span call for an open group or a short tail.
@@ -10375,6 +10411,21 @@ fn seqSpanProjection(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r:
 fn seqSpanLocal(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r: seq_split.Rows, h: A, which: SeqSpanProjection) !A {
     const first = r.start / sp.span;
     const end = (r.end + sp.span - 1) / sp.span;
+    if (which == .compress and m.comp_mem16) {
+        const lens = try sc.a.alloc(usize, end - first);
+        defer sc.a.free(lens);
+        for (lens, first..) |*n, k| {
+            const s_lo, const s_hi = sp.bounds(k);
+            n.* = s_hi - s_lo;
+        }
+        const run_lo, _ = sp.bounds(first);
+        _, const run_hi = sp.bounds(end - 1);
+        const x = try sc.slice(h, 0, run_lo - r.start, run_hi - r.start);
+        if (compPart(m, li, x, lens)) |part| {
+            const cw = &m.layers[li].comp.?;
+            return try sc.keep(try csplit.launch(sc.s, x, cw.wkv.w, cw.wgate.?.w, .mem16, part));
+        }
+    }
     const parts = try sc.a.alloc(A, end - first);
     defer sc.a.free(parts);
     const ly = &m.layers[li];
@@ -17941,6 +17992,68 @@ test "dsv41 rope pairs: a query tail roped by pair is rope_tail_only's, word for
         }
         std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
         std.debug.print("[rope-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at 16384 rows x 32 heads\n", .{ if (pairs) "pairs" else "rope_tail_only", ms[2], ms[0], ms[4] });
+    }
+}
+
+test "dsv41 comp mem16: a ratio-2 compressor's spans in one launch are the per-span f32 chain's words; another partition moves them" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !device.tf32Matmul()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    var ly: Layer = undefined;
+    ly.ratio = 2;
+    ly.comp = .{ .wkv = .{ .w = try bfRandom(&sc, 81, &.{ 512, 5120 }, 0, 0.02) }, .norm = none, .wgate = .{ .w = try bfRandom(&sc, 82, &.{ 512, 5120 }, 0, 0.02) } };
+    var m: Dsv41Model = undefined;
+    m.layers = (&ly)[0..1];
+    m.comp_ultra = gpuUltra();
+    const cw = &ly.comp.?;
+    // Whole 256-row spans, then a short last one.
+    for ([_]usize{ 2048, 1000 }, 0..) |rows, k| {
+        const x = try bfRandom(&sc, 83 + k, &.{ ci(rows), 5120 }, 0, 1);
+        const n = (rows + 255) / 256;
+        var lens: [8]usize = undefined;
+        var parts: [8]A = undefined;
+        for (0..n) |i| {
+            const lo = i * 256;
+            const hi = @min(rows, lo + 256);
+            lens[i] = hi - lo;
+            parts[i] = try compressorProjection(&sc, &m, 0, cw, try sc.slice(x, 0, lo, hi));
+        }
+        const want = try sc.concat(parts[0..n], 0);
+        const part = compPart(&m, 0, x, lens[0..n]).?;
+        inline for (.{ csplit.Kind.f32, csplit.Kind.mem16 }) |kind| {
+            try @import("../../mlx/ops.zig").expectBitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, kind, part)), want);
+        }
+        const other: u32 = if (part == 2048) 4096 else 2048;
+        try testing.expect(!try f32BitEqual(try sc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, .mem16, other)), want, s));
+    }
+    if (!dkern.ubenchOn()) return;
+    // A rank's 16384 rows of a split layer: 64 spans.
+    const x = try bfRandom(&sc, 89, &.{ 16384, 5120 }, 0, 1);
+    var lens: [64]usize = @splat(256);
+    const part = compPart(&m, 0, x, &lens).?;
+    for (0..3) |arm| {
+        var ms: [5]f64 = undefined;
+        for (0..6) |rep| {
+            var bsc = Scope.init(gpa, s);
+            defer bsc.deinit();
+            var outs: [2]A = undefined;
+            for (&outs) |*o| o.* = if (arm == 0) blk: {
+                var parts: [64]A = undefined;
+                for (&parts, 0..) |*p, i| p.* = try compressorProjection(&bsc, &m, 0, cw, try bsc.slice(x, 0, i * 256, i * 256 + 256));
+                break :blk try bsc.concat(&parts, 0);
+            } else try bsc.keep(try csplit.launch(s, x, cw.wkv.w, cw.wgate.?.w, if (arm == 1) .f32 else .mem16, part));
+            _ = mlx.mlx_synchronize(s);
+            const t0 = monoUs();
+            try evalAll(&outs);
+            _ = mlx.mlx_synchronize(s);
+            if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 2;
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        const name = [_][]const u8{ "chain (64 spans)", "one launch f32", "one launch mem16" };
+        std.debug.print("\n[comp-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a layer's 16384 rows, partitions of {d}\n", .{ name[arm], ms[2], ms[0], ms[4], part });
     }
 }
 
