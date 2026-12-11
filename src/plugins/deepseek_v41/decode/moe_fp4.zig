@@ -93,6 +93,9 @@ pub const Tune = struct {
     /// A gate/up pass of `pair` slots or more decodes a column's gate and up words before either row's products (0:
     /// never): the same statements in another order.
     pair: u8 = 0,
+    /// The fewest rows that take `dsrg` and `dplan`: under 12 rows wide shared passes and a second plan launch cost
+    /// more than they save.
+    dfrom: u8 = 0,
     /// The down launch reads its own plan, an expert's slots in runs of the down's slots a pass, whatever cut the
     /// gate/up launch's plan takes.
     dplan: bool = false,
@@ -152,14 +155,14 @@ pub const deals = [_]struct { name: []const u8, t: Tune }{
     // `m4` with the twin and the gate's deal from 5 rows (s1: a lone 5-row verify -18 us a layer; from 4 or 3 rows it loses).
     .{ .name = "m4f5", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1 } },
     // `m4f5` with a gate/up pass of 3 slots or more in the paired order (`p3`), and the down launch on its own plan in
-    // runs of 3 with shared passes of 8 rows (`d3-ds8`); the two together are the candidate. `r5p3`: gate/up passes
+    // runs of 3 with shared passes of 8 rows, both from 16 rows (`d3-ds8`); the two together are the candidate. `r5p3`: gate/up passes
     // of up to 5 slots over near-equal entries. `r2o4`: no gate/up pass over 2 slots (one entry up to 4 slots, walked
     // 2 a pass), the best form without the paired order.
     .{ .name = "m4f5-p3", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .pair = 3 } },
-    .{ .name = "m4f5-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .pair = 3, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-r5p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 5, .dmix = 1, .rg = 5, .srg = 4, .even = true, .pair = 3, .dplan = true, .dsrg = 8 } },
-    .{ .name = "m4f5-r2o4-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4, .dplan = true, .dsrg = 8 } },
+    .{ .name = "m4f5-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .dplan = true, .dsrg = 8, .dfrom = 16 } },
+    .{ .name = "m4f5-p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 4, .dmix = 1, .pair = 3, .dplan = true, .dsrg = 8, .dfrom = 16 } },
+    .{ .name = "m4f5-r5p3-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 5, .dmix = 1, .rg = 5, .srg = 4, .even = true, .pair = 3, .dplan = true, .dsrg = 8, .dfrom = 16 } },
+    .{ .name = "m4f5-r2o4-d3-ds8", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 5, .from = 5, .drg = 3, .span = 2, .dmix = 1, .rg = 2, .srg = 4, .one = 4, .dplan = true, .dsrg = 8, .dfrom = 16 } },
     .{ .name = "m4-g4096", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .drg = 3, .span = 4, .dmix = 1 } },
     .{ .name = "m3-g8192", .t = .{ .cs = 2, .split = true, .groups = 8192, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6 } },
     .{ .name = "m3-dm", .t = .{ .cs = 2, .split = true, .groups = 4096, .plan = true, .sdw = true, .gate = 2, .gate_words = true, .gate_rows = 4, .gate_from = 6, .from = 6, .dmix = 1 } },
@@ -384,7 +387,7 @@ pub fn moeTwinTuned(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels,
     if (g.experts > twin_experts or bank.ctx == null or dims(bank, 0) != g.experts) return null;
     const plan = try runTwinPlan(sc, kern, idx, g.rows, g.topk, g.experts, t);
     const act = try runTwinUp(sc, kern, g, h2, idx, wts, plan, t);
-    const down_plan = if (t.dplan) try runTwinPlan(sc, kern, idx, g.rows, g.topk, g.experts, downTune(t)) else plan;
+    const down_plan = if (t.dplan and g.rows >= t.dfrom) try runTwinPlan(sc, kern, idx, g.rows, g.topk, g.experts, downTune(t, g.rows)) else plan;
     const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, t);
     return try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, x1, sp.post, sp.comb);
 }
@@ -424,12 +427,12 @@ fn spanOf(t: Tune) usize {
 }
 
 /// `t` as the down pass reads it: its own slots a pass over the plan's entries, the shared passes as the deal says.
-fn downTune(t: Tune) Tune {
+fn downTune(t: Tune, rows: usize) Tune {
     var d = t;
     d.span = @intCast(spanOf(t));
-    d.srg = if (t.dsrg != 0) t.dsrg else @intCast(t.sharedRows());
+    d.srg = if (t.dsrg != 0 and rows >= t.dfrom) t.dsrg else @intCast(t.sharedRows());
     if (t.drg != 0) d.rg = t.drg;
-    if (t.dplan) {
+    if (t.dplan and rows >= t.dfrom) {
         d.span = d.rg;
         d.even = false;
         d.one = 0;
@@ -474,7 +477,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
 
 /// The twin's down sums `[rows * (topk + 1), N]` f32 over `act` (`[rows, topk + 1, K]`), each where the launch adds it.
 pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, tune: Tune) !A {
-    const t = downTune(tune);
+    const t = downTune(tune, g.rows);
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc = twinCols(d.n, d.nc, t.dc);
     const groups = twinGroups(g.rows, g.topk, g.experts, d.n / (d.nc * dc), t);
@@ -1050,7 +1053,7 @@ const TwinDownK = struct {
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > twin_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
-        const t = downTune(deals[p.deal].t);
+        const t = downTune(deals[p.deal].t, s.rows);
         const dc = twinCols(s.n, nc, t.dc);
         var g = metal.Geometry{ .grid = .{ ci(twinGroups(s.rows, TOPK, p.experts, s.n / (nc * dc), t) * t.tg), 1, 1 }, .tg = .{ t.tg, 1, 1 } };
         g.out(&.{ ci(s.rows * (TOPK + 1)), ci(s.n) }, .float32);
