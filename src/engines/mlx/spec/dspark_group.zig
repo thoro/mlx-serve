@@ -113,6 +113,8 @@ const Tick = struct {
     policy: i64 = 0,
     launch: i64 = 0,
     taken: bool = false,
+    alone: u64 = 0,
+    widest: usize = 0,
 
     fn lap(t: *Tick) i64 {
         const now = io_util.nowUsMonotonic(t.io);
@@ -167,8 +169,8 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
         const publish = tick.lap();
         var ids: [16]u64 = undefined;
         for (live[0..n], &ids) |slot, *id| id.* = slot.request_id;
-        log.info("[dspark-group] tick_us sched={d} guards={d} stage={d} draft={d} taken={d} pick={d} build={d} wait={d} accept={d} commit={d} slots={d} policy={d} launch={d} cleanup={d} publish={d}\n", .{
-            prev.interval(ids, start), guards, tick.stage, tick.draft, @intFromBool(tick.taken), tick.pick, tick.build, tick.wait, tick.accept, tick.commit, tick.slots, tick.policy, tick.launch, cleanup, publish,
+        log.info("[dspark-group] tick_us sched={d} guards={d} stage={d} draft={d} taken={d} pick={d} build={d} wait={d} accept={d} commit={d} slots={d} policy={d} launch={d} cleanup={d} publish={d} alone={d} widest={d}\n", .{
+            prev.interval(ids, start), guards, tick.stage, tick.draft, @intFromBool(tick.taken), tick.pick, tick.build, tick.wait, tick.accept, tick.commit, tick.slots, tick.policy, tick.launch, cleanup, publish, tick.alone, tick.widest,
         });
         Trace.previous = .{ .ids = ids, .end = io_util.nowUsMonotonic(sch.io) };
     }
@@ -431,7 +433,12 @@ pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.A
     if (drafted) {
         var keeps: [MAX_SLOTS]usize = undefined;
         for (keeps[0..n], accepted[0..n]) |*kp, a| kp.* = a + 1;
+        const before = if (tick != null) mdl.group_wait.commits_alone else 0;
         try dsv41_mod.finishVerifyGroup(mdl, gpa, states[0..n], ids[0..n], keeps[0..n]);
+        if (tick) |t| {
+            t.alone = mdl.group_wait.commits_alone - before;
+            t.widest = std.mem.max(usize, keeps[0..n]);
+        }
     }
     if (tick) |t| t.commit = t.lap();
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
@@ -600,4 +607,8 @@ test "dsv41 head argmax gather uses rows for mixed sampling and logprobs" {
     b.sampling = .{ .temperature = 0.6, .top_k = 1 };
     try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 0 }, 5) == null);
     try std.testing.expect(greedyHeadPicks(&gens, &.{ 2, 1 }, 5) != null);
+}
+
+test {
+    _ = @import("group_tick.zig");
 }
