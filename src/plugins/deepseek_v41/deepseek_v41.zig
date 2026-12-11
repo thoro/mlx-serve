@@ -2133,10 +2133,10 @@ pub const dec_batch_meta: usize = 8;
 
 /// The most rows a batched decode call runs on `Dsv41Model.dec_batch` and `dec_engram`: `region_rows` states, each a
 /// verify of up to three drafts. A wider call takes each state's own launches.
-pub const dec_rows = dec_state_rows * region_rows;
-/// The rows a state verifies in one batched decode call: its t1 and three drafts (`dsv41 wide verify` proves each
-/// equal to a plain step; a longer verify, a copy's, is not).
-pub const dec_state_rows = 4;
+pub const dec_rows = 4 * region_rows;
+/// The most rows a state verifies in one batched decode call and keeps a plain step's words (the states' attention
+/// kernel's rows a user, `dsv41 wide verify`); a longer one, a copy's, attends on another path.
+pub const dec_state_rows = dkern.max_rows;
 
 /// `ROPE_TAIL_SOURCE` with a position a row (`off` `[L]` int32), where it ropes consecutive rows from one.
 pub const ROPE_ROWS_SOURCE = patched(ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
