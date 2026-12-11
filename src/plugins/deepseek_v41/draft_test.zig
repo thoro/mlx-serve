@@ -1828,6 +1828,49 @@ test "dsv41 draft pace ubench: a pair rank's 16-state group draft on XA's switch
     std.debug.print("\n[draft-pace] pool {d:.0} MB returned in {d:.0} us, then served {d:.3} ms ({d:.3} over served)\n", .{ median(&pool_mb), median(&clear_us), median(&t[3]) / 1e3, (median(&t[3]) - served) / 1e3 });
 }
 
+test "dsv41 message path ubench: a tensor message's host pieces on rank 0: a log line to a file, a page-allocator alloc and free, a small MLX array made and freed, a diag token read (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or gpuUnavailable()) return error.SkipZigTest;
+    const log = @import("../../sdk/util/log.zig");
+    const reps = 2000;
+    const diag = env.override(.MLX_SERVE_DIAG, dsv41.xa_decode_diag ++ ",dsv41-tp-inline,dsv41-tp-msg-us=256,dsv41-host-gaps=256");
+    defer diag.restore();
+    var t: [4]f64 = @splat(0);
+    {
+        try log.openFile("r3g-message-ubench.log", 0);
+        defer log.closeFile();
+        const t0 = nowUs();
+        for (0..reps) |i| log.info("[dist] tensor step at {d}: {d} rows, {d} sums of {d} values\n", .{ 1000 + i, 58, 80, 58 * 5120 });
+        t[0] = @as(f64, @floatFromInt(nowUs() - t0)) / reps;
+    }
+    {
+        const t0 = nowUs();
+        for (0..reps) |i| {
+            const body = try std.heap.page_allocator.alloc(i32, 48 + 58 + i % 8);
+            body[0] = @intCast(i);
+            std.heap.page_allocator.free(body);
+        }
+        t[1] = @as(f64, @floatFromInt(nowUs() - t0)) / reps;
+    }
+    {
+        var body: [128]i32 = @splat(7);
+        const t0 = nowUs();
+        for (0..reps) |i| {
+            const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(100 + i % 8)}, 1, .int32);
+            _ = mlx.mlx_array_data_int32(a);
+            _ = mlx.mlx_array_free(a);
+        }
+        t[2] = @as(f64, @floatFromInt(nowUs() - t0)) / reps;
+    }
+    {
+        var on: usize = 0;
+        const t0 = nowUs();
+        for (0..reps) |_| on += @intFromBool(env.on(.DSV41_TP_INLINE)) + env.int(.DSV41_TP_MSG_US, usize, 0);
+        t[3] = @as(f64, @floatFromInt(nowUs() - t0)) / reps;
+        try testing.expect(on == reps * 257);
+    }
+    std.debug.print("\n[message-ubench] us each: log line to a file {d:.2}, page alloc + free {d:.2}, MLX array made + freed {d:.2}, two diag reads {d:.2}\n", .{ t[0], t[1], t[2], t[3] });
+}
+
 /// Words of `a` and `b` (f32 copies of equal length) that differ, and the widest gap.
 fn wordsApart(a: []const f32, b: []const f32) struct { usize, f32 } {
     var n: usize = 0;
