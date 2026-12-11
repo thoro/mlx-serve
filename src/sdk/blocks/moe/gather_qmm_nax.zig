@@ -18,7 +18,7 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 /// full fragments); row-mapped or partial fragments go in as the call's cooperative operand. The same K steps in the
 /// same order.
 /// `memfed_swapped` is its planted control, the destination's halves swapped.
-pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped, ahead, ahead_wrong, before_barrier, square, square_wrong, square_depth, two64, two96, two_wrong, one192, fringe, fringe_wrong, fringe_early };
+pub const Calls = enum { k16, deep, swapped, deep_alt, memfed, memfed_swapped, fringe, fringe_early, fringe_down, fringe_wrong };
 /// A test's or a bench's arm (`dropKernels` after setting it); null: the `moe-nax-k32` switch.
 pub var calls: ?Calls = null;
 
@@ -33,18 +33,10 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
         .swapped => "#define MSV_NAX_K32 2\n" ++ NAX_HEADER ++ tail,
         .deep_alt => "#define MSV_NAX_K32 3\n" ++ NAX_HEADER ++ tail,
         .memfed => "#define MSV_NAX_MEMFED 1\n" ++ NAX_HEADER ++ tail,
-        .ahead => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_AHEAD 1\n" ++ NAX_HEADER ++ tail,
-        .ahead_wrong => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_AHEAD 2\n" ++ NAX_HEADER ++ tail,
-        .two64, .two96 => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_BUFFERS 2\n" ++ NAX_HEADER ++ tail,
-        .two_wrong => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_BUFFERS 3\n" ++ NAX_HEADER ++ tail,
-        .one192 => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_BUFFERS 1\n" ++ NAX_HEADER ++ tail,
         .fringe => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 1\n" ++ NAX_HEADER ++ tail,
         .fringe_wrong => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 2\n" ++ NAX_HEADER ++ tail,
-        .fringe_early => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 1\n#define MSV_NAX_AHEAD 3\n" ++ NAX_HEADER ++ tail,
-        .square => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_SQUARE 1\n" ++ NAX_HEADER ++ tail,
-        .square_wrong => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_SQUARE 2\n" ++ NAX_HEADER ++ tail,
-        .square_depth => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_SQUARE 3\n" ++ NAX_HEADER ++ tail,
-        .before_barrier => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_AHEAD 3\n" ++ NAX_HEADER ++ tail,
+        .fringe_down => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 3\n" ++ NAX_HEADER ++ tail,
+        .fringe_early => "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 1\n#define MSV_NAX_GATE_EARLY 1\n" ++ NAX_HEADER ++ tail,
         .memfed_swapped => "#define MSV_NAX_MEMFED 2\n" ++ NAX_HEADER ++ tail,
     };
 }
@@ -85,15 +77,9 @@ var paired_engaged_logged = false;
 pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan {
     if (@rem(k, 64) != 0 or @rem(n, 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = @divTrunc(rows, @max(experts, 1));
-    if (per_expert >= 96 and (k == 5120 or k == 1152)) switch (callsNow()) {
-        .two64 => return .{ .sched = .seg, .bm = 128, .bk = 64, .gx = 32, .pad = 9216 },
-        .two96, .two_wrong => return .{ .sched = .seg, .bm = 128, .bk = 96, .gx = 32, .pad = 13312 },
-        .one192 => return .{ .sched = .seg, .bm = 128, .bk = 192, .gx = 32, .pad = 0 },
-        else => {},
-    };
     // Memory-fed calls are the seg gather's: with them its 128-row tiles pass the double-buffered ones on a plain gather.
     if (!paired and per_expert >= 96 and switch (callsNow()) {
-        .memfed, .memfed_swapped, .ahead, .ahead_wrong, .before_barrier, .square, .square_wrong, .square_depth, .fringe, .fringe_wrong, .fringe_early => true,
+        .memfed, .memfed_swapped, .fringe, .fringe_wrong, .fringe_early, .fringe_down => true,
         else => false,
     }) return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
     // A prompt's few rows an expert (a replay's 128 rows over 384 experts): the weight reads bound it, so the

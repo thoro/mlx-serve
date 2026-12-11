@@ -37,14 +37,10 @@ METAL_FUNC void sub_step_map(
 #ifdef MSV_NAX_MEMFED
     static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     load_a_map<T, kTM>(Atile, xk, a_off, 0);
-#ifdef MSV_NAX_SQUARE
-    mma_square<T, WT, BKP, 32, true>(Dtile, xk, 0, ws, Atile);
-#else
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       mma_half<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), Atile.frag_at(mm, 0), Atile.frag_at(mm, 1), ws);
     }
-#endif
 #else
 
     volatile int compiler_barrier;
@@ -71,7 +67,7 @@ METAL_FUNC void sub_step_map(
         load_a_map<T, 1>(Arow, xk, a_off, mm);
 #if MSV_NAX_FRINGE == 2
         if (sgp_sm < 16) Arow.clear();
-#elif !defined(MSV_NAX_FRINGE)
+#elif !defined(MSV_NAX_FRINGE) || MSV_NAX_FRINGE == 3
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; h++) {
           if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
@@ -227,63 +223,32 @@ METAL_FUNC void gather_mapped_seg(
   // WHOLE: a mapped row past the tile reads the tile's last row (map_rows) and is never stored, so both fragments run
   // whole once each holds a row.
   dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
-#if MSV_NAX_BUFFERS >= 2
-    if (loads && K_it > 0) {
-      if (row_live) {
-        loader.fetch(0);
-        loader.store(Ws);
-      } else {
-        loader.zero(Ws);
-      }
-    }
     for (int k = 0; k < K_it; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const int offset = (k & 1) * kBN * BKP;
-      if (loads && k + 1 < K_it) {
-        threadgroup WT* next = Ws + (kBN * BKP - offset);
-        if (row_live) {
-          loader.fetch(MSV_NAX_BUFFERS == 3 ? k : k + 1);
-          loader.store(next);
-        } else {
-          loader.zero(next);
-        }
-      }
-      const threadgroup WT* current = ws + offset;
-#else
-#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
-    if (loads && row_live && K_it > 0) loader.fetch(0);
-#endif
-    for (int k = 0; k < K_it; k++) {
-#if MSV_NAX_AHEAD == 3
+#ifdef MSV_NAX_GATE_EARLY
       if (loads && row_live) loader.fetch(k);
 #endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
-#ifndef MSV_NAX_AHEAD
+#ifndef MSV_NAX_GATE_EARLY
           loader.fetch(k);
 #endif
           loader.store(Ws);
-#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
-          if (k + 1 < K_it) loader.fetch(MSV_NAX_AHEAD == 2 ? k : k + 1);
-#endif
         } else {
           loader.zero(Ws);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      const threadgroup WT* current = ws;
-#endif
 
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           if constexpr (MAP) {
             sub_step_map<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, a_off, current + kk1, sgp_sm);
+                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
           } else {
             sub_step<T, WT, BKP, kAlignedM.value>(
-                Dtile, xn + kk1, current + kk1, K, sgp_sm);
+                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
       }

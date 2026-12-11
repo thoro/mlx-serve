@@ -15923,27 +15923,27 @@ fn promptExpertsPlanWords(arm: ?gather_nax.Calls) !void {
         gather_nax.dropKernels();
         const act2 = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
         const dn2 = try sortedBank(&sc, act, null, &e.down, r.sidx, r.down_tiles, false);
-        if (calls == .two_wrong or calls == .fringe_wrong) {
+        if (calls == .fringe_wrong) {
             try testing.expect(!try fixture.sameWords(act, act2));
             try testing.expect(!try fixture.sameWords(dn, dn2));
             return;
         }
-        if (calls != .swapped and calls != .memfed_swapped and calls != .ahead_wrong and calls != .square_wrong) {
+        if (calls != .swapped and calls != .memfed_swapped) {
             try expectBf16Words(act, act2);
             try expectBf16Words(dn, dn2);
-            if (calls == .two64 or calls == .two96 or calls == .one192 or calls == .fringe or calls == .fringe_early) return;
+            if (calls == .fringe or calls == .fringe_early or calls == .fringe_down) return;
         }
     }
     var moved: [2]usize = .{ 0, 0 };
     for (ub_gu_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, true, sigtab, r.w_sorted, lim, .f32, gu.qp.bits, gu.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong or arm == .square_wrong) {
+        if (arm == .swapped) moved[0] += @intFromBool(!try fixture.sameWords(act, got)) else if (arm == .memfed_swapped) {
             try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(act, got));
         } else try expectBf16Words(act, got);
     }
     for (ub_dn_plans) |pl| {
         const got = try sc.keep((try gather_nax.sortedGatherPromptPlanned(act, e.down.w, e.down.s, e.down.b, r.sidx, e.down.qp.bits, e.down.qp.group_size, true, pl, sc.s)) orelse return error.PlanDeclined);
-        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped or arm == .ahead_wrong or arm == .square_wrong) {
+        if (arm == .swapped) moved[1] += @intFromBool(!try fixture.sameWords(dn, got)) else if (arm == .memfed_swapped) {
             // Planted: the memory-fed call's destination halves swapped move the words of every seg plan, the only ones that take it.
             try testing.expectEqual(pl.sched == .seg, !try fixture.sameWords(dn, got));
         } else try expectBf16Words(dn, got);
@@ -23681,201 +23681,20 @@ test "dsv41 solo wo_b: a tensor rank's 6-row decode call runs wo_b on the rows t
     try testing.expect(!try fixture.sameWords(outs[0][0], outs[3][0]));
 }
 
-test "dsv41 late flat: fetching the next expert tile early preserves the paired gate and down words" {
+test "dsv41 fringe whole: live tiles keep both projections at the final partial fragment" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try promptExpertsPlanWords(.ahead);
-    try promptExpertsPlanWords(.ahead_wrong);
-    try promptExpertsPlanWords(.before_barrier);
+    for ([_]gather_nax.Calls{ .fringe, .fringe_wrong, .fringe_down, .fringe_early }) |arm| try promptExpertsPlanWords(arm);
 }
 
-test "dsv41 late flat: rank zero at 950272, output pieces and expert reads (DSV41_DEC_UBENCH)" {
-    try lateLaps(false);
-}
-
-test "dsv41 expert depth: resident HC fusion and transposed output scatter pieces (DSV41_DEC_UBENCH)" {
-    try lateLaps(true);
-}
-
-fn lateLaps(comptime fused: bool) !void {
+test "dsv41 fringe whole: route sorting, gate commit, shared dense and combine (DSV41_DEC_UBENCH)" {
     if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
     const fixture = @import("decode/fixture.zig");
     const gpa = testing.allocator;
-    const p0 = 950272;
     const L = 16384;
-    const r = seq_split.Rows.init(L, SPAN, 0);
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .half_wide = true, .out_piece = true, .dense_keep = true, .combine_epi = true, .moe_csort = true, .hc_t = .g, .dense_t = dense_tiles.pair });
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .moe_csort = true, .dense_keep = true, .combine_epi = true, .dense_t = dense_tiles.pair });
     defer fx.deinit();
     const m = fx.m;
-    if (fused) try testing.expect(m.resident_hc_fuse and hcf_k != null);
     const ly = fx.layer(2);
-    m.router16 = true;
-    wpiece.group_y = .on;
-    defer wpiece.group_y = null;
-    defer {
-        gather_nax.calls = null;
-        gather_nax.dropKernels();
-    }
-    const s = m.s;
-    var top = Scope.init(gpa, s);
-    defer top.deinit();
-    const st = fx.state();
-    st.n = p0;
-    const ls = &st.layers[2];
-    for ([_]*Rows{ &ls.comp.?, &ls.idx_k.? }) |c| {
-        c.cap = (p0 + 2 * L) / 2;
-        c.used = p0 / 2;
-        c.buf = top.out(try top.zeros(&.{ ci(c.cap), ci(c.width) }, c.dtype));
-        try evalAll(&.{c.buf});
-    }
-    const x = try top.keep(try fx.stream(r.width));
-    const pre = try top.keep(try fx.cpre(r.width));
-    const h = try top.keep(try fx.normal(&.{ L, 5120 }, .bfloat16, 0, 1));
-    const y = try top.slice(h, 0, 0, r.width);
-    const ids = try gpa.alloc(u32, L * 6);
-    defer gpa.free(ids);
-    const weights = try gpa.alloc(f32, ids.len);
-    defer gpa.free(weights);
-    try ubRoutes(gpa, .lognormal, L, 6, 384, ids, weights);
-    const idx = try top.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ L, 6 }, 2, .uint32));
-    const wts = try top.keep(mlx.mlx_array_new_data(weights.ptr, &[_]c_int{ L, 6 }, 2, .float32));
-    var heads: [L / SPAN]A = undefined;
-    for (&heads) |*a| a.* = try top.keep(try fx.normal(&.{ 4, SPAN, 4096 }, .bfloat16, 0, 1));
-    const wd = try ly.wo_a.dense(&top, m.act);
-    const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.WoaPieceDeclined;
-    const wob = try ly.wo_b.dense(&top, m.act);
-    var rows: [16]A = undefined;
-    for (&rows) |*a| a.* = try top.keep(try fx.normal(&.{ 1024, 4096 }, .bfloat16, 0, 1));
-    try evalAll(&heads);
-    try evalAll(&rows);
-    try evalAll(&.{ x, pre, h, y, idx, wts, ww, wob });
-    if (fused) {
-        var a: []f32 = &.{};
-        defer gpa.free(a);
-        var b: []f32 = &.{};
-        defer gpa.free(b);
-        _ = try outPieceArm(gpa, m, ly, &heads, seq_split.Pieces.init(L, SPAN, L / 2, 2), .launch, &a);
-        _ = try outPieceArm(gpa, m, ly, &heads, seq_split.Pieces.init(L, SPAN, L / 2, 4), .launch, &b);
-        const band_size = 2 * SPAN * 5120;
-        var moved = false;
-        for (0..L / (2 * SPAN)) |j| {
-            const new = (j & ~@as(usize, 3)) + (j % 2) * 2 + (j % 4) / 2;
-            const old = std.mem.sliceAsBytes(a[j * band_size ..][0..band_size]);
-            try testing.expectEqualSlices(u8, old, std.mem.sliceAsBytes(b[new * band_size ..][0..band_size]));
-            if (j != new and !std.mem.eql(u8, old, std.mem.sliceAsBytes(b[j * band_size ..][0..band_size]))) moved = true;
-        }
-        try testing.expect(moved);
-    }
-    const reps = 9;
-    const Stage = enum { mix, qkv, wqb_tail, ffn, expand, router, woa, wob, pieces2, pieces4, memfed, ahead, before_barrier };
-    var samples = std.EnumArray(Stage, [reps]f64).initFill(@splat(0));
-    const periods = ropeFor(m, 2).fwd;
-    const arms = [_]gather_nax.Calls{ .memfed, .ahead, .before_barrier };
-    for (0..reps + 2) |rep| {
-        var sc = Scope.init(gpa, s);
-        defer sc.deinit();
-        const rec = struct {
-            fn time(start: i64) f64 {
-                return @as(f64, @floatFromInt(monoUs() - start)) / 1000;
-            }
-        }.time;
-        var t = monoUs();
-        const pa = (try attnHcWide(&sc, m, x, pre, ly, null)).pa;
-        try evalAll(&.{ pa.h, pa.sp.post, pa.sp.comb, pa.sp.pre });
-        const k = rep -| 2;
-        samples.getPtr(.mix)[k] = rec(t);
-        t = monoUs();
-        const local = try ownedQkvLatent(&sc, m, ly, pa.h, L, r);
-        const kv = try kvRow(&sc, m, ly, periods, local.kv, try sc.i(p0));
-        try evalAll(&.{ local.qr, kv });
-        samples.getPtr(.qkv)[k] = rec(t);
-        // Replay one rank's rows in the peer's slots. Gather and scatter time stays out of these laps.
-        const qr = try sc.concat(&.{ local.qr, local.qr }, 0);
-        const both = try sc.concat(&.{ kv, kv }, 0);
-        try evalAll(&.{ qr, both });
-        t = monoUs();
-        const pj = try seqHeads(&sc, m, ly, periods, qr, both, p0, true);
-        try evalAll(&.{ pj.q, pj.qt });
-        samples.getPtr(.wqb_tail)[k] = rec(t);
-        t = monoUs();
-        const pf = if (fused)
-            try hcExpandNormFused(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm, null)
-        else
-            try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
-        try evalAll(&.{ pf.h, pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb });
-        samples.getPtr(.ffn)[k] = rec(t);
-        t = monoUs();
-        try evalAll(&.{try hcExpand(&sc, pf.x1, y, &pf.sp)});
-        samples.getPtr(.expand)[k] = rec(t);
-        t = monoUs();
-        const rt = try route(&sc, m, ly, pf.h, none);
-        try evalAll(&.{ rt.idx, rt.wts });
-        samples.getPtr(.router)[k] = rec(t);
-        samples.getPtr(.woa)[k] = try woaArm(gpa, m, ly, &heads, wd, ww, wob, &rows, .launch, wpiece.tile);
-        samples.getPtr(.wob)[k] = try woaArm(gpa, m, ly, &heads, wd, ww, wob, &rows, .wo_b, wpiece.tile);
-        for (0..2) |j| {
-            const run: usize = if ((rep + j) % 2 == 0) 2 else 4;
-            const pc = seq_split.Pieces.init(L, SPAN, L / 2, run);
-            samples.getPtr(if (run == 2) .pieces2 else .pieces4)[k] = try outPieceArm(gpa, m, ly, &heads, pc, .launch, null);
-        }
-        if (fused) continue;
-        var outputs: [arms.len]A = undefined;
-        for (0..arms.len) |j| {
-            const a = (rep + j) % arms.len;
-            gather_nax.calls = arms[a];
-            gather_nax.dropKernels();
-            t = monoUs();
-            outputs[a] = try moePartial(&sc, m, ly, h, idx, wts);
-            try evalAll(&.{outputs[a]});
-            samples.getPtr(([_]Stage{ .memfed, .ahead, .before_barrier })[a])[k] = rec(t);
-        }
-        if (rep == 0) for (outputs[1..]) |o| try expectBf16Words(outputs[0], o);
-    }
-    for (std.enums.values(Stage)) |stage| {
-        if (fused and @intFromEnum(stage) >= @intFromEnum(Stage.memfed)) break;
-        const a = samples.getPtr(stage);
-        std.mem.sort(f64, a, {}, std.sort.asc(f64));
-        std.debug.print("\n[{s}] pos={d} rows={d} {s} ms min={d:.3} median={d:.3} max={d:.3} n={d}\n", .{ if (fused) "late-fused" else "late-flat", p0, L, @tagName(stage), a[0], a[reps / 2], a[reps - 1], reps });
-    }
-}
-
-test "dsv41 expert square: one matrix call per 32 rows keeps the segmented gathers' words" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try promptExpertsPlanWords(.square);
-    try promptExpertsPlanWords(.square_wrong);
-    try promptExpertsPlanWords(.square_depth);
-}
-
-test "dsv41 expert square: time routed projections separately at half width (DSV41_DEC_UBENCH)" {
-    try routedLaps("expert-square", .{ .memfed, .square, .square_depth, .ahead, .before_barrier });
-}
-
-test "dsv41 expert depth: wide weight buffers keep both segmented gathers exact" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    for ([_]gather_nax.Calls{ .two64, .two96, .one192, .two_wrong }) |arm| try promptExpertsPlanWords(arm);
-}
-
-test "dsv41 expert depth: barriers per 128 rows (DSV41_DEC_UBENCH)" {
-    try routedLaps("expert-depth", .{ .memfed, .two64, .two96, .one192 });
-}
-
-test "dsv41 expert fringes: only the stored rows of the final fragment contribute" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    for ([_]gather_nax.Calls{ .fringe, .fringe_wrong, .fringe_early }) |arm| try promptExpertsPlanWords(arm);
-}
-
-test "dsv41 expert fringes: routed tile ends at half width (DSV41_DEC_UBENCH)" {
-    try routedLaps("expert-fringes", .{ .memfed, .fringe, .fringe_early });
-}
-
-fn routedLaps(comptime tag: []const u8, comptime options: anytype) !void {
-    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !verify_qmm_nax.verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const fixture = @import("decode/fixture.zig");
-    const gpa = testing.allocator;
-    const L = 16384;
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 384, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 }, .moe_csort = true });
-    defer fx.deinit();
-    const m = fx.m;
-    const e = &fx.layer(2).experts;
     defer {
         gather_nax.calls = null;
         gather_nax.dropKernels();
@@ -23886,124 +23705,39 @@ fn routedLaps(comptime tag: []const u8, comptime options: anytype) !void {
     defer gpa.free(weights);
     const h = try fx.normal(&.{ L, 5120 }, .bfloat16, 0, 1);
     defer _ = mlx.mlx_array_free(h);
-    const reps = 9;
-    const arms: [options.len]gather_nax.Calls = options;
+    const reps = 17;
+    const arms = [_]gather_nax.Calls{ .memfed, .fringe_down, .fringe, .fringe_early };
     for ([_]UbLoad{ .uniform, .lognormal, .zipf }) |load| {
         var top = Scope.init(gpa, m.s);
         defer top.deinit();
         try ubRoutes(gpa, load, L, 6, 384, ids, weights);
         const idx = try top.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ L, 6 }, 2, .uint32));
         const wts = try top.keep(mlx.mlx_array_new_data(weights.ptr, &[_]c_int{ L, 6 }, 2, .float32));
-        gather_nax.calls = .memfed;
-        gather_nax.dropKernels();
-        const r = try promptRoutes(&top, m, e, h, idx, wts);
-        const expected_act = (try gateUpPaired(&top, m, e, r)) orelse return error.PairedDeclined;
-        const want = try sortedBank(&top, expected_act, null, &e.down, r.sidx, r.down_tiles, false);
-        try evalAll(&.{ expected_act, want });
-        var times: [arms.len][2][reps]f64 = undefined;
-        for (0..reps + 2) |rep| for (0..arms.len) |j| {
+        try evalAll(&.{ h, idx, wts });
+        var samples: [arms.len][reps]f64 = undefined;
+        var want: A = none;
+        for (0..reps + 3) |rep| for (0..arms.len) |j| {
             const a = (rep + j) % arms.len;
             gather_nax.calls = arms[a];
             gather_nax.dropKernels();
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
-            const act = (try gateUpPaired(&sc, m, e, r)) orelse return error.PairedDeclined;
-            const dn = try sortedBank(&sc, expected_act, null, &e.down, r.sidx, r.down_tiles, false);
+            var heads: std.ArrayList(A) = .empty;
+            defer heads.deinit(gpa);
+            const before = combine_epi_calls;
+            const y = try moePartialHeads(&sc, m, ly, h, idx, wts, &heads);
+            try testing.expect(heads.items.len == 1 and combine_epi_calls == before + 1);
             const t0 = monoUs();
-            try evalAll(&.{act});
-            const t1 = monoUs();
-            try evalAll(&.{dn});
-            const t2 = monoUs();
-            if (rep == 0) {
-                try expectBf16Words(expected_act, act);
-                try expectBf16Words(want, dn);
-            }
-            if (rep >= 2) {
-                times[a][0][rep - 2] = @as(f64, @floatFromInt(t1 - t0)) / 1000;
-                times[a][1][rep - 2] = @as(f64, @floatFromInt(t2 - t1)) / 1000;
-            }
-        };
-        for (&times, arms) |*t, arm| {
-            for (t) |*v| std.mem.sort(f64, v, {}, std.sort.asc(f64));
-            std.debug.print("\n[" ++ tag ++ "] {s} {s} gate_ms={d:.3} ({d:.3}..{d:.3}) down_ms={d:.3} ({d:.3}..{d:.3})\n", .{ @tagName(load), @tagName(arm), t[0][reps / 2], t[0][0], t[0][reps - 1], t[1][reps / 2], t[1][0], t[1][reps - 1] });
-        }
-    }
-}
-
-test "dsv41 late scatter: output grouping with a CPU consumer and GPU relay (DSV41_DEC_UBENCH)" {
-    if (!dkern.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const fixture = @import("decode/fixture.zig");
-    const gpa = testing.allocator;
-    const L = 16384;
-    const fx = try fixture.Fixture.init(gpa, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .tp = .{ .rank = 0, .size = 2 }, .seq_split = true, .seq_pack = true, .seq_halves = true, .seq_hide = true, .seq_sum_run = 2, .half_wide = true, .out_piece = true, .dense_keep = true, .dense_t = dense_tiles.pair });
-    defer fx.deinit();
-    const m = fx.m;
-    const ly = fx.layer(2);
-    wpiece.group_y = .on;
-    defer wpiece.group_y = null;
-    const dev = mlx.mlx_device_new_type(.cpu, 0);
-    defer _ = mlx.mlx_device_free(dev);
-    const cpu = mlx.mlx_stream_new_device(dev);
-    defer _ = mlx.mlx_stream_free(cpu);
-    var top = Scope.init(gpa, m.s);
-    defer top.deinit();
-    var heads: [L / SPAN]A = undefined;
-    for (&heads) |*a| a.* = try top.keep(try fx.normal(&.{ 4, SPAN, 4096 }, .bfloat16, 0, 1));
-    const wd = try ly.wo_a.dense(&top, m.act);
-    const ww = woaPieceWeight(m, ly, wd, SPAN) orelse return error.WoaPieceDeclined;
-    const wob = try ly.wo_b.dense(&top, m.act);
-    try evalAll(&heads);
-    try evalAll(&.{ ww, wob });
-    const reps = 15;
-    const runs = [_]usize{ 2, 4, 8 };
-    try testing.expectEqual(@as(usize, 16), wpiece.wide_parts);
-    for ([_]bool{ false, true }) |relay| {
-        var samples: [runs.len][reps]f64 = undefined;
-        var want: A = none;
-        for (0..reps + 3) |rep| for (0..runs.len) |j| {
-            const a = (rep + j) % runs.len;
-            const run = runs[a];
-            const pc = seq_split.Pieces.init(L, SPAN, L / 2, run);
-            var sc = Scope.init(gpa, m.s);
-            defer sc.deinit();
-            var host = Scope.init(gpa, cpu);
-            defer host.deinit();
-            var outs: [32]A = undefined;
-            var raw: [32]A = undefined;
-            const t0 = monoUs();
-            for (0..pc.count()) |i| {
-                const sent = try sc.keep(try seqSumInputJoined(m, gpa, ly, pc, i, &heads, wob, ww));
-                raw[i] = sent;
-                if (relay) {
-                    const local = try host.slice(sent, 0, 0, SPAN * run);
-                    const peer = try host.slice(sent, 0, SPAN * run, 2 * SPAN * run);
-                    outs[i] = try halfHop(&sc, try host.add(local, peer));
-                } else {
-                    try asyncEval(sent);
-                    outs[i] = sent;
-                }
-            }
-            const result = try sc.concat(outs[0..pc.count()], 0);
-            try evalAll(&.{result});
+            try asyncEvalAll(heads.items);
+            try evalAll(&.{y});
             if (rep >= 3) samples[a][rep - 3] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
             if (rep == 0) {
-                var ordered: [64]A = undefined;
-                for (raw[0..pc.count()], 0..) |v, i| for (0..2) |r| {
-                    ordered[r * pc.count() + i] = try sc.slice(v, 0, r * SPAN * run, (r + 1) * SPAN * run);
-                };
-                const both = try sc.concat(ordered[0 .. pc.count() * 2], 0);
-                if (a == 0) {
-                    want = try top.keep(sc.out(both));
-                    try evalAll(&.{want});
-                } else {
-                    try expectBf16Words(want, both);
-                    try testing.expect(!try fixture.sameWords(want, try sc.concat(raw[0..pc.count()], 0)));
-                }
+                if (a == 0) want = try top.keep(sc.out(y)) else try expectBf16Words(want, y);
             }
         };
-        for (&samples, runs) |*s, run| {
-            std.mem.sort(f64, s, {}, std.sort.asc(f64));
-            std.debug.print("\n[late-scatter] relay={} run={d} min={d:.3} q1={d:.3} median={d:.3} q3={d:.3} max={d:.3}\n", .{ relay, run, s[0], s[3], s[reps/2], s[11], s[reps-1] });
+        for (&samples, arms) |*v, arm| {
+            std.mem.sort(f64, v, {}, std.sort.asc(f64));
+            std.debug.print("\n[fringe-whole] {s} {s} min={d:.3} q1={d:.3} median={d:.3} q3={d:.3} max={d:.3}\n", .{ @tagName(load), @tagName(arm), v[0], v[4], v[8], v[12], v[16] });
         }
     }
 }

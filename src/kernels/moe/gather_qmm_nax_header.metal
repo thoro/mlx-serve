@@ -200,7 +200,7 @@ struct Geo {
   STEEL_CONST int kBK = BK;
   STEEL_CONST int kWM = BM / kSM;
   STEEL_CONST int kThreads = kWM * kWN * 32;
-  STEEL_CONST int kLT = (BK == 96 || BK == 192) ? 192 : (kThreads & (kThreads - 1)) == 0
+  STEEL_CONST int kLT = (kThreads & (kThreads - 1)) == 0
       ? kThreads
       : (kThreads > 256 ? 256 : (kThreads > 128 ? 128 : 64));
   STEEL_CONST int kVPT = kBN * BK / kLT;
@@ -478,43 +478,6 @@ METAL_FUNC void mma_half(
 }
 #endif
 
-#ifdef MSV_NAX_SQUARE
-template <typename T, typename WT, int BKP, int Depth, bool MAP>
-METAL_FUNC void mma_square(
-    thread NAXTile<float, 2, 2>& dst,
-    const device T* x, const int K,
-    const threadgroup WT* ws, thread NAXTile<T, 2, 2>& rows) {
-  using ext_t = metal::dextents<int, 2>;
-  using str_t = metal::array<int, 2>;
-  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-      32, 32, Depth, false, true, true,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-  tensor<threadgroup WT, ext_t, metal::tensor_inline> bt((threadgroup WT*)ws, ext_t(Depth, 32), str_t{1, BKP});
-  auto b = bt.template slice<Depth, 32>(0, 0);
-  if constexpr (MAP) {
-    auto a = op.template get_left_input_cooperative_tensor<T, WT, float>();
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < 32; i++) a[i] = rows.data[i / 8][i % 8];
-    auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b), float>();
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < 32; i++) c[i] = dst.data[i / 8][i % 8];
-    op.run(a, b, c);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < 32; i++) dst.data[i / 8][i % 8] = c[MSV_NAX_SQUARE == 2 ? i ^ 16 : i];
-  } else {
-    tensor<device T, ext_t, metal::tensor_inline> at((device T*)x, ext_t(Depth, 32), str_t{1, K});
-    auto a = at.template slice<Depth, 32>(0, 0);
-    auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b), float>();
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < 32; i++) c[i] = dst.data[i / 8][i % 8];
-    op.run(a, b, c);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < 32; i++) dst.data[i / 8][i % 8] = c[MSV_NAX_SQUARE == 2 ? i ^ 16 : i];
-  }
-}
-#endif
-
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
 // (the tensor ops of the others are the ones tile_matmad_nax issues).
@@ -528,16 +491,11 @@ METAL_FUNC void sub_step(
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
 #ifdef MSV_NAX_MEMFED
-#ifdef MSV_NAX_SQUARE
-    NAXTile<T, 2, 2> rows;
-    mma_square<T, WT, BKP, 32, false>(Dtile, xn, K, ws, rows);
-#else
     static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
     }
-#endif
 #else
     NAXTile<T, kTM, kTK> Atile;
 
@@ -656,7 +614,7 @@ METAL_FUNC void gather_seg(
   const device T* xn = x + tm * K;
   const threadgroup WT* ws = Ws + tn * BKP;
 
-  #ifdef MSV_NAX_FRINGE
+#ifdef MSV_NAX_FRINGE
   // Only the stored rows count. The last fragment can read ahead inside the same activation matrix.
   const short rounded = (sgp_sm + 15) & ~15;
   const int left = int(desc.w) - row_start - tm;
@@ -668,67 +626,23 @@ METAL_FUNC void gather_seg(
   const short fetched = sgp_sm;
 #endif
   dispatch_bool(fetched == kSM, [&](auto kAlignedM) {
-#if MSV_NAX_BUFFERS >= 2
-    if (loads && K_it > 0) {
-      if (row_live) {
-        loader.fetch(0);
-        loader.store(Ws);
-      } else {
-        loader.zero(Ws);
-      }
-    }
     for (int k = 0; k < K_it; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const int offset = (k & 1) * kBN * BKP;
-      if (loads && k + 1 < K_it) {
-        threadgroup WT* next = Ws + (kBN * BKP - offset);
-        if (row_live) {
-          loader.fetch(MSV_NAX_BUFFERS == 3 ? k : k + 1);
-          loader.store(next);
-        } else {
-          loader.zero(next);
-        }
-      }
-      const threadgroup WT* current = ws + offset;
-#else
-#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
-    if (loads && row_live && K_it > 0) loader.fetch(0);
-#endif
-    for (int k = 0; k < K_it; k++) {
-#if MSV_NAX_AHEAD == 3
-      if (loads && row_live) loader.fetch(k);
-#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
-#ifndef MSV_NAX_AHEAD
           loader.fetch(k);
-#endif
           loader.store(Ws);
-#if defined(MSV_NAX_AHEAD) && MSV_NAX_AHEAD != 3
-          if (k + 1 < K_it) loader.fetch(MSV_NAX_AHEAD == 2 ? k : k + 1);
-#endif
         } else {
           loader.zero(Ws);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      const threadgroup WT* current = ws;
-#endif
 
-#if MSV_NAX_SQUARE == 3
-      if constexpr (kAlignedM.value && G::kBK == 128) {
-        NAXTile<T, 2, 2> rows;
-        mma_square<T, WT, BKP, 128, false>(Dtile, xn, K, ws, rows);
-        xn += G::kBK;
-        continue;
-      }
-#endif
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           sub_step<T, WT, BKP, kAlignedM.value>(
-              Dtile, xn + kk1, current + kk1, K, fetched);
+              Dtile, xn + kk1, ws + kk1, K, fetched);
         }
       }
       xn += G::kBK;

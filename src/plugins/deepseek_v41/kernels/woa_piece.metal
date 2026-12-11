@@ -5,11 +5,7 @@
     // group is the slow part of threadgroup y, so a group's tiles run together (GY 2: a test's planted control that
     // reads the next group's weight). P (meta[0]) of the eight inputs are read; the launch binds the rest to the last
     // part.
-#ifdef DSV41_WIDE_PARTS
-    const device T* parts[16] = {x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15};
-#else
     const device T* parts[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
-#endif
     const int P = int(meta[0]);
     const int G_ = int(w_shape[0]);
     const int N = int(w_shape[1]);
