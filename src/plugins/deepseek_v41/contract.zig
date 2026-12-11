@@ -1582,16 +1582,40 @@ const HcMixPart = struct {
 
 /// hc_mix_sum.metal: each row's mixes from hc_mix_part.metal's simdgroup sums, added from g = 0 as the stock
 /// threadgroup adds its simdgroups, through hc_mix.metal's last statement.
+/// With `split` the launch also runs hc_split's statements on its mixes (pre, post, comb after z).
 const HcMixSum = struct {
-    pub const Params = struct {};
+    pub const Params = struct { split: bool = false };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0) return null;
         var g = metal.Geometry{ .grid = .{ 32, ci(s.rows), 1 }, .tg = .{ 32, 8, 1 } };
         g.out(&.{ ci(s.rows), MIX }, .float32);
+        if (p.split) {
+            g.out(&.{ ci(s.rows), HC }, .float32);
+            g.out(&.{ ci(s.rows), HC }, .float32);
+            g.out(&.{ ci(s.rows), HC, HC }, .float32);
+        }
         g.int("TG", 1024);
         g.int("N", HC * DIM);
+        if (p.split) {
+            g.int("HC", HC);
+            g.int("ITERS", ITERS);
+        }
         return g;
+    }
+
+    /// The split's baseline: the sum launch, then hc_split on its z.
+    pub fn replaced(k: anytype) ![]const u8 {
+        var stock = metal.Rig.init(k.scratch());
+        defer stock.deinit();
+        try stock.launch(&hcg_sum_l, geometry(.{}, k.shape).?, k.args[0..5]);
+        const z = held(stock.output(0));
+        defer _ = mlx.mlx_array_free(z);
+        var all: std.ArrayList(u8) = .empty;
+        try all.appendSlice(k.arena.allocator(), stock.outputBytes());
+        try stock.launch(&split_l, HcSplit.geometry(.{}, .{ .rows = k.shape.rows, .n = DIM, .k = HC }).?, &.{ z, k.args[4] });
+        try all.appendSlice(k.arena.allocator(), stock.outputBytes());
+        return all.items;
     }
 
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
@@ -1622,13 +1646,14 @@ const HcMixSum = struct {
         }
     }
 
-    pub fn count(_: Params, s: Shape) usize {
-        return s.rows * MIX;
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * MIX + if (p.split) HcSplit.count(.{}, s) else 0;
     }
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
         const eps = spec.roundTo(.f32, k.in(4)[0]);
-        for (0..k.shape.rows) |l| {
+        const L = k.shape.rows;
+        for (0..L) |l| {
             const ss = sum.of(k.in(1)[l * HCG ..][0..HCG]);
             const r = 1 / @sqrt(ss / @as(f64, HC * DIM) + eps);
             for (0..MIX) |m| {
@@ -1640,6 +1665,19 @@ const HcMixSum = struct {
                 mag[l * MIX + m] = mg * @abs(r * k.in(2)[m]) + @abs(d * r * k.in(2)[m]) / 2;
             }
         }
+        if (!k.p.split) return;
+        // The split reads the f32 mixes, as the kernel's statements do.
+        var zr: [MIX]f64 = undefined;
+        var pk: [2 * HC + HC * HC]f64 = undefined;
+        const o = out[L * MIX ..];
+        for (0..L) |l| {
+            for (&zr, out[l * MIX ..][0..MIX]) |*v, w| v.* = spec.roundTo(.f32, w);
+            splitRow(&zr, spec.roundTo(.f32, k.in(4)[1]), sum, &pk);
+            @memcpy(o[l * HC ..][0..HC], pk[0..HC]);
+            @memcpy(o[L * HC + l * HC ..][0..HC], pk[HC .. 2 * HC]);
+            @memcpy(o[2 * L * HC + l * HC * HC ..][0 .. HC * HC], pk[2 * HC ..]);
+        }
+        for (mag[L * MIX ..], o) |*m, w| m.* = @abs(w);
     }
 };
 
@@ -5269,6 +5307,7 @@ const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "
 const hcg_part_l = metal.Launch{ .name = "dsv41_hc_mix_part", .inputs = &.{ "x", "fn" }, .outputs = &.{ "part", "pss" }, .source = hc_mix_g.part_source, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const hcg_part_norm_l = metal.Launch{ .name = "dsv41_hc_mix_part_norm", .inputs = &.{ "x", "fn", "eps", "cpre", "w", "w2" }, .outputs = &.{ "part", "pss", "h_out", "h2" }, .source = hc_mix_g.part_source, .header = "#define HC_NORM 1\n", .tg_bytes = 4 * 32, .offline = false, .min_gen = 17 };
 const hcg_sum_l = metal.Launch{ .name = "dsv41_hc_mix_sum", .inputs = &.{ "part", "pss", "scale", "base", "eps" }, .outputs = &.{"z"}, .source = hc_mix_g.sum_source, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const hcg_sum_split_l = metal.Launch{ .name = "dsv41_hc_mix_sum_split", .inputs = hcg_sum_l.inputs, .outputs = &.{ "z", "pre", "post", "comb" }, .source = hc_mix_g.sum_source, .header = "#define HC_SPLIT 1\n", .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const mix_norm_tiled_l = metal.Launch{ .name = "dsv41_hc_mix_norm_tiled", .inputs = mix_norm_l.inputs, .outputs = mix_norm_l.outputs, .source = hc_tiles.source, .header = hc_tiles.norm_header, .tg_bytes = 4 * (8 * 6 + 8) * 32, .offline = false, .min_gen = 17 };
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
 const rope_pairs_l = launch("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "", 0, 1024, false);
@@ -6157,6 +6196,17 @@ fn registerStreamed(set: *kc.Set) !void {
         .out = .f32,
         .served = hcg_served,
     });
+    try kit.add(set, HcMixSum, &hcg_sum_split_l, .{ .split = true }, .{
+        .name = "dsv41 hc_mix_sum with the split (dsv41-hc-mix-g)",
+        .nax = true,
+        .accum = .f32,
+        .depth = hcgSumDepth,
+        .ops = 4 + sinkhorn_ops,
+        .out = .f32,
+        .served = hcg_served,
+        .replaces = "hc_mix_sum then hc_split",
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the split's exp and 39 normalizations follow the sums" },
+    });
     const mix_norm_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } };
     inline for (.{ hc_tiles.Plan.off, hc_tiles.Plan.r8 }) |tile| inline for (.{ true, false }) |h2| try kit.add(set, HcMixNorm, if (tile == .off) &mix_norm_l else &mix_norm_tiled_l, .{ .h2 = h2, .tile = tile }, .{
         .name = "dsv41 hc_mix_norm (" ++ @tagName(tile) ++ (if (h2) ", two norms)" else ", one norm)"),
@@ -6523,7 +6573,10 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         try Expect.same(rn.c, rn.bytes, &.{ on[0], on[1], on[2] });
         const rs = try ours(HcMixSum, a, &hcg_sum_l, .{}, .{ .rows = 3, .n = DIM, .k = HC * DIM });
         const hc: v41.Hc = .{ .fn_w = try sc.zeros(&.{ MIX, HC * DIM }, .float32), .scale = rs.c.args[2], .base = rs.c.args[3] };
-        try Expect.same(rs.c, rs.bytes, &.{try v41.hcMixGSum(&sc, m, rs.c.args[0], rs.c.args[1], &hc, rs.c.args[4], false)});
+        try Expect.same(rs.c, rs.bytes, &.{(try v41.hcMixGSum(&sc, m, rs.c.args[0], rs.c.args[1], &hc, rs.c.args[4], false, false)).z});
+        const rq = try ours(HcMixSum, a, &hcg_sum_split_l, .{ .split = true }, .{ .rows = 3, .n = DIM, .k = HC * DIM });
+        const q = try v41.hcMixGSum(&sc, m, rq.c.args[0], rq.c.args[1], &hc, rq.c.args[4], false, true);
+        try Expect.same(rq.c, rq.bytes, &.{ q.z, q.sp.?.pre, q.sp.?.post, q.sp.?.comb });
     }
     {
         const rp = try ours(RopeTailPairs, a, &rope_pairs_l, .{}, .{ .rows = 3, .n = 4, .k = HD });

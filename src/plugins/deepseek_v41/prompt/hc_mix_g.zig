@@ -27,8 +27,7 @@ pub fn serves(tg: usize, rows: usize, hc: usize, d: usize, mixes: usize, dtype: 
 
 var part_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var part_norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var plant_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sum_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 /// The sums by g (`norm`: with the attention side's norm threadgroups).
 pub fn partKernel(norm: bool) !mlx.mlx_fast_metal_kernel {
@@ -40,10 +39,17 @@ pub fn partKernel(norm: bool) !mlx.mlx_fast_metal_kernel {
     return slot.*.?;
 }
 
-/// The sum over g; `plant`: a test's control that adds from the last g (other words on data that rounds).
-pub fn sumKernel(plant: bool) !mlx.mlx_fast_metal_kernel {
-    const slot = if (plant) &plant_kernel else &sum_kernel;
-    if (slot.* == null) slot.* = try dz.buildKernel(if (plant) "dsv41_hc_mix_sum_plant" else "dsv41_hc_mix_sum", &.{ "part", "pss", "scale", "base", "eps" }, &.{"z"}, sum_source, if (plant) "#define HC_MIX_G_PLANT 1\n" else "");
+/// The sum over g; `split`: with hc_split's statements after it (pre, post, comb); `plant`: a test's control that adds
+/// from the last g (other words on data that rounds).
+pub fn sumKernel(plant: bool, split: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &sum_kernels[@as(usize, @intFromBool(plant)) * 2 + @intFromBool(split)];
+    if (slot.* == null) {
+        const names = [_][*:0]const u8{ "dsv41_hc_mix_sum", "dsv41_hc_mix_sum_split", "dsv41_hc_mix_sum_plant", "dsv41_hc_mix_sum_split_plant" };
+        const headers = [_][*:0]const u8{ "", "#define HC_SPLIT 1\n", "#define HC_MIX_G_PLANT 1\n", "#define HC_SPLIT 1\n#define HC_MIX_G_PLANT 1\n" };
+        const outs: []const [*:0]const u8 = if (split) &.{ "z", "pre", "post", "comb" } else &.{"z"};
+        const k = @as(usize, @intFromBool(plant)) * 2 + @intFromBool(split);
+        slot.* = try dz.buildKernel(names[k], &.{ "part", "pss", "scale", "base", "eps" }, outs, sum_source, headers[k]);
+    }
     return slot.*.?;
 }
 
