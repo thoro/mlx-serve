@@ -543,6 +543,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
+| `headless` | `?*bool` | `null` | Set through `reportHeadless` during load only for a model with no language model head. Unknown keeps chat warm-up. |
 
 ### `StreamKind` (enum(u8))
 
@@ -1055,6 +1056,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
+| `forward_pooled` | `?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict` | `null` | `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows` holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through `forwardPooledOf`. |
 
 ### `DistOps` (extern struct)
 

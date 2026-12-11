@@ -518,6 +518,8 @@ pub const LoadCtx = extern struct {
     /// Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise.
     /// Read through `distOps()` so older hosts that predate this field read null.
     dist: ?*const DistOps = null,
+    /// Set through `reportHeadless` during load only for a model with no language model head. Unknown keeps chat warm-up.
+    headless: ?*bool = null,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -564,6 +566,10 @@ pub const LoadCtx = extern struct {
     pub fn distOps(c: *const LoadCtx) ?*const DistOps {
         if (c.size < @offsetOf(LoadCtx, "dist") + @sizeOf(?*const DistOps)) return null;
         return c.dist;
+    }
+    pub fn reportHeadless(c: *const LoadCtx) void {
+        if (c.size < @offsetOf(LoadCtx, "headless") + @sizeOf(?*bool)) return;
+        if (c.headless) |out| out.* = true;
     }
 };
 
@@ -632,6 +638,19 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
     try std.testing.expect(!(Caps{}).served_context);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
+test "abi plugin: a headless load reports only to a host that asks" {
+    var headless = false;
+    var ctx: LoadCtx = .{ .model_dir = .{}, .dir = undefined, .parsed = undefined, .headless = &headless };
+    ctx.size = @offsetOf(LoadCtx, "headless");
+    ctx.reportHeadless();
+    try std.testing.expect(!headless);
+    ctx.size = @sizeOf(LoadCtx);
+    ctx.reportHeadless();
+    try std.testing.expect(headless);
+    ctx.headless = null;
+    ctx.reportHeadless();
 }
 
 test "abi plugin: forward_group reads through forwardGroupOf, null past an older table's end" {
@@ -1381,7 +1400,35 @@ pub const EmbedHooks = extern struct {
     size: u32 = @sizeOf(EmbedHooks),
     /// The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`.
     project: ?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict = null,
+    /// `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows`
+    /// holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer
+    /// from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through
+    /// `forwardPooledOf`.
+    forward_pooled: ?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict = null,
+
+    /// The smallest table the loader admits: one built before `forward_pooled`, which reads as absent.
+    pub const min_size: u32 = @offsetOf(EmbedHooks, "forward_pooled");
+
+    /// `forward_pooled`, null on a table whose `size` ends before it.
+    pub fn forwardPooledOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "forward_pooled") {
+        if (h.size < @offsetOf(EmbedHooks, "forward_pooled") + @sizeOf(@FieldType(EmbedHooks, "forward_pooled"))) return null;
+        return h.forward_pooled;
+    }
 };
+
+test "abi plugin: EmbedHooks.forward_pooled reads null past an older plugin's table, and Forward keeps its size" {
+    const T = struct {
+        fn fwd(_: *anyopaque, _: *const Forward, _: Array, _: *ForwardOut) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    var h: EmbedHooks = .{ .forward_pooled = &T.fwd };
+    try std.testing.expect(h.forwardPooledOf() != null);
+    h.size = @offsetOf(EmbedHooks, "forward_pooled");
+    try std.testing.expect(h.forwardPooledOf() == null);
+    // `Forward` is an array element (`step_group`, `verify_group`): its stride stays the one this version froze.
+    try std.testing.expectEqual(std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward)), @sizeOf(Forward));
+}
 
 /// Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`).
 /// The pointers inside remain valid until `ModelTable.unload` returns; plugins may copy this struct by value.
