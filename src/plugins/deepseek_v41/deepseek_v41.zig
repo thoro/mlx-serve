@@ -1966,6 +1966,8 @@ pub const GatherAttn = struct {
     /// `dsv41-attn-order` (`AttnStages`), and the layer's spans' scores and probabilities kept for its pieces to
     /// commit stage by stage (null outside such a layer).
     order: bool = false,
+    /// `dsv41-attn-order-from`: the order engages for chunks from this position on.
+    order_from: usize = 0,
     stages: ?*AttnStages = null,
     pub const FLASH_INS = [_][*:0]const u8{ "q", "kw", "comp", "picks", "meta", "qt", "sink", "scal", "periods" };
     pub const Frag = struct {
@@ -2091,7 +2093,8 @@ pub const GatherAttn = struct {
         if (win.frag) log.info("deepseek_v41: a 32-head rank's attention scores and heads load their keys as fragments, nothing staged (dsv41-attn-win=frag)\n", .{});
         var g = try initWin(win);
         g.order = env.on(.DSV41_ATTN_ORDER);
-        if (g.order) log.info("deepseek_v41: a full piece's spans' attention is evaluated stage by stage (dsv41-attn-order)\n", .{});
+        g.order_from = env.int(.DSV41_ATTN_ORDER_FROM, usize, 0);
+        if (g.order) log.info("deepseek_v41: a full piece's spans' attention is evaluated stage by stage (dsv41-attn-order) from position {d}\n", .{g.order_from});
         return g;
     }
 
@@ -10284,7 +10287,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     var ig_local: A = none;
     defer holdOwned(&ig_local, none);
     // `AttnStages`: where full pieces commit their own spans (`piece_woa`: one `wo_a` launch after a piece's heads).
-    var stages: ?AttnStages = if (piece_woa != null and m.attn_gather != null and m.attn_gather.?.order) try AttnStages.init(gpa, n_spans) else null;
+    var stages: ?AttnStages = if (piece_woa != null and m.attn_gather != null and m.attn_gather.?.order and sp.p0 >= m.attn_gather.?.order_from) try AttnStages.init(gpa, n_spans) else null;
     defer if (stages) |*sg| {
         m.attn_gather.?.stages = null;
         sg.deinit(gpa);
