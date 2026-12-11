@@ -83,8 +83,8 @@ pub const Tune = struct {
     span: u8 = 0,
     /// The order the down pass's simdgroups take its items in: 0 entry by entry, the shared expert's first; 1 column
     /// block by column block (every entry in turn); 2 in runs, a column block's shared passes before each run of the
-    /// routed items in entry order; 3 picks 2 per call where the plan holds more than `dth` entries a thousand slots
-    /// (spread routes), else 1.
+    /// routed items in entry order; 3 picks 2 per call of 16 rows or more where the plan holds more than `dth` entries
+    /// a thousand slots (spread routes), else 1.
     dmix: u8 = 0,
     dth: u16 = 0,
     /// In entry order (`dmix` 2, or 3 where it picks 2) a routed down pass loads its codes 4 bank rows x 128 B at a
