@@ -3235,7 +3235,7 @@ const SoloPlain = struct {
 };
 
 /// Every `dsv41-solo-*` token.
-const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole,dsv41-solo-woa4";
+const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole,dsv41-solo-woa4,dsv41-solo-dense-keep";
 
 test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -3250,6 +3250,7 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
     try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
     try std.testing.expectEqualDeep(pair.m.dense_t, tokens.m.dense_t);
+    try std.testing.expect(pair.layer(2).wo_a.kept.ctx != null and tokens.layer(2).wo_a.kept.ctx != null);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
@@ -3379,6 +3380,25 @@ test "dsv41 solo woa4: dsv41-solo-woa4 gives a single Mac's wo_a (8 groups) the 
     defer fx.deinit();
     try std.testing.expect(fx.m.dense_t.get(.wo_a) == .woa4 and fx.m.dense_t.get(.wq_b) == null);
     try std.testing.expect(ggemm.engaged.contains(.woa4) and !ggemm.engaged.contains(.wqb2));
+}
+
+test "dsv41 solo dense keep: dsv41-solo-dense-keep keeps a single Mac's encoder weights dense from the load; its prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    try std.testing.expect(plain.fx.layer(2).wo_a.kept.ctx == null);
+    const fx = try plain.lifted(gpa, o, "dsv41-solo-dense-keep");
+    defer fx.deinit();
+    // Each linear a wide chunk runs dense is kept, and is the weight `dense` hands the chunk.
+    var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    const ly = fx.layer(2);
+    for ([_]*const dsv41.Lin{ &ly.q_kv.?, &ly.wq_b, &ly.wo_a, &ly.wo_b, &ly.shared_gu.?, &ly.shared[2] }) |l| {
+        try std.testing.expect(l.kept.ctx != null);
+        try std.testing.expectEqual(l.kept.ctx, (try l.dense(&sc, fx.m.act)).ctx);
+    }
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {

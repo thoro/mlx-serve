@@ -2858,7 +2858,8 @@ pub const InitOpts = struct {
     /// A tensor pair's load: the pair's prompt paths that each rank decides for itself, as rank 0's plan does the rest
     /// (`TpPlan.forLeader`). A test fixture sets the model's fields itself.
     pair_line: bool = false,
-    /// Whether the load keeps the encoder layers' dense weights (`keepDense`); null: a tensor pair's load does.
+    /// Whether the load keeps the encoder layers' dense weights (`keepDense`); null: a tensor pair's load does, and a
+    /// single Mac's under `dsv41-solo-dense-keep`.
     dense_keep: ?bool = null,
 };
 
@@ -3307,7 +3308,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.lhs_gu = try m.own(mlx.mlx_array_new_data(&ks, &[_]c_int{ 1, ci(k) }, 2, .uint32));
     }
     try evalWeights(m);
-    if (opts.dense_keep orelse opts.pair_line) try keepDense(m);
+    if (opts.dense_keep orelse (opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_DENSE_KEEP))) try keepDense(m);
     if (m.pair == null) keepEngramScales(m);
     // the gemv twin's launches for the indexer's linears compiled now, not in a request's first verify.
     if (mlx.streamIsGpu(s)) try warmTwin(m);
@@ -3645,7 +3646,8 @@ pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
 
 /// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
 /// drops (the vision tower on a text load; the DSpark stages when they do not load; a tensor's copy in a shard the
-/// index does not name for it). `pair`: a tensor pair's load, whose kept dense weights and Engram scales it bills too.
+/// index does not name for it). `pair`: a tensor pair's load, whose kept dense weights and Engram scales it bills too;
+/// `dsv41-solo-dense-keep` bills the kept dense weights of any other load.
 pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, pair: bool) !u64 {
     var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
     var scales: u64 = 0;
@@ -3659,7 +3661,7 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     if (useEngramScales(cfg, scales, pair)) total +|= scales;
     // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
-    if (pair) total +|= denseKeepBytes(cfg);
+    if (pair or env.on(.DSV41_SOLO_DENSE_KEEP)) total +|= denseKeepBytes(cfg);
     return total;
 }
 
@@ -24184,6 +24186,11 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     enc.moe_intermediate_size = 32;
     try testing.expect(denseKeepBytes(&enc) > 0);
     const single = try residentDiskBytes(a, dir, &enc, null, 1000, false);
+    try testing.expectEqual(single + 8 + denseKeepBytes(&enc), try residentDiskBytes(a, dir, &enc, null, 1000, true));
+    // A single Mac under dsv41-solo-dense-keep bills them; a pair's bill does not move.
+    const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-dense-keep");
+    defer solo.restore();
+    try testing.expectEqual(single + denseKeepBytes(&enc), try residentDiskBytes(a, dir, &enc, null, 1000, false));
     try testing.expectEqual(single + 8 + denseKeepBytes(&enc), try residentDiskBytes(a, dir, &enc, null, 1000, true));
 }
 
