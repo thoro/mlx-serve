@@ -3260,8 +3260,11 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
     const plain = try SoloPlain.init(gpa, o, 2051);
     defer plain.deinit();
+    const nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+    const calls = nax.fringe_calls;
     const fx = try plain.lifted(gpa, o, null);
     defer fx.deinit();
+    try std.testing.expect(nax.fringe_calls > calls);
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
     try std.testing.expect(fx.m.hc_t == .g and plain.fx.m.hc_t == .off);
     try std.testing.expect(fx.m.moe_csort and fx.m.combine_epi and fx.m.solo_whole and fx.m.solo_fp4_gu);

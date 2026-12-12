@@ -27,11 +27,17 @@ pub const Sorted = struct {
 pub const Widths = struct {
     gate: c_int,
     down: c_int,
+    fringe: bool = false,
 
     pub fn forBanks(n: c_int, experts: c_int, hidden: c_int, inter: c_int, paired: bool) Widths {
+        return forCalls(n, experts, hidden, inter, paired, false);
+    }
+
+    pub fn forCalls(n: c_int, experts: c_int, hidden: c_int, inter: c_int, paired: bool, fringe: bool) Widths {
         return .{
-            .gate = nax.plan(n, experts, hidden, inter, paired).bm,
-            .down = nax.plan(n, experts, inter, hidden, false).bm,
+            .gate = nax.planFor(n, experts, hidden, inter, paired, fringe).bm,
+            .down = nax.planFor(n, experts, inter, hidden, false, fringe).bm,
+            .fringe = fringe,
         };
     }
 };
@@ -81,7 +87,7 @@ pub fn sort(sc: *dz.Scope, x: A, idx: A, wts: A, experts: c_int, bm: Widths) !So
         .w_sorted = try sc.view(out[2], .float32),
         .inv = out[3],
         .k = @intCast(k),
-        .gate_tiles = .{ .tiles = out[4], .count = out[5], .max_tiles = gu, .bm = bm.gate },
-        .down_tiles = .{ .tiles = out[6], .count = out[7], .max_tiles = dn, .bm = bm.down },
+        .gate_tiles = .{ .tiles = out[4], .count = out[5], .max_tiles = gu, .bm = bm.gate, .fringe = bm.fringe },
+        .down_tiles = .{ .tiles = out[6], .count = out[7], .max_tiles = dn, .bm = bm.down, .fringe = bm.fringe },
     };
 }

@@ -7445,7 +7445,7 @@ fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: 
     if (experts < 1 or experts > csort.max_experts) return sortRoutes(sc, x, idx, wts);
     const n: c_int = @intCast(mlx.mlx_array_size(idx));
     const inter = if (e.gu) |gu| @divExact(mlx.getShape(gu.w)[1], 2) else mlx.getShape(e.gate.w)[1];
-    const bm = csort.Widths.forBanks(n, experts, mlx.getShape(x)[1], inter, e.gu != null);
+    const bm = csort.Widths.forCalls(n, experts, mlx.getShape(x)[1], inter, e.gu != null, m.solo_prompt);
     const r = try csort.sort(sc, x, idx, wts, experts, bm);
     if (csort_calls == 0) log.info("[dsv41-moe-csort] engaged on rank {d}: {d} pairs, {d} experts, gate/up BM {d}, down BM {d}\n", .{ if (m.tp) |tp| tp.rank else 0, n, experts, bm.gate, bm.down });
     csort_calls += 1;
@@ -16394,6 +16394,12 @@ const FfnFixture = struct {
         f.sc = Scope.init(gpa, mlx.gpuStream());
         f.m = undefined;
         f.m.moe_csort = false;
+        f.m.solo_prompt = false;
+        f.m.pair_line = false;
+        f.m.solo_fp4_gu = false;
+        f.m.solo_whole = false;
+        f.m.moe_sb = false;
+        f.m.combine_epi = false;
         f.m.tp = null;
         f.m.dec = .{};
         f.m.cfg = .{};

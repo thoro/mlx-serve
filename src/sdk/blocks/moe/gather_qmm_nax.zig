@@ -31,7 +31,8 @@ fn callsNow() Calls {
 
 pub const FRINGE_HEADER = "#define MSV_NAX_MEMFED 1\n#define MSV_NAX_FRINGE 1\n" ++ NAX_HEADER;
 
-fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
+fn headerFor(comptime tail: [:0]const u8, fringe: bool) [*:0]const u8 {
+    if (fringe) return FRINGE_HEADER ++ tail;
     return switch (callsNow()) {
         .k16 => NAX_HEADER ++ tail,
         .deep => "#define MSV_NAX_K32 1\n" ++ NAX_HEADER ++ tail,
@@ -46,15 +47,15 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
 
 /// Frees the gather kernels: the next call builds them for `calls`.
 pub fn dropKernels() void {
-    for ([_]*?mlx.mlx_fast_metal_kernel{ &mm_kernel, &mapped_kernel, &paired_kernel }) |slot| {
+    for ([_]*[2]?mlx.mlx_fast_metal_kernel{ &mm_kernel, &mapped_kernel, &paired_kernel }) |slots| for (slots) |*slot| {
         if (slot.*) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         slot.* = null;
-    }
+    };
 }
 
 /// `db2`: `db` with two K steps of weight loads in flight (`gather_db`'s DEPTH 2); `sb`: `db` on one weight buffer, the
 /// next step's words in registers (DEPTH 3). The same words as `db`; no shape picks them.
-pub const Plan = struct { sched: enum { seg, db, db2, sb }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
+pub const Plan = struct { sched: enum { seg, db, db2, sb }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, fringe: bool = false };
 pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
@@ -65,14 +66,15 @@ pub const Act = enum { chain, f32 };
 const CanaryKey = struct { plan: Plan, bits: u32, group: u32, align_n: bool, align_k: bool, mx: bool, act: Act = .chain, whole: bool = false };
 const MmKey = struct { rows: c_int, n: c_int, k: c_int, max_tiles: c_int, plan: Plan, bits: u32, group: u32, mx: bool, mapped: bool = false, paired: bool = false, weighted: bool = false, limit: u32 = 0, esc: u32 = 0, act: Act = .chain, whole: bool = false };
 var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var mm_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var mapped_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var mm_kernel: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var mapped_kernel: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var paired_kernel: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 var canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var mapped_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var paired_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var weighted_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var fringe_logged = false;
+pub var fringe_calls: usize = 0;
 var engaged_logged = false;
 var mapped_engaged_logged = false;
 var paired_engaged_logged = false;
@@ -82,13 +84,25 @@ var paired_engaged_logged = false;
 /// 0.32.3 schedules row tiles itself and the plain db 96-row tile-on-x layout is the one
 /// that still beats it. The paired gate/up kernel keeps seg 128.
 pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan {
+    return planFor(rows, experts, k, n, paired, false);
+}
+
+/// A caller can request the memory-fed kernel with fringe loads on its own tiles. Both the canary key and
+/// the kernel cache distinguish it from the process default.
+pub fn planFor(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, fringe: bool) Plan {
+    var p = choosePlan(rows, experts, k, n, paired, fringe);
+    p.fringe = fringe and p.sched == .seg;
+    return p;
+}
+
+fn choosePlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, fringe: bool) Plan {
     if (@rem(k, 64) != 0 or @rem(n, 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = @divTrunc(rows, @max(experts, 1));
     // Memory-fed calls are the seg gather's: with them its 128-row tiles pass the double-buffered ones on a plain gather.
-    if (!paired and per_expert >= 96 and switch (callsNow()) {
+    if (!paired and per_expert >= 96 and (fringe or switch (callsNow()) {
         .memfed, .memfed_swapped, .fringe, .fringe_wrong => true,
         else => false,
-    }) return memfed_plan;
+    })) return memfed_plan;
     // A prompt's few rows an expert (a replay's 128 rows over 384 experts): the weight reads bound it, so the
     // smallest tile wastes the least tensor work.
     if (per_expert < 4) return .{ .sched = .db, .bm = 32, .bk = 64, .gx = 0, .pad = 0 };
@@ -129,11 +143,11 @@ fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_
     return ss[0] == ws[0] and ss[1] == ws[1] and ss[2] == @divTrunc(xs[2], @as(c_int, @intCast(group)));
 }
 
-fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
+fn kernel(scan: bool, fringe: bool) !mlx.mlx_fast_metal_kernel {
     if (scan) {
         if (scan_kernel) |v| return v;
     } else {
-        if (mm_kernel) |v| return v;
+        if (mm_kernel[@intFromBool(fringe)]) |v| return v;
     }
     const in_names_scan = [_][*:0]const u8{ "idx", "params" };
     const out_names_scan = [_][*:0]const u8{ "tiles", "tile_count" };
@@ -146,14 +160,14 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     const value = if (scan)
         mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax_scan.metal"), NAX_HEADER, true, false)
     else
-        mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), headerFor(""), true, false);
+        mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), headerFor("", fringe), true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
-    if (scan) scan_kernel = value else mm_kernel = value;
+    if (scan) scan_kernel = value else mm_kernel[@intFromBool(fringe)] = value;
     return value;
 }
 
-fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
-    const slot = if (paired) &paired_kernel else &mapped_kernel;
+fn mapKernel(paired: bool, fringe: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &(if (paired) &paired_kernel else &mapped_kernel)[@intFromBool(fringe)];
     if (slot.*) |v| return v;
     const names = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" };
     const outs = [_][*:0]const u8{"y"};
@@ -161,7 +175,7 @@ fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(ins_vec);
     const outs_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(outs_vec);
-    const header = headerFor(kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal"));
+    const header = headerFor(kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal"), fringe);
     const value = mlx.mlx_fast_metal_kernel_new(if (paired) "msv_gqmm_affine_pair" else "msv_gqmm_affine_map", ins_vec, outs_vec, kernelSource("kernels/moe/gather_qmm_nax_mapped.metal"), header, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = value;
@@ -173,6 +187,11 @@ pub const Tiles = struct {
     count: mlx.mlx_array,
     max_tiles: c_int,
     bm: c_int = 0,
+    fringe: bool = false,
+
+    fn wantsFringe(t: ?Tiles) bool {
+        return t != null and t.?.fringe;
+    }
 
     pub fn capacity(m: c_int, e: c_int, bm: c_int) c_int {
         return @divTrunc(m + bm - 1, bm) + @min(e, m);
@@ -205,7 +224,7 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try kernel(true), in_vec, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try kernel(true, false), in_vec, cfg, s));
     if (mlx.mlx_vector_array_size(outs) != 2) return error.MetalKernelBadOutputCount;
     const tiles = try outputAt(outs, 0);
     errdefer _ = mlx.mlx_array_free(tiles);
@@ -314,7 +333,7 @@ fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: 
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, esc.gate orelse sigtab, esc.up orelse sigtab, wtArg(row_wt) };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .esc = esc.bits(), .weighted = row_wt.ctx != null, .act = if (pair) |v| v.act else .chain, .whole = whole });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
+    return applyOne(try mapKernel(pair != null, p.fringe), &inputs, cfg, s);
 }
 
 fn applyOne(k: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -356,7 +375,7 @@ fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), t.tiles, t.count, params };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    return applyOne(try kernel(false), &inputs, cfg, s);
+    return applyOne(try kernel(false, p.fringe), &inputs, cfg, s);
 }
 
 fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
@@ -512,12 +531,13 @@ fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null, prompt)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = forced orelse plan(xs[0], ws[0], xs[2], ws[1], false);
+    const p = forced orelse planFor(xs[0], ws[0], xs[2], ws[1], false, Tiles.wantsFringe(pre_tiles));
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
     const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
-    if (!fringe_logged and p.sched == .seg and callsNow() == .fringe) {
+    if (p.fringe) fringe_calls += 1;
+    if (!fringe_logged and p.sched == .seg and (p.fringe or callsNow() == .fringe)) {
         fringe_logged = true;
         log.info("[gather-nax] fringe engaged M={d} E={d} N={d} K={d}\n", .{ xs[0], ws[0], ws[1], xs[2] });
     }
@@ -700,10 +720,10 @@ fn armedMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream) 
     return ok;
 }
 
-fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, paired: bool) CanaryKey {
+fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, paired: bool, fringe: bool) CanaryKey {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], ws[1], paired);
+    const p = planFor(mlx.getShape(idx)[0], ws[0], xs[2], ws[1], paired, fringe);
     return .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
 }
 
@@ -719,7 +739,7 @@ pub fn sortedGatherMappedPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx
 pub fn sortedGatherMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, whole: bool, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
-    const key = mappedKey(x, w, idx, bits, group, mx, false);
+    const key = mappedKey(x, w, idx, bits, group, mx, false, Tiles.wantsFringe(pre_tiles));
     var mk = key;
     mk.whole = whole;
     if (!armed(key, s) or !armedMapped(mk, false, false, s)) return null;
@@ -762,7 +782,7 @@ fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, s
     if (!scales.fits(mlx.getShape(w)[0], mlx.mlx_array_dtype(x))) return null;
     if (!validWt(row_wt, idx)) return null;
     const weighted = row_wt != null;
-    const key = mappedKey(x, w, idx, bits, group, mx, true);
+    const key = mappedKey(x, w, idx, bits, group, mx, true, false);
     if (!armed(key, s) or !armedMapped(key, false, false, s) or !armedMapped(key, true, weighted, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = up_w, .sc = up_sc, .bi = up_bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .scales = scales }, null, false, bits, group, mx, key.plan, s);
     if (scales.bits() != 0) {
@@ -802,7 +822,7 @@ pub fn sortedGateUpFusedPlanned(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx
     const xs = mlx.getShape(x);
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
-    const p = plan_in orelse plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
+    const p = plan_in orelse planFor(mlx.getShape(idx)[0], ws[0], xs[2], n, true, Tiles.wantsFringe(pre_tiles));
     const weighted = row_wt != null;
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     var mk = key;
@@ -850,6 +870,17 @@ test "segmented NAX sorted gather: a failed canary keeps an earlier op's latch a
     try std.testing.expect(!armed(key, s));
     try std.testing.expect(mlx.latchingFaultFiredForTest());
     try std.testing.expect(!mlx.errorPending());
+}
+
+test "segmented NAX sorted gather keeps a caller's fringe tiles local" {
+    const d = env.override(.MLX_SERVE_DIAG, null);
+    defer d.restore();
+    const plain = plan(8192 * 6, 384, 2304, 5120, false);
+    try std.testing.expect(plain.sched == .db and !plain.fringe);
+    const down = planFor(8192 * 6, 384, 2304, 5120, false, true);
+    try std.testing.expect(down.sched == .seg and down.bm == 128 and down.fringe);
+    try std.testing.expect(planFor(8192 * 6, 384, 5120, 2304, true, true).fringe);
+    try std.testing.expectEqualDeep(plain, plan(8192 * 6, 384, 2304, 5120, false));
 }
 
 test "segmented NAX sorted gather planner selects measured shape classes" {
