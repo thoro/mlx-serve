@@ -1980,6 +1980,7 @@ const VerifyArm = struct {
 
 /// One arm of the comp batch / idx short / proj verify / hc h first test: fresh states, today's path against the arm's.
 fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBatch, arm: VerifyArm, plain_rows: bool) !void {
+    errdefer std.debug.print("[verify-comp-batch] 16-state arm failed {any}, plain one-row words {}\n", .{ arm, plain_rows });
     const comp = arm.comp;
     const proj = arm.proj;
     m.dec_batch = batch;
@@ -1994,6 +1995,7 @@ fn compBatchArm(m: *dsv41.Dsv41Model, gpa: std.mem.Allocator, batch: dsv41.DecBa
     var keep: [16]usize = undefined;
     // Each round keeps about half of a state's rows, so the open groups and their rollback rows move between rounds.
     for ([_]usize{ 0, 3, 2, 4, 0 }, 0..) |rows, s| {
+        errdefer std.debug.print("[verify-comp-batch] 16-state verify round {d} failed\n", .{s});
         for (&blocks, &chunks, &keep, 0..) |*b, *ch, *kp, k| {
             const w = if (rows > 0) rows else 1 + (k + s) % 4;
             for (b[0..w], 0..) |*t, j| t.* = @intCast((s * 131 + k * 17 + j * 7 + 3) % 1000);
@@ -3314,6 +3316,19 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
     try std.testing.expectEqualDeep(pair.m.dense_t, tokens.m.dense_t);
     try std.testing.expect(pair.layer(2).wo_a.kept.ctx != null and tokens.layer(2).wo_a.kept.ctx != null);
+}
+
+test "dsv41 solo defaults: only the full release widths get the automatic prompt kernels" {
+    const Mode = @import("../prompt/solo.zig").Mode;
+    const whole = try releaseConfig();
+    try std.testing.expectEqual(Mode.all, Mode.all.forWidths(&whole));
+    try std.testing.expectEqual(Mode.off, Mode.off.forWidths(&whole));
+    inline for (.{ "hidden_size", "num_attention_heads", "moe_intermediate_size" }) |field| {
+        var sliced = whole;
+        @field(sliced, field) /= 2;
+        try std.testing.expectEqual(Mode.off, Mode.all.forWidths(&sliced));
+        try std.testing.expectEqual(Mode.isolated, Mode.isolated.forWidths(&sliced));
+    }
 }
 
 test "dsv41 solo cache: spare capacity can differ but the last live word and row count must match" {

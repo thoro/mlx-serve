@@ -58,18 +58,6 @@ test "dsv41 solo defaults respect the off switch, isolated lifts and split loads
     try std.testing.expectEqual(Mode.off, Mode.select(true));
 }
 
-test "dsv41 solo defaults: only the full head and expert widths get the release prompt kernels" {
-    var cfg = .{ .hidden_size = @as(u32, 5120), .num_attention_heads = @as(u32, 64), .moe_intermediate_size = @as(u32, 2304) };
-    try std.testing.expectEqual(Mode.all, Mode.all.forWidths(&cfg));
-    try std.testing.expectEqual(Mode.off, Mode.off.forWidths(&cfg));
-    cfg.num_attention_heads /= 2;
-    try std.testing.expectEqual(Mode.off, Mode.all.forWidths(&cfg));
-    cfg.num_attention_heads = 64;
-    cfg.moe_intermediate_size /= 2;
-    try std.testing.expectEqual(Mode.off, Mode.all.forWidths(&cfg));
-    try std.testing.expectEqual(Mode.isolated, Mode.isolated.forWidths(&cfg));
-}
-
 test "dsv41 solo memory: a 384 GiB minimum for the extra copies and enlarged pool" {
     try std.testing.expect(!roomForCopies(0));
     try std.testing.expect(!roomForCopies((384 << 30) - 1));
