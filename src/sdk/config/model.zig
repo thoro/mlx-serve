@@ -1110,9 +1110,10 @@ pub const ModelConfig = struct {
         return self.caps().prefill_width_follows_company and self.tensorPair();
     }
 
-    /// Keep MLX's buffer pool between prompt chunks (`Caps.prefill_keep_pool`, on a tensor pair).
+    /// Keep MLX's buffer pool between prompt chunks (`Caps.prefill_keep_pool`, on a tensor pair; outside a tensor split
+    /// under `dsv41-solo-pool`).
     pub fn prefillKeepsPool(self: *const ModelConfig) bool {
-        return self.caps().prefill_keep_pool and self.tensorPair();
+        return self.caps().prefill_keep_pool and (self.tensorPair() or (self.dist_shard == null and env.on(.DSV41_SOLO_POOL)));
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
@@ -4722,6 +4723,27 @@ test "prefillWidthFollowsCompany and prefillKeepsPool come from the plugin caps,
     try std.testing.expect(!other.prefillWidthFollowsCompany() and !other.prefillKeepsPool());
     other.dist_shard = .{ .rank = 0, .size = 4 };
     try std.testing.expect(!other.prefillWidthFollowsCompany() and !other.prefillKeepsPool());
+}
+
+test "prefillKeepsPool: outside a tensor split dsv41-solo-pool keeps the pool; a tensor split's answer does not move" {
+    var b: plugin_config.Binding = .{ .table = undefined, .parsed = .{} };
+    b.parsed.caps.prefill_keep_pool = true;
+    var c: ModelConfig = .{ .plugin = &b, .model_type = "deepseek_v41" };
+    {
+        const unset = env.override(.MLX_SERVE_DIAG, null);
+        defer unset.restore();
+        try std.testing.expect(!c.prefillKeepsPool());
+    }
+    const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-pool");
+    defer solo.restore();
+    try std.testing.expect(c.prefillKeepsPool());
+    c.dist_shard = .{ .rank = 0, .size = 2 };
+    try std.testing.expect(c.prefillKeepsPool());
+    c.dist_shard = .{ .rank = 0, .size = 4 };
+    try std.testing.expect(!c.prefillKeepsPool());
+    c.dist_shard = null;
+    b.parsed.caps.prefill_keep_pool = false;
+    try std.testing.expect(!c.prefillKeepsPool());
 }
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {

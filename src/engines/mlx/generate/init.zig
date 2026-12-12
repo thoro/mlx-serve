@@ -1400,16 +1400,18 @@ test "prefill buffer pool stays past the final chunk while it has room, and clea
     defer mem.* = saved;
     var tok: Tokenizer = undefined;
     var first: ?u32 = null;
-    for (std.enums.values(Case)) |case| {
+    for ([_]bool{ true, false }) |pair| for (std.enums.values(Case)) |case| {
         try b.xfm.resetCache();
         const cap = env.override(.MLX_SERVE_CACHE_LIMIT, if (case == .uncapped) "0" else "1048576");
         defer cap.restore();
         // A pool over its cap stays too, while the machine has room for it.
         const over = case == .over_cap or case == .over_cap_tight;
         b.xfm.config.plugin.?.parsed.caps.prefill_keep_pool = case != .ordinary;
-        // The cap holds on a tensor pair.
-        b.xfm.config.dist_shard = .{ .rank = 0, .size = 2 };
+        // The cap holds on a tensor pair, and outside a tensor split under dsv41-solo-pool.
+        b.xfm.config.dist_shard = if (pair) .{ .rank = 0, .size = 2 } else null;
         defer b.xfm.config.dist_shard = null;
+        const solo = env.override(.MLX_SERVE_DIAG, if (pair) null else "dsv41-solo-pool");
+        defer solo.restore();
         mem.* = .{
             .device_working_set = 1 << 30,
             .machine_free = .{ .idle = if (case == .tight or case == .over_cap_tight) 0 else 1 << 30, .request = 1 << 30 },
@@ -1437,7 +1439,7 @@ test "prefill buffer pool stays past the final chunk while it has room, and clea
         const kept = case == .retained or case == .over_cap or case == .failed or case == .cancelled;
         try testing.expectEqual(@as(?usize, if (kept) 0 else 1), tick.clears);
         try testing.expectEqual(@as(usize, if (case == .retained or case == .over_cap) 0 else if (kept) 1 else 2), test_pool_clears);
-    }
+    };
 }
 
 test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
