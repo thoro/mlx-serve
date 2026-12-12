@@ -2948,6 +2948,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp = opts.tp;
     m.tp_moe_rows = opts.tp_moe_rows;
     const line = opts.pair_line;
+    m.solo_prompt = solo_mode == .all;
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
     m.tp_sum = opts.tensor.sum;
     m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
@@ -2956,7 +2957,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.seq_split = if (opts.tp) |tp| tp.size == 2 and opts.tensor.seq_split else false;
     m.engram_run = m.seq_split and mlx.streamIsGpu(s) and device.naxAvailable();
     m.engram_ragged = m.seq_split;
-    m.compress_run = m.seq_split;
+    m.compress_run = m.seq_split or m.solo_prompt;
     m.seq_halves = m.seq_split and opts.tensor.seq_halves;
     m.seq_hide = m.seq_halves and opts.tensor.seq_hide;
     m.seq_ced = m.seq_halves and opts.tensor.seq_ced;
@@ -2967,7 +2968,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tail_ride = opts.tensor.tail_ride;
     m.tail_ahead = env.on(.DSV41_TAIL_AHEAD);
     m.pair_line = line;
-    m.solo_prompt = solo_mode == .all;
     if (m.solo_prompt) log.info("[dsv41] single-Mac prompt defaults enabled\n", .{});
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
@@ -3201,13 +3201,13 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     m.router16 = (solo_mode == .all or (opts.pair_line and env.on(.DSV41_ROUTER_16))) and mlx.streamIsGpu(s) and device.naxAvailable();
     if (m.router16) log.info("[dsv41] wide routers take bf16 rows and f16 weights on the matrix unit (dsv41-router-16)\n", .{});
-    m.rope_pairs = opts.pair_line and mlx.streamIsGpu(s) and env.on(.DSV41_ROPE_PAIRS);
+    m.rope_pairs = (m.solo_prompt or (opts.pair_line and env.on(.DSV41_ROPE_PAIRS))) and mlx.streamIsGpu(s);
     if (m.rope_pairs) log.info("[dsv41] wide query tails roped by pair, one angle a row and pair (dsv41-rope-pairs)\n", .{});
     // MLX takes the f32 projections to the matrix unit only with TF32 on; its other split is not this one.
-    m.comp_mem16 = opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable() and device.tf32Matmul() and env.on(.DSV41_COMP_MEM16);
+    m.comp_mem16 = (m.solo_prompt or (opts.pair_line and env.on(.DSV41_COMP_MEM16))) and mlx.streamIsGpu(s) and device.naxAvailable() and device.tf32Matmul();
     m.comp_ultra = gpuUltra();
-    if (m.comp_mem16) log.info("[dsv41] split layers' compressor spans in one launch on bf16 operands (dsv41-comp-mem16)\n", .{});
-    m.resident_hc_fuse = opts.pair_line and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
+    if (m.comp_mem16) log.info("[dsv41] compressor spans in one launch on bf16 operands (dsv41-comp-mem16)\n", .{});
+    m.resident_hc_fuse = (opts.pair_line or m.solo_prompt) and !opts.streamed_experts and mlx.streamIsGpu(s) and hcf_k != null;
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.verify_hc_fuse = opts.tp != null and mlx.streamIsGpu(s) and hcf_k != null and
         cfg.hidden_size % m.hc_tg == 0 and env.on(.DSV41_VERIFY_HC_FUSE);
@@ -5112,6 +5112,10 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
     const gathered = try attnGather(sc, m, ly.sink, q, pj.qt, keys_w, wp, comp_rows, topk, scale, want_grouped);
     // The heads unroped (`qt` set): a core other than the gather reads the whole roped heads.
     if (gathered == null and pj.qt.ctx != null) q = try ropeTail(sc, m, q, ropeFor(m, li).fwd, pos, 1.0);
+    if (gathered == null and f16_core and comp_rows.ctx != null and sh.comp16.ctx != null and m.solo_prompt) {
+        if (solo_cast_calls == 0) log.info("[dsv41] f16 attention reuses the compressed rows at layer {d}\n", .{li});
+        solo_cast_calls += 1;
+    }
     const o = if (gathered) |g| blk: {
         sh.grouped = want_grouped != null;
         break :blk g;
@@ -6634,6 +6638,7 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
 }
 
 var solo_pad_calls: usize = 0;
+pub var solo_cast_calls: usize = 0;
 pub var solo_block_calls: usize = 0;
 pub var solo_coded_calls: usize = 0;
 
@@ -11283,7 +11288,14 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // span kept alive by the spans' pending views, and each span's attention and indexer read their own causal prefix
     // (clen) of that one buffer: the same rows from the same compressor calls.
     const comp_first = ly.comp != null and sp.floor == null;
-    const comp_proj = if (packed_in) seq_in.comp else if (seq != null and comp_first) try seqSpanProjection(sc, m, li, sp, seq.?, pa.h, .compress) else none;
+    const comp_proj = if (packed_in)
+        seq_in.comp
+    else if (seq != null and comp_first)
+        try seqSpanProjection(sc, m, li, sp, seq.?, pa.h, .compress)
+    else if (m.solo_prompt and comp_first and sp.offs.len == 0 and n_spans > 1)
+        try seqSpanLocal(sc, m, li, sp, .{ .start = 0, .end = sp.L, .width = sp.L }, pa.h, .compress)
+    else
+        none;
     if (comp_first) {
         if (comp_proj.ctx != null) {
             try compressSpans(m, st, li, comp_proj, sp.p0, sp.span);
@@ -11309,7 +11321,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // finished above (lazy, so unread where every span takes the gather). Sound only while no span compresses in the
     // loop below (`compressed` skips it: `sh.compressed`, a replay's `floor`, no `ly.comp`).
     const clen = if (ly.ratio == 0) 0 else (sp.p0 + sp.L) / ly.ratio;
-    const comp16 = if (m.pair_line and m.attn_f16 and clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(sc, m, st, li, clen), .float16) else none;
+    const comp16 = if ((m.pair_line or m.solo_prompt) and m.attn_f16 and clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(sc, m, st, li, clen), .float16) else none;
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);

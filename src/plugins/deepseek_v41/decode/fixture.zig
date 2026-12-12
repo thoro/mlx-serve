@@ -3266,6 +3266,9 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     defer fx.deinit();
     try std.testing.expect(nax.fringe_calls > calls);
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
+    try std.testing.expect(fx.m.compress_run and fx.m.rope_pairs and fx.m.resident_hc_fuse);
+    try std.testing.expect(!plain.fx.m.compress_run and !plain.fx.m.rope_pairs and !plain.fx.m.resident_hc_fuse);
+    try std.testing.expectEqual(device.tf32Matmul(), fx.m.comp_mem16);
     try std.testing.expect(fx.m.hc_t == .g and plain.fx.m.hc_t == .off);
     try std.testing.expect(fx.m.moe_csort and fx.m.combine_epi and fx.m.solo_whole and fx.m.solo_fp4_gu);
     try std.testing.expect(!plain.fx.m.moe_csort and !plain.fx.m.combine_epi and !plain.fx.m.solo_whole and !plain.fx.m.solo_fp4_gu);
@@ -3283,7 +3286,21 @@ test "dsv41 solo index: two chunks use block picks and the paired int8 scorer wi
     defer fx.deinit();
     try std.testing.expect(fx.m.tp == null and !fx.m.idx_split and fx.m.idx_row_pairs and fx.m.idx_direct_kernel != null);
     try std.testing.expect(plain.m.idx_nax_wide_i8_kernel == null);
+    const csplit = @import("../prompt/comp_split.zig");
+    const saved = csplit.engaged;
+    defer csplit.engaged = saved;
+    csplit.engaged = false;
+    const gather = fx.m.attn_gather;
+    const plain_gather = plain.m.attn_gather;
+    defer fx.m.attn_gather = gather;
+    defer plain.m.attn_gather = plain_gather;
     for ([_]usize{ 0, 2048 }) |pos| {
+        // Force the f16 fallback on the second chunk so it reads the shared cast.
+        if (pos != 0) {
+            plain.m.attn_gather = null;
+            fx.m.attn_gather = null;
+        }
+        const casts = dsv41.solo_cast_calls;
         const in = try Input.of(plain, if (pos == 0) 2048 else 2051);
         defer in.deinit();
         const want = try dsv41.workerStep(plain.m, gpa, in.x, in.pre, pos, false, false);
@@ -3303,6 +3320,8 @@ test "dsv41 solo index: two chunks use block picks and the paired int8 scorer wi
         defer for (got) |v| {
             _ = mlx.mlx_array_free(v);
         };
+        if (pos == 0) try std.testing.expectEqual(fx.m.comp_mem16, csplit.engaged);
+        if (pos != 0) try std.testing.expect(dsv41.solo_cast_calls > casts);
         try std.testing.expect(dsv41.solo_block_calls > picks);
         try std.testing.expectEqual(pos != 0, dsv41.solo_coded_calls > coded);
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
