@@ -2872,7 +2872,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
-    edec.ps().pair_line = opts.pair_line;
+    edec.ps().pair_line = opts.pair_line or solo_mode == .all;
     edec.ps().decode_gcd = env.on(.DSV41_ENGRAM_GCD) and builtin.os.tag.isDarwin();
     if (edec.ps().decode_gcd) log.info("deepseek_v41: dsv41-engram-gcd: a decode pass's Engram read-ahead runs as a GCD work item\n", .{});
     // `dsv41-engram-readers`: the decode reads' pool threads, taken when the pool starts (its first read).
@@ -2949,13 +2949,13 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp_moe_rows = opts.tp_moe_rows;
     const line = opts.pair_line;
     m.solo_prompt = solo_mode == .all;
-    m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
+    m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and (line or m.solo_prompt);
     m.tp_sum = opts.tensor.sum;
     m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
     m.idx_split = opts.tp != null and opts.tensor.idx_split;
     m.idx_group_real = m.idx_split and opts.tensor.idx_group_real;
     m.seq_split = if (opts.tp) |tp| tp.size == 2 and opts.tensor.seq_split else false;
-    m.engram_run = m.seq_split and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.engram_run = (m.seq_split or m.solo_prompt) and mlx.streamIsGpu(s) and device.naxAvailable();
     m.engram_ragged = m.seq_split;
     m.compress_run = m.seq_split or m.solo_prompt;
     m.seq_halves = m.seq_split and opts.tensor.seq_halves;
@@ -2966,7 +2966,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.picks_hide = m.seq_halves and opts.tensor.picks_hide;
     m.plan = opts.tensor.plan;
     m.tail_ride = opts.tensor.tail_ride;
-    m.tail_ahead = env.on(.DSV41_TAIL_AHEAD);
+    m.tail_ahead = m.solo_prompt or env.on(.DSV41_TAIL_AHEAD);
     m.pair_line = line;
     if (m.solo_prompt) log.info("[dsv41] single-Mac prompt defaults enabled\n", .{});
     m.pool_cap_was = pool_cap_was;
@@ -3660,17 +3660,16 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     }
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
-    if (useEngramScales(cfg, scales, pair)) total +|= scales;
     // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
     const mode = solo_prompt.Mode.select(!pair and !cfg.dsv41_streamed);
+    if (useEngramScales(cfg, scales, pair or (mode == .all and solo_prompt.hasRoom()))) total +|= scales;
     if (pair or (mode.on(.DSV41_SOLO_DENSE_KEEP) and solo_prompt.hasRoom())) total +|= denseKeepBytes(cfg);
     return total;
 }
 
-/// Whether a load keeps the Engram tables' scales in RAM: only a tensor pair's (`pair`), whose prompt grid reads them,
-/// where the copy leaves an eighth of RAM available (`engram.scaleCopyFits`).
-fn useEngramScales(c: *const Config, bytes: u64, pair: bool) bool {
-    if (bytes == 0 or c.dsv41_streamed or !pair) return false;
+/// Keep scales for the grid reader where the copy leaves an eighth of RAM available.
+fn useEngramScales(c: *const Config, bytes: u64, grid: bool) bool {
+    if (bytes == 0 or c.dsv41_streamed or !grid) return false;
     const total = std.process.totalSystemMemory() catch return false;
     const used = system.getNonFileMemBytes();
     return used != 0 and engram.scaleCopyFits(bytes, total -| used, total);
@@ -3679,7 +3678,7 @@ fn useEngramScales(c: *const Config, bytes: u64, pair: bool) bool {
 fn keepEngramScales(m: *Dsv41Model) void {
     var bytes: u64 = 0;
     for (m.engrams) |*e| bytes +|= e.table.scaleBytes();
-    if (!useEngramScales(&m.cfg, bytes, m.pair_line)) return;
+    if (!useEngramScales(&m.cfg, bytes, m.pair_line or (m.solo_prompt and solo_prompt.hasRoom()))) return;
     const start = crt.monotonicMs();
     var held: usize = 0;
     for (m.engrams) |*e| {
@@ -11116,12 +11115,13 @@ fn wideStream(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq
     const target = seq != null and m.dsparkTarget(li) != null;
     const inputs = if (target) parts else parts[first..end];
     const input_first: usize = if (target) 0 else first;
-    if (m.engram_run and !target and seq != null) {
+    const solo_run = m.solo_prompt and sp.offs.len == 0 and sp.L % sp.span == 0 and m.dsparkTarget(li) == null;
+    if (m.engram_run and !target and (seq != null or solo_run)) {
+        const r = seq orelse seq_split.Rows{ .start = 0, .end = sp.L, .width = sp.L };
         var es = Scope.init(gpa, m.s);
         defer es.deinit();
-        if (try ownedEngram(&es, m, sp, li, seq.?, inputs)) |x| {
+        if (try ownedEngram(&es, m, sp, li, r, inputs)) |x| {
             try profLap(m, .engram, &.{x});
-            const r = seq.?;
             const pres = if (r.len() == r.width) sp.whole[1] else try padRows(sc, try sc.slice(sp.whole[1], 0, 0, r.len()), r.width);
             return .{ .x = try sc.keep(es.out(x)), .pres = pres };
         }
@@ -13587,7 +13587,21 @@ fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone
 /// is wider than this one.
 fn wideNextRows(m: *const Dsv41Model, st: *const State, p1: usize, chunk: usize) ?usize {
     const a = armedOf(m, st) orelse return null;
-    return wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0);
+    const next = wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0) orelse return null;
+    if (!m.solo_prompt) return next;
+    const read = soloTailRead(m, st, next);
+    log.debug("[dsv41] tail read-ahead at {d} reads {d} of {d} rows\n", .{ p1, read, next });
+    return read;
+}
+
+fn canJoinLead(m: *const Dsv41Model, st: *const State, rows: usize, lead: usize) bool {
+    return (m.plan or (m.solo_prompt and m.engram_run and m.act == .bfloat16)) and planWhole(m, st, rows, lead);
+}
+
+// Reading the entire tail would suppress the lead even when the last expert call would round differently.
+fn soloTailRead(m: *const Dsv41Model, st: *const State, next: usize) usize {
+    const lead = leadRows(next, false);
+    return if (lead != 0 and !canJoinLead(m, st, next, lead)) lead else next;
 }
 
 fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32, images: bool) usize {
@@ -13599,7 +13613,7 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32, images: bo
         m.ced_split == null or st.verify != null or !cedEnabled();
     const cold = if (whole) 0 else leadRows(ids.len, if (armedOf(m, st)) |a| a.covers(st.n, ids.len) else false);
     // chunk_plan.zig: with its Engram rows in the page cache the chunk has nothing to read behind a lead.
-    return if (cold != 0 and m.plan and planWhole(m, st, ids.len, cold) and engramWarm(m, st, ids, cold, images)) 0 else cold;
+    return if (cold != 0 and canJoinLead(m, st, ids.len, cold) and engramWarm(m, st, ids, cold, images)) 0 else cold;
 }
 
 /// `extendIds` of a prompt chunk for `want` (`.last` or `.encode`), its lead (`leadRows`) run first without the
@@ -23090,6 +23104,7 @@ fn planModelForTest(rank: u32) Dsv41Model {
     m.seq_halves = true;
     m.half_wide = false;
     m.plan = true;
+    m.solo_prompt = false;
     m.tail_ride = false;
     m.ced_split = 20;
     m.n_layers = 0;
@@ -23264,6 +23279,25 @@ test "dsv41 plan: wide tails keep their regular router, expert arithmetic and mi
     try testing.expectEqual(@as(?usize, null), promptHalfCut(&m, 16385, SPAN));
 }
 
+test "dsv41 solo lead: warm rows can join only on wide tiles and read-ahead respects a narrow tail" {
+    var m = planModelForTest(0);
+    m.tp = null;
+    m.seq_split = false;
+    m.plan = false;
+    m.act = .bfloat16;
+    m.engram_run = true;
+    m.solo_prompt = true;
+    m.cfg.moe_intermediate_size = 2304;
+    const st: State = .{ .gpa = testing.allocator, .layers = &.{} };
+    try testing.expect(canJoinLead(&m, &st, 8192, 4096));
+    try testing.expect(!canJoinLead(&m, &st, 4096, 2048));
+    try testing.expect(!canJoinLead(&m, &st, 8267, 4096));
+    try testing.expectEqual(4096, soloTailRead(&m, &st, 8267));
+    try testing.expectEqual(2123, soloTailRead(&m, &st, 2123));
+    m.solo_prompt = false;
+    try testing.expect(!canJoinLead(&m, &st, 8192, 4096));
+}
+
 test "dsv41 plan: a chunk runs whole only where it and both its parts run the wide expert tiles under the split" {
     const m = planModelForTest(0);
     var st: State = undefined;
@@ -23419,7 +23453,8 @@ test "deepseek_v41 early Engram gives each rank its own 16k rows and keeps the f
     var map: [rows]u32 = undefined;
     for (&map, 0..) |*x, i| x.* = @intCast(i);
     for (&ids, 0..) |*t, i| t.* = @intCast((i * 13 + i / 37) % rows);
-    for (0..2) |rank| {
+    for (0..3) |rank| {
+        const solo = rank == 2;
         var m = planModelForTest(@intCast(rank));
         m.gpa = gpa;
         m.state_gen = 7;
@@ -23442,7 +23477,19 @@ test "deepseek_v41 early Engram gives each rank its own 16k rows and keeps the f
         const a = m.armed.getPtr(m.state_gen).?;
         // Whether the first table's pages count as cached before any read: its lead is read whole only then.
         const warm = builtin.os.tag.isDarwin() or (layer.table.cached(&.{0}) orelse 0) == 1;
-        try startFirstGrid(&m, a, .{ .rows = width, .next = width, .vision = true }, false);
+        if (solo) {
+            m.tp = null;
+            m.pair = null;
+            m.seq_split = false;
+            m.plan = false;
+            m.solo_prompt = true;
+            m.eg_early = true;
+            m.tail_ahead = true;
+            m.ced_split = null;
+            try m.readFirstEngram(&ids, width, true);
+            try testing.expectEqual(width, a.first_outer);
+            try testing.expect(a.ahead.?.grid_reader and a.ahead.?.first_read and a.ahead.?.warm_map);
+        } else try startFirstGrid(&m, a, .{ .rows = width, .next = width, .vision = true }, false);
         try testing.expectEqual(0, st.hist.items.len);
         const seeded = a.ahead.?;
         const hashed = try engramIds(&m, gpa, st, ids[0..width], true);
@@ -23451,15 +23498,17 @@ test "deepseek_v41 early Engram gives each rank its own 16k rows and keeps the f
         defer gpa.free(original);
         const pf = try engramPrefetch(&m, gpa, st, &.{&layer.table}, ids[0..width], hashed, m.span, true, engramSequenceRows(&m, st, width, m.span));
         try testing.expect(seeded == pf and a.ahead == seeded);
-        for (0..width / 2 / SPAN) |k| {
+        const count: usize = if (solo) width else width / 2;
+        for (0..count / SPAN) |k| {
             const raw = try pf.take(0, 0, k);
             defer raw.deinit(gpa);
             const local = k * SPAN;
-            const at = rank * (width / 4) + local + (if (local >= width / 4) @as(usize, width / 4) else 0);
+            const at = if (solo) local else rank * (width / 4) + local + (if (local >= width / 4) @as(usize, width / 4) else 0);
             for (original[at..][0..SPAN], 0..) |r, i| try testing.expectEqual(@as(u8, @intCast(r)), raw.w[i * 32]);
         }
-        try testing.expectEqual(width / 4 / SPAN, pf.grids[0].lead_spans);
-        if (warm) try testing.expectEqual(engram.ReadOrder.half, pf.grids[0].stats[0].order);
+        const lead: usize = if (solo) 1 else width / 4 / SPAN;
+        try testing.expectEqual(lead, pf.grids[0].lead_spans);
+        if (warm and !solo) try testing.expectEqual(engram.ReadOrder.half, pf.grids[0].stats[0].order);
         const tail = try engramIds(&m, gpa, st, ids[width..], true);
         defer gpa.free(tail);
         try testing.expect(seeded.matches(width, tail, m.span));
@@ -24265,6 +24314,7 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     m.cfg.dsv41_engram_layers[0] = 1;
     m.cfg.dsv41_engram_rows[0] = 4;
     m.tp = null;
+    m.solo_prompt = false;
     var layers = [_]EngramLayer{.{ .layer = 1, .wkv = undefined, .qk = none, .table = try engram.Table.open(a, dir, 0, 1, 4, 64) }};
     defer layers[0].table.close();
     m.engrams = &layers;
@@ -24281,12 +24331,22 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     m.pair_line = true;
     keepEngramScales(&m);
     try testing.expectEqual(0, layers[0].table.scales.len);
-    // Room for the copy: a pair bills and holds them, a single Mac neither.
+    // The disabled single-Mac arm leaves the scales on disk.
     system.reading_override = system.plantVm(total, page, .{ .wired = 0, .anonymous = page, .compressor = 0, .purgeable = 0, .file = 0 });
     m.pair_line = false;
     try testing.expectEqual(baseline, try residentDiskBytes(a, dir, &m.cfg, null, 1000, false));
     keepEngramScales(&m);
     try testing.expectEqual(0, layers[0].table.scales.len);
+    {
+        const defaults = env.override(.MLX_SERVE_DIAG, null);
+        defer defaults.restore();
+        m.solo_prompt = true;
+        const copy: u64 = if (solo_prompt.hasRoom()) 8 else 0;
+        try testing.expectEqual(baseline + copy, try residentDiskBytes(a, dir, &m.cfg, null, 1000, false));
+        keepEngramScales(&m);
+        try testing.expectEqual(copy, layers[0].table.scales.len);
+        m.solo_prompt = false;
+    }
     m.pair_line = true;
     try testing.expectEqual(baseline + 8, try residentDiskBytes(a, dir, &m.cfg, null, 1000, true));
     keepEngramScales(&m);
@@ -24584,8 +24644,10 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
     }
     const widths: []const usize = if (reps == 0) &.{ 2048, 1939, 1792, 1793 } else &.{ 4096, 8192, 16384, 3927, 4062 };
     const nc = k / 64;
-    for (widths) |rows| {
-        const r = seq_split.Rows.init(rows, SPAN, 1);
+    for (widths) |rows| for ([_]bool{ false, true }) |solo| {
+        if (solo and (reps != 0 or rows % SPAN != 0)) continue;
+        m.solo_prompt = solo;
+        const r: seq_split.Rows = if (solo) .{ .start = 0, .end = rows, .width = rows } else seq_split.Rows.init(rows, SPAN, 1);
         const ids = try gpa.alloc(u32, r.len() * nc);
         defer gpa.free(ids);
         var rng = std.Random.DefaultPrng.init(123);
@@ -24637,7 +24699,7 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
                 m.engram_ragged = arm == 1;
                 m.engram_ragged_used = false;
                 const t0 = monoUs();
-                const in = try wideStream(&arm_sc, m, &sp, 1, r);
+                const in = try wideStream(&arm_sc, m, &sp, 1, if (solo) null else r);
                 try evalAll(&.{ in.x, in.pres });
                 if (rep > 0) times[arm][rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1000;
                 try testing.expectEqual(ragged and arm == 1, m.engram_ragged_used);
@@ -24661,7 +24723,7 @@ test "dsv41 engram run keeps the projection and masked stream words on a rank's 
             std.mem.sort(f64, t[0..reps], {}, std.sort.asc(f64));
             std.debug.print("[engram-run] {d} owned rows, arm {d}: {d:.3} ms ({d:.3}-{d:.3}, n={d})\n", .{ r.len(), arm, t[reps / 2], t[0], t[reps - 1], reps });
         };
-    }
+    };
 }
 
 /// What `engramArm` ran: the batch's rows after the write, whether `batchedEngram` joined them, the ms from

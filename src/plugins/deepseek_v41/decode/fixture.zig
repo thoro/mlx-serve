@@ -3272,6 +3272,8 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     try std.testing.expect(fx.m.dense_t.get(.wq_b) == .wqb2 and plain.fx.m.dense_t.get(.wq_b) == null);
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
     try std.testing.expect(fx.m.compress_run and fx.m.rope_pairs and fx.m.resident_hc_fuse);
+    try std.testing.expect(fx.m.eg_early and fx.m.engram_run and fx.m.tail_ahead and edec.ps().pair_line);
+    try std.testing.expect(!fx.m.plan and !plain.fx.m.eg_early and !plain.fx.m.engram_run and !plain.fx.m.tail_ahead);
     try std.testing.expect(!plain.fx.m.compress_run and !plain.fx.m.rope_pairs and !plain.fx.m.resident_hc_fuse);
     try std.testing.expectEqual(device.tf32Matmul(), fx.m.comp_mem16);
     try std.testing.expect(fx.m.hc_t == .g and plain.fx.m.hc_t == .off);
@@ -3332,6 +3334,35 @@ test "dsv41 solo index: two chunks use block picks and the paired int8 scorer wi
         for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
         try expectSameCaches(plain.m, fx.m);
     }
+}
+
+fn soloJoined(gpa: std.mem.Allocator, rows: usize) !void {
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .fused = true };
+    const plain = try loadWith(gpa, o, "dsv41-solo-off");
+    defer plain.deinit();
+    const in = try Input.of(plain, rows);
+    defer in.deinit();
+    const want = try in.steps(gpa, plain.m, &.{ rows / 2, rows });
+    defer for (want) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    const fx = try loadWith(gpa, o, null);
+    defer fx.deinit();
+    const got = try in.step(gpa, fx.m);
+    defer for (got) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+    const a = try cachesOf(gpa, plain.state().layers, none);
+    defer freeF32s(gpa, a);
+    const b = try cachesOf(gpa, fx.state().layers, none);
+    defer freeF32s(gpa, b);
+    try expectSameF32s(a, b);
+}
+
+test "dsv41 solo lead: an 8192-row warm step keeps both cold halves' words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try soloJoined(std.testing.allocator, 8192);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
