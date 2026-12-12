@@ -3268,6 +3268,8 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     defer plain.deinit();
     const nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
     const calls = nax.fringe_calls;
+    const windows = dsv41.solo_window_calls;
+    const ropes = dsv41.solo_rope_calls;
     const paired = dsv41.paired_gu_calls;
     const whole = dsv41.whole_calls;
     const piece = @import("../prompt/woa_piece.zig");
@@ -3277,6 +3279,8 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     const fx = try plain.lifted(gpa, o, null);
     defer fx.deinit();
     try std.testing.expect(nax.fringe_calls > calls);
+    try std.testing.expect(!plain.fx.m.attn_gather.?.direct_window and fx.m.attn_gather.?.direct_window);
+    try std.testing.expect(dsv41.solo_window_calls > windows and dsv41.solo_rope_calls > ropes);
     try std.testing.expect(dsv41.paired_gu_calls > paired and dsv41.whole_calls > whole);
     try std.testing.expect(piece.noted and fx.m.woa_piece and !plain.fx.m.woa_piece);
     try std.testing.expect(fx.m.dense_t.get(.wq_b) == .wqb2 and plain.fx.m.dense_t.get(.wq_b) == null);

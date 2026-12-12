@@ -2159,6 +2159,7 @@ pub const AttnStages = struct {
 };
 
 pub const GatherAttn = struct {
+    direct_window: bool = false,
     qk: mlx.mlx_fast_metal_kernel,
     sm: mlx.mlx_fast_metal_kernel,
     pv: mlx.mlx_fast_metal_kernel,
@@ -2299,11 +2300,17 @@ pub const GatherAttn = struct {
         }
     };
     pub fn init() !GatherAttn {
-        const win = acore.Win.parse(env.span(.DSV41_ATTN_WIN)) orelse return error.AttnWinSetting;
+        return initFor(false);
+    }
+
+    fn initFor(solo: bool) !GatherAttn {
+        const setting = env.span(.DSV41_ATTN_WIN);
+        const win = if (solo and setting == null) acore.Win{ .qk = true, .pv = true } else acore.Win.parse(setting) orelse return error.AttnWinSetting;
         if (win.qk or win.pv or win.pv32) log.info("deepseek_v41: attention reads window keys where they lie: scores {}, heads {}; a 32-head rank's heads in one call: {} (dsv41-attn-win)\n", .{ win.qk, win.pv, win.pv32 });
         if (win.frag4) log.info("deepseek_v41: attention unrolls four score steps and stores grouped heads four channels at a time (dsv41-attn-win=frag4)\n", .{});
         if (win.frag) log.info("deepseek_v41: a 32-head rank's attention scores and heads load their keys as fragments, nothing staged (dsv41-attn-win=frag)\n", .{});
         var g = try initWin(win);
+        g.direct_window = solo and win.qk and win.pv;
         g.order = env.on(.DSV41_ATTN_ORDER);
         g.order_from = env.int(.DSV41_ATTN_ORDER_FROM, usize, 0);
         if (g.order) log.info("deepseek_v41: a full piece's spans' attention is evaluated stage by stage (dsv41-attn-order) from position {d}\n", .{g.order_from});
@@ -3090,7 +3097,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
-    if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
+    if (device.naxAvailable()) m.attn_gather = try GatherAttn.initFor(m.solo_prompt);
     const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
     const worker = if (opts.pair) |p| p.worker else false;
     if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
@@ -4174,7 +4181,13 @@ pub fn ropeTailPairs(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset:
 
 /// A wide layer's query tails (q_tail.zig): by pair with `Dsv41Model.rope_pairs`, else `ropeTailOnly`.
 fn ropeQTail(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A) !A {
-    return if (m.rope_pairs and dim(x, 0) >= 256) ropeTailPairs(sc, m, x, periods, offset) else ropeTailOnly(sc, m, x, periods, offset);
+    if (!m.rope_pairs or dim(x, 0) < 256) return ropeTailOnly(sc, m, x, periods, offset);
+    const y = try ropeTailPairs(sc, m, x, periods, offset);
+    if (m.solo_prompt) {
+        if (solo_rope_calls == 0) log.info("[dsv41] query RoPE by pair engaged for {d} rows\n", .{dim(x, 0)});
+        solo_rope_calls += 1;
+    }
+    return y;
 }
 
 pub fn ropeFor(m: *const Dsv41Model, li: usize) *const Rope {
@@ -5289,6 +5302,10 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
     // attn_core.zig: pv's launch, the stock four simdgroups of 16 heads or a 32-head rank's two of 32.
+    if (g.direct_window and H == 64 and qt.ctx != null and wp + L >= W) {
+        if (solo_window_calls == 0) log.info("[dsv41] direct window score and head kernels engaged for {d} heads\n", .{H});
+        solo_window_calls += 1;
+    }
     const frag: ?*const GatherAttn.Frag = if (g.frag) |*k| (if (GatherAttn.Frag.serves(H, D, NK) and (!k.four or acore.frag4Shape(D, og, m.cfg.dsv4_rope_head_dim))) k else null) else null;
     const pv32: ?*const GatherAttn.Pv32 = if (frag) |k| &k.pv else if (g.pv32) |*k| (if (H == acore.pv32_heads) k else null) else null;
     const pv_ln = if (frag != null) acore.launchSgs(ci(D / acore.frag_tile), ci(L), 4) else if (pv32 != null) acore.launchSgs(ci(D / 64), ci(L), 2) else acore.launch(.{ ci(D / 64 * 128), ci(L) }, true);
@@ -6616,7 +6633,7 @@ pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx
 fn indexerWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
     const q = try indexHeads(sc, m, iw, qr, p0);
     const w = if (sh.idx_weights.ctx != null) sh.idx_weights else try rowLinear(sc, &iw.weights_proj, x);
-    const nb = nb_override orelse (p0 + dim(q, 0)) / m.ratio(li);
+    const nb = nb_override orelse return indexerQ(sc, m, st, li, w, q, p0, sh);
     return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
 }
 
@@ -6639,6 +6656,9 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
     return l.apply(sc, x);
 }
 
+pub var solo_window_calls: usize = 0;
+pub var solo_rope_calls: usize = 0;
+var solo_router_calls: usize = 0;
 var solo_pad_calls: usize = 0;
 pub var solo_wide_calls: usize = 0;
 pub var solo_cast_calls: usize = 0;
@@ -7356,6 +7376,7 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     for (plans, 0..) |p, i| {
         if (i == 0 and p == null) continue;
         if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, moeWhole(m), sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| {
+            if (m.solo_whole and whole_calls == 0) log.info("[dsv41] whole mapped gate/up engaged for {d} pairs\n", .{dim(r.sidx, 0)});
             paired_gu_calls += 1;
             whole_calls += @intFromBool(moeWhole(m));
             return try sc.keep(y);
@@ -7547,7 +7568,13 @@ pub const Routes = struct { idx: A, wts: A };
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     if (dim(x, 0) > region_rows) {
         // the chain as one launch where MLX runs its regular NAX kernel (the same words).
-        if (try ggemm.routerWith(sc.s, x, ly.gate_w, device.naxAvailable(), routerKind(m))) |y| return sc.keep(y);
+        if (try ggemm.routerWith(sc.s, x, ly.gate_w, device.naxAvailable(), routerKind(m))) |y| {
+            if (m.router16 and m.solo_prompt and dim(x, 0) % ggemm.tile.bm == 0 and dim(ly.gate_w, 0) % ggemm.tile.bn == 0) {
+                if (solo_router_calls == 0) log.info("[dsv41] router mem16 engaged for {d} rows\n", .{dim(x, 0)});
+                solo_router_calls += 1;
+            }
+            return sc.keep(y);
+        }
         const w = try sc.astype(ly.gate_w, .float32);
         return try sc.matmul(try sc.astype(x, .float32), try sc.transpose(w, &.{ 1, 0 }));
     }
@@ -13598,9 +13625,10 @@ fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone
 fn wideNextRows(m: *const Dsv41Model, st: *const State, p1: usize, chunk: usize) ?usize {
     const a = armedOf(m, st) orelse return null;
     const next = if (m.solo_prompt and chunk == solo_prompt.wide_rows) blk: {
-        const rows = solo_prompt.chunkRows(a.prompt.len -| (p1 + 1));
-        if (rows == 0 or rows == chunk) return null;
-        if (rows <= MOE_ROWS) return rows;
+        const left = a.prompt.len -| (p1 + 1);
+        const rows = solo_prompt.chunkRows(left);
+        if (left <= MOE_ROWS or rows == chunk) return null;
+        if (rows == MOE_ROWS) return rows;
         break :blk rows;
     } else wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0) orelse return null;
     if (!m.solo_prompt) return next;
@@ -18778,10 +18806,7 @@ test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the
             const lo = j * SPAN;
             const hi = @min(L, lo + SPAN);
             var sh: Shared = .{ .compressed = true };
-            const iw = &m.layers[li].idx.?;
-            const q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, lo, hi), p0 + lo);
-            const w = try rowLinear(&sc, &iw.weights_proj, try sc.slice(h, 0, lo, hi));
-            const got = try hostI32(try indexerQ(&sc, m, st, li, w, q, p0 + lo, &sh));
+            const got = try hostI32(try indexer(&sc, m, st, li, &m.layers[li].idx.?, try sc.slice(h, 0, lo, hi), try sc.slice(qr, 0, lo, hi), p0 + lo, &sh));
             defer gpa.free(got);
             try testing.expectEqualSlices(i32, want[j], got);
         }
@@ -20418,6 +20443,8 @@ test "dsv41 router mem16: the wide router's memory-fed launch gives the fragment
     var m: Dsv41Model = undefined;
     m.cfg = .{};
     m.router16 = true;
+    m.solo_prompt = true;
+    const calls = solo_router_calls;
     m.route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
     defer _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
     var key = mlx.mlx_array_new();
@@ -20445,6 +20472,7 @@ test "dsv41 router mem16: the wide router's memory-fed launch gives the fragment
         defer gpa.free(frag);
         try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(planted), std.mem.sliceAsBytes(frag)));
     }
+    try testing.expect(solo_router_calls > calls);
     // Below 1,707 rows MLX runs its split K and the router keeps the chain.
     try testing.expect(try ggemm.router(s, try bfRandom(&sc, 80, &.{ 1706, 5120 }, 0, 1), ly.gate_w, true) == null);
     // Other float types must also keep their words.
