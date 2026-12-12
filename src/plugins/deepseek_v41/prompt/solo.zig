@@ -1,0 +1,36 @@
+//! The resident single-Mac prompt. Naming any of the original lift tokens isolates that set for measurement.
+const std = @import("std");
+const env = @import("../../../env.zig");
+
+pub const Mode = enum {
+    off,
+    isolated,
+    all,
+
+    pub fn select(eligible: bool) Mode {
+        if (!eligible or env.on(.DSV41_SOLO_OFF)) return .off;
+        inline for (.{
+            .DSV41_SOLO_HC,       .DSV41_SOLO_COMBINE, .DSV41_SOLO_CSORT,      .DSV41_SOLO_FP4_GU,
+            .DSV41_SOLO_WHOLE,    .DSV41_SOLO_WOA4,    .DSV41_SOLO_DENSE_KEEP, .DSV41_SOLO_POOL,
+            .DSV41_SOLO_POOL_CAP,
+        }) |token| if (env.on(token)) return .isolated;
+        return .all;
+    }
+
+    pub fn on(mode: Mode, comptime token: @EnumLiteral()) bool {
+        return mode == .all or (mode == .isolated and env.on(token));
+    }
+};
+
+test "dsv41 solo defaults respect the off switch, isolated lifts and split loads" {
+    const unset = env.override(.MLX_SERVE_DIAG, null);
+    defer unset.restore();
+    try std.testing.expectEqual(Mode.all, Mode.select(true));
+    try std.testing.expectEqual(Mode.off, Mode.select(false));
+    const one = env.override(.MLX_SERVE_DIAG, "dsv41-solo-hc");
+    defer one.restore();
+    try std.testing.expect(Mode.select(true).on(.DSV41_SOLO_HC) and !Mode.select(true).on(.DSV41_SOLO_WHOLE));
+    const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-hc,dsv41-solo-off");
+    defer off.restore();
+    try std.testing.expectEqual(Mode.off, Mode.select(true));
+}

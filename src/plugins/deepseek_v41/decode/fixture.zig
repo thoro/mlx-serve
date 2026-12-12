@@ -166,7 +166,7 @@ pub const Fixture = struct {
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
         // The plan a worker gets from rank 0, on every rank.
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = if (opts.load_paths) null else opts.dense_keep });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .solo_fixture = opts.load_paths, .dense_keep = if (opts.load_paths) null else opts.dense_keep });
         errdefer fx.m.deinit();
         applyOpts(fx.m, opts);
         if (opts.attn) |a| if (fx.m.attn_gather != null) {
@@ -3206,7 +3206,7 @@ const SoloPlain = struct {
     want: [2]A,
 
     fn init(gpa: std.mem.Allocator, o: Opts, rows: usize) !SoloPlain {
-        const fx = try loadWith(gpa, o, null);
+        const fx = try loadWith(gpa, o, "dsv41-solo-off");
         errdefer fx.deinit();
         const in = try Input.of(fx, rows);
         errdefer in.deinit();
@@ -3221,7 +3221,7 @@ const SoloPlain = struct {
 
     /// `o` loaded under `diag` and stepped over the same rows: the plain load's stream, mix and caches word for word
     /// (the caller frees the load).
-    fn lifted(p: SoloPlain, gpa: std.mem.Allocator, o: Opts, diag: [*:0]const u8) !*Fixture {
+    fn lifted(p: SoloPlain, gpa: std.mem.Allocator, o: Opts, diag: ?[*:0]const u8) !*Fixture {
         const fx = try loadWith(gpa, o, diag);
         errdefer fx.deinit();
         const got = try p.in.step(gpa, fx.m);
@@ -3251,6 +3251,17 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
     try std.testing.expectEqualDeep(pair.m.dense_t, tokens.m.dense_t);
     try std.testing.expect(pair.layer(2).wo_a.kept.ctx != null and tokens.layer(2).wo_a.kept.ctx != null);
+}
+
+test "dsv41 solo defaults: the resident prompt takes the fast paths with the plain stream, mix and caches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    const fx = try plain.lifted(gpa, o, null);
+    defer fx.deinit();
+    try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
