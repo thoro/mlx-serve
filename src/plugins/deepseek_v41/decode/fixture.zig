@@ -75,6 +75,9 @@ pub const Opts = struct {
     moe_csort: bool = false,
     hc_t: @import("../prompt/hc_tiles.zig").Plan = .off,
     dense_t: @import("../prompt/dense_tiles.zig").Plan = @import("../prompt/dense_tiles.zig").off,
+    /// The prompt paths and the kept dense weights as the load decides them (a tensor pair's, or a single Mac's
+    /// `dsv41-solo-*` tokens), not as the fields above set them.
+    load_paths: bool = false,
     /// The split's pooled compressor and Engram runs (`Dsv41Model.compress_run`, `engram_run`); null: the load's.
     split_runs: ?bool = null,
     /// The attention gather rebuilt on attn_core.zig's variants, with `dsv41-attn-order` as given; null: the load's.
@@ -85,6 +88,7 @@ pub const Opts = struct {
 
 /// `opts`' prompt paths on a fixture's model, as a tensor pair's load sets them.
 fn applyOpts(m: *dsv41.Dsv41Model, opts: Opts) void {
+    if (opts.load_paths) return;
     m.out_piece = opts.out_piece;
     m.combine_epi = opts.combine_epi and device.naxAvailable();
     m.moe_csort = opts.moe_csort;
@@ -162,7 +166,7 @@ pub const Fixture = struct {
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
         // The plan a worker gets from rank 0, on every rank.
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = opts.dense_keep });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tensor = planOf(opts), .pair_line = opts.tp != null and opts.tp.?.size == 2, .dense_keep = if (opts.load_paths) null else opts.dense_keep });
         errdefer fx.m.deinit();
         applyOpts(fx.m, opts);
         if (opts.attn) |a| if (fx.m.attn_gather != null) {
@@ -3182,6 +3186,86 @@ test "dsv41 dense keep: the encoder layers' weights dequantized at load give a w
     try std.testing.expect(try sameWords(want[0], got[0]));
     try std.testing.expect(try sameWords(want[1], got[1]));
     try expectSameCaches(plain.m, kept.m);
+}
+
+/// `o` loaded through `init` with `MLX_SERVE_DIAG` = `diag` (null: unset), its prompt paths the load's
+/// (`Opts.load_paths`); the caller frees it.
+fn loadWith(gpa: std.mem.Allocator, o: Opts, diag: ?[*:0]const u8) !*Fixture {
+    const d = env.override(.MLX_SERVE_DIAG, diag);
+    defer d.restore();
+    var lo = o;
+    lo.load_paths = true;
+    return Fixture.init(gpa, lo);
+}
+
+/// A single Mac's plain load of `o` stepped over `rows` rows: the stream and mix a load under a `dsv41-solo-*` token
+/// must give (`lifted`).
+const SoloPlain = struct {
+    fx: *Fixture,
+    in: Input,
+    want: [2]A,
+
+    fn init(gpa: std.mem.Allocator, o: Opts, rows: usize) !SoloPlain {
+        const fx = try loadWith(gpa, o, null);
+        errdefer fx.deinit();
+        const in = try Input.of(fx, rows);
+        errdefer in.deinit();
+        return .{ .fx = fx, .in = in, .want = try in.step(gpa, fx.m) };
+    }
+
+    fn deinit(p: SoloPlain) void {
+        for (p.want) |v| _ = mlx.mlx_array_free(v);
+        p.in.deinit();
+        p.fx.deinit();
+    }
+
+    /// `o` loaded under `diag` and stepped over the same rows: the plain load's stream, mix and caches word for word
+    /// (the caller frees the load).
+    fn lifted(p: SoloPlain, gpa: std.mem.Allocator, o: Opts, diag: [*:0]const u8) !*Fixture {
+        const fx = try loadWith(gpa, o, diag);
+        errdefer fx.deinit();
+        const got = try p.in.step(gpa, fx.m);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        for (p.want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+        try expectSameCaches(p.fx.m, fx.m);
+        return fx;
+    }
+};
+
+/// Every `dsv41-solo-*` token.
+const solo_tokens = "dsv41-solo-hc";
+
+test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 } };
+    const pair = try loadWith(gpa, o, null);
+    defer pair.deinit();
+    const tokens = try loadWith(gpa, o, solo_tokens);
+    defer tokens.deinit();
+    try std.testing.expectEqual(pair.m.hc_t, tokens.m.hc_t);
+}
+
+test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const tiles = @import("../prompt/hc_tiles.zig");
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    try std.testing.expectEqual(tiles.Plan.off, plain.fx.m.hc_t);
+    const saved = tiles.engaged;
+    defer tiles.engaged = saved;
+    for ([_][*:0]const u8{ "dsv41-solo-hc", "dsv41-solo-hc,dsv41-hc-mix-g" }, [_]tiles.Plan{ .r8, .g }) |diag, plan| {
+        tiles.engaged = .initFill(.{});
+        const fx = try plain.lifted(gpa, o, diag);
+        defer fx.deinit();
+        try std.testing.expectEqual(plan, fx.m.hc_t);
+        const stages = tiles.engaged.get(plan);
+        try std.testing.expect(stages.mix and stages.norm);
+    }
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {

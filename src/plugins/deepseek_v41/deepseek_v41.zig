@@ -2857,6 +2857,12 @@ pub const InitOpts = struct {
     dense_keep: ?bool = null,
 };
 
+/// A Mac outside a tensor split with `token` (a `dsv41-solo-*` diag) set takes that one of a tensor pair's prompt
+/// levers, each with the words of the path it replaces.
+fn soloOn(tp: ?Shard, comptime token: @EnumLiteral()) bool {
+    return tp == null and env.on(token);
+}
+
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
@@ -3178,7 +3184,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.head_argmax_gather = opts.tensor.head_argmax and m.head_part != null and m.vocab <= 1 << 24;
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
-    if (opts.pair_line and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
+    if ((opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_HC)) and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
     if (m.hc_t == .r8 and m.hc_tg == HC_TG and env.on(.DSV41_HC_MIX_G)) {
         m.hc_t = .g;
         log.info("[dsv41] HC mixes of wide prompt layers by the stock launch's simdgroups (dsv41-hc-mix-g)\n", .{});
