@@ -527,6 +527,8 @@ pub const Dsv41Model = struct {
     rope_kernel: mlx.mlx_fast_metal_kernel,
     /// The query tail: `rope_kernel`'s roped channels alone.
     rope_tail_only_kernel: mlx.mlx_fast_metal_kernel,
+    /// The same words a thread a row and rope pair, from `ROPE_PAIRS_MIN` rows (kernels/rope_tail_pairs.metal).
+    rope_pairs_kernel: mlx.mlx_fast_metal_kernel,
     kv_row_kernel: mlx.mlx_fast_metal_kernel,
     engram_kernel: mlx.mlx_fast_metal_kernel,
     engram_abl_kernel: mlx.mlx_fast_metal_kernel,
@@ -635,6 +637,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(self.rope_pairs_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
@@ -2021,6 +2024,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .hc_split_kernel = try buildKernel("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, HC_SPLIT_SOURCE, ""),
         .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
         .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
+        .rope_pairs_kernel = try buildKernel("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, ""),
         .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
         .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ENGRAM_HEADER),
         .engram_abl_kernel = try buildKernel("dsv41_engram_abl", &ENGRAM_ABL_INS, &.{"out"}, ENGRAM_ABL_SOURCE, ENGRAM_HEADER),
@@ -2070,6 +2074,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.hc_split_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.rope_pairs_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
@@ -2721,7 +2726,6 @@ pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, sc
 
 /// Rows from which `qkvProjWith` ropes the query tail by pair: the pair launch runs only rope dims / 2 threads a row.
 const ROPE_PAIRS_MIN: usize = 256;
-var rope_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The query tail: `ropeTail`'s roped channels of `x` [L, H, D] alone, [L, H, rope dims]: the same words as
 /// `ropeTail(x, periods, offset, 1.0)` there. `pairs` (kernels/rope_tail_pairs.metal): a thread a row and rope pair
@@ -2731,7 +2735,6 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     const H = dim(x, 1);
     const rd: usize = @intCast(m.cfg.dsv4_rope_head_dim);
     const n = L * H * rd;
-    if (pairs and rope_pairs_kernel == null) rope_pairs_kernel = try buildKernel("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "");
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{1.0}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -2752,7 +2755,7 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (pairs) rope_pairs_kernel.? else m.rope_tail_only_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (pairs) m.rope_pairs_kernel else m.rope_tail_only_kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -10009,6 +10012,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         .hc_split_kernel = .{ .ctx = null },
         .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
         .rope_tail_only_kernel = .{ .ctx = null },
+        .rope_pairs_kernel = .{ .ctx = null },
         .kv_row_kernel = .{ .ctx = null },
         .engram_kernel = .{ .ctx = null },
         .engram_abl_kernel = .{ .ctx = null },

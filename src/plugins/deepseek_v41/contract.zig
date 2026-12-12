@@ -4784,6 +4784,7 @@ const Shell = struct {
         m.hc_split_kernel = try b("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "");
         m.rope_kernel = try b("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER);
         m.rope_tail_only_kernel = try b("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "");
+        m.rope_pairs_kernel = try b("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "");
         m.kv_row_kernel = try b("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER);
         m.engram_kernel = try b("dsv41_engram", &v41.ENGRAM_INS, &.{"out"}, v41.ENGRAM_SOURCE, v41.ENGRAM_HEADER);
         m.engram_abl_kernel = try b("dsv41_engram_abl", &v41.ENGRAM_ABL_INS, &.{"out"}, v41.ENGRAM_ABL_SOURCE, v41.ENGRAM_HEADER);
@@ -4803,7 +4804,7 @@ const Shell = struct {
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.engram_abl_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.rope_pairs_kernel, m.kv_row_kernel, m.engram_kernel, m.engram_abl_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
