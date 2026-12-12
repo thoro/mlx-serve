@@ -767,6 +767,9 @@ pub const Dsv41Model = struct {
     /// A prompt MoE call's shared down projection runs after the routed ones, one GEMM whose store adds the routed rows
     /// (`moePrefillEpi`). The same words.
     combine_epi: bool = false,
+    /// `dsv41-solo-fp4-gu`: a single Mac's mxfp4 gate/up bank takes the paired kernel as a tensor pair's does
+    /// (`gateUpPaired`). The same words.
+    solo_fp4_gu: bool = false,
     /// `MLX_SERVE_DSV41_DEC_BATCH`: a batched decode call's work that each state took a launch for runs over the batch.
     /// The rows are roped in one launch a kernel at each row's own position, the states' attention is one launch a
     /// run of states (`dkern.attn.usersPartials`), and a layer reads the stream the layer before wrote where no state
@@ -2969,6 +2972,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
     m.combine_epi = (line or soloOn(opts.tp, .DSV41_SOLO_COMBINE)) and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.solo_fp4_gu = soloOn(opts.tp, .DSV41_SOLO_FP4_GU);
     m.commit_split = env.on(.DSV41_COMMIT_SPLIT);
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
@@ -7301,22 +7305,29 @@ pub fn sortRoutes(sc: *Scope, x: A, idx: A, wts: A) !Sorted {
 
 /// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
 /// where it does not serve (no fused bank, a limit that is not a whole number, a bank the kernel declines). A tensor
-/// pair's FP4 bank takes the f32 epilogue, MLX's f32 ops on the two rounded products; an affine bank the chain's.
+/// pair's FP4 bank (a single Mac's under `dsv41-solo-fp4-gu`) takes the f32 epilogue, MLX's f32 ops on the two rounded
+/// products; an affine bank the chain's.
 fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) !?A {
     const gu = e.gu orelse return null;
     const lim = m.cfg.dsv4_swiglu_limit;
     if (gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
     const fp4 = gu.qp.mode.isFp4();
-    if (gu.qp.mode != .affine and !(fp4 and m.pair_line)) return null;
+    if (gu.qp.mode != .affine and !(fp4 and (m.pair_line or m.solo_fp4_gu))) return null;
     // `gatherPlan`'s sb first; where it declines, the gather's own plan (today's words either way).
     const plans = [_]?gather_nax.Plan{ gatherPlan(m, dim(r.sidx, 0), dim(gu.w, 0), dim(r.x3, 2), @divExact(dim(gu.w, 1), 2), true), null };
     for (plans, 0..) |p, i| {
         if (i == 0 and p == null) continue;
-        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| return try sc.keep(y);
+        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| {
+            paired_gu_calls += 1;
+            return try sc.keep(y);
+        }
     }
     return null;
 }
+
+/// Prompt MoE calls whose gate/up ran on the paired kernel since load (a test reads it to see the path engaged).
+pub var paired_gu_calls: usize = 0;
 
 /// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db` on
 /// 32-row tiles as `sb` under `Dsv41Model.moe_sb` (the same tiles and MMAs, so the same words; measured fastest at a
