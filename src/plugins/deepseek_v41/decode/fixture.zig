@@ -250,13 +250,19 @@ pub const Fixture = struct {
 
     /// `initCedRank` with `experts` experts a layer (null: the release's count).
     pub fn initCedRankOf(gpa: std.mem.Allocator, dec: usize, experts: ?u32) !*Fixture {
+        return initCed(gpa, dec, experts, .rank);
+    }
+
+    fn initCed(gpa: std.mem.Allocator, dec: usize, experts: ?u32, width: enum { rank, whole }) !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
         var cfg = try cedConfig(dec, experts);
         const n = 1 + dec;
-        cfg.num_attention_heads /= 2;
-        cfg.dsv4_o_groups /= 2;
-        cfg.moe_intermediate_size /= 2;
+        if (width == .rank) {
+            cfg.num_attention_heads /= 2;
+            cfg.dsv4_o_groups /= 2;
+            cfg.moe_intermediate_size /= 2;
+        }
         fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
         errdefer fx.w.deinit();
         const d: c_int = @intCast(cfg.hidden_size);
@@ -1914,6 +1920,47 @@ test "dsv41 verify comp batch, idx short, proj verify and hc h first: 16 states 
     std.debug.print("[verify-comp-batch] fixture: ratio-1 compressor {s} bits {d}, one-row words for a plain step {}\n", .{ @tagName(wkv.qp.mode), wkv.qp.bits, plain_rows });
     defer m.hc_h_first = false;
     for ([_]VerifyArm{ .{ .comp = true }, .{ .short = true }, .{ .proj = true }, .{ .hc = true }, .{ .comp = true, .proj = true }, .{ .comp = true, .short = true, .proj = true, .hc = true } }) |arm| try compBatchArm(m, gpa, batch, arm, plain_rows);
+}
+
+test "dsv41 solo verify: a 16-state verify keeps the plain expert calls, logits and rollback state" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const unset = env.override(.MLX_SERVE_DIAG, null);
+    defer unset.restore();
+    const plain = blk: {
+        const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-off");
+        defer off.restore();
+        break :blk try Fixture.initCed(gpa, 1, 8, .whole);
+    };
+    defer plain.deinit();
+    const fx = try Fixture.initCed(gpa, 1, 8, .whole);
+    defer fx.deinit();
+    const m = fx.m;
+    try std.testing.expect(!plain.m.solo_prompt and m.solo_prompt and m.moe_csort and m.solo_fp4_gu);
+    var p: BatchStates = .{};
+    defer p.deinit();
+    try p.initLens(plain.m, gpa, @splat(5));
+    const gens: [16]u64 = @splat(0);
+    var blocks: [16][4]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    for (&blocks, &chunks, 0..) |*b, *ch, k| {
+        for (b, 0..) |*t, j| t.* = @intCast(k * 17 + j * 7 + 3);
+        ch.* = b;
+    }
+    const want = try dsv41.extendBatched(plain.m, gpa, &p.want, &gens, &chunks, true);
+    defer _ = mlx.mlx_array_free(want);
+    const sorts = dsv41.csort_calls;
+    const paired = dsv41.paired_gu_calls;
+    const got = try dsv41.extendBatched(m, gpa, &p.got, &gens, &chunks, true);
+    defer _ = mlx.mlx_array_free(got);
+    try std.testing.expectEqual(sorts, dsv41.csort_calls);
+    try std.testing.expectEqual(paired, dsv41.paired_gu_calls);
+    try std.testing.expect(m.moe_csort and m.solo_fp4_gu and m.solo_whole and m.combine_epi);
+    try std.testing.expect(try sameWords(want, got));
+    const keep: [16]usize = @splat(2);
+    try dsv41.finishVerifyBatch(plain.m, gpa, &p.want, &keep);
+    try dsv41.finishVerifyBatch(m, gpa, &p.got, &keep);
+    try std.testing.expect(try p.sameStates(m, gpa));
 }
 
 /// The switches an arm of the comp batch test turns on.

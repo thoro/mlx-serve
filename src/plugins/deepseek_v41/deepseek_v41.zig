@@ -13886,6 +13886,19 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    // Past region_rows a verify shares the prompt's sorted experts. At batch_rows it can also reach the HC tiles.
+    const wide_verify = R > region_rows and m.tp == null and m.solo_prompt;
+    const prompt = .{ m.moe_csort, m.solo_fp4_gu, m.solo_whole, m.combine_epi, m.hc_t };
+    if (wide_verify) {
+        m.moe_csort = false;
+        m.solo_fp4_gu = false;
+        m.solo_whole = false;
+        m.combine_epi = false;
+        m.hc_t = .off;
+    }
+    defer if (wide_verify) {
+        m.moe_csort, m.solo_fp4_gu, m.solo_whole, m.combine_epi, m.hc_t = prompt;
+    };
     hostEntry(m);
     if (m.dprof) |*p| p.begin(N, R);
     defer if (m.dprof) |*p| {
