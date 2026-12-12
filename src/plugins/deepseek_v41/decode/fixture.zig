@@ -3326,6 +3326,44 @@ test "dsv41 solo whole: dsv41-solo-whole runs a single Mac's mapped gathers whol
     }
 }
 
+test "dsv41 solo memfed: moe-nax-memfed, alone and with moe-nax-fringe, keeps a single Mac's prompt layer stream, mix and caches word for word; its planted control moves the stream" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+    const gpa = std.testing.allocator;
+    // Past 96 pairs an expert: the down gather (K 2304) and the split gate/up take the memory-fed seg plan.
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    defer {
+        nax.calls = null;
+        nax.dropKernels();
+    }
+    try std.testing.expectEqualDeep(nax.memfed_plan, blk: {
+        const d = env.override(.MLX_SERVE_DIAG, "moe-nax-memfed");
+        defer d.restore();
+        break :blk nax.plan(2051 * 6, 8, 2304, 5120, false);
+    });
+    // The switches are read where the kernels are built: each arm builds its own. The planted control runs on the
+    // canaries the memory-fed arms passed.
+    for ([_][*:0]const u8{ "moe-nax-memfed", "moe-nax-memfed,moe-nax-fringe", "moe-nax-memfed" }, [_]?nax.Calls{ null, null, .memfed_swapped }) |diag, plant| {
+        const d = env.override(.MLX_SERVE_DIAG, diag);
+        defer d.restore();
+        nax.calls = plant;
+        nax.dropKernels();
+        if (plant == null) {
+            (try plain.lifted(gpa, o, diag)).deinit();
+            continue;
+        }
+        const fx = try loadWith(gpa, o, diag);
+        defer fx.deinit();
+        const got = try plain.in.step(gpa, fx.m);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        try std.testing.expect(!try sameWords(plain.want[0], got[0]));
+    }
+}
+
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {
     for (xs) |x| gpa.free(x);
     gpa.free(xs);
