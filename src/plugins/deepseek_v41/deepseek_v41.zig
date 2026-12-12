@@ -2968,7 +2968,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
-    m.combine_epi = line and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.combine_epi = (line or soloOn(opts.tp, .DSV41_SOLO_COMBINE)) and mlx.streamIsGpu(s) and device.naxAvailable();
     m.commit_split = env.on(.DSV41_COMMIT_SPLIT);
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();

@@ -6844,8 +6844,9 @@ fn registerStreamed(set: *kc.Set) !void {
         }
     }
     // The combine's tile follows the shape (MLX's Ultra pick); each has its words.
-    // The release's K (1152) on a regular shape at the sums gate's 4 rows too (MLX's split-K takes K >= 3 x max(M, N)).
-    const combine_shapes: []const Shape = &.{ .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 }, .{ .rows = 1100, .n = 640, .k = 1152 } };
+    // A tensor rank's K (1152) and a single Mac's (2304) on regular shapes, the widest at the sums gate's 4 rows too
+    // (MLX's split-K takes K >= 3 x max(M, N)).
+    const combine_shapes: []const Shape = &.{ .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 }, .{ .rows = 1100, .n = 640, .k = 1152 }, .{ .rows = 300, .n = 1280, .k = 2304 } };
     inline for (.{ ggemm.combineTile(64, 128), ggemm.combineTile(128, 64) }, .{ "128 x 64", "64 x 128" }) |t, label| {
         try kit.add(set, CombineEpi, &combine_epi_l, .{ .tile = t }, .{
             .name = "dsv41 combine epi (shared down GEMM + MoE combine, " ++ label ++ ")",
