@@ -1893,6 +1893,8 @@ test "dsv41 verify comp batch, idx short, proj verify and hc h first: 16 states 
     const fx = try Fixture.initCedRankOf(gpa, 2, 8);
     defer fx.deinit();
     const m = fx.m;
+    // This rank carries half the heads and half of each expert even without a collective.
+    try std.testing.expect(!m.solo_prompt and !m.solo_fp4_gu and !m.solo_whole and !m.moe_csort);
     var batch = try dsv41.DecBatch.build();
     defer batch.deinit();
     m.dec_batch = batch;

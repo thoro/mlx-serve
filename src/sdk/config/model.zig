@@ -1028,8 +1028,8 @@ pub const ModelConfig = struct {
 
     pub fn soloWidePrompt(self: *const ModelConfig) bool {
         const b = self.plugin orelse return false;
-        return !b.outside and self.hidden_size == 5120 and self.num_attention_heads == 64 and self.moe_intermediate_size == 2304 and
-            self.soloPrompt() == .all and solo_prompt.hasRoom() and @import("../../mlx/device.zig").naxAvailable();
+        return !b.outside and self.soloPrompt().forWidths(self) == .all and
+            solo_prompt.hasRoom() and @import("../../mlx/device.zig").naxAvailable();
     }
 
     /// An explicit request can widen a DeepSeek-V4.1 tensor pair to 65536 rows,

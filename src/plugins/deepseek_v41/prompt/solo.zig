@@ -20,6 +20,12 @@ pub const Mode = enum {
     pub fn on(mode: Mode, comptime token: @EnumLiteral()) bool {
         return mode == .all or (mode == .isolated and env.on(token));
     }
+
+    // The pool and reader are width-independent. The automatic compute paths assume unsliced release weights.
+    pub fn forWidths(mode: Mode, cfg: anytype) Mode {
+        if (mode != .all) return mode;
+        return if (cfg.hidden_size == 5120 and cfg.num_attention_heads == 64 and cfg.moe_intermediate_size == 2304) .all else .off;
+    }
 };
 
 pub const wide_rows = 16384;
@@ -50,6 +56,18 @@ test "dsv41 solo defaults respect the off switch, isolated lifts and split loads
     const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-hc,dsv41-solo-off");
     defer off.restore();
     try std.testing.expectEqual(Mode.off, Mode.select(true));
+}
+
+test "dsv41 solo defaults: only the full head and expert widths get the release prompt kernels" {
+    var cfg = .{ .hidden_size = @as(u32, 5120), .num_attention_heads = @as(u32, 64), .moe_intermediate_size = @as(u32, 2304) };
+    try std.testing.expectEqual(Mode.all, Mode.all.forWidths(&cfg));
+    try std.testing.expectEqual(Mode.off, Mode.off.forWidths(&cfg));
+    cfg.num_attention_heads /= 2;
+    try std.testing.expectEqual(Mode.off, Mode.all.forWidths(&cfg));
+    cfg.num_attention_heads = 64;
+    cfg.moe_intermediate_size /= 2;
+    try std.testing.expectEqual(Mode.off, Mode.all.forWidths(&cfg));
+    try std.testing.expectEqual(Mode.isolated, Mode.isolated.forWidths(&cfg));
 }
 
 test "dsv41 solo memory: a 384 GiB minimum for the extra copies and enlarged pool" {

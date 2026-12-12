@@ -2876,11 +2876,12 @@ pub const InitOpts = struct {
 };
 
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
-    const solo_mode = solo_prompt.Mode.select(opts.tp == null and !opts.pair_line and (opts.pair == null or (builtin.is_test and opts.solo_fixture)) and !opts.streamed_experts and opts.quant == null);
+    const resident_mode = solo_prompt.Mode.select(opts.tp == null and !opts.pair_line and (opts.pair == null or (builtin.is_test and opts.solo_fixture)) and !opts.streamed_experts and opts.quant == null);
+    const solo_mode = resident_mode.forWidths(whole);
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
-    edec.ps().pair_line = opts.pair_line or solo_mode == .all;
+    edec.ps().pair_line = opts.pair_line or resident_mode == .all;
     edec.ps().decode_gcd = env.on(.DSV41_ENGRAM_GCD) and builtin.os.tag.isDarwin();
     if (edec.ps().decode_gcd) log.info("deepseek_v41: dsv41-engram-gcd: a decode pass's Engram read-ahead runs as a GCD work item\n", .{});
     // `dsv41-engram-readers`: the decode reads' pool threads, taken when the pool starts (its first read).
@@ -2890,7 +2891,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (running != 0) log.info("deepseek_v41: dsv41-engram-readers={d}: the Engram decode reads' pool already runs with {d} threads and keeps them\n", .{ edec.ps().readers, running }) else log.info("deepseek_v41: dsv41-engram-readers: the Engram decode reads' pool takes {d} threads\n", .{edec.ps().readers});
     }
     // A pair's 32768-row prompt chunks reuse more buffers than the RAM-proportional pool cap keeps.
-    const pool_cap_was = if ((opts.pair_line or (solo_mode.on(.DSV41_SOLO_POOL_CAP) and solo_prompt.hasRoom())) and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
+    const pool_cap_was = if ((opts.pair_line or (resident_mode.on(.DSV41_SOLO_POOL_CAP) and solo_prompt.hasRoom())) and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
     errdefer if (pool_cap_was) |c| mlx_state.restoreMlxCacheLimit(c);
     var sliced = whole.*;
     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
@@ -3671,7 +3672,7 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
-    const mode = solo_prompt.Mode.select(!pair and !cfg.dsv41_streamed);
+    const mode = solo_prompt.Mode.select(!pair and !cfg.dsv41_streamed).forWidths(cfg);
     if (useEngramScales(cfg, scales, pair or (mode == .all and solo_prompt.hasRoom()))) total +|= scales;
     if (pair or (mode.on(.DSV41_SOLO_DENSE_KEEP) and solo_prompt.hasRoom())) total +|= denseKeepBytes(cfg);
     return total;
@@ -13638,7 +13639,7 @@ fn wideNextRows(m: *const Dsv41Model, st: *const State, p1: usize, chunk: usize)
 }
 
 fn canJoinLead(m: *const Dsv41Model, st: *const State, rows: usize, lead: usize) bool {
-    return (m.plan or (m.solo_prompt and m.engram_run and m.act == .bfloat16)) and planWhole(m, st, rows, lead);
+    return (m.plan or (m.solo_prompt and m.tp == null and m.engram_run and m.act == .bfloat16)) and planWhole(m, st, rows, lead);
 }
 
 // Reading the entire tail would suppress the lead even when the last expert call would round differently.
@@ -23389,6 +23390,13 @@ test "dsv41 solo lead: warm rows can join only on wide tiles and read-ahead resp
     try testing.expectEqual(8192, solo_prompt.chunkRows(8192 + 512));
     try testing.expectEqual(8192, solo_prompt.chunkRows(16384 + 1));
     try testing.expectEqual(16384, solo_prompt.chunkRows(16384));
+    // A tensor rank attached after load follows the leader's plan alone.
+    m.tp = .{ .rank = 0, .size = 2 };
+    try testing.expect(!canJoinLead(&m, &st, 8192, 4096));
+    m.plan = true;
+    try testing.expect(canJoinLead(&m, &st, 8192, 4096));
+    m.plan = false;
+    m.tp = null;
     m.solo_prompt = false;
     try testing.expect(!canJoinLead(&m, &st, 8192, 4096));
 }
@@ -24405,7 +24413,7 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
     var m: Dsv41Model = undefined;
-    m.cfg = .{ .model_type = "deepseek_v41", .dsv41_n_engram_layers = 1, .dsv41_engram_head_dim = 64 };
+    m.cfg = .{ .model_type = "deepseek_v41", .hidden_size = 5120, .num_attention_heads = 64, .moe_intermediate_size = 2304, .dsv41_n_engram_layers = 1, .dsv41_engram_head_dim = 64 };
     m.cfg.dsv41_engram_layers[0] = 1;
     m.cfg.dsv41_engram_rows[0] = 4;
     m.tp = null;
