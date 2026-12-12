@@ -2964,7 +2964,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair_line = line;
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
-    m.moe_csort = line and mlx.streamIsGpu(s);
+    m.moe_csort = (line or soloOn(opts.tp, .DSV41_SOLO_CSORT)) and mlx.streamIsGpu(s);
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
@@ -7404,7 +7404,8 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-var csort_logged = false;
+/// Prompt MoE calls sorted by the counting sort since load (the first logs; a test reads it to see the path engaged).
+pub var csort_calls: usize = 0;
 
 fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A, wts: A) !Sorted {
     if (!m.moe_csort or mlx.mlx_array_dtype(wts) != .float32) return sortRoutes(sc, x, idx, wts);
@@ -7414,10 +7415,8 @@ fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: 
     const inter = if (e.gu) |gu| @divExact(mlx.getShape(gu.w)[1], 2) else mlx.getShape(e.gate.w)[1];
     const bm = csort.Widths.forBanks(n, experts, mlx.getShape(x)[1], inter, e.gu != null);
     const r = try csort.sort(sc, x, idx, wts, experts, bm);
-    if (!csort_logged) {
-        log.info("[dsv41-moe-csort] engaged on rank {d}: {d} pairs, {d} experts, gate/up BM {d}, down BM {d}\n", .{ if (m.tp) |tp| tp.rank else 0, n, experts, bm.gate, bm.down });
-        csort_logged = true;
-    }
+    if (csort_calls == 0) log.info("[dsv41-moe-csort] engaged on rank {d}: {d} pairs, {d} experts, gate/up BM {d}, down BM {d}\n", .{ if (m.tp) |tp| tp.rank else 0, n, experts, bm.gate, bm.down });
+    csort_calls += 1;
     return r;
 }
 

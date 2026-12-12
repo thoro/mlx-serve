@@ -3235,7 +3235,7 @@ const SoloPlain = struct {
 };
 
 /// Every `dsv41-solo-*` token.
-const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine";
+const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort";
 
 test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -3247,6 +3247,7 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     defer tokens.deinit();
     try std.testing.expectEqual(pair.m.hc_t, tokens.m.hc_t);
     try std.testing.expectEqual(pair.m.combine_epi, tokens.m.combine_epi);
+    try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
@@ -3280,6 +3281,19 @@ test "dsv41 solo combine: dsv41-solo-combine gives a single Mac's prompt MoE the
     const fx = try plain.lifted(gpa, o, "dsv41-solo-combine");
     defer fx.deinit();
     try std.testing.expect(fx.m.combine_epi and dsv41.combine_epi_calls > calls);
+}
+
+test "dsv41 solo csort: dsv41-solo-csort gives a single Mac's prompt MoE the counting sort; its prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    try std.testing.expect(!plain.fx.m.moe_csort);
+    const calls = dsv41.csort_calls;
+    const fx = try plain.lifted(gpa, o, "dsv41-solo-csort");
+    defer fx.deinit();
+    try std.testing.expect(fx.m.moe_csort and dsv41.csort_calls > calls);
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {
