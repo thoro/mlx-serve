@@ -2883,7 +2883,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (running != 0) log.info("deepseek_v41: dsv41-engram-readers={d}: the Engram decode reads' pool already runs with {d} threads and keeps them\n", .{ edec.ps().readers, running }) else log.info("deepseek_v41: dsv41-engram-readers: the Engram decode reads' pool takes {d} threads\n", .{edec.ps().readers});
     }
     // A pair's 32768-row prompt chunks reuse more buffers than the RAM-proportional pool cap keeps.
-    const pool_cap_was = if (opts.pair_line and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
+    const pool_cap_was = if ((opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_POOL_CAP)) and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
     errdefer if (pool_cap_was) |c| mlx_state.restoreMlxCacheLimit(c);
     var sliced = whole.*;
     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.

@@ -3235,7 +3235,7 @@ const SoloPlain = struct {
 };
 
 /// Every `dsv41-solo-*` token.
-const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole,dsv41-solo-woa4,dsv41-solo-dense-keep";
+const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole,dsv41-solo-woa4,dsv41-solo-dense-keep,dsv41-solo-pool,dsv41-solo-pool-cap";
 
 test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -3399,6 +3399,34 @@ test "dsv41 solo dense keep: dsv41-solo-dense-keep keeps a single Mac's encoder 
         try std.testing.expect(l.kept.ctx != null);
         try std.testing.expectEqual(l.kept.ctx, (try l.dense(&sc, fx.m.act)).ctx);
     }
+}
+
+test "dsv41 solo pool cap: dsv41-solo-pool-cap raises a single Mac's MLX pool cap to the pair's 16 GiB for its load and puts it back; its prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const pair_pool = @import("../../../mlx/state.zig").pair_pool_bytes;
+    const limit = env.override(.MLX_SERVE_CACHE_LIMIT, null);
+    defer limit.restore();
+    // The process default under the pair's cap: min(8 GB, RAM / 16) on a Mac of 128 GB or more.
+    const default_cap: u64 = 8 << 30;
+    var was: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&was, @intCast(default_cap));
+    defer _ = mlx.mlx_set_cache_limit(&was, was);
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    try std.testing.expectEqual(@as(?u64, null), plain.fx.m.pool_cap_was);
+    var live: usize = 0;
+    {
+        const fx = try plain.lifted(gpa, o, "dsv41-solo-pool-cap");
+        defer fx.deinit();
+        try std.testing.expectEqual(@as(?u64, default_cap), fx.m.pool_cap_was);
+        _ = mlx.mlx_set_cache_limit(&live, @intCast(pair_pool));
+        try std.testing.expectEqual(pair_pool, @as(u64, live));
+    }
+    // Its unload put the cap back.
+    _ = mlx.mlx_set_cache_limit(&live, @intCast(default_cap));
+    try std.testing.expectEqual(default_cap, @as(u64, live));
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {

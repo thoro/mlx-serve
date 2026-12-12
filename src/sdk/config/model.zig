@@ -1041,9 +1041,11 @@ pub const ModelConfig = struct {
     }
 
     /// The MLX buffer-pool cap a prompt's chunks keep their buffers under: a DeepSeek-V4.1 tensor pair's
-    /// (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` names one; null: the process cap.
+    /// (`mlx_state.pair_pool_bytes`), and a DeepSeek-V4.1 Mac's outside a tensor split under `dsv41-solo-pool-cap`,
+    /// unless `MLX_SERVE_CACHE_LIMIT` names one; null: the process cap.
     pub fn prefillPoolCap(self: *const ModelConfig) ?u64 {
-        if (!self.dsv41TensorPair() or env.get(.MLX_SERVE_CACHE_LIMIT) != null) return null;
+        const solo = self.isDsv41() and self.dist_shard == null and env.on(.DSV41_SOLO_POOL_CAP);
+        if (!(self.dsv41TensorPair() or solo) or env.get(.MLX_SERVE_CACHE_LIMIT) != null) return null;
         return @import("../../mlx/state.zig").pair_pool_bytes;
     }
 
@@ -4744,6 +4746,33 @@ test "prefillKeepsPool: outside a tensor split dsv41-solo-pool keeps the pool; a
     c.dist_shard = null;
     b.parsed.caps.prefill_keep_pool = false;
     try std.testing.expect(!c.prefillKeepsPool());
+}
+
+test "prefillPoolCap: outside a tensor split dsv41-solo-pool-cap gives DeepSeek-V4.1 the pair's cap; a named cache limit still wins" {
+    const pair_pool = @import("../../mlx/state.zig").pair_pool_bytes;
+    var b: plugin_config.Binding = .{ .table = undefined, .parsed = .{} };
+    var c: ModelConfig = .{ .plugin = &b, .model_type = "deepseek_v41" };
+    const limit = env.override(.MLX_SERVE_CACHE_LIMIT, null);
+    defer limit.restore();
+    {
+        const unset = env.override(.MLX_SERVE_DIAG, null);
+        defer unset.restore();
+        try std.testing.expectEqual(@as(?u64, null), c.prefillPoolCap());
+    }
+    const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-pool-cap");
+    defer solo.restore();
+    try std.testing.expectEqual(@as(?u64, pair_pool), c.prefillPoolCap());
+    c.dist_shard = .{ .rank = 0, .size = 2 };
+    try std.testing.expectEqual(@as(?u64, pair_pool), c.prefillPoolCap());
+    c.dist_shard = .{ .rank = 0, .size = 4 };
+    try std.testing.expectEqual(@as(?u64, null), c.prefillPoolCap());
+    c.dist_shard = null;
+    c.model_type = "qwen3_5";
+    try std.testing.expectEqual(@as(?u64, null), c.prefillPoolCap());
+    c.model_type = "deepseek_v41";
+    const named = env.override(.MLX_SERVE_CACHE_LIMIT, "1048576");
+    defer named.restore();
+    try std.testing.expectEqual(@as(?u64, null), c.prefillPoolCap());
 }
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {
