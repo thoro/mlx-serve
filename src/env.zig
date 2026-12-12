@@ -1008,7 +1008,7 @@ test "MLX_SERVE_DIAG: a bare token reads 1, token=value reads the value, a prefi
 
 test "registry: diag tokens are unique and unprefixed, and every entry carries an owner, a release and a doc" {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(10_000_000);
         const names = std.meta.declarations(vars);
         for (names, 0..) |a, i| {
             const v = @field(vars, a);

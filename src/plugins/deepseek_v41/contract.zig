@@ -2342,7 +2342,9 @@ const RowsAffineKept = struct {
     }
 
     pub const fill = RowsAffine.fill;
-    pub const count = RowsAffine.count;
+    pub fn count(_: Params, s: Shape) usize {
+        return RowsAffine.count(.{}, s);
+    }
     pub const compute = RowsAffine.compute;
     pub const replaced = RowsAffine.replaced;
 };
