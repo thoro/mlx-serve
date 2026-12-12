@@ -667,7 +667,7 @@ pub const Dsv41Model = struct {
     /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
     idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// The wide NAX scorer with coded rows and key tiles on the int8 matrix unit (`IDX_NAX_WIDE_I8_SOURCE`) and the
-    /// coders (`IDX_I8_CODE_SOURCE`): a load on the pair's line (`Line.pair`, `InitOpts.pair_line`), null elsewhere.
+    /// coders (`IDX_I8_CODE_SOURCE`) on NAX for a tensor pair or resident single Mac.
     /// The same score words.
     idx_nax_wide_i8_kernel: ?mlx.mlx_fast_metal_kernel = null,
     idx_i8_code_kernel: ?mlx.mlx_fast_metal_kernel = null,
@@ -3141,8 +3141,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
-        if (opts.pair_line) {
-            m.idx_row_pairs = env.on(.DSV41_IDX_ROW_PAIRS);
+        if (opts.pair_line or m.solo_prompt) {
+            m.idx_row_pairs = m.solo_prompt or env.on(.DSV41_IDX_ROW_PAIRS);
             const direct = m.idx_row_pairs or env.on(.DSV41_IDX_KEYS_DIRECT);
             m.idx_nax_wide_i8_kernel = if (direct or env.on(.DSV41_IDX_UNIT_SCALE)) try buildIdxUnitKernel() else try buildIdxNaxWideI8Kernel();
             if (direct) m.idx_direct_kernel = if (m.idx_row_pairs) try buildIdxPairKernel() else try buildIdxDirectKernel();
@@ -3332,7 +3332,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null and !m.idx_split) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     if (m.idx_row_pairs) log.info("deepseek_v41: prompt index scoring two rows per simdgroup in query order\n", .{});
-    if (m.idx_nax_wide_i8_kernel != null and env.on(.DSV41_IDX_BALANCE)) log.info("deepseek_v41: balancing encoder index channels in the int8 coder\n", .{});
+    if (m.idx_nax_wide_i8_kernel != null and (m.solo_prompt or env.on(.DSV41_IDX_BALANCE))) log.info("deepseek_v41: balancing encoder index channels in the int8 coder\n", .{});
     if (m.idx_nax_wide_i8_kernel != null) log.info("deepseek_v41: prompt index scores on the int8 matrix unit where the rows and keys are coded{s}\n", .{if (m.idx_direct_kernel != null) " (factored key unit, key tiles read where they lie at whole-tile key counts)" else if (env.on(.DSV41_IDX_UNIT_SCALE)) " (factored key unit)" else ""});
     if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: a prompt chunk's index spans scored {s} (rank 0's plan)\n", .{ t.rank, t.size, if (!m.idx_split) "whole on every rank" else if (m.pair_line) "in parts, one gather an index group, and padded key counts and block picks before the candidate source" else "in parts, one gather an index group" });
     return m;
@@ -5689,7 +5689,7 @@ fn keyCodes(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize) !?Idx
     if (m.idx_nax_wide_i8_kernel == null or !mlx.streamIsGpu(sc.s)) return null;
     const rows = &st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?;
     if (rows.used == 0 or rows.width != idx8.channels or rows.dtype != .bfloat16) return null;
-    const balance: idx8.Balance = if (env.on(.DSV41_IDX_BALANCE)) idx8.Balance.layer(li) else .off;
+    const balance: idx8.Balance = if ((m.solo_prompt or env.on(.DSV41_IDX_BALANCE))) idx8.Balance.layer(li) else .off;
     var codes = try codeVectors(sc, m, rows.buf, false, balance);
     codes.n = rows.used;
     return codes;
@@ -6633,10 +6633,19 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
     return l.apply(sc, x);
 }
 
+var solo_pad_calls: usize = 0;
+pub var solo_block_calls: usize = 0;
+pub var solo_coded_calls: usize = 0;
+
 /// `indexer` from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads].
 fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared) !A {
     const nb = (p0 + dim(q, 0)) / m.ratio(li);
-    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
+    const width = if (sh.compressed and dim(q, 0) > region_rows and m.solo_prompt and m.idx_nax_wide_kernel != null and m.trace == null) idxWidth(m, st, li, nb) else nb;
+    if (width > nb) {
+        if (solo_pad_calls == 0) log.info("[dsv41] padded index scores engaged, {d} keys to {d}\n", .{ nb, width });
+        solo_pad_calls += 1;
+    }
+    return indexerRows(sc, m, st, li, w, q, p0, nb, width, sh);
 }
 
 /// `indexerQ` over a run of a span's rows at [p0, p0 + L): `nb` is the groups the span's last row sees, so the rows
@@ -6705,7 +6714,14 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
     };
     const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
     var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
-    if (sh.idx_chain) |last| last.* = scores;
+    if (sh.idx_chain) |last| {
+        // Split groups share one scope. Unsplit spans drop theirs before the next launch.
+        if (m.solo_prompt) hold(last, scores) else last.* = scores;
+    }
+    if (kc != null and m.solo_prompt) {
+        if (solo_coded_calls == 0) log.info("[dsv41] int8 index scorer engaged at layer {d}, {d} keys\n", .{ li, width });
+        solo_coded_calls += 1;
+    }
     try profScores(m, L, nb, scores);
     if (m.idx8_stats) |stats| try Idx8Stats.add(&stats.heads[li], q, sc.s);
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
@@ -6752,7 +6768,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
 /// every pick.
 fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
     const src = m.cfg.dsv41_candidate_source;
-    return m.pair_line and m.dec.topk != null and m.trace == null and rows > region_rows and
+    return (m.pair_line or m.solo_prompt) and m.dec.topk != null and m.trace == null and rows > region_rows and
         k == m.cfg.dsv4_index_topk and (src < 0 or li < @as(usize, @intCast(src)));
 }
 
@@ -6761,7 +6777,12 @@ fn blockPicksOn(m: *const Dsv41Model, li: usize, rows: usize, k: usize) bool {
 /// whose scores are all -inf, and every key a row sees scores above -inf. Null: `topkRows`.
 fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize, r: usize, k: usize) !?A {
     if (!blockPicksOn(m, li, dim(scores, 0), k)) return null;
-    return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
+    const picks = (try dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r)) orelse return null;
+    if (m.solo_prompt) {
+        if (solo_block_calls == 0) log.info("[dsv41] block picks engaged at layer {d}\n", .{li});
+        solo_block_calls += 1;
+    }
+    return picks;
 }
 
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
@@ -6800,7 +6821,7 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
 /// reads candidate blocks cuts its scores by `nb`, so it keeps `nb`.
 fn idxWidth(m: *const Dsv41Model, st: *const State, li: usize, nb: usize) usize {
     const src = m.cfg.dsv41_candidate_source;
-    if (!m.pair_line or (src >= 0 and li >= @as(usize, @intCast(src)))) return nb;
+    if ((!m.pair_line and !m.solo_prompt) or (src >= 0 and li >= @as(usize, @intCast(src)))) return nb;
     return igroup.padKeys(nb, st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?.used);
 }
 
@@ -11278,9 +11299,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     } else none;
     if (m.prof) |p| try p.lapState(.compress, st, &.{});
     if (m.idx8_stats) |stats| if (m.isOwner(li)) try stats.addKeys(sc, st, li, sp.p0 / ly.ratio);
-    // The layer's int8 scoring, where its spans are scored in split groups, whose launches wait for one another: its
-    // keys coded once for all its spans, and the scorer its last chunk's counts chose.
-    var idx_plan = if (ig_parts) try idxPlan(sc, m, st, li, sp) else null;
+    // Code the completed key buffer once. Only a source that finished compressing can lend codes to unsplit spans.
+    const solo_index = m.solo_prompt and comp_first and ly.idx != null and m.trace == null and sp.offs.len == 0;
+    var idx_plan = if (ig_parts or solo_index) try idxPlan(sc, m, st, li, sp) else null;
+    var solo_chain: A = none;
+    defer holdOwned(&solo_chain, none);
     const plan: ?*IdxPlan = if (idx_plan) |*p| p else null;
     // The f16 core's picks come from one cast of the layer's compressed rows: every span reads a prefix of the buffer
     // finished above (lazy, so unread where every span takes the gather). Sound only while no span compresses in the
@@ -11334,6 +11357,10 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             }
         }
         var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first, .comp16 = comp16, .topk_ready = sp_picked or ig_split[k] };
+        if (solo_index) if (plan) |p| {
+            sh.idx8 = p;
+            if (p.share.use8) sh.idx_chain = &solo_chain;
+        };
         if (idx_weights.ctx != null) sh.idx_weights = try ssc.slice(idx_weights, 0, lo, hi);
         var span_pj: Proj = .{ .q = try ssc.slice(pj.q, 0, lo, hi), .kv = try ssc.slice(pj.kv, 0, lo, hi), .qr = try ssc.slice(pj.qr, 0, lo, hi) };
         if (pj.qt.ctx != null) span_pj.qt = try ssc.slice(pj.qt, 0, lo, hi);
@@ -11408,6 +11435,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                         if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
                     }
                     try evalAll(ig_ev.items);
+                    holdOwned(&solo_chain, none);
                 }
                 ig_start = k + 1;
             }
@@ -18696,6 +18724,23 @@ test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the
                 try testing.expectEqualSlices(i32, want[j], got);
             }
         }
+        m.pair_line = false;
+        m.solo_prompt = true;
+        const before = solo_pad_calls;
+        for (0..n_spans) |j| {
+            const lo = j * SPAN;
+            const hi = @min(L, lo + SPAN);
+            var sh: Shared = .{ .compressed = true };
+            const iw = &m.layers[li].idx.?;
+            const q = try indexHeads(&sc, m, iw, try sc.slice(qr, 0, lo, hi), p0 + lo);
+            const w = try rowLinear(&sc, &iw.weights_proj, try sc.slice(h, 0, lo, hi));
+            const got = try hostI32(try indexerQ(&sc, m, st, li, w, q, p0 + lo, &sh));
+            defer gpa.free(got);
+            try testing.expectEqualSlices(i32, want[j], got);
+        }
+        try testing.expect(solo_pad_calls > before);
+        m.solo_prompt = false;
+        m.pair_line = true;
         // The pair's parts: each rank's 128 rows of a span over the padded key count, past a row in registers.
         try testing.expect(blockPicksOn(m, li, SPAN / 2, topk) and idxWidth(m, st, li, (p0 + SPAN) / 2) > (p0 + SPAN) / 2);
         try testing.expect((p0 + SPAN) / 2 > 16384);

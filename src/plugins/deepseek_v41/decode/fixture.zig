@@ -3273,6 +3273,43 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     try std.testing.expectEqual(@import("../prompt/solo.zig").hasRoom(), fx.layer(2).wo_a.kept.ctx != null);
 }
 
+test "dsv41 solo index: two chunks use block picks and the paired int8 scorer with plain words" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .fused = true };
+    const plain = try loadWith(gpa, o, "dsv41-solo-off");
+    defer plain.deinit();
+    const fx = try loadWith(gpa, o, null);
+    defer fx.deinit();
+    try std.testing.expect(fx.m.tp == null and !fx.m.idx_split and fx.m.idx_row_pairs and fx.m.idx_direct_kernel != null);
+    try std.testing.expect(plain.m.idx_nax_wide_i8_kernel == null);
+    for ([_]usize{ 0, 2048 }) |pos| {
+        const in = try Input.of(plain, if (pos == 0) 2048 else 2051);
+        defer in.deinit();
+        const want = try dsv41.workerStep(plain.m, gpa, in.x, in.pre, pos, false, false);
+        defer for (want) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        // Exercise the coded launch even on a seed whose previous tally would decline it.
+        if (pos != 0) {
+            const share = &fx.state().layers[2].idx8;
+            try std.testing.expect(share.end == pos and share.n_qe != 0 and share.ke.ctx != null);
+            share.chunk = pos;
+            share.use8 = true;
+        }
+        const picks = dsv41.solo_block_calls;
+        const coded = dsv41.solo_coded_calls;
+        const got = try dsv41.workerStep(fx.m, gpa, in.x, in.pre, pos, false, false);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        try std.testing.expect(dsv41.solo_block_calls > picks);
+        try std.testing.expectEqual(pos != 0, dsv41.solo_coded_calls > coded);
+        for (want, got) |w, v| try std.testing.expect(try sameWords(w, v));
+        try expectSameCaches(plain.m, fx.m);
+    }
+}
+
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
