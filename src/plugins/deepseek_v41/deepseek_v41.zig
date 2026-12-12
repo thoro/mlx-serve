@@ -770,6 +770,8 @@ pub const Dsv41Model = struct {
     /// `dsv41-solo-fp4-gu`: a single Mac's mxfp4 gate/up bank takes the paired kernel as a tensor pair's does
     /// (`gateUpPaired`). The same words.
     solo_fp4_gu: bool = false,
+    /// `dsv41-solo-whole`: a single Mac's mapped gathers run their fragments whole as a tensor pair's do (`moeWhole`).
+    solo_whole: bool = false,
     /// `MLX_SERVE_DSV41_DEC_BATCH`: a batched decode call's work that each state took a launch for runs over the batch.
     /// The rows are roped in one launch a kernel at each row's own position, the states' attention is one launch a
     /// run of states (`dkern.attn.usersPartials`), and a layer reads the stream the layer before wrote where no state
@@ -2973,6 +2975,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.out_piece = line;
     m.combine_epi = (line or soloOn(opts.tp, .DSV41_SOLO_COMBINE)) and mlx.streamIsGpu(s) and device.naxAvailable();
     m.solo_fp4_gu = soloOn(opts.tp, .DSV41_SOLO_FP4_GU);
+    m.solo_whole = soloOn(opts.tp, .DSV41_SOLO_WHOLE);
     m.commit_split = env.on(.DSV41_COMMIT_SPLIT);
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
@@ -7318,8 +7321,9 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
     const plans = [_]?gather_nax.Plan{ gatherPlan(m, dim(r.sidx, 0), dim(gu.w, 0), dim(r.x3, 2), @divExact(dim(gu.w, 1), 2), true), null };
     for (plans, 0..) |p, i| {
         if (i == 0 and p == null) continue;
-        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, m.pair_line, sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| {
+        if (try gather_nax.sortedGateUpFusedPlanned(r.x3, r.rows, gu.w, gu.s, gu.b, r.sidx, r.gate_tiles, moeWhole(m), sigtab, r.w_sorted, @intFromFloat(lim), if (fp4) .f32 else .chain, gu.qp.bits, gu.qp.group_size, fp4, true, p, sc.s)) |y| {
             paired_gu_calls += 1;
+            whole_calls += @intFromBool(moeWhole(m));
             return try sc.keep(y);
         }
     }
@@ -7328,6 +7332,15 @@ fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) 
 
 /// Prompt MoE calls whose gate/up ran on the paired kernel since load (a test reads it to see the path engaged).
 pub var paired_gu_calls: usize = 0;
+
+/// Whether a prompt MoE call's mapped gathers run their simdgroups' fragments whole (`gather_nax.CanaryKey.whole`):
+/// a tensor pair's, and a single Mac's under `dsv41-solo-whole`. The same words.
+fn moeWhole(m: *const Dsv41Model) bool {
+    return m.pair_line or m.solo_whole;
+}
+
+/// Mapped NAX gathers run whole since load (a test reads it to see the path engaged).
+pub var whole_calls: usize = 0;
 
 /// The tile plan of a sorted gather of `rows` pairs over `experts` (`k` in, `n` out): `gather_nax.plan`'s, its `db` on
 /// 32-row tiles as `sb` under `Dsv41Model.moe_sb` (the same tiles and MMAs, so the same words; measured fastest at a
@@ -7342,9 +7355,9 @@ fn gatherPlan(m: *const Dsv41Model, rows: usize, experts: usize, k: usize, n: us
 
 /// Gate and up as sorted gathers (`sortedBank`), then the clipped SwiGLU x weight kernel: `[n, 1, inter]`.
 fn gateUpSplit(sc: *Scope, m: *const Dsv41Model, e: *const Experts, r: Sorted) !A {
-    const y = if (e.gu) |*gu| try sortedBank(sc, r.x3, r.rows, gu, r.sidx, r.gate_tiles, m.pair_line) else try sc.concat(&.{
-        try sortedBank(sc, r.x3, r.rows, &e.gate, r.sidx, r.gate_tiles, m.pair_line),
-        try sortedBank(sc, r.x3, r.rows, &e.up, r.sidx, r.gate_tiles, m.pair_line),
+    const y = if (e.gu) |*gu| try sortedBank(sc, r.x3, r.rows, gu, r.sidx, r.gate_tiles, moeWhole(m)) else try sc.concat(&.{
+        try sortedBank(sc, r.x3, r.rows, &e.gate, r.sidx, r.gate_tiles, moeWhole(m)),
+        try sortedBank(sc, r.x3, r.rows, &e.up, r.sidx, r.gate_tiles, moeWhole(m)),
     }, -1);
     const n = dim(r.sidx, 0);
     const inter = dim(y, -1) / 2;
@@ -7389,7 +7402,10 @@ fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A, tiles: ?gat
             try gather_nax.sortedGatherMappedWithTiles(x, map, b.w, b.s, b.b, idx, tiles, whole, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, true, sc.s)
         else
             try gather_nax.sortedGatherPromptWithTiles(x, b.w, b.s, b.b, idx, tiles, if (tiles) |t| t.bm else 0, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, sc.s);
-        if (nax) |y| return sc.keep(y);
+        if (nax) |y| {
+            whole_calls += @intFromBool(whole and row_map != null);
+            return sc.keep(y);
+        }
     }
     const xs = if (row_map) |map| try sc.take(x, map, 0) else x;
     return gatherMm(sc, xs, b, none, idx, true);

@@ -3235,7 +3235,7 @@ const SoloPlain = struct {
 };
 
 /// Every `dsv41-solo-*` token.
-const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu";
+const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole";
 
 test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -3248,7 +3248,7 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expectEqual(pair.m.hc_t, tokens.m.hc_t);
     try std.testing.expectEqual(pair.m.combine_epi, tokens.m.combine_epi);
     try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
-    try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu);
+    try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
@@ -3309,6 +3309,21 @@ test "dsv41 solo fp4 gu: dsv41-solo-fp4-gu gives a single Mac's mxfp4 gate/up ba
     const fx = try plain.lifted(gpa, o, "dsv41-solo-fp4-gu");
     defer fx.deinit();
     try std.testing.expect(fx.m.solo_fp4_gu and dsv41.paired_gu_calls > calls);
+}
+
+test "dsv41 solo whole: dsv41-solo-whole runs a single Mac's mapped gathers whole, an affine bank's paired kernel and with dsv41-solo-fp4-gu an mxfp4 one's; each prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }, [_][*:0]const u8{ "dsv41-solo-whole", "dsv41-solo-fp4-gu,dsv41-solo-whole" }) |fp4, diag| {
+        const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = fp4 };
+        const calls = dsv41.whole_calls;
+        const plain = try SoloPlain.init(gpa, o, 2051);
+        defer plain.deinit();
+        try std.testing.expectEqual(calls, dsv41.whole_calls);
+        const fx = try plain.lifted(gpa, o, diag);
+        defer fx.deinit();
+        try std.testing.expect(fx.m.solo_whole and dsv41.whole_calls > calls);
+    }
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {
