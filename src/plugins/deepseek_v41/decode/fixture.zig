@@ -2532,15 +2532,22 @@ fn expectSameArray(a: A, b: A) !void {
     if (a.ctx != null) try std.testing.expect(try sameWords(a, b));
 }
 
+// Joined spans grow the backing buffers in fewer appends. Only the used prefix belongs to the state.
+fn sameCacheRows(a: dsv41.Rows, b: dsv41.Rows) !bool {
+    if (a.used != b.used or a.width != b.width or a.dtype != b.dtype) return false;
+    if (a.used == 0) return true;
+    if (a.buf.ctx == null or b.buf.ctx == null or a.cap < a.used or b.cap < b.used) return false;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    return sameWords(try sc.slice(a.buf, 0, 0, a.used), try sc.slice(b.buf, 0, 0, b.used));
+}
+
 fn expectSameCaches(a: *const dsv41.Dsv41Model, b: *const dsv41.Dsv41Model) !void {
     for (a.dec_state.?.layers, b.dec_state.?.layers) |x, y| {
         try expectSameArray(x.win.buf, y.win.buf);
         for ([_]?dsv41.Rows{ x.comp, x.idx_k }, [_]?dsv41.Rows{ y.comp, y.idx_k }) |left, right| {
             try std.testing.expectEqual(left != null, right != null);
-            if (left) |c| {
-                try std.testing.expectEqual(c.used, right.?.used);
-                try expectSameArray(c.buf, right.?.buf);
-            }
+            if (left) |c| try std.testing.expect(try sameCacheRows(c, right.?));
         }
         try expectSameArray(x.pend_kv, y.pend_kv);
         try expectSameArray(x.pend_gate, y.pend_gate);
@@ -3258,6 +3265,22 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
     try std.testing.expectEqualDeep(pair.m.dense_t, tokens.m.dense_t);
     try std.testing.expect(pair.layer(2).wo_a.kept.ctx != null and tokens.layer(2).wo_a.kept.ctx != null);
+}
+
+test "dsv41 solo cache: spare capacity can differ but the last live word and row count must match" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const a: dsv41.Rows = .{ .buf = try sc.ints(&.{ 1, 2 }, &.{ 2, 1 }), .used = 2, .cap = 2, .width = 1, .dtype = .int32 };
+    var b = a;
+    b.buf = try sc.ints(&.{ 1, 2, 3 }, &.{ 3, 1 });
+    b.cap = 3;
+    try std.testing.expect(try sameCacheRows(a, b));
+    b.used = 1;
+    try std.testing.expect(!try sameCacheRows(a, b));
+    b.used = 2;
+    b.buf = try sc.ints(&.{ 1, 3, 2 }, &.{ 3, 1 });
+    try std.testing.expect(!try sameCacheRows(a, b));
 }
 
 test "dsv41 solo defaults: the resident prompt takes the fast paths with the plain stream, mix and caches" {
