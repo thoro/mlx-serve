@@ -1407,10 +1407,12 @@ test "prefill buffer pool stays past the final chunk while it has room, and clea
         // A pool over its cap stays too, while the machine has room for it.
         const over = case == .over_cap or case == .over_cap_tight;
         b.xfm.config.plugin.?.parsed.caps.prefill_keep_pool = case != .ordinary;
-        // The cap holds on a tensor pair, and outside a tensor split under dsv41-solo-pool.
+        const model_type = b.xfm.config.model_type;
+        b.xfm.config.model_type = "deepseek_v41";
+        defer b.xfm.config.model_type = model_type;
         b.xfm.config.dist_shard = if (pair) .{ .rank = 0, .size = 2 } else null;
         defer b.xfm.config.dist_shard = null;
-        const solo = env.override(.MLX_SERVE_DIAG, if (pair) null else "dsv41-solo-pool");
+        const solo = env.override(.MLX_SERVE_DIAG, if (pair) "dsv41-solo-off" else null);
         defer solo.restore();
         mem.* = .{
             .device_working_set = 1 << 30,

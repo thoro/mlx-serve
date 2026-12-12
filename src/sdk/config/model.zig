@@ -1,6 +1,7 @@
 const std = @import("std");
 const fp8_grid = @import("../quant/fp8_block128_gemv.zig");
 const env = @import("../../env.zig");
+const solo_prompt = @import("../../plugins/deepseek_v41/prompt/solo.zig");
 const wide_tail = @import("wide_tail.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
@@ -1040,11 +1041,13 @@ pub const ModelConfig = struct {
         return self.isDsv41() and self.tensorPair();
     }
 
-    /// The MLX buffer-pool cap a prompt's chunks keep their buffers under: a DeepSeek-V4.1 tensor pair's
-    /// (`mlx_state.pair_pool_bytes`), and a DeepSeek-V4.1 Mac's outside a tensor split under `dsv41-solo-pool-cap`,
-    /// unless `MLX_SERVE_CACHE_LIMIT` names one; null: the process cap.
+    fn soloPrompt(self: *const ModelConfig) solo_prompt.Mode {
+        return solo_prompt.Mode.select(self.isDsv41() and self.dist_shard == null and self.dist_dsv41 == null and !self.caps().streamed_weights);
+    }
+
+    /// The tensor pair and large resident single-Mac loads raise the pool cap unless the launch named one.
     pub fn prefillPoolCap(self: *const ModelConfig) ?u64 {
-        const solo = self.isDsv41() and self.dist_shard == null and env.on(.DSV41_SOLO_POOL_CAP);
+        const solo = self.soloPrompt().on(.DSV41_SOLO_POOL_CAP) and solo_prompt.hasRoom();
         if (!(self.dsv41TensorPair() or solo) or env.get(.MLX_SERVE_CACHE_LIMIT) != null) return null;
         return @import("../../mlx/state.zig").pair_pool_bytes;
     }
@@ -1112,10 +1115,9 @@ pub const ModelConfig = struct {
         return self.caps().prefill_width_follows_company and self.tensorPair();
     }
 
-    /// Keep MLX's buffer pool between prompt chunks (`Caps.prefill_keep_pool`, on a tensor pair; outside a tensor split
-    /// under `dsv41-solo-pool`).
+    /// The caller checks live room before retaining the pool at each boundary.
     pub fn prefillKeepsPool(self: *const ModelConfig) bool {
-        return self.caps().prefill_keep_pool and (self.tensorPair() or (self.dist_shard == null and env.on(.DSV41_SOLO_POOL)));
+        return self.caps().prefill_keep_pool and (self.tensorPair() or self.soloPrompt().on(.DSV41_SOLO_POOL));
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
@@ -4734,6 +4736,12 @@ test "prefillKeepsPool: outside a tensor split dsv41-solo-pool keeps the pool; a
     {
         const unset = env.override(.MLX_SERVE_DIAG, null);
         defer unset.restore();
+        try std.testing.expect(c.prefillKeepsPool());
+        c.dist_dsv41 = .{ .lo = 1, .hi = 4, .worker = false };
+        try std.testing.expect(!c.prefillKeepsPool());
+        c.dist_dsv41 = null;
+        const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-off");
+        defer off.restore();
         try std.testing.expect(!c.prefillKeepsPool());
     }
     const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-pool");
@@ -4757,11 +4765,14 @@ test "prefillPoolCap: outside a tensor split dsv41-solo-pool-cap gives DeepSeek-
     {
         const unset = env.override(.MLX_SERVE_DIAG, null);
         defer unset.restore();
+        try std.testing.expectEqual(solo_prompt.hasRoom(), c.prefillPoolCap() != null);
+        const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-off");
+        defer off.restore();
         try std.testing.expectEqual(@as(?u64, null), c.prefillPoolCap());
     }
     const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-pool-cap");
     defer solo.restore();
-    try std.testing.expectEqual(@as(?u64, pair_pool), c.prefillPoolCap());
+    try std.testing.expectEqual(solo_prompt.hasRoom(), c.prefillPoolCap() != null);
     c.dist_shard = .{ .rank = 0, .size = 2 };
     try std.testing.expectEqual(@as(?u64, pair_pool), c.prefillPoolCap());
     c.dist_shard = .{ .rank = 0, .size = 4 };

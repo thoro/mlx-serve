@@ -3245,6 +3245,7 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     defer pair.deinit();
     const tokens = try loadWith(gpa, o, solo_tokens);
     defer tokens.deinit();
+    try std.testing.expect(!pair.m.solo_prompt and !tokens.m.solo_prompt);
     try std.testing.expectEqual(pair.m.hc_t, tokens.m.hc_t);
     try std.testing.expectEqual(pair.m.combine_epi, tokens.m.combine_epi);
     try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
@@ -3262,6 +3263,11 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     const fx = try plain.lifted(gpa, o, null);
     defer fx.deinit();
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
+    try std.testing.expect(fx.m.hc_t == .g and plain.fx.m.hc_t == .off);
+    try std.testing.expect(fx.m.moe_csort and fx.m.combine_epi and fx.m.solo_whole and fx.m.solo_fp4_gu);
+    try std.testing.expect(!plain.fx.m.moe_csort and !plain.fx.m.combine_epi and !plain.fx.m.solo_whole and !plain.fx.m.solo_fp4_gu);
+    try std.testing.expect(fx.m.dense_t.get(.wo_a) == .woa4 and plain.fx.m.dense_t.get(.wo_a) == null);
+    try std.testing.expectEqual(@import("../prompt/solo.zig").hasRoom(), fx.layer(2).wo_a.kept.ctx != null);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
@@ -3358,7 +3364,7 @@ test "dsv41 solo memfed: moe-nax-memfed, alone and with moe-nax-fringe, keeps a 
     });
     // The switches are read where the kernels are built: each arm builds its own. The planted control runs on the
     // canaries the memory-fed arms passed.
-    for ([_][*:0]const u8{ "moe-nax-memfed", "moe-nax-memfed,moe-nax-fringe", "moe-nax-memfed" }, [_]?nax.Calls{ null, null, .memfed_swapped }) |diag, plant| {
+    for ([_][*:0]const u8{ "dsv41-solo-off,moe-nax-memfed", "dsv41-solo-off,moe-nax-memfed,moe-nax-fringe", "dsv41-solo-off,moe-nax-memfed" }, [_]?nax.Calls{ null, null, .memfed_swapped }) |diag, plant| {
         const d = env.override(.MLX_SERVE_DIAG, diag);
         defer d.restore();
         nax.calls = plant;
@@ -3395,6 +3401,7 @@ test "dsv41 solo woa4: dsv41-solo-woa4 gives a single Mac's wo_a (8 groups) the 
 
 test "dsv41 solo dense keep: dsv41-solo-dense-keep keeps a single Mac's encoder weights dense from the load; its prompt layer's stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../prompt/solo.zig").hasRoom()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
     const plain = try SoloPlain.init(gpa, o, 2051);
@@ -3414,6 +3421,7 @@ test "dsv41 solo dense keep: dsv41-solo-dense-keep keeps a single Mac's encoder 
 
 test "dsv41 solo pool cap: dsv41-solo-pool-cap raises a single Mac's MLX pool cap to the pair's 16 GiB for its load and puts it back; its prompt layer's stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../prompt/solo.zig").hasRoom()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const pair_pool = @import("../../../mlx/state.zig").pair_pool_bytes;
     const limit = env.override(.MLX_SERVE_CACHE_LIMIT, null);

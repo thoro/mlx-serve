@@ -22,6 +22,14 @@ pub const Mode = enum {
     }
 };
 
+pub fn hasRoom() bool {
+    return roomForCopies(std.process.totalSystemMemory() catch return false);
+}
+
+fn roomForCopies(bytes: u64) bool {
+    return bytes >= 384 << 30;
+}
+
 test "dsv41 solo defaults respect the off switch, isolated lifts and split loads" {
     const unset = env.override(.MLX_SERVE_DIAG, null);
     defer unset.restore();
@@ -33,4 +41,11 @@ test "dsv41 solo defaults respect the off switch, isolated lifts and split loads
     const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-hc,dsv41-solo-off");
     defer off.restore();
     try std.testing.expectEqual(Mode.off, Mode.select(true));
+}
+
+test "dsv41 solo memory: a 384 GiB minimum for the extra copies and enlarged pool" {
+    try std.testing.expect(!roomForCopies(0));
+    try std.testing.expect(!roomForCopies((384 << 30) - 1));
+    try std.testing.expect(roomForCopies(384 << 30));
+    try std.testing.expect(roomForCopies(512 << 30));
 }

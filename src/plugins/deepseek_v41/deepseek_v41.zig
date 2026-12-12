@@ -44,7 +44,7 @@ const ep = @import("prompt/embed_pread.zig");
 /// the woa_rows.zig: a wide layer's EXL3 `wo_a` over runs of its spans' rows.
 const woa = @import("prompt/woa_rows.zig");
 const seq_split = @import("prompt/seq_split.zig");
-const SoloMode = @import("prompt/solo.zig").Mode;
+const solo_prompt = @import("prompt/solo.zig");
 const chunk_plan = @import("prompt/chunk_plan.zig");
 /// The engine's rule for a prompt's last chunk that absorbs a wide tail, asked for the next chunk's width.
 const wide_tail = @import("../../sdk/config/wide_tail.zig");
@@ -755,7 +755,8 @@ pub const Dsv41Model = struct {
     /// (`tailRides`, `retainedExpertTail`, `expertGroupEnd`, `tailAlone`); those rows' words change to that path's.
     /// Rank 0's choice on every rank (`TpPlan`).
     tail_ride: bool = false,
-    /// A tensor pair's load (`InitOpts.pair_line`): the prompt paths that only a pair takes. A single Mac runs main's.
+    /// The full resident single-Mac prompt path. Kept separate from tensor plans and isolated lift tests.
+    solo_prompt: bool = false,
     pair_line: bool = false,
     /// The MLX pool cap this load raised from (`mlx_state.raiseMlxCacheLimit`), put back at `deinit`.
     pool_cap_was: ?u64 = null,
@@ -2860,20 +2861,14 @@ pub const InitOpts = struct {
     /// (`TpPlan.forLeader`). A test fixture sets the model's fields itself.
     pair_line: bool = false,
     /// Whether the load keeps the encoder layers' dense weights (`keepDense`); null: a tensor pair's load does, and a
-    /// single Mac's under `dsv41-solo-dense-keep`.
+    /// resident single Mac's does when it has room.
     dense_keep: ?bool = null,
     /// A release-shape fixture uses a worker layer range to load just the layers under test.
     solo_fixture: bool = false,
 };
 
-/// A Mac outside a tensor split with `token` (a `dsv41-solo-*` diag) set takes that one of a tensor pair's prompt
-/// levers, each with the words of the path it replaces.
-fn soloOn(tp: ?Shard, comptime token: @EnumLiteral()) bool {
-    return tp == null and env.on(token);
-}
-
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
-    const solo_mode = SoloMode.select(opts.tp == null and !opts.pair_line and (opts.pair == null or (builtin.is_test and opts.solo_fixture)) and !opts.streamed_experts and opts.quant == null);
+    const solo_mode = solo_prompt.Mode.select(opts.tp == null and !opts.pair_line and (opts.pair == null or (builtin.is_test and opts.solo_fixture)) and !opts.streamed_experts and opts.quant == null);
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
@@ -2887,7 +2882,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (running != 0) log.info("deepseek_v41: dsv41-engram-readers={d}: the Engram decode reads' pool already runs with {d} threads and keeps them\n", .{ edec.ps().readers, running }) else log.info("deepseek_v41: dsv41-engram-readers: the Engram decode reads' pool takes {d} threads\n", .{edec.ps().readers});
     }
     // A pair's 32768-row prompt chunks reuse more buffers than the RAM-proportional pool cap keeps.
-    const pool_cap_was = if ((opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_POOL_CAP)) and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
+    const pool_cap_was = if ((opts.pair_line or (solo_mode.on(.DSV41_SOLO_POOL_CAP) and solo_prompt.hasRoom())) and env.get(.MLX_SERVE_CACHE_LIMIT) == null) mlx_state.raiseMlxCacheLimit(mlx_state.pair_pool_bytes) else null;
     errdefer if (pool_cap_was) |c| mlx_state.restoreMlxCacheLimit(c);
     var sliced = whole.*;
     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
@@ -2972,16 +2967,18 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tail_ride = opts.tensor.tail_ride;
     m.tail_ahead = env.on(.DSV41_TAIL_AHEAD);
     m.pair_line = line;
+    m.solo_prompt = solo_mode == .all;
+    if (m.solo_prompt) log.info("[dsv41] single-Mac prompt defaults enabled\n", .{});
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
-    if (soloOn(opts.tp, .DSV41_SOLO_WOA4) and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t.set(.wo_a, .woa4);
-    m.moe_csort = (line or soloOn(opts.tp, .DSV41_SOLO_CSORT)) and mlx.streamIsGpu(s);
+    if (solo_mode.on(.DSV41_SOLO_WOA4) and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t.set(.wo_a, .woa4);
+    m.moe_csort = (line or solo_mode.on(.DSV41_SOLO_CSORT)) and mlx.streamIsGpu(s);
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;
     m.out_piece = line;
-    m.combine_epi = (line or soloOn(opts.tp, .DSV41_SOLO_COMBINE)) and mlx.streamIsGpu(s) and device.naxAvailable();
-    m.solo_fp4_gu = soloOn(opts.tp, .DSV41_SOLO_FP4_GU);
-    m.solo_whole = soloOn(opts.tp, .DSV41_SOLO_WHOLE);
+    m.combine_epi = (line or solo_mode.on(.DSV41_SOLO_COMBINE)) and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.solo_fp4_gu = solo_mode.on(.DSV41_SOLO_FP4_GU);
+    m.solo_whole = solo_mode.on(.DSV41_SOLO_WHOLE);
     m.commit_split = env.on(.DSV41_COMMIT_SPLIT);
     if ((opts.dec_batch orelse env.onOr(.MLX_SERVE_DSV41_DEC_BATCH, line)) and mlx.streamIsGpu(s)) {
         m.dec_batch = try DecBatch.build();
@@ -3197,8 +3194,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.head_argmax_gather = opts.tensor.head_argmax and m.head_part != null and m.vocab <= 1 << 24;
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
-    if ((opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_HC)) and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
-    if (m.hc_t == .r8 and m.hc_tg == HC_TG and env.on(.DSV41_HC_MIX_G)) {
+    if ((opts.pair_line or solo_mode.on(.DSV41_SOLO_HC)) and mlx.streamIsGpu(s) and device.naxAvailable()) m.hc_t = .r8;
+    if (m.hc_t == .r8 and m.hc_tg == HC_TG and (m.solo_prompt or env.on(.DSV41_HC_MIX_G))) {
         m.hc_t = .g;
         log.info("[dsv41] HC mixes of wide prompt layers by the stock launch's simdgroups (dsv41-hc-mix-g)\n", .{});
     }
@@ -3312,7 +3309,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.lhs_gu = try m.own(mlx.mlx_array_new_data(&ks, &[_]c_int{ 1, ci(k) }, 2, .uint32));
     }
     try evalWeights(m);
-    if (opts.dense_keep orelse (opts.pair_line or soloOn(opts.tp, .DSV41_SOLO_DENSE_KEEP))) try keepDense(m);
+    if (opts.dense_keep orelse (opts.pair_line or (solo_mode.on(.DSV41_SOLO_DENSE_KEEP) and solo_prompt.hasRoom()))) try keepDense(m);
     if (m.pair == null) keepEngramScales(m);
     // the gemv twin's launches for the indexer's linears compiled now, not in a request's first verify.
     if (mlx.streamIsGpu(s)) try warmTwin(m);
@@ -3651,7 +3648,7 @@ pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
 /// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
 /// drops (the vision tower on a text load; the DSpark stages when they do not load; a tensor's copy in a shard the
 /// index does not name for it). `pair`: a tensor pair's load, whose kept dense weights and Engram scales it bills too;
-/// `dsv41-solo-dense-keep` bills the kept dense weights of any other load.
+/// a single Mac bills its extra copies under the same memory gate as its load.
 pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, pair: bool) !u64 {
     var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
     var scales: u64 = 0;
@@ -3665,7 +3662,8 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     if (useEngramScales(cfg, scales, pair)) total +|= scales;
     // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
-    if (pair or env.on(.DSV41_SOLO_DENSE_KEEP)) total +|= denseKeepBytes(cfg);
+    const mode = solo_prompt.Mode.select(!pair and !cfg.dsv41_streamed);
+    if (pair or (mode.on(.DSV41_SOLO_DENSE_KEEP) and solo_prompt.hasRoom())) total +|= denseKeepBytes(cfg);
     return total;
 }
 
@@ -24205,7 +24203,8 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     const page = 16384;
     const saved = system.reading_override;
     defer system.reading_override = saved;
-    // A single Mac reads no prompt grid, so it keeps no scales; this config has no encoder layers to keep dense.
+    const off = env.override(.MLX_SERVE_DIAG, "dsv41-solo-off");
+    defer off.restore();
     const baseline = try residentDiskBytes(a, dir, &m.cfg, null, 1000, false);
     // No memory available: a pair reads the scales from disk.
     system.reading_override = system.plantVm(total, page, .{ .wired = 0, .anonymous = total, .compressor = 0, .purgeable = 0, .file = 0 });
@@ -24243,7 +24242,7 @@ test "dsv41 engram resident scales are billed and loaded for a tensor pair's pro
     // A single Mac under dsv41-solo-dense-keep bills them; a pair's bill does not move.
     const solo = env.override(.MLX_SERVE_DIAG, "dsv41-solo-dense-keep");
     defer solo.restore();
-    try testing.expectEqual(single + denseKeepBytes(&enc), try residentDiskBytes(a, dir, &enc, null, 1000, false));
+    try testing.expectEqual(single + (if (solo_prompt.hasRoom()) denseKeepBytes(&enc) else 0), try residentDiskBytes(a, dir, &enc, null, 1000, false));
     try testing.expectEqual(single + 8 + denseKeepBytes(&enc), try residentDiskBytes(a, dir, &enc, null, 1000, true));
 }
 
