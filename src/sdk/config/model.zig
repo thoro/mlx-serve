@@ -1022,10 +1022,17 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
-        return if (self.isDsv41()) 8192 else 0;
+        if (!self.isDsv41()) return 0;
+        return if (self.soloWidePrompt()) solo_prompt.wide_rows else 8192;
     }
 
-    /// Only an explicit request can widen a chunk past the ladder cap: a DeepSeek-V4.1 tensor pair's to 65536 rows,
+    pub fn soloWidePrompt(self: *const ModelConfig) bool {
+        const b = self.plugin orelse return false;
+        return !b.outside and self.hidden_size == 5120 and self.num_attention_heads == 64 and self.moe_intermediate_size == 2304 and
+            self.soloPrompt() == .all and solo_prompt.hasRoom() and @import("../../mlx/device.zig").naxAvailable();
+    }
+
+    /// An explicit request can widen a DeepSeek-V4.1 tensor pair to 65536 rows,
     /// which its sequence split runs in halves of up to 32768 rows.
     pub fn prefillChunkAskMax(self: *const ModelConfig) u32 {
         return if (self.dsv41TensorPair()) 65536 else self.prefillChunkMax();
@@ -1073,6 +1080,7 @@ pub const ModelConfig = struct {
     pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize, explicit: bool) usize {
         if (self.pass_rows > 0) return self.pass_rows;
         const max = if (explicit) self.prefillChunkAskMax() else self.prefillChunkMax();
+        if (max == solo_prompt.wide_rows and width < max) return @min(width, 8192);
         return if (max == 0) width else @min(width, max);
     }
 

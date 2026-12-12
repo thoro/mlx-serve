@@ -22,6 +22,15 @@ pub const Mode = enum {
     }
 };
 
+pub const wide_rows = 16384;
+
+// Join two complete 8192-row calls only. A shorter second call keeps its original router and expert shapes.
+pub fn chunkRows(left: usize) usize {
+    const merge = @import("../../../sdk/bases/run.zig").TAIL_MERGE_MAX;
+    if (left == wide_rows or left >= wide_rows + merge) return wide_rows;
+    return if (left >= wide_rows / 2 + merge) wide_rows / 2 else left;
+}
+
 pub fn hasRoom() bool {
     return roomForCopies(std.process.totalSystemMemory() catch return false);
 }

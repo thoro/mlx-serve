@@ -757,6 +757,7 @@ pub const Dsv41Model = struct {
     tail_ride: bool = false,
     /// The full resident single-Mac prompt path. Kept separate from tensor plans and isolated lift tests.
     solo_prompt: bool = false,
+    solo_wide: bool = false,
     pair_line: bool = false,
     /// The MLX pool cap this load raised from (`mlx_state.raiseMlxCacheLimit`), put back at `deinit`.
     pool_cap_was: ?u64 = null,
@@ -2949,6 +2950,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp_moe_rows = opts.tp_moe_rows;
     const line = opts.pair_line;
     m.solo_prompt = solo_mode == .all;
+    m.solo_wide = m.solo_prompt and mlx.streamIsGpu(s) and device.naxAvailable() and solo_prompt.hasRoom();
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and (line or m.solo_prompt);
     m.tp_sum = opts.tensor.sum;
     m.dec_sum_split = opts.tp != null and opts.tp.?.size == 2 and opts.tensor.dec_sum_split;
@@ -3558,7 +3560,8 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
         if (gathers) 0 else span * topk * hd * 4 * 2 + span * config.num_attention_heads * ((window + topk) * 2 + hd * 4 * 2);
     const idx_bytes = span * seq * 4 * 3;
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16), for the widest call.
-    const moe_bytes = moeCallRows(c) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
+    const solo_wide = if (@hasDecl(@TypeOf(config.*), "soloWidePrompt")) c == solo_prompt.wide_rows and config.soloWidePrompt() else false;
+    const moe_bytes = (if (solo_wide) c else moeCallRows(c)) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
     // The grouped partials and their joined scatter input coexist.
     const moe_join = if (c > MOE_ROWS) c * d * 2 * 2 else 0;
     return (state + held + attn + idx_bytes + moe_bytes + moe_join + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
@@ -6637,6 +6640,7 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
 }
 
 var solo_pad_calls: usize = 0;
+pub var solo_wide_calls: usize = 0;
 pub var solo_cast_calls: usize = 0;
 pub var solo_block_calls: usize = 0;
 pub var solo_coded_calls: usize = 0;
@@ -11514,7 +11518,13 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     } else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     try profLap(m, .hc_ffn, &.{ pf.x1, pf.h, pf.z, pf.sp.pre, pf.sp.post, pf.sp.comb });
     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
-    const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
+    const wide = m.solo_wide and sp.L == solo_prompt.wide_rows and m.moe_rows == MOE_ROWS and sp.span == SPAN and
+        sp.offs.len == 0 and m.act == .bfloat16 and m.moe_csort and wideExpertShape(&m.cfg, sp.L);
+    if (wide) {
+        if (solo_wide_calls == 0) log.info("[dsv41] single-Mac expert call engaged for {d} rows\n", .{sp.L});
+        solo_wide_calls += 1;
+    }
+    const group = if (m.streamed != null or wide) n_spans else @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
     var k1: usize = 0;
     while (k0 < n_spans) : (k0 = k1) {
@@ -13587,7 +13597,12 @@ fn wideNextFor(prompt_len: usize, p1: usize, chunk: usize, own: ?wide_tail.Alone
 /// is wider than this one.
 fn wideNextRows(m: *const Dsv41Model, st: *const State, p1: usize, chunk: usize) ?usize {
     const a = armedOf(m, st) orelse return null;
-    const next = wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0) orelse return null;
+    const next = if (m.solo_prompt and chunk == solo_prompt.wide_rows) blk: {
+        const rows = solo_prompt.chunkRows(a.prompt.len -| (p1 + 1));
+        if (rows == 0 or rows == chunk) return null;
+        if (rows <= MOE_ROWS) return rows;
+        break :blk rows;
+    } else wideNextFor(a.prompt.len, p1, chunk, tailAlone(m), if (m.tail_ahead) seq_split.ride_rows else 0) orelse return null;
     if (!m.solo_prompt) return next;
     const read = soloTailRead(m, st, next);
     log.debug("[dsv41] tail read-ahead at {d} reads {d} of {d} rows\n", .{ p1, read, next });
@@ -23294,6 +23309,10 @@ test "dsv41 solo lead: warm rows can join only on wide tiles and read-ahead resp
     try testing.expect(!canJoinLead(&m, &st, 8267, 4096));
     try testing.expectEqual(4096, soloTailRead(&m, &st, 8267));
     try testing.expectEqual(2123, soloTailRead(&m, &st, 2123));
+    try testing.expectEqual(4096, soloTailRead(&m, &st, 8192 + 511));
+    try testing.expectEqual(8192, solo_prompt.chunkRows(8192 + 512));
+    try testing.expectEqual(8192, solo_prompt.chunkRows(16384 + 1));
+    try testing.expectEqual(16384, solo_prompt.chunkRows(16384));
     m.solo_prompt = false;
     try testing.expect(!canJoinLead(&m, &st, 8192, 4096));
 }

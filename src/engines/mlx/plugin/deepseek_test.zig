@@ -130,3 +130,36 @@ test "plugin bill parity: all five built-ins with non-zero bill terms match lega
         }
     }
 }
+
+test "dsv41 solo wide: a resident release pack bills and pins a full expert call, preserving ragged tails" {
+    const t = std.testing;
+    const solo = @import("../../../plugins/deepseek_v41/prompt/solo.zig");
+    if (!solo.hasRoom() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const chunks = @import("../generate/prefill_chunk.zig");
+    const defaults = @import("../../../env.zig").override(.MLX_SERVE_DIAG, null);
+    defer defaults.restore();
+    const legacy = try model.parseConfigFromJson(t.allocator, model.dsv41_release_config);
+    var binding: @import("config.zig").Binding = .{ .table = &@import("../../../plugins/deepseek_v41/plugin.zig").table };
+    binding.bill_terms = .{ .flags = null, .prices_prompt = true };
+    binding.parsed.caps.prefill_keep_pool = true;
+    var cfg = legacy;
+    cfg.plugin = &binding;
+    const big = 1 << 50;
+    try t.expectEqual(@as(u32, 16384), resolvePrefillChunk(&cfg, 16, big, 0, 0, 0));
+    try t.expectEqual(16384, chunks.promptChunk(&cfg, 65536, 16384));
+    try t.expectEqual(8192, chunks.promptChunk(&cfg, 65536, 8192));
+    const wide = dsv41PrefillMemoryNeeded(&cfg, 0, 65536, 16384);
+    for ([_]usize{ 8192, 8703, 8704, 16383, 16384, 16385, 16895, 16896 }, [_]usize{ 8192, 8703, 8192, 8192, 16384, 8192, 8192, 16384 }) |len, want| {
+        const end = chunks.nextChunkEnd(0, len, 16384, false, 0, 0, false, false);
+        try t.expectEqual(want, chunks.modelChunkEnd(&cfg, 0, len, 16384, end));
+    }
+    cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    try t.expectEqual(@as(u32, 8192), cfg.prefillChunkMax());
+    const pair = dsv41PrefillMemoryNeeded(&cfg, 0, 65536, 16384);
+    try t.expect(wide > pair + (1 << 30));
+    cfg.dist_shard = null;
+    const off = @import("../../../env.zig").override(.MLX_SERVE_DIAG, "dsv41-solo-off");
+    defer off.restore();
+    try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&cfg, 16, big, 0, 0, 0));
+    try t.expectEqual(pair, dsv41PrefillMemoryNeeded(&cfg, 0, 65536, 16384));
+}

@@ -3365,6 +3365,13 @@ test "dsv41 solo lead: an 8192-row warm step keeps both cold halves' words" {
     try soloJoined(std.testing.allocator, 8192);
 }
 
+test "dsv41 solo wide: one 16384-row expert call preserves two 8192-row streams, mixes and caches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !@import("../prompt/solo.zig").hasRoom()) return error.SkipZigTest;
+    const calls = dsv41.solo_wide_calls;
+    try soloJoined(std.testing.allocator, 16384);
+    try std.testing.expectEqual(calls + 1, dsv41.solo_wide_calls);
+}
+
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const gpa = std.testing.allocator;

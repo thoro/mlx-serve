@@ -237,6 +237,8 @@ pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
 /// may stop before a tail that runs as a chunk of its own (`ModelConfig.prefillTailAlone`, `wide_tail.alone`).
 pub fn modelChunkEnd(config: *const model_mod.ModelConfig, pos: usize, prefix_len: usize, chunk: usize, end: usize) usize {
     const wide_tail = @import("../../../sdk/config/wide_tail.zig");
+    const solo = @import("../../../plugins/deepseek_v41/prompt/solo.zig");
+    if (chunk == solo.wide_rows and config.soloWidePrompt()) return pos + solo.chunkRows(end - pos);
     const merged = wide_tail.end(pos, prefix_len, chunk, end, config.prefillTailMerge(pos, chunk));
     return wide_tail.alone(config.prefillTailAlone(TAIL_MERGE_MAX), pos, prefix_len, merged);
 }

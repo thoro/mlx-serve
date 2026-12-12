@@ -204,9 +204,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - Without NAX (M4 and older) `attn`, `idx_score` and the `wo_a` / `ffn_in` fusion behind them stay off: decode runs the
   pre-NAX split kernel and the compiled regions. The affine `moe_up` / `moe_down` stay off too (they lose to the
   compiled MoE there); `moe_fp4` is the non-NAX one.
-- The prefill ladder stops at 8192. A tensor pair under the sequence split takes an explicit `--prefill-chunk` up to
-  65536 (`prefillChunkAskMax`, halves of up to 32768 rows, `halfMax`); its wide chunks need `--prefill-chunk 32768`
-  on rank 0. The plain split joins MoE groups of at most 8192 rows.
+- A resident single Mac on NAX with 384 GiB can join two complete 8192-row chunks. Keep a ragged second chunk
+  separate (`prompt/solo.zig`). A tensor pair's ladder stops at 8192 and rank 0 can ask for up to 65536
+  (`prefillChunkAskMax`, halves of up to 32768 rows, `halfMax`).
 - Past 0.95 x Metal's working set MLX's allocator evicts its buffer cache on every miss (two residency commits per
   allocation): DSpark at 8192 crosses it on a 256 GB Mac at the default `iogpu.wired_limit_mb`; raise it to bench.
 - DSpark on prose falls back to plain (acceptance 1.04/round): correct, prose runs ~54 tok/s.
