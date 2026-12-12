@@ -401,6 +401,7 @@ test {
     _ = @import("host/media_jobs/sse.zig");
     _ = @import("host/api/ollama/translate.zig");
     _ = @import("host/cli/cli.zig");
+    _ = @import("host/cli/pair_env.zig");
     _ = @import("host/launch/launch.zig");
     _ = @import("host/lan/lan.zig");
     _ = @import("host/api/providers.zig");
