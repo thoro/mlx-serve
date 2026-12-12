@@ -3242,9 +3242,16 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true, .tp = .{ .rank = 0, .size = 2 } };
     const pair = try loadWith(gpa, o, null);
     defer pair.deinit();
-    const tokens = try loadWith(gpa, o, solo_tokens);
+    const tokens = try loadWith(gpa, o, solo_tokens ++ ",dsv41-solo-off");
     defer tokens.deinit();
-    try std.testing.expect(!pair.m.solo_prompt and !tokens.m.solo_prompt);
+    try std.testing.expect(!pair.m.solo_prompt and !tokens.m.solo_prompt and !pair.m.solo_wide and !tokens.m.solo_wide);
+    try std.testing.expectEqual(pair.m.router16, tokens.m.router16);
+    try std.testing.expectEqual(pair.m.woa_piece, tokens.m.woa_piece);
+    try std.testing.expectEqual(pair.m.rope_pairs, tokens.m.rope_pairs);
+    try std.testing.expectEqual(pair.m.comp_mem16, tokens.m.comp_mem16);
+    try std.testing.expectEqual(pair.m.engram_run, tokens.m.engram_run);
+    try std.testing.expectEqual(pair.m.tail_ahead, tokens.m.tail_ahead);
+    try std.testing.expectEqual(pair.m.idx_row_pairs, tokens.m.idx_row_pairs);
     try std.testing.expectEqual(pair.m.hc_t, tokens.m.hc_t);
     try std.testing.expectEqual(pair.m.combine_epi, tokens.m.combine_epi);
     try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
@@ -3261,6 +3268,8 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     defer plain.deinit();
     const nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
     const calls = nax.fringe_calls;
+    const paired = dsv41.paired_gu_calls;
+    const whole = dsv41.whole_calls;
     const piece = @import("../prompt/woa_piece.zig");
     const saved = piece.noted;
     defer piece.noted = saved;
@@ -3268,6 +3277,7 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     const fx = try plain.lifted(gpa, o, null);
     defer fx.deinit();
     try std.testing.expect(nax.fringe_calls > calls);
+    try std.testing.expect(dsv41.paired_gu_calls > paired and dsv41.whole_calls > whole);
     try std.testing.expect(piece.noted and fx.m.woa_piece and !plain.fx.m.woa_piece);
     try std.testing.expect(fx.m.dense_t.get(.wq_b) == .wqb2 and plain.fx.m.dense_t.get(.wq_b) == null);
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);

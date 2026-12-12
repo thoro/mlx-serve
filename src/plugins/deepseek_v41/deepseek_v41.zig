@@ -18785,7 +18785,7 @@ test "dsv41 idx topk dec: a pair's encoder index spans picked by blocks give the
             defer gpa.free(got);
             try testing.expectEqualSlices(i32, want[j], got);
         }
-        try testing.expect(solo_pad_calls > before);
+        try testing.expectEqual(m.idx_nax_wide_kernel != null, solo_pad_calls > before);
         m.solo_prompt = false;
         m.pair_line = true;
         // The pair's parts: each rank's 128 rows of a span over the padded key count, past a row in registers.
@@ -21039,6 +21039,54 @@ test "dsv41 wo_a: fp8 blocks widened to bf16 serve as mxfp8 unchanged, a true bf
     try mlx.check(mlx.mlx_array_eval(eq));
     try mlx.check(mlx.mlx_array_item_bool(&same, eq));
     try testing.expect(same);
+}
+
+test "dsv41 solo pack: prompt and next-token logits match the plain path bit for bit (DSV41_PREFILL)" {
+    const dir = std.mem.span(std.c.getenv("DSV41_PREFILL") orelse return error.SkipZigTest);
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable() or !solo_prompt.hasRoom()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cfg = try testConfig(io, dir);
+    const prefix = 2 * solo_prompt.wide_rows + MOE_ROWS + 75;
+    const ids = try gpa.alloc(u32, prefix + 2);
+    defer gpa.free(ids);
+    var reference: [2][]f32 = @splat(&.{});
+    defer for (reference) |v| gpa.free(v);
+    for ([_]bool{ false, true }) |enabled| {
+        const diag = env.override(.MLX_SERVE_DIAG, if (enabled) null else "dsv41-solo-off");
+        defer diag.restore();
+        var w = try loadPack(io, gpa, dir, false);
+        defer w.deinit();
+        const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
+        defer m.deinit();
+        try testing.expectEqual(enabled, m.solo_wide);
+        for (ids, 0..) |*id, k| id.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
+        try reset(m, gpa);
+        try armPrompt(m, ids[0 .. prefix + 1], null, true);
+        try m.readFirstEngram(ids[0 .. prefix + 1], if (enabled) solo_prompt.wide_rows else MOE_ROWS, false);
+        try resetForForward(m, gpa);
+        const before = solo_wide_calls;
+        var pos: usize = 0;
+        while (pos < prefix) {
+            const left = prefix - pos;
+            const rows = if (enabled) solo_prompt.chunkRows(left) else if (left < MOE_ROWS + seq_split.ride_rows) left else MOE_ROWS;
+            const out = try extendEncodeResumable(m, gpa, ids[pos..][0..rows], null, null);
+            if (out.ctx != null) _ = mlx.mlx_array_free(out);
+            pos += rows;
+        }
+        try testing.expectEqual(enabled, solo_wide_calls > before);
+        for (&reference, prefix..) |*want, at| {
+            const logits = try extendResumable(m, gpa, ids[at..][0..1], null);
+            defer _ = mlx.mlx_array_free(logits);
+            const got = try hostF32(logits);
+            if (!enabled) {
+                want.* = got;
+                continue;
+            }
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.*), std.mem.sliceAsBytes(got));
+        }
+    }
 }
 
 test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
