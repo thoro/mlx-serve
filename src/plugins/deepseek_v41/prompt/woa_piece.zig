@@ -52,7 +52,7 @@ pub const header = ggemm.dense_header;
 
 var cached: ?mlx.mlx_fast_metal_kernel = null;
 /// The first launch's line in the log, the engagement a pair's arm is checked by.
-var noted = false;
+pub var noted = false;
 
 /// Frees the launch's kernel: the next launch builds it for `ggemm.memfed`.
 pub fn dropKernel() void {
@@ -115,6 +115,10 @@ pub fn groupYNow() GroupY {
 
 /// `parts`' grouped `wo_a` by `w` (`fits`): `[parts x rows, og x n]` bf16, lazy, the caller owns it.
 pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
+    return launchWith(s, parts, w, t, groupYNow());
+}
+
+pub fn launchWith(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile, gy: GroupY) !A {
     if (!fits(parts, w, t)) return error.WoaPieceShape;
     const ws = mlx.getShape(w);
     const groups: usize = @intCast(ws[0]);
@@ -124,7 +128,6 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const ys = [_]c_int{ @intCast(rows), @intCast(groups * n) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, .bfloat16));
-    const gy = groupYNow();
     const g = grid(t, rows, n, groups, gy != .off);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g[0], g[1], g[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));

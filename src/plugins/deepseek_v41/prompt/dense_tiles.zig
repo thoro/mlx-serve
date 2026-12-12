@@ -30,11 +30,11 @@ pub const Variant = enum {
         };
     }
 
-    // BF16 projections at the pair's widths. Leave short, thin and split-K dispatches to MLX.
+    // BF16 projections at the release widths. Leave short, thin and split-K dispatches to MLX.
     pub fn serves(v: Variant, m: usize, n: usize, k: usize) bool {
         if (m < 1024 or !mlxRegular(@intCast(m), @intCast(n), @intCast(k))) return false;
         return switch (v) {
-            .wqb2 => n == 16384 and k == 1280,
+            .wqb2 => (n == 16384 or n == 32768) and k == 1280,
             else => false,
         };
     }
@@ -54,6 +54,7 @@ test "dsv41 dense tile plans preserve each SIMD tile and admit only regular rele
         try std.testing.expect(@as(u32, t.wm) * t.wn <= 32);
     };
     try std.testing.expect(Variant.wqb2.serves(4096, 16384, 1280));
+    try std.testing.expect(Variant.wqb2.serves(4096, 32768, 1280));
     try std.testing.expect(!Variant.wqb2.serves(128, 16384, 1280));
     try std.testing.expect(!Variant.woa4.serves(4096, 16384, 1280));
     try std.testing.expectEqual(Variant.woa4, pair.get(.wo_a).?);

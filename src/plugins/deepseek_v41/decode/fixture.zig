@@ -2797,8 +2797,7 @@ test "dsv41 dense variants keep a prompt layer stream, mix and caches word for w
     const dense = @import("../prompt/dense_tiles.zig");
     const saved = ggemm.engaged;
     defer ggemm.engaged = saved;
-    // `wqb2` serves a rank's `wq_b` width only: the two-rank test below holds it.
-    for ([_]dense.Variant{.woa4}) |variant| {
+    for ([_]dense.Variant{ .woa4, .wqb2 }) |variant| {
         ggemm.engaged = .empty;
         var o = opts;
         o.dense_t.set(variant.op(), variant);
@@ -3262,9 +3261,15 @@ test "dsv41 solo defaults: the resident prompt takes the fast paths with the pla
     defer plain.deinit();
     const nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
     const calls = nax.fringe_calls;
+    const piece = @import("../prompt/woa_piece.zig");
+    const saved = piece.noted;
+    defer piece.noted = saved;
+    piece.noted = false;
     const fx = try plain.lifted(gpa, o, null);
     defer fx.deinit();
     try std.testing.expect(nax.fringe_calls > calls);
+    try std.testing.expect(piece.noted and fx.m.woa_piece and !plain.fx.m.woa_piece);
+    try std.testing.expect(fx.m.dense_t.get(.wq_b) == .wqb2 and plain.fx.m.dense_t.get(.wq_b) == null);
     try std.testing.expect(fx.m.router16 and !plain.fx.m.router16);
     try std.testing.expect(fx.m.compress_run and fx.m.rope_pairs and fx.m.resident_hc_fuse);
     try std.testing.expect(!plain.fx.m.compress_run and !plain.fx.m.rope_pairs and !plain.fx.m.resident_hc_fuse);

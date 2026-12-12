@@ -2970,7 +2970,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair_line = line;
     if (m.solo_prompt) log.info("[dsv41] single-Mac prompt defaults enabled\n", .{});
     m.pool_cap_was = pool_cap_was;
-    if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
+    if ((line or m.solo_prompt) and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
     if (solo_mode.on(.DSV41_SOLO_WOA4) and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t.set(.wo_a, .woa4);
     m.moe_csort = (line or solo_mode.on(.DSV41_SOLO_CSORT)) and mlx.streamIsGpu(s);
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
@@ -3069,7 +3069,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.plain_split.every = env.int(.DSV41_PLAIN_SPLIT, u32, 0);
     if (m.solo.plain_early) log.info("deepseek_v41: dsv41-plain-early: a decode step on a GPU token commits its first layer after the token's read-back at its projections\n", .{});
     if (!m.solo.engram) log.info("deepseek_v41: dsv41-solo-wait-off: a DSpark verify reads its Engram rows at its forward (lone and group rounds)\n", .{});
-    m.woa_piece = line and mlx.streamIsGpu(s) and device.naxAvailable();
+    m.woa_piece = (line or m.solo_prompt) and mlx.streamIsGpu(s) and device.naxAvailable();
     if (m.seq_split) log.info("deepseek_v41: sequence split: packed gathers {s}, the attention sum every {d} spans a rank (0: once a layer; rank 0's plan)\n", .{ if (m.seq_pack) "on" else "off", m.seq_sum_run });
     if (m.seq_hide) log.info("deepseek_v41: skewed halves: each half's experts run in two parts around the other half's work (rank 0's plan)\n", .{});
     if (m.seq_ced) log.info("deepseek_v41: skewed halves: an encoder-only chunk gathers CED's compressor rows instead of the stream (rank 0's plan)\n", .{});
@@ -11238,7 +11238,9 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
-    const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
+    const solo_runs = sp.L / (wpiece.max_parts * sp.span);
+    const solo_woa = if (m.solo_prompt and m.woa_piece and sp.offs.len == 0 and solo_runs > 0) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
+    const run: usize = if (solo_woa != null) wpiece.max_parts else if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
     // seq_split.zig: a split layer's attention sum in pieces (`seqSumInput`), where every span hands back its own rows.
     const sum_run = promptSumRun(m.seq_sum_run, sp.L, sp.span, sp.half != null);
     const pieces: ?seq_split.Pieces = if (seq != null and sum_run > 0 and run == 1 and m.ablation == null)
@@ -11324,7 +11326,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const comp16 = if ((m.pair_line or m.solo_prompt) and m.attn_f16 and clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(sc, m, st, li, clen), .float16) else none;
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
-    const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
+    const heads_b = run > 1 and solo_woa == null and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
     defer sat.headsLayerEnd();
     // One pick maker a layer: rank 0's split (`ig_parts`) first; `spIndexSpans` reads every row of `pa.h`, which a
     // split layer does not hold.
@@ -11389,7 +11391,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // joined. Heads the core handed back plain are roped and grouped here.
         if (!sh.grouped) o_k = try ssc.transpose(try ssc.reshape(try ropeTail(&ssc, m, o_k, ropeFor(m, li).inv, try ssc.i(ci(sp.p0 + lo)), 1.0), &.{ ci(hi - lo), og, -1 }), &.{ 1, 0, 2 });
         try profLap(m, .attn, &.{o_k});
-        if (run > 1) {
+        if (run > 1 and (solo_woa == null or k < solo_runs * run)) {
             if (run_scope == null) run_scope = Scope.init(gpa, m.s);
             run_heads[in_run] = try run_scope.?.keep(ssc.out(o_k));
             in_run += 1;
@@ -11398,7 +11400,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 // output.
                 const r_region = if (heads_b) try sat.headsRunEnd(sc.s) else null;
                 if (r_region) |rg| _ = try run_scope.?.keep(rg);
-                heads[n_heads] = if (r_region != null)
+                heads[n_heads] = if (solo_woa) |w| blk: {
+                    const oa = try sc.keep(try wpiece.launchWith(sc.s, run_heads[0..in_run], w, wpiece.tile, .on));
+                    try profLap(m, .wo_a, &.{oa});
+                    break :blk oa;
+                } else if (r_region != null)
                     try sc.keep(try attnOutARun(&run_scope.?, m, ly, r_region.?))
                 else
                     try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run]));
