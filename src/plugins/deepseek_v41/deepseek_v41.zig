@@ -2969,6 +2969,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair_line = line;
     m.pool_cap_was = pool_cap_was;
     if (line and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t = dense_tiles.pair;
+    if (soloOn(opts.tp, .DSV41_SOLO_WOA4) and mlx.streamIsGpu(s) and device.naxAvailable()) m.dense_t.set(.wo_a, .woa4);
     m.moe_csort = (line or soloOn(opts.tp, .DSV41_SOLO_CSORT)) and mlx.streamIsGpu(s);
     m.seq_pack = m.seq_split and opts.tensor.seq_pack;
     m.seq_sum_run = if (m.seq_split) @min(opts.tensor.seq_sum_run, TpPlan.max_seq_sum_run) else 0;

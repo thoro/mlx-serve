@@ -3235,7 +3235,7 @@ const SoloPlain = struct {
 };
 
 /// Every `dsv41-solo-*` token.
-const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole";
+const solo_tokens = "dsv41-solo-hc,dsv41-solo-combine,dsv41-solo-csort,dsv41-solo-fp4-gu,dsv41-solo-whole,dsv41-solo-woa4";
 
 test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with every dsv41-solo token set" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -3249,6 +3249,7 @@ test "dsv41 solo pair: a tensor rank's load takes the same prompt paths with eve
     try std.testing.expectEqual(pair.m.combine_epi, tokens.m.combine_epi);
     try std.testing.expectEqual(pair.m.moe_csort, tokens.m.moe_csort);
     try std.testing.expect(!pair.m.solo_fp4_gu and !tokens.m.solo_fp4_gu and !pair.m.solo_whole and !tokens.m.solo_whole);
+    try std.testing.expectEqualDeep(pair.m.dense_t, tokens.m.dense_t);
 }
 
 test "dsv41 solo hc: dsv41-solo-hc gives a single Mac's load the HC tiles, with dsv41-hc-mix-g the simdgroup mixes; its prompt layer's stream, mix and caches word for word" {
@@ -3362,6 +3363,22 @@ test "dsv41 solo memfed: moe-nax-memfed, alone and with moe-nax-fringe, keeps a 
         };
         try std.testing.expect(!try sameWords(plain.want[0], got[0]));
     }
+}
+
+test "dsv41 solo woa4: dsv41-solo-woa4 gives a single Mac's wo_a (8 groups) the column bands and leaves wq_b; its prompt layer's stream, mix and caches word for word" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const o: Opts = .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .experts_fp4 = true };
+    const plain = try SoloPlain.init(gpa, o, 2051);
+    defer plain.deinit();
+    try std.testing.expect(plain.fx.m.dense_t.get(.wo_a) == null and plain.fx.m.cfg.dsv4_o_groups == 8);
+    const saved = ggemm.engaged;
+    defer ggemm.engaged = saved;
+    ggemm.engaged = .empty;
+    const fx = try plain.lifted(gpa, o, "dsv41-solo-woa4");
+    defer fx.deinit();
+    try std.testing.expect(fx.m.dense_t.get(.wo_a) == .woa4 and fx.m.dense_t.get(.wq_b) == null);
+    try std.testing.expect(ggemm.engaged.contains(.woa4) and !ggemm.engaged.contains(.wqb2));
 }
 
 fn freeF32s(gpa: std.mem.Allocator, xs: [][]f32) void {
