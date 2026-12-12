@@ -2139,6 +2139,28 @@ const RopeTailOnly = struct {
     }
 };
 
+/// rope_tail_pairs.metal: `RopeTailOnly`'s words by rope pair (a thread a row and pair over every head).
+const RopeTailPairs = struct {
+    pub const Params = RopeTailOnly.Params;
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows * s.n == 0 or s.k < RD or s.k % 2 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ RD / 2, ci(s.rows), 1 }, .tg = .{ RD / 2, 8, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n), RD }, act);
+        g.int("RD", RD);
+        g.int("HH", s.n);
+        g.dtype("T", act);
+        g.dtype("OT", act);
+        return g;
+    }
+
+    pub const fill = RopeTailOnly.fill;
+    pub const count = RopeTailOnly.count;
+    pub const compute = RopeTailOnly.compute;
+    pub const check = RopeTailOnly.check;
+    pub const replaced = RopeTailOnly.replaced;
+};
+
 // ── the window row: rms norm, the tail rope at its position, the fp8 round trip ──
 
 const KvRow = struct {
@@ -4305,6 +4327,7 @@ const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .
 const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw", "comp", "picks", "meta", "qt" }, .outputs = &.{"s"}, .source = qtail.attn_qk_t_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
+const rope_pairs_l = launch("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "", 0, 1024, false);
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
 const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, v41.ENGRAM_HEADER, 4 * (3 * 32 + 1), 1024, false);
 const engram_abl_l = launch("dsv41_engram_abl", &v41.ENGRAM_ABL_INS, &.{"out"}, v41.ENGRAM_ABL_SOURCE, v41.ENGRAM_HEADER, 4 * (4 * 32 + 2), 1024, false);
@@ -4918,6 +4941,15 @@ fn registerStreamed(set: *kc.Set) !void {
         .nan = quant_nan,
         .served = &.{ .{ .rows = 1, .n = HEADS, .k = HD }, .{ .rows = REGION, .n = HEADS, .k = HD } },
     });
+    try kit.add(set, RopeTailPairs, &rope_pairs_l, .{}, .{
+        .name = "dsv41 rope_tail_pairs (the query tail by rope pair)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .bf16,
+        .replaces = "rope_tail's roped channels",
+        .nan = quant_nan,
+        .served = &.{ .{ .rows = 256, .n = HEADS, .k = HD }, .{ .rows = 300, .n = HEADS / 2, .k = HD } },
+    });
 }
 
 /// A prepared case run on our launch: its output bytes (owned) and the case for the wrapper's call.
@@ -5133,7 +5165,9 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     }
     {
         const r = try ours(RopeTailOnly, a, &rope_only_l, .{}, .{ .rows = 3, .n = 4, .k = HD });
-        try Expect.same(r.c, r.bytes, &.{try v41.ropeTailOnly(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2])});
+        try Expect.same(r.c, r.bytes, &.{try v41.ropeTailOnly(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], false)});
+        const rp = try ours(RopeTailPairs, a, &rope_pairs_l, .{}, .{ .rows = 3, .n = 4, .k = HD });
+        try Expect.same(rp.c, rp.bytes, &.{try v41.ropeTailOnly(&sc, m, rp.c.args[0], rp.c.args[1], rp.c.args[2], true)});
     }
     {
         const r = try ours(KvRow, a, &kv_l, .{}, .{ .rows = 3, .n = 1, .k = HD });

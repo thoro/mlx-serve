@@ -7,9 +7,11 @@
 //! kernel (kernels/attn_qk_t.metal) reads the unroped heads for its first seven 64-deep steps and `qt` for the last. The
 //! scores' operands are the same bf16 words in the same steps on the same tensor op, so the same scores. A span the
 //! gather declines (another shape, the f32 core) gets the whole roped heads as before. One fresh 0.94 GB buffer and its
-//! copy pass fewer a layer.
+//! copy pass fewer a layer. From `ROPE_PAIRS_MIN` rows a thread ropes one pair of a row's every head
+//! (kernels/rope_tail_pairs.metal): one cos and sin a row and pair instead of one a channel, the same words.
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 
-/// The kernels' text (the model builds them at load).
+/// The kernels' text (the model builds the first two at load, the pair kernel at its first wide layer).
 pub const rope_tail_only_source = kernelSource("plugins/deepseek_v41/kernels/rope_tail_only.metal");
+pub const rope_tail_pairs_source = kernelSource("plugins/deepseek_v41/kernels/rope_tail_pairs.metal");
 pub const attn_qk_t_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_t.metal");

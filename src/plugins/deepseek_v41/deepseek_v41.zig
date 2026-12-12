@@ -2719,20 +2719,31 @@ pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, sc
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
+/// Rows from which `qkvProjWith` ropes the query tail by pair: the pair launch runs only rope dims / 2 threads a row.
+const ROPE_PAIRS_MIN: usize = 256;
+var rope_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
 /// The query tail: `ropeTail`'s roped channels of `x` [L, H, D] alone, [L, H, rope dims]: the same words as
-/// `ropeTail(x, periods, offset, 1.0)` there.
-pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A) !A {
+/// `ropeTail(x, periods, offset, 1.0)` there. `pairs` (kernels/rope_tail_pairs.metal): a thread a row and rope pair
+/// over every head, its angle made once for the row's heads; the same words.
+pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, pairs: bool) !A {
     const L = dim(x, 0);
     const H = dim(x, 1);
     const rd: usize = @intCast(m.cfg.dsv4_rope_head_dim);
     const n = L * H * rd;
+    if (pairs and rope_pairs_kernel == null) rope_pairs_kernel = try buildKernel("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "");
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{1.0}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const dt = mlx.mlx_array_dtype(x);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), ci(rd) }, 3, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(@min(n, 256)), 1, 1));
+    if (pairs) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(rd / 2), ci(L), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(rd / 2), 8, 1));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(@min(n, 256)), 1, 1));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", ci(rd)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HH", ci(H)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
@@ -2741,7 +2752,7 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.rope_tail_only_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (pairs) rope_pairs_kernel.? else m.rope_tail_only_kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -3916,7 +3927,7 @@ pub fn qkvProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: A, p
 pub fn qkvProjWith(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: A, pos: A, tail: bool) !Proj {
     const rows = try qkvRows(sc, m, ly, x);
     if (tail) {
-        const qt = try ropeTailOnly(sc, m, rows.q, periods, pos);
+        const qt = try ropeTailOnly(sc, m, rows.q, periods, pos, dim(rows.q, 0) >= ROPE_PAIRS_MIN);
         const row = try kvRow(sc, m, ly, periods, rows.kv, pos);
         return .{ .q = rows.q, .kv = row, .qr = rows.qr, .qt = qt };
     }
@@ -10419,6 +10430,56 @@ test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, 
             const got = try hostF32(try attnDecodeSplit(&sc, &m, &ly, t[3], win, t[2], topk, p0, 0.05, splits, inv));
             defer gpa.free(got);
             for (got, want) |a, b| try testing.expectEqual(@as(u32, @bitCast(b)), @as(u32, @bitCast(a)));
+        }
+    }
+}
+
+test "dsv41 rope pairs: the query tail by rope pair is rope_tail_only's, word for word, at 32 and 64 heads and in qkvProjWith; another offset moves it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    const fx = try @import("decode/fixture.zig").Fixture.init(gpa, .{ .lo = 20, .hi = 21, .ctx = 0 });
+    defer fx.deinit();
+    const m = fx.m;
+    const periods = ropeFor(m, 20).fwd;
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    const Case = struct { rows: c_int, heads: c_int, pos: i32 };
+    for ([_]Case{ .{ .rows = 4096, .heads = 64, .pos = 950272 }, .{ .rows = 300, .heads = 32, .pos = 65543 }, .{ .rows = 256, .heads = 64, .pos = 1 } }, 0..) |c, k| {
+        const x = try bfRandom(&sc, 90 + k, &.{ c.rows, c.heads, 512 }, 0, 1);
+        const want = try ropeTailOnly(&sc, m, x, periods, try sc.i(c.pos), false);
+        try ops.expectBitEqual(try ropeTailOnly(&sc, m, x, periods, try sc.i(c.pos), true), want);
+        // Another offset must move the words: the comparison sees the angle.
+        try testing.expect(!try @import("../../sdk/testing/parity.zig").bf16BitEqual(try ropeTailOnly(&sc, m, x, periods, try sc.i(c.pos + 1), true), want, s));
+    }
+    // The caller on both sides of `ROPE_PAIRS_MIN`, at the release's 64 heads.
+    for ([_]c_int{ 300, 255 }, 0..) |rows, k| {
+        const pos = try sc.i(950272 + 7 * rows);
+        const pj = try qkvProjWith(&sc, m, fx.layer(20), periods, try bfRandom(&sc, 95 + k, &.{ rows, ci(m.cfg.hidden_size) }, 0, 1), pos, true);
+        try ops.expectBitEqual(pj.qt, try ropeTailOnly(&sc, m, pj.q, periods, pos, false));
+    }
+    if (!dkern.ubenchOn()) return;
+    for ([_][2]c_int{ .{ 16384, 32 }, .{ 16384, 64 }, .{ 4096, 64 }, .{ 256, 64 } }, 0..) |c, k| {
+        var csc = Scope.init(gpa, s);
+        defer csc.deinit();
+        const x = try bfRandom(&csc, 99 + k, &.{ c[0], c[1], 512 }, 0, 1);
+        const pos = try csc.i(950272);
+        for ([_]bool{ false, true, false, true }) |pairs| {
+            var ms: [5]f64 = undefined;
+            for (0..6) |rep| {
+                var bsc = Scope.init(gpa, s);
+                defer bsc.deinit();
+                var outs: [8]A = undefined;
+                for (&outs) |*o| o.* = try ropeTailOnly(&bsc, m, x, periods, pos, pairs);
+                _ = mlx.mlx_synchronize(s);
+                const t0 = monoUs();
+                try evalAll(&outs);
+                _ = mlx.mlx_synchronize(s);
+                if (rep > 0) ms[rep - 1] = @as(f64, @floatFromInt(monoUs() - t0)) / 1e3 / 8;
+            }
+            std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+            std.debug.print("[rope-bench] {s}: {d:.3} ms ({d:.3}-{d:.3}) a launch at {d} rows x {d} heads\n", .{ if (pairs) "pairs" else "rope_tail_only", ms[2], ms[0], ms[4], c[0], c[1] });
         }
     }
 }
