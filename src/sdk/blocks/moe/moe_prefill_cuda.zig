@@ -131,9 +131,12 @@ pub fn affineWidth(bits: u32, group: u32) bool {
     return (bits >= 2 and bits <= 6 or bits == 8) and (group == 32 or group == 64 or group == 128);
 }
 
+const GB10_SINGLE_SPLIT_BLOCKS = 1024;
+const GB10_DOWN_K = 512;
+
 fn affineSplits(n_tiles: c_int, experts: c_int, gb10: bool) c_int {
     // At a full grid on GB10, keeping an expert's tiles together reuses its weights in L2.
-    if (gb10 and n_tiles * experts >= 1024) return 1;
+    if (gb10 and n_tiles * experts >= GB10_SINGLE_SPLIT_BLOCKS) return 1;
     return std.math.clamp(@divTrunc(16384, n_tiles * experts), 1, 8);
 }
 
@@ -201,7 +204,7 @@ pub fn sortedGatherAffineMapped(s: mlx.mlx_stream, x: mlx.mlx_array, rows: ?mlx.
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "K", K));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "N", N));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "STG", STAGES));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", if (gb10 and K == 512) 1 else PREFETCH));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", if (gb10 and K == GB10_DOWN_K) 1 else PREFETCH));
     const ins = [_]mlx.mlx_array{ x, w, sc, bi, inds, rows orelse inds };
     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(v);
@@ -769,39 +772,42 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
 test "moe_cuda: GB10 affine prefill shares a weight tile across a hot expert's rows" {
     if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
     const ops = @import("../../../mlx/ops.zig");
-    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
-    defer g.deinit();
     const E = 256;
-    const N = 512;
-    const K = 128;
-    const R = 4096;
-    const ids = try sortedIds(g.a, R, E, 35);
-    defer g.a.free(ids);
-    const inds = try g.fromSlice(u32, ids, &.{R});
-    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 35)});
-    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ R, K }, 2, .bfloat16, 0, 1, key });
-    const sc = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 0.1, key });
-    const bi = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 1, key });
-    const codes = try g.a.alloc(u32, E * N * K / 8);
-    defer g.a.free(codes);
-    var prng = std.Random.DefaultPrng.init(35);
-    prng.random().bytes(std.mem.sliceAsBytes(codes));
-    const wide = try repack(g.a, codes, K, 4, 8);
-    defer g.a.free(wide);
-    const w = try g.fromSlice(u32, codes, &.{ E, N, K / 8 });
-    const w8 = try g.fromSlice(u32, wide, &.{ E, N, K / 4 });
-    const got = try g.adopt((try sortedGatherAffine(g.s, x, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
-    const ref = try g.adopt((try sortedGatherAffine(g.s, x, w8, sc, bi, inds, 8, 64)) orelse return error.Declined);
-    try ops.expectBitEqual(got, ref);
-    try testing.expectEqual(@as(c_int, 1), affineSplits(N / BN, E, true));
-
-    // Read each routed pair directly from its token, including repeated rows.
-    var tokens: [R]u32 = undefined;
-    for (&tokens, 0..) |*t, j| t.* = @intCast((j * 17 + j / 8) % 512);
-    const rows = try g.fromSlice(u32, &tokens, &.{R});
-    const input = try g.sliceAxis(x, 0, 0, 512);
-    const repeated = try g.take(input, rows, 0);
-    const expanded = try g.adopt((try sortedGatherAffine(g.s, repeated, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
-    const mapped = try g.adopt((try sortedGatherAffineMapped(g.s, input, rows, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
-    try ops.expectBitEqual(expanded, mapped);
+    inline for (.{ .{ 2048, 512 }, .{ 512, 2048 } }) |shape| {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        const K = shape[0];
+        const N = shape[1];
+        const key = try g.call(mlx.mlx_random_key, .{@as(u64, 35)});
+        const sc = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 0.1, key });
+        const bi = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 1, key });
+        // Repeat one code bank with distinct per-expert scales and biases to bound host repacking.
+        const codes = try g.a.alloc(u32, N * K / 8);
+        defer g.a.free(codes);
+        var prng = std.Random.DefaultPrng.init(35);
+        prng.random().bytes(std.mem.sliceAsBytes(codes));
+        const wide = try repack(g.a, codes, K, 4, 8);
+        defer g.a.free(wide);
+        const w = try g.repeat(try g.fromSlice(u32, codes, &.{ 1, N, K / 8 }), E, 0);
+        const w8 = try g.repeat(try g.fromSlice(u32, wide, &.{ 1, N, K / 4 }), E, 0);
+        for ([_]c_int{ 1024, 3864, 4096, 16384 }) |r| {
+            var t = g.scope();
+            defer t.deinit();
+            const ids = try sortedIds(g.a, @intCast(r), E, 35);
+            defer g.a.free(ids);
+            const inds = try t.fromSlice(u32, ids, &.{r});
+            const x = try t.call(mlx.mlx_random_normal, .{ &[_]c_int{ @divExact(r, 8), K }, 2, .bfloat16, 0, 1, key });
+            const tokens = try g.a.alloc(u32, @intCast(r));
+            defer g.a.free(tokens);
+            for (tokens, 0..) |*v, j| v.* = @intCast((j * 17 + j / 8) % (tokens.len / 8));
+            const rows = try t.fromSlice(u32, tokens, &.{r});
+            const expanded = try t.take(x, rows, 0);
+            const ref = try t.adopt((try sortedGatherAffine(g.s, expanded, w8, sc, bi, inds, 8, 64)) orelse return error.Declined);
+            const got = try t.adopt((try sortedGatherAffine(g.s, expanded, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
+            const mapped = try t.adopt((try sortedGatherAffineMapped(g.s, x, rows, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
+            try ops.expectBitEqual(got, ref);
+            try ops.expectBitEqual(mapped, ref);
+        }
+        try testing.expectEqual(@as(c_int, 1), affineSplits(N / BN, E, true));
+    }
 }
