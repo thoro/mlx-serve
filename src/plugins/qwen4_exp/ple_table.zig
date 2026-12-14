@@ -494,7 +494,8 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
     if (scale_file) |file_name| {
         const id = try openNamed(&files, &file_ids, a, model_dir, file_name);
         const file = files.items[id];
-        const region = headerRegion(file.obj, scale_name, if (form == .nvfp4) "F32" else "BF16", if (form == .nvfp4) 4 else 2, file.map.len, file.data_off, .scalar) catch |err| return switch (err) {
+        const scale_f32 = form == .nvfp4 or (form == .fp8 and std.mem.eql(u8, try tensorDtype(file, scale_name), "F32"));
+        const region = headerRegion(file.obj, scale_name, if (scale_f32) "F32" else "BF16", if (scale_f32) 4 else 2, file.map.len, file.data_off, .scalar) catch |err| return switch (err) {
             error.TensorHeader => error.EmbeddedPleHeader,
             error.TensorDtype => error.EmbeddedPleDtype,
             error.TensorRegion, error.TensorTruncated => error.EmbeddedPleRegion,
@@ -503,7 +504,7 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
             if (part.file == id and regionsOverlap(region.start, region.end, part.off - file.data_off, part.off + part.len - file.data_off)) return error.EmbeddedPleOverlap;
         };
         const off = file.data_off + @as(usize, @intCast(region.start));
-        scale = if (form == .nvfp4) @bitCast(std.mem.readInt(u32, file.map[off..][0..4], .little)) else @bitCast(@as(u32, std.mem.readInt(u16, file.map[off..][0..2], .little)) << 16);
+        scale = if (scale_f32) @bitCast(std.mem.readInt(u32, file.map[off..][0..4], .little)) else @bitCast(@as(u32, std.mem.readInt(u16, file.map[off..][0..2], .little)) << 16);
         if (!std.math.isFinite(scale) or scale <= 0) return error.EmbeddedPleWeightScale;
         payload = std.math.add(u64, payload, region.end - region.start) catch return error.EmbeddedPleRegion;
     }
@@ -975,4 +976,21 @@ test "embedded PLE accepts F16 affine scales and biases and rejects mixed BF16/F
         const path = pbuf[0..try td.dir.realPath(io, &pbuf)];
         try std.testing.expectError(error.EmbeddedPleDtype, openEmbedded(path, spec));
     }
+}
+
+test "ModelOpt Qwen4: embedded FP8 PLE reads a full precision scale" {
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
+    const data = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x01, 0, 0, 0x3f };
+    try writeSafetensors(&td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]},\"" ++ p ++ "weight_scale\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", &data);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try td.dir.realPath(io, &buf);
+    var table = (try openEmbedded(buf[0..len], .{ .rows = 1, .dim = 4, .shards = 1 })).?;
+    defer table.close();
+    try std.testing.expectEqual(Format.fp8, table.fmt);
+    try std.testing.expectEqual(@as(u32, 0x3f000001), @as(u32, @bitCast(table.scale)));
+    try std.testing.expectEqual(@as(u64, 8), table.payload_bytes);
 }
