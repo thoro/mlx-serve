@@ -25,12 +25,14 @@ Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in
 
 ## Preparing a pack for each tensor rank
 
-`mlx-serve dist-cut <model_dir> --rank R --size N [--stages]` cuts a pack **in place** for one
+`mlx-serve dist-cut <model_dir> --rank R --size N [--stages] [--engram]` cuts a pack **in place** for one
 tensor rank, one safetensors file at a time. Rerun the same command to resume.
 Keep an original. A cut copy pairs with a whole copy of the same pack, so you can cut one Mac at a time.
 Use each Mac's own rank (starting at 0) and the same size and stage setting across Macs.
-`--stages` cuts the DSpark stages and requires them to split at load. Engram tables and
-vocabulary heads stay whole. A cut copy loads only as its own rank on the built-in `--dist tensor` split.
+`--stages` cuts the DSpark stages and requires them to split at load. Vocabulary heads stay whole.
+`--engram` also cuts DeepSeek-V4.1 safetensors tables by row and refuses repacked manifest tables.
+You can add it on a same-rank rerun. Cut tables require the Engram split, enabled by default for tensor pairs
+unless rank 0 sets `MLX_SERVE_DSV41_ENGRAM_SPLIT=0`. A cut copy loads only as its own `--dist tensor` rank.
 
 ## Driving the server directly
 

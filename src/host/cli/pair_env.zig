@@ -7,14 +7,13 @@ const env = @import("../../env.zig");
 const log = @import("../../sdk/util/log.zig");
 const gen = @import("../media_jobs/gen.zig");
 
-/// The diag tokens the pair runs fastest with, as windows wb and wi (decode PW), wh (prefill QT) and wj and wk (card and
-/// ladder, on rel1) measured them: wj's decode set, then its prefill set without the prefill trace.
-pub const diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=head,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m9,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64,dsv41-tp-inline,dsv41-tp-msg-us=256,dsv41-host-gaps=256,dsv41-host-early=all,dsv41-draft-attn-gemm=sm,dsv41-commit-exact,dsv41-commit-early,dsv41-verify-comp-batch,dsv41-idx-short,dsv41-wo-a-rb2,dsv41-moe-act-rows,dsv41-markov-shard,dsv41-ffn-pre-one,dsv41-attn-psg=16,dsv41-attn-fresh,dsv41-draft-ahead,dsv41-draft-free,dsv41-plain-early,dsv41-engram-gcd,dsv41-gap-spin=3000,dsv41-read-cpu,dsv41-route-one-barrier,dsv41-wo-a-deal=8x4,dsv41-plain-commit-late,dsv41-pool-hold=16384,dsv41-verify-whole,dsv41-idx-unit-scale,moe-nax-memfed,dsv41-hc-mix-g,dsv41-router-16,dsv41-woa-group-y,dsv41-attn-win=frag4,dsv41-attn-order,dsv41-idx-keys-direct,dsv41-idx-balance,dsv41-idx-row-pairs,dsv41-woa-run-four,moe-nax-fringe,dsv41-comp-mem16,dsv41-rope-pairs,dsv41-attn-order-from=196608,dsv41-tail-ahead";
+pub const diag = env.dsv41_pair_diag;
 
 /// Each variable and the value it takes when the launch leaves it unset. MLX's JACCL reads its four at the group's
 /// first bf16 sum, after this.
 pub const defaults = [_][2][:0]const u8{
     .{ "MLX_SERVE_DIAG", diag },
+    .{ "MLX_SERVE_DSV41_ENGRAM_SPLIT", "1" },
     .{ "JACCL_MESH_REDUCE_TAIL", "1" },
     .{ "JACCL_MESH_REDUCE_FEWER_COPIES", "1" },
     .{ "JACCL_MESH_MULTI_WIRE_MIN_BYTES", "262144" },
@@ -121,4 +120,16 @@ test "a DeepSeek-V4.1 tensor pair's default diag tokens are each a registered di
         try std.testing.expect(env.registered(buf[0..name.len]));
     }
     try std.testing.expectEqual(@as(usize, 52), n);
+}
+
+test "a DeepSeek-V4.1 tensor pair defaults to split Engram rows unless the launch sets the switch" {
+    for (defaults, 0..) |d, i| {
+        if (!std.mem.eql(u8, d[0], "MLX_SERVE_DSV41_ENGRAM_SPLIT")) continue;
+        try std.testing.expectEqualStrings("1", d[1]);
+        var set: [defaults.len]bool = @splat(false);
+        set[i] = true;
+        try std.testing.expect(!taken(&.{ "mlx-serve", "worker" }, null, set)[i]);
+        return;
+    }
+    return error.MissingEngramDefault;
 }

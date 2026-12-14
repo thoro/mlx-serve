@@ -596,7 +596,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 10;
+const VERSION: i32 = 11;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -627,6 +627,7 @@ const OP_DSV41_TP_PROMPT: i32 = 18;
 /// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
 /// rows -1 = none.
 const OP_DSV41_TP_ARM: i32 = 19;
+const OP_DSV41_ENGRAM: i32 = 20;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
@@ -1773,6 +1774,87 @@ fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool, size: usi
     return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap };
 }
 
+const EngramStatus = enum(i32) {
+    ok,
+    split_off,
+    wrong_part,
+    invalid,
+
+    fn message(self: EngramStatus, rank: u32) Msg {
+        return .{ OP_DSV41_ENGRAM, @backingInt(self), @intCast(rank), 0, 0, 0, 0, 0 };
+    }
+
+    fn check(message_in: Msg) !void {
+        if (message_in[0] == MAGIC) {
+            const reason: []const u8 = switch (message_in[1]) {
+                NOT_FOUND => "model missing",
+                MISMATCH => "different model copy",
+                else => "load failed",
+            };
+            log.err("[dist] worker rank {d}: {s}\n", .{ message_in[2], reason });
+            return error.DistWorkerLoadFailed;
+        }
+        if (message_in[0] != OP_DSV41_ENGRAM) return error.DistBadMessage;
+        const err = switch (message_in[1]) {
+            @backingInt(EngramStatus.ok) => return,
+            @backingInt(EngramStatus.split_off) => error.EngramCutRequiresSplit,
+            @backingInt(EngramStatus.wrong_part) => error.EngramCutPartMismatch,
+            else => error.InvalidEngramTable,
+        };
+        log.err("[dist] rank {d}: {s}. Cut Engram tables require --dist tensor, MLX_SERVE_DSV41_ENGRAM_SPLIT=1 and the file's rank and size\n", .{ message_in[2], @errorName(err) });
+        return err;
+    }
+};
+
+fn engramStatus(config: *const model_mod.ModelConfig, dir: []const u8, pl: Plan, rank: u32, size: u32) EngramStatus {
+    const split: ?Shard = if (pl.mode == .tensor and pl.tensor.engram_split) .{ .rank = rank, .size = size } else null;
+    // The engine can fall back to a plugin's facts, which omit the table geometry used by init.
+    if (config.plugin) |binding| if (!binding.outside) {
+        const cfg = @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed);
+        return checkEngramTables(cfg, dir, rank, split);
+    };
+    return checkEngramTables(config, dir, rank, split);
+}
+
+fn checkEngramTables(config: anytype, dir: []const u8, rank: u32, split: ?Shard) EngramStatus {
+    const Table = @import("../../../plugins/deepseek_v41/engram.zig").Table;
+    for (config.dsv41_engram_layers[0..config.dsv41_n_engram_layers], 0..) |layer, k| {
+        var t = Table.openFor(std.heap.page_allocator, dir, k, layer, config.dsv41_engram_rows[k], config.dsv41_engram_head_dim, split) catch |err| {
+            log.err("[dist] rank {d} Engram layer {d}: {s}\n", .{ rank, layer, @errorName(err) });
+            return switch (err) {
+                error.EngramCutRequiresSplit => .split_off,
+                error.EngramCutPartMismatch => .wrong_part,
+                else => .invalid,
+            };
+        };
+        t.close();
+    }
+    return .ok;
+}
+
+fn sendDsv41Plan(link: *const Link, config: *const model_mod.ModelConfig, dir: []const u8, pl: Plan) !u64 {
+    const id = try pl.send(link, dir);
+    try agreeEngram(link, engramStatus(config, dir, pl, 0, link.size), recvMsg, sendMsg);
+    return id;
+}
+
+/// Drain every header verdict and return the first refusal to all waiting workers before loading weights.
+fn agreeEngram(link: anytype, local: EngramStatus, comptime receive: anytype, comptime send: anytype) !void {
+    var result = local.message(0);
+    var waiting: [max_ranks]bool = @splat(false);
+    for (1..link.size) |k| {
+        const reply = try receive(link, @intCast(k));
+        // A worker that failed to find or parse its copy sent a load failure and has no receive posted.
+        waiting[k] = reply[0] == OP_DSV41_ENGRAM;
+        if (result[0] == OP_DSV41_ENGRAM and result[1] == 0) {
+            result = reply;
+            result[2] = @intCast(k);
+        }
+    }
+    for (1..link.size) |k| if (waiting[k]) try send(link, result, @intCast(k));
+    try EngramStatus.check(result);
+}
+
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
 /// no layer reads another Mac's state (`deepseek_v41.pairRange`); the stream and mix cross twice.
 fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
@@ -1784,7 +1866,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             self.shard = .{ .rank = 0, .size = self.link.size, .stages = stages };
             log.info("[dist] tensor: every expert and attention head of {s} split across {d} Macs; DSpark {s}\n", .{ std.fs.path.basename(self.model), self.link.size, if (stages) "drafts on every rank" else "is off (turned off, or the pack ships no stages)" });
             const pl = try dsv41TensorPlan(config, stages, self.link.size);
-            self.plan_id = try pl.send(&self.link, model_dir);
+            self.plan_id = try sendDsv41Plan(&self.link, config, model_dir, pl);
             self.planned = true;
             cluster().tp_link = &self.link;
             dsv41_mod.clusterHooks().tp_sum = &dsv41TpSum;
@@ -1814,7 +1896,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
     self.span = .{ .start = 0, .end = @intCast(n - (r[1] - r[0])), .total = n };
     log.info("[dist] pipeline: layers {d}..{d} of {s} on the worker ({d} MiB free of {d}), the other {d} here ({d} MiB free)\n", .{ r[0], r[1], std.fs.path.basename(self.model), self.worker().hello.avail_mib, self.worker().hello.total_mib, n - (r[1] - r[0]), mine });
     const pl: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
-    self.plan_id = try pl.send(&self.link, model_dir);
+    self.plan_id = try sendDsv41Plan(&self.link, config, model_dir, pl);
     self.planned = true;
     dsv41_mod.clusterHooks().pair_exchange = &dsv41Exchange;
 }
@@ -2896,17 +2978,25 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         if (!released) log.info("[dist] worker: stopped by rank 0\n", .{});
         return released;
     }
-    var config = try model_mod.parseConfig(io, allocator, dir);
+    var config = model_mod.parseConfig(io, allocator, dir) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
     defer config.deinit(allocator);
     if (!pl.matches(&config)) {
         log.err("[dist] worker: {s} here has a different geometry than the host's\n", .{dir});
         fail.send(link, MISMATCH);
         return error.DistModelMismatch;
     }
-    if (config.isDsv41()) return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
-        log.err("[dist] worker: {s}\n", .{@errorName(err)});
-        return err;
-    };
+    if (config.isDsv41()) {
+        const verdict = engramStatus(&config, dir, pl, link.rank, link.size);
+        try sendMsg(link, verdict.message(link.rank), 0);
+        EngramStatus.check(try recvMsg(link, 0)) catch return true;
+        return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
+            log.err("[dist] worker: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
     if (pl.mode == .pipeline and pluginHasDist(&config)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
@@ -5268,4 +5358,75 @@ test "tensor inline masks: the batch and both plain-slot masks arrive over the b
             std.debug.print("\n[inline-masks] count={d} body_bytes={d} send_ns={d} recv_ns={d}\n", .{ 1 + @as(usize, @intFromBool(bits[1] != 0)), cluster().inline_len, send_ns[reps / 2], recv_ns[reps / 2] });
         }
     }
+}
+
+test "modelIdentity and preflight pair a whole Engram table with either rank's cut" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const tables = @import("../../../plugins/deepseek_v41/engram.zig");
+    const preflight = @import("../runtime/preflight.zig");
+    for ([_]bool{ false, true }) |indexed| for ([_]u32{ 0, 1 }) |rank| {
+        var td = std.testing.tmpDir(.{ .iterate = true });
+        defer td.cleanup();
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try td.dir.realPath(io, &path)];
+        if (indexed) {
+            try tables.writeAffineFixture(io, td.dir, "");
+            try td.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+        } else try tables.writeRawFp8Fixture(io, td.dir);
+        const id = try modelIdentity(io, a, dir);
+        const bytes = preflight.modelDiskBytes(io, dir);
+        try dist_cut.cutTestEngram(td.dir, rank);
+        try std.testing.expectEqual(id, try modelIdentity(io, a, dir));
+        try std.testing.expectEqual(bytes, preflight.modelDiskBytes(io, dir));
+    };
+}
+
+test "dist: Engram cut load checks the plan on each copy before the group proceeds" {
+    const io = std.testing.io;
+    var td = std.testing.tmpDir(.{ .iterate = true });
+    defer td.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    try @import("../../../plugins/deepseek_v41/engram.zig").writeRawFp8Fixture(io, td.dir);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41_n_engram_layers = 1, .dsv41_engram_head_dim = 64 };
+    cfg.dsv41_engram_layers[0] = 1;
+    cfg.dsv41_engram_rows[0] = 4;
+    var pl = try dsv41TensorPlan(&cfg, false, 2);
+    pl.tensor.engram_split = false;
+    try std.testing.expectEqual(.ok, engramStatus(&cfg, dir, pl, 1, 2));
+    try dist_cut.cutTestEngram(td.dir, 1);
+    try std.testing.expectError(error.EngramCutRequiresSplit, EngramStatus.check(engramStatus(&cfg, dir, pl, 1, 2).message(1)));
+    pl.tensor.engram_split = true;
+    try std.testing.expectError(error.EngramCutPartMismatch, EngramStatus.check(engramStatus(&cfg, dir, pl, 0, 2).message(0)));
+    try std.testing.expectEqual(.wrong_part, engramStatus(&cfg, dir, pl, 1, 4));
+    try std.testing.expectEqual(.ok, engramStatus(&cfg, dir, pl, 1, 2));
+}
+
+test "dist: Engram cut load drains all ranks and broadcasts a refusal from either side" {
+    const Mock = struct {
+        size: u32 = 3,
+        replies: [2]Msg,
+        received: u32 = 0,
+        sent: [2]?Msg = @splat(null),
+
+        fn recv(self: *@This(), rank: u32) !Msg {
+            self.received += 1;
+            return self.replies[rank - 1];
+        }
+        fn send(self: *@This(), msg: Msg, rank: u32) !void {
+            try std.testing.expectEqual(self.size - 1, self.received);
+            self.sent[rank - 1] = msg;
+        }
+    };
+    for ([_]EngramStatus{ .split_off, .ok }) |local| {
+        var link = Mock{ .replies = .{ EngramStatus.wrong_part.message(1), EngramStatus.ok.message(2) } };
+        const want = if (local == .ok) error.EngramCutPartMismatch else error.EngramCutRequiresSplit;
+        try std.testing.expectError(want, agreeEngram(&link, local, Mock.recv, Mock.send));
+        for (link.sent) |msg| try std.testing.expectError(want, EngramStatus.check(msg.?));
+    }
+    var absent = Mock{ .replies = .{ .{ MAGIC, NOT_FOUND, 0, 0, 0, 0, 0, 0 }, EngramStatus.ok.message(2) } };
+    try std.testing.expectError(error.DistWorkerLoadFailed, agreeEngram(&absent, .ok, Mock.recv, Mock.send));
+    try std.testing.expect(absent.sent[0] == null);
+    try std.testing.expectError(error.DistWorkerLoadFailed, EngramStatus.check(absent.sent[1].?));
 }

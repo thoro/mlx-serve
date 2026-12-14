@@ -7,11 +7,11 @@ const env = @import("../../env.zig");
 const log = @import("../../sdk/util/log.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const Shard = @import("../../sdk/weights/shard.zig").Shard;
+const Shard = shard_mod.Shard;
 const Config = @import("config.zig").Config;
-const weights_load = @import("../../sdk/weights/load.zig");
+const shard_mod = @import("../../sdk/weights/shard.zig");
+const table_files = @import("../../sdk/weights/engram_table.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
-const qwen4_ple = @import("../qwen4_exp/ple_table.zig");
 /// the tables read past the page cache through their blocks.
 const eg_read = @import("prompt/engram_read.zig");
 const edir = @import("prompt/engram_direct.zig");
@@ -254,6 +254,8 @@ fn unpackTokenMap(map: []u32, raw: []const u8) !void {
 /// table inside a safetensors shard (weight / scales / biases tensors).
 pub const Table = struct {
     split: ?Shard = null,
+    /// Global interval stored on disk, null for a whole table (including a whole file on a split rank).
+    file_rows: ?[2]u64 = null,
     fd: c_int,
     rows: u64,
     head_dim: u32,
@@ -281,7 +283,23 @@ pub const Table = struct {
 
     pub fn range(self: *const Table) [2]u64 {
         const tp = self.split orelse return .{ 0, self.rows };
-        return .{ self.rows * tp.rank / tp.size, self.rows * (tp.rank + 1) / tp.size };
+        return tp.rowRange(self.rows);
+    }
+
+    fn fileRow(self: *const Table, row: u64) u64 {
+        return row - (if (self.file_rows) |bounds| bounds[0] else 0);
+    }
+
+    fn codesAt(self: *const Table, row: u64) u64 {
+        return self.w_off + self.fileRow(row) * self.w_stride;
+    }
+
+    fn scalesAt(self: *const Table, row: u64) u64 {
+        return self.s_off + self.fileRow(row) * self.s_stride;
+    }
+
+    fn biasesAt(self: *const Table, row: u64) u64 {
+        return self.b_off + self.fileRow(row) * self.s_stride;
     }
 
     fn owns(self: *const Table, row: u64) bool {
@@ -340,7 +358,7 @@ pub const Table = struct {
         errdefer std.heap.page_allocator.free(buf);
         const file: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         const io = std.Io.Threaded.global_single_threaded.io();
-        const base = self.s_off + self.range()[0] * self.s_stride;
+        const base = self.scalesAt(self.range()[0]);
         var pos: usize = 0;
         while (pos < n) {
             const len = @min(n - pos, 8 << 20);
@@ -367,7 +385,7 @@ pub const Table = struct {
 
     fn readScales(self: *const Table, block: *edir.Block, dst: []u8, row: u64) bool {
         if (self.scales.len != 0) return self.heldScales(dst, row);
-        return block.read(self.fd, dst, self.s_off + row * self.s_stride);
+        return block.read(self.fd, dst, self.scalesAt(row));
     }
 
     pub fn close(self: *Table) void {
@@ -400,7 +418,30 @@ pub const Table = struct {
     /// Layer `layer`'s table in `dir`; `index` is its position among the
     /// config's Engram layers.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
-        if (comptime @import("builtin").os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
+        return openFor(gpa, dir_path, index, layer, rows, head_dim, null);
+    }
+
+    pub fn openFor(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32, split: ?Shard) !Table {
+        var t = try openStored(gpa, dir_path, index, layer, rows, head_dim);
+        errdefer t.close();
+        if (t.split) |part| {
+            const tp = split orelse return error.EngramCutRequiresSplit;
+            if (part.rank != tp.rank or part.size != tp.size) return error.EngramCutPartMismatch;
+        }
+        t.split = split;
+        return t;
+    }
+
+    /// The preflight precedes the load plan. Both the shard subtraction and the scale bill use whole-group bytes.
+    pub fn bill(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !struct { shard: u64, scales: usize } {
+        var t = try openStored(gpa, dir_path, index, layer, rows, head_dim);
+        defer t.close();
+        t.split = null;
+        return .{ .shard = t.shardBytes(), .scales = t.scaleBytes() };
+    }
+
+    fn openStored(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
+        if (comptime builtin.os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -426,23 +467,10 @@ pub const Table = struct {
             }
             return error.EngramManifest;
         } else |_| {}
-        if (try openRawTable(a, dir, dir_path, layer, rows, head_dim)) |t| return t;
-        // An MLX pack: the three tensors in one shard named by the index.
-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return error.EngramTableMissing;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return error.EngramTableMissing;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return error.EngramTableMissing;
-        if (wm != .object) return error.EngramTableMissing;
-        var names: [3][]const u8 = undefined;
-        var file: ?[]const u8 = null;
-        for ([_][]const u8{ "weight", "scales", "biases" }, 0..) |part, i| {
-            names[i] = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.{s}", .{ layer, part });
-            if (wm.object.get(names[i]) == null) names[i] = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, names[i] });
-            const f = wm.object.get(names[i]) orelse return error.EngramTableMissing;
-            if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
-            if (file) |prev| if (!std.mem.eql(u8, prev, f.string)) return error.EngramTableSplit;
-            file = f.string;
-        }
-        const fd = try openAt(a, dir_path, file.?);
+        const spec = for (try table_files.discover(a, io, dir, null)) |spec| {
+            if (spec.layer == layer) break spec;
+        } else return error.EngramTableMissing;
+        const fd = try openAt(a, dir_path, spec.file);
         errdefer crt.close(fd);
         var hl: [8]u8 = undefined;
         if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
@@ -452,31 +480,35 @@ pub const Table = struct {
         if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
         const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
         if (hdr != .object) return error.EngramTableHeader;
-        const size = fileSize(fd);
-        var regions: [3]qwen4_ple.HeaderRegion = undefined;
-        for (names, 0..) |name, i| {
-            regions[i] = qwen4_ple.headerRegion(hdr.object, name, if (i == 0) "U32" else "BF16", if (i == 0) 4 else 2, @intCast(size), @intCast(8 + hlen), .matrix) catch return error.EngramTableHeader;
-            if (regions[i].rows != rows) return error.EngramTableSize;
-        }
-        const wcols = regions[0].cols;
-        const scols = regions[1].cols;
-        if (regions[2].cols != scols or scols == 0 or head_dim % scols != 0 or (wcols * 32) % head_dim != 0) return error.EngramTableGeometry;
+        const meta = hdr.object.get("__metadata__") orelse std.json.Value{ .object = .empty };
+        const cut = try shard_mod.TensorCut.fromMetadata(a, meta);
         const base = 8 + hlen;
+        const layout = try spec.layout(a, hdr, meta, cut, fileSize(fd) -| base);
+        if (layout.rows != rows) return error.EngramTableSize;
+        const affine = spec.affine();
+        const wcols, const scols, _ = layout.cols;
+        if (affine) {
+            if (head_dim == 0 or head_dim % scols != 0 or (wcols * 32) % head_dim != 0) return error.EngramTableGeometry;
+        } else if (wcols != head_dim) return error.EngramTableGeometry;
+        const wlen = wcols * @as(usize, if (affine) 4 else 1);
+        const slen = scols * @as(usize, if (affine) 2 else 1);
         return .{
             .fd = fd,
+            .split = layout.part,
+            .file_rows = if (layout.part) |tp| tp.rowRange(rows) else null,
             .rows = rows,
             .head_dim = head_dim,
-            .mode = .affine,
-            .bits = @intCast(wcols * 32 / head_dim),
+            .mode = if (affine) .affine else .mxfp8,
+            .bits = if (affine) std.math.cast(u32, wcols * 32 / head_dim) orelse return error.EngramTableGeometry else 8,
             .group_size = @intCast(head_dim / scols),
-            .w_off = base + regions[0].start,
-            .w_stride = wcols * 4,
-            .wlen = @intCast(wcols * 4),
-            .s_off = base + regions[1].start,
-            .s_stride = scols * 2,
-            .slen = @intCast(scols * 2),
-            .b_off = base + regions[2].start,
-            .in_shards = true,
+            .w_off = base + layout.starts[0],
+            .w_stride = wlen,
+            .wlen = @intCast(wlen),
+            .s_off = base + layout.starts[1],
+            .s_stride = slen,
+            .slen = @intCast(slen),
+            .b_off = if (affine) base + layout.starts[2] else 0,
+            .in_shards = spec.billed,
         };
     }
 
@@ -530,54 +562,6 @@ pub const Table = struct {
     fn mxfp8Records(fd: c_int, rows: u64, head_dim: u32, base: u64) Table {
         const rec: u64 = head_dim + head_dim / 32;
         return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base, .w_stride = rec, .wlen = head_dim, .s_off = base + head_dim, .s_stride = rec, .slen = head_dim / 32 };
-    }
-
-    /// oMLX's lossless layout: `omlx_deepseek_v41.engram_tables` names the
-    /// release's own shard, its table e4m3 with one e8m0 scale per 32 (mxfp8).
-    fn openRawTable(a: std.mem.Allocator, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const raw = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch return null;
-        const Spec = struct { weight_file: []const u8, weight_key: []const u8, scale_file: ?[]const u8 = null, scale_key: ?[]const u8 = null, bits: ?u32 = null };
-        const cfg = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return null;
-        const fmt = (if (cfg == .object) cfg.object.get("omlx_deepseek_v41") else null) orelse return null;
-        const tables = (if (fmt == .object) fmt.object.get("engram_tables") else null) orelse return null;
-        if (tables != .object) return null;
-        const name = try std.fmt.allocPrint(a, "{s}layers.{d}.engram.embed", .{ weights_load.dsv41_text_prefix, layer });
-        const v = tables.object.get(name) orelse return null;
-        const spec = std.json.parseFromValueLeaky(Spec, a, v, .{ .ignore_unknown_fields = true }) catch return error.EngramTableHeader;
-        if (spec.bits != null) return null; // a requantized table rides the index arm
-        const scale_key = spec.scale_key orelse return error.EngramTableHeader;
-        if (spec.scale_file) |sf| if (!std.mem.eql(u8, sf, spec.weight_file)) return error.EngramTableSplit;
-        if (std.mem.indexOf(u8, spec.weight_file, "..") != null or std.fs.path.isAbsolute(spec.weight_file)) return error.EngramTableMissing;
-        const fd = try openAt(a, dir_path, spec.weight_file);
-        errdefer crt.close(fd);
-        var hl: [8]u8 = undefined;
-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-        const hlen = std.mem.readInt(u64, &hl, .little);
-        if (hlen > 16 << 20) return error.EngramTableHeader;
-        const hbuf = try a.alloc(u8, @intCast(hlen));
-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-        if (hdr != .object) return error.EngramTableHeader;
-        const size: usize = @intCast(fileSize(fd));
-        const base = 8 + hlen;
-        const w = qwen4_ple.headerRegion(hdr.object, spec.weight_key, "F8_E4M3", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
-        const s = qwen4_ple.headerRegion(hdr.object, scale_key, "F8_E8M0", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
-        if (w.rows != rows or s.rows != rows) return error.EngramTableSize;
-        if (w.cols != head_dim or s.cols * 32 != head_dim) return error.EngramTableGeometry;
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base + w.start, .w_stride = head_dim, .wlen = head_dim, .s_off = base + s.start, .s_stride = s.cols, .slen = s.cols, .in_shards = billedShard(a, io, dir, spec.weight_file) };
-    }
-
-    /// Whether the preflight bills `file` (`preflight.modelDiskBytes`): a shard the index names, or with no index a
-    /// top-level one.
-    fn billedShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) bool {
-        const top = std.mem.indexOfScalar(u8, file, '/') == null;
-        const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return top;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return top;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return top;
-        if (wm != .object) return top;
-        for (wm.object.values()) |v| if (v == .string and std.mem.eql(u8, v.string, file)) return true;
-        return false;
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
@@ -682,6 +666,7 @@ pub const Table = struct {
         errdefer raw.deinit(gpa);
         if (lookup) |l| {
             if (n == 0) return raw;
+            if (self.split != null and (!self.owns(ids[0]) or !self.owns(ids[n - 1]))) return error.EngramRead;
             var valid = n;
             while (valid > 0 and ids[valid - 1] >= self.rows) valid -= 1;
             @memset(l.ok[valid..], false);
@@ -720,7 +705,7 @@ pub const Table = struct {
                     const w = r.raw.w[i * tb.wlen ..][0..tb.wlen];
                     const s = r.raw.s[i * tb.slen ..][0..tb.slen];
                     const good = tb.owns(row) and blk: {
-                        const off = tb.w_off + row * tb.w_stride;
+                        const off = tb.codesAt(row);
                         const src = if (r.mapped) |m| m.row(off, len) else null;
                         if (src) |bytes| {
                             @memcpy(w, bytes[0..w.len]);
@@ -732,7 +717,7 @@ pub const Table = struct {
                             break :blk edir.readRecord(tb.fd, w, s, off);
                         } else if (!edir.readRow(codes_fd, w, off)) break :blk false;
                         break :blk (!read_scales or tb.readScales(&sb, s, row)) and
-                            (tb.mode != .affine or bb.read(tb.fd, r.raw.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride));
+                            (tb.mode != .affine or bb.read(tb.fd, r.raw.b[i * tb.slen ..][0..tb.slen], tb.biasesAt(row)));
                     };
                     if (r.ok) |ok| {
                         ok[i] = good;
@@ -800,6 +785,9 @@ pub const Table = struct {
     /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
     fn readHeld(self: *const Table, job: *Job, hits: ?*usize) !void {
         const n = job.ids.len;
+        if (self.split != null) for (job.ids) |id| {
+            if (!self.owns(id)) return error.EngramRead;
+        };
         const bl: usize = if (self.mode == .affine) self.slen else 0;
         const parts = self.rowReads();
         var held: [HELD_ROWS]bool = undefined;
@@ -899,9 +887,9 @@ pub const Table = struct {
         while (i < ids.len) : (i += stride) {
             const r: u64 = ids[i];
             if (!self.owns(r)) continue;
-            rdadvise(self.fd, self.w_off + r * self.w_stride, self.wlen);
-            if (self.slen > 0) rdadvise(self.fd, self.s_off + r * self.s_stride, self.slen);
-            if (self.mode == .affine) rdadvise(self.fd, self.b_off + r * self.s_stride, self.slen);
+            rdadvise(self.fd, self.codesAt(r), self.wlen);
+            if (self.slen > 0) rdadvise(self.fd, self.scalesAt(r), self.slen);
+            if (self.mode == .affine) rdadvise(self.fd, self.biasesAt(r), self.slen);
         }
     }
 
@@ -913,7 +901,7 @@ pub const Table = struct {
         if (self.direct or self.past_cache.load(.acquire)) return 0;
         const page = std.heap.pageSize();
         const lo = self.w_off / page * page;
-        const len = std.math.cast(usize, self.w_off + self.rows * self.w_stride - lo) orelse return null;
+        const len = std.math.cast(usize, self.codesAt(if (self.file_rows) |bounds| bounds[1] else self.rows) - lo) orelse return null;
         if (len == 0) return 0;
         const map = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, @intCast(lo));
         if (map == std.c.MAP_FAILED) return null;
@@ -921,8 +909,8 @@ pub const Table = struct {
         defer _ = std.c.munmap(base, len);
         var held: usize = 0;
         for (ids) |id| {
-            if (id >= self.rows) continue;
-            const at: usize = @intCast(self.w_off + id * self.w_stride - lo);
+            if (!self.owns(id)) continue;
+            const at: usize = @intCast(self.codesAt(id) - lo);
             const first = at / page * page;
             // A row's codes can lie across a page boundary.
             var in: [8]u8 = @splat(0);
@@ -981,12 +969,12 @@ pub const Table = struct {
             /// scales, in one read; else its codes (and its scales from the copy in RAM, `keepScales`), scales or
             /// biases.
             fn readPart(t: *const Table, j: *const Job, k: usize, r: u64, part: usize) bool {
-                if (t.records()) return edir.readRecord(t.fd, j.w[k * t.wlen ..][0..t.wlen], j.s[k * t.slen ..][0..t.slen], t.w_off + r * t.w_stride);
+                if (t.records()) return edir.readRecord(t.fd, j.w[k * t.wlen ..][0..t.wlen], j.s[k * t.slen ..][0..t.slen], t.codesAt(r));
                 return switch (part) {
-                    0 => edir.readRow(t.wfd(), j.w[k * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride) and
+                    0 => edir.readRow(t.wfd(), j.w[k * t.wlen ..][0..t.wlen], t.codesAt(r)) and
                         (t.scales.len == 0 or t.heldScales(j.s[k * t.slen ..][0..t.slen], r)),
-                    1 => edir.readRow(t.fd, j.s[k * t.slen ..][0..t.slen], t.s_off + r * t.s_stride),
-                    else => edir.readRow(t.fd, j.b[k * t.slen ..][0..t.slen], t.b_off + r * t.s_stride),
+                    1 => edir.readRow(t.fd, j.s[k * t.slen ..][0..t.slen], t.scalesAt(r)),
+                    else => edir.readRow(t.fd, j.b[k * t.slen ..][0..t.slen], t.biasesAt(r)),
                 };
             }
         };
@@ -1000,16 +988,16 @@ pub const Table = struct {
                 const r: u64 = self.ids[i];
                 if (rec) {
                     // a repacked table: the row's record, its codes then its scales, in one read
-                    if (!t.owns(r) or !edir.readRecord(t.fd, self.w[i * t.wlen ..][0..t.wlen], self.s[i * t.slen ..][0..t.slen], t.w_off + r * t.w_stride)) {
+                    if (!t.owns(r) or !edir.readRecord(t.fd, self.w[i * t.wlen ..][0..t.wlen], self.s[i * t.slen ..][0..t.slen], t.codesAt(r))) {
                         self.bad.store(true, .release);
                         return false;
                     }
                     continue;
                 }
                 if (!t.owns(r) or
-                    !edir.readRow(t.wfd(), self.w[i * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride) or
-                    !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.s_off + r * t.s_stride) or
-                    (t.mode == .affine and !edir.readRow(t.fd, self.b[i * t.slen ..][0..t.slen], t.b_off + r * t.s_stride)))
+                    !edir.readRow(t.wfd(), self.w[i * t.wlen ..][0..t.wlen], t.codesAt(r)) or
+                    !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.scalesAt(r)) or
+                    (t.mode == .affine and !edir.readRow(t.fd, self.b[i * t.slen ..][0..t.slen], t.biasesAt(r))))
                 {
                     self.bad.store(true, .release);
                     return false;
@@ -1458,7 +1446,7 @@ pub const Prefetch = struct {
             if (self.stop.load(.acquire)) break;
             for (g.ids[tok * stride ..][0..self.nc]) |id| {
                 if (!t.owns(id)) continue;
-                const bytes = map.row(t.w_off + @as(u64, id) * t.w_stride, len) orelse continue;
+                const bytes = map.row(t.codesAt(id), len) orelse continue;
                 seen +%= bytes[0] +% bytes[len - 1];
                 warmed += 1;
             }
@@ -2038,7 +2026,7 @@ test "dsv41 engram: a table nested under language_model. (oMLX's packs) opens li
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
-    try writeAffineFixture(io, td.dir, weights_load.dsv41_text_prefix);
+    try writeAffineFixture(io, td.dir, shard_mod.dsv41_text_prefix);
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
     defer t.close();
@@ -2262,6 +2250,10 @@ test "dsv41 engram: the page cache's hold on a table's rows is counted without r
     // Records of 264 bytes: rows 15 and 62 lie across a 4 KiB and a 16 KiB page, both written. Row 248 ends in the hole.
     const records: Table = .{ .fd = f.handle, .rows = 1 << 17, .head_dim = wlen, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 264, .wlen = wlen, .s_off = wlen, .s_stride = 264, .slen = 8 };
     try testing.expectEqual(@as(?usize, 2), records.cached(&.{ 15, 62, 248 }));
+    // File row zero is the first owned id, even on rank 1.
+    t.split = .{ .rank = 1, .size = 2 };
+    t.file_rows = t.range();
+    try testing.expectEqual(@as(?usize, 2), t.cached(&.{ 0, 1 << 17, (1 << 17) + 1, (1 << 18) - 1 }));
     // A table read past the cache holds none of its rows.
     t.direct = true;
     try testing.expectEqual(@as(?usize, 0), t.cached(&written));
@@ -3354,4 +3346,187 @@ test "dsv41 Engram split replicated rows gather once per grid and report a short
             }
         }
     }
+}
+
+test "dsv41 Engram cut reads global ids through the prompt, mapping, decode and scale paths only for its part" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const cutter = @import("../../sdk/weights/dist_cut.zig");
+    for ([_]bool{ false, true }) |affine| for ([_]u32{ 0, 1 }) |rank| {
+        var td = testing.tmpDir(.{ .iterate = true });
+        defer td.cleanup();
+        if (affine) try writeAffineFixture(io, td.dir, "language_model.") else try writeRawFp8Fixture(io, td.dir);
+        var path: [512]u8 = undefined;
+        const dir = path[0..try td.dir.realPath(io, &path)];
+        var full = try Table.open(a, dir, 0, 1, 4, 64);
+        defer full.close();
+        const file = if (affine) "model-00001.safetensors" else "engram/model-00002-of-00002.safetensors";
+        const f = try td.dir.openFile(io, file, .{ .mode = .read_write });
+        defer f.close(io);
+        var bytes: [288]u8 = undefined;
+        for (&bytes, 0..) |*b, i| b.* = @truncate(i * 19 + 7);
+        try f.writePositionalAll(io, bytes[0..if (affine) @as(usize, 288) else 264], full.w_off);
+        const whole = (try f.stat(io)).size;
+        try cutter.cutTestEngram(td.dir, rank);
+        try testing.expectEqual(whole, cutter.wholeFileBytes(io, td.dir, file));
+        try testing.expectError(error.EngramCutRequiresSplit, Table.open(a, dir, 0, 1, 4, 64));
+        try testing.expectError(error.EngramCutPartMismatch, Table.openFor(a, dir, 0, 1, 4, 64, .{ .rank = 1 - rank, .size = 2 }));
+        try testing.expectError(error.EngramCutPartMismatch, Table.openFor(a, dir, 0, 1, 4, 64, .{ .rank = rank, .size = 4 }));
+        const tp: Shard = .{ .rank = rank, .size = 2 };
+        try testing.expectError(error.EngramTableSize, Table.openFor(a, dir, 0, 1, 5, 64, tp));
+        var t = try Table.openFor(a, dir, 0, 1, 4, 64, tp);
+        defer t.close();
+        const bill = try Table.bill(a, dir, 0, 1, 4, 64);
+        try testing.expectEqual(full.shardBytes(), bill.shard);
+        try testing.expectEqual(full.scaleBytes(), bill.scales);
+        try testing.expectEqual(full.shardBytes(), t.shardBytes());
+        try testing.expectEqual(full.scaleBytes() / 2, t.scaleBytes());
+        const ids = [_]u32{ 2 * rank, 2 * rank + 1 };
+        const foreign = [_]u32{2 * (1 - rank)};
+        const want = try full.read(a, &ids);
+        defer want.deinit(a);
+        t.advise(&ids, 0, 1);
+        t.openCodes();
+        t.pastCache(true);
+        const direct = try t.read(a, &ids);
+        defer direct.deinit(a);
+        try expectRaw(want, direct);
+        t.pastCache(false);
+        t.mapFirstCodes();
+        try testing.expect(t.first_mapping != null);
+        for ([_]bool{ false, true }) |resident| {
+            if (resident) try t.keepScales();
+            if (resident and !affine) try testing.expectEqualSlices(u8, want.s, t.scales);
+            edec.forget(t.fd);
+            var ok: [2]bool = undefined;
+            var hits: usize = 0;
+            const prompt = try t.readSorted(a, &ids, 1, .{ .ok = &ok, .hits = &hits, .mapping = t.first_mapping });
+            defer prompt.deinit(a);
+            try testing.expect(ok[0] and ok[1] and hits == 0);
+            try expectRaw(want, prompt);
+            const sorted = try t.readSorted(a, &ids, 1, null);
+            defer sorted.deinit(a);
+            try expectRaw(want, sorted);
+            const decode = try t.readDecode(a, &ids, null);
+            defer decode.deinit(a);
+            try expectRaw(want, decode);
+            try testing.expectError(error.EngramRead, t.read(a, &foreign));
+            try testing.expectError(error.EngramRead, t.readDecode(a, &foreign, null));
+            try testing.expectError(error.EngramRead, t.readSorted(a, &foreign, 1, null));
+            try testing.expectEqual(0, t.readEarly(0, &foreign));
+        }
+    };
+}
+
+fn expectRaw(want: Table.Raw, got: Table.Raw) !void {
+    try testing.expectEqualSlices(u8, want.w, got.w);
+    try testing.expectEqualSlices(u8, want.s, got.s);
+    try testing.expectEqualSlices(u8, want.b, got.b);
+}
+
+/// Open descriptors retain each rank's file after the temporary directory closes.
+pub fn cutPairForTest() ![2]Table {
+    var cuts: [2]Table = undefined;
+    var opened: usize = 0;
+    errdefer for (cuts[0..opened]) |*t| t.close();
+    for (&cuts, 0..) |*t, rank| {
+        var td = testing.tmpDir(.{ .iterate = true });
+        defer td.cleanup();
+        try writeRawFp8Fixture(testing.io, td.dir);
+        try @import("../../sdk/weights/dist_cut.zig").cutTestEngram(td.dir, @intCast(rank));
+        var path: [512]u8 = undefined;
+        const dir = path[0..try td.dir.realPath(testing.io, &path)];
+        t.* = try Table.openFor(testing.allocator, dir, 0, 1, 4, 64, .{ .rank = @intCast(rank), .size = 2 });
+        opened += 1;
+    }
+    return cuts;
+}
+
+test "dsv41 Engram cut mixed and fully cut pairs exchange the whole pair's exact prompt and decode bytes" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const diag = env.override(.MLX_SERVE_DIAG, env.dsv41_pair_diag);
+    defer diag.restore();
+    const grid = GridForTest.set(true);
+    defer grid.restore();
+    const gcd = edec.ps().decode_gcd;
+    defer edec.ps().decode_gcd = gcd;
+    edec.ps().decode_gcd = env.on(.DSV41_ENGRAM_GCD) and builtin.os.tag.isDarwin();
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    var whole = try Table.open(a, path[0..try td.dir.realPath(testing.io, &path)], 0, 1, 4, 64);
+    defer whole.close();
+    var cuts = try cutPairForTest();
+    defer for (&cuts) |*t| t.close();
+    const ids = [_]u32{ 0, 3, 1, 2, 1, 3, 0, 2 };
+    for ([_]u2{ 0, 2, 1, 3 }) |mask| for ([_]bool{ true, false }) |prompt| {
+        var tables = [_]Table{ if (mask & 1 != 0) cuts[0] else whole, if (mask & 2 != 0) cuts[1] else whole };
+        var readers: [2]*Prefetch = undefined;
+        var made: usize = 0;
+        defer for (readers[0..made]) |pf| pf.finish();
+        var packets: [2][]const u8 = undefined;
+        for (&tables, 0..) |*t, rank| {
+            t.split = .{ .rank = @intCast(rank), .size = 2 };
+            const spec: Prefetch.Spec = if (prompt)
+                .{ .at = 0, .len = 2, .ids = &ids, .prompt_rank = @intCast(rank), .runs = .{ .{ 2 * rank, 2 * rank + 2 }, .{ 0, 0 } } }
+            else
+                .{ .at = 0, .len = 4, .ids = &ids };
+            readers[rank] = try Prefetch.start(a, &.{t}, &.{spec}, 2, 4);
+            made += 1;
+            packets[rank] = try readers[rank].packet(0, 0);
+        }
+        const wire = try std.mem.concat(a, u8, &packets);
+        defer a.free(wire);
+        for (readers, 0..) |pf, rank| {
+            try pf.receive(0, 0, wire, null);
+            const got = try pf.take(0, 0, 0);
+            defer got.deinit(a);
+            const want = try whole.read(a, if (prompt) ids[rank * 4 ..][0..4] else &ids);
+            defer want.deinit(a);
+            try expectRaw(want, got);
+        }
+    };
+}
+
+test "dsv41 Engram cut accepts an empty owned interval without reading row zero" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{ .iterate = true });
+    defer td.cleanup();
+    try writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    try @import("../../sdk/weights/dist_cut.zig").run(testing.io, a, &.{ dir, "--rank", "0", "--size", "8", "--engram" });
+    var t = try Table.openFor(a, dir, 0, 1, 4, 64, .{ .rank = 0, .size = 8 });
+    defer t.close();
+    try testing.expectEqual([2]u64{ 0, 0 }, t.range());
+    try testing.expectEqual(0, t.scaleBytes());
+    try testing.expectError(error.EngramRead, t.read(a, &.{0}));
+}
+
+test "dsv41 Engram cut refuses a wrong physical shape or a partly listed table" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var td = testing.tmpDir(.{ .iterate = true });
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    try @import("../../sdk/weights/dist_cut.zig").cutTestEngram(td.dir, 1);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const file = "engram/model-00002-of-00002.safetensors";
+    const bytes = try td.dir.readFileAlloc(io, file, a, .limited(4096));
+    defer a.free(bytes);
+    const tp: Shard = .{ .rank = 1, .size = 2 };
+    const n = std.mem.indexOf(u8, bytes, "[2,64]").? + 1;
+    bytes[n] = '4';
+    try td.dir.writeFile(io, .{ .sub_path = file, .data = bytes });
+    try testing.expectError(error.EngramTableSize, Table.openFor(a, dir, 0, 1, 4, 64, tp));
+    bytes[n] = '2';
+    bytes[std.mem.indexOf(u8, bytes, ",layers.1.engram.embed.scale").? + 1] = 'L';
+    try td.dir.writeFile(io, .{ .sub_path = file, .data = bytes });
+    try testing.expectError(error.InvalidEngramCut, Table.openFor(a, dir, 0, 1, 4, 64, tp));
 }

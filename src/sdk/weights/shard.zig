@@ -34,6 +34,14 @@ pub const TensorCut = struct {
         return result;
     }
 
+    pub fn fromMetadata(a: std.mem.Allocator, meta: std.json.Value) !TensorCut {
+        if (meta != .object) return error.InvalidSafetensors;
+        for (meta.object.values()) |v| if (v != .string) return error.InvalidSafetensors;
+        const part = meta.object.get(part_key);
+        const list = meta.object.get(cut_key);
+        return parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
+    }
+
     pub fn decimal(comptime T: type, text: []const u8) !T {
         for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidTensorCut;
         return std.fmt.parseUnsigned(T, text, 10) catch error.InvalidTensorCut;
@@ -77,6 +85,10 @@ pub const Shard = struct {
     size: u32,
     /// DeepSeek-V4.1's DSpark stages (`mtp.`) split as the trunk's layers do, on every rank (`axisOf`).
     stages: bool = false,
+
+    pub fn rowRange(self: Shard, rows: u64) [2]u64 {
+        return .{ rows * self.rank / self.size, rows * (self.rank + 1) / self.size };
+    }
 
     /// Which axis of `key` a rank cuts (null: every rank holds it whole): an expert's gate/up (V4.1: w1/w3) rows and
     /// down (w2) columns; V4.1's attention by heads: `wq_b` and `wo_a` rows (whole output groups), `wo_b` columns, the

@@ -161,9 +161,10 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain] [--sum-sweep]
-        \\  dist-cut <model_dir> --rank R --size N [--stages]
+        \\  dist-cut <model_dir> --rank R --size N [--stages] [--engram]
         \\                      Rewrite a copy of the pack in place for one
         \\                      --dist tensor rank. --stages cuts DSpark too.
+        \\                      --engram cuts Engram tables by row.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -790,7 +791,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, cmd, "dist-cut")) {
             @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
                 if (err == error.Usage)
-                    log.err("usage: mlx-serve dist-cut <model_dir> --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n", .{})
+                    log.err("usage: mlx-serve dist-cut <model_dir> --rank R --size N [--stages] [--engram] (N >= 2, 0 <= R < N)\n", .{})
                 else
                     log.err("dist-cut failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);

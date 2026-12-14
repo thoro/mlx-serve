@@ -3046,12 +3046,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (m.hc_h_first) log.info("deepseek_v41: dsv41-hc-h-first: a verify's HC norm runs beside its mix, the split from the mixes after\n", .{});
     m.verify_comp_batch = env.on(.DSV41_VERIFY_COMP_BATCH) and mlx.streamIsGpu(s) and m.dec_batch != null;
     if (m.verify_comp_batch) log.info("deepseek_v41: dsv41-verify-comp-batch: a batched round pools every state's groups at a ratio-2 KV source in one launch a step\n", .{});
-    if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(env.int(.DSV41_ENGRAM_EARLY, usize, 0), 0, EngramEarly.max_chunks));
-    if (m.engram_early > 0) {
-        const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
-        m.engram_early_rows = @intCast(rows - rows % EngramEarly.min_chunk);
-        log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
-    }
     m.solo = SoloWait.fromEnv();
     m.solo.plain_early = env.on(.DSV41_PLAIN_EARLY) and m.solo.commit == .proj;
     m.plain_split.every = env.int(.DSV41_PLAIN_SPLIT, u32, 0);
@@ -3306,7 +3300,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (mlx.streamIsGpu(s)) try warmEngramTwin(m);
     if (m.dec_engram or m.dec_batch != null) try warmQmvTwin(m);
     if (m.verify_comp_batch) try warmCompBatch(m);
-    try buildEngramWire(m, env.int(.DSV41_ENGRAM_WIRE, usize, 0));
+    try configureEngramProjections(m);
     // After `evalWeights`: the rows twin reads only evaluated weights.
     try buildRowsTwin(m);
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
@@ -3397,6 +3391,24 @@ fn warmQmvTwin(m: *Dsv41Model) !void {
     }
     m.qmv_twin = t;
 }
+fn configureEngramProjections(m: *Dsv41Model) !void {
+    const wire = env.int(.DSV41_ENGRAM_WIRE, usize, 0);
+    const early = env.int(.DSV41_ENGRAM_EARLY, usize, 0);
+    if (m.splitEngram()) {
+        m.engram_early = 0;
+        if (wire != 0 or early != 0)
+            log.info("[dsv41-engram] split waits for peer rows at consumption, disabling dsv41-engram-early, dsv41-engram-early-rows and dsv41-engram-wire\n", .{});
+        return;
+    }
+    if (m.dec_engram) m.engram_early = @intCast(std.math.clamp(early, 0, EngramEarly.max_chunks));
+    if (m.engram_early > 0) {
+        const rows = std.math.clamp(env.int(.DSV41_ENGRAM_EARLY_ROWS, usize, EngramEarly.min_chunk), EngramEarly.min_chunk, dec_rows);
+        m.engram_early_rows = @intCast(rows - rows % EngramEarly.min_chunk);
+        log.info("deepseek_v41: dsv41-engram-early={d}: an Engram layer's projection runs in launches of {d} rows ahead of its layer, {d} behind each earlier layer\n", .{ m.engram_early, m.engram_early_rows, m.engram_early });
+    }
+    try buildEngramWire(m, wire);
+}
+
 /// `Dsv41Model.engram_wire` at `cols` columns a launch (0: off): a tensor rank's sums carry the launches, the
 /// mxfp8 twin runs them, and a split sum (`dec_sum_split`) would drop them.
 fn buildEngramWire(m: *Dsv41Model, cols: usize) !void {
@@ -3640,10 +3652,9 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
     var scales: u64 = 0;
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
-        var t = try engram.Table.open(gpa, dir, k, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
-        defer t.close();
-        total -|= t.shardBytes();
-        scales +|= t.scaleBytes();
+        const bytes = try engram.Table.bill(gpa, dir, k, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
+        total -|= bytes.shard;
+        scales +|= bytes.scales;
     }
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
@@ -3759,22 +3770,21 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8, split: ?Shard) !void
             .layer = l,
             .wkv = try actLin(m, w, try getLin(m, w, cols * c.dsv41_engram_head_dim, "layers.{d}.engram.wkv", .{l})),
             .qk = prod,
-            .table = try engram.Table.open(m.gpa, dir, k, l, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim),
+            .table = try engram.Table.openFor(m.gpa, dir, k, l, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim, split),
         };
-        m.engrams[k].table.split = split;
         if (c.dsv41_streamed) m.engrams[k].table.readDirect() else m.engrams[k].table.openCodes();
         if (k == 0 and m.pair == null and engram.ReadOrder.configured() == .@"half-map") m.engrams[k].table.mapFirstCodes();
         opened += 1;
     }
-    if (split) |tp| {
-        var buf: [256]u8 = undefined;
-        var line: std.Io.Writer = .fixed(&buf);
-        for (m.engrams) |*e| {
-            const lo, const hi = e.table.range();
-            line.print(" layer{d}=[{d},{d})", .{ e.layer, lo, hi }) catch unreachable;
-        }
-        log.info("[dsv41-engram] split=on rank={d}/{d}{s}\n", .{ tp.rank, tp.size, line.buffered() });
+    var buf: [256]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&buf);
+    for (m.engrams) |*e| {
+        const lo, const hi = e.table.range();
+        line.print(" layer{d}=[{d},{d}) file={s}", .{ e.layer, lo, hi, if (e.table.file_rows == null) "whole" else "cut" }) catch unreachable;
     }
+    if (split) |tp| {
+        log.info("[dsv41-engram] split=on rank={d}/{d}{s}\n", .{ tp.rank, tp.size, line.buffered() });
+    } else log.info("[dsv41-engram] split=off{s}\n", .{line.buffered()});
 }
 
 // ── per-request state ────────────────────────────────────────────────────
@@ -9319,8 +9329,8 @@ fn engramWarm(m: *const Dsv41Model, st: *const State, ids: []const u32, lead: us
 /// `engramWarm`'s verdict from its sample, the memory check left out: the page cache's rows, or with `kept` also the
 /// Engram LRU's (a test's).
 fn sampleWarm(m: *const Dsv41Model, st: *const State, hs: *const engram.Hash, ids: []const u32, lead: usize, images: bool, kept: bool) bool {
-    // A text read once with its first half leading is cached here only where this rank read it then: asked for the
-    // rows it reads whole, the sample finds about half and the chunk leads again.
+    // With split tables both layouts read all positions. Only rank 0's owned ids count in either total,
+    // and its step message supplies the chosen widths to every worker.
     const s = sampleHeld(m, st, hs, ids, lead, images, .whole, kept) orelse return false;
     const warm = chunk_plan.warm(s[0], s[1]);
     const verdict = if (warm) "it runs whole" else "its first half leads";
@@ -28310,7 +28320,7 @@ test "dsv41 fringe pair: larger scatters need a complete wide half" {
     try testing.expectEqual(@as(usize, 0), promptSumRun(0, 16384, SPAN, true));
 }
 
-test "dsv41 Engram split is opt-in and follows the leader after the worker overrides its environment" {
+test "dsv41 Engram split follows the leader after the worker overrides its environment" {
     const off = env.override(.MLX_SERVE_DSV41_ENGRAM_SPLIT, null);
     defer off.restore();
     const plain = try TpPlan.forLeader(true);
@@ -28328,6 +28338,8 @@ test "dsv41 Engram split is opt-in and follows the leader after the worker overr
 
 test "dsv41 Engram split tp_gather gives the whole table's gate words in sequence prefill and decode" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const diag = env.override(.MLX_SERVE_DIAG, env.dsv41_pair_diag);
+    defer diag.restore();
     const fixture = @import("decode/fixture.zig");
     const Mock = struct {
         var stream: S = undefined;
@@ -28345,9 +28357,12 @@ test "dsv41 Engram split tp_gather gives the whole table's gate words in sequenc
     clusterHooks().tp_gather = &Mock.gather;
     defer clusterHooks().tp_gather = previous;
     const a = testing.allocator;
-    const fx = try fixture.Fixture.init(a, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8 });
+    const fx = try fixture.Fixture.init(a, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8, .tp = .{ .rank = 0, .size = 2 }, .plan = true });
     defer fx.deinit();
     const m = fx.m;
+    try testing.expect(m.tail_ahead and m.plan);
+    const gcd = edec.ps().decode_gcd;
+    try testing.expectEqual(builtin.os.tag.isDarwin(), gcd);
     Mock.stream = m.s;
     var sc = Scope.init(a, m.s);
     defer sc.deinit();
@@ -28364,26 +28379,33 @@ test "dsv41 Engram split tp_gather gives the whole table's gate words in sequenc
     const nc = 6144 / 64;
     var ids: [3 * nc]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i + i / nc) % 4);
-    for ([_]usize{ 1, 3 }) |rows| {
-        var tables = [_]engram.Table{ e.table, e.table };
+    const full = e.table;
+    defer e.table = full;
+    var cuts = try engram.cutPairForTest();
+    defer for (&cuts) |*cut| cut.close();
+    for ([_]u2{ 0, 2, 1, 3 }) |mask| for ([_]usize{ 1, 3 }) |rows| {
+        var tables = [_]engram.Table{ if (mask & 1 != 0) cuts[0] else full, if (mask & 2 != 0) cuts[1] else full };
         var readers: [2]*engram.Prefetch = undefined;
         var made: usize = 0;
         defer for (readers[0..made]) |pf| pf.finish();
         for (&tables, 0..) |*t, rank| {
             m.tp = .{ .rank = @intCast(rank), .size = 2 };
             t.split = m.tp;
-            e.table.split = m.tp;
+            e.table = t.*;
+            try configureEngramProjections(m);
+            try testing.expect(m.engram_early == 0 and m.engram_wire == 0);
             const spec = engramSpec(m, 0, rows, ids[0 .. rows * nc], nc, 2, if (rows > 1) @intCast(rank) else null, if (rows > 1) seq_split.Rows.init(rows, 2, rank) else null);
             readers[rank] = try engram.Prefetch.start(a, &.{t}, &.{spec}, nc, 2);
             made += 1;
         }
-        e.table.split = null;
         var packets: [2]A = undefined;
         for (readers, &packets) |pf, *packet| {
             const bytes = try pf.packet(0, 0);
             packet.* = try sc.keep(mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8));
         }
         for (readers, 0..) |pf, rank| {
+            e.table = tables[rank];
+            m.tp = e.table.split;
             Mock.rank = @intCast(rank);
             Mock.calls = 0;
             Mock.peer = packets[1 - rank];
@@ -28400,7 +28422,7 @@ test "dsv41 Engram split tp_gather gives the whole table's gate words in sequenc
             try testing.expectEqual(@as(usize, 1), Mock.calls);
             const lo, const hi = sp.bounds(k);
             const input = try sc.keep(try fx.stream(hi - lo));
-            const whole = try sc.keep(try e.table.gather(a, ids[lo * nc .. hi * nc], m.s));
+            const whole = try sc.keep(try full.gather(a, ids[lo * nc .. hi * nc], m.s));
             const got = try prefetchedEngram(&sc, &sp, e, 0, k);
             try testing.expect(try fixture.sameWords(whole, got));
             const shape = [_]c_int{ ci(hi - lo), 6144 };
@@ -28409,5 +28431,53 @@ test "dsv41 Engram split tp_gather gives the whole table's gate words in sequenc
             try testing.expect(try fixture.sameWords(expected, actual));
             try testing.expectEqual(@as(usize, 1), Mock.calls);
         }
+    };
+}
+
+test "dsv41 Engram cut bills whole indexed bytes and disables early projections on the pair" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const diag = env.override(.MLX_SERVE_DIAG, env.dsv41_pair_diag);
+    defer diag.restore();
+    const split = env.override(.MLX_SERVE_DSV41_ENGRAM_SPLIT, "1");
+    defer split.restore();
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{ .iterate = true });
+    defer td.cleanup();
+    try engram.writeAffineFixture(testing.io, td.dir, "");
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    var m = planModelForTest(0);
+    m.cfg = .{ .model_type = "deepseek_v41", .dsv41_n_engram_layers = 1, .dsv41_engram_head_dim = 64 };
+    m.cfg.dsv41_engram_layers[0] = 1;
+    m.cfg.dsv41_engram_rows[0] = 4;
+    const whole = try residentDiskBytes(a, dir, &m.cfg, null, 1000, true);
+    try @import("../../sdk/weights/dist_cut.zig").cutTestEngram(td.dir, 0);
+    try testing.expectEqual(whole, try residentDiskBytes(a, dir, &m.cfg, null, 1000, true));
+    var layers = [_]EngramLayer{.{ .layer = 1, .table = try engram.Table.openFor(a, dir, 0, 1, 4, 64, m.tp), .wkv = undefined, .qk = none }};
+    defer layers[0].table.close();
+    m.engrams = &layers;
+    m.dec_engram = true;
+    m.engram_wire = 0;
+    m.engram_early = 0;
+    try configureEngramProjections(&m);
+    try testing.expect(m.engram_early == 0 and m.engram_wire == 0);
+}
+
+test "dsv41 Engram cut warm sample counts only the leader's owned ids in either layout" {
+    var t: PlanCacheTest = undefined;
+    try t.init();
+    defer t.deinit();
+    for (&t.layers) |*l| {
+        l.table.split = t.m.tp;
+        l.table.file_rows = l.table.range();
     }
+    try testing.expect(!t.whole());
+    _ = t.read(.lead);
+    // Rank 0 owns the first head of orders two and three on both release tables.
+    const n = chunk_plan.probe_tokens * 2 * t.layers.len;
+    for ([_]SampleRuns{ .whole, .lead }) |runs| {
+        const sample = sampleHeld(&t.m, &t.st, &t.m.hash.?, &t.ids, PlanCacheTest.lead, false, runs, true).?;
+        try testing.expectEqual([2]usize{ n, n }, sample);
+    }
+    try testing.expect(t.whole());
 }

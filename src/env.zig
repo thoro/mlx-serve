@@ -13,6 +13,9 @@ const builtin = @import("builtin");
 
 const is_windows = builtin.os.tag == .windows;
 
+/// The tensor pair launch defaults, also used by the DeepSeek-V4.1 pair tests.
+pub const dsv41_pair_diag = "dsv41-group-costs,dspark-group-block=3,dsv41-head-argmax-gather,dsv41-rows-kept=head,dsv41-hc-mix-decode=pad,dsv41-qmv-twin-r8,dsv41-twin-tune=m9,dsv41-solo-wo-b,dsv41-engram-early=1,dsv41-engram-early-rows=64,dsv41-tp-inline,dsv41-tp-msg-us=256,dsv41-host-gaps=256,dsv41-host-early=all,dsv41-draft-attn-gemm=sm,dsv41-commit-exact,dsv41-commit-early,dsv41-verify-comp-batch,dsv41-idx-short,dsv41-wo-a-rb2,dsv41-moe-act-rows,dsv41-markov-shard,dsv41-ffn-pre-one,dsv41-attn-psg=16,dsv41-attn-fresh,dsv41-draft-ahead,dsv41-draft-free,dsv41-plain-early,dsv41-engram-gcd,dsv41-gap-spin=3000,dsv41-read-cpu,dsv41-route-one-barrier,dsv41-wo-a-deal=8x4,dsv41-plain-commit-late,dsv41-pool-hold=16384,dsv41-verify-whole,dsv41-idx-unit-scale,moe-nax-memfed,dsv41-hc-mix-g,dsv41-router-16,dsv41-woa-group-y,dsv41-attn-win=frag4,dsv41-attn-order,dsv41-idx-keys-direct,dsv41-idx-balance,dsv41-idx-row-pairs,dsv41-woa-run-four,moe-nax-fringe,dsv41-comp-mem16,dsv41-rope-pairs,dsv41-attn-order-from=196608,dsv41-tail-ahead";
+
 pub const Kind = enum {
     /// Picks one of two arms of a path (a default-on path's `=0`, or an opt-in arm); retires two releases after
     /// `since`, with its losing arm.
@@ -352,7 +355,7 @@ pub const vars = struct {
     pub const MLX_SERVE_CUDA_QMV_TC: Var = .{ .kind = .kill, .type = .flag, .default = "on where measured (sm_120)", .owner = "sdk/blocks/qmm", .since = "26.10.3", .doc = "CUDA tensor-core 4-bit GEMV for 2..8 rows" };
     pub const MLX_SERVE_DSV41_ATTN_F16: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.10.3", .doc = "DeepSeek-V4.1 f16 attention (=0: f32)" };
     pub const MLX_SERVE_DSV41_CED: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.10.3", .doc = "DeepSeek-V4.1 CED prefill chunks (=0: full forward)" };
-    pub const MLX_SERVE_DSV41_ENGRAM_SPLIT: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 tensor ranks read disjoint Engram row ranges and gather missing records once per layer. Rank zero selects this for the group." };
+    pub const MLX_SERVE_DSV41_ENGRAM_SPLIT: Var = .{ .kind = .kill, .type = .flag, .default = "on for tensor pairs", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "DeepSeek-V4.1 tensor ranks read disjoint Engram row ranges and gather missing records once per layer. Rank zero selects this for the group." };
     pub const MLX_SERVE_DSV41_ENGRAM_LRU_MB: Var = .{ .kind = .kill, .type = .text, .default = "256", .owner = "plugins/deepseek_v41", .since = "26.11.1", .doc = "DeepSeek-V4.1 Engram LRU's size in MiB: the rows kept across a conversation's turns and their index, 1 to 16384, billed at load beside the host's bytes" };
     pub const MLX_SERVE_DSV41_HEAD8: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.10.3", .doc = "DeepSeek-V4.1 dense LM head requantized to 8-bit (=0: as shipped)" };
     pub const MLX_SERVE_DSV41_EXACT: Var = .{ .kind = .kill, .type = .text, .default = "off", .owner = "plugins/deepseek_v41", .since = "26.11.3", .doc = "DeepSeek-V4.1 exact DSpark. 1: verify rows run plain decode's kernels, so a greedy drafted request's output equals plain decode bit for bit, one request at a time (copy verifies cut to 5 drafts). solo: that, and every request on the model decodes alone (no batched decode, DSpark never yields to company), so each request's tokens are its solo plain decode's at any load" };

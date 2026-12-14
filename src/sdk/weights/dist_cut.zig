@@ -7,17 +7,24 @@ const Value = std.json.Value;
 const shard = @import("shard.zig");
 const Shard = shard.Shard;
 const Cut = shard.TensorCut;
+const engram = @import("engram_table.zig");
+const Options = struct { sh: Shard, engram: bool = false };
 
-fn arguments(args: []const []const u8) !Shard {
+fn arguments(args: []const []const u8) !Options {
     if (args.len == 0 or args[0].len == 0 or args[0][0] == '-') return error.Usage;
     var rank: ?u32 = null;
     var size: ?u32 = null;
     var stages = false;
+    var tables = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--stages") and !stages) {
             stages = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--engram") and !tables) {
+            tables = true;
             continue;
         }
         i += 1;
@@ -31,17 +38,17 @@ fn arguments(args: []const []const u8) !Shard {
     }
     const sh: Shard = .{ .rank = rank orelse return error.Usage, .size = size orelse return error.Usage, .stages = stages };
     if (sh.size < 2 or sh.rank >= sh.size) return error.Usage;
-    return sh;
+    return .{ .sh = sh, .engram = tables };
 }
 
 pub fn run(io: Io, a: Allocator, args: []const []const u8) !void {
-    const sh = try arguments(args);
+    const opts = try arguments(args);
     var dir = try Io.Dir.cwd().openDir(io, args[0], .{ .iterate = true });
     defer dir.close(io);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &buf);
     defer stdout.interface.flush() catch {};
-    try cutDir(a, io, dir, sh, &stdout.interface);
+    try cutDir(a, io, dir, opts, &stdout.interface);
 }
 
 fn readHeader(a: Allocator, r: *Io.Reader) !Value {
@@ -117,14 +124,6 @@ const Tensor = struct {
     }
 };
 
-fn parseCut(a: Allocator, meta: Value) !Cut {
-    if (meta != .object) return error.InvalidSafetensors;
-    for (meta.object.values()) |v| if (v != .string) return error.InvalidSafetensors;
-    const part = meta.object.get(Cut.part_key);
-    const list = meta.object.get(Cut.cut_key);
-    return Cut.parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
-}
-
 /// Pairing and preflight need the original header size too. Older cuts only tell us the missing payload.
 pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
     const st = dir.statFile(io, name, .{}) catch return 0;
@@ -140,7 +139,7 @@ pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
     if (meta != .object) return st.size;
     // A malformed optional size must not invalidate the rank and tensor list.
     const recorded = meta.object.fetchSwapRemove(Cut.whole_key);
-    const cut = parseCut(a, meta) catch return st.size;
+    const cut = Cut.fromMetadata(a, meta) catch return st.size;
     const part = cut.part orelse return st.size;
     var bytes: u64 = 0;
     var it = cut.names.keyIterator();
@@ -152,6 +151,11 @@ pub fn wholeFileBytes(io: Io, dir: Io.Dir, name: []const u8) u64 {
         if (entry.value == .string) {
             const whole = Cut.decimal(u64, entry.value.string) catch 0;
             if (whole >= st.size) return whole;
+            // Small Engram tables can save fewer bytes than their new metadata costs.
+            for (meta.object.keys()) |key| {
+                if (std.mem.startsWith(u8, key, engram.rows_prefix) and cut.names.contains(key[engram.rows_prefix.len..]) and
+                    whole >= 8 + st.size - reader.logicalPos()) return whole;
+            }
         }
     }
     return st.size +| (part.size - 1) *| bytes;
@@ -164,10 +168,10 @@ const Plan = struct {
 };
 
 /// Header order is independent of data order. Keep the original ranges for reading while rewriting the JSON offsets.
-fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Writer) !Plan {
+fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, tables: []const engram.Spec, out: *Io.Writer) !Plan {
     const bytes: usize = @intCast(whole - base);
     var meta = doc.object.get("__metadata__") orelse Value{ .object = .empty };
-    const cut = try parseCut(a, meta);
+    const cut = try Cut.fromMetadata(a, meta);
     if (cut.part) |p| {
         var it = cut.names.keyIterator();
         while (it.next()) |name| {
@@ -177,8 +181,19 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Wr
             try out.print("File already cut for {d}/{d}, requested {d}/{d}\n", .{ p.rank, p.size, sh.rank, sh.size });
             return error.DistTensorPartMismatch;
         }
-        return .{ .bytes = bytes };
     }
+    var ranges: std.StringHashMapUnmanaged([2]u64) = .empty;
+    for (tables) |spec| {
+        const layout = try spec.layout(a, doc.*, meta, cut, bytes);
+        if (layout.part != null) continue;
+        for (spec.names) |name| {
+            const entry = try ranges.getOrPut(a, name);
+            if (entry.found_existing) return error.InvalidEngramCut;
+            entry.value_ptr.* = sh.rowRange(layout.rows);
+        }
+        try meta.object.put(a, try spec.rowKey(a), .{ .string = try std.fmt.allocPrint(a, "{d}", .{layout.rows}) });
+    }
+    if (cut.part != null and ranges.count() == 0) return .{ .bytes = bytes };
 
     var tensors: std.ArrayList(Tensor) = .empty;
     var it = doc.object.iterator();
@@ -193,9 +208,16 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Wr
     for (tensors.items) |*t| {
         if (t.start != pos or t.end > bytes) return error.InvalidSafetensors;
         pos = t.end;
-        if (sh.axisOf(shard.dsv41Name(t.name))) |axis| {
+        const range = ranges.get(t.name);
+        const axis = if (tables.len == 0) sh.axisOf(shard.dsv41Name(t.name)) else null;
+        if (range) |bounds| {
+            const stride = t.take / try natural(t.shape[0]);
+            t.shape[0] = .{ .integer = @intCast(bounds[1] - bounds[0]) };
+            t.take = (bounds[1] - bounds[0]) * stride;
+            t.skip = bounds[0] * stride;
+        } else if (axis) |ax| try t.split(sh, ax, out);
+        if (range != null or axis != null or cut.names.contains(t.name)) {
             if (std.mem.indexOfAny(u8, t.name, ",\x00") != null) return error.InvalidTensorCut;
-            try t.split(sh, axis, out);
             try names.append(a, t.name);
         }
         t.offsets[0] = .{ .integer = @intCast(result.bytes) };
@@ -203,11 +225,11 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Wr
         t.offsets[1] = .{ .integer = @intCast(result.bytes) };
     }
     if (pos != bytes) return error.InvalidSafetensors;
-    result.count = names.items.len;
+    result.count = names.items.len - cut.names.count();
     if (result.count > 0) {
         try meta.object.put(a, Cut.part_key, .{ .string = try std.fmt.allocPrint(a, "{d}/{d}", .{ sh.rank, sh.size }) });
         try meta.object.put(a, Cut.cut_key, .{ .string = try std.mem.join(a, ",", names.items) });
-        try meta.object.put(a, Cut.whole_key, .{ .string = try std.fmt.allocPrint(a, "{d}", .{whole}) });
+        if (cut.part == null) try meta.object.put(a, Cut.whole_key, .{ .string = try std.fmt.allocPrint(a, "{d}", .{whole}) });
         try doc.object.put(a, "__metadata__", meta);
     }
     return result;
@@ -221,7 +243,7 @@ fn createTemp(io: Io, dir: Io.Dir, name: []const u8, permissions: Io.File.Permis
 
 const Result = struct { payload: usize, saved: i128 = 0 };
 
-fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, apply: bool, out: *Io.Writer) !Result {
+fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, tables: []const engram.Spec, apply: bool, out: *Io.Writer) !Result {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -231,7 +253,7 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
     var reader = file.reader(io, try a.alloc(u8, 256 * 1024));
     var doc = try readHeader(a, &reader.interface);
     const base = reader.logicalPos();
-    const p = try plan(a, &doc, stat.size, base, sh, out);
+    const p = try plan(a, &doc, stat.size, base, sh, tables, out);
     if (!apply or p.count == 0) return .{ .payload = p.bytes };
 
     const tmp = try std.mem.concat(a, u8, &.{ name, ".cut.tmp" });
@@ -259,7 +281,7 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
 
 const index_name = "model.safetensors.index.json";
 
-fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void {
+fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, opts: Options, out: *Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -279,18 +301,36 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
             for (v.string, 0..) |c, i| if (c == '/') try dirs.put(a, v.string[0..i], {});
         }
     }
+    var tables: std.StringHashMapUnmanaged(std.ArrayList(engram.Spec)) = .empty;
+    if (opts.engram) {
+        if (dir.access(io, "engram/engram-manifest.json", .{})) {
+            try out.writeAll("--engram cannot cut repacked engram/engram-manifest.json tables\n");
+            return error.DistEngramManifestUnsupported;
+        } else |err| if (err != error.FileNotFound) return err;
+        for (try engram.discover(a, io, dir, index)) |spec| {
+            const entry = try tables.getOrPut(a, spec.file);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(a, spec);
+            for (spec.file, 0..) |c, i| if (c == '/') try dirs.put(a, spec.file[0..i], {});
+        }
+        if (tables.count() == 0) return error.EngramTableMissing;
+    }
     // Include indexed subdirectories (Engram), without following arbitrary paths supplied by the index.
     var files: std.ArrayList([]const u8) = .empty;
     var it = try dir.walkSelectively(a);
     defer it.deinit();
     var indexed = false;
+    var found: usize = 0;
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory and dirs.contains(entry.path)) try it.enter(io, entry);
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.basename, ".safetensors")) continue;
-        if (referenced.contains(entry.path)) indexed = true else if (entry.depth() > 1) continue;
+        const table = tables.contains(entry.path);
+        if (table) found += 1;
+        if (referenced.contains(entry.path)) indexed = true else if (!table and entry.depth() > 1) continue;
         try files.append(a, try a.dupe(u8, entry.path));
     }
+    if (found != tables.count()) return error.EngramTableMissing;
     if (files.items.len == 0) return error.NoWeightFiles;
 
     // Check every header before changing the first file, especially on a restart with the wrong rank.
@@ -298,14 +338,16 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
     var payload: usize = 0;
     for ([_]bool{ false, true }) |apply| {
         for (files.items) |name| {
-            if (indexed and !referenced.contains(name)) continue;
-            const result = cutFile(gpa, io, dir, name, sh, apply, out) catch |err| {
+            const specs = if (tables.get(name)) |t| t.items else &.{};
+            const billed = if (indexed) referenced.contains(name) else std.mem.indexOfScalar(u8, name, '/') == null;
+            if (!billed and specs.len == 0) continue;
+            const result = cutFile(gpa, io, dir, name, opts.sh, specs, apply, out) catch |err| {
                 try out.print("{s}: {t}\n", .{ name, err });
                 return err;
             };
             if (apply) {
                 saved += result.saved;
-                payload = try std.math.add(usize, payload, result.payload);
+                if (billed) payload = try std.math.add(usize, payload, result.payload);
             }
         }
     }
@@ -352,7 +394,7 @@ pub fn writeTestPack(dir: Io.Dir, file: []const u8, rank: ?u32, comptime fc_byte
     const whole = (try dir.statFile(testing.io, file, .{})).size;
     if (rank) |r| {
         var out: Io.Writer.Discarding = .init(&.{});
-        try cutDir(testing.allocator, testing.io, dir, .{ .rank = r, .size = 2, .stages = true }, &out.writer);
+        try cutDir(testing.allocator, testing.io, dir, .{ .sh = .{ .rank = r, .size = 2, .stages = true } }, &out.writer);
         try testing.expect((try dir.statFile(testing.io, file, .{})).size < whole);
     }
     return whole;
@@ -433,7 +475,7 @@ test "dist-cut 3-D and 2-D rows, columns and sinks match Shard.slice for every r
         try fixture(tmp.dir, file, raw, &data);
         const sh: Shard = .{ .rank = @intCast(rank), .size = 4 };
         var out = Io.Writer.Allocating.init(a);
-        try cutDir(testing.allocator, testing.io, tmp.dir, sh, &out.writer);
+        try cutDir(testing.allocator, testing.io, tmp.dir, .{ .sh = sh }, &out.writer);
         const got = try tmp.dir.readFileAlloc(testing.io, file, a, .limited(4096));
         var r = Io.Reader.fixed(got);
         const doc = try readHeader(a, &r);
@@ -481,11 +523,11 @@ test "dist-cut opts prefixed DSpark stages in, leaving heads and Engram whole" {
     defer a.free(before);
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2 }, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .sh = .{ .rank = 1, .size = 2 } }, &out.writer);
     const whole = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(whole);
     try testing.expectEqualSlices(u8, before, whole);
-    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2, .stages = true }, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .sh = .{ .rank = 1, .size = 2, .stages = true } }, &out.writer);
     const cut = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(cut);
     try testing.expect(std.mem.endsWith(u8, cut, "cdghijkLMN"));
@@ -519,14 +561,14 @@ test "dist-cut resumes past a leftover temp, repairs the index and refuses a dif
     try tmp.dir.writeFile(io, .{ .sub_path = file ++ ".cut.tmp", .data = "partial" });
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try cutDir(a, io, tmp.dir, sh, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .sh = sh }, &out.writer);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, file ++ ".cut.tmp", .{}));
     const first = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(first);
     try testing.expect(std.mem.endsWith(u8, first, "efgh"));
     try testing.expect(std.mem.indexOf(u8, out.written(), file) != null);
     try tmp.dir.writeFile(io, .{ .sub_path = index, .data = ix });
-    try cutDir(a, io, tmp.dir, sh, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .sh = sh }, &out.writer);
     const second = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(second);
     try testing.expectEqualSlices(u8, first, second);
@@ -538,7 +580,7 @@ test "dist-cut resumes past a leftover temp, repairs the index and refuses a dif
     try testing.expectEqual(@as(i64, 8), meta.get("total_size").?.integer);
     try testing.expectEqual(@as(i64, 3), meta.get("other").?.integer);
     try testing.expectEqualStrings(file, parsed.value.object.get("weight_map").?.object.get("x.attn.attn_sink").?.string);
-    try testing.expectError(error.DistTensorPartMismatch, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, &out.writer));
+    try testing.expectError(error.DistTensorPartMismatch, cutDir(a, io, tmp.dir, .{ .sh = .{ .rank = 0, .size = 2 } }, &out.writer));
 }
 
 test "dist-cut refuses an uneven width or truncated data without replacing the file" {
@@ -553,18 +595,103 @@ test "dist-cut refuses an uneven width or truncated data without replacing the f
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
     try fixture(tmp.dir, file, hdr, "123456");
-    try testing.expectError(error.DistShardUneven, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, &out.writer));
+    try testing.expectError(error.DistShardUneven, cutDir(a, io, tmp.dir, .{ .sh = .{ .rank = 0, .size = 2 } }, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "2 ranks cannot split x.attn.wo_b.weight (3 wide) evenly") != null);
     try fixture(tmp.dir, file, hdr, "12345");
-    try testing.expectError(error.InvalidSafetensors, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 3 }, &out.writer));
+    try testing.expectError(error.InvalidSafetensors, cutDir(a, io, tmp.dir, .{ .sh = .{ .rank = 0, .size = 3 } }, &out.writer));
     try testing.expectEqual(@as(u64, 8 + hdr.len + 5), (try tmp.dir.statFile(io, file, .{})).size);
 }
 
-test "dist-cut requires a directory, explicit valid rank and size, and only accepts --stages" {
+test "dist-cut requires a directory, explicit valid rank and size, and accepts --stages and --engram once" {
     for ([_][]const []const u8{
         &.{},                                      &.{"dir"},                                 &.{ "dir", "--rank", "0" },                 &.{ "dir", "--size", "2" },
         &.{ "dir", "--size", "1", "--rank", "0" }, &.{ "dir", "--size", "2", "--rank", "2" }, &.{ "dir", "--size", "2", "--rank", "-1" }, &.{ "dir", "--size", "2", "--rank", "1", "--stage" },
     }) |bad| try testing.expectError(error.Usage, arguments(bad));
-    try testing.expectEqual(Shard{ .rank = 0, .size = 2 }, try arguments(&.{ "dir", "--rank", "0", "--size", "2" }));
-    try testing.expectEqual(Shard{ .rank = 2, .size = 4, .stages = true }, try arguments(&.{ "dir", "--size", "4", "--stages", "--rank", "2" }));
+    try testing.expectError(error.Usage, arguments(&.{ "dir", "--rank", "0", "--size", "2", "--engram", "--engram" }));
+    try testing.expectEqual(Options{ .sh = .{ .rank = 0, .size = 2 } }, try arguments(&.{ "dir", "--rank", "0", "--size", "2" }));
+    try testing.expectEqual(Options{ .sh = .{ .rank = 2, .size = 4, .stages = true } }, try arguments(&.{ "dir", "--size", "4", "--stages", "--rank", "2" }));
+}
+
+pub fn cutTestEngram(dir: Io.Dir, rank: u32) !void {
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path[0..try dir.realPath(testing.io, &path)];
+    try run(testing.io, testing.allocator, &.{ root, "--rank", if (rank == 0) "0" else "1", "--size", "2", "--stages", "--engram" });
+}
+
+test "dist-cut --engram cuts only owned rows of an unindexed raw table and resumes after --stages" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const file = "engram/layer.safetensors";
+    const w = "layers.1.engram.embed.weight";
+    const s = "layers.1.engram.embed.scale";
+    const cfg =
+        \\{"omlx_deepseek_v41":{"engram_tables":{"language_model.layers.1.engram.embed":{
+        \\"weight_file":"engram/layer.safetensors","weight_key":"layers.1.engram.embed.weight",
+        \\"scale_file":"engram/layer.safetensors","scale_key":"layers.1.engram.embed.scale","bits":null}}}}
+    ;
+    const hdr =
+        \\{"layers.1.engram.embed.scale":{"dtype":"F8_E8M0","shape":[5,2],"data_offsets":[328,338]},
+        \\"layers.1.engram.q_weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[320,328]},
+        \\"layers.1.engram.embed.weight":{"dtype":"F8_E4M3","shape":[5,64],"data_offsets":[0,320]},
+        \\"layers.1.engram.wkv.weight":{"dtype":"F8_E4M3","shape":[2,4],"data_offsets":[338,346]}}
+    ;
+    var data: [346]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i * 13);
+    for (0..2) |r| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        const dir = tmp.dir;
+        try dir.createDir(io, "engram", .default_dir);
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+        try dir.writeFile(io, .{ .sub_path = index_name, .data =
+            \\{"metadata":{"total_size":516},"weight_map":{"mtp.fc.weight":"main.safetensors"}}
+        });
+        try fixture(dir, file, hdr, &data);
+        const rank: u32 = @intCast(r);
+        _ = try writeTestPack(dir, "main.safetensors", rank, 4);
+        const before = try dir.readFileAlloc(io, "main.safetensors", mem, .limited(4096));
+        const ix = try dir.readFileAlloc(io, index_name, mem, .limited(4096));
+        const whole = 8 + hdr.len + data.len;
+        try testing.expectEqual(whole, (try dir.statFile(io, file, .{})).size);
+        const wrong = "{\"text_config\":{\"engram_layer_ids\":[1],\"engram_num_embeddings\":[6]}," ++ cfg[1..];
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = wrong });
+        try testing.expectError(error.EngramTableSize, cutTestEngram(dir, rank));
+        try testing.expectEqual(whole, (try dir.statFile(io, file, .{})).size);
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+        try cutTestEngram(dir, rank);
+        const cut = try dir.readFileAlloc(io, file, mem, .limited(4096));
+        var reader = Io.Reader.fixed(cut);
+        const doc = try readHeader(mem, &reader);
+        const meta = doc.object.get("__metadata__").?.object;
+        try testing.expectEqualStrings(if (r == 0) "0/2" else "1/2", meta.get(Cut.part_key).?.string);
+        try testing.expectEqualStrings(w ++ "," ++ s, meta.get(Cut.cut_key).?.string);
+        try testing.expectEqualStrings("5", meta.get("mlx_serve.engram_rows." ++ w).?.string);
+        try testing.expectEqualStrings(std.fmt.comptimePrint("{d}", .{whole}), meta.get(Cut.whole_key).?.string);
+        try testing.expectEqual(whole, wholeFileBytes(io, dir, file));
+        const lo = 5 * r / 2;
+        const hi = 5 * (r + 1) / 2;
+        for ([_][]const u8{ w, s }) |name| try testing.expectEqual(hi - lo, try natural((try Tensor.parse(name, doc.object.get(name).?)).shape[0]));
+        const expected = try std.mem.concat(mem, u8, &.{ data[lo * 64 .. hi * 64], data[320..328], data[328 + lo * 2 .. 328 + hi * 2], data[338..] });
+        try testing.expectEqualSlices(u8, expected, cut[reader.seek..]);
+        try cutTestEngram(dir, rank);
+        try testing.expectEqualSlices(u8, cut, try dir.readFileAlloc(io, file, mem, .limited(4096)));
+        try testing.expectEqualSlices(u8, before, try dir.readFileAlloc(io, "main.safetensors", mem, .limited(4096)));
+        try testing.expectEqualSlices(u8, ix, try dir.readFileAlloc(io, index_name, mem, .limited(4096)));
+        const restored = try writeTestPack(dir, "main.safetensors", null, 4);
+        try testing.expectError(error.DistTensorPartMismatch, cutTestEngram(dir, 1 - rank));
+        try testing.expectEqual(restored, (try dir.statFile(io, "main.safetensors", .{})).size);
+    }
+}
+
+test "dist-cut --engram refuses a repacked manifest before rewriting any shard" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const before = try writeTestPack(tmp.dir, "main.safetensors", null, 4);
+    try tmp.dir.createDir(testing.io, "engram", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "engram/engram-manifest.json", .data = "{}" });
+    try testing.expectError(error.DistEngramManifestUnsupported, cutTestEngram(tmp.dir, 0));
+    try testing.expectEqual(before, (try tmp.dir.statFile(testing.io, "main.safetensors", .{})).size);
 }
