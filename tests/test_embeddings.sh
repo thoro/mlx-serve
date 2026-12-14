@@ -363,6 +363,14 @@ worst = min((cos(a, b) for a, b in zip(batch, singles)), default=float("nan")) i
 good = code == 200 and all(finite(v) for v in batch) and worst >= 0.999 and len(ntok["tokens"]) > 600
 print(f"batch {1 if good else 0} worst-cosine={worst:.5f} long-tokens={len(ntok['tokens'])}")
 
+# Encoder matmuls can round differently if two 64-text forwards become one.
+texts = [f"record {i}" + " system network storage latency" * 56 for i in range(128)]
+c, whole = embed(texts)
+a, left = embed(texts[:64])
+b, right = embed(texts[64:])
+same = a == b == c == 200 and len(whole) == 128 and whole == left + right
+print(f"split64 {int(same)}")
+
 # Matryoshka: the first N components, renormalized. The reference is the same input sent
 # alone: a batch-of-3 row differs from its single by ~1e-3 in bf16, which is not truncation.
 code, d256 = embed(short[:1], dimensions=256)
@@ -444,6 +452,8 @@ EOF
         "$(awk '/^ranking/{print $2}' /tmp/test_embeddings_eg2.out)" "$(grep '^ranking' /tmp/test_embeddings_eg2.out)"
     check "a batch with a row past the sliding band: finite, and every row matches its single (cosine >= 0.999)" \
         "$(awk '/^batch/{print $2}' /tmp/test_embeddings_eg2.out)" "$(grep '^batch' /tmp/test_embeddings_eg2.out)"
+    check "EmbeddingGemma 2 returns the same vectors for 128 texts and two batches of 64" \
+        "$(awk '/^split64/{print $2}' /tmp/test_embeddings_eg2.out)" "$(grep '^split64' /tmp/test_embeddings_eg2.out)"
     check "dimensions=256 keeps the first 256 components, renormalized" \
         "$(awk '/^dims256/{print $2}' /tmp/test_embeddings_eg2.out)" "$(grep '^dims256' /tmp/test_embeddings_eg2.out)"
     check "an input past the 8192 window earns a 400 naming its index" \

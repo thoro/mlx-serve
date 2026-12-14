@@ -1468,6 +1468,13 @@ the out-of-table `<|audio|>` id for a stand-in in `f.tokens`, but the engine sen
 Fix: the swap covers both forms. Rule: a plugin that reads or rewrites ids handles `f.ids` as well as `f.tokens`.
 Guard: the splice proof runs the same prefill through host tokens and through a device array and demands equal logits.
 
+### Encoder batches and BF16 rounding
+
+EmbeddingGemma 2 changed vectors when the GB10 decoder embedding scheduler combined requests and sorted
+them into larger forwards. Changing the matmul height changes the reduction order. Keep the encoder's
+64-text cap, request boundaries and input order in both queue admission and execution.
+`tests/test_embeddings.sh` [4d] compares a 128-text request with two separate halves, component for component.
+
 ### An embeddings request killed a DeepSeek-V4.1 server
 Defect: `POST /v1/embeddings` against a loaded DeepSeek-V4.1 logged `[mlx] expected a non-empty mlx_array` twice, then
 segfaulted the server. Cause: the embedding forward asks the plugin for hidden rows only (`want_hidden`, no logits);
