@@ -57,7 +57,7 @@ __device__ __forceinline__ void msv_expert_range(const uint32_t* inds, int R, ui
 // FMT 4 is an affine bank of AB bits in groups of AG (a multiple of 32): `srow(r)` is then the row's scales and
 // biases (`msv_affine_row`), and a thread takes 32 values at a time, AB whole words of the row's bit stream, so no
 // width splits a value across two loads. Each weight is its code times the scale plus the bias, rounded to T once.
-template <int FMT, int K, int BD, int ST, typename T, int AB = 4, int AG = 32, typename ARow, typename WRow, typename SRow>
+template <int FMT, int K, int BD, int ST, typename T, int AB = 4, int AG = 32, bool VEC = false, typename ARow, typename WRow, typename SRow>
 __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* lut, int mv, ARow arow, WRow wrow, SRow srow, float (&acc)[2][4][4]) {
   constexpr int BM = 64, BN = 128, KS = 128;
   constexpr int BITS = FMT == 4 ? AB : (FMT == 1 ? 8 : 4);
@@ -107,8 +107,14 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
       for (int i = 0; i < 2; ++i) {
         const int id = i * 256 + tid, r = id >> 2, u = id & 3;
         const uint32_t* wp = reinterpret_cast<const uint32_t*>(wrow(r)) + (long)t * (4 * BITS) + u * BITS;
-        #pragma unroll
-        for (int j = 0; j < WPU; ++j) dst[i][j] = __ldcg(wp + j);
+        // A sliced bank may start at a word offset even with a 16-byte row stride.
+        if (VEC && WPU == 4 && (reinterpret_cast<uintptr_t>(wp) & 15) == 0) {
+          const uint4 v = __ldcg(reinterpret_cast<const uint4*>(wp));
+          dst[i][0] = v.x; dst[i][1] = v.y; dst[i][2] = v.z; dst[i][3] = v.w;
+        } else {
+          #pragma unroll
+          for (int j = 0; j < WPU; ++j) dst[i][j] = __ldcg(wp + j);
+        }
         const auto sz_row = srow(r);
         const int g = (t * KS + u * 32) / GROUP;
         const __nv_bfloat162 p = __floats2bfloat162_rn(static_cast<float>(sz_row.s[g]), static_cast<float>(sz_row.z[g]));
