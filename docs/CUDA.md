@@ -250,7 +250,7 @@ Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads t
 | `mlx-cuda-row-dot-matvec.patch` | 16-byte mat-vecs for bf16/fp8/fp4 rows and few-row fp gathers; `device_info` reports `integrated` | Partly: a `cuda_kernel` could take the expert gather, but gemv and `quantized_matmul` dispatch inside MLX |
 | `mlx-cuda-sorted-gather-experts.patch` | the sorted fp expert gather's grid: CTAs per (N tile, expert), heavy experts split | No: it reuses `qmm_sm80`'s mainloop |
 | `mlx-cuda-graphs-switch.patch` | `mlx_cuda_set_graphs`: CUDA graphs on or off at runtime | No: the encoder's mode |
-| `mlx-cuda-prebuild-qmm.patch` | Linux GB10 builds precompile common bf16 group-64 affine matmuls to shorten cold starts. Compare against a JIT build with `tests/test_cuda_qmm_aot.sh` | No. Uses MLX's own CUDA templates |
+| `mlx-cuda-prebuild-qmm.patch` | Linux GB10 builds precompile common bf16 group-64 affine matmuls and the 32-row 8-bit group-32 tile used by Qwen MTP. Compare against a JIT build with `tests/test_cuda_qmm_aot.sh` | No. Uses MLX's own CUDA templates |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
 | `mlx-cuda-custom-kernel-disk-cache.patch` | `cuda_kernel` modules go to the disk kernel cache like MLX's own | No: MLX's JIT cache |
 | `mlx-cuda-windows-toolkit-dirs.patch` | DLL search folders on Windows | No: not a kernel |

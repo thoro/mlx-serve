@@ -1,4 +1,5 @@
-On GB10 ship the common bf16 group-64 affine QMM tiles with libmlx.
+On GB10 ship the common bf16 group-64 affine QMM tiles and the 32-row
+8-bit group-32 tile for Qwen MTP with libmlx.
 Use the same MLX templates, launch geometry and arguments as the JIT.
 Other builds and layouts keep the JIT.
 
@@ -67,7 +68,6 @@ index c7c5c60..12ee882 100644
        block_dims,
        {},
 diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
-index 1d81420..6d624f2 100644
 --- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 @@ -82,14 +82,6 @@ void qmm_sm80(
@@ -85,7 +85,7 @@ index 1d81420..6d624f2 100644
    encoder.set_input_array(x);
    encoder.set_input_array(w);
    encoder.set_input_array(scales);
-@@ -116,15 +108,47 @@ void qmm_sm80(
+@@ -116,15 +108,55 @@ void qmm_sm80(
            cute::cosize(sB_layout) * bits / 8,
        cute::cosize(sC_layout) * x.itemsize());
 
@@ -99,6 +99,14 @@ index 1d81420..6d624f2 100644
 +  };
 +  auto get_kernel = [&]() {
 +#ifdef MLX_PREBUILD_GB10_QMM
++    if (mode == QuantizationMode::Affine && x.dtype() == bfloat16 &&
++        bits == 8 && group_size == 32 && tile_m == 32 &&
++        encoder.device().compute_capability_major() == 12 &&
++        encoder.device().compute_capability_minor() == 1) {
++      using Tile = cute::Shape<cute::_32, cute::_128, cute::_64>;
++      using T = cutlass::bfloat16_t;
++      return qmm_symbol(cu::qmm_sm80_kernel<32, T, uint8_t, T, Tile>);
++    }
 +    if (mode == QuantizationMode::Affine && x.dtype() == bfloat16 &&
 +        group_size == 64 && (bits == 4 || bits == 8) &&
 +        encoder.device().compute_capability_major() == 12 &&

@@ -31,8 +31,18 @@ int main() {
       for (int m : {9, 23, 55, 2048}) {
         auto y = quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, bits);
         y.eval();
-        std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout);
+        if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
       }
+    }
+  }
+  // The Qwen MTP head uses 8-bit group-32 gate, up and down projections.
+  for (int k : {5120, 17408}) {
+    int n = k == 5120 ? 17408 : 5120;
+    auto q = quantize(matrix(n, k), 32, 8);
+    for (int m = 17; m <= 32; ++m) {
+      auto y = quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 32, 8);
+      y.eval();
+      if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
     }
   }
 }
