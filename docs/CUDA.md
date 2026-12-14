@@ -27,6 +27,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **Prefill experts over fp banks run `sdk/blocks/moe/moe_prefill_cuda.zig`**: gate+up+SwiGLU in one launch (x rows read through the routing map), the down GEMM, and the weighted top-k sum. Outputs are bit-identical to the chain: the same `mma.m16n8k16` in `qmm_sm80`'s K order on exact bf16 weights, MLX's functors, MLX's sequential bf16 sum.
 - **Below 4 rows per expert a sorted fp gather runs `row_dot_sorted_kernel`** (`patches/mlx-cuda-sorted-gather-matvec.patch`): a block takes 8 sorted rows and loads a weight row once per run on the same expert, with `row_dot`'s per-row arithmetic at the same threads per row, so the bits are the per-row mat-vec's.
 - **On an integrated GPU prefill runs without CUDA graphs** (`mlx.setCudaGraphs`, `patches/mlx-cuda-graphs-switch.patch`); decode, and the decode ticks interleaved into a prefill, keep them.
+- **GB10 uses graph limits** of 40 ops and 128 for MLX's input-size threshold. `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER` still override them. After rebuilding MLX, run `bash tests/test_cuda_graph_limits.sh` on the device.
 - **The GDN short conv runs `depthwiseConvCuda` at prefill widths**: MLX's grouped conv1d is cuDNN's direct kernel there, ~7 ms per 2048-row chunk. Its own summation order, no further from an f64 truth than cuDNN's.
 - **The GDN recurrence (`gdnRecurCuda`) gives a warp 16 Dv rows of one head at prefill lengths**: the rows share each step's k/q/g/beta loads, issued a step ahead; a row's arithmetic is the one-row kernel's, so the outputs are bit-identical to one row per warp (4.6 to 2.7 ms per 2048-token call on Flash Next). Against the op chain it sums in its own order: over 8 seeds its error to an f64 truth is 0.96x the chain's in `y` and 0.88x in the state.
 - **The qwen4 hyper-connection read runs `sdk/blocks/hc/hc_prefill_cuda.zig` at prefill widths**: the deferred stream write, each stream's RMS norm and weight in one launch, the sigmoid-gated mean in another, in place of the compiled closures, `rms_norm_small` and `col_reduce_small`. Bit-identical to the compiled chain.
@@ -227,7 +228,7 @@ Guard: `weight loads go to the GPU's pool on CUDA where managed memory reads slo
 ### Prefill kernels ran up to 2.3x slower inside CUDA graphs
 
 Defect: on a GB10 Flash Next's prefill GEMMs took 4.2 ms in the server against 1.8 ms alone (same kernel, same shapes, same buffer kinds); with `MLX_USE_CUDA_GRAPHS=0` prefill ran 1.3x faster at 7k tokens and 1.6x at 14k, decode 11% slower.
-Cause: not found. MLX on the GB10 commits a graph per 20 ops or 25 MB of inputs, so prefill launched a small graph per op; clocks, power, carveout, page size, buffer kind and graph shape all checked out, and no isolated graph reproduced it.
+At MLX's stock GB10 limits of 20 ops and 25 MB, prefill launched a small graph per op. Clocks, power, carveout, page size, buffer kind and graph shape all checked out. No isolated graph reproduced it.
 Fix: `mlx_cuda_set_graphs` (`patches/mlx-cuda-graphs-switch.patch`) turns graphs off at runtime, committing pending nodes first; `runPrefill` drops them on an integrated GPU (`mlx.prefillKeepsCudaGraphs`) and `interleaveDecodeTickCb` restores them for its ticks. Outputs are unchanged: the same kernels launch either way.
 Guard: `setCudaGraphs: work evaluated with the graphs off, on and off again is bit-identical`.
 
@@ -248,6 +249,7 @@ Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads t
 | `mlx-cuda-row-dot-matvec.patch` | 16-byte mat-vecs for bf16/fp8/fp4 rows and few-row fp gathers; `device_info` reports `integrated` | Partly: a `cuda_kernel` could take the expert gather, but gemv and `quantized_matmul` dispatch inside MLX |
 | `mlx-cuda-sorted-gather-experts.patch` | the sorted fp expert gather's grid: CTAs per (N tile, expert), heavy experts split | No: it reuses `qmm_sm80`'s mainloop |
 | `mlx-cuda-graphs-switch.patch` | `mlx_cuda_set_graphs`: CUDA graphs on or off at runtime | No: the encoder's mode |
+| `mlx-cuda-graph-limits.patch` | larger decode graphs on sm_121 | No. MLX sets the limits when it creates the command encoder. |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
 | `mlx-cuda-custom-kernel-disk-cache.patch` | `cuda_kernel` modules go to the disk kernel cache like MLX's own | No: MLX's JIT cache |
 | `mlx-cuda-windows-toolkit-dirs.patch` | DLL search folders on Windows | No: not a kernel |

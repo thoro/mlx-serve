@@ -1,0 +1,17 @@
+Amortize graph updates during decode on sm_121 while keeping the single-root workaround
+and MLX's explicit overrides. Retire when MLX's defaults give the same decode throughput.
+
+diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
+--- a/mlx/backend/cuda/device.cpp
++++ b/mlx/backend/cuda/device.cpp
+@@ -203,8 +203,8 @@ std::pair<int, int> get_graph_limits(Device& d) {
+       mb = 1000;
+       break;
+     case 1210: // DGX Spark
+-      ops = 20;
+-      mb = 25;
++      ops = 40;
++      mb = 128;
+       break;
+   }
+   return {env::max_ops_per_buffer(ops), env::max_mb_per_buffer(mb)};

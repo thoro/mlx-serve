@@ -118,6 +118,10 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sorted-gather-experts.patch"
   fi
+  echo "== patch mlx: raise CUDA graph limits on GB10"
+  if ! git -C "$MLX_SOURCE" apply --reverse --check "$ROOT/patches/mlx-cuda-graph-limits.patch" 2>/dev/null; then
+    git -C "$MLX_SOURCE" apply "$ROOT/patches/mlx-cuda-graph-limits.patch"
+  fi
   echo "== patch mlx: CUDA graphs switch at runtime (mlx_cuda_set_graphs)"
   if grep -q 'mlx_cuda_set_graphs' "$MLX_SOURCE/mlx/backend/cuda/device.cpp"; then
     echo "   graphs switch: already applied"
