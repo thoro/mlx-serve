@@ -300,8 +300,7 @@ fn swigluCuda(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array, sigtab:
         const c = mlx.mlx_fast_cuda_kernel_config_new();
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, sh.ptr, sh.len, dt));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "NSZ", ni));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divTrunc(ni + 255, 256) * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, ni, 1, 1));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 256, 1, 1));
         swiglu_cuda_cfg = c;
         swiglu_cuda_key = .{ .shape = ShapeKey.from(sh), .dtype = dt };
@@ -317,7 +316,7 @@ fn swigluCuda(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array, sigtab:
     return y;
 }
 
-/// `swigluJoined` on MLX's CUDA backend. Same table, so the same bits; N and F are template ints.
+/// Only the projection width specializes the index arithmetic. Each verify width shares the same CUDA module.
 fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, out_shape: []const c_int, f: c_int, ni: c_int) !?mlx.mlx_array {
     if (swiglu_joined_cuda_kernel == null) {
         const in_names = [_][*:0]const u8{ "both", "sigtab" };
@@ -337,8 +336,7 @@ fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, o
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, out_shape.ptr, out_shape.len, dt));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "F", f));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "NSZ", ni));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divTrunc(ni + 255, 256) * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, ni, 1, 1));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 256, 1, 1));
         swiglu_joined_cuda_cfg = c;
         swiglu_joined_cuda_key = .{ .shape = ShapeKey.from(out_shape), .dtype = dt };
