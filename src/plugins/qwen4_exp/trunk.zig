@@ -27,6 +27,11 @@ const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 
 pub const Trunk = struct {
+    pub fn gb10() bool {
+        const cc = @import("../../mlx/device.zig").device().cuda_cc;
+        return cc[0] == 12 and cc[1] == 1;
+    }
+
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
     config: model.ModelConfig,
     s: mlx.mlx_stream,
@@ -93,6 +98,7 @@ pub const Trunk = struct {
     gdn_eps: ?mlx.mlx_array = null,
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
+    cuda_verify_pair: bool = false,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).

@@ -77,6 +77,18 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    // cuBLAS rounds the dense router differently at the merged verify width.
+    if (self.cuda_verify_pair and mw.router_s.ctx == null) {
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const a = try g.adopt(try projectRouter(self, try g.sliceAxis(router_x, 0, 0, 1), mw));
+        const b = try g.adopt(try projectRouter(self, try g.sliceAxis(router_x, 0, 1, 2), mw));
+        return g.escape(try g.concat(&.{ a, b }, 0));
+    }
+    return projectRouter(self, router_x, mw);
+}
+
+fn projectRouter(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
