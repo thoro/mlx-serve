@@ -8,6 +8,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
+const verify_dense = @import("verify_dense.zig");
 const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
@@ -77,6 +78,8 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    if (mw.router_s.ctx == null and verify_dense.enabled(self))
+        return self.qmatmul(router_x, mw.router_w, mw.router_s, mw.router_b);
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
@@ -363,7 +366,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer _ = mlx.mlx_array_free(router_logits);
 
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
-    // At decode and verify widths (1..8 rows) the shared-expert gate's logit rides the softmax
+    // At decode and verify widths the shared-expert gate's logit rides the softmax
     // router kernel's idle simdgroups (`RouterMode.softmax_gate`), eliminating 1 matmul/layer.
     const gate_fold: ?RouterGate = blk: {
         if (router_override != null or skip_shared or mw.shared_gate_vec.ctx == null) break :blk null;
@@ -371,7 +374,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
         for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        if (rows == 0 or rows > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        const max_rows: usize = if (verify_dense.enabled(self)) 16 else 8;
+        if (rows == 0 or rows > max_rows or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed = try self.computeMoeRouting(router_logits, gate_fold);

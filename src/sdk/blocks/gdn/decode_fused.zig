@@ -57,7 +57,6 @@ pub var gdn_verify_tree_engaged: bool = false;
 pub var attn_qkv_joined_engaged: bool = false;
 pub var gdn_verify_fold_engaged: bool = false;
 
-
 /// Chain verify rows: gdn_decode.recurSeqFold (recurrence + norm-gate + conv input in one dispatch); the test seam
 /// false keeps recurSeq -> norm-gate -> concat, the arm a declined fold falls back to.
 pub var gdn_verify_fold_override: ?bool = null;
@@ -161,13 +160,14 @@ fn sigTable(seq: c_int, table: bool) bool {
     return table or seq >= 17;
 }
 
-/// One fused dispatch for the GDN prework at S 1..9 x B batched slots
+/// One fused dispatch for the GDN prework at S 1..9 (1..16 for CUDA exact verification) x B batched slots
 /// (batch*seq <= GDN_FUSED_MAX_ROWS; per-head gate archs only). Null →
 /// caller keeps the composed chain. The caller owns all six outputs (and
 /// installs `conv_state` into the SSM cache entry).
 pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     if (!gdnPreworkEnabled() or !mlx.streamOnGpuDevice(s)) return null;
-    if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > 9 or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
+    const max_seq: c_int = if (in.table and mlx.cudaAvailable()) GDN_FUSED_MAX_ROWS else 9;
+    if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > max_seq or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
     if (in.seq < 3 and !gdnDecodeFusedEnabled()) return null;
     if (in.dk != 128 or in.dv != 128) return null;
     const dt = mlx.mlx_array_dtype(in.qkv);
@@ -253,7 +253,6 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     }
     return out;
 }
-
 
 const GDN_CUDA_HEADER = kernelSource("kernels/gdn/gdn_cuda_header.cu");
 const GDN_PREWORK_CUDA_SOURCE = kernelSource("kernels/gdn/gdn_prework.cu");
@@ -444,7 +443,6 @@ fn normGate(
     }
     return out;
 }
-
 
 const GDN_NORMGATE_CUDA_SOURCE = kernelSource("kernels/gdn/gdn_normgate.cu");
 var gdn_normgate_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;

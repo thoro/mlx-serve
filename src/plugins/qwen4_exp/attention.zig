@@ -16,6 +16,32 @@ const qsaMaskFromBlocks = @import("../../sdk/blocks/attention/sparse_block/mask.
 /// Full-attention layer with the QSA mask threaded through
 /// `gatedFullAttnWith` (q-gate, QK norm, partial RoPE, KV cache all shared).
 pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) !mlx.mlx_array {
+    // Keep decode's per-position QSA, RoPE and visible KV prefix. Only the dense matrix
+    // projections can share weight reads across rows without switching arithmetic.
+    if (batch == 1 and seq_len > 1 and seq_len <= 16 and @import("trunk/verify_dense.zig").enabled(self)) {
+        var g = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const dense = !@import("../../sdk/blocks/attention/decode_attn_quant.zig").decodeAttnQuantEnabled();
+        var proj: AttnVerifyInputs = .{};
+        defer proj.deinit();
+        if (dense) {
+            proj.q = try self.qmatmul(x, fa.q_w, fa.q_s, fa.q_b);
+            proj.k = try self.qmatmul(x, fa.k_w, fa.k_s, fa.k_b);
+            proj.v = try self.qmatmul(x, fa.v_w, fa.v_s, fa.v_b);
+            if (fa.idx_qk_w.ctx != null) proj.idx_qk = try self.qmatmul(x, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
+        }
+        var parts: [16]mlx.mlx_array = undefined;
+        const rows = parts[0..@intCast(seq_len)];
+        for (rows, 0..) |*row, i| {
+            const r: c_int = @intCast(i);
+            const xi = try g.sliceAxis(x, 1, r, r + 1);
+            var p = try proj.slice(self.s, r, 1);
+            defer p.deinit();
+            row.* = try g.adopt(try self.qwen4AttnProjected(ctx, xi, fa, entry, layer, cache_len + r, pos_base, 1, 1, false, if (dense) &p else null, dense));
+        }
+        const out = try g.concat(rows, 1);
+        return if (dense) self.qmatmul(out, fa.o_w, fa.o_s, fa.o_b) else g.escape(out);
+    }
     return self.qwen4AttnProjected(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null, false);
 }
 
