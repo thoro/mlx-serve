@@ -769,3 +769,35 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
 }
+
+test "qwen4_exp CUDA: short affine rows skip sorting with the sorted path's bits" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const stats = @import("../../sdk/blocks/moe/gather_qmv_rows.zig").moeStats();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 63, .q4));
+    defer t.close();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(35);
+    const mw = &t.xfm.moe_layers[0].mlp.moe;
+    // A unit gate scale forces the sorted arm without changing its products.
+    var sorted = mw.*;
+    sorted.gate_expert_scale = try g.ones(&.{@intCast(t.cfg.num_experts)}, .bfloat16);
+    for ([_][2]c_int{ .{ 1, 2 }, .{ 1, 3 }, .{ 2, 2 }, .{ 4, 1 }, .{ 1, 5 }, .{ 2, 3 }, .{ 1, 7 }, .{ 2, 4 }, .{ 1, 9 } }) |shape| {
+        const rows = shape[0] * shape[1];
+        const x = try g.adopt(try randRows(prng.random(), rows));
+        const input = try g.reshape(x, &.{ shape[0], shape[1], 64 });
+        const before = stats.moe_sorted_layers;
+        const want = try g.adopt(try t.xfm.moeMLP(input, &sorted));
+        try testing.expectEqual(before + 1, stats.moe_sorted_layers);
+        const got = try g.adopt(try t.xfm.moeMLP(input, mw));
+        try ops.expectBitEqual(got, want);
+        // Four experts and top two reach the sorted GEMM crossover at eight rows.
+        try testing.expectEqual(before + 1 + @as(u32, @intFromBool(rows >= 8)), stats.moe_sorted_layers);
+    }
+    const x = try g.adopt(try randRows(prng.random(), 4));
+    const prompt = try g.reshape(try g.broadcast(x, &.{ 32, 4, 64 }), &.{ 1, 128, 64 });
+    const want = try g.adopt(try t.xfm.moeMLP(prompt, &sorted));
+    try ops.expectBitEqual(try g.adopt(try t.xfm.moeMLP(prompt, mw)), want);
+}
