@@ -130,6 +130,12 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sorted-gather-matvec.patch"
   fi
+  echo "== patch mlx: prebuild common GB10 affine matmuls"
+  if grep -q MLX_PREBUILD_GB10_QMM "$MLX_SOURCE/mlx/backend/cuda/CMakeLists.txt"; then
+    echo "   prebuilt matmuls: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-prebuild-qmm.patch"
+  fi
   echo "== patch mlx: CUDA custom kernels go to the disk kernel cache too"
   if grep -q 'hashes the generated source' "$MLX_SOURCE/mlx/backend/cuda/custom_kernel.cpp"; then
     echo "   custom-kernel disk cache: already applied"
