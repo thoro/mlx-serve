@@ -110,12 +110,12 @@ print(f"parity {1 if worst >= 0.999 else 0} worst-cosine={worst:.6f}")
 distinct = cos(batch[0], batch[1])
 print(f"distinct {1 if distinct < 0.99 else 0} cross-cosine={distinct:.4f}")
 
-# 80 inputs > EMBED_MAX_BATCH (64): all rows return, in order, matching singles.
-big = [f"document number {i} about topic {i % 7}" for i in range(80)]
+# 600 inputs > EMBED_MAX_BATCH (512): all rows return, in order, matching singles.
+big = [f"document number {i} about topic {i % 7}" for i in range(600)]
 big_rows = post(big)
-spot = [0, 63, 64, 79]  # both sides of the chunk boundary
+spot = [0, 511, 512, 599]  # first, last and both ends of the input list's split
 spot_ok = all(cos(post([big[i]])[0], big_rows[i]) >= 0.999 for i in spot)
-print(f"bigbatch {1 if len(big_rows) == 80 and spot_ok else 0} rows={len(big_rows)}")
+print(f"bigbatch {1 if len(big_rows) == 600 and spot_ok else 0} rows={len(big_rows)}")
 EOF
 check "mixed-length batch matches single-input results (cosine >= 0.999)" \
     "$(awk '/^parity/{print $2}' /tmp/test_embeddings_batch.out)" \
@@ -123,7 +123,7 @@ check "mixed-length batch matches single-input results (cosine >= 0.999)" \
 check "distinct texts stay distinct under batching" \
     "$(awk '/^distinct/{print $2}' /tmp/test_embeddings_batch.out)" \
     "$(grep '^distinct' /tmp/test_embeddings_batch.out)"
-check "80-input batch (> EMBED_MAX_BATCH) returns all rows in order" \
+check "600-input batch (> EMBED_MAX_BATCH) returns all rows in order" \
     "$(awk '/^bigbatch/{print $2}' /tmp/test_embeddings_batch.out)" \
     "$(grep '^bigbatch' /tmp/test_embeddings_batch.out)"
 

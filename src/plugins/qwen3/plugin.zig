@@ -16,6 +16,8 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const ld = @import("load.zig");
+const padded = @import("padded.zig");
+const log = @import("../../sdk/util/log.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 pub const config = @import("config.zig");
@@ -57,6 +59,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{},
     .spec = &.{ .trunk_weight = &trunkWeight },
+    .embed = &.{ .forward_pooled = &forwardPooled, .padded_bytes = &paddedBytes },
     .weights = &.{},
 };
 
@@ -91,6 +94,8 @@ pub const Loaded = struct {
         moe: struct { base: bases.Model(Moe), layers: []Moe.Layer, routes: []compiled.Closure, angles: b.qk_rope.AngleCache = .{} },
     },
     owned: ld.Owned = .{},
+    /// The bytes the embedding joins added as row padding (`EmbedHooks.padded_bytes`).
+    pad_bytes: u64 = 0,
     /// The routed experts streamed from the pack (the `stream_experts` setting).
     experts: ?streamed.Streamed = null,
 
@@ -152,6 +157,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         errdefer m.release();
         try loadDense(m, &r, c);
     }
+    if (m.headless) ctx.reportHeadless();
     return m;
 }
 
@@ -162,23 +168,107 @@ fn norm(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize) !Array {
     return a;
 }
 
+/// `norm`, as a fresh evaluated buffer (offset 0, aligned) where the q|k|v GEMM's epilogue reads it 16 bytes at a time.
+fn normFor(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize, fresh: bool) !Array {
+    if (!fresh) return norm(m, r, leaf, i);
+    var nb: [256]u8 = undefined;
+    const a = try r.need(try r.name(&nb, "layers.{d}." ++ leaf, .{i}));
+    defer _ = mlx.mlx_array_free(a);
+    const one = try padded.bf16One(r.s);
+    defer _ = mlx.mlx_array_free(one);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_multiply(&y, a, one, r.s));
+    try mlx.check(mlx.mlx_array_eval(y));
+    try m.owned.own(y);
+    return y;
+}
+
+/// The resident weights still hold what the parse admitted: no chat head, every projection the billed bf16 shape.
+fn residentMatches(r: *ld.Reader, c: *const config.Config) bool {
+    const Src = struct {
+        fn has(src: *const quant_abi.Source, name: []const u8) bool {
+            return src.tensor(name).ctx != null;
+        }
+        fn shapeOf(src: *const quant_abi.Source, name: []const u8) ?[2]u64 {
+            const a: Array = .{ .ctx = src.tensor(name).ctx };
+            if (a.ctx == null or mlx.mlx_array_dtype(a) != .bfloat16) return null;
+            const sh = mlx.getShape(a);
+            if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return null;
+            return .{ @intCast(sh[0]), @intCast(sh[1]) };
+        }
+    };
+    if (!r.hasHead() and config.projectionsMatch(c, r.prefix, r.src, Src.shapeOf, Src.has)) return true;
+    log.warn("[qwen3] embedding pack: its loaded weights differ from what admission read; no join or padding\n", .{});
+    return false;
+}
+
 fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
     const d = &m.body.dense;
     d.layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers);
     const freqs = try ropeFreqs(m, c);
     const hidden = c.hidden_size;
     const q_rows = c.num_attention_heads * c.head_dim;
+    // The parse's decision from the weight headers (`Caps.embed_pads`, what admission bills): a pack that keeps a chat
+    // head, ties its embeddings or has a projection other than bf16 keeps main's projections. The resident tensors are
+    // checked against that geometry before any padded allocation, so the join never pads past the bill.
+    const join_dense = c.joins and padded.joinEnabled(r.s) and residentMatches(r, c);
+    var pad_probed: ?c_int = if (m.caps.embed_pads) null else 0;
     var nb: [256]u8 = undefined;
+    var nb2: [256]u8 = undefined;
+    var nb3: [256]u8 = undefined;
     for (d.layers, 0..) |*L, i| {
         var q = try r.proj(try r.name(&nb, "layers.{d}.self_attn.q_proj", .{i}), hidden);
         var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
         var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
-        const o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
+        var o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
         var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
-        const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        var down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
+        var qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
+        var gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        const joined = join_dense and padded.eligible(&.{ &q, &k, &v, &o, &gate, &up, &down });
+        if (joined) {
+            // Dense joins (row-padded when asked), which serve prompt-width rows: an embedding forward.
+            const pad = pad_probed orelse padded.rowPad(r.s);
+            pad_probed = pad;
+            if (i == 0) log.info("[qwen3] embedding pack: dense q|k|v and gate|up joined (row pad {d})\n", .{pad});
+            // Until the seven are owned, a failed reservation or join frees them here; the room reserved owns them.
+            errdefer for ([_]*Linear{ &q, &k, &v, &o, &gate, &up, &down }) |l| if (l.w.ctx != null) {
+                _ = mlx.mlx_array_free(l.w);
+                l.w = .{};
+            };
+            try m.owned.list.ensureUnusedCapacity(gpa, 2 + 4 + 7 * 4);
+            d.base.shared.embed_fused = true;
+            d.base.shared.row_pad = pad;
+            var held: [3]Array = undefined;
+            var qkv_w: [4]c_int = @splat(0);
+            padded.sourceOf(r.src, &.{ try r.name(&nb, "layers.{d}.self_attn.q_proj", .{i}), try r.name(&nb2, "layers.{d}.self_attn.k_proj", .{i}), try r.name(&nb3, "layers.{d}.self_attn.v_proj", .{i}) }, &held);
+            const qkv_lin = try padded.join(&.{ &q, &k, &v }, pad, &qkv_w, false, r.src, &held, r.s);
+            qkv = .{ .lin = qkv_lin, .widths = qkv_w };
+            try m.owned.own(qkv.lin.w);
+            try m.owned.own(qkv.lin.cuda_rows);
+            m.pad_bytes += padded.padBytes(&qkv_w, pad);
+            const il = @rem(c.intermediate_size, 128) == 0;
+            var gu_w: [4]c_int = @splat(0);
+            padded.sourceOf(r.src, &.{ try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), try r.name(&nb2, "layers.{d}.mlp.up_proj", .{i}) }, held[0..2]);
+            const gu_lin = try padded.join(&.{ &gate, &up }, pad, &gu_w, il, r.src, held[0..2], r.s);
+            gu = .{ .lin = gu_lin, .widths = gu_w, .interleave8 = il };
+            try m.owned.own(gu.lin.w);
+            try m.owned.own(gu.lin.cuda_rows);
+            m.pad_bytes += padded.padBytes(&gu_w, pad);
+            var ow: [4]c_int = undefined;
+            if (pad > 0) for ([_]*Linear{ &o, &down }, [_][]const u8{ "self_attn.o_proj", "mlp.down_proj" }) |l, n| {
+                padded.sourceOf(r.src, &.{try r.name(&nb, "layers.{d}.{s}", .{ i, n })}, held[0..1]);
+                const whole = try padded.join(&.{l}, pad, &ow, false, r.src, held[0..1], r.s);
+                _ = mlx.mlx_array_free(whole.w);
+                l.cuda_rows = whole.cuda_rows;
+                try m.owned.own(l.cuda_rows);
+                m.pad_bytes += padded.padBytes(ow[0..1], pad);
+            };
+            // The CUDA GEMM (`gemm_bf16_cuda`) serves these projections at prompt width.
+            for ([_]*Linear{ &q, &k, &v, &o, &gate, &up, &down, &qkv.lin, &gu.lin }) |l| l.cuda_gemm = true;
+        }
         for ([_]Linear{ q, k, v, o, gate, up, down }) |l| try m.owned.linear(l);
         L.* = .{
             .input_norm = try norm(m, r, "input_layernorm.weight", i),
@@ -188,8 +278,8 @@ fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
                 .k = k,
                 .v = v,
                 .o = o,
-                .q_norm = try norm(m, r, "self_attn.q_norm.weight", i),
-                .k_norm = try norm(m, r, "self_attn.k_norm.weight", i),
+                .q_norm = try normFor(m, r, "self_attn.q_norm.weight", i, joined),
+                .k_norm = try normFor(m, r, "self_attn.k_norm.weight", i, joined),
                 .qkv = qkv,
                 .geo = .{
                     .heads = @intCast(c.num_attention_heads),
@@ -340,6 +430,22 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     };
 }
 
+fn paddedBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *const Loaded = @ptrCast(@alignCast(mp));
+    return m.pad_bytes;
+}
+
+/// `forward` for a last-token-pooled encoder batch (`EmbedHooks.forward_pooled`).
+fn forwardPooled(mp: *anyopaque, f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.logits != .none) return Verdict.refuse(.unsupported, "a pooled forward returns hidden rows only");
+    if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
+    return switch (m.body) {
+        .dense => |*d| run_mod.tableForwardPooled(Dense, &d.base, f, pool_rows, out),
+        .moe => |*e| run_mod.tableForwardPooled(Moe, &e.base, f, pool_rows, out),
+    };
+}
+
 /// The tiny pack the conformance suite runs: two layers, width 64, seeded random f32 weights.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return fixtureOf(a, 0);
@@ -420,4 +526,57 @@ test "qwen3 plugin: a qwen3_moe pack streams its experts with the logits of the 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4), null);
+}
+
+test "qwen3 plugin: an embedding batch's forward_pooled returns the full encoder forward's hidden at the pooled rows" {
+    // On the GPU stream: there an encoder batch's rows repeat run to run (on the CPU stream the full forward's own
+    // rows do not, so nothing could be compared).
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const conf = @import("../../sdk/testing/conformance.zig");
+    var l = try conf.Loaded.openWith(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 0), .{ .gpu = true });
+    defer l.close();
+    // An encoder batch of two texts, 5 and 3 tokens, right-padded: their last tokens are flat rows 4 and 7. Every id
+    // lies inside the fixture's 64-row vocabulary.
+    const tokens = [_]u32{ 5, 9, 33, 40, 2, 8, 2, 7, 0, 0 };
+    const zeros = [_]u32{ 0, 0 };
+    const f: abi.Forward = .{ .mode = .prefill, .logits = .none, .want_hidden = true, .rows = 5, .tokens = .of(&tokens), .positions = .of(&zeros) };
+    var full: abi.ForwardOut = .{};
+    try std.testing.expect(table.forward(l.model, &f, &full).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = full.hidden.ctx });
+    const idx_host = [_]i32{ 4, 7 };
+    const idx = mlx.mlx_array_new_data(&idx_host, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    const fwd = table.embed.?.forwardPooledOf() orelse return error.NoPooledForward;
+    var pooled: abi.ForwardOut = .{};
+    try std.testing.expect(fwd(l.model, &f, .{ .ctx = idx.ctx }, &pooled).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = pooled.hidden.ctx });
+    const p: Array = .{ .ctx = pooled.hidden.ctx };
+    const h: Array = .{ .ctx = full.hidden.ctx };
+    const hid = mlx.getShape(h)[2];
+    try std.testing.expectEqualSlices(c_int, &.{ 2, 1, hid }, mlx.getShape(p));
+    for ([_]Array{ h, p }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    var hf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hf);
+    try mlx.check(mlx.mlx_astype(&hf, h, .float32, l.stream));
+    var pf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pf);
+    try mlx.check(mlx.mlx_astype(&pf, p, .float32, l.stream));
+    try mlx.check(mlx.mlx_array_eval(hf));
+    try mlx.check(mlx.mlx_array_eval(pf));
+    const hd = mlx.mlx_array_data_float32(hf) orelse return error.TestUnexpectedNullData;
+    const pd = mlx.mlx_array_data_float32(pf) orelse return error.TestUnexpectedNullData;
+    const n: usize = @intCast(hid);
+    for (idx_host, 0..) |row, slot| {
+        const want = hd[@as(usize, @intCast(row)) * n ..][0..n];
+        const got = pd[slot * n ..][0..n];
+        for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-3 * @max(1, @abs(w)));
+    }
+    // The SDK's pooled forward refuses a logits request by name: its trimmed rows are hidden rows only.
+    const m: *Loaded = @ptrCast(@alignCast(l.model));
+    var with_logits = f;
+    with_logits.logits = .all_rows;
+    var refused: abi.ForwardOut = .{};
+    try std.testing.expect(!run_mod.tableForwardPooled(Dense, &m.body.dense.base, &with_logits, .{ .ctx = idx.ctx }, &refused).isOk());
 }
