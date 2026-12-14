@@ -2171,7 +2171,7 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
 }
 
 test "tensor load plan: rank 0's sum mode, index split and run width reach the worker beside the copy's identity; a setting it does not know refuses the plan" {
-    const sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 43, .total = 43 }, .hidden = 4096, .experts = 256, .tensor = .{ .sum = .f32, .idx_split = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true }, .head8 = true, .stages = true };
+    const sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 43, .total = 43 }, .hidden = 4096, .experts = 256, .tensor = .{ .sum = .f32, .engram_split = true, .idx_split = true, .seq_split = true, .seq_pack = true, .seq_sum_run = 2, .seq_halves = true }, .head8 = true, .stages = true };
     const id: u64 = (0xfedc_ba98 << 32) | 0x7654_3210;
     // The worker's plan starts from the first message, which carries none of the settings.
     var got = try Plan.parse(sent.msg(5));

@@ -1020,6 +1020,10 @@ pub const Dsv41Model = struct {
         if (tryFirstGrid(m, a, first)) a.first_outer = width;
     }
 
+    fn splitEngram(m: *const Dsv41Model) bool {
+        return m.engrams.len != 0 and m.engrams[0].table.split != null;
+    }
+
     /// The state `gen` is gone or armed afresh: its prompt and read-ahead go.
     fn dropArmed(self: *Dsv41Model, gen: u64) void {
         if (self.armed.fetchRemove(gen)) |kv| {
@@ -3283,7 +3287,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         }
         if (!worker and env.on(.DSV41_GROUP_COSTS)) log.info("deepseek_v41: dsv41-group-costs: group DSpark rounds price their rows on the round costs this process measures (seeded from the pair's 16-user rounds) at the group's rate, unless a forced depth or MLX_SERVE_DSV41_GROUP_BUCKETS decides; a [dspark-group] measured costs line every 64 rounds\n", .{});
     }
-    if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
+    if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir, if (opts.tensor.engram_split) opts.tp else null);
     {
         const k: usize = cfg.num_experts_per_tok;
         var ks: [64]u32 = undefined;
@@ -3643,7 +3647,9 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     }
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
-    if (useEngramScales(cfg, scales, pair)) total +|= scales;
+    // Check room for the local copy. The bill is for the whole group before tensorShare.
+    const local = if (pair and env.on(.MLX_SERVE_DSV41_ENGRAM_SPLIT)) (scales + 1) / 2 else scales;
+    if (useEngramScales(cfg, local, pair)) total +|= scales;
     // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
     if (pair) total +|= denseKeepBytes(cfg);
     return total;
@@ -3717,7 +3723,7 @@ fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, visi
 
 /// Engram for the pack in `dir`: the token map, the hash, and each layer's
 /// table and projections. Without Engram layers in the config this is a no-op.
-fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
+fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8, split: ?Shard) !void {
     const c = &m.cfg;
     if (c.dsv41_n_engram_layers == 0) return;
     m.token_map = try engram.loadTokenMap(m.gpa, dir, c.vocab_size, c.dsv41_engram_compressed_vocab);
@@ -3755,9 +3761,19 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
             .qk = prod,
             .table = try engram.Table.open(m.gpa, dir, k, l, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim),
         };
+        m.engrams[k].table.split = split;
         if (c.dsv41_streamed) m.engrams[k].table.readDirect() else m.engrams[k].table.openCodes();
         if (k == 0 and m.pair == null and engram.ReadOrder.configured() == .@"half-map") m.engrams[k].table.mapFirstCodes();
         opened += 1;
+    }
+    if (split) |tp| {
+        var buf: [256]u8 = undefined;
+        var line: std.Io.Writer = .fixed(&buf);
+        for (m.engrams) |*e| {
+            const lo, const hi = e.table.range();
+            line.print(" layer{d}=[{d},{d})", .{ e.layer, lo, hi }) catch unreachable;
+        }
+        log.info("[dsv41-engram] split=on rank={d}/{d}{s}\n", .{ tp.rank, tp.size, line.buffered() });
     }
 }
 
@@ -7657,6 +7673,7 @@ fn promptSumRun(planned: usize, rows: usize, span: usize, halves: bool) usize {
 /// What rank 0 decides for every rank of a tensor group, read from its own environment (`forLeader`) and carried to
 /// the workers as one word: each choice sets which collectives a rank issues or their shapes, or the words it computes.
 pub const TpPlan = struct {
+    engram_split: bool = false,
     sum: TpSumMode = .auto,
     /// `Dsv41Model.idx_split`.
     idx_split: bool = false,
@@ -7691,13 +7708,14 @@ pub const TpPlan = struct {
     pub const max_seq_sum_run: usize = std.math.maxInt(u5);
 
     /// The word's bits; the unnamed ones are 0.
-    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, idx_group_real: bool = false, _unused: u2 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
+    const Word = packed struct(u32) { sum: u2 = 0, idx_split: bool = false, seq_split: bool = false, seq_pack: bool = false, seq_halves: bool = false, plan: bool = false, seq_hide: bool = false, group_block: u3 = 0, idx_group_real: bool = false, engram_split: bool = false, _unused: u1 = 0, seq_sum_run: u5 = 0, seq_ced: bool = false, tail_hide: bool = false, half_wide: bool = false, picks_hide: bool = false, _reserved: u2 = 0, head_argmax: bool = false, tail_ride: bool = false, dec_sum_split: bool = false, _high: u4 = 0 };
 
     /// Only the leader resolves these settings, the sum mode from its environment. `pair`: the group is a tensor pair,
     /// which runs the sequence split and its prompt paths.
     pub fn forLeader(pair: bool) !TpPlan {
         return .{
             .sum = try tpSumWanted(),
+            .engram_split = env.on(.MLX_SERVE_DSV41_ENGRAM_SPLIT),
             .dec_sum_split = pair and env.on(.DSV41_DEC_SUM_SPLIT),
             .idx_group_real = pair and env.on(.DSV41_IDX_GROUP_REAL),
             .head_argmax = pair and env.on(.DSV41_HEAD_ARGMAX_GATHER),
@@ -7722,6 +7740,7 @@ pub const TpPlan = struct {
             .sum = @intCast(@intFromEnum(p.sum)),
             .head_argmax = p.head_argmax,
             .dec_sum_split = p.dec_sum_split,
+            .engram_split = p.engram_split,
             .idx_split = p.idx_split,
             .idx_group_real = p.idx_group_real,
             .seq_split = p.seq_split,
@@ -7743,7 +7762,7 @@ pub const TpPlan = struct {
     pub fn parse(raw: i32) !TpPlan {
         const w: Word = @bitCast(raw);
         if ((w.seq_halves and !w.seq_split) or (w.seq_hide and !w.seq_halves) or (w.seq_ced and !w.seq_halves) or (w.tail_hide and !w.seq_halves) or (w.half_wide and !w.seq_halves) or (w.picks_hide and !w.seq_halves) or (w.idx_group_real and !w.idx_split) or w._unused != 0 or w._reserved != 0 or w._high != 0 or w.sum >= std.enums.values(TpSumMode).len) return error.DistBadMessage;
-        return .{ .sum = @enumFromInt(w.sum), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .idx_split = w.idx_split, .idx_group_real = w.idx_group_real, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
+        return .{ .sum = @fromBackingInt(@intCast(w.sum)), .head_argmax = w.head_argmax, .dec_sum_split = w.dec_sum_split, .engram_split = w.engram_split, .idx_split = w.idx_split, .idx_group_real = w.idx_group_real, .seq_split = w.seq_split, .seq_pack = w.seq_pack, .seq_halves = w.seq_halves, .plan = w.plan, .seq_hide = w.seq_hide, .seq_ced = w.seq_ced, .tail_hide = w.tail_hide, .half_wide = w.half_wide, .picks_hide = w.picks_hide, .tail_ride = w.tail_ride, .seq_sum_run = w.seq_sum_run, .group_block = w.group_block };
     }
 };
 
@@ -9224,7 +9243,12 @@ fn planWhole(m: *const Dsv41Model, st: *const State, rows: usize, lead: usize) b
 /// The rows of a chunk of `rows` rows this rank reads Engram rows for (`engramSpec`), as up to two runs `[lo, hi)`:
 /// every row unsplit, its own rows under the sequence split, its own of each half under halves.
 fn engramOwned(m: *const Dsv41Model, st: *const State, rows: usize, span: usize) [2][2]usize {
+    if (m.splitEngram()) return .{ .{ 0, rows }, .{ 0, 0 } };
     const r = engramSequenceRows(m, st, rows, span) orelse return .{ .{ 0, rows }, .{ 0, 0 } };
+    return engramRuns(m, rows, span, r);
+}
+
+fn engramRuns(m: *const Dsv41Model, rows: usize, span: usize, r: seq_split.Rows) engram.Positions {
     const cut = promptHalfCut(m, rows, span) orelse return .{ .{ r.start, r.end }, .{ 0, 0 } };
     const a = seq_split.Rows.init(cut, span, m.tp.?.rank);
     const b = seq_split.Rows.init(rows - cut, span, m.tp.?.rank);
@@ -9313,15 +9337,20 @@ fn sampleHeld(m: *const Dsv41Model, st: *const State, hs: *const engram.Hash, id
     const n = engramSample(m, st, hs, ids, lead, images, &rows, runs);
     var cached: usize = 0;
     var spare: @typeInfo(ProbeRows).array.child = undefined;
-    for (m.engrams[0..tables], rows[0..tables]) |*e, *r| cached += (if (kept) e.table.cachedOrKept(r[0..n], &spare) else e.table.cached(r[0..n])) orelse return null;
-    return .{ cached, n * tables };
+    var samples: usize = 0;
+    for (m.engrams[0..tables], rows[0..tables]) |*e, *r| {
+        const sample = e.table.localIds(r[0..n], r);
+        samples += sample.len;
+        cached += (if (kept) e.table.cachedOrKept(sample, &spare) else e.table.cached(sample)) orelse return null;
+    }
+    return .{ cached, samples };
 }
 
 /// The chunk plan (`Dsv41Model.plan`), at a prompt's admission on rank 0: whether its first chunk, which leads with
 /// `lead` rows, finds this rank's rows of the led layout cached while the plan could run it whole. Such a text was sent
 /// and read led before; once this prompt's reads are done each rank reads the rows the whole layout adds (`WarmWhole`).
 fn ledWarm(m: *const Dsv41Model, st: *const State, ids: []const u32, lead: usize, images: bool) bool {
-    if (engramCacheTight()) return false;
+    if (m.splitEngram() or engramCacheTight()) return false;
     return ledCached(m, st, ids, lead, images, false);
 }
 
@@ -9450,6 +9479,12 @@ fn warmAfter(m: *Dsv41Model, st: *const State) void {
 }
 
 pub fn engramSpec(m: *const Dsv41Model, at: usize, len: usize, ids: []u32, stride: usize, span: usize, rank: ?u32, owned: ?seq_split.Rows) engram.Prefetch.Spec {
+    // Keep every hash for the owner reads. Only the positions in runs are handed to this rank's spans.
+    if (m.splitEngram()) if (owned) |r| {
+        const runs = engramRuns(m, len, span, r);
+        const count = runs[0][1] - runs[0][0] + runs[1][1] - runs[1][0];
+        return .{ .at = at, .len = count, .ids = ids, .runs = runs, .prompt_rank = rank };
+    };
     var lead_spans: usize = 1;
     const local = if (owned) |r| blk: {
         if (promptHalfCut(m, len, span)) |cut| {
@@ -9509,7 +9544,7 @@ fn engramPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tables: []
         a.first = .{};
         a.first_outer = 0;
         if (a.ahead) |pf| {
-            if (pf.matches(p0, cur.ids, span)) {
+            if (pf.matchesSpec(cur, span)) {
                 // Both grids were queued at admission. The following chunk checks its own hashes when it takes them.
                 if (mine and first.rows == ids.len and first.vision == images and @min(prompt.len - p1, first.next) == following.len) {
                     if (following.len <= region_rows) a.ahead = null;
@@ -9819,6 +9854,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     // decode token's once it is read back), and the prompt's next chunk is read behind them: the
     // previous call already did the same for this one (a prompt chunk's: started above).
     if (!eng_early and eng_on and ids == .host) prefetch = try engramPrefetch(m, gpa, st, eng_tables, ids.host, eng_ids, span, images, eng_owned);
+    var flight: EngramFlight = .{ .layers = m.engrams };
+    defer flight.deinit();
+    if (m.splitEngram()) sp.flight = &flight;
     sp.prefetch = prefetch;
     if (eng_owned) |r| sp.grid = .{ .at = p0, .first = r.start / span };
 
@@ -9843,6 +9881,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         const t_hash = if (m.plain_split.every != 0) monoUs() else 0;
         prefetch = try engramPrefetch(m, gpa, st, eng_tables, &.{tok}, eng_ids, span, images, eng_owned);
         sp.prefetch = prefetch;
+        if (first != 0) try sp.sendEngram(first - 1);
         if (m.plain_split.every != 0) m.plain_split.token(t_tok, t_hash, monoUs(), prefetch.?.waited_us);
         from = first;
         // `dsv41-plain-early`: the layer after the token's read-back starts the GPU at its projections.
@@ -10326,6 +10365,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     for (first_layer..hi) |li| {
         // Calibration (`abl.StreamTap`): the stream entering the layer, and after the last layer the stream leaving it.
         if (m.stream_tap) |t| try t.record(m.s, li, sp.xs);
+        if (!wide) try sp.sendEngram(li);
         if (wide) try wideLayer(m, gpa, st, sp, li, li + 1 < hi, li > first_layer, seq) else for (0..n_spans) |k| {
             // A span's intermediates are dropped as soon as it is built, so the
             // layer's evaluation frees each one when its consumers are done.
@@ -10913,6 +10953,7 @@ fn halfViews(sp: *const Spans, cut: usize, rank: u32, masks: [2]A, whole: *[4]A)
             .ncols = sp.ncols,
             .eng_ids = if (sp.prefetch == null) sp.eng_ids[start * stride .. end * stride] else &.{},
             .prefetch = sp.prefetch,
+            .flight = sp.flight,
             .grid = .{ .at = sp.p0, .first = if (sp.grid != null) r.start / sp.span else 0, .slot = grid_slot },
         } };
         grid_slot += if (sp.grid != null) (r.len() + sp.span - 1) / sp.span else past - first;
@@ -10949,6 +10990,7 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         };
 
         if (li == lo) pre_a = try wideInput(&lead, m, &a.sp, li, false, a.rows);
+        try sp.sendEngram(li);
         // `Dsv41Model.picks_hide`: on an index layer B's input is built under A's first picks gather and A's routes
         // under B's; elsewhere A's routes keep their place ahead of B's attention.
         const picks_layer = m.picks_hide and m.idx_split and m.layers[li].idx != null and m.ratio(li) > 0;
@@ -11408,6 +11450,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         p.t_layer = null;
     };
     const in = try wideInput(&sc, m, sp, li, prev_wide, seq);
+    try sp.sendEngram(li);
     const x = in.x;
     const pa = in.pa;
     const pj = in.src.pj;
@@ -11906,6 +11949,41 @@ fn predictNext(sc: *Scope, m: *const Dsv41Model, li: usize, h: A, img: A) !A {
     const logits = try sc.astype(try sc.matmul(h, try sc.transpose(w, &.{ 1, 0 })), .float32);
     return (try routeFrom(sc, m, nx, logits, img)).idx;
 }
+/// Only the inference thread touches MLX. Submit in layer order, irrespective of either reader's readiness.
+const EngramFlight = struct {
+    layers: []const EngramLayer,
+    all: [engram.MAX_LAYERS]A = @splat(none),
+    submit_us: [engram.MAX_LAYERS]i64 = @splat(0),
+
+    fn deinit(f: *EngramFlight) void {
+        for (&f.all) |*x| hold(x, none);
+    }
+
+    fn send(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
+        const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+        const bytes = try pf.packet(at, ek);
+        const t0 = monoUs();
+        const mine = mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8);
+        defer _ = mlx.mlx_array_free(mine);
+        f.all[ek] = try gather(mine);
+        try asyncEval(f.all[ek]);
+        f.submit_us[ek] = monoUs() - t0;
+    }
+
+    fn receive(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
+        // A first-layer table has no preceding layer to launch it.
+        if (f.all[ek].ctx == null) try f.send(pf, at, ek);
+        const all = f.all[ek];
+        defer hold(&f.all[ek], none);
+        const t0 = monoUs();
+        try mlx.check(mlx.mlx_array_eval(all));
+        const elapsed = monoUs() - t0;
+        const bytes = mlx.mlx_array_data_uint8(all) orelse return error.EngramRead;
+        const trace: ?engram.Prefetch.Timing = if (env.one(.PREFILL_TRACE)) .{ .layer = f.layers[ek].layer, .submit_us = f.submit_us[ek], .wait_us = elapsed } else null;
+        try pf.receive(at, ek, bytes[0..mlx.mlx_array_size(all)], trace);
+    }
+};
+
 /// What crosses layers in `extend`: each span's stream and mix, the picks
 /// attention layers hand down, the DSpark main rows, and the Engram row ids.
 pub const Spans = struct {
@@ -11920,6 +11998,7 @@ pub const Spans = struct {
     eng_ids: []const u32,
     ncols: usize,
     prefetch: ?*engram.Prefetch = null,
+    flight: ?*EngramFlight = null,
     /// The original grid and the slot of this view's first prefetched span.
     grid: ?struct { at: usize, first: usize, slot: usize = 0 } = null,
     half: ?enum { a, b } = null,
@@ -11944,7 +12023,17 @@ pub const Spans = struct {
     /// (`replayRows`), gathered with CED's rows in place of the whole stream.
     replay: ?*ReplayIn = null,
 
+    fn sendEngram(sp: *const Spans, li: usize) !void {
+        const f = sp.flight orelse return;
+        const pf = sp.prefetch orelse return;
+        for (f.layers, 0..) |*e, ek| if (e.layer == li + 1) try f.send(pf, sp.p0, ek);
+    }
+
     fn takeEngram(sp: *const Spans, pf: *engram.Prefetch, layer: usize, k: usize) !engram.Table.Raw {
+        if (sp.flight) |f| {
+            const at = if (sp.grid) |g| g.at else sp.p0;
+            if (!pf.ready(at, layer, 0)) try f.receive(pf, at, layer);
+        }
         if (sp.offs.len > 0) return pf.take(k, layer, 0);
         if (sp.grid) |g| return pf.take(g.at, layer, g.slot + (k - g.first));
         return pf.take(sp.p0, layer, k);
@@ -13818,6 +13907,9 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     sp.offs = offs;
     sp.eng_ids = eng_ids;
     sp.ncols = ncols;
+    var flight: EngramFlight = .{ .layers = m.engrams };
+    defer flight.deinit();
+    if (m.splitEngram()) sp.flight = &flight;
     sp.prefetch = prefetch;
     var early: EngramEarly = .{ .chunk = m.engram_early_rows };
     defer early.deinit();
@@ -13855,6 +13947,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     for (0..m.n_layers) |li| {
         m.early.verify_li0 = li == 0 and verify and m.early.verify;
         defer m.early.verify_li0 = false;
+        try sp.sendEngram(li);
         try batchedLayer(m, gpa, states, &sp, li, ahead);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
@@ -23512,6 +23605,7 @@ test "dsv41 seq halves: both views read the right Engram spans from a prefetched
     m.half_wide = false;
     m.plan = false;
     m.ced_split = 20;
+    m.engrams = &.{};
     const cut = promptHalfCut(&m, rows, SPAN).?;
     for (0..2) |rank| for ([_]bool{ false, true }) |compact| {
         m.tp = .{ .rank = @intCast(rank), .size = 2 };
@@ -28214,4 +28308,106 @@ test "dsv41 fringe pair: larger scatters need a complete wide half" {
     try testing.expectEqual(@as(usize, 2), promptSumRun(4, 16384, SPAN, false));
     try testing.expectEqual(@as(usize, 2), promptSumRun(2, 16384, SPAN, true));
     try testing.expectEqual(@as(usize, 0), promptSumRun(0, 16384, SPAN, true));
+}
+
+test "dsv41 Engram split is opt-in and follows the leader after the worker overrides its environment" {
+    const off = env.override(.MLX_SERVE_DSV41_ENGRAM_SPLIT, null);
+    defer off.restore();
+    const plain = try TpPlan.forLeader(true);
+    try testing.expect(!plain.engram_split);
+    const word = blk: {
+        const on = env.override(.MLX_SERVE_DSV41_ENGRAM_SPLIT, "1");
+        defer on.restore();
+        break :blk (try TpPlan.forLeader(true)).word();
+    };
+    var want = plain;
+    want.engram_split = true;
+    try testing.expectEqual(want, try TpPlan.parse(word));
+    try testing.expectEqual(plain, try TpPlan.parse(plain.word()));
+}
+
+test "dsv41 Engram split tp_gather gives the whole table's gate words in sequence prefill and decode" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const Mock = struct {
+        var stream: S = undefined;
+        var peer: A = none;
+        var rank: u32 = 0;
+        var calls: usize = 0;
+        fn gather(mine: A) anyerror!A {
+            calls += 1;
+            var sc = Scope.init(testing.allocator, stream);
+            defer sc.deinit();
+            return sc.out(try sc.concat(if (rank == 0) &.{ mine, peer } else &.{ peer, mine }, 0));
+        }
+    };
+    const previous = clusterHooks().tp_gather;
+    clusterHooks().tp_gather = &Mock.gather;
+    defer clusterHooks().tp_gather = previous;
+    const a = testing.allocator;
+    const fx = try fixture.Fixture.init(a, .{ .lo = 2, .hi = 3, .ctx = 0, .experts = 8 });
+    defer fx.deinit();
+    const m = fx.m;
+    Mock.stream = m.s;
+    var sc = Scope.init(a, m.s);
+    defer sc.deinit();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    var layers = [_]EngramLayer{try fixture.makeEngramLayer(fx, &sc, dir, 1)};
+    defer layers[0].table.close();
+    m.engrams = &layers;
+    defer m.engrams = &.{};
+    const e = &layers[0];
+    const nc = 6144 / 64;
+    var ids: [3 * nc]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i + i / nc) % 4);
+    for ([_]usize{ 1, 3 }) |rows| {
+        var tables = [_]engram.Table{ e.table, e.table };
+        var readers: [2]*engram.Prefetch = undefined;
+        var made: usize = 0;
+        defer for (readers[0..made]) |pf| pf.finish();
+        for (&tables, 0..) |*t, rank| {
+            m.tp = .{ .rank = @intCast(rank), .size = 2 };
+            t.split = m.tp;
+            e.table.split = m.tp;
+            const spec = engramSpec(m, 0, rows, ids[0 .. rows * nc], nc, 2, if (rows > 1) @intCast(rank) else null, if (rows > 1) seq_split.Rows.init(rows, 2, rank) else null);
+            readers[rank] = try engram.Prefetch.start(a, &.{t}, &.{spec}, nc, 2);
+            made += 1;
+        }
+        e.table.split = null;
+        var packets: [2]A = undefined;
+        for (readers, &packets) |pf, *packet| {
+            const bytes = try pf.packet(0, 0);
+            packet.* = try sc.keep(mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8));
+        }
+        for (readers, 0..) |pf, rank| {
+            Mock.rank = @intCast(rank);
+            Mock.calls = 0;
+            Mock.peer = packets[1 - rank];
+            var flight: EngramFlight = .{ .layers = m.engrams };
+            defer flight.deinit();
+            var held: [8]A = @splat(none);
+            var sp = spansOf(&held, (rows + 1) / 2, 0, 2, rows, 0);
+            sp.prefetch = pf;
+            sp.flight = &flight;
+            sp.ncols = nc;
+            const k = if (rows == 1) 0 else rank;
+            sp.grid = .{ .at = 0, .first = k };
+            try sp.sendEngram(0);
+            try testing.expectEqual(@as(usize, 1), Mock.calls);
+            const lo, const hi = sp.bounds(k);
+            const input = try sc.keep(try fx.stream(hi - lo));
+            const whole = try sc.keep(try e.table.gather(a, ids[lo * nc .. hi * nc], m.s));
+            const got = try prefetchedEngram(&sc, &sp, e, 0, k);
+            try testing.expect(try fixture.sameWords(whole, got));
+            const shape = [_]c_int{ ci(hi - lo), 6144 };
+            const expected = try engramApply(&sc, m, e, input, try sc.reshape(whole, &shape));
+            const actual = try engramApply(&sc, m, e, input, try sc.reshape(got, &shape));
+            try testing.expect(try fixture.sameWords(expected, actual));
+            try testing.expectEqual(@as(usize, 1), Mock.calls);
+        }
+    }
 }

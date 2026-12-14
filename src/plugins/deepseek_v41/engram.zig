@@ -7,6 +7,7 @@ const env = @import("../../env.zig");
 const log = @import("../../sdk/util/log.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const Shard = @import("../../sdk/weights/shard.zig").Shard;
 const Config = @import("config.zig").Config;
 const weights_load = @import("../../sdk/weights/load.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
@@ -20,6 +21,8 @@ const edec = @import("decode/engram_decode.zig");
 const gguf_claim = @import("../../sdk/quant/gguf/claim.zig");
 const gguf_root = @import("../../sdk/quant/gguf/root.zig");
 const ds41_gguf = @import("../../sdk/quant/gguf/arch/deepseek41.zig");
+
+pub const Positions = [2][2]usize;
 
 pub const MAX_LAYERS = 4;
 pub const MAX_NGRAM = 8;
@@ -250,6 +253,7 @@ fn unpackTokenMap(map: []u32, raw: []const u8) !void {
 /// records (code bytes, then one e8m0 scale per 32), or an MLX affine
 /// table inside a safetensors shard (weight / scales / biases tensors).
 pub const Table = struct {
+    split: ?Shard = null,
     fd: c_int,
     rows: u64,
     head_dim: u32,
@@ -274,6 +278,16 @@ pub const Table = struct {
     scales: []const u8 = &.{},
     /// The first table's optional pageable view, owned from load until all readers join at unload.
     first_mapping: ?eg_read.Mapping = null,
+
+    pub fn range(self: *const Table) [2]u64 {
+        const tp = self.split orelse return .{ 0, self.rows };
+        return .{ self.rows * tp.rank / tp.size, self.rows * (tp.rank + 1) / tp.size };
+    }
+
+    fn owns(self: *const Table, row: u64) bool {
+        const lo, const hi = self.range();
+        return row >= lo and row < hi;
+    }
 
     pub fn mapFirstCodes(self: *Table) void {
         if (!self.direct and self.first_mapping == null)
@@ -314,7 +328,8 @@ pub const Table = struct {
     /// Only split MXFP8 has a separate contiguous scale tensor and no biases.
     pub fn scaleBytes(self: *const Table) usize {
         if (self.mode != .mxfp8 or self.slen == 0 or self.s_stride != self.slen or self.records()) return 0;
-        return std.math.cast(usize, std.math.mul(u64, self.rows, self.slen) catch return 0) orelse 0;
+        const lo, const hi = self.range();
+        return std.math.cast(usize, std.math.mul(u64, hi - lo, self.slen) catch return 0) orelse 0;
     }
 
     pub fn keepScales(self: *Table) !void {
@@ -325,10 +340,11 @@ pub const Table = struct {
         errdefer std.heap.page_allocator.free(buf);
         const file: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         const io = std.Io.Threaded.global_single_threaded.io();
+        const base = self.s_off + self.range()[0] * self.s_stride;
         var pos: usize = 0;
         while (pos < n) {
             const len = @min(n - pos, 8 << 20);
-            if (try file.readPositionalAll(io, buf[pos..][0..len], self.s_off + pos) != len) return error.EngramRead;
+            if (try file.readPositionalAll(io, buf[pos..][0..len], base + pos) != len) return error.EngramRead;
             pos += len;
         }
         self.scales = buf;
@@ -343,17 +359,15 @@ pub const Table = struct {
 
     /// Row `row`'s scales from the copy `keepScales` holds; false past its end.
     fn heldScales(self: *const Table, dst: []u8, row: u64) bool {
-        const off = row * self.s_stride;
+        const off = (row - self.range()[0]) * self.s_stride;
         if (off + dst.len > self.scales.len) return false;
         @memcpy(dst, self.scales[@intCast(off)..][0..dst.len]);
         return true;
     }
 
     fn readScales(self: *const Table, block: *edir.Block, dst: []u8, row: u64) bool {
-        const off = row * self.s_stride;
-        if (self.scales.len == 0) return block.read(self.fd, dst, self.s_off + off);
-        @memcpy(dst, self.scales[@intCast(off)..][0..dst.len]);
-        return true;
+        if (self.scales.len != 0) return self.heldScales(dst, row);
+        return block.read(self.fd, dst, self.s_off + row * self.s_stride);
     }
 
     pub fn close(self: *Table) void {
@@ -579,6 +593,10 @@ pub const Table = struct {
         }
     };
 
+    fn recordBytes(self: *const Table) usize {
+        return self.wlen + self.slen + (if (self.mode == .affine) self.slen else 0);
+    }
+
     fn allocRaw(self: *const Table, gpa: std.mem.Allocator, n: usize) !Raw {
         const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
         errdefer gpa.free(w);
@@ -701,7 +719,7 @@ pub const Table = struct {
                     const row: u64 = r.ids[i];
                     const w = r.raw.w[i * tb.wlen ..][0..tb.wlen];
                     const s = r.raw.s[i * tb.slen ..][0..tb.slen];
-                    const good = row < tb.rows and blk: {
+                    const good = tb.owns(row) and blk: {
                         const off = tb.w_off + row * tb.w_stride;
                         const src = if (r.mapped) |m| m.row(off, len) else null;
                         if (src) |bytes| {
@@ -769,12 +787,12 @@ pub const Table = struct {
 
     /// A decode batch's joined read (`Prefetch.readJoined`) through the LRU (`readHeld`): the rows the draft's early
     /// reads put there are taken, not read again. Past `HELD_ROWS` ids, `read`.
-    fn readDecode(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
-        if (ids.len > HELD_ROWS) return self.readCounted(gpa, ids, null);
+    fn readDecode(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, hits: ?*usize) !Raw {
+        if (ids.len > HELD_ROWS) return self.readCounted(gpa, ids, hits);
         const raw = try self.allocRaw(gpa, ids.len);
         errdefer raw.deinit(gpa);
         var job: Job = .{ .t = self, .ids = ids, .w = raw.w, .s = raw.s, .b = raw.b };
-        try self.readHeld(&job, null);
+        try self.readHeld(&job, hits);
         return raw;
     }
 
@@ -805,7 +823,20 @@ pub const Table = struct {
     /// `ids`' rows read into the LRU behind the early reads asked before, for the verify that reads them next
     /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once with the rows it asked for.
     pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) usize {
-        return edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
+        var local: [edec.max_early]u32 = undefined;
+        return edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, self.localIds(ids, &local));
+    }
+
+    pub fn localIds(self: *const Table, ids: []const u32, buf: []u32) []const u32 {
+        if (self.split == null) return ids;
+        var n: usize = 0;
+        for (ids) |id| {
+            if (n == buf.len) break;
+            if (!self.owns(id)) continue;
+            buf[n] = id;
+            n += 1;
+        }
+        return buf[0..n];
     }
     /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), each read a work item of the LRU's pool as a decode
     /// read's misses are (`readHeld`); false on a failed read.
@@ -867,7 +898,7 @@ pub const Table = struct {
         var i = first;
         while (i < ids.len) : (i += stride) {
             const r: u64 = ids[i];
-            if (r >= self.rows) continue;
+            if (!self.owns(r)) continue;
             rdadvise(self.fd, self.w_off + r * self.w_stride, self.wlen);
             if (self.slen > 0) rdadvise(self.fd, self.s_off + r * self.s_stride, self.slen);
             if (self.mode == .affine) rdadvise(self.fd, self.b_off + r * self.s_stride, self.slen);
@@ -944,7 +975,7 @@ pub const Table = struct {
                 const k: usize = p.pos[i / p.parts];
                 const r: u64 = j.ids[k];
                 const part = i % p.parts;
-                if (!(r < t.rows and readPart(t, j, k, r, part))) j.bad.store(true, .release);
+                if (!(t.owns(r) and readPart(t, j, k, r, part))) j.bad.store(true, .release);
             }
             /// Row `r`'s read `part` into the job's row `k`: a repacked table's record (`records`), its codes then its
             /// scales, in one read; else its codes (and its scales from the copy in RAM, `keepScales`), scales or
@@ -969,13 +1000,13 @@ pub const Table = struct {
                 const r: u64 = self.ids[i];
                 if (rec) {
                     // a repacked table: the row's record, its codes then its scales, in one read
-                    if (r >= t.rows or !edir.readRecord(t.fd, self.w[i * t.wlen ..][0..t.wlen], self.s[i * t.slen ..][0..t.slen], t.w_off + r * t.w_stride)) {
+                    if (!t.owns(r) or !edir.readRecord(t.fd, self.w[i * t.wlen ..][0..t.wlen], self.s[i * t.slen ..][0..t.slen], t.w_off + r * t.w_stride)) {
                         self.bad.store(true, .release);
                         return false;
                     }
                     continue;
                 }
-                if (r >= t.rows or
+                if (!t.owns(r) or
                     !edir.readRow(t.wfd(), self.w[i * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride) or
                     !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.s_off + r * t.s_stride) or
                     (t.mode == .affine and !edir.readRow(t.fd, self.b[i * t.slen ..][0..t.slen], t.b_off + r * t.s_stride)))
@@ -1045,14 +1076,16 @@ pub const Prefetch = struct {
     read_t0_ms: std.atomic.Value(i64) = .init(0),
     read_t1_ms: std.atomic.Value(i64) = .init(0),
 
-    /// `ids` is `[len][tables.len][nc]` row ids. A non-null rank identifies a prompt chunk.
-    pub const Spec = struct { at: usize, len: usize, ids: []const u32, prompt_rank: ?u32 = null, first: bool = false, lead_spans: usize = 1 };
+    /// A split grid keeps the full chunk's [token][table][column] hashes. Its runs select len local positions.
+    pub const Spec = struct { at: usize, len: usize, ids: []const u32, runs: ?Positions = null, prompt_rank: ?u32 = null, first: bool = false, lead_spans: usize = 1 };
 
     const Grid = struct {
         at: usize,
         len: usize,
         ids: []u32,
         items: []Item,
+        runs: ?Positions,
+        transfers: []Transfer = &.{},
         prompt_rank: ?u32,
         first: bool,
         /// Spans consumed by half A, or the first span of a prompt without scheduled halves.
@@ -1084,6 +1117,7 @@ pub const Prefetch = struct {
     const pending = 0;
     const done = 1;
     const failed = 2;
+    const consumed = 3;
 
     /// Reads `specs` in order. Copies what it is given; the returned value must not move (the thread holds it).
     pub fn start(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
@@ -1113,7 +1147,12 @@ pub const Prefetch = struct {
             errdefer gpa.free(ids);
             const items = try gpa.alloc(Item, tables.len * ((sp.len + span - 1) / span));
             @memset(items, .{});
-            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items, .prompt_rank = sp.prompt_rank, .first = sp.first, .lead_spans = sp.lead_spans };
+            errdefer gpa.free(items);
+            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items, .runs = sp.runs, .prompt_rank = sp.prompt_rank, .first = sp.first, .lead_spans = sp.lead_spans };
+            if (tables.len > 0 and tables[0].split != null and (!across or made == 0)) {
+                g.transfers = try gpa.alloc(Transfer, tables.len);
+                @memset(g.transfers, .{});
+            }
             made += 1;
         }
         self.* = .{
@@ -1141,6 +1180,8 @@ pub const Prefetch = struct {
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
         for (g.items) |*item| if (item.raw) |r| r.deinit(gpa);
+        for (g.transfers) |*x| x.deinit(gpa);
+        gpa.free(g.transfers);
         gpa.free(g.items);
         gpa.free(g.ids);
     }
@@ -1153,6 +1194,20 @@ pub const Prefetch = struct {
     }
 
     fn readGrids(self: *Prefetch) bool {
+        if (self.tables.len > 0 and self.tables[0].split != null) {
+            for (self.grids, 0..) |*g, i| {
+                for (g.transfers, 0..) |*x, layer| {
+                    if (self.stop.load(.acquire)) return false;
+                    self.prepare(if (self.across) self.grids else self.grids[i..][0..1], layer, x) catch {
+                        x.state.store(failed, .release);
+                        continue;
+                    };
+                    x.state.store(done, .release);
+                }
+                if (self.across) break;
+            }
+            return true;
+        }
         if (self.across) {
             const joined = self.joins();
             for (0..self.tables.len) |layer| {
@@ -1162,6 +1217,187 @@ pub const Prefetch = struct {
             }
         } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return false;
         return true;
+    }
+
+    /// Each rank sorts the same hashes. A slot names either a local read or a record in its owner's segment.
+    const Slot = packed struct(u32) { owner: u4, index: u28 };
+    const Transfer = struct {
+        state: std.atomic.Value(u8) = .init(pending),
+        local: ?Table.Raw = null,
+        slots: []Slot = &.{},
+        bytes: []u8 = &.{},
+        reads: usize = 0,
+        wait_us: i64 = 0,
+
+        fn deinit(x: *Transfer, a: std.mem.Allocator) void {
+            if (x.local) |raw| raw.deinit(a);
+            a.free(x.slots);
+            a.free(x.bytes);
+            x.* = .{ .state = .init(consumed) };
+        }
+    };
+
+    fn prepare(self: *Prefetch, grids: []Grid, layer: usize, x: *Transfer) !void {
+        const a = self.gpa;
+        const t = self.tables[layer];
+        const tp = t.split.?;
+        const g = &grids[0];
+        const stats = &g.stats[layer];
+        const started = crt.monotonicMs();
+        var total: usize = 0;
+        var local: usize = 0;
+        for (grids) |*part| {
+            total += part.ids.len / self.tables.len;
+            local += part.len * self.nc;
+        }
+        const refs = try a.alloc(u64, total);
+        defer a.free(refs);
+        x.slots = try a.alloc(Slot, local);
+        const remote = std.math.maxInt(u32);
+        var at: usize = 0;
+        var dst: usize = 0;
+        for (grids) |*part| {
+            const stride = self.nc * self.tables.len;
+            for (0..part.ids.len / stride) |tok| {
+                const mine = if (part.runs) |runs| for (runs) |r| {
+                    if (tok >= r[0] and tok < r[1]) break true;
+                } else false else true;
+                for (part.ids[tok * stride + layer * self.nc ..][0..self.nc]) |id| {
+                    refs[at] = (@as(u64, id) << 32) | (if (mine) dst else remote);
+                    at += 1;
+                    dst += @intFromBool(mine);
+                }
+            }
+        }
+        std.debug.assert(dst == local);
+        radixSortAsc(u64, 32, a, refs);
+        const ids = try a.alloc(u32, total);
+        defer a.free(ids);
+        const send = try a.alloc(u32, total);
+        defer a.free(send);
+        var counts: [8]usize = @splat(0);
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < total) {
+            const id = refs[i] >> 32;
+            if (id >= t.rows) return error.EngramRead;
+            // Invert the floor boundaries, including a cut through a head's prime bucket.
+            const owner = ((id + 1) * tp.size - 1) / t.rows;
+            const own = owner == tp.rank;
+            var crosses = g.runs == null;
+            while (i < total and refs[i] >> 32 == id) : (i += 1) {
+                const pos: u32 = @truncate(refs[i]);
+                if (pos != remote) x.slots[pos] = .{ .owner = @intCast(owner), .index = @intCast(if (own) n else counts[owner]) };
+                // On a sequence pair the owner sends iff at least one consumer is on the other rank.
+                if (own != (pos != remote)) crosses = true;
+            }
+            if (own) {
+                ids[n] = @intCast(id);
+                if (crosses) send[counts[owner]] = @intCast(n);
+                n += 1;
+            }
+            if (crosses) counts[owner] += 1;
+        }
+        // A failed read still joins the same gather. Its status word fails the layer on every rank.
+        const width = t.recordBytes();
+        x.bytes = try a.alloc(u8, 4 + std.mem.alignForward(usize, std.mem.max(usize, &counts) * width, 4));
+        @memset(x.bytes, 0);
+        stats.distinct = n;
+        x.local = self.readOwned(t, g, layer, ids[0..n]) catch {
+            x.bytes[0] = 1;
+            return;
+        };
+        x.reads = n - stats.hits;
+        const raw = x.local.?;
+        for (send[0..counts[tp.rank]], 0..) |src, j| {
+            const row = x.bytes[4 + j * width ..][0..width];
+            @memcpy(row[0..t.wlen], raw.w[src * t.wlen ..][0..t.wlen]);
+            @memcpy(row[t.wlen..][0..t.slen], raw.s[src * t.slen ..][0..t.slen]);
+            if (raw.b.len > 0) @memcpy(row[t.wlen + t.slen ..], raw.b[src * t.slen ..][0..t.slen]);
+        }
+        stats.finished_ms = crt.monotonicMs();
+        stats.read_ms = stats.finished_ms - started;
+    }
+
+    fn readOwned(self: *Prefetch, t: *const Table, g: *Grid, layer: usize, ids: []const u32) !Table.Raw {
+        const stats = &g.stats[layer];
+        if (g.prompt_rank == null) return t.readDecode(self.gpa, ids, &stats.hits);
+        var sample: [32]u32 = undefined;
+        const n = @min(ids.len, sample.len);
+        for (sample[0..n], 0..) |*id, i| id.* = ids[i * ids.len / n];
+        const warm = self.first_read and g.at == 0 and n > 0 and (t.cached(sample[0..n]) orelse 0) == n;
+        const map = if (warm) t.first_mapping else null;
+        stats.method = if (map != null) .mmap else if (warm) .layer else .off;
+        stats.threads = if (warm) 1 else if (t.direct) GRID_THREADS else PAR_THREADS;
+        const ok = try self.gpa.alloc(bool, ids.len);
+        defer self.gpa.free(ok);
+        const raw = try t.readSorted(self.gpa, ids, stats.threads, .{ .ok = ok, .hits = &stats.hits, .pooled = g.first, .mapping = map });
+        errdefer raw.deinit(self.gpa);
+        if (std.mem.indexOfScalar(bool, ok, false) != null) return error.EngramRead;
+        return raw;
+    }
+
+    fn group(self: *Prefetch, at: usize) ![]Grid {
+        if (self.across) return self.grids;
+        for (self.grids, 0..) |*g, i| if (g.at == at) return self.grids[i..][0..1];
+        return error.EngramRead;
+    }
+
+    pub fn packet(self: *Prefetch, at: usize, layer: usize) ![]const u8 {
+        const x = &(try self.group(at))[0].transfers[layer];
+        if (x.state.load(.acquire) == pending) {
+            const t0 = edec.nowUs();
+            while (x.state.load(.acquire) == pending) std.Thread.yield() catch {};
+            x.wait_us = edec.nowUs() - t0;
+            self.waits += 1;
+            self.waited_us += x.wait_us;
+            self.waited_ms += @divTrunc(x.wait_us, 1000);
+        }
+        if (x.state.load(.acquire) != done) return error.EngramRead;
+        return x.bytes;
+    }
+
+    pub const Timing = struct { layer: usize, submit_us: i64, wait_us: i64 };
+
+    pub fn receive(self: *Prefetch, at: usize, layer: usize, wire: []const u8, trace: ?Timing) !void {
+        const t0 = if (trace != null) edec.nowUs() else 0;
+        const grids = try self.group(at);
+        const x = &grids[0].transfers[layer];
+        defer x.deinit(self.gpa);
+        const t = self.tables[layer];
+        const tp = t.split.?;
+        const segment = x.bytes.len;
+        if (segment == 0 or wire.len != segment * tp.size) return error.EngramRead;
+        for (0..tp.size) |r| if (wire[r * segment] != 0) return error.EngramRead;
+        const width = t.recordBytes();
+        var pos: usize = 0;
+        for (grids) |*g| {
+            const spans = g.items.len / self.tables.len;
+            for (g.items[layer * spans ..][0..spans], 0..) |*item, k| {
+                const count = @min(self.span, g.len - k * self.span) * self.nc;
+                const raw = try t.allocRaw(self.gpa, count);
+                item.raw = raw;
+                for (x.slots[pos..][0..count], 0..) |s, j| {
+                    if (s.owner == tp.rank) {
+                        t.copyRow(raw, j, x.local.?, s.index);
+                    } else {
+                        const row = wire[s.owner * segment + 4 + s.index * width ..][0..width];
+                        @memcpy(raw.w[j * t.wlen ..][0..t.wlen], row[0..t.wlen]);
+                        @memcpy(raw.s[j * t.slen ..][0..t.slen], row[t.wlen..][0..t.slen]);
+                        if (raw.b.len > 0) @memcpy(raw.b[j * t.slen ..][0..t.slen], row[t.wlen + t.slen ..]);
+                    }
+                }
+                pos += count;
+                item.state.store(done, .release);
+            }
+        }
+        if (trace) |time| {
+            var rows: usize = 0;
+            for (grids) |*g| rows += g.ids.len / (self.tables.len * self.nc);
+            log.info("[dsv41-engram] split=on rank={d} pos={d} rows={d} layer={d} rows_read={d} send_bytes={d} recv_bytes={d} read_wait_us={d} submit_us={d} exchange_wait_us={d} unpack_us={d}\n", .{
+                tp.rank, at, rows, time.layer, x.reads, segment, segment * (tp.size - 1), x.wait_us, time.submit_us, time.wait_us, edec.nowUs() - t0,
+            });
+        }
     }
 
     /// Whether a batch's reads of a table go out as one call (`readJoined`): two or more decode grids of one span each.
@@ -1200,7 +1436,7 @@ pub const Prefetch = struct {
             @memcpy(ids[at..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
             at += self.nc;
         };
-        return table.readDecode(self.gpa, ids);
+        return table.readDecode(self.gpa, ids, null);
     }
 
     /// Touches the first table's code pages of the first grid's rows through the kept mapping, behind the descriptor's
@@ -1218,10 +1454,10 @@ pub const Prefetch = struct {
         const stride = self.tables.len * self.nc;
         var seen: u8 = 0;
         var warmed: usize = 0;
-        for (0..g.len) |tok| {
+        for (0..g.ids.len / stride) |tok| {
             if (self.stop.load(.acquire)) break;
             for (g.ids[tok * stride ..][0..self.nc]) |id| {
-                if (id >= t.rows) continue;
+                if (!t.owns(id)) continue;
                 const bytes = map.row(t.w_off + @as(u64, id) * t.w_stride, len) orelse continue;
                 seen +%= bytes[0] +% bytes[len - 1];
                 warmed += 1;
@@ -1478,6 +1714,16 @@ pub const Prefetch = struct {
         return false;
     }
 
+    /// All ranks must derive the same packet size, even if only one adopted a speculative grid.
+    pub fn matchesSpec(self: *const Prefetch, spec: Spec, span: usize) bool {
+        if (self.tables[0].split == null) return self.matches(spec.at, spec.ids, span);
+        for (self.grids) |*g| if (g.at == spec.at) {
+            for (g.transfers) |*x| if (x.state.load(.acquire) == consumed) return false;
+            return self.span == span and g.len == spec.len and std.meta.eql(g.runs, spec.runs) and std.mem.eql(u32, g.ids, spec.ids);
+        };
+        return false;
+    }
+
     /// Whether `take` of the same span would return without waiting: its rows are read, or its read failed.
     pub fn ready(self: *const Prefetch, at: usize, layer: usize, k: usize) bool {
         for (self.grids) |*g| if (g.at == at) {
@@ -1491,6 +1737,7 @@ pub const Prefetch = struct {
         for (self.grids) |*g| if (g.at == at) {
             const item = &g.items[layer * (g.items.len / self.tables.len) + k];
             if (item.state.load(.acquire) == pending) {
+                if (self.tables[layer].split != null) return error.EngramRead;
                 const t0 = crt.monotonicMs();
                 const t0_us = edec.nowUs();
                 while (item.state.load(.acquire) == pending) std.Thread.yield() catch {};
@@ -2973,4 +3220,138 @@ test "dsv41 EG2 a cold first table keeps the admission reader" {
     }
     try testing.expectEqual(eg_read.Method.off, pf.grids[0].stats[0].method);
     try testing.expectEqual(ReadOrder.off, pf.grids[0].stats[0].order);
+}
+
+test "dsv41 Engram split owns floor boundaries, including uneven and empty ranges" {
+    for ([_]u64{ 3, 17, 384004848 }) |rows| for ([_]u32{ 2, 4, 8 }) |size| {
+        var t: Table = undefined;
+        t.rows = rows;
+        t.split = null;
+        try testing.expectEqual([2]u64{ 0, rows }, t.range());
+        var lo: u64 = 0;
+        for (0..size) |rank| {
+            t.split = .{ .rank = @intCast(rank), .size = size };
+            const hi = rows * (rank + 1) / size;
+            try testing.expectEqual([2]u64{ lo, hi }, t.range());
+            try testing.expect(!t.owns(hi));
+            if (hi > lo) try testing.expect(t.owns(lo) and t.owns(hi - 1));
+            lo = hi;
+        }
+    };
+}
+
+test "dsv41 Engram split exchanges only peer rows for two prompt halves and joins a decode batch" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var disk: [9 * 36]u8 = undefined;
+    for (&disk, 0..) |*b, i| b.* = @truncate(i * 19 + 7);
+    try td.dir.writeFile(testing.io, .{ .sub_path = "rows", .data = &disk });
+    const file = try td.dir.openFile(testing.io, "rows", .{});
+    var full: Table = .{ .fd = file.handle, .rows = 9, .head_dim = 32, .mode = .affine, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 32, .wlen = 32, .s_off = 288, .s_stride = 2, .slen = 2, .b_off = 306 };
+    defer full.close();
+    const ids = [_]u32{ 0, 4, 3, 5, 2, 8, 2, 8, 1, 4, 3, 5, 2, 7 };
+    for ([_]bool{ true, false }) |prompt| {
+        var tables = [_]Table{ full, full };
+        var readers: [2]*Prefetch = undefined;
+        var made: usize = 0;
+        defer for (readers[0..made]) |pf| pf.finish();
+        var packets: [2][]const u8 = undefined;
+        for (&tables, 0..) |*t, rank| {
+            t.split = .{ .rank = @intCast(rank), .size = 2 };
+            const runs: Positions = if (rank == 0) .{ .{ 0, 2 }, .{ 4, 6 } } else .{ .{ 2, 4 }, .{ 6, 7 } };
+            readers[rank] = if (prompt)
+                try Prefetch.start(a, &.{t}, &.{.{ .at = 0, .len = if (rank == 0) 4 else 3, .ids = &ids, .prompt_rank = @intCast(rank), .runs = runs }}, 2, 2)
+            else
+                try Prefetch.startBatch(a, &.{t}, &.{ .{ .at = 0, .len = 2, .ids = ids[0..4] }, .{ .at = 1, .len = 1, .ids = ids[4..6] } }, 2, 2);
+            made += 1;
+            packets[rank] = try readers[rank].packet(0, 0);
+        }
+        try testing.expectEqual(packets[0].len, packets[1].len);
+        // Only row 2 goes right, 4 and 5 go left. Decode needs all three distinct rows of each rank.
+        const sent: usize = if (prompt) 2 else 3;
+        try testing.expectEqual(4 + 36 * sent, packets[0].len);
+        const wire = try std.mem.concat(a, u8, &packets);
+        defer a.free(wire);
+        for (readers, 0..) |pf, rank| {
+            try pf.receive(0, 0, wire, null);
+            const want: []const u32 = if (!prompt) ids[0..6] else if (rank == 0) &.{ 0, 4, 3, 5, 1, 4, 3, 5 } else &.{ 2, 8, 2, 8, 2, 7 };
+            const width = 4;
+            for (0..2) |k| {
+                const actual = try pf.take(if (prompt) 0 else k, 0, if (prompt) k else 0);
+                defer actual.deinit(a);
+                const expected = try full.read(a, want[k * width .. @min(want.len, (k + 1) * width)]);
+                defer expected.deinit(a);
+                try testing.expectEqualSlices(u8, expected.w, actual.w);
+                try testing.expectEqualSlices(u8, expected.s, actual.s);
+                try testing.expectEqualSlices(u8, expected.b, actual.b);
+            }
+        }
+    }
+}
+
+test "dsv41 Engram split keeps just the local scale interval and refuses foreign reads" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(testing.io, td.dir);
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    var t = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer t.close();
+    try testing.expectEqual(@as(usize, 8), t.scaleBytes());
+    t.split = .{ .rank = 1, .size = 2 };
+    try t.keepScales();
+    try testing.expectEqualSlices(u8, &.{ 129, 126, 130, 126 }, t.scales);
+    const raw = try t.readDecode(testing.allocator, &.{ 3, 2 }, null);
+    defer raw.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &.{ 130, 126, 129, 126 }, raw.s);
+    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{1}));
+}
+
+test "dsv41 Engram split replicated rows gather once per grid and report a short read to every rank" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var disk: [10][33]u8 = undefined;
+    for (&disk, 0..) |*row, id| @memset(row, @intCast(id));
+    try td.dir.writeFile(testing.io, .{ .sub_path = "rows", .data = std.mem.asBytes(&disk) });
+    const file = try td.dir.openFile(testing.io, "rows", .{});
+    var t = Table.mxfp8Records(file.handle, 11, 32, 0);
+    defer t.close();
+    const ids = [_]u32{ 0, 1, 2, 4, 5, 6, 7, 8, 9, 0, 4, 9 };
+    const cur: Prefetch.Spec = .{ .at = 1, .len = 3, .ids = &ids, .prompt_rank = 0 };
+    const next: Prefetch.Spec = .{ .at = 4, .len = 1, .ids = &.{ 0, 5, 7, 10 } };
+    var tables: [4]Table = @splat(t);
+    var readers: [4]*Prefetch = undefined;
+    var made: usize = 0;
+    defer for (readers[0..made]) |pf| pf.finish();
+    for (&tables, &readers, 0..) |*table, *reader, rank| {
+        table.split = .{ .rank = @intCast(rank), .size = 4 };
+        reader.* = try Prefetch.start(a, &.{table}, &.{ cur, next }, 4, 2);
+        made += 1;
+        try testing.expect(reader.*.matchesSpec(cur, 2));
+        try testing.expect(!reader.*.matchesSpec(.{ .at = 1, .len = 2, .ids = ids[0..8] }, 2));
+    }
+    for ([_]usize{ 1, 4 }) |at| {
+        var packets: [4][]const u8 = undefined;
+        for (readers, &packets) |pf, *packet| packet.* = try pf.packet(at, 0);
+        const wire = try std.mem.concat(a, u8, &packets);
+        defer a.free(wire);
+        for (readers) |pf| {
+            if (at == 4) {
+                try testing.expectError(error.EngramRead, pf.receive(at, 0, wire, null));
+                continue;
+            }
+            try pf.receive(at, 0, wire, null);
+            try testing.expect(!pf.matchesSpec(cur, 2));
+            for (0..2) |k| {
+                const raw = try pf.take(at, 0, k);
+                defer raw.deinit(a);
+                for (raw.s, k * 8..) |s, i| try testing.expectEqual(ids[i], s);
+            }
+        }
+    }
 }
