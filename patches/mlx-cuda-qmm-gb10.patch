@@ -4,7 +4,7 @@ Both tiles use the same MMA reduction order.
 diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 --- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
-@@ -57,6 +57,11 @@
+@@ -57,6 +57,18 @@
      cu::CommandEncoder& encoder) {
    auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
 +  // GB10 amortizes unpacking across 128 rows even below the usual wave cutoff.
@@ -15,5 +15,12 @@ diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quant
    bool large_tiles = !lhs_indices && !rhs_indices &&
 -      use_128_row_tiles(m, n, k, l, encoder.device());
 +      (gb10_dense || use_128_row_tiles(m, n, k, l, encoder.device()));
++  // Bound the activation working set per pass over N by broadcasting the
++  // same weights across groups of four row tiles.
++  if (gb10_dense && large_tiles && m >= 2048 && m % 512 == 0) {
++    l = m / 512;
++    m = 512;
++    broadcast_b = true;
++  }
    auto cta_tiler = make_cta_tiler(m, group_size, large_tiles ? 128 : 64);
    int tile_m = cute::size<0>(cta_tiler);

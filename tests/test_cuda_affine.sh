@@ -39,7 +39,7 @@ int main() {
   }
   for (int k : {5120, 17408}) {
     auto q = quantize(matrix(5120, k), 64, 4);
-    for (int m : {223, 224, 256, 320, 384, 448, 475, 511, 512, 2011}) {
+    for (int m : {223, 224, 256, 320, 384, 448, 475, 511, 512, 2011, 2048, 4096}) {
       auto y = quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 4);
       y.eval();
       if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
