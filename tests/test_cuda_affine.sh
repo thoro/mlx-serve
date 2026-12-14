@@ -45,6 +45,13 @@ int main() {
       if (!emit(quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 4))) return 1;
     }
   }
+  constexpr Shape shapes8[] = {{8192, 2048}, {4096, 2048}, {12288, 2048}, {2048, 4096}};
+  for (auto [n, k] : shapes8) {
+    auto q = quantize(matrix(n, k), 64, 8);
+    for (int m : {447, 448, 475, 511, 512, 2011, 2048, 4096}) {
+      if (!emit(quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 8))) return 1;
+    }
+  }
 }
 CPP
 "${CXX:-c++}" -std=c++20 -I"$stage/include" "$work/affine.cpp" -L"$stage/lib" -lmlx -o "$work/affine"

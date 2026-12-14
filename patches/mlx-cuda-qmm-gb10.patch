@@ -4,15 +4,18 @@ Both tiles use the same MMA reduction order.
 diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 --- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
-@@ -57,6 +57,23 @@
+@@ -57,6 +57,27 @@
      cu::CommandEncoder& encoder) {
    auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
 +  // GB10 amortizes unpacking across 128 rows even below the usual wave cutoff.
-+  constexpr int min_tile_rows = 224;
-+  constexpr int min_width = 4096;
-+  const bool gb10_dense = l == 1 && m >= min_tile_rows &&
-+      n >= min_width && k >= min_width &&
-+      bits == 4 && group_size == 64 && mode == QuantizationMode::Affine &&
++  constexpr int min_rows_4bit = 224, min_width_4bit = 4096;
++  constexpr int min_rows_8bit = 448, min_width_8bit = 2048;
++  const bool wide4 = bits == 4 && m >= min_rows_4bit &&
++      n >= min_width_4bit && k >= min_width_4bit;
++  const bool wide8 = bits == 8 && m >= min_rows_8bit &&
++      n >= min_width_8bit && k >= min_width_8bit;
++  const bool gb10_dense = l == 1 && (wide4 || wide8) &&
++      group_size == 64 && mode == QuantizationMode::Affine &&
 +      x.dtype() == bfloat16 && encoder.device().compute_capability_major() == 12 &&
 +      encoder.device().compute_capability_minor() == 1;
    bool large_tiles = !lhs_indices && !rhs_indices &&
@@ -22,7 +25,8 @@ diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quant
 +  // same weights across groups of four row tiles.
 +  constexpr int min_grouped_rows = 2048;
 +  constexpr int group_rows = 512;
-+  if (gb10_dense && large_tiles && m >= min_grouped_rows && m % group_rows == 0) {
++  if (gb10_dense && wide4 && large_tiles && m >= min_grouped_rows &&
++      m % group_rows == 0) {
 +    l = m / group_rows;
 +    m = group_rows;
 +    broadcast_b = true;
