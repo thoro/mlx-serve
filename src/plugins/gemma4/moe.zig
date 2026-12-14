@@ -16,6 +16,7 @@ const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
+const gather_cuda = @import("gather_cuda.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const compiled_mod = @import("../gemma3/compiled.zig");
@@ -90,6 +91,7 @@ fn product(w: *const Weights, parent: *Graph, gate: Array, up: Array) !Array {
 }
 
 fn expertMm(g: *Graph, x: Array, bank: *const Bank, lhs: Array, rhs: Array, is_sorted: bool) !Array {
+    if (is_sorted and lhs.ctx == null) if (try gather_cuda.sorted(g, x, bank, rhs)) |out| return out;
     var y = mlx.mlx_array_new();
     gatherExpertMm(&y, x, bank.w, bank.s, bank.b, lhs, rhs, bank.qp.bits, bank.qp.group_size, bank.qp.mode, is_sorted, g.s) catch |e| {
         _ = mlx.mlx_array_free(y);
