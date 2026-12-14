@@ -131,6 +131,12 @@ pub fn affineWidth(bits: u32, group: u32) bool {
     return (bits >= 2 and bits <= 6 or bits == 8) and (group == 32 or group == 64 or group == 128);
 }
 
+fn affineSplits(n_tiles: c_int, experts: c_int, gb10: bool) c_int {
+    // At a full grid on GB10, keeping an expert's tiles together reuses its weights in L2.
+    if (gb10 and n_tiles * experts >= 1024) return 1;
+    return std.math.clamp(@divTrunc(16384, n_tiles * experts), 1, 8);
+}
+
 /// `gather_qmm(x, w, s, z, rhs_indices=inds, sorted)` over an affine bank for bf16 rows: x [R, 1, K] or [R, K], w
 /// [E, N, K * bits / 32] uint32, scales and biases [E, N, K / group] of one float dtype, inds [R] uint32 sorted.
 /// Returns [R, 1, N] (x's rank), or null outside the kernel's envelope (MLX's gather serves).
@@ -168,7 +174,9 @@ pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
     };
     const n_tiles = @divExact(N, BN);
     const tiles_m = @divTrunc(R + BM - 1, BM);
-    const splits = std.math.clamp(@divTrunc(16384, n_tiles * E), 1, 8);
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    const gb10 = cc[0] == 12 and cc[1] == 1 and bits == 4 and group == 64;
+    const splits = affineSplits(n_tiles, E, gb10);
     const c = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &[_]c_int{ R, N }, 2, .bfloat16));
@@ -177,12 +185,13 @@ pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
     // MLX keys the compiled module by these alone: the scales' dtype has to be among them.
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "S", sd));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "VEC", @intFromBool(gb10)));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BITS", b));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "GS", gs));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "K", K));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "N", N));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "STG", STAGES));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", PREFETCH));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", if (gb10 and K == 512) 1 else PREFETCH));
     const ins = [_]mlx.mlx_array{ x, w, sc, bi, inds };
     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(v);
@@ -745,4 +754,34 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
         if (!same) std.debug.print("gate_up {s} gscale={}: differs from the chain\n", .{ cs.mode, cs.gscale });
         try testing.expect(same);
     }
+}
+
+test "moe_cuda: GB10 affine prefill shares a weight tile across a hot expert's rows" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const E = 256;
+    const N = 512;
+    const K = 128;
+    const R = 4096;
+    const ids = try sortedIds(g.a, R, E, 35);
+    defer g.a.free(ids);
+    const inds = try g.fromSlice(u32, ids, &.{R});
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 35)});
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ R, K }, 2, .bfloat16, 0, 1, key });
+    const sc = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 0.1, key });
+    const bi = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ E, N, K / 64 }, 3, .bfloat16, 0, 1, key });
+    const codes = try g.a.alloc(u32, E * N * K / 8);
+    defer g.a.free(codes);
+    var prng = std.Random.DefaultPrng.init(35);
+    prng.random().bytes(std.mem.sliceAsBytes(codes));
+    const wide = try repack(g.a, codes, K, 4, 8);
+    defer g.a.free(wide);
+    const w = try g.fromSlice(u32, codes, &.{ E, N, K / 8 });
+    const w8 = try g.fromSlice(u32, wide, &.{ E, N, K / 4 });
+    const got = try g.adopt((try sortedGatherAffine(g.s, x, w, sc, bi, inds, 4, 64)) orelse return error.Declined);
+    const ref = try g.adopt((try sortedGatherAffine(g.s, x, w8, sc, bi, inds, 8, 64)) orelse return error.Declined);
+    try ops.expectBitEqual(got, ref);
+    try testing.expectEqual(@as(c_int, 1), affineSplits(N / BN, E, true));
 }
