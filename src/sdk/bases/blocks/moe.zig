@@ -875,11 +875,15 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         if (act == null) {
             mapped_gate = if (try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, gate.w, gate.s, gate.b, idx, gq.bits, gq.group_size, gq.mode.isFp4(), nax, g.s)) |y| try g.adopt(y) else null;
             mapped_up = if (try gather_qmm_nax.sortedGatherMapped(x_tok, row_map, up.w, up.s, up.b, idx, uq.bits, uq.group_size, uq.mode.isFp4(), nax, g.s)) |y| try g.adopt(y) else null;
-            if (mapped_gate == null or mapped_up == null) {
-                mapped_gate = null;
-                mapped_up = null;
-            }
         }
+    } else if (blocked and is_sorted and mlx.cudaAvailable() and gq.mode == .affine and uq.mode == .affine) {
+        const row_map = try g.astype(lhs, .uint32);
+        mapped_gate = if (try moe_prefill_cuda.sortedGatherAffineMapped(g.s, x_flat, row_map, gate.w, gate.s, gate.b, idx, gq.bits, gq.group_size)) |y| try g.adopt(y) else null;
+        mapped_up = if (try moe_prefill_cuda.sortedGatherAffineMapped(g.s, x_flat, row_map, up.w, up.s, up.b, idx, uq.bits, uq.group_size)) |y| try g.adopt(y) else null;
+    }
+    if (mapped_gate == null or mapped_up == null) {
+        mapped_gate = null;
+        mapped_up = null;
     }
     if (act == null and mapped_gate == null and mlx.cudaAvailable() and w.clamp_limit == 0 and
         up.expert_scale.ctx == null and gq.mode == uq.mode and (gq.mode == .nvfp4 or gq.mode == .mxfp8))
