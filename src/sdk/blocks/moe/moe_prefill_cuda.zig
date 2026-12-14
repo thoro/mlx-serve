@@ -38,7 +38,7 @@ const GU_SOURCE = kernelSource("kernels/moe/moe_prefill_cuda_gu.cu");
 
 /// MLX's sorted gather runs `qmm_sm80` only from 16 rows and 4 rows per expert on average
 /// (`supports_gather_qmm_rhs_sm80`); below that its mat-vec sums in another order, so we decline too.
-fn mlxTakesExpertPath(rows: c_int, experts: c_int) bool {
+pub fn mlxTakesExpertPath(rows: c_int, experts: c_int) bool {
     return rows >= 16 and experts > 0 and @divTrunc(rows, experts) >= 4;
 }
 

@@ -29,6 +29,7 @@ const gather_qmm_nax = @import("../../blocks/moe/gather_qmm_nax.zig");
 const down_reduce = @import("../../blocks/moe/down_reduce.zig");
 const verify_kernels = @import("../../blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../blocks/moe/experts.zig").gatherExpertMm;
+const f16PrefillEnabled = @import("../../blocks/linear/prefill_dq_gemm.zig").f16PrefillEnabled;
 const verifyQmmNaxAvailable = @import("../../blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const fused_act = @import("../../blocks/mlp/fused_activations.zig");
 const clampedSwiGLU = @import("../../blocks/mlp/activations.zig").clampedSwiGLU;
@@ -508,6 +509,17 @@ pub fn routedSum(w: *const Moe.Weights, parent: *Graph, x: Array, inds: Array, s
 
 const Summed = struct { sum: Array, shared_fused: bool };
 
+// Below the sorted GEMM threshold both orders run the same per-pair affine mat-vec on GB10.
+fn directAffine(w: *const Moe.Weights, s: ops.Stream, rows: c_int, k: c_int) bool {
+    if (rows < 2 or rows > 8 or !mlx.cudaAvailable() or f16PrefillEnabled()) return false;
+    if (moe_prefill_cuda.mlxTakesExpertPath(rows * k, w.experts)) return false;
+    inline for (.{ w.gate, w.up, w.down }) |b| {
+        if (b.qp.mode != .affine or b.s.ctx == null or b.b.ctx == null or b.expert_scale.ctx != null) return false;
+    }
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    return cc[0] == 12 and cc[1] == 1 and mlx.streamOnGpuDevice(s);
+}
+
 /// The routed experts' sum; `shared_fused` when the kernel added the shared expert (`shared_down`) itself. `slots`: `w`'s
 /// banks hold a streamed call's experts, whose sorted arm runs on the call's slot banks (`sortedSlots`). `hoist`: the
 /// shared expert a streamed source's decode call takes (`hoistsShared`).
@@ -557,7 +569,7 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
         reduced = true;
     } else if (cuda_fmt != null and try cudaDecode(w, g, &out, x, r, cuda_fmt.?)) {
         reduced = true;
-    } else if (do_sort) {
+    } else if (do_sort and (slots != null or !directAffine(w, g.s, B * S, K))) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         const s = if (slots) |sc| try sortedSlots(w, g, x, r, sc.sl, sc.n, B, S, D, K) else try sorted(w, g, x, r, B, S, D, K);
         out = s.out;
@@ -568,8 +580,15 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
         const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
         const gate = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.gate, .{ .ctx = null }, r.inds, false)});
         const up = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.up, .{ .ctx = null }, r.inds, false)});
-        const act = try g.expandDims(try geglu(w, g, gate, up), -2);
-        out = try g.call(mlx.mlx_squeeze, .{try expertMm(g, act, &w.down, .{ .ctx = null }, r.inds, false)});
+        const hidden = try geglu(w, g, gate, up);
+        // A multi-row gather needs both batch and sequence axes, even when one is a singleton.
+        const act = if (B * S == 1) try g.expandDims(hidden, -2) else try g.reshape(hidden, &.{ B, S, K, 1, -1 });
+        const down = try expertMm(g, act, &w.down, .{ .ctx = null }, r.inds, false);
+        out = if (B * S == 1) try g.call(mlx.mlx_squeeze, .{down}) else try g.reshape(down, &.{ B, S, K, D });
+        if (B * S > 1 and !direct_affine_logged) {
+            direct_affine_logged = true;
+            log.info("[moe] CUDA direct affine gather engaged (rows={d}, top-{d})\n", .{ B * S, K });
+        }
     }
 
     return .{ .sum = if (reduced) out else try g.sum(try g.mul(out, try g.expandDims(r.scores, -1)), -2, false), .shared_fused = shared_fused };
@@ -1254,6 +1273,7 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
     return g.take(try g.concat(parts.items, 0), try g.fromSlice(u32, inv, &.{@intCast(m)}), 0);
 }
 
+var direct_affine_logged = false;
 var route_pack_logged = false;
 var prefill_reduce_logged = false;
 
@@ -1809,4 +1829,45 @@ test "moe: mlpLastRow over a format bank that sums each row by itself is mlp's l
     try testing.expect((try mlpLastRow(&w, &g, try g.sliceAxis(x, 1, 0, 1), 8)) == null);
     w.route_scale = try g.fromSlice(f32, &bias, &.{E});
     try testing.expect((try mlpLastRow(&w, &g, x, 8)) == null);
+}
+
+test "moe_cuda: small affine batches skip sorting and keep the sorted gather's bits" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const testing = std.testing;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(35);
+    const E = 16;
+    const D = 256;
+    const I = 128;
+    const K = 8;
+    var banks: [3]Bank = undefined;
+    for (&banks, [_]c_int{ I, I, D }, [_]c_int{ D, D, I }) |*bank, n, k| {
+        const a = try testAffine(&g, &prng, E * n, k);
+        bank.* = .{
+            .w = try g.reshape(a.w, &.{ E, n, -1 }),
+            .s = try g.reshape(a.s, &.{ E, n, -1 }),
+            .b = try g.reshape(a.b, &.{ E, n, -1 }),
+            .qp = .{ .bits = 4, .group_size = 64 },
+        };
+    }
+    const w: Moe.Weights = .{ .router = .{ .w = .{ .ctx = null } }, .route = .softmax, .gate = banks[0], .up = banks[1], .down = banks[2], .top_k = K, .experts = E };
+    var xs: [4 * D]f32 = undefined;
+    var ids: [4 * K]u32 = undefined;
+    var scores: [4 * K]f32 = undefined;
+    for (&xs) |*v| v.* = prng.random().floatNorm(f32);
+    for (&ids, &scores, 0..) |*id, *score, i| {
+        id.* = @intCast((i * 7 + i / K) % E);
+        score.* = prng.random().float(f32);
+    }
+    for ([_]c_int{ 1, 2, 4 }) |b| {
+        const n = @divExact(4, b);
+        const x = try g.astype(try g.fromSlice(f32, &xs, &.{ b, n, D }), .bfloat16);
+        const r = Routed{ .inds = try g.fromSlice(u32, &ids, &.{ b, n, K }), .scores = try g.astype(try g.fromSlice(f32, &scores, &.{ b, n, K }), .bfloat16) };
+        const before = gather_qmv_rows.moeStats().moe_sorted_layers;
+        const got = try routedSum(&w, &g, x, r.inds, r.scores);
+        const ref = try sorted(&w, &g, x, r, b, n, D, K);
+        try ops.expectBitEqual(got, try g.sum(try g.mul(ref.out, try g.expandDims(r.scores, -1)), -2, false));
+        try testing.expectEqual(before, gather_qmv_rows.moeStats().moe_sorted_layers);
+    }
 }
