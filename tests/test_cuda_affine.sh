@@ -23,26 +23,26 @@ int main() {
     auto a = array(data.begin(), {int(data.size())}, bfloat16);
     return reshape(slice(a, {offset}, {int(data.size())}), {m, k});
   };
-  for (int k : {5120, 17408, 1088}) {
-    auto q = quantize(matrix(513, k), 64, 4);
+  auto emit = [](array y) {
+    y.eval();
+    return std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) == y.nbytes();
+  };
+  struct Shape { int n, k; };
+  constexpr Shape shapes[] = {{17408, 5120}, {5120, 17408}, {5120, 5120}, {513, 1088}};
+  for (auto [n, k] : shapes) {
+    auto q = quantize(matrix(n, k), 64, 4);
     auto storage = concatenate({zeros({1}, uint32), flatten(q[0])});
     auto shifted = reshape(slice(storage, {1}, {int(storage.size())}), q[0].shape());
     for (int m = 1; m <= 6; ++m) {
       // Include contiguous slices starting one 32-bit word past the allocation.
       for (int view : {0, 1, 2}) {
         auto x = matrix(m, k, view == 1 ? 2 : 0);
-        auto y = quantized_matmul(x, view == 2 ? shifted : q[0], q[1], q[2], true, 64, 4);
-        y.eval();
-        if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
+        if (!emit(quantized_matmul(x, view == 2 ? shifted : q[0], q[1], q[2], true, 64, 4))) return 1;
       }
     }
-  }
-  for (int k : {5120, 17408}) {
-    auto q = quantize(matrix(5120, k), 64, 4);
+    if (n == 513) continue;
     for (int m : {223, 224, 256, 320, 384, 448, 475, 511, 512, 2011, 2048, 4096}) {
-      auto y = quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 4);
-      y.eval();
-      if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
+      if (!emit(quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 4))) return 1;
     }
   }
 }
