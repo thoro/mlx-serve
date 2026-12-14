@@ -1,0 +1,19 @@
+Select the existing 128-row tile for wide dense GB10 prefill projections.
+Both tiles use the same MMA reduction order.
+
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+@@ -57,6 +57,11 @@
+     cu::CommandEncoder& encoder) {
+   auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
++  // GB10 amortizes unpacking across 128 rows even below the usual wave cutoff.
++  const bool gb10_dense = l == 1 && m >= 224 && n >= 4096 && k >= 4096 &&
++      bits == 4 && group_size == 64 && mode == QuantizationMode::Affine &&
++      x.dtype() == bfloat16 && encoder.device().compute_capability_major() == 12 &&
++      encoder.device().compute_capability_minor() == 1;
+   bool large_tiles = !lhs_indices && !rhs_indices &&
+-      use_128_row_tiles(m, n, k, l, encoder.device());
++      (gb10_dense || use_128_row_tiles(m, n, k, l, encoder.device()));
+   auto cta_tiler = make_cta_tiler(m, group_size, large_tiles ? 128 : 64);
+   int tile_m = cute::size<0>(cta_tiler);

@@ -5,7 +5,7 @@ ref=${1:?pass the reference lib/mlx directory}
 stage=${2:-lib/mlx}
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
-cat >"$work/qmv.cpp" <<'CPP'
+cat >"$work/affine.cpp" <<'CPP'
 #include "mlx/mlx.h"
 #include <cstdio>
 #include <random>
@@ -37,11 +37,19 @@ int main() {
       }
     }
   }
+  for (int k : {5120, 17408}) {
+    auto q = quantize(matrix(5120, k), 64, 4);
+    for (int m : {223, 224, 256, 320, 384, 448, 475, 511, 512, 2011}) {
+      auto y = quantized_matmul(matrix(m, k), q[0], q[1], q[2], true, 64, 4);
+      y.eval();
+      if (std::fwrite(y.data<bfloat16_t>(), 1, y.nbytes(), stdout) != y.nbytes()) return 1;
+    }
+  }
 }
 CPP
-"${CXX:-c++}" -std=c++20 -I"$stage/include" "$work/qmv.cpp" -L"$stage/lib" -lmlx -o "$work/qmv"
-run() { LD_LIBRARY_PATH="$1/lib:${LD_LIBRARY_PATH:-}" "$work/qmv"; }
+"${CXX:-c++}" -std=c++20 -I"$stage/include" "$work/affine.cpp" -L"$stage/lib" -lmlx -o "$work/affine"
+run() { LD_LIBRARY_PATH="$1/lib:${LD_LIBRARY_PATH:-}" "$work/affine"; }
 run "$ref" >"$work/ref" || { rc=$?; [[ $rc == 77 ]] && { echo 'SKIP (requires GB10)'; exit 0; }; exit "$rc"; }
 run "$stage" >"$work/new"
 cmp "$work/ref" "$work/new"
-echo "PASS GB10 affine qmv matches the reference"
+echo "PASS GB10 affine qmv and qmm match the reference"

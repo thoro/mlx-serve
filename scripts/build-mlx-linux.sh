@@ -124,6 +124,12 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sorted-gather-experts.patch"
   fi
+  echo "== patch mlx: CUDA dense prefill tiles on GB10"
+  if grep -q 'gb10_dense' "$MLX_SOURCE/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu"; then
+    echo "   dense prefill: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-gb10.patch"
+  fi
   echo "== patch mlx: CUDA graphs switch at runtime (mlx_cuda_set_graphs)"
   if grep -q 'mlx_cuda_set_graphs' "$MLX_SOURCE/mlx/backend/cuda/device.cpp"; then
     echo "   graphs switch: already applied"
