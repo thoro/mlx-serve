@@ -2,6 +2,8 @@
 //! Owns gatherExpertMm.
 
 const std = @import("std");
+const env = @import("../../../env.zig");
+const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const foreign = @import("../../quant/foreign.zig");
 const gather_qmm_nax = @import("gather_qmm_nax.zig");
@@ -19,6 +21,30 @@ const pdg = @import("../linear/prefill_dq_gemm.zig");
 const vqmm = @import("../linear/verify_qmm_nax.zig");
 const Scope = @import("../../../mlx/scope.zig").Scope;
 const maxAbsDiffF32 = @import("../../testing/parity.zig").maxAbsDiffF32;
+const bf16BitsEqual = @import("../../testing/parity.zig").bf16BitsEqual;
+
+// MLX gates even the BF16 tensor-op tile on TF32 and passes K*N as a signed int.
+fn groupedBf16Eligible(cc: [2]u8, tf32: ?[*:0]const u8, expert_size: usize) bool {
+    return cc[0] == 12 and cc[1] == 1 and device.tf32ValueOn(std.mem.span(tf32 orelse "1")) and
+        expert_size <= std.math.maxInt(c_int);
+}
+
+fn cudaGroupedBf16(x: mlx.mlx_array, w: mlx.mlx_array, rhs: mlx.mlx_array, s: mlx.mlx_stream) !bool {
+    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or rhs.ctx == null) return false;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return false;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    if (xs.len != 3 or xs[1] != 1 or !std.mem.eql(c_int, mlx.getShape(rhs), xs[0..1])) return false;
+    if (ws.len != 3 or ws[0] <= 0 or ws[0] > 1024) return false;
+    // Small groups cost more to tile than to run as individual matrix-vector products.
+    const min_rows_per_expert = 10;
+    if (xs[0] < min_rows_per_expert * ws[0]) return false;
+    const expert_size = @as(usize, @intCast(ws[1])) * @as(usize, @intCast(ws[2]));
+    if (!groupedBf16Eligible(device.device().cuda_cc, env.get(.MLX_ENABLE_TF32), expert_size)) return false;
+    // A lazy transpose only exposes its real stride after evaluation. Sliced banks can have gaps.
+    if (!mlx.arrayIsAvailable(w)) try mlx.check(mlx.mlx_array_eval(w));
+    return mlx.mlx_array_strides(w)[0] == expert_size;
+}
 
 /// Gathered matmul for MoE expert dispatch — handles both quantized and dense bf16.
 /// Quantized (sc.ctx != null): mlx_gather_qmm with transpose_w=true, w stored [E,out,in].
@@ -32,16 +58,15 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
         return;
     }
     if (sc.ctx == null) {
-        // mlx 0.31.2's `mlx_gather_mm` returns WRONG results with sorted_indices=true
-        // for the dense (non-quantized) path — the quantized `mlx_gather_qmm` honors
-        // the flag correctly, but the dense kernel does not. The sorted-indices flag is
-        // only a performance hint (rhs_indices ARE sorted here), so forcing false is
-        // always numerically correct; it just forgoes the sorted-stream optimization.
-        // Without this, dense bf16 MoE prefill (the sorted path, S>1) produced fluent
-        // but semantically-wrong output (e.g. Qwen3.6-35B-A3B-bf16 calling clean prompts
-        // "jumbled"). Verified byte-identical to mlx-lm once forced false. `sorted` is
-        // still honored by the quantized branch below, where gather_qmm handles it
-        // correctly.
+        const grouped = sorted and lhs_idx.ctx == null and try cudaGroupedBf16(x, w, rhs_idx, s);
+        if (grouped) {
+            // The grouped kernel also assumes consecutive activation rows.
+            var packed_x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(packed_x);
+            try mlx.check(mlx.mlx_contiguous(&packed_x, x, false, s));
+            return mlx.check(mlx.mlx_gather_mm(res, packed_x, w, lhs_idx, rhs_idx, true, s));
+        }
+        // The sorted hint changes reduction order. Keep Metal on its validated path.
         try mlx.check(mlx.mlx_gather_mm(res, x, w, lhs_idx, rhs_idx, false, s));
     } else {
         if (sorted and lhs_idx.ctx == null and (mode == .affine or mode.isFp4())) {
@@ -807,5 +832,62 @@ test "gatherExpertMm nvfp4 matches per-expert dequantized reference" {
         try testReadF32(quant, &quant_host, s);
 
         for (0..N * OUT) |i| try testing.expectApproxEqAbs(gt[i], quant_host[i], 5e-2);
+    }
+}
+
+test "moe_cuda: gatherExpertMm requires sm_121 and TF32 for grouped bf16" {
+    try testing.expect(groupedBf16Eligible(.{ 12, 1 }, null, 512 * 2048));
+    try testing.expect(groupedBf16Eligible(.{ 12, 1 }, "1", 512 * 2048));
+    try testing.expect(!groupedBf16Eligible(.{ 12, 1 }, "0", 512 * 2048));
+    try testing.expect(!groupedBf16Eligible(.{ 12, 0 }, "1", 512 * 2048));
+    try testing.expect(!groupedBf16Eligible(.{ 6, 1 }, null, 512 * 2048));
+}
+
+test "moe_cuda: gatherExpertMm grouped bf16 batch stride fits a signed int" {
+    try testing.expect(groupedBf16Eligible(.{ 12, 1 }, null, (1 << 31) - 1));
+    try testing.expect(!groupedBf16Eligible(.{ 12, 1 }, null, 32768 * 65536));
+}
+
+test "moe_cuda: gatherExpertMm groups sorted bf16 rows with a singleton axis and empty experts" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(4771);
+    const rows = try sc.keep(try testRandWeightBf16(prng.random(), &.{ 256, 512 }, s));
+    var x = mlx.mlx_array_new();
+    _ = try sc.res(mlx.mlx_expand_dims(&x, rows, -2, s), &x);
+    var ids: [256]i32 = undefined;
+    @memset(ids[0..193], 1);
+    @memset(ids[193..255], 4);
+    ids[255] = 6;
+    const rhs = try sc.astype(try sc.fromI32(&ids, &.{ids.len}), .uint32);
+    const bank = try sc.keep(try testRandWeightBf16(prng.random(), &.{ 8, 128, 512 }, s));
+    for ([_]mlx.mlx_array{ bank, try sc.slice(bank, 1, 64, 128) }, 0..) |weights, i| {
+        const w = try sc.keep(try transposeBf16Weight(weights, s));
+        try testing.expect(!mlx.arrayIsAvailable(w));
+        var first = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(first);
+        try gatherExpertMm(&first, x, w, .{}, .{}, .{}, rhs, 0, 0, .affine, true, s);
+        try mlx.check(mlx.mlx_array_eval(first));
+        var scalar = mlx.mlx_array_new();
+        _ = try sc.res(mlx.mlx_gather_mm(&scalar, x, w, .{}, rhs, false, s), &scalar);
+        const truth = try sc.matmul(try sc.astype(x, .float32), try sc.astype(try sc.take(w, rhs), .float32));
+        const baseline = try testErrVsTruth(scalar, truth, s);
+        // Only a packed bank has the expert stride assumed by CUDA's grouped GEMM.
+        var expected = mlx.mlx_array_new();
+        const cc = device.device().cuda_cc;
+        const grouped = i == 0 and cc[0] == 12 and cc[1] == 1 and device.tf32ValueOn(env.span(.MLX_ENABLE_TF32) orelse "1");
+        _ = try sc.res(mlx.mlx_gather_mm(&expected, x, w, .{}, rhs, grouped, s), &expected);
+        const strided = try sc.slice(try sc.concat(&.{ x, x }, 1), 1, 0, 1);
+        for ([_]mlx.mlx_array{ x, strided }) |input| {
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            try gatherExpertMm(&got, input, w, .{}, .{}, .{}, rhs, 0, 0, .affine, true, s);
+            const err = try testErrVsTruth(got, truth, s);
+            try testing.expect(err.rms <= 1.001 * baseline.rms and err.max < 0.04);
+            try testing.expect(try bf16BitsEqual(first, got));
+            try testing.expect(try bf16BitsEqual(got, expected));
+        }
     }
 }
