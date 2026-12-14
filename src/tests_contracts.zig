@@ -119,4 +119,5 @@ test {
     _ = @import("sdk/blocks/dit/w8a8_bill.zig");
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
 }
