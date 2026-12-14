@@ -1,4 +1,9 @@
-// Each warp writes four columns for three adjacent assignments, splitting at an expert boundary.
+// Gate and up share a launch at decode, with one input row per top-8 group.
+#if PAIRED
+if (blockIdx.z) {
+  w = w2; sc = sc2; bi = bi2; out = out2;
+}
+#endif
 const auto warp = cg::tiled_partition<32>(cg::this_thread_block());
 const int n = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * COLS;
 const int start = blockIdx.y * ROWS;
@@ -19,7 +24,7 @@ for (int r = start; r < end;) {
     }
   }
   // Limit register pressure for the long projection.
-#pragma unroll (K == 704 ? 2 : 1)
+#pragma unroll (ROWS == 1 ? 6 : K == 704 ? 2 : 1)
   for (int base = 0; base < K; base += 512) {
     const int k = base + 16 * warp.thread_rank();
     // MLX gather_qmv keeps 16 bf16 sums per lane and reduces them in order in float.
@@ -27,7 +32,7 @@ for (int r = start; r < end;) {
       Pair xv[ROWS][8];
 #pragma unroll
       for (int j = 0; j < ROWS; ++j) {
-        const auto* xp = reinterpret_cast<const Pair*>(x + min(r + j, end - 1) * K + k);
+        const auto* xp = reinterpret_cast<const Pair*>(x + (PAIRED ? r / 8 : min(r + j, end - 1)) * K + k);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
           const auto v = unsafe_load_vector<4>(xp, i);

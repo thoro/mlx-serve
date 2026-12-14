@@ -251,11 +251,16 @@ test "kernel contract gemma4: the declared launch is the shipped wrapper's, byte
     }
 }
 
-test "gemma4_cuda: kernel contract for sorted affine gather on sm_121" {
-    const launch_info = kc.limits.CudaLaunch{ .name = "msv_gemma4_gather", .threads = @import("gather_cuda.zig").threads };
+test "gemma4_cuda: kernel contract for affine expert gathers on sm_121" {
+    const gather = @import("gather_cuda.zig");
     var notes: std.ArrayList(u8) = .empty;
     defer notes.deinit(std.testing.allocator);
     const gb10 = kc.limits.target(121).?;
-    const problems = try kc.limits.cuda(launch_info, .{ .regs = gb10.regs_thread, .static = 0 }, gb10, &notes, std.testing.allocator);
-    try std.testing.expectEqual(0, problems);
+    for ([_]kc.limits.CudaLaunch{
+        .{ .name = "msv_gemma4_gather", .threads = @max(gather.threads, gather.decode_threads) },
+        .{ .name = "msv_gemma4_gate_up", .threads = gather.decode_threads },
+    }) |info| {
+        const problems = try kc.limits.cuda(info, .{ .regs = gb10.regs_thread, .static = 0 }, gb10, &notes, std.testing.allocator);
+        try std.testing.expectEqual(0, problems);
+    }
 }
