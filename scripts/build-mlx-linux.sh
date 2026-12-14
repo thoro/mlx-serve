@@ -94,6 +94,10 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sdpa-head-dim-256-512.patch"
   fi
+  echo "== patch mlx: GB10 attention on oversized KV allocations"
+  if ! git -C "$MLX_SOURCE" apply --reverse --check -p1 "$ROOT/patches/mlx-cuda-sdpa-kv-capacity.patch" 2>/dev/null; then
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sdpa-kv-capacity.patch"
+  fi
   echo "== patch mlx: CUDA quantized matmul reads the weights once for all rows and batches"
   if grep -q 'fold the batches into rows' "$MLX_SOURCE/mlx/backend/cuda/quantized/quantized.cpp"; then
     echo "   qmm: already applied"

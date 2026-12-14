@@ -237,6 +237,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // The round policy replaces the serial fallback: a round with no drafts is the verify
     // forward at one row, so DFlash resumes whenever drafting pays again.
     if (self.dflash_pol != null and !policy_draft) round_width = 0;
+    round_width = limitDrafts(self.xfm, &self.ctx, round_width);
     self.dflash_round_width = round_width;
     if (round_width == 0 and self.dflash_pol == null) {
         const tok_opt = try self.next(allocator);
@@ -1016,6 +1017,16 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
 /// Longest copied continuation a round verifies: the fused row kernels reach 16 rows.
 pub const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
 
+/// cuDNN's reduction depends on the KV capacity. A rejected suffix must not grow it
+/// before serial decode would. A full buffer grows on the mandatory first token.
+pub fn limitDrafts(xfm: *const Transformer, ctx: *const transformer_mod.ForwardCtx, drafts: u32) u32 {
+    if (drafts == 0 or !xfm.config.modelopt or !xfm.config.isQwen4()) return drafts;
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    if (cc[0] != 12 or cc[1] != 1 or !mlx.streamOnGpuDevice(xfm.s)) return drafts;
+    const room = ctx.cache.residentCapacityTokens() -| ctx.moe_seq_offset.*;
+    return if (room == 0) drafts else @intCast(@min(drafts, room - 1));
+}
+
 /// Rows for a copy round whose draft came from the recall record: priced by
 /// the record's own landing bands (the band its last proposal matched in),
 /// against this request's measured plain cost. `pol.copy` is deliberately
@@ -1053,7 +1064,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     }
     const f = found orelse return null;
     if (f.suffix < mtp_lookup.MIN_SUFFIX or f.draft.len == 0) return null;
-    const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
+    const avail: usize = @min(f.draft.len, limitDrafts(self.xfm, &self.ctx, DFLASH_COPY_MAX), @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
         recordRowsFor(&self.recall.?, avail, pol.plain.ms)

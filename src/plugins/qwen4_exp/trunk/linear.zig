@@ -8,6 +8,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
+const verify_dense = @import("verify_dense.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
@@ -36,6 +37,11 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
+    if (sc.ctx == null and verify_dense.enabled(self)) {
+        const wt = try transposeBf16Weight(w, self.s);
+        defer _ = mlx.mlx_array_free(wt);
+        if (try verify_dense.project(self.s, x, wt)) |y| return y;
+    }
     const k = lastDim(x);
     const qp = self.quantParamsHinted(w, sc, k);
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
@@ -52,11 +58,22 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
 pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(self.lm_head_w)) |ext| return ext.matmul(x, self.s);
     if (self.lm_head_s.ctx == null) {
+        if (verify_dense.enabled(self)) if (try verify_dense.project(self.s, x, self.lm_head_w)) |y| return y;
         const wt = try transposeBf16Weight(self.lm_head_w, self.s);
         defer _ = mlx.mlx_array_free(wt);
         var result = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_matmul(&result, x, wt, self.s));
         return result;
+    }
+    // MLX switches the MXFP8 head from row_dot to a tiled GEMM past eight rows.
+    if (verify_dense.enabled(self) and mlx.getShape(x).len == 3 and mlx.getShape(x)[1] > 8) {
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const first = try g.sliceAxis(x, 1, 0, 8);
+        const rest = try g.sliceAxis(x, 1, 8, mlx.getShape(x)[1]);
+        const a = try g.adopt(try self.qmatmul(first, self.lm_head_w, self.lm_head_s, self.lm_head_b));
+        const b = try g.adopt(try self.qmatmul(rest, self.lm_head_w, self.lm_head_s, self.lm_head_b));
+        return g.escape(try g.concat(&.{ a, b }, 1));
     }
     return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
 }

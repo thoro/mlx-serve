@@ -455,6 +455,7 @@ pub fn gatedDeltaNetProjected(
             .seq = seq_len,
             .batch = batch,
             .gate = true,
+            .table = @import("verify_dense.zig").enabled(self),
             .g_dtype = gdn_decode.gateDtype(mlx.mlx_array_dtype(qkv), self.ssmStateDtype()),
         }) catch null) orelse break :blk;
         // Spec-capture rollback slices the conv INPUT; build the concat
