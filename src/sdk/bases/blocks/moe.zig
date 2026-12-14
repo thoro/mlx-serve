@@ -509,9 +509,11 @@ pub fn routedSum(w: *const Moe.Weights, parent: *Graph, x: Array, inds: Array, s
 
 const Summed = struct { sum: Array, shared_fused: bool };
 
+const GB10_DIRECT_MAX_ROWS = 8;
+
 // Below the sorted GEMM threshold both orders run the same per-pair affine mat-vec on GB10.
 fn directAffine(w: *const Moe.Weights, s: ops.Stream, rows: c_int, k: c_int) bool {
-    if (rows < 2 or rows > 8 or !mlx.cudaAvailable() or f16PrefillEnabled()) return false;
+    if (rows < 2 or rows > GB10_DIRECT_MAX_ROWS or !mlx.cudaAvailable() or f16PrefillEnabled()) return false;
     if (moe_prefill_cuda.mlxTakesExpertPath(rows * k, w.experts)) return false;
     inline for (.{ w.gate, w.up, w.down }) |b| {
         if (b.qp.mode != .affine or b.s.ctx == null or b.b.ctx == null or b.expert_scale.ctx != null) return false;
@@ -1841,37 +1843,43 @@ test "moe_cuda: small affine batches skip sorting and keep the sorted gather's b
     var g = Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
     var prng = std.Random.DefaultPrng.init(35);
-    const E = 16;
-    const D = 256;
-    const I = 128;
+    const E = 256;
+    const D = 2048;
+    const I = 512;
     const K = 8;
     var banks: [3]Bank = undefined;
     for (&banks, [_]c_int{ I, I, D }, [_]c_int{ D, D, I }) |*bank, n, k| {
-        const a = try testAffine(&g, &prng, E * n, k);
+        const key = try g.call(mlx.mlx_random_key, .{prng.random().int(u64)});
+        const scales = [_]c_int{ E, n, @divExact(k, 64) };
         bank.* = .{
-            .w = try g.reshape(a.w, &.{ E, n, -1 }),
-            .s = try g.reshape(a.s, &.{ E, n, -1 }),
-            .b = try g.reshape(a.b, &.{ E, n, -1 }),
+            .w = try g.call(mlx.mlx_random_bits, .{ &[_]c_int{ E, n, @divExact(k, 8) }, 3, 4, key }),
+            .s = try g.call(mlx.mlx_random_normal, .{ &scales, 3, .bfloat16, 0, 0.01, key }),
+            .b = try g.call(mlx.mlx_random_normal, .{ &scales, 3, .bfloat16, 0, 0.05, key }),
             .qp = .{ .bits = 4, .group_size = 64 },
         };
     }
     const w: Moe.Weights = .{ .router = .{ .w = .{ .ctx = null } }, .route = .softmax, .gate = banks[0], .up = banks[1], .down = banks[2], .top_k = K, .experts = E };
-    var xs: [4 * D]f32 = undefined;
-    var ids: [4 * K]u32 = undefined;
-    var scores: [4 * K]f32 = undefined;
+    var xs: [GB10_DIRECT_MAX_ROWS * D]f32 = undefined;
+    var ids: [GB10_DIRECT_MAX_ROWS * K]u32 = undefined;
+    var scores: [GB10_DIRECT_MAX_ROWS * K]f32 = undefined;
     for (&xs) |*v| v.* = prng.random().floatNorm(f32);
     for (&ids, &scores, 0..) |*id, *score, i| {
-        id.* = @intCast((i * 7 + i / K) % E);
+        id.* = @intCast(((i % K) * 31 + (i / K) % 3) % E);
         score.* = prng.random().float(f32);
     }
-    for ([_]c_int{ 1, 2, 4 }) |b| {
-        const n = @divExact(4, b);
-        const x = try g.astype(try g.fromSlice(f32, &xs, &.{ b, n, D }), .bfloat16);
-        const r = Routed{ .inds = try g.fromSlice(u32, &ids, &.{ b, n, K }), .scores = try g.astype(try g.fromSlice(f32, &scores, &.{ b, n, K }), .bfloat16) };
+    for (2..GB10_DIRECT_MAX_ROWS + 1) |rows| for (1..rows + 1) |batch| {
+        if (rows % batch != 0) continue;
+        const b: c_int = @intCast(batch);
+        const n: c_int = @intCast(rows / batch);
+        const x = try g.astype(try g.fromSlice(f32, xs[0 .. rows * D], &.{ b, n, D }), .bfloat16);
+        const r = Routed{
+            .inds = try g.fromSlice(u32, ids[0 .. rows * K], &.{ b, n, K }),
+            .scores = try g.astype(try g.fromSlice(f32, scores[0 .. rows * K], &.{ b, n, K }), .bfloat16),
+        };
         const before = gather_qmv_rows.moeStats().moe_sorted_layers;
         const got = try routedSum(&w, &g, x, r.inds, r.scores);
         const ref = try sorted(&w, &g, x, r, b, n, D, K);
         try ops.expectBitEqual(got, try g.sum(try g.mul(ref.out, try g.expandDims(r.scores, -1)), -2, false));
         try testing.expectEqual(before, gather_qmv_rows.moeStats().moe_sorted_layers);
-    }
+    };
 }
