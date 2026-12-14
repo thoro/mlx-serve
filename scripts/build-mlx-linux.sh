@@ -112,11 +112,23 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-row-dot-matvec.patch"
   fi
+  echo "== patch mlx: CUDA aligned affine mat-vec loads on GB10"
+  if grep -q 'bool wide_loads' "$MLX_SOURCE/mlx/backend/cuda/quantized/qmm/qmv.cu"; then
+    echo "   aligned mat-vec: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmv-aligned.patch"
+  fi
   echo "== patch mlx: CUDA sorted expert gather schedules CTAs per expert"
   if grep -q 'qmm_sm80_expert_kernel' "$MLX_SOURCE/mlx/backend/cuda/device/qmm_sm80.cuh"; then
     echo "   per-expert gather: already applied"
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sorted-gather-experts.patch"
+  fi
+  echo "== patch mlx: CUDA dense prefill tiles on GB10"
+  if grep -q 'gb10_dense' "$MLX_SOURCE/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu"; then
+    echo "   dense prefill: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-gb10.patch"
   fi
   echo "== patch mlx: CUDA graphs switch at runtime (mlx_cuda_set_graphs)"
   if grep -q 'mlx_cuda_set_graphs' "$MLX_SOURCE/mlx/backend/cuda/device.cpp"; then

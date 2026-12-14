@@ -1,0 +1,31 @@
+Select the existing 128-row tile for wide dense GB10 prefill projections.
+Both tiles use the same MMA reduction order.
+
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+@@ -57,6 +57,23 @@
+     cu::CommandEncoder& encoder) {
+   auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
++  // GB10 amortizes unpacking across 128 rows even below the usual wave cutoff.
++  constexpr int min_tile_rows = 224;
++  constexpr int min_width = 4096;
++  const bool gb10_dense = l == 1 && m >= min_tile_rows &&
++      n >= min_width && k >= min_width &&
++      bits == 4 && group_size == 64 && mode == QuantizationMode::Affine &&
++      x.dtype() == bfloat16 && encoder.device().compute_capability_major() == 12 &&
++      encoder.device().compute_capability_minor() == 1;
+   bool large_tiles = !lhs_indices && !rhs_indices &&
+-      use_128_row_tiles(m, n, k, l, encoder.device());
++      (gb10_dense || use_128_row_tiles(m, n, k, l, encoder.device()));
++  // Bound the activation working set per pass over N by broadcasting the
++  // same weights across groups of four row tiles.
++  constexpr int min_grouped_rows = 2048;
++  constexpr int group_rows = 512;
++  if (gb10_dense && large_tiles && m >= min_grouped_rows && m % group_rows == 0) {
++    l = m / group_rows;
++    m = group_rows;
++    broadcast_b = true;
++  }
+   auto cta_tiler = make_cta_tiler(m, group_size, large_tiles ? 128 : 64);
+   int tile_m = cute::size<0>(cta_tiler);
