@@ -9,20 +9,6 @@ decided: the measured default stays, the losing opt-in was deleted. Engine code 
 
 ## Sampling
 
-### Prefill width belongs to the transcription
-
-A timed recording changed a word when its pieces decoded together. The concurrent prefill cap split a sibling's
-prompt into smaller chunks, changing its arithmetic before decode. Parallel pieces keep the width that passed
-memory admission. They still yield at boundaries. The file piece prefill test checks both caps and the admitted limit.
-
-### A slot at its limit can still join a batch
-
-Concurrent audio chat requests capped at one token sometimes returned two. The solo step emitted the last token
-and left no lookahead. When another request joined before the next stop check, the batched tick skipped the drain
-and advanced that slot again. Check the output budget before admitting a row without pending work. The format
-corpus covers the boundary and `test_nemotron_batch.sh` checks the HTTP usage count.
-
-
 ### `top_p: 0` masked every token and sampled uniform garbage
 Defect: a literal `top_p: 0` (what clients send for greedy) returned noise over 248k ids. Cause: the nucleus keeps a
 rank while the mass strictly above it is `< top_p`; rank 0 sees 0, so nothing was kept. Fix: the threshold floors at
@@ -1174,6 +1160,26 @@ Defect: any sampled row padded past `1 + m` raised inside mlx-c and failed the w
 1+m rows of a group-padded verify block`.
 
 ## Exact decode, kernel geometry, concurrency
+
+### Prefill width belongs to the transcription
+
+A timed recording changed a word when its pieces decoded together. The concurrent prefill cap split a sibling's
+prompt into smaller chunks, changing its arithmetic before decode. Parallel pieces keep the width that passed
+memory admission. They still yield at boundaries. The file piece prefill test checks both caps and the admitted limit.
+
+### A slot at its limit can still join a batch
+
+Concurrent audio chat requests capped at one token sometimes returned two. The solo step emitted the last token
+and left no lookahead. When another request joined before the next stop check, the batched tick skipped the drain
+and advanced that slot again. Check the output budget before admitting a row without pending work. The format
+corpus covers the boundary and `test_nemotron_batch.sh` checks the HTTP usage count.
+
+### Spare memory can change attention rounding
+
+Identical speech requests diverged on the last prompt token before joining a batch. MLX can reuse a CUDA buffer
+with a spare page. Its allocation size then disagrees with the KV strides, switching cuDNN to vector attention.
+On GB10, `mlx-cuda-sdpa-kv-capacity.patch` also accepts a zero-offset dense cache whose extent fits the buffer.
+The spare-page test in `sdk/bases/blocks/attention.zig` compares identical KV views with different backing sizes.
 
 ### 2-bit GEMV: half2 sums were fast and not exact; a one-chip geometry lost elsewhere
 Defect: the Bonsai GEMV accumulated in half2 (1.55x stock's RMS error under f16, subnormal prescale); later the

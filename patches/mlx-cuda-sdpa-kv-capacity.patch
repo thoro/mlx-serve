@@ -1,0 +1,65 @@
+A spare allocation page can change GB10's choice of attention kernel.
+Check the visible BF16 KV layout for the 32-query-head, 2-KV-head decode.
+Applies after mlx-cuda-sdpa-head-dim-256-512.patch.
+diff --git a/mlx/backend/cuda/scaled_dot_product_attention.cpp b/mlx/backend/cuda/scaled_dot_product_attention.cpp
+--- a/mlx/backend/cuda/scaled_dot_product_attention.cpp
++++ b/mlx/backend/cuda/scaled_dot_product_attention.cpp
+@@ -74,7 +74,8 @@
+     const array& q,
+     const array& k,
+     const array& v,
+-    bool has_arr_mask) {
++    bool has_arr_mask,
++    Stream s) {
+   if (q.shape(2) != 1) {
+     return false;
+   }
+@@ -94,15 +95,27 @@
+     return false;
+   }
+   // Check if k/v are slices from fixed-size kv cache.
+-  auto is_slice = [](const array& kv) {
++  auto is_slice = [&](const array& kv) {
+     // Get pre-sliced sequence length from strides, and check if the buffer
+     // belongs to a contiguous kv cache.
+     if (kv.strides(2) == 0) {
+       return false;
+     }
+     int64_t T_kv = kv.strides(1) / kv.strides(2);
+-    if (kv.size() / kv.shape(2) * T_kv != kv.buffer_size() / kv.itemsize()) {
+-      return false;
++    auto elements = kv.size() / kv.shape(2) * T_kv;
++    auto capacity = kv.buffer_size() / kv.itemsize();
++    if (elements != capacity) {
++      // The CUDA allocator can reuse a larger buffer. A spare page must not
++      // switch a GB10 decode from cuDNN to a different reduction.
++      auto& dev = cu::device(s.device);
++      if (dev.compute_capability_major() != 12 ||
++          dev.compute_capability_minor() != 1 || q.shape(1) != 32 ||
++          kv.shape(0) != 1 || kv.shape(1) != 2 || kv.shape(3) != 128 ||
++          kv.offset() != 0 || kv.strides(3) != 1 || kv.strides(2) != 128 ||
++          kv.strides(1) != T_kv * 128 || kv.dtype() != bfloat16 ||
++          T_kv < kv.shape(2) || elements > capacity) {
++        return false;
++      }
+     }
+     // It is possible to use heuristic to check slices, but for now just make
+     // mlx-lm work.
+@@ -381,7 +394,7 @@
+   }
+
+   // Only use cuDNN for decoding when k/v are slices from fixed-size kv cache.
+-  if ((q.shape(2) == 1) && !use_cudnn_for_decoding(q, k, v, has_arr_mask)) {
++  if ((q.shape(2) == 1) && !use_cudnn_for_decoding(q, k, v, has_arr_mask, s)) {
+     return false;
+   }
+
+@@ -447,7 +460,7 @@
+   // For decoding, unslice k/v and apply padding mask.
+   std::optional<array> seq_len_q;
+   std::optional<array> seq_len_kv;
+-  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value());
++  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value(), s);
+   if (decoding) {
+     int B = q.shape(0);
+     std::vector<int> seq_len_q_vec(B, q.shape(2));

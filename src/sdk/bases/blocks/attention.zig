@@ -130,3 +130,23 @@ pub const BidirAttention = struct {
 fn mxa(a: @import("../../../abi/plugin.zig").Array) Array {
     return .{ .ctx = a.ctx };
 }
+
+test "recurrent batch: GB10 attention ignores a spare allocator page after a slot's KV" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    var g = ops.Graph.init(@import("std").testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 82)});
+    const q = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 32, 1, 128 }, 4, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const shape = [_]c_int{ 1, 2, 512, 128 };
+    try mlx.check(mlx.mlx_clear_cache());
+    const exact = try g.call(mlx.mlx_random_normal, .{ &shape, 4, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const flat = try g.concat(&.{ try g.reshape(exact, &.{-1}), try g.zeros(&.{8192}, .bfloat16) }, 0);
+    const spare = try g.reshape(try g.sliceAxis(flat, 0, 0, 2 * 512 * 128), &shape);
+    for ([_]c_int{ 255, 256, 426, 512 }) |length| {
+        const a = try g.sliceAxis(exact, 2, 0, length);
+        const b = try g.sliceAxis(spare, 2, 0, length);
+        const scale: f32 = 1.0 / @sqrt(128.0);
+        try ops.expectBitEqual(try g.sdpa(q, a, a, scale, .none), try g.sdpa(q, b, b, scale, .none));
+    }
+}
