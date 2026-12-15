@@ -9,6 +9,12 @@ decided: the measured default stays, the losing opt-in was deleted. Engine code 
 
 ## Sampling
 
+### Prefill width belongs to the transcription
+
+A timed recording changed a word when its pieces decoded together. The concurrent prefill cap split a sibling's
+prompt into smaller chunks, changing its arithmetic before decode. Parallel pieces keep the width that passed
+memory admission. They still yield at boundaries. The file piece prefill test checks both caps and the admitted limit.
+
 ### A slot at its limit can still join a batch
 
 Concurrent audio chat requests capped at one token sometimes returned two. The solo step emitted the last token

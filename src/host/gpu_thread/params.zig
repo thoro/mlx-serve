@@ -167,6 +167,8 @@ pub const SubmitParams = struct {
     /// A caller holding other slots must drain one instead of waiting for queue space.
     /// On a failed nonblocking submit the caller still owns its vision embeddings.
     nonblocking: bool = false,
+    /// Sibling pieces must use the same prefill geometry they would have used in isolation.
+    preserve_prefill_width: bool = false,
     prompt_ids: []const u32,
     /// Where the request's events go (`abi.Event`): the host's stream. Null = the slot's own buffer only.
     sink: ?abi.Sink = null,

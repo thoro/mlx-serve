@@ -181,6 +181,7 @@ Spec decode:
 - **A pipelined step is timed as the mean of a run of ticks, a round as its least** (`rounds.Timing`): pipelined ticks
   trade time with each other, and the least tick read the step a quarter short, which prices every round as a loss.
 - **One owner settles the caches after a native drafter's round**, one slot's or a group's (`settleNativeRound`, `NativeDrafter`'s rows rule): the round reports `p0 + n`, every layer that held `p0` rows holds at least that many, the rows past it leave the cache, and `cache.step` and `moe_seq_offset` follow. No other code moves them after a round; a round that breaks the rule fails the request. `Forward.settles_round` tells a plugin the host does it.
+- **Concurrent pieces of one greedy transcription keep their admitted prefill width**. Narrowing for a decoding sibling changes the reduction order and can change words (`prefillWidths`).
 - **A slot joining a decode batch can have already emitted its last token**. Check the budget on entry even with no pipeline to drain (`batchEntry`, `test_nemotron_batch.sh`).
 - **A block decoder checks its ENTRY token first** (`generate.tokenStops`, all five); only an ALL-pad generation declines commit (`commitDeclinesPadOnly`); a cancel mid batched tick still RECORDS the row (`batchedTickAction`).
 - **The token budget is a PRE-COMMIT invariant in every block decoder**; blocks publish through ONE `+= 1` loop.

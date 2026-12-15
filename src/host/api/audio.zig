@@ -132,8 +132,9 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     defer tl.deinit(allocator);
     defer if (aligner) |al| if (al.lm) |m| http_server.launch().global_scheduler.?.release(m);
     const sch = http_server.launch().global_scheduler.?;
-    const batchable = lm.config.?.isNemoSpeech() and lm.config.?.caps().batches_decode and !sch.no_batched_decode;
+    const batchable = own and lm.config.?.caps().batches_decode and !sch.no_batched_decode;
     const window = pieceWindow(batchable, @import("request_options.zig").mtpCapable(lm), form.temperature, sch.max_concurrent);
+    const parallel = window > 1 and ends.len > 1;
     var pending: [max_pieces]Piece = undefined;
     var submitted: usize = 0;
     var consumed: usize = 0;
@@ -148,7 +149,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
         while (submitted < ends.len and submitted - consumed < window) {
             if (stream.peerClosed()) return;
             const from = if (submitted == 0) 0 else ends[submitted - 1];
-            const piece = startPiece(allocator, stream, lm, form, pcm[from..ends[submitted]], submitted > consumed) catch |err| {
+            const piece = startPiece(allocator, stream, lm, form, pcm[from..ends[submitted]], parallel, submitted > consumed) catch |err| {
                 if (err == error.QueueFull and submitted > consumed) break;
                 return err;
             };
@@ -226,7 +227,7 @@ fn pieceWindow(batchable: bool, mtp: bool, temperature: f32, capacity: usize) us
     return std.math.clamp(capacity, 1, max_pieces);
 }
 
-fn startPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32, nonblocking: bool) !?Piece {
+fn startPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32, parallel: bool, nonblocking: bool) !?Piece {
     const config = lm.config.?;
     const tok = lm.tokenizer.?;
     const audio = chat_mod.AudioData{ .samples = std.mem.sliceAsBytes(pcm) };
@@ -270,6 +271,7 @@ fn startPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, for
         .vision_embeddings = slot_ve,
         .media = mm.media,
         .nonblocking = nonblocking,
+        .preserve_prefill_width = parallel,
     }, null, stream) catch |err| {
         if (nonblocking and err == error.QueueFull) return err;
         log.err("  -> {s}\n", .{@errorName(err)});

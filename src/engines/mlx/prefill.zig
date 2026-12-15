@@ -574,10 +574,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    const widths = prefillWidths(req_prefill_chunk, scheduler_mod.decodingCount(sch), scheduler_mod.liveDecodingCount(sch), prefillDecodeShare(), slot.preserve_prefill_width);
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .width = widths.chunk,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -586,6 +587,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
+        .preserve_width = slot.preserve_prefill_width,
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
@@ -660,8 +662,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare())),
+            .pinned_prefill_chunk = widths.chunk,
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, widths.share_cap),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled
@@ -745,6 +747,11 @@ pub fn sumInflightGeneratedTokens(active: anytype) u64 {
     return inflight;
 }
 
+fn prefillWidths(admitted: u32, decoding: usize, live: usize, share: f32, preserve_width: bool) struct { chunk: u32, share_cap: u32 } {
+    if (preserve_width) return .{ .chunk = admitted, .share_cap = 0 };
+    return .{ .chunk = companyPrefillChunk(admitted, decoding), .share_cap = decodeShareAdmissionCap(live, share) };
+}
+
 // ── tests ──
 
 test "module import admission bounds envelope loads and rejects overflowing bills" {
@@ -789,4 +796,15 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "file piece prefill keeps the admitted width when a sibling decodes" {
+    const normal = prefillWidths(4096, 1, 1, 0.25, false);
+    try testing.expectEqual(2048, normal.chunk);
+    try testing.expectEqual(1024, normal.share_cap);
+    for ([_]u32{ 512, 2048, 4096 }) |admitted| {
+        const piece = prefillWidths(admitted, 1, 1, 0.25, true);
+        try testing.expectEqual(admitted, piece.chunk);
+        try testing.expectEqual(0, piece.share_cap);
+    }
 }
