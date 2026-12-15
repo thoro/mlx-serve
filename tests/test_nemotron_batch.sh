@@ -5,7 +5,7 @@
 set -euo pipefail
 if [ "$#" -lt 3 ]; then echo "SKIP: pass the server URL, log and one long or several distinct speech clips"; exit 0; fi
 python3 - "$@" <<'PY'
-import concurrent.futures, json, pathlib, re, sys, threading, urllib.request
+import base64, concurrent.futures, json, pathlib, re, sys, threading, urllib.request
 
 url, log, *clips = sys.argv[1:]
 with urllib.request.urlopen(url + "/v1/models") as response:
@@ -49,4 +49,20 @@ engaged(start)
 for path, got, want in zip(clips, batch, solo):
     assert got == want, path
 print("PASS: concurrent transcripts and word times equal solo results")
+
+def one_token(clip):
+    wav = base64.b64encode(pathlib.Path(clip).read_bytes()).decode()
+    audio = {"type":"input_audio", "input_audio":{"data":wav, "format":"wav"}}
+    body = {"messages":[{"role":"user", "content":[{"type":"text", "text":"Transcribe the audio."}, audio]}],
+            "temperature":0, "max_tokens":1, "enable_thinking":False, "enable_pld":False}
+    req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Content-Type":"application/json"})
+    barrier.wait(timeout=30)
+    with urllib.request.urlopen(req, timeout=600) as response:
+        return json.load(response)["usage"]["completion_tokens"]
+
+with concurrent.futures.ThreadPoolExecutor(len(clips)) as pool:
+    counts = list(pool.map(one_token, clips))
+assert all(n <= 1 for n in counts), counts
+print("PASS: a slot joining a batch respects max_tokens=1")
 PY

@@ -9,6 +9,14 @@ decided: the measured default stays, the losing opt-in was deleted. Engine code 
 
 ## Sampling
 
+### A slot at its limit can still join a batch
+
+Concurrent audio chat requests capped at one token sometimes returned two. The solo step emitted the last token
+and left no lookahead. When another request joined before the next stop check, the batched tick skipped the drain
+and advanced that slot again. Check the output budget before admitting a row without pending work. The format
+corpus covers the boundary and `test_nemotron_batch.sh` checks the HTTP usage count.
+
+
 ### `top_p: 0` masked every token and sampled uniform garbage
 Defect: a literal `top_p: 0` (what clients send for greedy) returned noise over 248k ids. Cause: the nucleus keeps a
 rank while the mass strictly above it is `< top_p`; rank 0 sees 0, so nothing was kept. Fix: the threshold floors at
