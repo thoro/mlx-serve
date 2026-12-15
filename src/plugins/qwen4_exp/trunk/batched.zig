@@ -64,6 +64,8 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         const d: i32 = if (ctxs[i].mrope_pos != null) ctxs[i].mrope_delta else 0;
         off_buf[i] = @as(i32, @intCast(o)) + d;
     }
+    if (self.gb10_oq4e and !capture_ssm and ctxs.len > 1) self.cuda_decode_offsets = off_buf;
+    defer self.cuda_decode_offsets = null;
     const rope_offset_arr = mlx.mlx_array_new_data(off_buf.ptr, &[_]c_int{N}, 1, .int32);
     defer _ = mlx.mlx_array_free(rope_offset_arr);
 

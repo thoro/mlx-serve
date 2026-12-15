@@ -104,7 +104,7 @@ pub fn read(
     if (ush[1] * 32 != R * b or @rem(R, vpw) != 0 or @rem(R, ROWS_TG) != 0 or @rem(R, gs) != 0 or @rem(hidden, COLS_TG) != 0) return null;
     const inj: c_int = @intFromBool(iw.ctx != null);
     const wr: c_int = @intFromBool(pend != null);
-    if (rows < 1 or rows > 16 or mlx.mlx_array_size(x) != @as(usize, @intCast(rows * K)) or mlx.mlx_array_size(nw) != @as(usize, @intCast(K))) return null;
+    if (rows < 1 or rows > @import("../../bases/run.zig").MAX_BATCH_ROWS or mlx.mlx_array_size(x) != @as(usize, @intCast(rows * K)) or mlx.mlx_array_size(nw) != @as(usize, @intCast(K))) return null;
     if (pend) |p| {
         if (mlx.mlx_array_dtype(p.out) != dt or mlx.mlx_array_dtype(p.inj) != dt) return null;
     }
@@ -112,6 +112,8 @@ pub fn read(
     if (nd_kernel == null) nd_kernel = try makeKernel("msv_hc_read_nd", &.{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b" }, &.{ "xn_out", "parts_out", "xs_out" }, ND_SOURCE);
     if (up_kernel == null) up_kernel = try makeKernel("msv_hc_read_up", &.{ "xn_in", "parts_in", "uw_q", "uw_s", "uw_b" }, &.{ "mixed_out", "inj_out" }, UP_SOURCE);
 
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    const planes: c_int = if (rows >= 8 and hidden == 2048 and bits == 8 and cc[0] == 12 and cc[1] == 1 and mlx.getShape(x)[0] == rows) 2 else 1;
     const pr = R + hc;
     const groups = @divExact(R, ROWS_TG) + inj;
     const tmpl = [_]struct { [*:0]const u8, c_int }{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", b }, .{ "INJ", inj }, .{ "WR", wr }, .{ "COLS", COLS_TG } };
@@ -120,12 +122,12 @@ pub fn read(
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
     const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
     var nd_out: [3]mlx.mlx_array = undefined;
-    try launch(nd_kernel.?, &.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, 1 }, 256, &tmpl, dt, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+    try launch(nd_kernel.?, &.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, planes }, 256, &tmpl, dt, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
     defer _ = mlx.mlx_array_free(nd_out[0]);
     defer _ = mlx.mlx_array_free(nd_out[1]);
     errdefer _ = mlx.mlx_array_free(nd_out[2]);
     var upmix: [2]mlx.mlx_array = undefined;
-    try launch(up_kernel.?, &.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), 1 }, 32 * COLS_TG, &tmpl, dt, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
+    try launch(up_kernel.?, &.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), planes }, 32 * COLS_TG, &tmpl, dt, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
     var stream = nd_out[2];
     if (wr == 0) {
         _ = mlx.mlx_array_free(stream);

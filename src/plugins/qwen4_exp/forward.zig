@@ -339,10 +339,54 @@ pub fn forwardQwen4VerifyRows(
     mtp.mtp_verify_moe_group_last_ops = group_ops;
 }
 
+// A one-token tail can share the decode kernels. Split its recurrent state
+// back out before admission takes snapshots or reads an individual slot.
+fn decodeTails(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !bool {
+    if (ctxs.len < 2 or !self.batchedGdnReady(ctxs)) return false;
+    var ids: [MAX_BATCH_ROWS]u32 = undefined;
+    var offsets: [MAX_BATCH_ROWS]u32 = undefined;
+    for (token_rows, ctxs, 0..) |tokens, ctx, i| {
+        if (mlx.mlx_array_size(tokens) != 1 or mlx.mlx_array_dtype(tokens) != .int32) return false;
+        ids[i] = @intCast((mlx.mlx_array_data_int32(tokens) orelse return false)[0]);
+        offsets[i] = @intCast(ctx.moe_seq_offset.*);
+    }
+    const saved = self.persistent_group_state_override;
+    self.persistent_group_state_override = false;
+    defer self.persistent_group_state_override = saved;
+    var hidden: ?[]mlx.mlx_array = null;
+    const logits = try self.forwardMoeBatchedDecode(ids[0..ctxs.len], ctxs, offsets[0..ctxs.len], &hidden);
+    defer self.allocator.free(logits);
+    defer self.allocator.free(hidden.?);
+    for (ctxs, hidden.?) |ctx, row| {
+        defer _ = mlx.mlx_array_free(row);
+        if (ctx.capture_hidden) |target| _ = mlx.mlx_array_set(target, row);
+        if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, row);
+        ctx.moe_seq_offset.* += 1;
+    }
+    @memcpy(out_logits, logits);
+    return true;
+}
+
 /// Several slots' prompt rows in one forward: the per-token blocks run once over the rows laid end to end, each
 /// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
 /// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    // Joining prompts crosses the CUDA expert GEMM threshold. Keep the solo widths
+    // while the scheduler submits and settles the group's states and logits together.
+    if (self.gb10_oq4e) {
+        if (try decodeTails(self, token_rows, ctxs, out_logits)) return;
+        var filled: usize = 0;
+        errdefer for (out_logits[0..filled]) |row| {
+            _ = mlx.mlx_array_free(row);
+        };
+        for (token_rows, ctxs, out_logits) |tokens, ctx, *out| {
+            const all = try self.forwardQwen4With(ctx, tokens);
+            defer _ = mlx.mlx_array_free(all);
+            out.* = try tokenSlice(self.s, all, mlx.getShape(all)[1] - 1, 1);
+            filled += 1;
+        }
+        return;
+    }
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
@@ -776,7 +820,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = back;
     }
-    if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    // A one-token tail needs the same folded HC write as solo decode.
+    // The mixer's pending read leaves that pre-mixer stream in h.
+    const capture_tail = self.cuda_decode_offsets != null and ctx.capture_hidden != null;
+    if (ctx.capture_stream_all != null or (ctx.capture_hidden != null and !capture_tail) or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
     prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
@@ -784,7 +831,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
     // consumes `[B, L, hc*hidden]`, never the mixed 2560 (vLLM/SGLang).
-    if (ctx.capture_hidden) |target| {
+    if (!capture_tail) if (ctx.capture_hidden) |target| {
         const hs = mlx.getShape(h);
         const last = hs[1] - 1;
         const start = [_]c_int{ 0, last, 0 };
@@ -794,10 +841,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         try mlx.check(mlx.mlx_slice(&sliced, h, &start, 3, &stop, 3, &strides, 3, self.s));
         _ = mlx.mlx_array_set(target, sliced);
         _ = mlx.mlx_array_free(sliced);
-    }
+    };
     if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
 
     const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
+    if (capture_tail) _ = mlx.mlx_array_set(ctx.capture_hidden.?, h);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };

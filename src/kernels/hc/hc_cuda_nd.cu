@@ -21,7 +21,7 @@ __shared__ float tgi[8 * HC];
 const int base = s * H;
 const bool down = g < NDG;
 // The down weights do not wait for the norm: every load of this warp's row goes out first, once
-// for all NR rows.
+// for this block.
 unsigned pw[SITER][WPL];
 float ps[SITER];
 float pb[SITER];
@@ -44,7 +44,7 @@ for (int i = 0; i < PER; ++i) wv[i] = static_cast<float>(nw[base + t + 256 * i])
 int NR = 1;
 for (int d = 0; d < x_in_ndim; ++d) NR *= x_in_shape[d];
 NR /= K;
-for (int row = 0; row < NR; ++row) {
+for (int row = blockIdx.z; row < NR; row += gridDim.z) {
 const size_t xrow = (size_t)row * K;
 float xv[PER];
 T written[PER];

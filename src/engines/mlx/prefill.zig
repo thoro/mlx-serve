@@ -187,6 +187,20 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
     return true;
 }
 
+fn hasBatchPeer(sch: *Scheduler, slot: *const Slot) bool {
+    if (sch.no_batched_decode) return false;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const prefilling = sch.prefilling[sch.prefilling_from..sch.n_prefilling];
+    for ([_][]const *Slot{ sch.decoding.items, prefilling, sch.pending.items }) |peers| {
+        for (peers) |other| {
+            if (other != slot and other.model == slot.model and !other.warm and
+                !other.cancelled.load(.acquire) and !other.finished and other.error_code == null) return true;
+        }
+    }
+    return false;
+}
+
 pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Mark the phase for the whole of prefill, and clear both signals on EVERY
     // exit path (success, cancel, error). `requests_prefilling` flips at entry
@@ -251,7 +265,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
-    const wiring = specInitWiring(
+    var wiring = specInitWiring(
         owns_module_state,
         module_spec_rollback,
         has_native_draft,
@@ -262,6 +276,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.dflash != null,
         slot.enable_pld,
     );
+    const solo_mtp = wiring.use_mtp and slot.mtp.?.soloOnly();
+    if (solo_mtp and hasBatchPeer(sch, slot)) {
+        wiring.use_mtp = false;
+        log.info("[mtp] oQ4e decoding plain with company\n", .{});
+    }
     const use_mtp = wiring.use_mtp;
     const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
     const use_drafter = wiring.use_drafter;
@@ -574,10 +593,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    // A company cap changes the CUDA reduction order at chunk seams.
+    // Keep the admitted width and its memory checks for reproducible oQ4e runs.
+    const solo_width = slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.gb10_oq4e else false;
+    const width = if (solo_width) req_prefill_chunk else companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch));
+    const share_cap = if (solo_width) 0 else decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare());
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .width = width,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -586,6 +610,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
+        .solo_width = solo_width,
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
@@ -660,8 +685,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare())),
+            .pinned_prefill_chunk = width,
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, share_cap),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled
@@ -676,7 +701,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
-            .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
+            .prefill_rows = if (solo_width and hot_matched > 0) null else pr_group,
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
@@ -704,6 +729,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     gen.warm = slot.warm;
     if (slot.times_rounds) gen.timeRounds();
 
+    // A burst can arrive during prefill. Keep the chosen reduction order once decoding starts.
+    if (solo_mtp and use_mtp and hasBatchPeer(sch, slot)) gen.yieldSpecToCompany("mtp");
     slot.legacy_gen = gen;
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
@@ -789,4 +816,45 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "GB10 affine batched MTP admission counts only live peers on this model" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.pending = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    sch.no_batched_decode = false;
+    defer sch.decoding.deinit(testing.allocator);
+    defer sch.pending.deinit(testing.allocator);
+    var slot: Slot = undefined;
+    var peer: Slot = undefined;
+    var models: [2]@TypeOf(slot.model.*) = undefined;
+    slot.model = &models[0];
+    peer.model = &models[1];
+    peer.finished = false;
+    peer.error_code = null;
+    peer.cancelled = .init(false);
+    peer.warm = false;
+    try sch.pending.append(testing.allocator, &peer);
+    try testing.expect(!hasBatchPeer(&sch, &slot));
+    peer.model = slot.model;
+    try testing.expect(hasBatchPeer(&sch, &slot));
+    sch.pending.clearRetainingCapacity();
+    sch.prefilling[0] = &slot;
+    sch.n_prefilling = 1;
+    try testing.expect(!hasBatchPeer(&sch, &slot));
+    sch.prefilling[1] = &peer;
+    sch.n_prefilling = 2;
+    try testing.expect(hasBatchPeer(&sch, &slot));
+    sch.prefilling_from = 2;
+    try sch.decoding.append(testing.allocator, &peer);
+    try testing.expect(hasBatchPeer(&sch, &slot));
+    sch.no_batched_decode = true;
+    try testing.expect(!hasBatchPeer(&sch, &slot));
+    sch.no_batched_decode = false;
+    peer.cancelled.store(true, .release);
+    try testing.expect(!hasBatchPeer(&sch, &slot));
 }

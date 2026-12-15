@@ -99,6 +99,8 @@ pub const Trunk = struct {
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
     cuda_verify_pair: bool = false,
+    gb10_oq4e: bool = false,
+    cuda_decode_offsets: ?[]const i32 = null,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
