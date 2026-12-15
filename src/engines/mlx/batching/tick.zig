@@ -117,6 +117,10 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 finishSlot(sch, slot, gen.finish_reason);
                 continue;
             }
+        } else if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+            // Prefill and a speculative exit can leave a decided token outside the pipeline.
+            finishSlot(sch, slot, "stop");
+            continue;
         }
         live[live_n] = slot;
         live_n += 1;
@@ -237,21 +241,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         gen.next_token_id = @intCast(val);
         if (Planner.enabled()) plannerOutputClock(slot, gen);
 
-        // Stop checks (mirrors Generator.checkStop).
-        if (generate_mod.isEosId(emit, slot.eos_token_ids)) {
-            // Per existing contract, emit IS NOT yielded when it's EOS — the
-            // STOP token comes BEFORE the yield. But here the cache has
-            // already moved past it. The legacy path's checkStop runs on the
-            // NEXT token (it's checked before emit). To preserve that
-            // behavior we emit and then mark finished if `next_token_id` is
-            // EOS (i.e. STOP is the next sampled token, ignored).
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-            // not finished yet; next tick's checkStop on next_token_id ends it
-        } else {
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-        }
+        slot.pushToken(emit);
+        slot.completion_tokens = gen.completion_tokens;
 
         if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
             finishers[n_fin] = .{ .slot = slot, .reason = "stop" };

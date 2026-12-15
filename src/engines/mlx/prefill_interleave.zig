@@ -270,7 +270,9 @@ pub fn emptySlotCache(slot: *Slot) void {
         slot.cache.truncate(0, xf.s) catch {};
         if (xf.qwen4Trunk()) |t| {
             t.resetQsaPooledRope();
-            t.qwen4MtpResetOwned(slot.enable_mtp);
+            if (slot.legacy_gen) |*gen| if (gen.mtp_cache) |*mc| {
+                if (mc.* == .qwen4) t.qwen4MtpResetOwned(mc.qwen4.st);
+            };
         }
     }
     slot.moe_seq_offset = 0;

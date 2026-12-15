@@ -32,7 +32,6 @@ const mtpChainDispatch = @import("chain_build.zig").mtpChainDispatch;
 const mtpPredraftEnabled = @import("trace.zig").mtpPredraftEnabled;
 const sampleTokenLazy = @import("../../sampling/lazy.zig").sampleTokenLazy;
 
-
 /// Qwen native-MTP speculative round. Structure mirrors `nextDrafter`
 /// (same verify invariant: cache.step = prompt_len + emitted, t1 NOT in
 /// cache on entry, verify input `[t1, draft[0..m-1]]`, bonus from row m,
@@ -800,7 +799,6 @@ pub fn mtpPaddedAppend(self: *Generator, chain: *MtpPreDraft, off0: usize, ids: 
 
 // ── tests ──
 
-
 test "lazy predraft: the lazy verdict matches the host greedy verdict at zero, partial and full accepts" {
     // Bar: a, t1 and h_prev read back equal to mtpGreedyVerdict and the verify hidden at row a.
     if (mlx.noGpuBackend()) return error.SkipZigTest;
@@ -1127,4 +1125,151 @@ test "lazy predraft: a failure after the lazy dispatch leaves the head committed
     try testing.expect(g.mtp_pre_draft == null and g.mtp_hist_stash == null);
     try testing.expectEqual(committed, g.mtp_cache.?.step());
     try testing.expectEqual(committed, g.mtpCommittedHistoryLen());
+}
+
+test "GB10 affine batched memory hold and retry preserve another slot's live predraft" {
+    try companyTransition(.hold);
+}
+
+test "GB10 affine batched first-token EOS is neither published nor counted" {
+    try companyTransition(.first_eos);
+}
+
+test "GB10 affine batched pending EOS stops on the transition from MTP to plain" {
+    try companyTransition(.pending_eos);
+}
+
+test "GB10 affine batched pending EOS wins over a reasoning boundary" {
+    try companyTransition(.forced_eos);
+}
+
+test "GB10 affine batched MTP stays off across a reasoning boundary after 1 to 9 to 1" {
+    try companyTransition(.budget);
+}
+
+fn companyTransition(scenario: enum { hold, first_eos, pending_eos, forced_eos, budget }) !void {
+    const scheduler = @import("../../scheduler.zig");
+    const Slot = scheduler.Slot;
+    const admit = @import("../../step.zig").prefillAdmitted;
+    const tick = @import("../../decode.zig").runDecodeTick;
+    const a = testing.allocator;
+    const io = testing.io;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../../plugins/qwen4_exp/trunk.zig").Trunk.gb10()) return error.SkipZigTest;
+    const rig = try LazyRig.load(a, io);
+    defer rig.deinit(a);
+    const trunk = rig.xfm.qwen4Trunk() orelse return error.SkipZigTest;
+    if (!trunk.gb10_oq4e) return error.SkipZigTest;
+    var head = @import("../mtp_head_ref.zig").MtpHeadRef{ .qwen4 = trunk };
+    const reg = try @import("../../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const lm = try reg.registerStub("qwen4", "", null);
+    lm.config = &rig.config;
+    lm.transformer = &rig.xfm;
+    lm.tokenizer = &rig.tok;
+    defer {
+        lm.config = null;
+        lm.transformer = null;
+        lm.tokenizer = null;
+    }
+    var sch: scheduler.Scheduler = undefined;
+    sch.io = io;
+    sch.allocator = a;
+    sch.registry = reg;
+    sch.metrics = null;
+    sch.queue_mu = .init;
+    sch.digest_mu = .init;
+    sch.hot_prefix_cache = null;
+    sch.hot_cache_digests = &.{};
+    sch.no_batched_decode = false;
+    sch.force_batched = false;
+    sch.boundary_outer = null;
+    sch.boundary_depth = 0;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    sch.decode_tick = null;
+    sch.promise_ledger = .{};
+    sch.inflight_generated_tokens = .init(0);
+    defer sch.decoding.deinit(a);
+    const saved = depth_bounds.active;
+    defer depth_bounds.active = saved;
+    depth_bounds.active = .{ .min = 2, .max = 2 };
+    var slots: [9]*Slot = undefined;
+    var ready: usize = 0;
+    defer for (slots[0..ready]) |slot| slot.deinit();
+    var prompt: [64]u32 = undefined;
+    _ = LazyRig.prompt(&prompt);
+    for (&slots) |*slot| {
+        slot.* = try Slot.init(a, io, &rig.config, .{
+            .model = lm,
+            .prompt_ids = &prompt,
+            .sampling = .{ .temperature = 0 },
+            .eos_token_ids = &.{12345},
+            .max_tokens = 128,
+            .enable_mtp = true,
+            .mtp = &head,
+            .mtp_depth = 2,
+        }, .dense);
+        ready += 1;
+    }
+    const first = slots[0];
+    try testing.expectEqual(.decoding, admit(&sch, first));
+    const gen = &first.legacy_gen.?;
+    try tick(&sch, slots[0..1]);
+    try testing.expect(gen.mtp_pre_draft != null);
+    if (scenario == .hold) {
+        const before = gen.mtp_cache.?.step();
+        try testing.expect(before > 0);
+        const fits = scheduler.prefill_admission_fits;
+        defer scheduler.prefill_admission_fits = fits;
+        scheduler.prefill_admission_fits = struct {
+            fn refuse(_: *const model_mod.ModelConfig, _: usize, _: u32, _: transformer_mod.KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
+                return false;
+            }
+        }.refuse;
+        try testing.expectEqual(.held, admit(&sch, slots[1]));
+        scheduler.prefill_admission_fits = fits;
+        try testing.expectEqual(.decoding, admit(&sch, slots[1]));
+        try testing.expect(slots[1].legacy_gen.?.mtp == null);
+        try testing.expectEqual(before, gen.mtp_cache.?.step());
+        const n = first.completion_tokens;
+        try tick(&sch, slots[0..2]);
+        try testing.expect(first.error_code == null and first.completion_tokens > n);
+        return;
+    }
+    // Identical prompts let a peer's greedy first token serve as a real EOS on prefill.
+    try testing.expectEqual(.decoding, admit(&sch, slots[1]));
+    if (scenario == .first_eos) slots[2].eos_token_ids[0] = slots[1].legacy_gen.?.next_token_id;
+    for (slots[2..]) |slot| try testing.expectEqual(.decoding, admit(&sch, slot));
+    var bound: @import("../../generate.zig").ThinkBound = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
+    if (scenario == .forced_eos) gen.sampling.think_bound = &bound;
+    const target = if (scenario == .first_eos) slots[2] else first;
+    const count = target.completion_tokens;
+    if (scenario == .first_eos) {
+        try testing.expect(target.legacy_gen.?.mtp == null);
+        try testing.expectEqual(target.eos_token_ids[0], target.legacy_gen.?.next_token_id);
+        try testing.expectEqual(0, target.out_buf.items.len);
+    } else if (scenario != .budget) {
+        target.eos_token_ids[0] = gen.next_token_id;
+    }
+    try tick(&sch, &slots);
+    try testing.expect(gen.spec_disabled_runtime);
+    if (scenario != .budget) {
+        try testing.expectEqual(count, target.completion_tokens);
+        try testing.expectEqual(count, target.out_buf.items.len);
+        try testing.expect(target.finished);
+        try testing.expectEqualStrings("stop", target.finish_reason);
+        return;
+    }
+    gen.sampling.think_bound = &bound;
+    sch.decoding.shrinkRetainingCapacity(1);
+    try tick(&sch, slots[0..1]);
+    try testing.expect(bound.fired);
+    try testing.expectEqual(7, gen.generated_ids.items[gen.generated_ids.items.len - 1]);
+    try testing.expectEqual(9, gen.next_token_id);
+    try testing.expect(gen.spec_disabled_runtime);
+    try tick(&sch, slots[0..1]);
+    try testing.expect(std.mem.endsWith(u32, gen.generated_ids.items, &.{ 7, 9 }));
+    try testing.expectEqual(.company, gen.spec_disable_reason);
 }
