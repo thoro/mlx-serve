@@ -63,6 +63,7 @@ const head_hooks: abi.HeadHooks = blk: {
     h.activate = &headActivate;
     h.release = &headRelease;
     h.forward = &headForward;
+    h.forward_lanes = &headForwardLanes;
     h.truncate = &headTruncate;
     h.adopt = &headAdopt;
     h.mark = &headMark;
@@ -93,6 +94,15 @@ fn headForward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // A one-row history append also arrives as decode.
     if (f.logits == .none and !f.want_hidden) return withAudioIds(trunk_head.forward, mp, f, out);
     return trunk_head.forward(trunkOf(mp), f, out);
+}
+fn headForwardLanes(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (!m.trunk.batches_decode) return Verdict.refuse(.unsupported, "draft lanes not declared");
+    const h = m.trunk.head orelse return Verdict.refuse(.failed, "MTP head not loaded");
+    const base = &m.trunk.base;
+    @import("../nemotron_h/mtp_head.zig").forwardLanes(h, &base.weights.embed.table, base.s, f, out) catch |e|
+        return Verdict.named(.failed, @errorName(e));
+    return .ok;
 }
 fn headTruncate(mp: *anyopaque, slot: u32, len: u64) callconv(.c) void {
     trunk_head.truncate(trunkOf(mp), slot, len);
