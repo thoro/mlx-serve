@@ -46,9 +46,16 @@ start = pathlib.Path(log).stat().st_size
 with concurrent.futures.ThreadPoolExecutor(len(clips)) as pool:
     batch = list(pool.map(lambda c: transcribe(c, True), clips))
 engaged(start)
+assert re.search(rb"\[batched-prefill\] engaged \(rows=([2-9]|[1-9][0-9]+)", pathlib.Path(log).read_bytes()[start:])
+# Grouped expert reductions can change punctuation and case. Every word and time must still match.
+def timed_words(reply):
+    text, words = reply
+    normalize = lambda s: re.findall(r"\w+", s.casefold())
+    return normalize(text), [(normalize(w["word"]), w["start"], w["end"]) for w in words]
+
 for path, got, want in zip(clips, batch, solo):
-    assert got == want, path
-print("PASS: concurrent transcripts and word times equal solo results")
+    assert timed_words(got) == timed_words(want), path
+print("PASS: concurrent words and timestamps equal solo results")
 
 def one_token(clip):
     wav = base64.b64encode(pathlib.Path(clip).read_bytes()).decode()

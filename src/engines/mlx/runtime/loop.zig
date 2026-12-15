@@ -226,11 +226,61 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
     }
-    for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
+    if (vision_n != 0) drainVision(sch, vision_batch[0..vision_n]);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
     for (export_batch[0..export_n]) |req| peer_transfer.runCacheExportRequest(sch, req);
     for (import_batch[0..import_n]) |req| peer_transfer.runCacheImportRequest(sch, req);
     return cleanup_n + vision_n + embed_n + export_n + import_n > 0;
+}
+
+fn audioGroup(req: *const VisionEncodeRequest) ?usize {
+    const cfg = req.model.config orelse return null;
+    const caps = cfg.caps();
+    if (!caps.audio or !caps.merged_state or !caps.batches_prefill) return null;
+    if (req.items.len != 1 or req.items[0] != .audio) return null;
+    return @intFromPtr(req.model);
+}
+
+/// Each encoder wakes a connection that then submits its prompt. Finish a queued burst for one
+/// model before admission so its first prompt does not start a solo prefill ahead of the others.
+fn drainVision(sch: *Scheduler, batch: []const *VisionEncodeRequest) void {
+    var model = if (sch.no_batched_decode) null else audioGroup(batch[0]);
+    // A cached tower may finish before a peer has even submitted its encoder request.
+    const collect = if (model != null and batch.len == 1 and sch.max_concurrent > 1)
+        (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }).toDeadline(sch.io)
+    else
+        null;
+    for (batch) |req| {
+        if (model != null and audioGroup(req) != model) model = null;
+        runVisionEncode(sch, req);
+    }
+    const key = model orelse return;
+    const limit = @min(sch.max_concurrent, @import("../batched/prefill_rows.zig").RECURRENT_ROWS);
+    var n = batch.len;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    while (sch.decoding.items.len == 0 and !sch.shutdown.load(.acquire)) {
+        for (sch.pending.items) |s| if (@intFromPtr(s.model) != key) return;
+        if (n == 1 and sch.vision_queue.items.len == 0) {
+            sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, collect orelse return) catch return;
+            continue;
+        }
+        if (n >= limit or sch.vision_queue.items.len == 0) {
+            // Only a burst waits for its last connection.
+            if (n < 2) return;
+            const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(3), .clock = .awake } }).toDeadline(sch.io);
+            while (sch.pending.items.len < n and !sch.shutdown.load(.acquire)) {
+                sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
+            }
+            return;
+        }
+        if (audioGroup(sch.vision_queue.items[0]) != key) return;
+        const next = sch.vision_queue.orderedRemove(0);
+        sch.queue_mu.unlock(sch.io);
+        runVisionEncode(sch, next);
+        n += 1;
+        sch.queue_mu.lockUncancelable(sch.io);
+    }
 }
 
 // ── tests ──

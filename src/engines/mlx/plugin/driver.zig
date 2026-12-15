@@ -1794,7 +1794,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
         // What a group row cannot carry (the solo path serves these itself): refuse before any work.
         if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
-        if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
+        if (ctx.step_embeds != null or ctx.tree != null) return error.PluginForwardUnsupported;
         if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
         const row_ablation = try builds[k].ablated.init(&.{ctx});
         try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);

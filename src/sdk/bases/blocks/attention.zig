@@ -66,20 +66,21 @@ pub const HybridAttention = struct {
         const qt = try g.transpose(q, &perm);
         const kt = try g.transpose(k, &perm);
         const vt = try g.transpose(v, &perm);
-        if (b == 1) return row_exact.linear(lane, g, &w.o, try attend(w, c, qt, kt, vt));
+        const packed_rows = c.packed_spans.len > 0;
+        if (b == 1 and !packed_rows) return row_exact.linear(lane, g, &w.o, try attend(w, c, qt, kt, vt));
 
         // Positions and cache lengths belong to each slot. Only the projections share a batch.
         var parts: [@import("../run.zig").MAX_BATCH_ROWS]Array = undefined;
         if (c.caches.len > parts.len) return error.TooManySlots;
-        var slot = c.*;
-        slot.slots = 1;
+        const axis: usize = if (packed_rows) 2 else 0;
+        var start: c_int = 0;
         for (0..c.caches.len) |i| {
-            const j: c_int = @intCast(i);
-            slot.caches = c.caches[i..][0..1];
-            slot.positions = c.positions[i..][0..1];
-            parts[i] = try attend(w, &slot, try g.sliceAxis(qt, 0, j, j + 1), try g.sliceAxis(kt, 0, j, j + 1), try g.sliceAxis(vt, 0, j, j + 1));
+            var slot = c.forSlot(i);
+            const end = start + if (packed_rows) slot.rows else 1;
+            parts[i] = try attend(w, &slot, try g.sliceAxis(qt, axis, start, end), try g.sliceAxis(kt, axis, start, end), try g.sliceAxis(vt, axis, start, end));
+            start = end;
         }
-        return row_exact.linear(lane, g, &w.o, try g.concat(parts[0..c.caches.len], 0));
+        return row_exact.linear(lane, g, &w.o, try g.concat(parts[0..c.caches.len], if (packed_rows) 1 else 0));
     }
 
     fn attend(w: *const Weights, c: *Ctx, q: Array, k: Array, v_t: Array) !Array {

@@ -19,8 +19,9 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     if (cfg.longCtxGated()) return false;
     if (slot.model.transformer == null) return false;
     const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
-    // A prefill hosting a nested admission holds memory but is in no list: it is company too.
-    const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
+    // Neither a boundary host nor a group waiting to forward is in the decode list yet.
+    const group = @import("../batched/prefill_rows.zig").forSlot(slot);
+    const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (group) |g| g.n else 0);
     if (live == 0) sch.promise_ledger = .{};
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
     const active_now = system.memoryNow().active;
@@ -177,4 +178,49 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+test "recurrent prefill: an earlier arrival still owns its memory promise before the group forwards" {
+    const rows = @import("../batched/prefill_rows.zig");
+    const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
+    const xf = @import("../transformer.zig");
+    const Stub = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: xf.KVQuantConfig, _: bool) [2]u64 {
+            return .{ 4 << 30, 7 << 30 };
+        }
+        fn rest(_: *anyopaque) void {}
+    };
+    const orig = scheduler_mod.prefill_admission_numbers;
+    defer scheduler_mod.prefill_admission_numbers = orig;
+    scheduler_mod.prefill_admission_numbers = Stub.numbers;
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.gen_reserve_bytes = 0;
+    sch.boundary_outer = null;
+    sch.promise_ledger = .{};
+    var xfm: xf.Transformer = undefined;
+    xfm.config = .{};
+    var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    model.transformer = &xfm;
+    model.config = &xfm.config;
+    var slots: [2]Slot = undefined;
+    for (&slots) |*s| {
+        s.model = &model;
+        s.full_prompt = &.{};
+        s.max_tokens = 1;
+        s.cache.config = .dense;
+        s.enable_mtp = true;
+        s.memory_hold_logged = false;
+        s.memory_promised = 0;
+    }
+    var group: rows.Group = .{ .members = &.{ &slots[0], &slots[1] }, .rest = Stub.rest, .rest_ctx = &sch };
+    const prev = rows.active;
+    defer rows.active = prev;
+    rows.active = &group;
+    try testing.expect(!slotHoldsForMemory(&sch, &slots[0]));
+    group.n = 1;
+    try testing.expect(slotHoldsForMemory(&sch, &slots[1]));
+    try testing.expectEqual(0, slots[1].memory_promised);
 }

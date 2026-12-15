@@ -63,7 +63,7 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
   constexpr int BITS = FMT == 4 ? AB : (FMT == 1 ? 8 : 4);
   constexpr int GROUP = FMT == 4 ? AG : (FMT == 3 ? 16 : 32);
   constexpr int RB = KS * BITS / 8;
-  constexpr int KT = K / KS;
+  constexpr int KT = (K + KS - 1) / KS;
   constexpr int A_ST = BM * KS * 2;
   constexpr int CPR = RB / 16;
   constexpr int CV = 128 / BITS;
@@ -78,8 +78,10 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int q = tid + i * 256, row = q >> 4, c = q & 15;
-      const bool ok = row < mv;
-      msv_cp16(msv_smem(sa + st * A_ST + row * 256 + ((c ^ (row & 7)) << 4)), arow(ok ? row : 0) + t * KS + c * 8, ok);
+      const int k = t * KS + c * 8;
+      const bool valid_k = K % KS == 0 || k < K;
+      const bool ok = row < mv && valid_k;
+      msv_cp16(msv_smem(sa + st * A_ST + row * 256 + ((c ^ (row & 7)) << 4)), arow(ok ? row : 0) + (valid_k ? k : 0), ok);
     }
   };
   // Load i: B row (i * 256 + tid) / CPR, chunk cc; the thread dequantizes exactly what it loads.
@@ -106,6 +108,12 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
       #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int id = i * 256 + tid, r = id >> 2, u = id & 3;
+        if (K % KS != 0 && t * KS + u * 32 >= K) {
+          #pragma unroll
+          for (int j = 0; j < WPU; ++j) dst[i][j] = 0;
+          sz[i] = 0;
+          continue;
+        }
         const uint32_t* wp = reinterpret_cast<const uint32_t*>(wrow(r)) + (long)t * (4 * BITS) + u * BITS;
         #pragma unroll
         for (int j = 0; j < WPU; ++j) dst[i][j] = __ldcg(wp + j);
@@ -245,6 +253,7 @@ struct msv_affine_row {
   const S* z;
 };
 // The accumulators of one BM x 128 tile to y rows [r0, r0 + mv), columns [col0, col0 + 128) of N, rounded to bf16.
+template <bool tail = false>
 __device__ __forceinline__ void msv_tile_store(__nv_bfloat16* y, const float (&acc)[2][4][4], int r0, int mv, long N, int col0) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wm = warp >> 2, wn = warp & 3;
   #pragma unroll
@@ -256,6 +265,7 @@ __device__ __forceinline__ void msv_tile_store(__nv_bfloat16* y, const float (&a
         const int row = wm * 32 + a * 16 + hlf * 8 + (lane >> 2);
         if (row < mv) {
           const int col = col0 + wn * 32 + j * 8 + (lane & 3) * 2;
+          if (tail && col >= N) continue;
           *reinterpret_cast<__nv_bfloat162*>(y + (long)(r0 + row) * N + col) = __floats2bfloat162_rn(acc[a][j][2 * hlf], acc[a][j][2 * hlf + 1]);
         }
       }

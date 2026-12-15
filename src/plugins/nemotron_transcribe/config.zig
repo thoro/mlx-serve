@@ -251,6 +251,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const target = @import("builtin").target;
     if (target.os.tag == .linux and target.cpu.arch == .aarch64) {
         out.caps.batches_decode = true;
+        out.caps.batches_prefill = true;
         out.caps.merged_state = true;
         out.caps.batch_pads_kv = false;
     }
@@ -377,6 +378,7 @@ test "recurrent batch: Transcribe pairs merged state with private KV and grouped
     defer nh.freeParsed(&p);
     const target = @import("builtin").target;
     try testing.expectEqual(target.os.tag == .linux and target.cpu.arch == .aarch64, p.caps.batches_decode);
+    try testing.expectEqual(p.caps.batches_decode, p.caps.batches_prefill);
     if (p.caps.batches_decode) {
         try testing.expect(p.caps.merged_state and !p.caps.batch_pads_kv);
         try testing.expect(!p.spec.policy.mtp_group_solo);

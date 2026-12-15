@@ -7,9 +7,9 @@ const uint32_t e = blockIdx.y;
 // Dense projections share one bank across all rows.
 if constexpr (!DENSE) msv_expert_range(inds, inds_shape[0], e, range);
 const int begin = DENSE ? 0 : range[0], end = DENSE ? x_shape[0] : range[1];
-// A partial tile uses MLX's 8-bit mat-vec order. One warp reuses each dequantized vector
+// The exact path uses MLX's 8-bit mat-vec order. One warp reuses each dequantized vector
 // across four rows of the expert, with eight f32 sums per lane and per row.
-if constexpr (DENSE || K % 128 || N % 128) {
+if constexpr (MATVEC) {
   namespace cg = cooperative_groups;
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const int lane = warp.thread_rank();
@@ -47,13 +47,15 @@ if constexpr (DENSE || K % 128 || N % 128) {
   return;
 }
 const long n0 = (long)e * N + blockIdx.x * 128;
+// Discarded columns read the first valid row of the tile.
+auto row = [&](int r) { return N % 128 != 0 && blockIdx.x * 128 + r >= N ? 0 : r; };
 const uint8_t* wb = reinterpret_cast<const uint8_t*>(w) + n0 * (K * BITS / 8);
 for (int r0 = begin + (int)blockIdx.z * 64; r0 < end; r0 += (int)gridDim.z * 64) {
   const int mv = end - r0 < 64 ? end - r0 : 64;
   float acc[2][4][4];
   msv_expert_tile<4, K, BDEP, STG, T, BITS, GS>(smem, nullptr, mv,
       [&](int row) { return x + (long)(r0 + row) * K; },
-      [&](int r) { return wb + (long)r * (K * BITS / 8); },
-      [&](int r) { return msv_affine_row<S>{s + (n0 + r) * (K / GS), z + (n0 + r) * (K / GS)}; }, acc);
-  msv_tile_store(y, acc, r0, mv, N, blockIdx.x * 128);
+      [&](int r) { return wb + (long)row(r) * (K * BITS / 8); },
+      [&](int r) { return msv_affine_row<S>{s + (n0 + row(r)) * (K / GS), z + (n0 + row(r)) * (K / GS)}; }, acc);
+  msv_tile_store<(N % 128 != 0)>(y, acc, r0, mv, N, blockIdx.x * 128);
 }

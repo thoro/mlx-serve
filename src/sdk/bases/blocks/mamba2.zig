@@ -61,12 +61,25 @@ pub const Mamba2 = struct {
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
         const proj = try row_exact.linear(c.row_exact, g, &w.in_proj, x);
-        // The test seam the legacy reads, so both arms are reachable from one proof.
-        const y = if (c.rows <= fused_max_rows and w.conv_b.ctx != null)
-            (try fused(w, c, proj)) orelse try chain(w, c, proj, false)
-        else
-            try chain(w, c, proj, false);
+        const y = if (c.packed_spans.len == 0) try scanRows(w, c, proj) else blk: {
+            var parts: [@import("../run.zig").MAX_BATCH_ROWS]Array = undefined;
+            var start: c_int = 0;
+            for (0..c.packed_spans.len) |i| {
+                var slot = c.forSlot(i);
+                const end = start + slot.rows;
+                parts[i] = try scanRows(w, &slot, try g.sliceAxis(proj, 1, start, end));
+                start = end;
+            }
+            break :blk try g.concat(parts[0..c.packed_spans.len], 1);
+        };
         return row_exact.linear(c.row_exact, g, &w.out_proj, try groupNorm(w, c, y));
+    }
+
+    fn scanRows(w: *const Weights, c: *Ctx, proj: Array) !Array {
+        if (c.rows <= fused_max_rows and w.conv_b.ctx != null) {
+            if (try fused(w, c, proj)) |y| return y;
+        }
+        return chain(w, c, proj, false);
     }
 
     /// The gated `y` from the fused step or scan, or null where both decline.
