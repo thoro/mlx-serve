@@ -595,9 +595,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // A company cap changes the CUDA reduction order at chunk seams.
     // Keep the admitted width and its memory checks for reproducible oQ4e runs.
-    const solo_width = slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.gb10_oq4e else false;
+    const live = scheduler_mod.liveDecodingCount(sch);
+    const repeat_oq4e = slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.gb10_oq4e else false;
+    const solo_width = ChunkWidthCtx.soloWidth(repeat_oq4e, live);
     const width = if (solo_width) req_prefill_chunk else companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch));
-    const share_cap = if (solo_width) 0 else decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare());
+    const share_cap = if (solo_width) 0 else decodeShareAdmissionCap(live, prefillDecodeShare());
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
@@ -610,7 +612,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
-        .solo_width = solo_width,
+        .repeat_oq4e = repeat_oq4e,
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
@@ -857,4 +859,10 @@ test "GB10 affine batched MTP admission counts only live peers on this model" {
     sch.no_batched_decode = false;
     peer.cancelled.store(true, .release);
     try testing.expect(!hasBatchPeer(&sch, &slot));
+}
+
+test "GB10 affine batched prefill keeps the solo width through eight live decoders" {
+    try testing.expect(ChunkWidthCtx.soloWidth(true, 8));
+    try testing.expect(!ChunkWidthCtx.soloWidth(true, 9));
+    try testing.expect(!ChunkWidthCtx.soloWidth(false, 1));
 }
