@@ -7,7 +7,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
-const kv = @import("../kv.zig");
+const states_io = @import("state.zig");
 const Linear = @import("linear.zig").Linear;
 const row_exact = @import("row_exact.zig");
 const conv_window = @import("conv_window.zig");
@@ -24,7 +24,7 @@ pub var fused_max_rows: c_int = std.math.maxInt(c_int);
 
 pub const Mamba2 = struct {
     pub const kind: block.Kind = .mixer;
-    pub const supports_batched_rows = false;
+    pub const supports_batched_rows = true;
 
     pub const Geo = struct {
         heads: c_int,
@@ -59,7 +59,6 @@ pub const Mamba2 = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (c.mode == .batched_rows) return error.BatchedRowsUnsupported;
         const g = c.g;
         const proj = try row_exact.linear(c.row_exact, g, &w.in_proj, x);
         // The test seam the legacy reads, so both arms are reachable from one proof.
@@ -76,8 +75,9 @@ pub const Mamba2 = struct {
         const geo = w.geo;
         if (mamba2_cuda.supported(g.s, geo.heads, geo.head_dim, geo.groups, geo.state, ops.dtype(proj)))
             return try chain(w, c, proj, true);
-        const conv_in = (try kv.state(c, .conv)) orelse try g.zeros(&.{ 1, geo.kernel - 1, geo.convDim() }, ops.dtype(proj));
-        const scan = (try kv.state(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
+        if (c.slots > 1) return null;
+        const conv_in = (try states_io.get(c, .conv)) orelse try g.zeros(&.{ 1, geo.kernel - 1, geo.convDim() }, ops.dtype(proj));
+        const scan = (try states_io.get(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
         const out = (try mamba2_decode.step(
             .{ .batch = 1, .rows = c.rows, .heads = geo.heads, .groups = geo.groups, .head_dim = geo.head_dim, .state = geo.state, .conv_kernel = geo.kernel, .proj = ops.shape(proj)[2] },
             .{ .proj = proj, .conv_state = conv_in, .ssm_state = scan, .conv_w = w.conv_w, .conv_b = w.conv_b, .A_log = w.A_log, .dt_bias = w.dt_bias, .D = w.D, .dt_lo = try g.scalar(geo.dt_min, .float32), .dt_hi = try g.scalar(geo.dt_max, .float32), .rows = try g.adopt(mlx.mlx_array_new_int(c.rows)), .all_rows = c.capture_spec },
@@ -95,19 +95,19 @@ pub const Mamba2 = struct {
         const window = try g.adopt(out.conv_state);
         if (c.capture_spec) {
             const x_conv = try g.sliceAxis(proj, 2, geo.inner(), geo.inner() + geo.convDim());
-            try kv.setState(c, .conv_input, try g.concat(&.{ conv_in, x_conv }, 1));
+            try states_io.put(c, .conv_input, try g.concat(&.{ conv_in, x_conv }, 1));
         }
         try saveStates(c, states, geo);
-        try kv.setState(c, .conv, window);
+        try states_io.put(c, .conv, window);
         return y;
     }
 
     fn saveStates(c: *Ctx, states: Array, geo: Geo) !void {
         const g = c.g;
-        if (c.capture_spec) try kv.setState(c, .state_seq, states);
+        if (c.capture_spec) try states_io.put(c, .state_seq, states);
         const srows = ops.shape(states)[0];
-        const last = try g.reshape(try g.sliceAxis(states, 0, srows - 1, srows), &.{ 1, geo.heads, geo.head_dim, geo.state });
-        try kv.setState(c, .ssm, last);
+        const last = try g.reshape(try g.sliceAxis(states, 0, srows - 1, srows), &.{ c.slots, geo.heads, geo.head_dim, geo.state });
+        try states_io.put(c, .ssm, last);
     }
 
     /// The op chain: conv + SiLU, then the scan one row at a time in f32, `y` back in the input dtype, SiLU(z) gate.
@@ -123,11 +123,11 @@ pub const Mamba2 = struct {
 
         const conv_out = try conv_window.conv(c, conv_in, w.conv_w, w.conv_b, cd, geo.kernel, true);
         const b_end = inner + geo.groups * geo.state;
-        const x_h = try g.reshape(try g.sliceAxis(conv_out, 2, 0, inner), &.{ 1, s, geo.heads, geo.head_dim });
-        const B_h = try g.reshape(try g.sliceAxis(conv_out, 2, inner, b_end), &.{ 1, s, geo.groups, geo.state });
-        const C_h = try g.reshape(try g.sliceAxis(conv_out, 2, b_end, cd), &.{ 1, s, geo.groups, geo.state });
+        const x_h = try g.reshape(try g.sliceAxis(conv_out, 2, 0, inner), &.{ c.slots, s, geo.heads, geo.head_dim });
+        const B_h = try g.reshape(try g.sliceAxis(conv_out, 2, inner, b_end), &.{ c.slots, s, geo.groups, geo.state });
+        const C_h = try g.reshape(try g.sliceAxis(conv_out, 2, b_end, cd), &.{ c.slots, s, geo.groups, geo.state });
 
-        var scan = (try kv.state(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
+        var scan = (try states_io.get(c, .ssm)) orelse try g.zeros(&.{ c.slots, geo.heads, geo.head_dim, geo.state }, .float32);
 
         const dt_sp = try g.call(mlx.mlx_log1p, .{try g.exp(try g.add(try g.astype(dt_raw, .float32), w.dt_bias))});
         const dt = try g.minimum(try g.maximum(dt_sp, try g.scalar(geo.dt_min, .float32)), try g.scalar(geo.dt_max, .float32));
@@ -139,7 +139,7 @@ pub const Mamba2 = struct {
             const out = try mamba2_cuda.scan(g, conv_out, dt, try g.exp(try g.mul(A, dt)), scan, c.capture_spec);
             try saveStates(c, out.states, geo);
             const y = try g.add(out.y, try g.mul(x_h, D));
-            return gated(g, gate, try g.reshape(y, &.{ 1, s, inner }), ops.dtype(x_h));
+            return gated(g, gate, try g.reshape(y, &.{ c.slots, s, inner }), ops.dtype(x_h));
         }
 
         const repeats = @divExact(geo.heads, geo.groups);
@@ -152,8 +152,8 @@ pub const Mamba2 = struct {
             var tg = g.scope();
             defer tg.deinit();
             const ti: c_int = @intCast(t);
-            const dt_t = try tg.reshape(try tg.sliceAxis(dt, 1, ti, ti + 1), &.{ 1, geo.heads });
-            const x_t = try tg.reshape(try tg.sliceAxis(x_h, 1, ti, ti + 1), &.{ 1, geo.heads, geo.head_dim });
+            const dt_t = try tg.reshape(try tg.sliceAxis(dt, 1, ti, ti + 1), &.{ c.slots, geo.heads });
+            const x_t = try tg.reshape(try tg.sliceAxis(x_h, 1, ti, ti + 1), &.{ c.slots, geo.heads, geo.head_dim });
             const B_t = try groupRows(&tg, B_h, ti, geo, repeats);
             const C_t = try groupRows(&tg, C_h, ti, geo, repeats);
             const dA = try tg.expandDims(try tg.expandDims(try tg.exp(try tg.mul(A, dt_t)), 2), 3);
@@ -167,11 +167,11 @@ pub const Mamba2 = struct {
             if (c.capture_spec) seq[t] = scan else if (t > 0) g.drop(prev);
             if ((t + 1) % RECURRENCE_EVAL_INTERVAL == 0) try ops.eval(scan);
         }
-        try kv.setState(c, .ssm, scan);
-        if (c.capture_spec) try kv.setState(c, .state_seq, try stack(g, seq));
+        try states_io.put(c, .ssm, scan);
+        if (c.capture_spec) try states_io.put(c, .state_seq, try stack(g, seq));
 
         const stacked = try stack(g, ys);
-        const y_f32 = try g.reshape(try g.transpose(stacked, &.{ 1, 0, 2, 3 }), &.{ 1, s, inner });
+        const y_f32 = try g.reshape(try g.transpose(stacked, &.{ 1, 0, 2, 3 }), &.{ c.slots, s, inner });
         return gated(g, gate, y_f32, ops.dtype(x_h));
     }
 
@@ -191,7 +191,7 @@ pub const Mamba2 = struct {
         var sc = parent.scope();
         defer sc.deinit();
         const g = &sc;
-        const r = try g.reshape(try g.sliceAxis(x, 1, t, t + 1), &.{ 1, geo.groups, geo.state });
+        const r = try g.reshape(try g.sliceAxis(x, 1, t, t + 1), &.{ ops.shape(x)[0], geo.groups, geo.state });
         return parent.keep(if (repeats > 1) try g.repeat(r, repeats, 1) else r);
     }
 
@@ -201,9 +201,9 @@ pub const Mamba2 = struct {
         const geo = w.geo;
         if (try mamba2_decode.groupNorm(y, w.norm, c.shared.eps_arr, geo.groups, g.s)) |out| return g.adopt(out);
         const gs = @divExact(geo.inner(), geo.groups);
-        const grouped = try g.reshape(y, &.{ 1, c.rows, geo.groups, gs });
+        const grouped = try g.reshape(y, &.{ c.slots, c.rows, geo.groups, gs });
         const normed = try g.rmsNorm(grouped, try g.ones(&.{gs}, ops.dtype(y)), c.shared.eps);
-        return g.mul(try g.reshape(normed, &.{ 1, c.rows, geo.inner() }), w.norm);
+        return g.mul(try g.reshape(normed, &.{ c.slots, c.rows, geo.inner() }), w.norm);
     }
 };
 
@@ -253,11 +253,11 @@ test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit fo
             .caches = &.{ref.handle()},
             .capture_spec = capture,
         };
-        try kv.setState(&c, .ssm, init);
+        try states_io.put(&c, .ssm, init);
         const want = try Mamba2.chain(&w, &c, proj, false);
         try ops.eval(want);
         c.caches = &.{got.handle()};
-        try kv.setState(&c, .ssm, init);
+        try states_io.put(&c, .ssm, init);
         const y = (try Mamba2.fused(&w, &c, proj)) orelse return error.KernelDeclined;
         try ops.expectBitEqual(y, want);
         try ops.expectBitEqual(got.layers[0].ssm, ref.layers[0].ssm);
@@ -266,5 +266,34 @@ test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit fo
             try ops.expectBitEqual(got.layers[0].state_seq, ref.layers[0].state_seq);
             try ops.expectBitEqual(got.layers[0].conv_input, ref.layers[0].conv_input);
         }
+    }
+}
+
+test "mamba2_cuda recurrent batch: each channel and next state equal the slot's solo scan" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mamba2_cuda.supported(mlx.gpuStream(), 64, 64, 8, 128, .bfloat16)) return error.SkipZigTest;
+    var g = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const x = try sample(&g, &.{ 32, 1, 6144 }, 10, .bfloat16);
+    const dt = try sample(&g, &.{ 32, 1, 64 }, 11, .float32);
+    const decay = try sample(&g, &.{ 32, 1, 64 }, 12, .float32);
+    const state = try sample(&g, &.{ 32, 64, 64, 128 }, 13, .float32);
+    var ys: [32]Array = undefined;
+    var next: [32]Array = undefined;
+    for (&ys, &next, 0..) |*y, *s, i| {
+        const j: c_int = @intCast(i);
+        const one = try mamba2_cuda.scan(&g, try g.sliceAxis(x, 0, j, j + 1), try g.sliceAxis(dt, 0, j, j + 1), try g.sliceAxis(decay, 0, j, j + 1), try g.sliceAxis(state, 0, j, j + 1), false);
+        y.* = one.y;
+        s.* = one.states;
+    }
+    const want_y = try g.concat(&ys, 0);
+    const want_state = try g.concat(&next, 1);
+    for (2..33) |i| {
+        const n: c_int = @intCast(i);
+        var t = g.scope();
+        defer t.deinit();
+        const batch = try mamba2_cuda.scan(&t, try t.sliceAxis(x, 0, 0, n), try t.sliceAxis(dt, 0, 0, n), try t.sliceAxis(decay, 0, 0, n), try t.sliceAxis(state, 0, 0, n), false);
+        try ops.expectBitEqual(try t.sliceAxis(want_y, 0, 0, n), batch.y);
+        try ops.expectBitEqual(try t.sliceAxis(want_state, 1, 0, n), batch.states);
     }
 }

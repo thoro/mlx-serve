@@ -36,7 +36,7 @@ pub const Model = bases.Hybrid(.{
 });
 
 comptime {
-    if (Model.batches_decode != config.batches_decode) @compileError("nemotron_h: config.batches_decode disagrees with the base");
+    if (!Model.batches_decode) @compileError("Transcribe needs batched rows in the Nemotron-H trunk");
 }
 
 pub const table = abi.ModelTable{
@@ -275,6 +275,13 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.mode == .batched_rows and f.rows == 1) {
+        var base = m.base;
+        base.row_exact = .batch;
+        var step = f.*;
+        step.row_exact = true;
+        return run_mod.tableForward(Model, &base, &step, out);
+    }
     return run_mod.tableForward(Model, &m.base, f, out);
 }
 /// The tiny trunk's tensors (Mamba2, attention, MoE and MLP layers, width 64, seeded f32 weights) under `root`, its

@@ -4,11 +4,12 @@
 extern __shared__ __align__(128) uint8_t smem[];
 __shared__ int range[2];
 const uint32_t e = blockIdx.y;
-msv_expert_range(inds, inds_shape[0], e, range);
-const int begin = range[0], end = range[1];
+// Dense projections share one bank across all rows.
+if constexpr (!DENSE) msv_expert_range(inds, inds_shape[0], e, range);
+const int begin = DENSE ? 0 : range[0], end = DENSE ? x_shape[0] : range[1];
 // A partial tile uses MLX's 8-bit mat-vec order. One warp reuses each dequantized vector
 // across four rows of the expert, with eight f32 sums per lane and per row.
-if constexpr (K % 128 || N % 128) {
+if constexpr (DENSE || K % 128 || N % 128) {
   namespace cg = cooperative_groups;
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const int lane = warp.thread_rank();

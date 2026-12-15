@@ -289,3 +289,49 @@ test "nemotron_transcribe: MTP history gathers the stand-in for audio on the dev
     const k = cache.layers[0].k;
     try ops.expectBitEqual(try g.sliceAxis(k, 2, 0, 1), try g.sliceAxis(k, 2, 1, 2));
 }
+
+fn decodeRows(pack: *conformance.Loaded, caches: []const abi.Handle, ids: []const u32, pos: []const u32) ![]f32 {
+    const slots = [_]u32{ 0, 1 };
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{
+        .mode = if (caches.len > 1) .batched_rows else .decode,
+        .rows = 1,
+        .tokens = .of(ids),
+        .slots = .of(slots[0..caches.len]),
+        .positions = .of(pos),
+        .caches = .of(caches),
+        .cache_ops = &test_cache.ops,
+    }, &out);
+    try testing.expect(v.isOk());
+    return conformance.consumeF32(testing.allocator, out.logits);
+}
+
+test "nemotron_transcribe recurrent batch: distinct histories survive a row swap and a return to solo decode" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var pack = try open(arena.allocator());
+    defer pack.close();
+    var caches: [4]test_cache.TestCache = undefined;
+    for (&caches) |*c| c.* = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+    defer for (&caches) |*c| c.deinit();
+    for (&caches, 0..) |*c, i| {
+        for (0..1 + i % 2) |p| a.free(try decodeRows(&pack, &.{c.handle()}, &.{@intCast(1 + i % 2 + p)}, &.{@intCast(p)}));
+    }
+    const vocab = pack.parsed.shell.vocab_size;
+    for (0..3) |tick| {
+        const first = tick % 2;
+        const ids = [_]u32{ @intCast(13 + tick), @intCast(9 + tick) };
+        const pos = [_]u32{ @intCast(tick + 1 + first), @intCast(tick + 2 - first) };
+        const handles = [_]abi.Handle{ caches[first].handle(), caches[1 - first].handle() };
+        const n: usize = if (tick == 2) 1 else 2;
+        const got = try decodeRows(&pack, handles[0..n], ids[0..n], pos[0..n]);
+        defer a.free(got);
+        try testing.expectEqual(n * vocab, got.len);
+        for (0..n) |i| {
+            const want = try decodeRows(&pack, &.{caches[2 + (first + i) % 2].handle()}, &.{ids[i]}, &.{pos[i]});
+            defer a.free(want);
+            for (want, got[i * vocab ..][0..vocab]) |w, v| try testing.expectApproxEqAbs(w, v, 0.001);
+        }
+    }
+}

@@ -139,26 +139,38 @@ fn affineTails() bool {
 /// [E, N, K * bits / 32] uint32, scales and biases [E, N, K / group] of one float dtype, inds [R] uint32 sorted.
 /// Returns [R, 1, N] (x's rank), or null outside the kernel's envelope (MLX's gather serves).
 pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, inds: mlx.mlx_array, bits: u32, group: u32) !?mlx.mlx_array {
+    return affineRows(s, x, w, sc, bi, inds, bits, group);
+}
+
+/// No indices selects one dense projection in MLX's single-row order.
+pub fn affineRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, indices: ?mlx.mlx_array, bits: u32, group: u32) !?mlx.mlx_array {
+    const dense = indices == null;
+    const inds = indices orelse w;
     if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or !affineWidth(bits, group)) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(inds) != .uint32 or mlx.mlx_array_dtype(w) != .uint32) return null;
     const sd = mlx.mlx_array_dtype(sc);
     if (mlx.mlx_array_dtype(bi) != sd or (sd != .bfloat16 and sd != .float16 and sd != .float32)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const is = mlx.getShape(inds);
-    if (is.len != 1 or ws.len != 3 or (xs.len != 2 and !(xs.len == 3 and xs[1] == 1))) return null;
-    const R = is[0];
+    if (xs.len != 2 and !(xs.len == 3 and xs[1] == 1)) return null;
+    const R = xs[0];
     const K = xs[xs.len - 1];
-    const E = ws[0];
-    const N = ws[1];
+    if (dense) {
+        if (ws.len != 2 or R < 2 or R > 32) return null;
+    } else {
+        const is = mlx.getShape(inds);
+        if (ws.len != 3 or is.len != 1 or is[0] != R or !mlxTakesExpertPath(R, ws[0])) return null;
+    }
+    const E = if (dense) 1 else ws[0];
+    const N = ws[ws.len - 2];
     const b: c_int = @intCast(bits);
     const gs: c_int = @intCast(group);
-    if (xs[0] != R or ws[2] * 32 != K * b or !mlxTakesExpertPath(R, E)) return null;
+    if (ws[ws.len - 1] * 32 != K * b) return null;
     if (K <= 0 or N <= 0) return null;
-    const tail = @rem(K, BK) != 0 or @rem(N, BN) != 0;
+    const tail = dense or @rem(K, BK) != 0 or @rem(N, BN) != 0;
     if (tail and (bits != 8 or sd != .bfloat16 or @rem(K, 64) != 0 or @rem(N, 64) != 0 or !affineTails())) return null;
     const ss = mlx.getShape(sc);
-    if (ss.len != 3 or ss[2] * gs != K or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    if (ss.len != ws.len or ss[ss.len - 1] * gs != K or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
 
     const slot = &affine_kernels[@intFromBool(tail)];
     const kernel = slot.* orelse blk: {
@@ -191,6 +203,7 @@ pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "N", N));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "STG", STAGES));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", PREFETCH));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "DENSE", @intFromBool(dense)));
     const ins = [_]mlx.mlx_array{ x, w, sc, bi, inds };
     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(v);
@@ -203,6 +216,7 @@ pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     if (xs.len == 3) try mlx.check(mlx.mlx_reshape(&out, y, &[_]c_int{ R, 1, N }, 3, s)) else try mlx.check(mlx.mlx_reshape(&out, y, &[_]c_int{ R, N }, 2, s));
+    if (dense) return out;
     if (!affine_engaged) {
         affine_engaged = true;
         log.info("[moe] CUDA prefill expert GEMM engaged: affine {d}-bit g{d} K={d} N={d} experts={d}\n", .{ bits, group, K, N, E });

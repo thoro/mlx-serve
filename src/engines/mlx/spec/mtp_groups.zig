@@ -510,7 +510,11 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     // Solo MTP rounds interleave one slot at a time, so any company decodes
     // faster as plain batched ticks.
     if (slot.model.transformer) |t| if (!t.hasRecurrentLayers()) return 2;
-    return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
+    if (!mtpRoundsStaySolo(slot)) return mtpCrowdThreshold();
+    if (slot.model.transformer) |t| if (t.config.plugin) |b| {
+        if (b.parsed.caps.merged_state) return 2;
+    };
+    return 3;
 }
 
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
@@ -1339,4 +1343,21 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
+}
+
+test "recurrent batch: a merged trunk with solo MTP uses plain decode from two slots" {
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined };
+    binding.parsed.caps = .{ .batches_decode = true, .merged_state = true };
+    binding.parsed.spec.policy.mtp_group_solo = true;
+    var bound: @import("../plugin/driver.zig").Bound = .{ .table = undefined, .model = undefined, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.config.plugin = &binding;
+    var model: LoadedModel = undefined;
+    model.transformer = &x;
+    var slot: Slot = undefined;
+    slot.model = &model;
+    try testing.expectEqual(2, mtpCrowdThresholdFor(&slot));
+    binding.parsed.caps.merged_state = false;
+    try testing.expectEqual(3, mtpCrowdThresholdFor(&slot));
 }

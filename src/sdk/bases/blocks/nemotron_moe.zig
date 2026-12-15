@@ -27,7 +27,7 @@ pub const GATHER_MAX_ROWS: c_int = 8;
 
 pub const NemotronMoe = struct {
     pub const kind: block.Kind = .mlp;
-    pub const supports_batched_rows = false;
+    pub const supports_batched_rows = true;
 
     pub const Routing = struct {
         k: c_int,
@@ -58,7 +58,6 @@ pub const NemotronMoe = struct {
     const Parts = struct { y: Array, scores: Array };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (c.mode == .batched_rows) return error.BatchedRowsUnsupported;
         const g = c.g;
         const lane = c.row_exact;
         if (w.latent_in.w.ctx == null) return combine(w, lane, g, x, try experts(w, lane, g, x, x), x);

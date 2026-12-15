@@ -26,12 +26,13 @@ pub fn scan(g: *ops.Graph, conv: Array, dt: Array, decay: Array, initial: Array,
         if (k.ctx == null) return error.CudaKernelCreateFailed;
         kernel = k;
     }
+    const batch = ops.shape(dt)[0];
     const rows = ops.shape(dt)[1];
     const cfg = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rows, 64, 64 }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ if (save) rows else 1, 1, 64, 64, 128 }, 5, .float32));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, 4096 * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, rows, 64, 64 }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ if (save) rows else 1, batch, 64, 64, 128 }, 5, .float32));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, 4096 * 32, batch, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "SAVE", @intFromBool(save)));
     const args = [_]Array{ conv, dt, decay, initial };

@@ -6,7 +6,7 @@
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
-const kv = @import("../kv.zig");
+const states_io = @import("state.zig");
 const PREFILL_EVAL_MIN_SEQ = @import("../run.zig").PREFILL_EVAL_MIN_SEQ;
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const depthwise = @import("../../blocks/conv/depthwise.zig");
@@ -15,11 +15,11 @@ const compactConvStateEnabled = @import("../../blocks/conv/depthwise.zig").compa
 const Array = ops.Array;
 const Ctx = block.Ctx;
 
-/// `x` `[1, S, cdim]` convolved with `w` `[cdim, kernel, 1]` behind the cached window (zeros before the first
+/// `x` `[B, S, cdim]` convolved with `w` `[cdim, kernel, 1]` behind the cached window (zeros before the first
 /// write), plus `bias`, then SiLU when asked. The new window replaces the slot's conv state.
 pub fn conv(c: *Ctx, x: Array, w: Array, bias: Array, cdim: c_int, kernel: c_int, silu: bool) !Array {
     const g = c.g;
-    const prev = (try kv.state(c, .conv)) orelse try g.zeros(&.{ 1, kernel - 1, cdim }, ops.dtype(x));
+    const prev = (try states_io.get(c, .conv)) orelse try g.zeros(&.{ c.slots, kernel - 1, cdim }, ops.dtype(x));
     const input = try g.concat(&.{ prev, x }, 1);
 
     const len = ops.shape(input)[1];
@@ -29,8 +29,8 @@ pub fn conv(c: *Ctx, x: Array, w: Array, bias: Array, cdim: c_int, kernel: c_int
         tail = try g.adopt(try materializedOwnedCopy(g.s, tail));
         depthwise.compact_conv_state_copy_count += 1;
     }
-    try kv.setState(c, .conv, tail);
-    if (c.capture_spec) try kv.setState(c, .conv_input, input);
+    try states_io.put(c, .conv, tail);
+    if (c.capture_spec) try states_io.put(c, .conv_input, input);
 
     var out = if (mlx.cudaAvailable() and mlx.streamOnGpuDevice(g.s) and len == kernel)
         try g.adopt(try depthwise.depthwiseConvStep(input, w, cdim, kernel, g.s))

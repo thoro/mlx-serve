@@ -31,7 +31,7 @@ pub const Attention = da.DecoderAttention(.{});
 /// `keep` rows of view.
 pub const HybridAttention = struct {
     pub const kind: block.Kind = .mixer;
-    pub const supports_batched_rows = false;
+    pub const supports_batched_rows = true;
     pub const Weights = struct {
         q: Linear,
         k: Linear,
@@ -46,12 +46,10 @@ pub const HybridAttention = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (c.mode == .batched_rows) return error.BatchedRowsUnsupported;
         const g = c.g;
         const geo = &w.geo;
-        const b: c_int = 1;
+        const b = c.slots;
         const s = c.rows;
-        const offset: c_int = @intCast(c.offset());
         const fused_rows = w.qkv.built() and b * s <= FUSED_ROWS_MAX_M;
         const lane = c.row_exact;
         const all: Array = if (fused_rows) try row_exact.linear(lane, g, &w.qkv.lin, x) else .{};
@@ -65,21 +63,42 @@ pub const HybridAttention = struct {
             q = try g.rmsNorm(q, w.q_norm, c.shared.eps);
             k = try g.rmsNorm(k, w.k_norm, c.shared.eps);
         }
-        const q_t = try rope(g, try g.transpose(q, &perm), geo, offset);
-        const k_t = try rope(g, try g.transpose(k, &perm), geo, offset);
-        const v_t = try g.transpose(v, &perm);
+        const qt = try g.transpose(q, &perm);
+        const kt = try g.transpose(k, &perm);
+        const vt = try g.transpose(v, &perm);
+        if (b == 1) return row_exact.linear(lane, g, &w.o, try attend(w, c, qt, kt, vt));
 
+        // Positions and cache lengths belong to each slot. Only the projections share a batch.
+        var parts: [@import("../run.zig").MAX_BATCH_ROWS]Array = undefined;
+        if (c.caches.len > parts.len) return error.TooManySlots;
+        var slot = c.*;
+        slot.slots = 1;
+        for (0..c.caches.len) |i| {
+            const j: c_int = @intCast(i);
+            slot.caches = c.caches[i..][0..1];
+            slot.positions = c.positions[i..][0..1];
+            parts[i] = try attend(w, &slot, try g.sliceAxis(qt, 0, j, j + 1), try g.sliceAxis(kt, 0, j, j + 1), try g.sliceAxis(vt, 0, j, j + 1));
+        }
+        return row_exact.linear(lane, g, &w.o, try g.concat(parts[0..c.caches.len], 0));
+    }
+
+    fn attend(w: *const Weights, c: *Ctx, q: Array, k: Array, v_t: Array) !Array {
+        const g = c.g;
+        const geo = &w.geo;
+        const offset: c_int = @intCast(c.offset());
+        const q_t = try rope(g, q, geo, offset);
+        const k_t = try rope(g, k, geo, offset);
         var view = try kv.append(c, k_t, v_t, w.keep);
         defer kv.release(c, &view);
         const none = Array{};
-        const out = if (try row_exact.attend(lane, g, q_t, mxa(view.k), mxa(view.v), geo.scale, s)) |rows|
+        const out = if (try row_exact.attend(c.row_exact, g, q_t, mxa(view.k), mxa(view.v), geo.scale, c.rows)) |rows|
             rows
         else if (c.wide())
             (try own(g, try attn256.fusedSdpa256Prefill(g.s, q_t, mxa(view.k), mxa(view.v), geo.scale, 0))) orelse
                 try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "causal", none, sdpa.sdpaForceFused(q_t, mxa(view.k)))
         else
             try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "", none, false);
-        return row_exact.linear(lane, g, &w.o, try g.mergeHeads(out));
+        return g.mergeHeads(out);
     }
 };
 

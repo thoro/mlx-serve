@@ -1,0 +1,39 @@
+#!/bin/bash
+# Run against a fresh Transcribe server with --max-concurrent 4 --no-mtp --no-prefix-cache-ram --prefix-cache-disk 0.
+# tests/test_nemotron_batch.sh http://127.0.0.1:8080 server.log first.wav second.wav [more.wav ...]
+set -euo pipefail
+if [ "$#" -lt 4 ]; then echo "SKIP: pass the server URL, log and at least two distinct speech clips"; exit 0; fi
+python3 - "$@" <<'PY'
+import concurrent.futures, json, pathlib, re, sys, threading, urllib.request
+
+url, log, *clips = sys.argv[1:]
+with urllib.request.urlopen(url + "/v1/models") as response:
+    model, = [r for r in json.load(response)["data"] if r.get("loaded") and "transcription" in r["capabilities"]]
+assert model["batched_decode"] and not model["meta"]["mtp_loaded"]
+barrier = threading.Barrier(len(clips))
+
+def transcribe(clip, together=False):
+    data = (b'--speech\r\nContent-Disposition: form-data; name="temperature"\r\n\r\n0\r\n'
+            b'--speech\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n'
+            b'--speech\r\nContent-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\nword\r\n'
+            b'--speech\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n' + pathlib.Path(clip).read_bytes() + b'\r\n--speech--\r\n')
+    req = urllib.request.Request(url + "/v1/audio/transcriptions", data,
+                                 {"Content-Type": "multipart/form-data; boundary=speech"})
+    if together:
+        barrier.wait(timeout=30)
+    with urllib.request.urlopen(req, timeout=600) as response:
+        result = json.load(response)
+    assert result["text"] and result["words"]
+    return result["text"], result["words"]
+
+solo = [transcribe(c) for c in clips]
+assert len({s[0] for s in solo}) == len(clips)
+start = pathlib.Path(log).stat().st_size
+with concurrent.futures.ThreadPoolExecutor(len(clips)) as pool:
+    batch = list(pool.map(lambda c: transcribe(c, True), clips))
+assert re.search(rb"batched decode engaged \(slots=([2-9]|[1-9][0-9]+)\)", pathlib.Path(log).read_bytes()[start:])
+for path, got, want in zip(clips, batch, solo):
+    assert got == want, path
+print("PASS: concurrent transcripts and word times equal solo results")
+PY
