@@ -68,8 +68,7 @@ pub fn nonStreamingViaScheduler(
     /// instead of grinding out a ghost generation nobody will read.
     conn: ?*Conn,
 ) !request_mod.GenerationResult {
-    const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override);
-    const running = try mlx_engine.Running.submit(sch, .{
+    const running = try enqueue(sch, .{
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = full_prompt,
@@ -81,27 +80,15 @@ pub fn nonStreamingViaScheduler(
         .max_tokens = max_tokens,
         .timeout_ns = timeout_ns,
         .enable_pld = enable_pld,
-        .recall_loopback = if (conn) |c| auth.peerIsLoopback(c) else false,
         .enable_drafter = enable_drafter and (lm.drafter != null or lm.dflash != null),
         .drafter = if (enable_drafter) lm.drafter else null,
         .dflash = if (enable_drafter) lm.dflash else null,
         .drafter_block_size = lm.drafter_block_size,
         .allow_batch_mtp = allow_batch_mtp,
-        .enable_mtp = enable_mtp and mtpCapable(lm),
-        .mtp = if (enable_mtp) lm.mtp else null,
-        .mtp_depth = lm.mtp_depth,
-        .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
-        .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
-        .kv_attn_fused = kv_attn.fused,
-        .kv_attn_verify_fused = kv_attn.verify_fused,
+        .enable_mtp = enable_mtp,
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,
-        .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
-        .client = if (conn) |c| c.client else .other,
-        .priority = if (conn) |c| c.priority else false,
-        .ablation = if (conn) |c| c.ablation else null,
-        .adapter_id = if (conn) |c| c.adapter_id else 0,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -109,7 +96,32 @@ pub fn nonStreamingViaScheduler(
         .prompt_logprobs = prompt_logprobs,
         .kv_quant_config = kv_quant_override,
         .speech = speech,
-    });
+    }, kv_attn_explicit, conn);
+    return collect(allocator, running, lm, tok, sampling, speech, conn);
+}
+
+pub fn enqueue(sch: *Scheduler, params: @import("../gpu_thread/params.zig").SubmitParams, kv_attn_explicit: ?bool, conn: ?*Conn) !mlx_engine.Running {
+    var p = params;
+    const lm = p.model;
+    const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, p.prompt_ids.len, p.kv_quant_config);
+    p.recall_loopback = if (conn) |c| auth.peerIsLoopback(c) else false;
+    p.mtp = if (p.enable_mtp) lm.mtp else null;
+    p.mtp_depth = lm.mtp_depth;
+    p.pld_draft_len = http_server.serverState().server_config.default_pld_draft_len;
+    p.pld_key_len = http_server.serverState().server_config.default_pld_key_len;
+    p.kv_attn_fused = kv_attn.fused;
+    p.kv_attn_verify_fused = kv_attn.verify_fused;
+    p.session = if (conn) |c| (if (auth.sessionTagAllowed(c)) c.session_key else 0) else 0;
+    p.client = if (conn) |c| c.client else .other;
+    p.priority = if (conn) |c| c.priority else false;
+    p.ablation = if (conn) |c| c.ablation else null;
+    p.adapter_id = if (conn) |c| c.adapter_id else 0;
+    p.enable_mtp = p.enable_mtp and mtpCapable(lm);
+    return mlx_engine.Running.submit(sch, p);
+}
+
+/// Consumes the running slot, including on errors and disconnects.
+pub fn collect(allocator: std.mem.Allocator, running: mlx_engine.Running, lm: *LoadedModel, tok: *const Tokenizer, sampling: request_mod.SamplingParams, speech: ?SpeechRequest, conn: ?*Conn) !request_mod.GenerationResult {
     defer running.done();
     const slot = running.stream;
 

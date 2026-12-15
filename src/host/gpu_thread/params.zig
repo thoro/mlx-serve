@@ -164,6 +164,9 @@ pub const LoadParams = struct {
 /// ownership transfers into the slot when non-null (the slot will free on
 /// deinit).
 pub const SubmitParams = struct {
+    /// A caller holding other slots must drain one instead of waiting for queue space.
+    /// On a failed nonblocking submit the caller still owns its vision embeddings.
+    nonblocking: bool = false,
     prompt_ids: []const u32,
     /// Where the request's events go (`abi.Event`): the host's stream. Null = the slot's own buffer only.
     sink: ?abi.Sink = null,

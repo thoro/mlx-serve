@@ -1,8 +1,9 @@
 #!/bin/bash
 # Run against a fresh Transcribe server with --max-concurrent 4 --no-mtp --no-prefix-cache-ram --prefix-cache-disk 0.
 # tests/test_nemotron_batch.sh http://127.0.0.1:8080 server.log first.wav second.wav [more.wav ...]
+# With one WAV longer than 185 seconds, check that its timed pieces share a decode step.
 set -euo pipefail
-if [ "$#" -lt 4 ]; then echo "SKIP: pass the server URL, log and at least two distinct speech clips"; exit 0; fi
+if [ "$#" -lt 3 ]; then echo "SKIP: pass the server URL, log and one long or several distinct speech clips"; exit 0; fi
 python3 - "$@" <<'PY'
 import concurrent.futures, json, pathlib, re, sys, threading, urllib.request
 
@@ -27,12 +28,24 @@ def transcribe(clip, together=False):
     assert result["text"] and result["words"]
     return result["text"], result["words"]
 
+def engaged(start):
+    assert re.search(rb"batched decode engaged \(slots=([2-9]|[1-9][0-9]+)\)", pathlib.Path(log).read_bytes()[start:])
+
+if len(clips) == 1:
+    start = pathlib.Path(log).stat().st_size
+    text, words = transcribe(clips[0])
+    engaged(start)
+    assert words[-1]["end"] > 185
+    assert all(a["end"] <= b["start"] + 0.001 for a, b in zip(words, words[1:]))
+    print("PASS: timed pieces shared a decode step and returned in order")
+    sys.exit(0)
+
 solo = [transcribe(c) for c in clips]
 assert len({s[0] for s in solo}) == len(clips)
 start = pathlib.Path(log).stat().st_size
 with concurrent.futures.ThreadPoolExecutor(len(clips)) as pool:
     batch = list(pool.map(lambda c: transcribe(c, True), clips))
-assert re.search(rb"batched decode engaged \(slots=([2-9]|[1-9][0-9]+)\)", pathlib.Path(log).read_bytes()[start:])
+engaged(start)
 for path, got, want in zip(clips, batch, solo):
     assert got == want, path
 print("PASS: concurrent transcripts and word times equal solo results")
