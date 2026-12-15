@@ -729,7 +729,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     gen.warm = slot.warm;
     if (slot.times_rounds) gen.timeRounds();
 
-    // A burst can arrive during prefill. Keep the chosen reduction order once decoding starts.
+    // A burst can arrive during prefill, before the first MTP round.
     if (solo_mtp and use_mtp and hasBatchPeer(sch, slot)) gen.yieldSpecToCompany("mtp");
     slot.legacy_gen = gen;
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it

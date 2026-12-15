@@ -27,6 +27,13 @@ const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 
 pub const Trunk = struct {
+    // On GB10 the release's plain batch wins above eight oQ4e decoders.
+    pub const OQ4E_SOLO_MAX_SLOTS = 8;
+
+    pub fn oq4eSoloRows(self: *const Trunk, rows: usize) bool {
+        return self.gb10_oq4e and rows <= OQ4E_SOLO_MAX_SLOTS;
+    }
+
     pub fn gb10() bool {
         const cc = @import("../../mlx/device.zig").device().cuda_cc;
         return cc[0] == 12 and cc[1] == 1;

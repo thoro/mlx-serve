@@ -373,7 +373,7 @@ fn decodeTails(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *F
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
     // Joining prompts crosses the CUDA expert GEMM threshold. Keep the solo widths
     // while the scheduler submits and settles the group's states and logits together.
-    if (self.gb10_oq4e) {
+    if (self.oq4eSoloRows(ctxs.len)) {
         if (try decodeTails(self, token_rows, ctxs, out_logits)) return;
         var filled: usize = 0;
         errdefer for (out_logits[0..filled]) |row| {

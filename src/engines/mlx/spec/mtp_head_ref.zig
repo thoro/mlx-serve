@@ -47,7 +47,7 @@ pub const MtpHeadRef = union(enum) {
         };
     }
 
-    /// Solo verify and plain decode can round differently. Choose at admission and stay in that mode.
+    /// Solo verify and plain decode can round differently. Only a crowded batch interrupts solo MTP.
     pub fn soloOnly(self: MtpHeadRef) bool {
         return self == .qwen4 and self.qwen4.gb10_oq4e;
     }

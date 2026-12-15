@@ -1152,7 +1152,7 @@ test "qwen4_exp CUDA: GB10 DFlash attention matches decode with a spare page aft
     }
 }
 
-test "qwen4_exp CUDA: GB10 affine batched decode matches solo logits (QWEN4_TEST_MODEL)" {
+test "qwen4_exp CUDA: GB10 affine batched decode matches solo through eight and plain above (QWEN4_TEST_MODEL)" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("trunk.zig").Trunk.gb10()) return error.SkipZigTest;
     const dir = @import("../../env.zig").span(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest;
     const a = testing.allocator;
@@ -1162,62 +1162,85 @@ test "qwen4_exp CUDA: GB10 affine batched decode matches solo logits (QWEN4_TEST
     var x = try driver.load(testing.io, a, &cfg, dir, mlx.gpuStream());
     defer x.deinit();
     try testing.expect(x.qwen4Trunk().?.gb10_oq4e);
-    try checkDecodeRows(&x, 4, .equal);
-    try checkDecodeRows(&x, 8, .mixed);
-    try checkDecodeRows(&x, 16, .equal);
-    try checkDecodeRows(&x, 32, .mixed);
-    try checkDecodeRows(&x, 32, .tail);
+    try checkDecodeRows(&x, 4, .equal, .solo);
+    try checkDecodeRows(&x, 8, .mixed, .solo);
+    try checkDecodeRows(&x, 8, .tail, .solo);
+    try checkDecodeRows(&x, 9, .mixed, .plain);
+    try checkDecodeRows(&x, 16, .equal, .plain);
+    try checkDecodeRows(&x, 32, .mixed, .plain);
+    try checkDecodeRows(&x, 32, .tail, .plain);
+    try checkDecodeRows(&x, 4, .mixed, .solo);
 }
 
-fn checkDecodeRows(x: *Transformer, comptime n: usize, comptime mode: enum { equal, mixed, tail }) !void {
+const DecodeShape = enum { equal, mixed, tail };
+
+fn checkDecodeRows(x: *Transformer, comptime n: usize, comptime mode: DecodeShape, comptime reference: enum { solo, plain }) !void {
+    const trunk = x.qwen4Trunk().?;
+    var want: [n]Array = undefined;
+    {
+        trunk.gb10_oq4e = false;
+        defer trunk.gb10_oq4e = true;
+        try decodeRows(x, n, mode, reference == .solo, &want);
+    }
+    defer for (want) |row| {
+        _ = mlx.mlx_array_free(row);
+    };
+    var rows: [n]Array = undefined;
+    try decodeRows(x, n, mode, false, &rows);
+    defer for (rows) |row| {
+        _ = mlx.mlx_array_free(row);
+    };
+    try testing.expect(trunk.cuda_decode_offsets == null);
+    for (rows, want, 0..) |row, ref, i| {
+        ops.expectBitEqual(row, ref) catch |err| {
+            std.debug.print("oQ4e {s} row {d}/{d} vs {s}\n", .{ @tagName(mode), i, n, @tagName(reference) });
+            return err;
+        };
+    }
+}
+
+fn decodeRows(x: *Transformer, comptime n: usize, comptime mode: DecodeShape, comptime solo: bool, rows: *[n]Array) !void {
     const a = testing.allocator;
     var g = ops.Graph.init(a, x.s);
     defer g.deinit();
     var slots: [n]Slot = undefined;
-    var ctxs: [slots.len]*ForwardCtx = undefined;
-    var offsets: [slots.len]u32 = undefined;
-    var ids: [slots.len]u32 = undefined;
-    var want: [slots.len]Array = undefined;
+    var ctxs: [n]*ForwardCtx = undefined;
+    var offsets: [n]u32 = undefined;
+    var ids: [n]u32 = undefined;
     var ready: usize = 0;
-    defer for (slots[0..ready], want[0..ready]) |*slot, row| {
-        slot.deinit(x);
+    defer for (slots[0..ready]) |*slot| slot.deinit(x);
+    var filled: usize = 0;
+    errdefer for (rows[0..filled]) |row| {
         _ = mlx.mlx_array_free(row);
     };
     for (&slots, 0..) |*slot, i| {
-        var serial: Slot = undefined;
-        try serial.init(x.config.num_hidden_layers);
-        defer serial.deinit(x);
         try slot.init(x.config.num_hidden_layers);
+        ready += 1;
         var prompt: [48]i32 = undefined;
         for (&prompt, 0..) |*t, j| t.* = @intCast(13 + i * 173 + j * 47);
         const prefix = try tokens(&g, prompt[0..if (mode == .equal) 40 else 40 + i % 8]);
-        for ([_]*Slot{ &serial, slot }) |s| try ops.eval(try g.adopt(try x.forwardWith(&s.ctx, prefix)));
+        try ops.eval(try g.adopt(try x.forwardWith(&slot.ctx, prefix)));
         ids[i] = @intCast(173 + i);
         ctxs[i] = &slot.ctx;
         offsets[i] = @intCast(slot.off);
-        want[i] = try x.forwardWith(&serial.ctx, try tokens(&g, &.{@intCast(ids[i])}));
-        ready += 1;
-        try ops.eval(want[i]);
+        if (solo) {
+            rows[i] = try x.forwardWith(&slot.ctx, try tokens(&g, &.{@intCast(ids[i])}));
+            filled += 1;
+            try ops.eval(rows[i]);
+        }
     }
-    var rows: [n]Array = undefined;
+    if (solo) return;
     if (mode == .tail) {
         var tokens_arr: [n]Array = undefined;
         for (&tokens_arr, ids) |*arr, id| arr.* = try tokens(&g, &.{@intCast(id)});
-        try x.qwen4Trunk().?.forwardQwen4PrefillRows(&tokens_arr, &ctxs, &rows);
+        try x.qwen4Trunk().?.forwardQwen4PrefillRows(&tokens_arr, &ctxs, rows);
     } else {
         const batch = try x.forwardMoeBatchedDecode(&ids, &ctxs, &offsets, null);
         defer a.free(batch);
-        @memcpy(&rows, batch);
+        @memcpy(rows, batch);
     }
-    defer for (rows) |row| {
-        _ = mlx.mlx_array_free(row);
-    };
-    for (rows, want, 0..) |row, ref, i| {
-        ops.expectBitEqual(row, ref) catch |err| {
-            std.debug.print("oQ4e {s} row {d}/{d}\n", .{ @tagName(mode), i, n });
-            return err;
-        };
-    }
+    filled = n;
+    for (rows) |row| try ops.eval(row);
 }
 
 test "qwen4_exp CUDA: GB10 affine batched projections match one-row matvec" {
