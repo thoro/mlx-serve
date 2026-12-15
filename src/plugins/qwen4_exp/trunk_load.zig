@@ -71,6 +71,16 @@ pub const Options = struct {
     expert_quant: bool = false,
     /// Active KV bit width (`16` = dense bf16, `8`/`4` = affine quantized KV) for `ple_gpu.autoCtxRoom`.
     kv_bits: u64 = 16,
+
+    fn pleMode(opts: Options) ple_gpu.Mode {
+        const mode = ple_gpu.pleGpu().mode;
+        const ctx = opts.ctx orelse return mode;
+        const settings = ctx.settings_json.slice();
+        if (settings.len == 0) return mode;
+        const parsed = std.json.parseFromSlice(struct { host_ple: bool = false }, std.heap.c_allocator, settings, .{ .ignore_unknown_fields = true }) catch return mode;
+        defer parsed.deinit();
+        return if (parsed.value.host_ple) .off else mode;
+    }
 };
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -276,7 +286,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         _ = mlx.mlx_get_active_memory(&weights_bytes);
         // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
         if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes, ple_gpu.autoCtxRoom(config, opts.kv_bits));
+            st.gpu = ple_gpu.load(table, opts.pleMode(), weights_bytes, ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
@@ -513,4 +523,19 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
         bound += 1;
     };
     try testing.expect(bound > 0);
+}
+
+test "qwen4_exp outside trunk: host gather is local to the load even when the launch forces GPU gather" {
+    const saved = ple_gpu.pleGpu().mode;
+    defer ple_gpu.pleGpu().mode = saved;
+    const parsed: plugin_abi.Parsed = .{};
+    var ctx: plugin_abi.LoadCtx = .{ .dir = undefined, .model_dir = .{}, .parsed = &parsed };
+    for ([_]ple_gpu.Mode{ .auto, .on, .off }) |mode| {
+        ple_gpu.pleGpu().mode = mode;
+        ctx.settings_json = .of("{\"host_ple\":true,\"int8_prefill\":false}");
+        try std.testing.expectEqual(ple_gpu.Mode.off, (Options{ .ctx = &ctx }).pleMode());
+        ctx.settings_json = .of("{}");
+        try std.testing.expectEqual(mode, (Options{ .ctx = &ctx }).pleMode());
+        try std.testing.expectEqual(mode, (Options{}).pleMode());
+    }
 }
