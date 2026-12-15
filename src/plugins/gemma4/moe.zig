@@ -10,13 +10,12 @@ const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const bases = @import("../../sdk/bases/bases.zig");
 const compiled = @import("../../sdk/bases/blocks/compiled.zig");
-const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const routing = @import("../../sdk/blocks/moe/routing.zig");
 const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
-const gather_cuda = @import("gather_cuda.zig");
+const gather_cuda = @import("../../sdk/blocks/moe/gather_cuda.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const compiled_mod = @import("../gemma3/compiled.zig");
@@ -27,7 +26,7 @@ const Graph = ops.Graph;
 const Linear = bases.blocks.linear.Linear;
 
 /// An expert bank `[E, out, in]` and its quant geometry.
-pub const Bank = struct { w: Array, s: Array = .{}, b: Array = .{}, qp: QuantParams };
+pub const Bank = bases.blocks.moe.Bank;
 
 /// The routing and every expert arm work per token, so N slots of one row each are one call.
 pub const supports_batched_rows = true;

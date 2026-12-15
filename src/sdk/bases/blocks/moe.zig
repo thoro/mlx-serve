@@ -21,6 +21,7 @@ const router_kernel = @import("../../blocks/moe/router_kernel.zig");
 const moe_decode = @import("../../blocks/moe/decode.zig");
 const moe_fp4 = @import("../../blocks/moe/moe_fp4.zig");
 const moe_cuda = @import("../../blocks/moe/moe_cuda.zig");
+const gather_cuda = @import("../../blocks/moe/gather_cuda.zig");
 const moe_prefill_cuda = @import("../../blocks/moe/moe_prefill_cuda.zig");
 const moe_affine4 = @import("../../blocks/moe/moe_affine4.zig");
 const gather_qmv = @import("../../blocks/moe/gather_qmv.zig");
@@ -576,6 +577,8 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
         const s = if (slots) |sc| try sortedSlots(w, g, x, r, sc.sl, sc.n, B, S, D, K) else try sorted(w, g, x, r, B, S, D, K);
         out = s.out;
         reduced = s.reduced;
+    } else if (do_sort and D == 2048 and K == 8 and try pairedAffine(w, g, &out, x, r.inds, B, S)) {
+        if (@import("builtin").is_test) paired_affine_calls += 1;
     } else if (B * S == 1 and useGatherQmv(w) and w.gate.s.ctx != null and w.up.s.ctx != null and w.down.s.ctx != null and
         try gatherQmvDecode(w, g, &out, &reduced, x, r, D, K, B, S))
     {} else {
@@ -667,12 +670,24 @@ fn useGatherQmv(w: *const Moe.Weights) bool {
 }
 
 fn expertMm(g: *Graph, x: Array, bank: *const Bank, lhs: Array, rhs: Array, is_sorted: bool) !Array {
+    if (is_sorted and lhs.ctx == null and bank.qp.mode == .affine) {
+        if (try gather_cuda.sorted(g, x, bank, rhs)) |out| return out;
+    }
     var y = mlx.mlx_array_new();
     gatherExpertMm(&y, x, bank.w, bank.s, bank.b, lhs, rhs, bank.qp.bits, bank.qp.group_size, bank.qp.mode, is_sorted, g.s) catch |e| {
         _ = mlx.mlx_array_free(y);
         return e;
     };
     return g.adopt(y);
+}
+
+fn pairedAffine(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, inds: Array, b: c_int, s: c_int) !bool {
+    const flat = try g.reshape(inds, &.{-1});
+    const pair = (try gather_cuda.decodeGateUp(g, try g.reshape(x, &.{ b * s, 1, 2048 }), w, flat)) orelse return false;
+    const act = try geglu(w, g, pair[0], pair[1]);
+    const down = try gather_cuda.decodeDown(g, act, &w.down, flat);
+    out.* = try g.reshape(down, &.{ b, s, 8, 2048 });
+    return true;
 }
 
 /// Owned by `g`, or false (`out` untouched) when the kernels decline.
@@ -1280,6 +1295,7 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
 }
 
 var direct_affine_logged = false;
+var paired_affine_calls: usize = 0;
 var route_pack_logged = false;
 var prefill_reduce_logged = false;
 
@@ -1877,9 +1893,11 @@ test "moe_cuda: small affine batches skip sorting and keep the sorted gather's b
             .scores = try g.astype(try g.fromSlice(f32, scores[0 .. rows * K], &.{ b, n, K }), .bfloat16),
         };
         const before = gather_qmv_rows.moeStats().moe_sorted_layers;
+        const paired_before = paired_affine_calls;
         const got = try routedSum(&w, &g, x, r.inds, r.scores);
         const ref = try sorted(&w, &g, x, r, b, n, D, K);
         try ops.expectBitEqual(got, try g.sum(try g.mul(ref.out, try g.expandDims(r.scores, -1)), -2, false));
         try testing.expectEqual(before, gather_qmv_rows.moeStats().moe_sorted_layers);
+        try testing.expectEqual(paired_before + 1, paired_affine_calls);
     };
 }
