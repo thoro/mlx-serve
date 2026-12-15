@@ -60,6 +60,7 @@ fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
 
 pub const Loaded = struct {
     base: bases.Model(Model),
+    batches_decode: bool,
     layers: []Model.Layer = &.{},
     owned: reader.Owned = .{},
     /// The MTP head, once `HeadHooks.load` found one.
@@ -91,7 +92,10 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     defer r.close();
     const m = try gpa.create(Loaded);
     errdefer gpa.destroy(m);
-    m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids } };
+    m.* = .{
+        .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids },
+        .batches_decode = ctx.parsed.caps.batches_decode,
+    };
     errdefer m.release();
     m.layers = try gpa.alloc(Model.Layer, c.num_hidden_layers);
     for (m.layers, 0..) |*L, i| {
@@ -275,6 +279,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.mode == .batched_rows and !m.batches_decode) return Verdict.refuse(.unsupported, "forward mode not declared");
     if (f.mode == .batched_rows and f.rows == 1) {
         var base = m.base;
         base.row_exact = .batch;

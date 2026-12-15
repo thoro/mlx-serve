@@ -312,6 +312,12 @@ test "nemotron_transcribe recurrent batch: distinct histories survive a row swap
     defer arena.deinit();
     var pack = try open(arena.allocator());
     defer pack.close();
+    if (!pack.parsed.caps.batches_decode) {
+        var out: abi.ForwardOut = .{};
+        const v = pack.table.forward(pack.model, &.{ .mode = .batched_rows, .rows = 1, .tokens = .{} }, &out);
+        try testing.expect(v.code == .unsupported and out.logits.ctx == null);
+        return;
+    }
     var caches: [4]test_cache.TestCache = undefined;
     for (&caches) |*c| c.* = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
     defer for (&caches) |*c| c.deinit();
