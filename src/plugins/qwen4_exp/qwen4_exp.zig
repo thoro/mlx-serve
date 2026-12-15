@@ -816,6 +816,18 @@ pub const NgramTable = struct {
         }
     }
 
+    /// An embedded BF16 table already stores the upload bits, even across shard boundaries.
+    pub fn gatherRawBf16(self: *const NgramTable, row_ids: []const i64, out: []u16) bool {
+        const source = self.embedded orelse return false;
+        if (self.fmt != .bf16 or self.head_bias != null) return false;
+        std.debug.assert(out.len == row_ids.len * self.dim);
+        for (row_ids, 0..) |r, i| {
+            const dst = out[i * self.dim ..][0..self.dim];
+            @memcpy(std.mem.sliceAsBytes(dst), source.rowParts(@intCast(r)).weight);
+        }
+        return true;
+    }
+
     /// Gather + concatenate the `n_heads` rows of each token: `out` is
     /// `[ids.len / n_heads][n_heads * dim]` row-major. `kv_len` is the context position this
     /// gather runs at and picks the wide arm; the output is byte-identical either way.
@@ -1493,6 +1505,9 @@ test "embedded PLE reads Qwen's dense BF16 shards (weights only) row for row" {
     var gathered: [8]f32 = undefined;
     table.gather(&.{ 2, 0 }, &gathered, 0);
     try std.testing.expectEqualSlices(f32, &.{ 3, -3, 0.5, 2, 1, -1, 0.5, 2 }, &gathered);
+    var upload: [8]u16 = undefined;
+    try testing.expect(table.gatherRawBf16(&.{ 2, 0 }, &upload));
+    for (gathered, upload) |v, bits| try testing.expectEqual(bf16Rne(v), bits);
 }
 
 test "embedded PLE dequantizes an F8_E4M3 row with the pack's weight scale" {
@@ -1506,6 +1521,8 @@ test "embedded PLE dequantizes an F8_E4M3 row with the pack's weight scale" {
         var table = try NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
         defer table.close();
         try std.testing.expectEqual(embedded_ple.Format.fp8, table.fmt);
+        var upload: [4]u16 = undefined;
+        try testing.expect(!table.gatherRawBf16(&.{0}, &upload));
         var out: [4]f32 = undefined;
         table.row(0, &out);
         try std.testing.expectEqualSlices(f32, &.{ 0.5, -0.5, 0.25, 1 }, &out);

@@ -816,3 +816,14 @@ test {
     _ = @import("contract_qsa_attn.zig");
     _ = @import("contract_qsa_slots.zig");
 }
+
+test "qwen4_cuda: kernel contract for dense prefill on sm_121" {
+    const prefill = @import("prefill_cuda.zig");
+    var notes: std.ArrayList(u8) = .empty;
+    defer notes.deinit(std.testing.allocator);
+    const gb10 = kc.limits.target(121).?;
+    const gather: kc.limits.CudaLaunch = .{ .name = "qwen4_gather_rows", .threads = prefill.threads };
+    try std.testing.expectEqual(0, try kc.limits.cuda(gather, .{ .regs = gb10.regs_thread, .static = 0 }, gb10, &notes, std.testing.allocator));
+    const mix: kc.limits.CudaLaunch = .{ .name = "qwen4_up_mix", .threads = prefill.threads };
+    try std.testing.expectEqual(0, try kc.limits.cuda(mix, .{ .regs = gb10.regs_thread, .static = 3 * 256 * 32 * 2 }, gb10, &notes, std.testing.allocator));
+}
