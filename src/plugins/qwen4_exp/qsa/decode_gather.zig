@@ -1251,6 +1251,8 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
     var hosts: [N][]i32 = undefined;
     var qs: [N]mlx.mlx_array = undefined;
     var solos: [N]mlx.mlx_array = undefined;
+    // Exercise the solo kernel directly, including synthetic widths beyond the scheduler cutoff.
+    const cuda_solo = Trunk.gb10();
     for (0..N) |i| {
         caches[i] = try KVCache.init(ta, 1);
         const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
@@ -1263,7 +1265,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         hosts[i] = try qsaVerifyBlocksHost(ta, rnd, 1, kvs[i], kb, ratio);
         blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
         qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
-        solos[i] = (if (Trunk.gb10())
+        solos[i] = (if (cuda_solo)
             try @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig").attend(s, qs[i], views[i].k, views[i].v, blks[i], ratio, scale)
         else
             try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
@@ -1313,7 +1315,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         }
 
         var arms: [N]QsaArm = @splat(.mask);
-        const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n], false);
+        const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n], cuda_solo);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
         for (arms[0..n]) |arm| try std.testing.expectEqual(QsaArm.decode_gather, arm);
@@ -1334,7 +1336,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
     var bad_views = [2]DenseKVView{ views[0], views[1] };
     bad_views[1].kv_cap = kvs[1] - 1;
     try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);
-    const fb1 = try qsaBatchedGatherAttn(ta, s, q2, &bad_views, blks[0..2], &.{}, ratio, scale, &.{}, false);
+    const fb1 = try qsaBatchedGatherAttn(ta, s, q2, &bad_views, blks[0..2], &.{}, ratio, scale, &.{}, cuda_solo);
     defer _ = mlx.mlx_array_free(fb1);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fb1, w2, s));
 
