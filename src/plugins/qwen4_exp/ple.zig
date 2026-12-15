@@ -414,14 +414,16 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         const prev = pleAdvanceSerial(st, entry, ids, capture);
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
     }
+    const profile_gather = prof.profileFwdOn();
+    var gclk: ProfClock = if (profile_gather) ProfClock.init() else undefined;
+    defer if (profile_gather) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
+    if (st.table.?.fmt == .bf16 and Trunk.gb10() and st.table.?.gatherRawBf16(rows, pk)) return;
     const emb_dim: usize = st.table.?.dim * nh;
     const host = try self.allocator.alloc(f32, n * emb_dim);
     defer self.allocator.free(host);
-    var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
     // The pool's arm is a kv-length question; `ctx.moe_seq_offset` is the pre-chunk
     // position (`cache.step` is 0 forever on a GDN trunk).
     st.table.?.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
-    if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     std.debug.assert(pk.len == host.len);
     for (host, pk) |v, *o| o.* = qwen4_mod.bf16Rne(v);
 }
