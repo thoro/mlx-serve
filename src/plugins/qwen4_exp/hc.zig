@@ -338,6 +338,9 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     const prefill_mix = if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) blk: {
         // The up projection with the mix in its epilogue first: the lazy `up` above then never runs.
+        if (w.up_rows.ctx != null) {
+            if (try @import("prefill_cuda.zig").denseUpMix(self.s, act, w.up_rows, n4)) |m| break :blk m;
+        }
         const uqp = if (w.up_s.ctx != null) self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w)) else null;
         const fused = if (uqp != null and uqp.?.mode == .affine) try hp.upMix(self.s, act, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len) else null;
         break :blk fused orelse (try hp.mix(self.s, up4, n4, batch, seq_len)) orelse try @import("../../sdk/blocks/hc/hc_prefill_cuda.zig").mix(self.s, up4, n4);
