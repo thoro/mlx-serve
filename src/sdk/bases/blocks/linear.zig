@@ -18,7 +18,7 @@ const gemm_cuda = @import("../../blocks/linear/gemm_bf16_cuda.zig");
 const Array = ops.Array;
 const Graph = ops.Graph;
 
-/// The CUDA GEMM over a dense pre-transposed `w` `[in, out]` at prompt width (`gemm_cuda.MIN_ROWS`), for projections
+/// The CUDA GEMM over a dense pre-transposed `w` `[in, out]` at prompt width, for projections
 /// marked `cuda_gemm`, whose `w` the load evaluated (its strides are real); null where it does not serve. A SwiGLU
 /// epilogue reads an 8-row interleaved gate|up.
 pub fn cudaGemm(x: Array, w: Array, epi: gemm_cuda.Epilogue, s: ops.Stream) !?Array {
@@ -27,8 +27,10 @@ pub fn cudaGemm(x: Array, w: Array, epi: gemm_cuda.Epilogue, s: ops.Stream) !?Ar
     if (xs.len < 2) return null;
     var rows: i64 = 1;
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
-    if (rows < gemm_rows_min) return null;
+    if (rows < gemm_rows_min and (epi != .swiglu or rows < swiglu_rows_min)) return null;
     const st = gemm_cuda.realStrides(w) orelse return null;
+    // The wide, padded gate|up fills the GPU earlier. Other widths keep cuBLAS's reduction.
+    if (rows < gemm_rows_min and (st[1] != 4160 or !std.mem.eql(c_int, ops.shape(w), &.{ 4096, 24576 }))) return null;
     // A padded plain projection (the load found MLX taking padded views) stays on cuBLAS; an unpadded one takes this
     // GEMM. Decided by the weight itself, so a later load's probe never moves this model's route.
     if (epi == .store and st[1] != @as(usize, @intCast(xs[xs.len - 1]))) return null;
@@ -39,6 +41,7 @@ pub fn cudaGemm(x: Array, w: Array, epi: gemm_cuda.Epilogue, s: ops.Stream) !?Ar
 }
 
 pub const gemm_rows_min: i64 = gemm_cuda.MIN_ROWS;
+const swiglu_rows_min = 256;
 pub const CudaGemmEpilogue = gemm_cuda.Epilogue;
 
 // MLX flattens the leading axes before choosing GEMV or GEMM.
@@ -534,16 +537,24 @@ test "linear_cuda: joined QKV and interleaved gate and up equal separate MLX mat
                 break :blk sizes;
             };
             for (small ++ [_][2]c_int{
-                .{ 16, 1 },  .{ 16, 5 },  .{ 3, 50 },  .{ 1, 160 },  .{ 1, 232 },  .{ 1, 255 }, .{ 1, 257 },
+                .{ 16, 1 },  .{ 16, 5 },  .{ 3, 50 },  .{ 1, 160 },  .{ 1, 232 },  .{ 1, 255 }, .{ 8, 32 },   .{ 1, 257 },
                 .{ 1, 384 }, .{ 1, 512 }, .{ 1, 700 }, .{ 1, 1022 }, .{ 1, 1023 }, .{ 4, 256 }, .{ 16, 232 },
             }) |bs| {
                 var t = g.scope();
                 defer t.deinit();
                 const shape = [_]c_int{ bs[0], bs[1], 4096 };
                 const x = if (bs[0] * bs[1] <= 9) try t.ones(&shape, .bfloat16) else try randn(&t, &shape, 54, .bfloat16, 1);
-                if (join.interleave8 and bs[0] == 1) try std.testing.expect(try cudaGemm(x, j.lin.w, .swiglu, s) == null);
                 const input = if (stride == 4096) x else try t.sliceAxis(try t.padAxis(x, 2, 0, 64), 2, 0, 4096);
                 const y = try j.forward(&t, input, views[0..count]);
+                if (join.interleave8 and bs[0] * bs[1] < 1024) {
+                    const fused = try cudaGemm(input, j.lin.w, .swiglu, s);
+                    if (fused) |act| {
+                        const got = try t.adopt(act);
+                        const ref = try @import("../../blocks/mlp/swiglu_cuda.zig").joined(s, y, 64, .interleave8);
+                        try std.testing.expect(try bf16BitEqual(got, try t.adopt(ref.?), s));
+                    }
+                    try std.testing.expectEqual(stride == 4160 and bs[0] * bs[1] >= 256, fused != null);
+                }
                 for (ws, 0..) |w, i| {
                     const want = try t.matmul(x, try t.transpose(w, &.{ 1, 0 }));
                     try std.testing.expect(try bf16BitEqual(try j.part(&t, y, i), want, s));

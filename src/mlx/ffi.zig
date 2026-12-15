@@ -279,6 +279,16 @@ pub fn setCudaGraphs(on: bool) bool {
     return was;
 }
 
+/// Returns the previous setting on this thread, or null with an older libmlx.
+pub fn setSmallCudaGraphs(on: bool) ?bool {
+    if (comptime builtin.os.tag != .linux) return null;
+    const set = @extern(?*const fn (bool) callconv(.c) bool, .{
+        .name = "mlx_cuda_set_small_graphs",
+        .linkage = .weak,
+    }) orelse return null;
+    return set(on);
+}
+
 pub fn cudaAvailable() bool {
     if (cuda_cache == null) {
         var cuda = false;
