@@ -1162,6 +1162,7 @@ test "qwen4_exp CUDA: GB10 affine batched decode matches solo through eight and 
     var x = try driver.load(testing.io, a, &cfg, dir, mlx.gpuStream());
     defer x.deinit();
     try testing.expect(x.qwen4Trunk().?.gb10_oq4e);
+    try checkCheckpointTails(&x);
     try checkDecodeRows(&x, 4, .equal, .solo);
     try checkDecodeRows(&x, 8, .mixed, .solo);
     try checkDecodeRows(&x, 8, .tail, .solo);
@@ -1277,5 +1278,48 @@ test "qwen4_exp CUDA: GB10 affine batched projections match one-row matvec" {
             const got = try g.adopt(try trunk.qmatmul(block, q[0], q[1], q[2]));
             try ops.expectBitEqual(got, try g.sliceAxis(serial, 0, 0, @intCast(m)));
         }
+    }
+}
+
+fn checkCheckpointTails(x: *Transformer) !void {
+    const prefill = @import("../../engines/mlx/batched/prefill_rows.zig");
+    const backoff = @import("../../engines/mlx/generate/prefill_chunk.zig").ssmSnapshotBackoff;
+    const a = testing.allocator;
+    var g = ops.Graph.init(a, x.s);
+    defer g.deinit();
+    var slots: [3]Slot = undefined;
+    var ready: usize = 0;
+    defer for (slots[0..ready]) |*slot| slot.deinit(x);
+    var group = prefill.Group{ .members = &.{}, .rest_ctx = &slots, .rest = struct {
+        fn end(_: *anyopaque) void {}
+    }.end };
+    defer group.deinit();
+    var ids: [3][60]i32 = undefined;
+    var want: [3]Array = undefined;
+    for (&slots, &ids, [_]usize{ 20, 50, 60 }, 0..) |*slot, *prompt, len, i| {
+        try slot.init(x.config.num_hidden_layers);
+        ready += 1;
+        for (prompt, 0..) |*id, j| id.* = @intCast(13 + i * 173 + j * 47);
+        const cp = len - 1 - backoff(true, len - 1, false);
+        const chunk = prompt[0..cp];
+        const tail = prompt[cp..len];
+        var solo: Slot = undefined;
+        try solo.init(x.config.num_hidden_layers);
+        defer solo.deinit(x);
+        try ops.eval(try g.adopt(try x.forwardWith(&solo.ctx, try tokens(&g, chunk))));
+        const out = try g.adopt(try x.forwardWith(&solo.ctx, try tokens(&g, tail)));
+        const last = mlx.getShape(out)[1] - 1;
+        want[i] = try g.sliceAxis(out, 1, last, last + 1);
+        try ops.eval(want[i]);
+        if (i + 1 == slots.len) {
+            try group.arrive(x, a, &slot.ctx, chunk, tail, cp);
+        } else {
+            group.rows[i] = .{ .ctx = &slot.ctx, .allocator = a, .chunk = chunk, .tail = tail, .cp_pos = cp };
+            group.n += 1;
+        }
+    }
+    for (group.rows[0..3], want) |*row, ref| {
+        try testing.expect(row.checkpoint != null);
+        try ops.expectBitEqual(ref, row.spans[1].logits);
     }
 }
