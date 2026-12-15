@@ -1183,7 +1183,7 @@ test "persistent group: PLE-only rollback patches the group window" {
     try ssmTickCompareRow(s, &p_slots[0].entries[0], &o_slots[0].entries[0], kinds[0]);
 }
 
-test "persistent group: single-capture rollback does not write a stale sibling" {
+test "recurrent batch: persistent group: single-capture rollback does not write a stale sibling" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const s = mlx.gpuStream();
@@ -1230,6 +1230,26 @@ test "persistent group: single-capture rollback does not write a stale sibling" 
     defer _ = mlx.mlx_array_free(ssm_after);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ssm_after, o_slots[0].entries[0].ssm_state, s));
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(ssm_after, ssm_before, s));
+
+    // A rolled-back lane must not pin the entire verify history.
+    const lane = &p_slots[0].entries[0];
+    var history = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(history);
+    try mlx.check(mlx.mlx_arange(&history, 0, 24, 1, .float32, s));
+    lane.spec_state_seq = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&lane.spec_state_seq, history, &.{ 3, 1, 2, 2, 2 }, 5, s));
+    try ssmRollbackFromCapture(lane, 1, t_len, s);
+    try mlx.check(mlx.mlx_array_eval(history));
+    try mlx.check(mlx.mlx_array_eval(flat));
+    try mlx.check(mlx.mlx_array_eval(lane.ssm_state));
+    try mlx.check(mlx.mlx_array_eval(lane.conv_state));
+    const selected = mlx.mlx_array_data_float32(history).? + 8;
+    const window = mlx.mlx_array_data_float32(flat).? + 4;
+    const state = mlx.mlx_array_data_float32(lane.ssm_state).?;
+    const conv = mlx.mlx_array_data_float32(lane.conv_state).?;
+    try std.testing.expectEqualSlices(f32, selected[0..8], state[0..8]);
+    try std.testing.expectEqualSlices(f32, window[0..4], conv[0..4]);
+    try std.testing.expect(selected != state and window != conv);
 }
 
 test "persistent group: snapshot is an owned row and survives departure" {

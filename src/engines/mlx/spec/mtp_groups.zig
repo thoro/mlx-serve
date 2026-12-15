@@ -725,7 +725,7 @@ fn mtpPlanFor(slot: *const Slot, remaining: usize) SubGroup {
     if (slot.model.transformer) |t| if (t.config.plugin) |b| {
         // With private attention reads, bound the merged verify scratch by the number of recurrent rows.
         if (b.parsed.caps.merged_state and !b.parsed.caps.batch_pads_kv) {
-            const size: usize = @min(remaining, 16);
+            const size: usize = @min(remaining, @import("../../../sdk/util/state_rows.zig").MAX_ROWS);
             return .{ .size = size, .row_cap = @intCast(3 * size), .fill = true };
         }
     };
@@ -1350,7 +1350,7 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
 }
 
-test "recurrent batch: merged verify shares up to sixteen lanes only with per-slot KV" {
+test "recurrent batch: merged verify shares up to 32 lanes only with per-slot KV" {
     var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined };
     binding.parsed.caps = .{ .batches_decode = true, .merged_state = true };
     binding.parsed.spec.policy.mtp_group_solo = true;
@@ -1369,10 +1369,10 @@ test "recurrent batch: merged verify shares up to sixteen lanes only with per-sl
     binding.parsed.spec.policy.mtp_group_solo = false;
     try testing.expectEqual(mtpCrowdThresholdForTile(transformer_mod.verifyQmmTile()), mtpCrowdThresholdFor(&slot));
     binding.parsed.caps.batch_pads_kv = false;
-    try testing.expectEqual(17, mtpCrowdThresholdFor(&slot));
-    for (2..18) |n| {
+    try testing.expectEqual(33, mtpCrowdThresholdFor(&slot));
+    for (2..34) |n| {
         const plan = mtpPlanFor(&slot, n);
-        try testing.expectEqual(@min(n, 16), plan.size);
+        try testing.expectEqual(@min(n, 32), plan.size);
         try testing.expectEqual(2, plan.depthCap());
         try testing.expect(plan.fill);
     }
