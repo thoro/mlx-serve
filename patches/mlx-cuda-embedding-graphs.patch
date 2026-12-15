@@ -1,0 +1,36 @@
+Use smaller CUDA graphs while the calling thread evaluates GB10 embeddings.
+Retire when MLX exposes scoped graph thresholds.
+
+diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
+--- a/mlx/backend/cuda/device.h
++++ b/mlx/backend/cuda/device.h
+@@ -112,3 +112,4 @@
+   void add_completed_handler(std::function<void()> task);
++  void set_embedding_graph_limits(bool enabled);
+   bool needs_commit();
+   void commit();
+diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
+--- a/mlx/backend/cuda/device.cpp
++++ b/mlx/backend/cuda/device.cpp
+@@ -487,3 +487,21 @@
++void CommandEncoder::set_embedding_graph_limits(bool enabled) {
++  if (!force_single_root_) {
++    return;
++  }
++  // config::get caches its first default. Keep each explicit override.
++  auto [ops, mb] = get_graph_limits(device_);
++  max_ops_per_graph_ = enabled && !std::getenv("MLX_MAX_OPS_PER_BUFFER") ? 20 : ops;
++  max_mb_per_graph_ = enabled && !std::getenv("MLX_MAX_MB_PER_BUFFER") ? 25 : mb;
++}
++
++extern "C" MLX_API bool mlx_cuda_set_small_graphs(bool enabled) {
++  static thread_local bool active = false;
++  for (auto& [_, encoder] : get_command_encoders()) {
++    encoder.set_embedding_graph_limits(enabled);
++  }
++  return std::exchange(active, enabled);
++}
++
+ bool CommandEncoder::needs_commit() {
+   return (node_count_ > max_ops_per_graph_) ||
+       ((bytes_in_graph_ >> 20) > max_mb_per_graph_);
