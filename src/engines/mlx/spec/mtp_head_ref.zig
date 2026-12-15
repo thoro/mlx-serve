@@ -16,7 +16,6 @@ const ssmEntryBytes = @import("../ssm/entry.zig").ssmEntryBytes;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const testing = std.testing;
 
-
 /// Grammar-constrained sampling state. The caller owns `grammar`, `token_bytes`,
 /// and `mask_buf`; the generator only reads them. `mask_buf.len` must equal
 /// `token_bytes.bytes.len` (the tokenizer's vocab size).
@@ -46,6 +45,11 @@ pub const MtpHeadRef = union(enum) {
             // Per-request state swaps onto the module (`Qwen4MtpState`); nothing is shared.
             .qwen4, .plugin => false,
         };
+    }
+
+    /// Solo verify and plain decode can round differently. Only a crowded batch interrupts solo MTP.
+    pub fn soloOnly(self: MtpHeadRef) bool {
+        return self == .qwen4 and self.qwen4.gb10_oq4e;
     }
 
     pub fn makeCache(self: MtpHeadRef, allocator: std.mem.Allocator) !MtpCacheRef {
@@ -467,7 +471,6 @@ pub const MtpCacheRef = union(enum) {
 /// An MTP committed-history cache restored from the prefix cache, plus the
 /// absolute target position its index 0 represents.
 pub const MtpRestored = struct { cache: MtpCacheRef, base: usize };
-
 
 test "MTP plugin head cache: each head's recurrent entry keeps what its handle sets, freed with the cache" {
     const abi = @import("../../../abi/plugin.zig");

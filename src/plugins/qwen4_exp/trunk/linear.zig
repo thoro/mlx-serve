@@ -37,13 +37,16 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
-    if (sc.ctx == null and verify_dense.enabled(self)) {
+    if (sc.ctx == null and (self.cuda_decode_offsets != null or verify_dense.enabled(self))) {
         const wt = try transposeBf16Weight(w, self.s);
         defer _ = mlx.mlx_array_free(wt);
         if (try verify_dense.project(self.s, x, wt)) |y| return y;
     }
     const k = lastDim(x);
     const qp = self.quantParamsHinted(w, sc, k);
+    if (self.cuda_decode_offsets != null and qp.mode == .affine) {
+        if (try verify_dense.affineRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
+    }
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
@@ -147,10 +150,9 @@ pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: verify_project
     return self.spec_capture_ssm and batch == 1 and width >= 2 and width <= 6;
 }
 
-/// A joined row group serves one-row steps.
+/// The CUDA decode projections preserve single-row sums even with joined weights.
 pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
-    _ = self;
-    return rows <= FUSED_ROWS_MAX_M;
+    return self.cuda_decode_offsets != null or rows <= FUSED_ROWS_MAX_M;
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).

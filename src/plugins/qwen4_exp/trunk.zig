@@ -27,6 +27,13 @@ const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 
 pub const Trunk = struct {
+    // On GB10 the release's plain batch wins above eight oQ4e decoders.
+    pub const OQ4E_SOLO_MAX_SLOTS = 8;
+
+    pub fn oq4eSoloRows(self: *const Trunk, rows: usize) bool {
+        return self.gb10_oq4e and rows <= OQ4E_SOLO_MAX_SLOTS;
+    }
+
     pub fn gb10() bool {
         const cc = @import("../../mlx/device.zig").device().cuda_cc;
         return cc[0] == 12 and cc[1] == 1;
@@ -99,6 +106,8 @@ pub const Trunk = struct {
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
     cuda_verify_pair: bool = false,
+    gb10_oq4e: bool = false,
+    cuda_decode_offsets: ?[]const i32 = null,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).

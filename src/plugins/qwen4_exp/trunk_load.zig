@@ -324,6 +324,10 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .lm_head_w = lm_head_w,
         .lm_head_s = lm_head_s,
         .lm_head_b = lm_head_b,
+        .gb10_oq4e = ext == null and config.hidden_size == 2048 and config.num_experts == 256 and
+            config.quant_mode == .affine and config.quant_bits == 4 and config.quant_group_size == 64 and
+            lm_head_s.ctx != null and head_n > 0 and mlx.getShape(lm_head_w)[1] == 384 and
+            Trunk.gb10() and mlx.streamOnGpuDevice(s),
         .moe_layers = ml.moe_layers,
         .ternary_2bit = ternary_2bit,
         .moe_owned_bf16 = try owned.toOwnedSlice(a),
