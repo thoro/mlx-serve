@@ -68,7 +68,7 @@ fn kernel(epi: Epilogue, ti: usize) !mlx.mlx_fast_cuda_kernel {
     return k;
 }
 
-/// Fewer rows than this leave most SMs idle; MLX's own GEMM keeps those.
+/// Default floor for occupancy. The wide, padded SwiGLU projection has its own floor.
 pub const MIN_ROWS = 1024;
 
 /// The GPU the kernels were measured on (GB10, sm_121); elsewhere MLX's own GEMM serves.
@@ -76,7 +76,7 @@ pub fn deviceOk(s: mlx.mlx_stream) bool {
     return embed_device.measured(s);
 }
 
-/// The callers apply MIN_ROWS. Only evaluated weights have reliable strides, including padded K.
+/// The callers apply the row floor. Only evaluated weights have reliable strides, including padded K.
 /// The activation layout and both alignments are known only at eval, where `rows_ok` guards the vector loads.
 pub fn eligible(x: mlx.mlx_array, w: mlx.mlx_array, wst: [2]usize) bool {
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return false;
