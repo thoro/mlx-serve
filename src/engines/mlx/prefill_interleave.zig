@@ -486,14 +486,9 @@ pub fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
 
 /// Context for `Generator.InitOptions.chunk_width_hook`. `cfg` is optional (embedded engines).
 pub const ChunkWidthCtx = struct {
-    repeat_oq4e: bool = false,
     sch: *Scheduler,
     cfg: ?*const model_mod.ModelConfig,
     kv_bits: u64,
-
-    pub fn soloWidth(repeat_oq4e: bool, live: usize) bool {
-        return repeat_oq4e and live <= @import("../../plugins/qwen4_exp/trunk.zig").Trunk.OQ4E_SOLO_MAX_SLOTS;
-    }
 };
 
 /// All resident writers and unaccepted module files share the prefill's memory ceiling.
@@ -521,10 +516,7 @@ pub fn chunkWidthCb(
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
     if (!adaptiveChunkWidthFor(cfg)) return next;
-    const live = scheduler_mod.liveDecodingCount(wc.sch);
-    if (ChunkWidthCtx.soloWidth(wc.repeat_oq4e, live)) return next;
-    const width = if (wc.repeat_oq4e) companyPrefillChunk(next, live) else next;
-    return decodeShareWidthCap(width, live, prefillDecodeShare());
+    return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch), prefillDecodeShare());
 }
 
 /// A chunk boundary of `ic.slot`'s prefill after a chunk of `chunk_ns`: the chunk joins the outer's own time, and
