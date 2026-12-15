@@ -8,8 +8,9 @@ import concurrent.futures, contextlib, json, os, pathlib, random, subprocess, sy
 
 pack = pathlib.Path(os.environ["QWEN4_TEST_MODEL"])
 base = "http://127.0.0.1:" + sys.argv[1]
+# The 3K comparison needs the same chunk boundaries solo and beside live decoders.
 cmd = ["--serve", "--host", "127.0.0.1", "--port", sys.argv[1], "--model", str(pack),
-       "--warmup-full", "--max-concurrent", "32", "--log-level", "debug",
+       "--warmup-full", "--max-concurrent", "32", "--log-level", "debug", "--prefill-chunk", "1024",
        "--prefix-cache-entries", "0", "--mtp", "--mtp-min-depth", "2", "--mtp-max-depth", "2"]
 
 def story(i, mtp, barrier=None, prefix_words=0, limit=64, ready=None):
