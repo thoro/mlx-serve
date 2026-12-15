@@ -233,7 +233,6 @@ const Gate = struct {
     }
 };
 
-
 fn tokens(comptime list: []const usize, comptime n: usize) []const Shape {
     comptime var out: [list.len]Shape = undefined;
     inline for (list, 0..) |r, i| out[i] = .{ .rows = r, .n = n, .k = 1 };
@@ -3392,4 +3391,14 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
         }
         at += fam[1];
     }
+}
+
+test "slots_cuda: kernel contract for the CUDA KV stack on sm_121" {
+    const slots = @import("../../bases/blocks/slot_reads.zig");
+    var notes: std.ArrayList(u8) = .empty;
+    defer notes.deinit(std.testing.allocator);
+    const gb10 = kc.limits.target(121).?;
+    const launch = kc.limits.CudaLaunch{ .name = "msv_stack_slots", .threads = slots.stack_threads };
+    const problems = try kc.limits.cuda(launch, .{ .regs = gb10.regs_thread, .static = 0 }, gb10, &notes, std.testing.allocator);
+    try std.testing.expectEqual(0, problems);
 }
