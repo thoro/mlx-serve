@@ -47,6 +47,7 @@ pub const Routes = struct {
     top: c_int,
     starts: ?[2]Array = null,
     experts: c_int = 0,
+    tile: c_int = 16,
 
     pub fn init(ids: Array, s: mlx.mlx_stream) !Routes {
         return initForBank(ids, 0, s);
@@ -73,7 +74,8 @@ pub const Routes = struct {
             errdefer for (starts) |v| {
                 _ = mlx.mlx_array_free(v);
             };
-            try runs.runStarts(sorted, experts, 16, &starts, s);
+            r.tile = promptTile();
+            try runs.runStarts(sorted, experts, r.tile, &starts, s);
             r.starts = starts;
             r.experts = experts;
         }
@@ -145,10 +147,18 @@ pub fn projection(rows: c_int, top: c_int, limit: c_int, n: c_int, blocks: c_int
     return .{ .launch = l, .tile = if (top == 0) rows else 1, .cols = cols, .split = split };
 }
 
+pub fn tileRows(nax: bool, wide: bool) c_int {
+    return if (nax and wide) 32 else 16;
+}
+
+pub fn promptTile() c_int {
+    return tileRows(device.naxAvailable(), @import("../../env.zig").on(.GLM5_TP_TILE32));
+}
+
 /// Each nonempty expert can add at most one short tile. The two projections
 /// share the same run boundaries and never copy the bank or read counts back.
-pub fn gemmLaunch(jobs: c_int, experts: c_int, n: c_int, limit: c_int) plan.Launch {
-    const tiles = @divTrunc(jobs + 15, 16) + @min(jobs, experts);
+pub fn gemmLaunch(jobs: c_int, experts: c_int, n: c_int, limit: c_int, tile: c_int) plan.Launch {
+    const tiles = @divTrunc(jobs + tile - 1, tile) + @min(jobs, experts);
     const cols: c_int = if (limit == 0) 32 else 16;
     return .{ .grid = .{ 32, @divExact(n, cols), tiles }, .tg = .{ 32, 4, 1 } };
 }
@@ -156,8 +166,10 @@ pub fn gemmLaunch(jobs: c_int, experts: c_int, n: c_int, limit: c_int) plan.Laun
 fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream, g: plan.Grid, jobs: c_int) !Array {
     const top = if (routes) |r| r.top else 0;
     if (routes) |r| if (r.starts == null or r.experts != g.experts.?) return error.InvalidFp8Routes;
-    const c = try config(gemmLaunch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
+    const tile = if (routes) |r| r.tile else promptTile();
+    const c = try config(gemmLaunch(jobs, g.experts orelse 0, g.n, limit, tile), &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TM", tile));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUTES", top));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "LIMIT", limit));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));

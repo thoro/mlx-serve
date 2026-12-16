@@ -1781,3 +1781,15 @@ test "glm5_next pair: only live KDA state, no prefix checkpoints" {
     cfg.glm_fp8 = true;
     try std.testing.expectEqual(0, retainedSsmCheckpointBytes(&cfg, 786432, 0, 2048));
 }
+
+test "glm5_next pair: wide prompts require an explicit width and reserve their routed slots" {
+    const probe = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
+    const saved = probe.vqmm_nax_probe_override;
+    defer probe.vqmm_nax_probe_override = saved;
+    probe.vqmm_nax_probe_override = true;
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    try std.testing.expectEqual(2048, resolvePrefillChunk(&cfg, 16, 100 << 30, 0, 0, 0));
+    try std.testing.expectEqual(16384, billedPrefillChunk(&cfg, 16, 100 << 30, 0, 0, 0, 16384));
+    try std.testing.expect(prefillTransientReserve(&cfg, 16, 16384) >= 2 * @as(u64, 16384) * 4096 * 8 * 4);
+}

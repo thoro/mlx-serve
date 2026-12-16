@@ -72,7 +72,7 @@ pub fn prefillTransientReserveAtKv(
         prefillStreamBytesPerToken(config),
         prefillDequantWeightBytes(config),
         .{ .slot_fixed_kv_bytes = slotFixedKvBytes(config, kv_bits, chunk), .dq_min_rows = transformer_mod.prefillDqGemmMinRows(config.quant_bits), .dequant_width_per_token = if (config.isGlm5()) glm5DequantWidth(config) else null },
-    ) + qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq);
+    ) + qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) + @import("glm5_bill.zig").pairScratch(config, chunk) * 5 / 4;
 }
 
 /// The ANE admission gate's headroom for THIS model at THIS chunk: the KV

@@ -390,6 +390,7 @@ fn Pair(comptime Rank: type) type {
         ranks: [2]Rank,
         stack: []align(16) u8,
         fault: Fault,
+        options: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options = .{},
         reverse_rows: bool = false,
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
@@ -434,6 +435,10 @@ fn Pair(comptime Rank: type) type {
 
         fn run(p: *Self, tokens: []const u32, scores: []Scores) !void {
             current = p;
+            if (Rank == Metal) for (&p.ranks) |*rank| {
+                const m: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+                m.pair_options = p.options;
+            };
             p.n_logits = scores.len;
             p.tokens = tokens;
             p.done = false;
@@ -450,7 +455,12 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             for (scores, 0..) |*row, i| try t.expectEqualSlices(f32, row, &p.other_logits[i]);
-            try t.expectEqual(8 + @as(usize, @intFromBool(scores.len > 0)), p.calls);
+            try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
+        }
+
+        fn sumCalls(p: *Self) usize {
+            const spans: usize = if (p.options.split(@intCast(p.tokens.len)) > 0) 2 else 1;
+            return 8 * spans * (if (p.options.profile and p.tokens.len > 1) @as(usize, 2) else 1);
         }
 
         fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
@@ -469,9 +479,15 @@ fn Pair(comptime Rank: type) type {
 
         fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
             const i = p.calls;
-            const sums = 8;
+            const sums = p.sumCalls();
             if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
-            const len = D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == 7) 3 else p.tokens.len);
+            const split = p.options.split(@intCast(p.tokens.len));
+            const profiled = p.options.profile and p.tokens.len > 1;
+            const barrier = profiled and !concat and i % 2 == 0;
+            const index = if (profiled) i / 2 else i;
+            const rows = if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
+            const len = if (barrier) 1 else D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == 7) 3 else rows);
+            const narrow = !barrier and !concat and p.options.narrow(@intCast(p.tokens.len));
             if (p.rank == 0) {
                 p.pending = x;
                 p.pending_gather = concat;
@@ -481,8 +497,8 @@ fn Pair(comptime Rank: type) type {
                 if (p.pending_gather != concat) return error.BadOrder;
                 var left: [max_rows * D]f32 = undefined;
                 var right: [max_rows * D]f32 = undefined;
-                try read(p.pending orelse return error.BadOrder, concat, left[0..len]);
-                try read(x, concat, right[0..len]);
+                try read(p.pending orelse return error.BadOrder, concat, narrow, left[0..len]);
+                try read(x, concat, narrow, right[0..len]);
                 if (concat) {
                     const reverse = p.fault == .swapped;
                     @memcpy(p.result[0..len], if (reverse) right[0..len] else left[0..len]);
@@ -506,12 +522,15 @@ fn Pair(comptime Rank: type) type {
             } else out.* = Rank.output(x, concat, &p.result);
         }
 
-        fn read(x: abi.Array, concat: bool, dest: []f32) !void {
+        fn read(x: abi.Array, concat: bool, narrow: bool, dest: []f32) !void {
             if (Rank == Scalar(f32)) {
                 const values: *[]f32 = @ptrCast(@alignCast(x.ctx.?));
                 if (values.len != dest.len * (if (concat) @as(usize, 2) else 1)) return error.BadPayload;
                 @memcpy(dest, values.*[0..dest.len]);
-            } else try Rank.read(x, concat, dest);
+                if (narrow) for (dest) |*v| {
+                    v.* = bf.bf16ToF32(bf.f32ToBf16(v.*));
+                };
+            } else try Rank.read(x, concat or narrow, dest);
         }
     };
 }
@@ -600,6 +619,8 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
             try t.expect(diff(last, expected[2]) <= bound);
             try t.expectEqual(tokens[4], try greedy(try pair.step(tokens[3])));
             try checkChunks(&pair);
+            pair.options.bf16 = true;
+            try checkChunks(&pair);
         } else try t.expect(max64 > bound and max32 > bound);
     }
 }
@@ -628,6 +649,7 @@ fn resetPair(pair: anytype) !void {
 }
 
 fn checkChunks(pair: anytype) !void {
+    std.debug.print("chunk bf16={}\n", .{pair.options.bf16});
     const tokens = [_]u32{ 17, 139, 236, 227, 56, 71 };
     var serial: [tokens.len + 3]Scores = undefined;
     try resetPair(pair);
@@ -708,25 +730,27 @@ const Metal = struct {
         glm.table.free_parsed(&m.parsed);
     }
 
-    fn read(x: abi.Array, concat: bool, dest: []f32) !void {
+    fn read(x: abi.Array, bf16_input: bool, dest: []f32) !void {
         const a: mlx.mlx_array = .{ .ctx = x.ctx };
         try t.expectEqual(dest.len, mlx.mlx_array_size(a));
-        try t.expectEqual(if (concat) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(a));
+        try t.expectEqual(if (bf16_input) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(a));
         try mlx.check(mlx.mlx_array_eval(a));
-        if (concat) {
+        if (bf16_input) {
             const data = mlx.mlx_array_data_bfloat16(a) orelse return error.NoData;
             for (dest, data[0..dest.len]) |*v, b| v.* = bf.bf16ToF32(b);
         } else @memcpy(dest, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0..dest.len]);
     }
 
     fn output(x: abi.Array, concat: bool, data: []const f32) abi.Array {
-        if (concat) {
+        const sh = mlx.getShape(.{ .ctx = x.ctx });
+        if (concat or mlx.mlx_array_dtype(.{ .ctx = x.ctx }) == .bfloat16) {
             var codes: [max_rows * 256]u16 = undefined;
             const n = mlx.mlx_array_size(.{ .ctx = x.ctx });
-            for (codes[0 .. n * 2], data[0 .. n * 2]) |*b, v| b.* = bf.f32ToBf16(v);
+            const len = if (concat) n * 2 else n;
+            for (codes[0..len], data[0..len]) |*b, v| b.* = bf.f32ToBf16(v);
+            if (!concat) return .{ .ctx = mlx.mlx_array_new_data(&codes, sh.ptr, @intCast(sh.len), .bfloat16).ctx };
             return .{ .ctx = mlx.mlx_array_new_data(&codes, &.{ 2, @intCast(n / D), D }, 3, .bfloat16).ctx };
         }
-        const sh = mlx.getShape(.{ .ctx = x.ctx });
         return .{ .ctx = mlx.mlx_array_new_data(data.ptr, sh.ptr, @intCast(sh.len), .float32).ctx };
     }
 
@@ -805,6 +829,16 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     var serial: [prompt.len]Scores = undefined;
     try resetPair(&pair);
     for (prompt, 0..) |token, i| serial[i] = try pair.step(token);
+    const next = try pair.step(17);
+    for ([_]@TypeOf(pair.options){ .{ .bf16 = true }, .{ .overlap = true }, .{ .bf16 = true, .overlap = true }, .{ .profile = true } }) |opts| {
+        pair.options = opts;
+        try resetPair(&pair);
+        var rows: [prompt.len]Scores = undefined;
+        try pair.run(&prompt, &rows);
+        for (rows, serial) |got, want| try t.expect(diff(got, want) <= bound);
+        try t.expect(diff(try pair.step(17), next) <= bound);
+    }
+    pair.options = .{};
     for (2..19) |n| {
         try resetPair(&pair);
         var rows: [prompt.len]Scores = undefined;

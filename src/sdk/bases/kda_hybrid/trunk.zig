@@ -168,6 +168,8 @@ pub const Model = struct {
     c: *const Config,
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
+    pair_options: @import("pair_prefill.zig").Options = .{},
+    profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
     caps: abi.Caps,
     embed: Linear,

@@ -2,6 +2,7 @@
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const Profile = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile;
 const Graph = @import("../../mlx/ops.zig").Graph;
 const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
@@ -17,9 +18,27 @@ fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bo
     return g.adopt(.{ .ctx = out.ctx });
 }
 
-fn sum(g: *Graph, dist: *const abi.DistOps, part: Array) !Array {
-    const full = try collective(g, dist, try g.astype(part, .float32), false);
-    return g.astype(full, .bfloat16);
+fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
+    const dist = &m.dist.?;
+    const narrow = m.pair_options.narrow(@intCast(rows));
+    const input = try g.astype(part, if (narrow) .bfloat16 else .float32);
+    if (m.profile) |p| {
+        try p.mark(.sum_cast, &.{input});
+        // Rendezvous on a scalar after both GPU inputs are ready. The payload timing then excludes peer skew.
+        const zero = try g.adopt(mlx.mlx_array_new_float(0));
+        try p.mark(.sum_wait, &.{try collective(g, dist, zero, false)});
+        p.bytes += mlx.mlx_array_size(input) * mlx.mlx_array_itemsize(input);
+    }
+    const full = try collective(g, dist, input, false);
+    if (m.profile) |p| {
+        try p.mark(.sum_transfer, &.{full});
+    } else if (m.pair_options.overlap and rows > 16) {
+        // Queue the CPU result alone. Enqueueing its GPU consumer here would block the next span.
+        try @import("../../mlx/ops.zig").asyncMany(&.{full});
+    }
+    const result = if (narrow) full else try g.astype(full, .bfloat16);
+    if (m.profile) |p| try p.mark(.sum_cast, &.{result});
+    return result;
 }
 
 fn weight(l: anytype) fp.Weight {
@@ -40,11 +59,11 @@ pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
 pub fn attention(m: *const trunk.Model, part: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
-    return g.escape(try sum(&g, &m.dist.?, part));
+    return g.escape(try sum(&g, m, part, mlx.getShape(part)[1]));
 }
 
-fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype) !Array {
-    return g.adopt(try @import("moe_fused.zig").fp8Partials(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down)));
+fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, profile: ?*Profile) !Array {
+    return g.adopt(try @import("moe_fused.zig").fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), profile));
 }
 
 pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
@@ -53,7 +72,11 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
     const y = switch (lw.mlp) {
-        .dense => |*w| try sum(&g, &m.dist.?, try partials(&g, row, null, w)),
+        .dense => |*w| blk: {
+            const local = try partials(&g, row, null, w, null);
+            if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
+            break :blk try sum(&g, m, local, rows);
+        },
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
             const logits = try g.matmul(try g.astype(row, .float32), w.router.w);
@@ -66,17 +89,19 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
             const denom = try g.addScalar(try g.sum(picked, -1, true), 1e-20);
             const weights = try g.mulScalar(try g.div(picked, denom), route.scale);
 
-            const routed = try partials(&g, row, ids, w);
-            const shared = try partials(&g, row, null, &w.shared.?);
+            if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
+            const routed = try partials(&g, row, ids, w, m.profile);
+            const shared = try partials(&g, row, null, &w.shared.?, m.profile);
             if (rows > 1) {
-                // A chunk carries one F32 vector per token over the link. Weight local
-                // F32 partials before reducing, with just one BF16 rounding at the exit.
+                // Weight the F32 slots locally before narrowing the combined vector for transport.
                 const slots = try g.reshape(routed, &.{ rows, k, -1 });
                 const weighted = try g.mul(slots, try g.reshape(weights, &.{ rows, k, 1 }));
                 const total = try g.sum(weighted, 1, false);
-                break :blk try sum(&g, &m.dist.?, try g.add(total, shared));
+                const local = try g.add(total, shared);
+                if (m.profile) |p| try p.mark(.moe_combine, &.{local});
+                break :blk try sum(&g, m, local, rows);
             }
-            const down = try sum(&g, &m.dist.?, try g.concat(&.{ routed, shared }, 0));
+            const down = try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows);
             const slots = try g.astype(try g.sliceAxis(down, 0, 0, k), .float32);
             const weighted = try g.mul(slots, try g.reshape(weights, &.{ k, 1 }));
             const total = try g.astype(try g.sum(weighted, 0, true), .bfloat16);
@@ -89,7 +114,9 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
 fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
     const rows = mlx.getShape(h)[1];
     const local = try g.adopt(try m.lmHead(h));
+    if (m.profile) |p| try p.mark(.head, &.{local});
     const vocab = try collective(g, &m.dist.?, local, true);
+    if (m.profile) |p| try p.mark(.gather, &.{vocab});
     // Gather concatenates [rank, row, half-vocab]. Each sampler row needs both halves.
     const ordered = if (rows == 1) vocab else try g.transpose(vocab, &.{ 1, 0, 2 });
     return g.reshape(ordered, &.{ rows, @intCast(m.c.vocab_size) });
@@ -106,12 +133,30 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
+    var profile: Profile = undefined;
+    if (f.rows > 1) {
+        const opts = m.pair_options;
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d}\n", .{
+            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, @import("../../mlx/device.zig").naxAvailable(), fp.promptTile(),
+        });
+        if (opts.profile) {
+            profile = .{};
+            try profile.start(m.s);
+            m.profile = &profile;
+        }
+    }
+    defer if (m.profile) |p| {
+        p.deinit();
+        m.profile = null;
+    };
     const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
     const h = try g.adopt(try fwd.hidden(m, &st, ids));
+    if (m.profile) |p| try p.mark(.final_norm, &.{h});
     if (f.logits != .none) {
         const rows: c_int = @intCast(f.rows);
         const input = if (f.logits == .last_row and rows > 1) try g.sliceAxis(h, 1, rows - 1, rows) else h;
         out.logits = .{ .ctx = g.escape(try head(&g, m, input)).ctx };
     } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(h));
+    if (m.profile) |p| p.report(m.dist.?.rank, st.slots.positions[0], f.rows);
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(h).ctx };
 }

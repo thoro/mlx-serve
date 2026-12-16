@@ -1,0 +1,154 @@
+//! Settings that must agree before the first tensor step, and timings for a single GLM prompt chunk.
+const std = @import("std");
+const env = @import("../../../env.zig");
+const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
+const log = @import("../../util/log.zig");
+const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
+
+pub const Options = struct {
+    bf16: bool = false,
+    overlap: bool = false,
+    profile: bool = false,
+
+    pub fn read() Options {
+        return .{ .bf16 = env.on(.GLM5_TP_BF16), .overlap = env.on(.GLM5_TP_OVERLAP), .profile = env.on(.GLM5_TP_PROFILE) };
+    }
+
+    pub fn wire(o: Options) i32 {
+        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile));
+    }
+
+    pub fn narrow(o: Options, rows: u32) bool {
+        return o.bf16 and rows > 1;
+    }
+
+    /// Keep both halves on GEMM. The second span takes the odd row.
+    pub fn split(o: Options, rows: u32) u32 {
+        return if (o.overlap and rows >= 34) rows / 2 else 0;
+    }
+};
+
+pub const Part = enum {
+    embedding,
+    mhc,
+    kda_projection,
+    kda_conv,
+    kda_recurrence,
+    kda_output,
+    dsa_projection,
+    dsa_indexer,
+    dsa_selection,
+    dsa_attention,
+    dsa_output,
+    dense_mlp,
+    moe_router,
+    moe_sort,
+    moe_quant,
+    moe_gate_up,
+    moe_down,
+    moe_combine,
+    sum_cast,
+    sum_wait,
+    sum_transfer,
+    final_norm,
+    head,
+    gather,
+    eval,
+};
+
+const Stat = struct { ns: u64 = 0, calls: u32 = 0, max_ns: u64 = 0 };
+
+pub const Profile = struct {
+    stats: std.EnumArray(Part, Stat) = .initFill(.{}),
+    timer: Stopwatch = undefined,
+    s: mlx.mlx_stream = undefined,
+    bytes: u64 = 0,
+    sums: std.ArrayList(struct { wait_ns: u64, transfer_ns: u64 }) = .empty,
+    wait_ns: u64 = 0,
+
+    pub fn deinit(p: *Profile) void {
+        p.sums.deinit(std.heap.c_allocator);
+    }
+
+    pub fn start(p: *Profile, s: mlx.mlx_stream) !void {
+        try mlx.check(mlx.mlx_synchronize(s));
+        p.s = s;
+        p.timer = Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    fn add(p: *Profile, part: Part, ns: u64) !void {
+        if (part == .sum_wait) p.wait_ns = ns;
+        if (part == .sum_transfer) try p.sums.append(std.heap.c_allocator, .{ .wait_ns = p.wait_ns, .transfer_ns = ns });
+        const stat = p.stats.getPtr(part);
+        stat.ns += ns;
+        stat.calls += 1;
+        stat.max_ns = @max(stat.max_ns, ns);
+    }
+
+    pub fn mark(p: *Profile, part: Part, arrays: []const mlx.mlx_array) !void {
+        if (arrays.len > 0) try ops.evalMany(arrays);
+        try mlx.check(mlx.mlx_synchronize(p.s));
+        try p.add(part, p.timer.read());
+        p.timer.reset();
+    }
+
+    pub fn report(p: *const Profile, rank: u32, pos: u32, rows: u32) void {
+        for (p.sums.items, 0..) |v, i| {
+            log.info("[glm5-sum] rank={d} pos={d} rows={d} index={d} wait_us={d} transfer_us={d}\n", .{
+                rank, pos, rows, i, v.wait_ns / 1000, v.transfer_ns / 1000,
+            });
+        }
+        for (std.enums.values(Part)) |part| {
+            const v = p.stats.get(part);
+            log.info("[glm5-profile] rank={d} pos={d} rows={d} part={s} calls={d} us={d} max_us={d} bytes={d}\n", .{
+                rank, pos, rows, @tagName(part), v.calls, v.ns / 1000, v.max_ns / 1000, if (part == .sum_transfer) p.bytes else 0,
+            });
+        }
+    }
+};
+
+test "glm5_next pair: wire modes cover width, profiling and the number of ordered spans" {
+    const t = std.testing;
+    const diag = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
+    defer diag.restore();
+    const bf16 = env.override(.GLM5_TP_BF16, "1");
+    defer bf16.restore();
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const opts = Options.read();
+    try t.expectEqual(7, opts.wire());
+    try t.expectEqual(0, opts.split(1));
+    try t.expectEqual(0, opts.split(17));
+    try t.expectEqual(0, opts.split(33));
+    try t.expectEqual(17, opts.split(35));
+    try t.expectEqual(1024, opts.split(2049));
+    try t.expectEqual(8192, opts.split(16384));
+    try t.expectEqual(0, (Options{}).split(16384));
+    try t.expect(!opts.narrow(1));
+    try t.expect(opts.narrow(2));
+    try t.expect(!(Options{}).narrow(2048));
+}
+
+test "glm5_next pair: accumulate a part over all layers and keep its slowest call" {
+    var p = Profile{};
+    try p.add(.moe_down, 900);
+    try p.add(.moe_down, 200);
+    try p.add(.dsa_indexer, 150);
+    try std.testing.expectEqual(1100, p.stats.get(.moe_down).ns);
+    try std.testing.expectEqual(900, p.stats.get(.moe_down).max_ns);
+    try std.testing.expectEqual(2, p.stats.get(.moe_down).calls);
+    try std.testing.expectEqual(0, p.stats.get(.gather).calls);
+}
+
+test "glm5_next pair: preserve the wait and payload time for each ordered sum" {
+    var p = Profile{};
+    defer p.deinit();
+    try p.add(.sum_wait, 900);
+    try p.add(.sum_transfer, 400);
+    try p.add(.sum_wait, 100);
+    try p.add(.sum_transfer, 500);
+    try std.testing.expectEqual(2, p.sums.items.len);
+    try std.testing.expectEqual(900, p.sums.items[0].wait_ns);
+    try std.testing.expectEqual(500, p.sums.items[1].transfer_ns);
+}

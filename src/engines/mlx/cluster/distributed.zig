@@ -679,22 +679,26 @@ const Hello = struct {
     name_len: i32 = 0,
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
-    const glm_protocol = 2;
+    const glm_protocol = 3;
+
+    fn glmOptions() i32 {
+        return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
+    }
 
     fn here(name_len: usize) Hello {
         return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, 0, 0 };
+        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, glmOptions(), 0 };
     }
     fn parse(m: Msg) !Hello {
         if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
         if (m[4] < 0 or m[4] > 64) return error.DistBadMessage;
-        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4], .glm_steps = m[5] == glm_protocol };
+        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4], .glm_steps = m[5] == glm_protocol and m[6] == glmOptions() };
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs a worker with chunked GLM tensor steps\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap and profile settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -4552,7 +4556,7 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
 test "glm5_next pair: reset and free fence generations and recurrent positions cannot rewind" {
     const t = std.testing;
     var state: PairState = .{};
-    try t.expectError(error.DistBadMessage, state.accept(state.message(2049, 0, .prefill, .none, 0)));
+    try t.expectError(error.DistBadMessage, state.accept(state.message(16385, 0, .prefill, .none, 0)));
     try state.accept(.{ OP_PLUGIN_TP, 3, 0, 1, @backingInt(abi.Mode.prefill), 0, @backingInt(abi.Logits.last_row), 1 });
     const decode: Msg = .{ OP_PLUGIN_TP, 1, 3, 2, @backingInt(abi.Mode.decode), 7, @backingInt(abi.Logits.all_rows), 1 };
     for ([_][2]i32{ .{ 2, 0 }, .{ 2, 2 }, .{ 2, 4 }, .{ 3, 1 }, .{ 3, 3 }, .{ 7, 2 } }) |bad| {
@@ -4578,7 +4582,13 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try (try Hello.parse(hello)).checkPair(&cfg);
-    hello[5] = 1;
+    for ([_]i32{ 1, 2, 4 }) |bit| {
+        hello[6] ^= bit;
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
+        try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });
+        hello[6] ^= bit;
+    }
+    hello[5] = 2;
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
     hello[5] = 0;
     const old = try Hello.parse(hello);
@@ -4588,7 +4598,11 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
 
 test "glm5_next pair: limit one prompt step without reducing the served context or a smaller explicit width" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
-    try std.testing.expectEqual(2048, cfg.cappedPrefillChunk(8192));
+    var pair: PairState = .{};
+    try pair.accept(pair.message(16384, 0, .prefill, .last_row, 0));
+    try std.testing.expectEqual(16384, pair.position);
+    try std.testing.expectEqual(16384, cfg.cappedPrefillChunk(32768));
+    try std.testing.expectEqual(8192, cfg.cappedPrefillChunk(8192));
     try std.testing.expectEqual(1, cfg.cappedPrefillChunk(1));
     try std.testing.expectEqual(8192, (model_mod.ModelConfig{ .model_type = "glm5_next" }).cappedPrefillChunk(8192));
 }

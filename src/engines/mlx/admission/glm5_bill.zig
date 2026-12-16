@@ -63,13 +63,19 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const gather = if (sparse) 0 else fwd *| selected *| @as(u64, config.dsa_kv_lora_rank) *| 2;
     // One DSA layer's dense view and the old buffer its grow copies, both freed at the window's eval.
     const layer_kv = seq *| kv_tok / @max(@as(u64, config.attnCacheLayerCount()), 1);
-    const prefill_scratch = envelope +| dq_weights +| indexer +| gather +| seq *| view_tok +| layer_kv;
+    const prefill_scratch = envelope +| pairScratch(config, fwd) +| dq_weights +| indexer +| gather +| seq *| view_tok +| layer_kv;
 
     // A decode graph spans every layer: at the last grow all old buffers sit beside the new rows.
     const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
 
     const gross = resident +| @max(prefill_scratch, decode_growth) +| PREFILL_RUNTIME_FLOOR_BYTES;
     return (gross -| warm.creditedRows(seq) *| kv_tok) * 5 / 4;
+}
+
+/// Routed F32 down and weighted slots plus both sides of the hidden sum, even when the link narrows.
+pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
+    if (!config.glm_fp8 or rows <= 1) return 0;
+    return rows *| config.hidden_size *| 4 *| (2 * @as(u64, config.num_experts_per_tok) + 2);
 }
 
 /// The host's hot prefix cache at its default cap: it keeps a request's decode-end checkpoint beside the decode, and
@@ -483,4 +489,20 @@ test "GLM bill: a bound plugin's bill is read once for its decode room, reservat
     var ling: model_mod.ModelConfig = .{ .model_type = "bailing_hybrid", .plugin = &binding };
     try t.expect(decodeBilled(&ling) and reservesRequest(&ling) and streamedHotCacheCapped(&ling));
     try t.expectEqual(@as(u32, 1), Count.calls);
+}
+
+test "glm5_next pair: 16K bills both routed F32 sheets and pair buffers beyond the common scratch" {
+    const saved = verify_qmm_nax.vqmm_nax_probe_override;
+    defer verify_qmm_nax.vqmm_nax_probe_override = saved;
+    verify_qmm_nax.vqmm_nax_probe_override = true;
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    var served = @import("../../../host/registry/served_context.zig").decide(.{ .model_max = cfg.contextCap(), .launch_ctx = cfg.ctx_override });
+    cfg.served = &served;
+    const rows = 16384;
+    const wide = glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{});
+    const narrow = glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, 2048, .{});
+    const row_bytes = @as(u64, cfg.hidden_size) * 4 * (2 * cfg.num_experts_per_tok + 2);
+    const common = 3 * 8 * @max(@as(u64, cfg.hidden_size), prefillFfnWidth(&cfg)) * 2;
+    try std.testing.expect(wide - narrow >= (rows - 2048) * (common + row_bytes) * 5 / 4);
 }

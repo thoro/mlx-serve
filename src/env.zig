@@ -335,6 +335,9 @@ pub const vars = struct {
 
     // ── kill switches and opt-in arms ──
     pub const DSV41_COPY_SIZE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.3", .doc = "DeepSeek-V4.1 single-stream copy rounds verify the drafts their measured survival pays for (=0: every copied draft, as many as the match holds)" };
+    pub const GLM5_TP_BF16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Send BF16 partials in multi-row GLM FP8 pair sums" };
+    pub const GLM5_TP_TILE32: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "sdk/quant", .since = "unreleased", .doc = "Share decoded FP8 weights across two 16-row MPP fragments in GLM prompt projections on NAX" };
+    pub const GLM5_TP_OVERLAP: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Pipeline two ordered spans per GLM FP8 pair sublayer from 34 rows" };
     pub const DSV41_TP_SUM: Var = .{ .kind = .kill, .type = .text, .default = "auto", .owner = "plugins/deepseek_v41", .since = "26.11.3", .doc = "DeepSeek-V4.1 tensor group sums: auto (activation dtype past a pair, a pair's rule otherwise), bf16 (at any size), f32 (a wider payload past a pair); any other value refuses the load; rank 0's value reaches the workers in its plan" };
     pub const MINIMAX_H3_GLUE_FUSED: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.2", .doc = "H3 fused glue kernels (=0: the op chain)" };
     pub const MINIMAX_H3_VSA: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/minimax_h3", .since = "26.10.3", .doc = "H3 trained VSA sparse attention (=0: dense attention, no gate branch)" };
@@ -379,6 +382,7 @@ pub const vars = struct {
     pub const DSV41_TAP_MODE: Var = .{ .kind = .diag, .type = .text, .default = "prompt", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "which forwards the DeepSeek-V4.1 stream tap captures: prompt, decode, or all" };
     pub const DSV4_SKIP_MOE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "set: DeepSeek-V4 decode skips the MoE (timing only, garbage output)" };
     pub const DSV4_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "DeepSeek-V4 decode trace (exactly 1)" };
+    pub const GLM5_TP_PROFILE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Time GLM FP8 pair prompt stages with device fences and a rendezvous before each sum on both ranks" };
     pub const DUMP_RESTORE: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "engines/mlx/cache", .since = "26.9.3", .doc = "dir: dump restored prefix-cache state" };
     pub const FORCE_GPU_FAMILY_FALLBACK: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "mlx", .since = "26.7.10", .doc = "=1: report no NAX (the pre-NAX GPU-family fallback)" };
     pub const GDN_UBENCH: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "sdk/blocks/gdn", .since = "26.7.7", .doc = "GDN µbench: sequential kernel vs bare qmm at 27B shapes (attribution)" };

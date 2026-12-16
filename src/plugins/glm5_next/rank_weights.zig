@@ -178,7 +178,10 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     };
     const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
     try guard.require(stats.available, 0);
-    if (dist) |d| m.dist = d.*;
+    if (dist) |d| {
+        m.dist = d.*;
+        m.pair_options = .read();
+    }
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;

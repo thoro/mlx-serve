@@ -407,6 +407,52 @@ fn distinct(ids: []const u32) usize {
     return seen.count();
 }
 
+fn promptRate(m: u64, n: u64, k: u64, ns: u64) f64 {
+    return @as(f64, @floatFromInt(2 * m * n * k)) / @as(f64, @floatFromInt(1000 * ns));
+}
+
+test "fp8 dynamic: prompt GEMM vs MLX BF16 and DeepSeek V4.1 MPP router" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../../env.zig").on(.GLM5_TP_PROFILE) or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const gate = @import("../deepseek_v41/prompt/gate_gemm.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const k = 4096;
+    const n = 1024;
+    const Arm = enum { fp8, mlx_bf16, dsv41_router };
+    for ([_]u32{ 2048, 4096, 16384 }) |m| {
+        var g = ops.Graph.init(t.allocator, s);
+        defer g.deinit();
+        const x = try g.adopt(try activations(m, k));
+        const q = try g.adopt(try fp.quantize(x, false, s));
+        const w = try g.contiguous(try g.ones(&.{ n, k }, .bfloat16));
+        const wt = try g.transpose(w, &.{ 1, 0 });
+        const codes = try g.contiguous(try g.full(&.{ n, k }, try g.scalar(0x38, .uint8), .uint8));
+        const grid = try g.contiguous(try g.ones(&.{ n / 128, k / 128 }, .float32));
+        try ops.evalMany(&.{ x, q, w, wt, codes, grid });
+        for (std.enums.values(Arm)) |arm| {
+            var ns: [5]u64 = undefined;
+            for (0..ns.len + 1) |i| {
+                var call = ops.Graph.init(t.allocator, s);
+                defer call.deinit();
+                const sw = Stopwatch.init(t.io);
+                const y = switch (arm) {
+                    .fp8 => try call.adopt(try fp.project(q, .{ .codes = codes, .grid = grid }, null, null, 0, .float32, s)),
+                    .mlx_bf16 => try call.matmul(x, wt),
+                    .dsv41_router => try call.adopt((try gate.router(s, x, w, true)) orelse return error.RouterDeclined),
+                };
+                try ops.eval(y);
+                try mlx.check(mlx.mlx_synchronize(s));
+                if (i == 0) try finite(y) else ns[i - 1] = sw.read();
+            }
+            std.mem.sort(u64, &ns, {}, std.sort.asc(u64));
+            std.debug.print("[glm5-gemm] arm={s} tile={d} rows={d} n={d} k={d} ns={d} TFLOP/s={d:.2}\n", .{ @tagName(arm), fp.promptTile(), m, n, k, ns[2], promptRate(m, n, k, ns[2]) });
+        }
+    }
+}
+
 test "fp8 dynamic: benchmark reads just the requested cut range and refuses bad shapes, rank and offsets" {
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -493,4 +539,8 @@ test "fp8 dynamic: benchmark checks the scale plane of predecoded rows" {
     try finiteScales(&words, 65);
     words[32 * 64] = 0x7fc00000;
     try t.expectError(error.NonFiniteOutput, finiteScales(&words, 65));
+}
+
+test "fp8 dynamic: prompt GEMM rate counts a multiply and add per weight per row" {
+    try t.expectEqual(@as(f64, 8.589934592), promptRate(1024, 1024, 4096, 1_000_000));
 }

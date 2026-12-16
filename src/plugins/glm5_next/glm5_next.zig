@@ -4,6 +4,7 @@
 //! Numerics follow mlx-vlm's `glm5_next` (the reference this port is held to); the
 //! fused Sinkhorn-collapse kernel is mlx-vlm's `hc_sinkhorn_collapse`.
 const std = @import("std");
+const Profile = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile;
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const mlx = @import("../../mlx/ffi.zig");
 const dsa = @import("dsa_nax.zig");
@@ -654,10 +655,14 @@ pub fn selectsAll(kv_len: c_int, ix: Indexer) bool {
 /// `idx_cache` [B, T, 2*Dh] holds each token's indexer key and pool gate. The queries are
 /// the last S tokens; rows are scored in chunks of at most 2^27 (query, pool) scores.
 pub fn selectTokens(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) !mlx.mlx_array {
+    return selectTokensTimed(s, q_idx, w, idx_cache, ix, null);
+}
+
+pub fn selectTokensTimed(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, profile: ?*Profile) !mlx.mlx_array {
     const t = mlx.getShape(idx_cache)[1];
     const sq = mlx.getShape(q_idx)[1];
     const rows = @max(64, @divTrunc(@divTrunc(@as(c_int, 1 << 27), @max(1, @divTrunc(t, ix.kpool))), 64) * 64);
-    if (sq <= rows) return selectRows(s, q_idx, w, idx_cache, ix, t - sq);
+    if (sq <= rows) return selectRows(s, q_idx, w, idx_cache, ix, t - sq, profile);
     var parts: std.ArrayList(mlx.mlx_array) = .empty;
     defer {
         for (parts.items) |a| _ = mlx.mlx_array_free(a);
@@ -673,7 +678,7 @@ pub fn selectTokens(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, i
         var wc = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wc);
         try mlx.check(mlx.mlx_slice(&wc, w, &[_]c_int{ 0, r0, 0 }, 3, &[_]c_int{ qsh[0], r1, qsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        try parts.append(std.heap.c_allocator, try selectRows(s, qc, wc, idx_cache, ix, t - sq + r0));
+        try parts.append(std.heap.c_allocator, try selectRows(s, qc, wc, idx_cache, ix, t - sq + r0, profile));
     }
     const vec = mlx.mlx_vector_array_new_data(parts.items.ptr, parts.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -779,7 +784,7 @@ fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_in
 }
 
 /// `selectTokens` for queries at positions `q_start .. q_start + S`.
-fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_start: c_int) !mlx.mlx_array {
+fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_start: c_int, profile: ?*Profile) !mlx.mlx_array {
     const csh = mlx.getShape(idx_cache);
     const b = csh[0];
     const t = csh[1];
@@ -846,6 +851,7 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
             _ = mlx.mlx_array_free(masked);
             masked = nax;
         } else try maskedScores(s, &masked, q_idx, ws, pk, q_start, p, ix);
+        if (profile) |prof| try prof.mark(.dsa_indexer, &.{masked});
         var neg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(neg);
         try mlx.check(mlx.mlx_negative(&neg, masked, s));

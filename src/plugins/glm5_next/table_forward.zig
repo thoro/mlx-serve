@@ -90,12 +90,33 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
         try mlx.check(mlx.mlx_broadcast_to(&stream, e4, &[_]c_int{ batch, seq_len, glm5.HC, x_shape[2] }, 4, m.s));
     }
 
+    if (m.profile) |p| try p.mark(.embedding, &.{stream});
+    const split: c_int = if (m.dist != null) @intCast(m.pair_options.split(@intCast(seq_len))) else 0;
+    var tail: Array = .{};
+    defer if (tail.ctx != null) {
+        _ = mlx.mlx_array_free(tail);
+    };
+    if (split != 0) {
+        var g = @import("../../mlx/ops.zig").Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        tail = try rowsFrom(stream, 1, split, s);
+        const first = try g.sliceAxis(stream, 1, 0, split);
+        _ = mlx.mlx_array_free(stream);
+        stream = g.escape(first);
+    }
     const n_layers = cfg.num_hidden_layers;
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
     for (m.layers[0..n_layers], 0..) |*lw, li| {
         for ([_]bool{ true, false }) |attn| {
-            try sublayer(m, st, &stream, &deferred, lw, attn, li, batch, seq_len, is_prefill);
+            try sublayer(m, st, &stream, &deferred, lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
+            if (split != 0) {
+                // Both spans exceed the deferred mHC width. Only conv, recurrence and KV cross this boundary.
+                var second = st.*;
+                const positions = [_]u32{st.slots.positions[0] + @as(u32, @intCast(split))};
+                second.slots.positions = &positions;
+                try sublayer(m, &second, &tail, &deferred, lw, attn, li, batch, seq_len - split, true);
+            }
         }
         // DFlash taps the MEAN of the layer's hyper-connection streams (SGLang's `hc_contract`).
         for (st.capture_ids, st.capture_out) |cid, *slot| if (cid == li) {
@@ -112,7 +133,14 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
         };
         if (is_prefill and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == n_layers)) {
             try st.slots.evalWith(stream, @intCast(li + 1));
+            if (split != 0) try mlx.check(mlx.mlx_array_eval(tail));
+            if (m.profile) |p| try p.mark(.eval, &.{});
         }
+    }
+    if (split != 0) {
+        const joined = try concatAxis1(s, &.{ stream, tail });
+        _ = mlx.mlx_array_free(stream);
+        stream = joined;
     }
     if (deferred) |*df| {
         _ = mlx.mlx_array_free(stream);
@@ -140,6 +168,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
     if (one) {
         var pre = try glm5.hcPre(m.s, if (deferred.* == null) stream.* else null, if (deferred.*) |*df| df else null, w.fn_rows, w.scale, w.base, norm_w, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, cfg.rms_norm_eps);
         defer pre.deinit();
+        if (m.profile) |p| try p.mark(.mhc, &.{pre.normed});
         const out = try branch(m, st, pre.normed, lw, attn, li, batch, seq_len, is_prefill);
         defer _ = mlx.mlx_array_free(out);
         if (deferred.*) |*df| {
@@ -153,11 +182,13 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
     defer c.deinit();
     const normed = try m.rmsNorm(c.x, norm_w);
     defer _ = mlx.mlx_array_free(normed);
+    if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
     const res = try glm5.expand(m.s, out, stream.*, &c);
     _ = mlx.mlx_array_free(stream.*);
     stream.* = res;
+    if (m.profile) |p| try p.mark(.mhc, &.{res});
 }
 
 fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !Array {
@@ -176,6 +207,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     };
     if (m.dist == null) return part;
     defer _ = mlx.mlx_array_free(part);
+    if (m.profile) |p| try p.mark(if (lw.mixer == .kda) .kda_output else .dsa_output, &.{part});
     return pair.attention(m, part);
 }
 
@@ -286,6 +318,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
     defer _ = mlx.mlx_array_free(lat4);
     try mlx.check(mlx.mlx_reshape(&lat4, lat, &[_]c_int{ batch, 1, seq_len, r }, 4, s));
 
+    if (m.profile) |p| try p.mark(.dsa_projection, &.{ qh, lat4 });
     // Indexer key (LayerNorm) and pool gate (f32 projection, stored in the key's dtype).
     const ik = try m.mm(&d.idx_wk, x);
     defer _ = mlx.mlx_array_free(ik);
@@ -340,6 +373,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
     defer _ = mlx.mlx_array_free(idx_rows);
     var view = try sl.append(slot, layer, lat4, idx_rows, s);
     defer view.deinit();
+    if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));
     const ix = glm5.Indexer{ .topk = @intCast(cfg.dsa_index_topk), .kpool = @intCast(cfg.dsa_index_kpool), .heads = ih, .head_dim = ihd };
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
@@ -367,6 +401,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
         try mlx.check(mlx.mlx_slice(&q_rows, qh, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ batch, heads, dense_rows, hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
         parts[0] = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&parts[0], q_rows, keys, values, scale, "causal", none, none, false, s));
+        if (m.profile) |p| try p.mark(.dsa_attention, &.{parts[0]});
     }
     const sparse_from: c_int = if (seq_len > glm5.HC_PRE_MAX_ROWS) dense_rows else 0;
     if (sparse_from < seq_len) {
@@ -385,6 +420,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
             break :blk try headMm(m, qh_s, &d.embed_q, true);
         };
         defer _ = mlx.mlx_array_free(q_abs);
+        if (m.profile) |p| try p.mark(.dsa_projection, &.{q_abs});
         var o_lat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(o_lat);
         if (glm5.selectsAll(t, ix) and rows <= glm5.HC_PRE_MAX_ROWS and batch == 1) {
@@ -432,13 +468,15 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
             var idx_cache = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(idx_cache);
             try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ batch, t, 2 * ihd }, 3, s));
-            const sel = try glm5.selectTokens(s, q_idx, wts, idx_cache, ix);
+            const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile);
             defer _ = mlx.mlx_array_free(sel);
+            if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});
             const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0) else null;
             const lat_out = nax orelse try glm5.sparseLatentAttention(s, q_abs, view.k, sel, q_scale, 64);
             _ = mlx.mlx_array_free(o_lat);
             o_lat = lat_out;
         }
+        if (m.profile) |p| try p.mark(.dsa_attention, &.{o_lat});
         parts[1] = try headMm(m, o_lat, &d.unembed, true);
     }
     var o = mlx.mlx_array_new(); // [B, H, S, hd]

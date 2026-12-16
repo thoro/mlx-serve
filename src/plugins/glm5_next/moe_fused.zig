@@ -44,15 +44,28 @@ fn ql(l: Linear) glm5.QBank {
 
 /// A local dense/shared FFN or a bank with [rows,top] route IDs. Sum ranks before rounding or weighting slots.
 pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight) !Array {
+    return fp8PartialsTimed(s, x, ids, gate, up, down, null);
+}
+
+pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight, profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile) !Array {
     const routes = if (ids) |v| try fp.Routes.initForBank(v, mlx.getShape(gate.codes)[0], s) else null;
     defer if (routes) |r| r.deinit();
+    if (profile) |p| if (routes) |r| {
+        if (r.starts) |a| try p.mark(.moe_sort, &.{ r.order.?, a[0], a[1] }) else if (r.order) |order| try p.mark(.moe_sort, &.{order});
+    };
     const q = try fp.quantize(x, ids != null, s);
     defer _ = mlx.mlx_array_free(q);
+    if (profile) |p| try p.mark(.moe_quant, &.{q});
     const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
     defer _ = mlx.mlx_array_free(mid);
+    if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
     const hidden = try fp.quantize(mid, ids != null, s);
     defer _ = mlx.mlx_array_free(hidden);
-    return fp.project(hidden, down, null, routes, 0, .float32, s);
+    if (profile) |p| try p.mark(.moe_quant, &.{hidden});
+    const result = try fp.project(hidden, down, null, routes, 0, .float32, s);
+    errdefer _ = mlx.mlx_array_free(result);
+    if (profile) |p| try p.mark(.moe_down, &.{result});
+    return result;
 }
 
 test "fp8 dynamic: GLM shared and routed down stay unweighted F32 before the rank sum" {

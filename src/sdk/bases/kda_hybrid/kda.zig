@@ -314,6 +314,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         free(in_all);
         in_all = .{ .ctx = null };
     }
+    if (m.profile) |p| try p.mark(.kda_projection, &.{ qkv, z_proj, a_proj, b_proj });
     if (m.kda.q_scale.ctx == null) {
         const inv: f32 = 1.0 / @as(f32, @floatFromInt(c.linear_key_head_dim));
         m.kda.q_scale = try scalarOf(inv, mlx.mlx_array_dtype(qkv), s);
@@ -489,6 +490,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         try mlx.check(mlx.mlx_zeros(&e.ssm_state, &[_]c_int{ batch, num_v_heads, dv, dk }, 4, m.ssmStateDtype(), s));
     }
 
+    if (m.profile) |p| try p.mark(.kda_conv, &.{ q_scaled, k_scaled, v_heads, beta, e.conv_state, e.ssm_state });
     const T_scalar = mlx.mlx_array_new_int(seq_len);
     defer _ = mlx.mlx_array_free(T_scalar);
     const y_shape = [_]c_int{ batch, seq_len, num_v_heads, dv };
@@ -578,6 +580,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         e.ssm_state = new_state;
     }
 
+    if (m.profile) |p| try p.mark(.kda_recurrence, &.{ y_bthd, e.ssm_state });
     // rms_norm(y) * sigmoid(z) straight to the out projection's input (decode and verify widths).
     if (fused_prework) {
         if (m.kda.eps.ctx == null) m.kda.eps = mlx.mlx_array_new_float(c.rms_norm_eps);
