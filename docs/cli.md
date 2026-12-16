@@ -29,8 +29,12 @@ Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in
 tensor rank, one safetensors file at a time. Rerun the same command to resume.
 Keep an original. A cut copy pairs with a whole copy of the same pack, so you can cut one Mac at a time.
 Use each Mac's own rank (starting at 0) and the same size and stage setting across Macs.
-`--stages` cuts the DSpark stages and requires them to split at load. Engram tables and
+`--stages` cuts the DSpark stages and requires them to split at load. DeepSeek Engram tables and
 vocabulary heads stay whole. A cut copy loads only as its own rank on the built-in `--dist tensor` split.
+
+The original GLM-5.3-Flash FP8 release has a separate two-rank cut, including the vocabulary head
+and layer 45. Keep its `config.json` and original shard names, use `--size 2` and omit `--stages`.
+This prepares files only. The server cannot yet load or serve these GLM rank packs.
 
 ## Driving the server directly
 

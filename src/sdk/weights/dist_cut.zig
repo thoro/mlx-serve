@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const shard = @import("shard.zig");
 const Shard = shard.Shard;
+const glm = @import("glm5_cut.zig");
 const Cut = shard.TensorCut;
 
 fn arguments(args: []const []const u8) !Shard {
@@ -75,6 +76,7 @@ const Tensor = struct {
     offsets: []Value,
     start: usize,
     end: usize,
+    axis: ?Shard.Axis = null,
     runs: usize = 1,
     skip: usize = 0,
     take: usize,
@@ -164,7 +166,7 @@ const Plan = struct {
 };
 
 /// Header order is independent of data order. Keep the original ranges for reading while rewriting the JSON offsets.
-fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Writer) !Plan {
+fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, pin: ?[]const u8, out: *Io.Writer) !Plan {
     const bytes: usize = @intCast(whole - base);
     var meta = doc.object.get("__metadata__") orelse Value{ .object = .empty };
     const cut = try parseCut(a, meta);
@@ -177,7 +179,7 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Wr
             try out.print("File already cut for {d}/{d}, requested {d}/{d}\n", .{ p.rank, p.size, sh.rank, sh.size });
             return error.DistTensorPartMismatch;
         }
-        return .{ .bytes = bytes };
+        if (pin == null) return .{ .bytes = bytes };
     }
 
     var tensors: std.ArrayList(Tensor) = .empty;
@@ -190,19 +192,39 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, out: *Io.Wr
     var result: Plan = .{ .tensors = tensors.items, .bytes = 0 };
     var names: std.ArrayList([]const u8) = .empty;
     var pos: usize = 0;
+    var schema: glm.Schema = .{};
+    const local = cut.part != null;
     for (tensors.items) |*t| {
         if (t.start != pos or t.end > bytes) return error.InvalidSafetensors;
         pos = t.end;
-        if (sh.axisOf(shard.dsv41Name(t.name))) |axis| {
+        t.axis = if (pin != null)
+            try schema.add(doc.*, t.name, t.shape, t.take, local)
+        else
+            sh.axisOf(shard.dsv41Name(t.name));
+        if (t.axis != null) {
             if (std.mem.indexOfAny(u8, t.name, ",\x00") != null) return error.InvalidTensorCut;
-            try t.split(sh, axis, out);
             try names.append(a, t.name);
         }
+    }
+    if (pos != bytes) return error.InvalidSafetensors;
+    if (pin) |expected| {
+        const recorded = meta.object.get(Cut.whole_key);
+        if (local) {
+            const size = recorded orelse return error.InvalidTensorCut;
+            if (!std.mem.eql(u8, meta.object.get(Cut.part_key).?.string, if (sh.rank == 0) "0/2" else "1/2") or
+                !std.mem.eql(u8, meta.object.get(Cut.cut_key).?.string, try std.mem.join(a, ",", names.items))) return error.InvalidTensorCut;
+            try schema.finish(try Cut.decimal(u64, size.string), expected);
+            return .{ .bytes = bytes };
+        }
+        if (recorded != null) return error.InvalidTensorCut;
+        try schema.finish(whole, expected);
+    }
+    for (tensors.items) |*t| {
+        if (t.axis) |axis| try t.split(sh, axis, out);
         t.offsets[0] = .{ .integer = @intCast(result.bytes) };
         result.bytes += t.runs * t.take;
         t.offsets[1] = .{ .integer = @intCast(result.bytes) };
     }
-    if (pos != bytes) return error.InvalidSafetensors;
     result.count = names.items.len;
     if (result.count > 0) {
         try meta.object.put(a, Cut.part_key, .{ .string = try std.fmt.allocPrint(a, "{d}/{d}", .{ sh.rank, sh.size }) });
@@ -221,7 +243,7 @@ fn createTemp(io: Io, dir: Io.Dir, name: []const u8, permissions: Io.File.Permis
 
 const Result = struct { payload: usize, saved: i128 = 0 };
 
-fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, apply: bool, out: *Io.Writer) !Result {
+fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, pin: ?[]const u8, apply: bool, out: *Io.Writer) !Result {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -231,7 +253,7 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
     var reader = file.reader(io, try a.alloc(u8, 256 * 1024));
     var doc = try readHeader(a, &reader.interface);
     const base = reader.logicalPos();
-    const p = try plan(a, &doc, stat.size, base, sh, out);
+    const p = try plan(a, &doc, stat.size, base, sh, pin, out);
     if (!apply or p.count == 0) return .{ .payload = p.bytes };
 
     const tmp = try std.mem.concat(a, u8, &.{ name, ".cut.tmp" });
@@ -243,6 +265,15 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
     for (p.tensors) |t| {
         if (t.take == 0) continue;
         const stride = (t.end - t.start) / t.runs;
+        // Consume full rows from the read buffer so narrow down projections need no per-row seeks.
+        if (pin != null and t.runs > 1) {
+            try reader.seekTo(base + t.start);
+            for (0..t.runs) |_| {
+                const row = try reader.interface.take(stride);
+                try writer.interface.writeAll(row[t.skip..][0..t.take]);
+            }
+            continue;
+        }
         for (0..t.runs) |i| {
             try reader.seekTo(base + t.start + i * stride + t.skip);
             try reader.interface.streamExact(&writer.interface, t.take);
@@ -263,6 +294,7 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const is_glm = try glm.selected(a, io, dir, sh);
     const raw = dir.readFileAlloc(io, index_name, a, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -293,13 +325,19 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
     }
     if (files.items.len == 0) return error.NoWeightFiles;
 
+    if (is_glm and raw != null) {
+        if (files.items.len != 62 or referenced.count() != 62) return error.InvalidIndex;
+        for (files.items) |name| if (!referenced.contains(name)) return error.InvalidIndex;
+    }
+
     // Check every header before changing the first file, especially on a restart with the wrong rank.
     var saved: i128 = 0;
     var payload: usize = 0;
     for ([_]bool{ false, true }) |apply| {
         for (files.items) |name| {
             if (indexed and !referenced.contains(name)) continue;
-            const result = cutFile(gpa, io, dir, name, sh, apply, out) catch |err| {
+            const pin = if (is_glm) try glm.pin(name) else null;
+            const result = cutFile(gpa, io, dir, name, sh, pin, apply, out) catch |err| {
                 try out.print("{s}: {t}\n", .{ name, err });
                 return err;
             };
@@ -567,4 +605,174 @@ test "dist-cut requires a directory, explicit valid rank and size, and only acce
     }) |bad| try testing.expectError(error.Usage, arguments(bad));
     try testing.expectEqual(Shard{ .rank = 0, .size = 2 }, try arguments(&.{ "dir", "--rank", "0", "--size", "2" }));
     try testing.expectEqual(Shard{ .rank = 2, .size = 4, .stages = true }, try arguments(&.{ "dir", "--size", "4", "--stages", "--rank", "2" }));
+}
+
+const glm_config =
+    \\{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"},
+    \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","weight_block_size":[128,128]}}
+;
+
+test "dist-cut GLM requires two ranks, no stages and the pinned shard schema" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = glm_config });
+    const file = "model-00001-of-00062.safetensors";
+    try fixture(tmp.dir, file,
+        \\{"lm_head.weight":{"dtype":"BF16","shape":[2,1],"data_offsets":[0,4]}}
+    , "abcd");
+    var out: Io.Writer.Discarding = .init(&.{});
+    for ([_]Shard{ .{ .rank = 0, .size = 3 }, .{ .rank = 2, .size = 2 }, .{ .rank = 1, .size = 2, .stages = true } }) |bad| {
+        try testing.expectError(error.Usage, cutDir(a, io, tmp.dir, bad, &out.writer));
+    }
+    const sh: Shard = .{ .rank = 1, .size = 2 };
+    try testing.expectError(error.GlmHeaderMismatch, cutDir(a, io, tmp.dir, sh, &out.writer));
+    try fixture(tmp.dir, file,
+        \\{"lm_head.weight":{},"lm_head.weight":{}}
+    , "");
+    try testing.expectError(error.DuplicateField, cutDir(a, io, tmp.dir, sh, &out.writer));
+}
+
+test "dist-cut GLM reassembles FP8 grids, KDA, DSA, dense, experts, head, MTP and vision" {
+    const l = "model.language_model.layers.";
+    const k = l ++ "0.self_attn.";
+    const d = l ++ "3.self_attn.";
+    const m = l ++ "45.";
+    const Case = struct { []const u8, []const u8, []const usize, ?usize };
+    const cases = [_]Case{
+        .{ "lm_head.weight", "BF16", &.{ 4, 6 }, 0 },
+        .{ "model.language_model.embed_tokens.weight", "BF16", &.{ 4, 6 }, null },
+        .{ "model.language_model.norm.weight", "BF16", &.{6}, null },
+        .{ l ++ "0.hc_attn_base", "F32", &.{3}, null },
+        .{ l ++ "1.hc_ffn_fn", "BF16", &.{ 3, 6 }, null },
+        .{ l ++ "2.hc_ffn_scale", "F32", &.{3}, null },
+        .{ k ++ "q_proj.weight", "BF16", &.{ 4, 6 }, 0 },
+        .{ k ++ "v_conv1d.weight", "BF16", &.{ 4, 1, 4 }, 0 },
+        .{ k ++ "f_a_proj.weight", "BF16", &.{ 2, 6 }, null },
+        .{ k ++ "g_b_proj.weight", "BF16", &.{ 4, 2 }, 0 },
+        .{ k ++ "b_proj.weight", "BF16", &.{ 4, 6 }, 0 },
+        .{ k ++ "A_log", "F32", &.{4}, 0 },
+        .{ k ++ "dt_bias", "F32", &.{4}, 0 },
+        .{ k ++ "o_norm.weight", "BF16", &.{4}, null },
+        .{ k ++ "o_proj.weight", "BF16", &.{ 6, 4 }, 1 },
+        .{ d ++ "q_a_proj.weight_scale_inv", "F32", &.{ 1, 2 }, null },
+        .{ d ++ "q_a_proj.weight", "F8_E4M3", &.{ 128, 256 }, null },
+        .{ d ++ "kv_a_layernorm.weight", "BF16", &.{6}, null },
+        .{ d ++ "q_b_proj.weight", "F8_E4M3", &.{ 256, 128 }, 0 },
+        .{ d ++ "q_b_proj.weight_scale_inv", "F32", &.{ 2, 1 }, 0 },
+        .{ d ++ "kv_b_proj.weight", "BF16", &.{ 8, 6 }, 0 },
+        .{ d ++ "indexer.wq_b.weight", "BF16", &.{ 4, 6 }, null },
+        .{ m ++ "self_attn.o_proj.weight", "F8_E4M3", &.{ 128, 256 }, 1 },
+        .{ m ++ "self_attn.o_proj.weight_scale_inv", "F32", &.{ 1, 2 }, 1 },
+        .{ l ++ "1.mlp.gate_proj.weight", "F8_E4M3", &.{ 256, 128 }, 0 },
+        .{ l ++ "1.mlp.gate_proj.weight_scale_inv", "F32", &.{ 2, 1 }, 0 },
+        .{ m ++ "mlp.gate.weight", "BF16", &.{ 3, 6 }, null },
+        .{ m ++ "mlp.gate.e_score_correction_bias", "F32", &.{3}, null },
+        .{ m ++ "mlp.experts.287.down_proj.weight", "F8_E4M3", &.{ 256, 256 }, 1 },
+        .{ m ++ "mlp.experts.287.down_proj.weight_scale_inv", "F32", &.{ 2, 2 }, 1 },
+        .{ m ++ "mlp.shared_experts.up_proj.weight", "F8_E4M3", &.{ 256, 128 }, 0 },
+        .{ m ++ "mlp.shared_experts.up_proj.weight_scale_inv", "F32", &.{ 2, 1 }, 0 },
+        .{ m ++ "eh_proj.weight", "BF16", &.{ 6, 12 }, null },
+        .{ m ++ "shared_head.norm.weight", "BF16", &.{6}, null },
+        .{ m ++ "post_attention_layernorm.weight", "BF16", &.{6}, null },
+        .{ "model.visual.blocks.23.mlp.up_proj.weight", "BF16", &.{ 8, 4 }, null },
+        .{ "model.visual.patch_embed.proj.bias", "BF16", &.{4}, null },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var header = Io.Writer.Allocating.init(a);
+    var schema = Io.Writer.Allocating.init(a);
+    try header.writer.writeAll("{\"__metadata__\":{\"note\":\"keep\"}");
+    var data_len: usize = 0;
+    for (cases) |c| {
+        var n: usize = if (c[1].len == 3) 4 else if (c[1].len == 4) 2 else 1;
+        try schema.writer.print("{s} {s}", .{ c[0], c[1] });
+        for (c[2]) |dim| {
+            n *= dim;
+            try schema.writer.print(" {d}", .{dim});
+        }
+        try schema.writer.writeByte('\n');
+        try header.writer.print(",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{ c[0], c[1], try std.json.Stringify.valueAlloc(a, c[2], .{}), data_len, data_len + n });
+        data_len += n;
+    }
+    try header.writer.writeByte('}');
+    try schema.writer.print("{d}\n", .{8 + header.written().len + data_len});
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(schema.written(), &digest, .{});
+    const pin = std.fmt.bytesToHex(digest, .lower);
+    const data = try a.alloc(u8, data_len);
+    for (data, 0..) |*b, i| b.* = @truncate(i * 19 + i / 251);
+    const assembled = try a.alloc(u8, data_len);
+    const io = testing.io;
+    const file = "mixed.safetensors";
+    var out: Io.Writer.Discarding = .init(&.{});
+    for (0..2) |rank| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try fixture(tmp.dir, file, header.written(), data);
+        try tmp.dir.writeFile(io, .{ .sub_path = file ++ ".cut.tmp", .data = "partial" });
+        const sh: Shard = .{ .rank = @intCast(rank), .size = 2 };
+        _ = try cutFile(a, io, tmp.dir, file, sh, &pin, true, &out.writer);
+        const first = try tmp.dir.readFileAlloc(io, file, a, .limited(data_len));
+        _ = try cutFile(a, io, tmp.dir, file, sh, &pin, true, &out.writer);
+        try testing.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, file, a, .limited(data_len)));
+        try testing.expectError(error.DistTensorPartMismatch, cutFile(a, io, tmp.dir, file, .{ .rank = 1 - sh.rank, .size = 2 }, &pin, true, &out.writer));
+        var r = Io.Reader.fixed(first);
+        const doc = try readHeader(a, &r);
+        const meta = doc.object.get("__metadata__").?.object;
+        try testing.expectEqualStrings("keep", meta.get("note").?.string);
+        try testing.expectEqualStrings(if (rank == 0) "0/2" else "1/2", meta.get(Cut.part_key).?.string);
+        var pos: usize = 0;
+        var local: usize = 0;
+        for (cases) |c| {
+            const t = try Tensor.parse(c[0], doc.object.get(c[0]).?);
+            try testing.expectEqual(local, t.start);
+            for (c[2], 0..) |dim, i| try testing.expectEqual(if (c[3] == i) dim / 2 else dim, try natural(t.shape[i]));
+            const runs = if (c[3] == 1) c[2][0] else 1;
+            const take = (t.end - t.start) / runs;
+            for (0..runs) |_| {
+                const dst = pos + if (c[3] != null) rank * take else 0;
+                const src = first[r.seek + local ..][0..take];
+                if (c[3] == null) try testing.expectEqualSlices(u8, data[dst..][0..take], src);
+                @memcpy(assembled[dst..][0..take], src);
+                local += take;
+                pos += if (c[3] != null) 2 * take else take;
+            }
+        }
+        try testing.expectEqual(data_len, pos);
+        try testing.expectEqual(first.len, r.seek + local);
+        const list = meta.get(Cut.cut_key).?.string;
+        const start = std.mem.indexOf(u8, first, list).?;
+        first[start] = 'x';
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = first });
+        try testing.expectError(error.InvalidTensorCut, cutFile(a, io, tmp.dir, file, sh, &pin, true, &out.writer));
+    }
+    try testing.expectEqualSlices(u8, data, assembled);
+}
+
+test "dist-cut GLM rejects bad names, dtype, offsets, absent mates, bad grid and partial blocks" {
+    const w = "\"model.language_model.layers.0.mlp.up_proj.weight";
+    const weight = w ++ "\":{\"dtype\":\"F8_E4M3\",\"shape\":[256,128],\"data_offsets\":[0,32768]}";
+    const grid = w ++ "_scale_inv\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[32768,32776]}";
+    const Bad = struct { []const u8, usize, anyerror };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const data: [32776]u8 = @splat(0);
+    var out: Io.Writer.Discarding = .init(&.{});
+    for ([_]Bad{
+        .{ "{" ++ weight ++ "}", 32768, error.GlmMissingMate },
+        .{ "{" ++ weight ++ "," ++ grid ++ "}", 32776, error.GlmScaleGrid },
+        .{ "{" ++ w ++ "\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[0,16384]}}", 16384, error.DistShardUneven },
+        .{ "{" ++ w ++ "_scale_inv\":{\"dtype\":\"F32\",\"shape\":[2,1],\"data_offsets\":[0,8]}}", 8, error.GlmMissingMate },
+        .{ "{\"lm_head.weight\":{\"dtype\":\"F32\",\"shape\":[2,1],\"data_offsets\":[0,8]}}", 8, error.GlmDtype },
+        .{ "{\"lm_head.weight\":{\"dtype\":\"BF16\",\"shape\":[3,1],\"data_offsets\":[0,6]}}", 6, error.DistShardUneven },
+        .{ "{\"lm_head.weight\":{\"dtype\":\"BF16\",\"shape\":[2,1],\"data_offsets\":[1,4]}}", 4, error.InvalidSafetensors },
+        .{ "{\"model.language_model.layers.45.hc_ffn_base\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}", 16, error.GlmUnknownTensor },
+    }) |bad| {
+        try fixture(tmp.dir, "bad", bad[0], data[0..bad[1]]);
+        try testing.expectError(bad[2], cutFile(testing.allocator, io, tmp.dir, "bad", .{ .rank = 0, .size = 2 }, "", false, &out.writer));
+    }
 }
