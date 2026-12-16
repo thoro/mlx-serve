@@ -131,9 +131,34 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     var tl = transcription_mod.Timeline{};
     defer tl.deinit(allocator);
     defer if (aligner) |al| if (al.lm) |m| http_server.launch().global_scheduler.?.release(m);
+    const sch = http_server.launch().global_scheduler.?;
+    const batchable = own and lm.config.?.caps().batches_decode and !sch.no_batched_decode;
+    const window = pieceWindow(batchable, @import("request_options.zig").mtpCapable(lm), form.temperature, sch.max_concurrent);
+    const parallel = window > 1 and ends.len > 1;
+    var pending: [max_pieces]Piece = undefined;
+    var submitted: usize = 0;
+    var consumed: usize = 0;
+    defer for (consumed..submitted) |i| {
+        const job = pending[i % window].running;
+        job.stream.cancel();
+        job.done();
+    };
     var start: usize = 0;
     for (ends) |end| {
-        const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end])) orelse return;
+        // Admit pieces ahead of the reader. Timeline offsets and speaker columns stay in file order.
+        while (submitted < ends.len and submitted - consumed < window) {
+            if (stream.peerClosed()) return;
+            const from = if (submitted == 0) 0 else ends[submitted - 1];
+            const piece = startPiece(allocator, stream, lm, form, pcm[from..ends[submitted]], parallel, submitted > consumed) catch |err| {
+                if (err == error.QueueFull and submitted > consumed) break;
+                return err;
+            };
+            pending[submitted % window] = piece orelse return;
+            submitted += 1;
+        }
+        const current = pending[consumed % window];
+        consumed += 1;
+        const heard = (try finishPiece(allocator, stream, lm, form, current)) orelse return;
         defer allocator.free(heard.raw);
         const t = heard.t;
         var timed: ?Aligned = null;
@@ -192,8 +217,17 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
 /// The transcript of one clip and the bytes it points into.
 const Heard = struct { raw: []u8, t: transcription_mod.Transcript };
 
-/// One pass of the ASR over `pcm`; null when it already sent the error.
-fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32) !?Heard {
+const max_pieces = @import("../gpu_thread/scheduler.zig").MAX_BATCH_GROUP;
+const Piece = struct { running: mlx_engine.Running, timer: Stopwatch };
+const submit = @import("submit.zig");
+
+// A sampled request shares RNG state. A lone file with MTP must keep its verify rounding.
+fn pieceWindow(batchable: bool, mtp: bool, temperature: f32, capacity: usize) usize {
+    if (!batchable or mtp or temperature != 0) return 1;
+    return std.math.clamp(capacity, 1, max_pieces);
+}
+
+fn startPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32, parallel: bool, nonblocking: bool) !?Piece {
     const config = lm.config.?;
     const tok = lm.tokenizer.?;
     const audio = chat_mod.AudioData{ .samples = std.mem.sliceAsBytes(pcm) };
@@ -222,15 +256,35 @@ fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel,
     const max_tokens = clampMaxTokens(TRANSCRIPTION_MAX_TOKENS, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, mm.bytes(config))) return null;
 
-    // Ownership of the soft tokens moves to the slot. The reference decodes plainly: no thinking, no drafts.
     const slot_ve = mm.embeddings;
+    if (!nonblocking) mm.embeddings = null;
+    const timer = Stopwatch.init(stream.io);
+    const running = submit.enqueue(http_server.launch().global_scheduler.?, .{
+        .model = lm,
+        .prompt_ids = prompt_ids,
+        .max_tokens = max_tokens,
+        .sampling = .{ .temperature = form.temperature },
+        .eos_token_ids = config.eosTokenSlice(),
+        .enable_mtp = config.isNemoSpeech(),
+        .allow_batch_mtp = false,
+        .timeout_ns = getTimeoutNs(),
+        .vision_embeddings = slot_ve,
+        .media = mm.media,
+        .nonblocking = nonblocking,
+        .preserve_prefill_width = parallel,
+    }, null, stream) catch |err| {
+        if (nonblocking and err == error.QueueFull) return err;
+        log.err("  -> {s}\n", .{@errorName(err)});
+        sendGenerationError(allocator, stream, err, .openai) catch {};
+        return null;
+    };
     mm.embeddings = null;
-    const enable_thinking = false;
-    // Nemotron Transcribe drafts with its own MTP head (a transcript is what it predicts best); the rest decode plainly.
-    const spec = false;
-    const mtp = config.isNemoSpeech();
-    var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, null, stream) catch |err| {
+    return .{ .running = running, .timer = timer };
+}
+
+fn finishPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, piece: Piece) !?Heard {
+    const tok = lm.tokenizer.?;
+    const result = submit.collect(allocator, piece.running, lm, tok, .{ .temperature = form.temperature }, null, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return null;
@@ -239,7 +293,7 @@ fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel,
     defer allocator.free(result.token_ids);
     const raw = try decodeTokens(allocator, lm, tok, result.token_ids, false);
     const t = transcription_mod.splitOutput(raw, form.language);
-    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] language={s}\n", .{ result.prompt_tokens, result.completion_tokens, timer.read() / std.time.ns_per_ms, result.finish_reason, t.language orelse "?" });
+    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] language={s}\n", .{ result.prompt_tokens, result.completion_tokens, piece.timer.read() / std.time.ns_per_ms, result.finish_reason, t.language orelse "?" });
     return .{ .raw = raw, .t = t };
 }
 
@@ -660,4 +714,13 @@ fn diarizeJobRun(ctx: *anyopaque) void {
     const r = plugin_http.diarize(p, job.allocator, job.pcm) orelse return;
     job.probs = r.probs;
     job.speakers = r.speakers;
+}
+
+test "transcription pieces: only plain greedy decode shares slots within a file" {
+    const expect = std.testing.expectEqual;
+    try expect(4, pieceWindow(true, false, 0, 4));
+    try expect(1, pieceWindow(false, false, 0, 4));
+    try expect(1, pieceWindow(true, true, 0, 4));
+    try expect(1, pieceWindow(true, false, 0.1, 4));
+    try expect(1, pieceWindow(true, false, 0, 1));
 }

@@ -1,4 +1,4 @@
-//! Batched prefill (qwen4_exp): prompts admitted together forward as one (`Trunk.forwardQwen4PrefillRows`). Each slot's
+//! Prompts admitted together share one trunk or plugin forward. Each slot's
 //! prefill runs as usual until its chunk loop, where it arrives here and the scheduler prefills the next slot; the last
 //! arrival runs the joint forwards (chunk spans, each checkpoint, tail spans), and every prefill then reads its own
 //! rows (`Row.take`) and checkpoint (`Row.takeCheckpoint`) in place of forwarding. Until it runs, a request that
@@ -19,28 +19,40 @@ const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
 const Slot = @import("../slot.zig").Slot;
 const slotUncachedTail = @import("server_root").mlx_scheduler.interleave.slotUncachedTail;
 
-/// The most uncached tokens a slot brings to a group: one prefill chunk.
-pub const GROUP_MAX_TAIL: usize = 2048;
-/// The most uncached tokens one joint forward carries across all rows: keeps activation
-/// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
-pub const GROUP_MAX_TOKENS: usize = 8192;
-/// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
-/// while the second prefills, which is worth more than one shared forward.
+/// Text pairs benefit from letting the first decode during the second prefill.
 pub const GROUP_MIN_ROWS: usize = 3;
+pub const GROUP_MAX_TAIL: usize = 2048;
+pub const GROUP_MAX_TOKENS: usize = 8192;
 
-pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
+/// A recurrent group holds one scan per slot. Each member still has to fit a single admitted chunk.
+pub const RECURRENT_ROWS = @import("../../../sdk/util/state_rows.zig").MAX_ROWS;
+const RECURRENT_TOKENS = @import("../generate.zig").WIDE_PREFILL_CHUNK;
+const AUDIO_MAX_TAIL: usize = 4096;
 
-/// What the grouping reads off a slot: a text-only prompt of a trunk that forwards several slots as
-/// one (an in-tree qwen4_exp, or a plugin declaring `Caps.batches_prefill`), whose spec wiring forwards
-/// nothing of its own.
+pub const Fact = struct {
+    model: usize,
+    eligible: bool,
+    tail: usize = 0,
+    recurrent: bool = false,
+
+    pub fn fits(f: Fact, rows: usize, tokens: usize) bool {
+        if (f.recurrent) return rows < RECURRENT_ROWS and tokens + f.tail <= RECURRENT_TOKENS;
+        return rows < MAX_BATCH_ROWS and (rows < GROUP_MIN_ROWS or tokens + f.tail <= GROUP_MAX_TOKENS);
+    }
+};
+
+/// Recurrent audio plugins splice each slot's own media in the group. The trunk path takes text only.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
     const tail = slotUncachedTail(slot);
-    const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and
-        slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
+    const plugin = pluginBatchesPrefill(xfm);
+    const recurrent = plugin and xfm.config.plugin.?.parsed.caps.merged_state;
+    const audio = recurrent and xfm.config.plugin.?.parsed.caps.audio and slot.vision_embeddings != null;
+    const eligible = !no_batched_decode and (intree.inner(xfm) != null or plugin) and !slot.warm and
+        (audio or (slot.vision_embeddings == null and slot.media.len == 0)) and slot.mrope_pos == null and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
-        !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;
-    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail };
+        !(slot.enable_drafter and slot.drafter != null) and tail <= (if (audio) AUDIO_MAX_TAIL else GROUP_MAX_TAIL);
+    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail, .recurrent = recurrent };
 }
 
 /// Whether `xfm` serves several slots' prompt spans as one forward: a plugin that declares it
@@ -68,9 +80,8 @@ fn groupKind(xfm: *Transformer) GroupKind {
     return .unsupported;
 }
 
-/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
-/// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
-/// slot opens a group later arrivals join.
+/// Keep the first eligible model's group in front and both partitions in arrival order.
+/// A lone eligible slot can still pick up new arrivals.
 pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     for (order[0..facts.len], 0..) |*o, i| o.* = i;
     const lead = for (facts) |f| {
@@ -78,7 +89,7 @@ pub fn groupOrder(facts: []const Fact, order: []usize) usize {
     } else return 0;
     var n: usize = 0;
     var tokens: usize = 0;
-    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS and (n < GROUP_MIN_ROWS or tokens + f.tail <= GROUP_MAX_TOKENS)) {
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and f.fits(n, tokens)) {
         order[n] = i;
         n += 1;
         tokens += f.tail;
@@ -268,7 +279,27 @@ pub const Group = struct {
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
         switch (groupKind(g.xfm)) {
-            .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
+            .plugin => {
+                const cfg = &g.xfm.config;
+                if (which == .tail) for (g.rows[0..g.n]) |*row| {
+                    if (row.ctx.vision_embeddings != null) row.ctx.vision_splice_offset += @import("../generate.zig").countSpliceRows(
+                        row.chunk,
+                        cfg.image_token_id,
+                        cfg.audio_token_id,
+                        cfg.video_token_id,
+                    );
+                };
+                // Draft history consumes the hidden rows. A chunk's vocabulary projection would be discarded.
+                var skip: [MAX_BATCH_ROWS]bool = undefined;
+                for (ctxs[0..m], 0..) |ctx, i| {
+                    skip[i] = ctx.skip_lm_head;
+                    if (which == .chunk) ctx.skip_lm_head = true;
+                }
+                defer for (ctxs[0..m], 0..) |ctx, i| {
+                    ctx.skip_lm_head = skip[i];
+                };
+                try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]);
+            },
             .trunk => {
                 const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
                 try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
@@ -288,7 +319,7 @@ pub const Group = struct {
 
 const testing = std.testing;
 
-test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp routing regression)" {
+test "recurrent prefill: pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp routing regression)" {
     const dummy = struct {
         fn group(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
             return abi.Verdict.refuse(.unsupported, "unused");
@@ -310,6 +341,33 @@ test "pluginBatchesPrefill: cap and hook together, neither alone (the qwen4_exp 
     try testing.expect(!pluginBatchesPrefill(&xfm));
     binding.parsed.caps.batches_prefill = true;
     try testing.expect(pluginBatchesPrefill(&xfm));
+    var lm: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.transformer = &xfm;
+    var clip: Slot = undefined;
+    clip.model = &lm;
+    clip.full_prompt = &.{};
+    clip.skip_prefix_cache = true;
+    clip.vision_embeddings = .{};
+    clip.media = &.{};
+    clip.mrope_pos = null;
+    clip.prompt_logprobs = false;
+    clip.speech = null;
+    clip.dflash = null;
+    clip.enable_drafter = false;
+    clip.warm = false;
+    try testing.expect(!factOf(&clip, false).eligible);
+    binding.parsed.caps.audio = true;
+    binding.parsed.caps.merged_state = true;
+    var prompt: [426]u32 = undefined;
+    clip.full_prompt = &prompt;
+    const fact = factOf(&clip, false);
+    try testing.expect(fact.eligible);
+    var order: [33]usize = undefined;
+    const clips: [33]Fact = @splat(fact);
+    try testing.expectEqual(32, groupOrder(&clips, &order));
+    try testing.expect(!factOf(&clip, true).eligible);
+    clip.mrope_pos = &.{};
+    try testing.expect(!factOf(&clip, false).eligible);
     // Cap without the hook (an adapted built-in table, qwen4_exp's shape): no — its rows must
     // take the in-tree trunk path in forwardSpans, never forwardPrefillGroup.
     binding.table = &without_group;

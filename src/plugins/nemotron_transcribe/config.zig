@@ -248,6 +248,13 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         (if (json.string(json.field(root, "audio_locator_tag")) != null) out.shell.vocab_size else return refuse(out, .failed, "no audio_token_id"));
     if (out.shell.vocab_size < 2 or id == spliceId(out.shell.vocab_size)) return refuse(out, .failed, "no room for the splice stand-in id");
     out.caps.audio = true;
+    const target = @import("builtin").target;
+    if (target.os.tag == .linux and target.cpu.arch == .aarch64) {
+        out.caps.batches_decode = true;
+        out.caps.batches_prefill = true;
+        out.caps.merged_state = true;
+        out.caps.batch_pads_kv = false;
+    }
     out.placeholder_ids.audio = id;
     out.weights.prefix = abi.Str.of("llm.backbone");
     return .ok;
@@ -361,4 +368,19 @@ test "nemotron_transcribe config: a speaker feature mode or an encoder the port 
     try testing.expectError(error.Unsupported, parseAudio(try json.parseRoot(arena.allocator(), bad)));
     const rot = try std.mem.replaceOwned(u8, arena.allocator(), sample_json, "\"self_attention_model\":\"rope\"", "\"self_attention_model\":\"abs\"");
     try testing.expectError(error.Unsupported, parseAudio(try json.parseRoot(arena.allocator(), rot)));
+}
+
+test "recurrent batch: Transcribe pairs merged state with private KV and grouped MTP on Linux arm64" {
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = sample_json }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&dir, .of(sample_json), .{}, null, false, &p).isOk());
+    defer nh.freeParsed(&p);
+    const target = @import("builtin").target;
+    try testing.expectEqual(target.os.tag == .linux and target.cpu.arch == .aarch64, p.caps.batches_decode);
+    try testing.expectEqual(p.caps.batches_decode, p.caps.batches_prefill);
+    if (p.caps.batches_decode) {
+        try testing.expect(p.caps.merged_state and !p.caps.batch_pads_kv);
+        try testing.expect(!p.spec.policy.mtp_group_solo);
+    }
 }

@@ -3339,3 +3339,12 @@ test "format corpus: Inkling thinking-off without tools commits the text message
     defer a.free(small_on);
     try testing.expect(std.mem.endsWith(u8, small_on, turn ++ "<|message_model|>"));
 }
+
+pub fn expectBatchEntry(comptime entry: anytype) !void {
+    for ([_]u32{ 1, 2, 33, 4096 }) |limit| {
+        try testing.expectEqual(.forward, entry(limit - 1, limit, false));
+        try testing.expectEqual(.drain, entry(limit - 1, limit, true));
+        try testing.expectEqual(.finish, entry(limit, limit, false));
+        try testing.expectEqual(.finish, entry(limit + 1, limit, false));
+    }
+}

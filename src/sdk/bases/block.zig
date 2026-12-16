@@ -64,8 +64,10 @@ pub const Ctx = struct {
     mode: Mode,
     /// Tokens per slot in this forward.
     rows: c_int,
-    /// Slots in this forward: 1 except `batched_rows`.
+    /// Batch dimension of the projections.
     slots: c_int = 1,
+    /// When prompts share a single sequence axis, attention and recurrence split here.
+    packed_spans: []const abi.Forward = &.{},
     /// Each slot's first position.
     positions: []const u32,
     /// Each slot's cache, read through `cache_ops`.
@@ -98,6 +100,16 @@ pub const Ctx = struct {
     /// Set by the decoder for its last layer only (`EmbedHooks.forward_pooled`): the flat rows `[slots]` past which nothing
     /// is read. A mixer may keep just these rows of its output (`[slots, 1, width]`); null = all.
     keep_rows: Array = .{},
+
+    pub fn forSlot(c: *const Ctx, i: usize) Ctx {
+        var one = c.*;
+        one.slots = 1;
+        if (c.packed_spans.len != 0) one.rows = @intCast(c.packed_spans[i].rows);
+        one.packed_spans = &.{};
+        one.caches = c.caches[i..][0..1];
+        one.positions = c.positions[i..][0..1];
+        return one;
+    }
 
     pub fn stream(c: *const Ctx) ops.Stream {
         return c.g.s;

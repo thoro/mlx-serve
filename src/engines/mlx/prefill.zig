@@ -187,7 +187,8 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
     return true;
 }
 
-fn prefillLimits(chunk: u32, decoding: usize, live: usize, share: f32) struct { width: u32, share_cap: u32 } {
+fn prefillLimits(chunk: u32, decoding: usize, live: usize, share: f32, preserve_width: bool) struct { width: u32, share_cap: u32 } {
+    if (preserve_width) return .{ .width = chunk, .share_cap = 0 };
     return .{
         .width = companyPrefillChunk(chunk, decoding),
         .share_cap = decodeShareAdmissionCap(live, share),
@@ -602,7 +603,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     const live = scheduler_mod.liveDecodingCount(sch);
     const solo_tail = hot_matched > 0 and slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.oq4eSoloRows(live) else false;
-    const limits = prefillLimits(req_prefill_chunk, scheduler_mod.decodingCount(sch), live, prefillDecodeShare());
+    const limits = prefillLimits(req_prefill_chunk, scheduler_mod.decodingCount(sch), live, prefillDecodeShare(), slot.preserve_prefill_width);
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
@@ -615,6 +616,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
+        .preserve_width = slot.preserve_prefill_width,
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
@@ -864,12 +866,23 @@ test "GB10 affine batched MTP admission counts only live peers on this model" {
 }
 
 test "GB10 affine batched prefill gives live decoders their share even at low load" {
-    const solo = prefillLimits(4096, 0, 0, 0.25);
+    const solo = prefillLimits(4096, 0, 0, 0.25, false);
     try testing.expectEqual(4096, solo.width);
     try testing.expectEqual(0, solo.share_cap);
     for ([_]usize{ 1, 8, 9 }) |n| {
-        const busy = prefillLimits(4096, n, n, 0.25);
+        const busy = prefillLimits(4096, n, n, 0.25, false);
         try testing.expectEqual(1024, busy.share_cap);
         try testing.expectEqual(2048, busy.width);
+    }
+}
+
+test "file piece prefill keeps the admitted width when a sibling decodes" {
+    const normal = prefillLimits(4096, 1, 1, 0.25, false);
+    try testing.expectEqual(2048, normal.width);
+    try testing.expectEqual(1024, normal.share_cap);
+    for ([_]u32{ 512, 2048, 4096 }) |admitted| {
+        const piece = prefillLimits(admitted, 1, 1, 0.25, true);
+        try testing.expectEqual(admitted, piece.width);
+        try testing.expectEqual(0, piece.share_cap);
     }
 }

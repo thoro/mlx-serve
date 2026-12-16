@@ -31,7 +31,7 @@ pub const Attention = da.DecoderAttention(.{});
 /// `keep` rows of view.
 pub const HybridAttention = struct {
     pub const kind: block.Kind = .mixer;
-    pub const supports_batched_rows = false;
+    pub const supports_batched_rows = true;
     pub const Weights = struct {
         q: Linear,
         k: Linear,
@@ -46,12 +46,10 @@ pub const HybridAttention = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (c.mode == .batched_rows) return error.BatchedRowsUnsupported;
         const g = c.g;
         const geo = &w.geo;
-        const b: c_int = 1;
+        const b = c.slots;
         const s = c.rows;
-        const offset: c_int = @intCast(c.offset());
         const fused_rows = w.qkv.built() and b * s <= FUSED_ROWS_MAX_M;
         const lane = c.row_exact;
         const all: Array = if (fused_rows) try row_exact.linear(lane, g, &w.qkv.lin, x) else .{};
@@ -65,21 +63,43 @@ pub const HybridAttention = struct {
             q = try g.rmsNorm(q, w.q_norm, c.shared.eps);
             k = try g.rmsNorm(k, w.k_norm, c.shared.eps);
         }
-        const q_t = try rope(g, try g.transpose(q, &perm), geo, offset);
-        const k_t = try rope(g, try g.transpose(k, &perm), geo, offset);
-        const v_t = try g.transpose(v, &perm);
+        const qt = try g.transpose(q, &perm);
+        const kt = try g.transpose(k, &perm);
+        const vt = try g.transpose(v, &perm);
+        const packed_rows = c.packed_spans.len > 0;
+        if (b == 1 and !packed_rows) return row_exact.linear(lane, g, &w.o, try attend(w, c, qt, kt, vt));
 
+        // Positions and cache lengths belong to each slot. Only the projections share a batch.
+        var parts: [@import("../run.zig").MAX_BATCH_ROWS]Array = undefined;
+        if (c.caches.len > parts.len) return error.TooManySlots;
+        const axis: usize = if (packed_rows) 2 else 0;
+        var start: c_int = 0;
+        for (0..c.caches.len) |i| {
+            var slot = c.forSlot(i);
+            const end = start + if (packed_rows) slot.rows else 1;
+            parts[i] = try attend(w, &slot, try g.sliceAxis(qt, axis, start, end), try g.sliceAxis(kt, axis, start, end), try g.sliceAxis(vt, axis, start, end));
+            start = end;
+        }
+        return row_exact.linear(lane, g, &w.o, try g.concat(parts[0..c.caches.len], if (packed_rows) 1 else 0));
+    }
+
+    fn attend(w: *const Weights, c: *Ctx, q: Array, k: Array, v_t: Array) !Array {
+        const g = c.g;
+        const geo = &w.geo;
+        const offset: c_int = @intCast(c.offset());
+        const q_t = try rope(g, q, geo, offset);
+        const k_t = try rope(g, k, geo, offset);
         var view = try kv.append(c, k_t, v_t, w.keep);
         defer kv.release(c, &view);
         const none = Array{};
-        const out = if (try row_exact.attend(lane, g, q_t, mxa(view.k), mxa(view.v), geo.scale, s)) |rows|
+        const out = if (try row_exact.attend(c.row_exact, g, q_t, mxa(view.k), mxa(view.v), geo.scale, c.rows)) |rows|
             rows
         else if (c.wide())
             (try own(g, try attn256.fusedSdpa256Prefill(g.s, q_t, mxa(view.k), mxa(view.v), geo.scale, 0))) orelse
                 try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "causal", none, sdpa.sdpaForceFused(q_t, mxa(view.k)))
         else
             try sdpaRaw(g, q_t, mxa(view.k), mxa(view.v), geo.scale, "", none, false);
-        return row_exact.linear(lane, g, &w.o, try g.mergeHeads(out));
+        return g.mergeHeads(out);
     }
 };
 
@@ -110,4 +130,24 @@ pub const BidirAttention = struct {
 
 fn mxa(a: @import("../../../abi/plugin.zig").Array) Array {
     return .{ .ctx = a.ctx };
+}
+
+test "recurrent batch: GB10 attention ignores a spare allocator page after a slot's KV" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    var g = ops.Graph.init(@import("std").testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 82)});
+    const q = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 32, 1, 128 }, 4, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const shape = [_]c_int{ 1, 2, 512, 128 };
+    try mlx.check(mlx.mlx_clear_cache());
+    const exact = try g.call(mlx.mlx_random_normal, .{ &shape, 4, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const flat = try g.concat(&.{ try g.reshape(exact, &.{-1}), try g.zeros(&.{8192}, .bfloat16) }, 0);
+    const spare = try g.reshape(try g.sliceAxis(flat, 0, 0, 2 * 512 * 128), &shape);
+    for ([_]c_int{ 255, 256, 426, 512 }) |length| {
+        const a = try g.sliceAxis(exact, 2, 0, length);
+        const b = try g.sliceAxis(spare, 2, 0, length);
+        const scale: f32 = 1.0 / @sqrt(128.0);
+        try ops.expectBitEqual(try g.sdpa(q, a, a, scale, .none), try g.sdpa(q, b, b, scale, .none));
+    }
 }

@@ -194,7 +194,7 @@ pub fn kvOnly(h: *const Head, c: *bases.Ctx, table: *const Linear, ids: Array, h
     kv.release(c, &view);
 }
 
-/// The full layer over `ids`; the last row's output `[1, 1, hidden]`.
+/// The full layer over `ids`, returning each lane's last row.
 pub fn full(h: *const Head, c: *bases.Ctx, table: *const Linear, ids: Array, hidden: Array) !Array {
     const g = c.g;
     const s = ops.shape(ids)[0];
@@ -202,18 +202,53 @@ pub fn full(h: *const Head, c: *bases.Ctx, table: *const Linear, ids: Array, hid
     const x = try front(g, table, ids, hidden, h.enorm, h.hnorm, &h.eh_proj, h.shared.eps);
     const normed = try g.rmsNorm(x, h.attn_norm, h.shared.eps);
     const q = try g.transpose(try g.reshape(try lin(g, &h.q, normed), &.{ 1, s, h.heads, h.head_dim }), &perm);
-    var view = try appendKv(h, c, normed, s);
-    defer kv.release(c, &view);
-    const dv = kv.dense(view);
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(h.head_dim)));
-    const attn = (if (s > 1) try bases.blocks.decoder_attention.own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0)) else null) orelse
-        try g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, if (s > 1) "causal" else "", Array{}, Array{}, s > 1 and sdpa.sdpaForceFused(q, dv.k) });
+    const attn = if (c.caches.len == 1) try attend(h, c, normed, q, s) else blk: {
+        var parts: [max_lanes]Array = undefined;
+        for (0..c.caches.len) |i| {
+            var one = c.forSlot(i);
+            const j: c_int = @intCast(i);
+            parts[i] = try attend(h, &one, try g.sliceAxis(normed, 1, j, j + 1), try g.sliceAxis(q, 2, j, j + 1), 1);
+        }
+        break :blk try g.concat(parts[0..c.caches.len], 2);
+    };
     const o = try lin(g, &h.o, try g.reshape(try g.transpose(attn, &perm), &.{ 1, s, h.heads * h.head_dim }));
     const h1 = try g.add(x, o);
     const m = try NemotronMoe.forward(&h.moe, c, try g.rmsNorm(h1, h.moe_norm, h.shared.eps));
     const y = try g.rmsNorm(try g.add(h1, m), h.final_norm, h.shared.eps);
-    if (s == 1) return y;
+    if (s == 1 or c.caches.len > 1) return y;
     return g.slice(y, &.{ 0, s - 1, 0 }, &.{ 1, s, ops.shape(y)[2] });
+}
+
+fn attend(h: *const Head, c: *bases.Ctx, normed: Array, q: Array, s: c_int) !Array {
+    const g = c.g;
+    var view = try appendKv(h, c, normed, s);
+    defer kv.release(c, &view);
+    const dv = kv.dense(view);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(h.head_dim)));
+    return (if (s > 1) try bases.blocks.decoder_attention.own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0)) else null) orelse
+        try g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, if (s > 1) "causal" else "", Array{}, Array{}, s > 1 and sdpa.sdpaForceFused(q, dv.k) });
+}
+
+const max_lanes = @import("../../sdk/util/state_rows.zig").MAX_ROWS;
+
+pub fn forwardLanes(h: *const Head, table: *const Linear, s: ops.Stream, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const n = f.caches.len;
+    if (n == 0 or n > max_lanes or f.positions.len != n or f.rows != 1 or f.mode != .batched_rows) return error.MtpLaneCount;
+    var g = Graph.init(gpa, s);
+    defer g.deinit();
+    const ids = try g.reshape(.{ .ctx = f.ids.ctx }, &.{@intCast(n)});
+    var c: bases.Ctx = .{
+        .g = &g,
+        .mode = .batched_rows,
+        .slots = @intCast(n),
+        .rows = 1,
+        .positions = f.positions.slice(),
+        .caches = f.caches.slice(),
+        .cache_ops = f.cache_ops,
+        .shared = &h.shared,
+    };
+    const y = try full(h, &c, table, ids, .{ .ctx = f.hidden_in.ctx });
+    out.hidden = .{ .ctx = g.escape(y).ctx };
 }
 
 /// `HeadHooks.forward`: `.last_row` appends the leading rows' K/V and runs the last; `.none` with `want_hidden` runs
