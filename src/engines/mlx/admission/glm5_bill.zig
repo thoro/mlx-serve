@@ -77,9 +77,12 @@ pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     if (!config.glm_fp8 or rows <= 1) return 0;
     const top: u64 = config.num_experts_per_tok;
     const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2);
-    // Admission can precede the device probe. Budget both planes whenever direct is requested.
-    if (rows <= 16 or !@import("../../../env.zig").on(.GLM5_TP_FP8_DIRECT)) return slots;
-    const codes = rows *| top *| config.hidden_size;
+    // Admission can precede the device probe. Reserve the sorted FP8 slots and one KDA activation with scales.
+    if (rows <= 16) return slots;
+    const env = @import("../../../env.zig");
+    const direct = if (env.on(.GLM5_TP_FP8_DIRECT)) top else 0;
+    const kda: u64 = @intFromBool(env.on(.GLM5_TP_KDA_INT8));
+    const codes = rows *| (direct + kda) *| config.hidden_size;
     return slots +| codes +| (codes / 128 * @sizeOf(f32));
 }
 

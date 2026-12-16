@@ -1111,9 +1111,9 @@ pub fn sparseLatentAttention(s: mlx.mlx_stream, q_abs: mlx.mlx_array, latent: ml
 }
 
 /// `sparseLatentAttention` on the tensor units (`dsa_nax.sparseLatent`) where the device has NAX.
-pub fn sparseLatentNax(s: mlx.mlx_stream, q_abs: mlx.mlx_array, latent: mlx.mlx_array, idx: mlx.mlx_array, scale: f32) !?mlx.mlx_array {
+pub fn sparseLatentNax(s: mlx.mlx_stream, q_abs: mlx.mlx_array, latent: mlx.mlx_array, idx: mlx.mlx_array, scale: f32, one_p: bool) !?mlx.mlx_array {
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return null;
-    return dsa.sparseLatent(s, q_abs, latent, idx, scale);
+    return dsa.sparseLatent(s, q_abs, latent, idx, scale, one_p);
 }
 
 // ── MoE decode ─────────────────────────────────────────────────────────
@@ -1446,7 +1446,7 @@ test "glm5 NAX sparse latent attention matches the gathered sdpa" {
     var lat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lat);
     try mlx.check(mlx.mlx_astype(&lat, lf, .bfloat16, s));
-    const nax = (try sparseLatentNax(s, q, lat, idx, 0.0625)) orelse return error.SkipZigTest;
+    const nax = (try sparseLatentNax(s, q, lat, idx, 0.0625, false)) orelse return error.SkipZigTest;
     defer _ = mlx.mlx_array_free(nax);
     const ref = try sparseLatentAttention(s, q, lat, idx, 0.0625, 64);
     defer _ = mlx.mlx_array_free(ref);

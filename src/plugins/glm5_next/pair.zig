@@ -202,6 +202,8 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
+    m.pair_lossy = m.pair_options.lossy.span(f.mode == .prefill, f.rows);
+    defer m.pair_lossy = .{};
     var profile: Profile = undefined;
     if (f.rows > 1) {
         const opts = m.pair_options;

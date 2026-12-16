@@ -189,6 +189,11 @@ fn depth(z: spec.Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try @import("lossy_contract.zig").register(set);
+    try registerExact(set);
+}
+
+fn registerExact(set: *kc.Set) !void {
     inline for (.{ false, true }) |control| {
         try set.add(Read, .{ .rig = metal.Rig.init(set.a), .control = control }, .{
             .name = "glm5_next pair: KDA prefetch" ++ if (control) " altered tail" else "",
@@ -220,7 +225,7 @@ test "glm5_next pair: FP8 combine and KDA prefetch match contract bytes" {
     const t = std.testing;
     var set = kc.Set.init(t.allocator);
     defer set.deinit();
-    try register(&set);
+    try registerExact(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
     try t.expectEqual(3, tally.passed);

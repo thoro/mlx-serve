@@ -514,7 +514,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
             const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile);
             defer _ = mlx.mlx_array_free(sel);
             if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});
-            const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0) else null;
+            const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0, m.pair_lossy.one_p and rows > 16) else null;
             const lat_out = nax orelse try glm5.sparseLatentAttention(s, q_abs, view.k, sel, q_scale, 64);
             _ = mlx.mlx_array_free(o_lat);
             o_lat = lat_out;

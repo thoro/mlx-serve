@@ -922,6 +922,34 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
             try t.expect(diff(got, want) <= bound);
         }
     }
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        for (&pair.ranks) |*rank| {
+            const m: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+            for (m.layers) |*layer| if (layer.mixer == .kda) {
+                try t.expect(layer.mixer.kda.prompt == null);
+                try @import("kda_int8.zig").bind(m, &layer.mixer.kda);
+            };
+        }
+        // The extra copy leaves short prompts and decode byte-identical.
+        for ([_]usize{ 1, 16, 35 }) |n| {
+            pair.options = .{ .overlap = true };
+            try resetPair(&pair);
+            const ref = try pair.last(prompt[0..n]);
+            const ref_next = try pair.step(17);
+            pair.options.lossy = .{ .int8 = true, .one_p = true };
+            try resetPair(&pair);
+            const got = try pair.last(prompt[0..n]);
+            const after = try pair.step(17);
+            if (n <= 16) {
+                try t.expectEqualSlices(u8, std.mem.asBytes(&ref), std.mem.asBytes(&got));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&ref_next), std.mem.asBytes(&after));
+            } else {
+                _ = try greedy(got);
+                _ = try greedy(after);
+                try t.expect(diff(ref, got) > 0 and diff(ref, got) <= 0.125 and diff(ref_next, after) <= 0.125);
+            }
+        }
+    }
 }
 
 const Trace = @import("pair.zig").Trace;

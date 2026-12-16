@@ -7,6 +7,15 @@ const fp = @import("../../quant/fp8_dynamic.zig");
 const log = @import("../../util/log.zig");
 const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 
+pub const Lossy = struct {
+    one_p: bool = false,
+    int8: bool = false,
+
+    pub fn span(l: Lossy, prefill: bool, rows: u32) Lossy {
+        return if (prefill and rows > 16) l else .{};
+    }
+};
+
 pub const Options = struct {
     pub const max_submit = 8;
     submit: u8 = 0,
@@ -15,6 +24,7 @@ pub const Options = struct {
     overlap: bool = false,
     profile: bool = false,
     direct: bool = false,
+    lossy: Lossy = .{},
     half: bool = false,
     reuse: bool = false,
     fuse_combine: bool = false,
@@ -27,6 +37,10 @@ pub const Options = struct {
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
+            .lossy = .{
+                .one_p = env.on(.GLM5_TP_DSA_ONE_P) and @import("../../../mlx/device.zig").device().nax,
+                .int8 = env.on(.GLM5_TP_KDA_INT8) and @import("../../../mlx/device.zig").device().nax,
+            },
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
@@ -62,7 +76,10 @@ pub const Options = struct {
     }
 
     pub fn wire(o: Options) i32 {
-        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) + 8 * @as(i32, @intFromBool(o.direct));
+        // Bits 4..6 carry the mesh sum flags in the pair hello.
+        return @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
+            (@as(i32, @intFromBool(o.profile)) << 2) | (@as(i32, @intFromBool(o.direct)) << 3) |
+            (@as(i32, @intFromBool(o.lossy.one_p)) << 7) | (@as(i32, @intFromBool(o.lossy.int8)) << 8);
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -271,4 +288,30 @@ test "glm5_next pair: KDA read length is local to the rank" {
     try std.testing.expectEqual(0, base.prefetch_mb);
     try std.testing.expectEqual(24, opts.prefetch_mb);
     try std.testing.expectEqual(base.wire(), opts.wire());
+}
+
+test "glm5_next pair: lossy choices are independent of mesh flags and limited to wide prompt spans" {
+    const t = std.testing;
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const off = Options.read();
+    try t.expectEqual(Lossy{}, off.lossy);
+    const p = env.override(.GLM5_TP_DSA_ONE_P, "1");
+    defer p.restore();
+    try t.expectEqual(off.wire() | 128, Options.read().wire());
+    const i = env.override(.GLM5_TP_KDA_INT8, "1");
+    defer i.restore();
+    const both = Options.read();
+    try t.expectEqual(off.wire() | 384, both.wire());
+    for ([_]u32{ 1, 16, 17, 8192 }) |rows| {
+        try t.expectEqual(Lossy{}, both.lossy.span(false, rows));
+        try t.expectEqual(Lossy{ .one_p = rows > 16, .int8 = rows > 16 }, both.lossy.span(true, rows));
+    }
+    const no_p = env.override(.GLM5_TP_DSA_ONE_P, "0");
+    defer no_p.restore();
+    try t.expectEqual(off.wire() | 256, Options.read().wire());
+    device.device_override = .{};
+    try t.expectEqual(off.wire(), Options.read().wire());
 }

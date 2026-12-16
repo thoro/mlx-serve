@@ -176,13 +176,21 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
             try checkMlp(moe.shared orelse return error.GlmBankGeometry);
         },
     };
-    const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
-    try guard.require(stats.available, 0);
     if (dist) |d| {
         m.dist = d.*;
         m.pair_options = .read();
         if (d.rank != 0) m.pair_options.submit = try @TypeOf(m.pair_options).plannedSubmit(ctx.settings_json.slice());
+        if (m.pair_options.lossy.int8) {
+            const int8 = @import("kda_int8.zig");
+            for (m.layers) |*layer| if (layer.mixer == .kda) {
+                const la = &layer.mixer.kda;
+                try guard.check(try int8.bytes(la.qkv.w) + try int8.bytes(la.out.w));
+                try int8.bind(m, la);
+            };
+        }
     }
+    const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
+    try guard.require(stats.available, 0);
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;

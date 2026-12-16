@@ -4,7 +4,10 @@ set -Eeuo pipefail
 phase=${1:-}
 trap 'echo "GLM probe failed in $phase at line $LINENO ($BASH_COMMAND)" >&2' ERR
 if [[ -z ${GLM5_PAIR_URL:-} ]]; then echo "SKIP: GLM5_PAIR_URL not set"; exit 0; fi
+tasks=${3:-}
+lossy=0
 case $phase in
+    dsa_one_p|kda_int8|both) width=16384; lossy=1 ;;
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine|best|fp8direct|decode-n[014]|decode-exact|decode-p0|decode-p24|decode-p32|decode-p40) width=16384 ;;
@@ -62,17 +65,33 @@ echo
 request "$GLM5_PAIR_URL/v1/models" | jq -ce '
     first(.data[] | select(.id == "pack" and .loaded and .context_length == 786432 and (.meta.mtp_loaded | not))
     | {id,context_length,context_source:.meta.context_source}) // error("Expected loaded pack, context 786432 and MTP off")'
+if [[ -n $tasks || $lossy == 1 ]]; then
+    helper=$(dirname "$0")/glm5_next_lossy.py
+    accuracy=(2048)
+    if [[ -n $tasks && $phase != reference ]]; then accuracy+=(4096 16384); fi
+    for n in "${accuracy[@]}"; do
+        prompt "$n"
+        before=$(steps)
+        post v1/completions "$(jq -nc --argjson ids "$ids" '
+            {model:"pack",prompt:$ids,temperature:0,logprobs:20,max_tokens:64,stream:false}')" |
+            jq -ce --argjson ids "$ids" '. + {prompt:$ids}' |
+            python3 "$helper" "$phase" "$file" "$n"
+        check_steps "$before" "$n"
+    done
+    if [[ $phase == reference ]]; then echo "Reference complete"; exit 0; fi
+    mismatch=none
+else
 prompt 2048
 before=$(steps)
 # The raw completions API returns each token separately. Invert byte-level BPE on printable ASCII.
-reply=$(post v1/completions "$(jq -nc --argjson ids "$ids" '
-    {model:"pack",prompt:$ids,temperature:0,logprobs:1,max_tokens:64,stream:false}')" |
+reply=$(post v1/completions "$(jq -nc --argjson ids "$ids" --arg phase "$phase" '
+    {model:"pack",prompt:$ids,temperature:0,logprobs:(if $phase=="reference" then 20 else 1 end),max_tokens:64,stream:false}')" |
     jq -ce --argjson ids "$ids" --slurpfile tok "$HOME/glm53/pack/tokenizer.json" '
     select(.usage.prompt_tokens == 2048 and .usage.completion_tokens == 64 and
            (.usage.prompt_tokens_details.cached_tokens // 0) == 0) |
     .choices[0] | select(.finish_reason == "length" and (.logprobs.tokens|length) == 64 and
         (.logprobs.tokens|join("")) == .text) |
-    {prompt:$ids,generated:[.logprobs.tokens[] | select(test("^[ -~]+$")) |
+    {prompt:$ids,top:.logprobs.top_logprobs,generated:[.logprobs.tokens[] | select(test("^[ -~]+$")) |
         gsub(" ";"Ġ") | $tok[0].model.vocab[.] | numbers]} | select((.generated|length) == 64)') || {
     echo 'Could not verify 64 greedy BPE tokens on a cold 2048-token prompt' >&2
     exit 1
@@ -99,8 +118,10 @@ else
     printf '%s\n' "$reply" >"$file.$phase"
     if [[ $phase == chunked || $phase == profile ]]; then exit 1; fi
 fi
+fi
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
 lengths=(512 512 1024 2048 4096 4096 8192 16384)
+if [[ -n $tasks || $lossy == 1 ]]; then lengths=(4096 4096 16384); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
 failed=0
 prev=0
@@ -119,7 +140,7 @@ for n in "${lengths[@]}"; do
         end')
     check_steps "$before" "$n"
     echo "$timing"
-    if [[ $phase != profile && $phase != best && $phase != fp8direct && $phase != decode-* && ( $n == 16384 || ( $n == 4096 && $prev == 4096 ) ) ]]; then
+    if [[ $lossy == 0 && $phase != profile && $phase != best && $phase != fp8direct && $phase != decode-* && ( $n == 16384 || ( $n == 4096 && $prev == 4096 ) ) ]]; then
         if ! jq -e '.prefill_tps >= 5000' <<<"$timing" >/dev/null; then
             echo "$phase missed 5000 tok/s at $n rows" >&2
             failed=1
@@ -128,7 +149,9 @@ for n in "${lengths[@]}"; do
     prev=$n
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
+if [[ -n $tasks ]]; then python3 "$helper" "$phase" "$file" "$tasks"; fi
 echo "Ladder complete"
+if [[ $lossy == 1 ]]; then exit 0; fi
 if [[ $phase == best || $phase == fp8direct || $phase == decode-* ]]; then [[ $mismatch == none ]] && exit 0; exit 1; fi
 if [[ $mismatch != none || $failed != 0 ]]; then exit 1; fi
 echo "Both prefill targets met with exact greedy IDs"

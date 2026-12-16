@@ -699,7 +699,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, effective FP8 direct and JACCL sum settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8 and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -4675,7 +4675,7 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try (try Hello.parse(hello)).checkPair(&cfg);
-    for ([_]i32{ 1, 2, 4, 8, 16, 32, 64 }) |bit| {
+    for ([_]i32{ 1, 2, 4, 8, 16, 32, 64, 128, 256 }) |bit| {
         hello[6] ^= bit;
         try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
         try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });

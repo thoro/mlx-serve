@@ -80,6 +80,11 @@ pub const Dsa = struct {
 pub const Kda = struct {
     /// q|k|v as one projection; null `w` when they ship at different widths (`qkv_parts`).
     qkv: Linear = .{},
+    prompt: ?struct {
+        qkv: Array,
+        out: Array,
+        project: *const fn (mlx.mlx_stream, Array, Array) anyerror!Array,
+    } = null,
     qkv_parts: [3]Linear = @splat(.{}),
     z: Linear,
     a: Linear,
@@ -169,6 +174,7 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
+    pair_lossy: @import("pair_prefill.zig").Lossy = .{},
     profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
     caps: abi.Caps,

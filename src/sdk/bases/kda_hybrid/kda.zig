@@ -216,6 +216,10 @@ fn ref(a: Array) Array {
 fn outProj(m: *Model, la: *const Kda, y: Array, given: bool) !Array {
     if (given) return y;
     defer _ = mlx.mlx_array_free(y);
+    if (m.pair_lossy.int8 and mlx.getShape(y)[1] > 16) {
+        const prompt = la.prompt orelse return error.MissingKdaInt8;
+        return prompt.project(m.s, y, prompt.out);
+    }
     return m.mm(&la.out, y);
 }
 
@@ -263,7 +267,10 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         try sliceQkvPart(&a_proj, all, w[0] + w[1], w[2], s);
         try sliceQkvPart(&b_proj, all, w[0] + w[1] + w[2], w[3], s);
     } else {
-        qkv = try qkvProj(m, la, x);
+        qkv = if (m.pair_lossy.int8 and seq_len > 16) blk: {
+            const prompt = la.prompt orelse return error.MissingKdaInt8;
+            break :blk try prompt.project(s, x, prompt.qkv);
+        } else try qkvProj(m, la, x);
         z_proj = try m.mm(&la.z, x);
         a_proj = try m.mm(&la.a, x);
         b_proj = try m.mm(&la.b, x);
