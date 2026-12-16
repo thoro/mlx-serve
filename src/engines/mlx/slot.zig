@@ -427,9 +427,18 @@ pub const Slot = struct {
     /// finished/errored it AND the connection thread has consumed the final
     /// `done`/`err` from `waitNext`).
     pub fn deinit(self: *Slot) void {
+        self.destroy(self.model.transformer);
+    }
+
+    /// Failed submission can run on a connection thread while the inference thread repacks the group.
+    pub fn deinitUnpublished(self: *Slot) void {
+        self.destroy(null);
+    }
+
+    fn destroy(self: *Slot, transformer: ?*transformer_mod.Transformer) void {
         // A slot freed before its terminator (a cancel pulled into cleanup) still tells its stream it is done.
         if (self.sink != null) self.emitFinished(.cancelled, null);
-        if (self.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.markQsaPooledRopeStale();
+        if (transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.markQsaPooledRopeStale();
         if (self.legacy_gen) |*gen| {
             gen.deinit(self.allocator);
         }
@@ -437,8 +446,9 @@ pub const Slot = struct {
         self.cancelled_prefill.deinit();
         self.cache.deinit();
         if (self.ssm_entries) |entries| {
-            if (self.model.transformer) |xfm| xfm.ssmGroupDrop(entries);
+            if (transformer) |xfm| xfm.ssmGroupDrop(entries);
             for (entries) |*e| {
+                transformer_mod.ssmFreeSpecCapture(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 transformer_mod.ssmFreeQsaState(e);
@@ -776,4 +786,25 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();
     try testing.expect(none.prefix_cache == null);
+}
+
+test "speculative captures: slot teardown releases an abandoned verify" {
+    const t = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    const cfg: ModelConfig = .{ .num_hidden_layers = 1, .has_hybrid_layers = true };
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 1, .eos_token_ids = &.{} };
+    const slot = try Slot.init(t.allocator, t.io, &cfg, params, .dense);
+    var before: usize = 0;
+    var captured: usize = 0;
+    var after: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+    slot.ssm_entries.?[0].spec_state_seq = mlx.mlx_array_new_int(1);
+    try mlx.check(mlx.mlx_get_active_memory(&captured));
+    slot.deinit();
+    try mlx.check(mlx.mlx_get_active_memory(&after));
+    try t.expect(captured > before);
+    try t.expect(after <= before);
 }

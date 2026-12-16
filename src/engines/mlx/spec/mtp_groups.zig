@@ -943,6 +943,8 @@ fn verifyGroupMerged(sch: *Scheduler, states: []Generator.MtpRoundState, live: [
     defer _ = mlx.mlx_array_free(hidden_last);
     var hidden_all = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hidden_all);
+    // The forward can install per-lane captures before it fails.
+    for (states, ctxs) |*st, ctx| st.verify_ctx = ctx;
     const logits = try xfm.forwardMoeBatchedVerify(token_arr, ctxs, rope_offsets, &hidden_last, &hidden_all);
     defer _ = mlx.mlx_array_free(logits);
     // The batched forward moved only its scratch offset; the solo forward would have
@@ -951,14 +953,14 @@ fn verifyGroupMerged(sch: *Scheduler, states: []Generator.MtpRoundState, live: [
 
     const logit_rows = try Transformer.sliceBatchRows(allocator, s_stream, logits, n);
     defer allocator.free(logit_rows);
+    for (states, logit_rows) |*st, row| st.verify_logits = row;
     const last_rows = try Transformer.sliceBatchRows(allocator, s_stream, hidden_last, n);
     defer allocator.free(last_rows);
+    for (states, last_rows) |*st, row| st.new_hidden = row;
     const all_rows = try Transformer.sliceBatchRows(allocator, s_stream, hidden_all, n);
     defer allocator.free(all_rows);
-    for (states, 0..) |*st, i| {
-        st.verify_logits = logit_rows[i];
-        st.new_hidden = last_rows[i];
-        st.verify_hidden_all = all_rows[i];
+    for (states, all_rows) |*st, row| {
+        st.verify_hidden_all = row;
         st.verify_len = width;
     }
     if (sch.metrics) |m| m.batched_group_size.set(n);
@@ -1375,4 +1377,68 @@ test "recurrent batch: merged verify shares up to 32 lanes only with per-slot KV
         try testing.expectEqual(2, plan.depthCap());
         try testing.expect(plan.fill);
     }
+}
+
+test "recurrent batch: a failed final slice releases earlier verify rows and both lanes' captures" {
+    const abi = @import("../../../abi/plugin.zig");
+    const Entry = transformer_mod.SSMCacheEntry;
+    const Fake = struct {
+        fn forward(p: *anyopaque, _: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const entries: *[2]Entry = @ptrCast(@alignCast(p));
+            for (entries) |*e| e.spec_state_seq = mlx.mlx_array_new_int(1);
+            const data: [4096]f32 = @splat(1);
+            out.logits.ctx = mlx.mlx_array_new_data(&data, &.{ 2, 2048 }, 2, .float32).ctx;
+            out.hidden.ctx = mlx.mlx_array_new_data(&data, &.{ 2, 2048 }, 2, .float32).ctx;
+            return .ok;
+        }
+    };
+    var entries: [2]Entry = @splat(.{ .conv_state = .{}, .ssm_state = .{}, .initialized = true });
+    defer for (&entries) |*e| transformer_mod.ssmFreeSpecCapture(e);
+    var table: abi.ModelTable = undefined;
+    table.forward = &Fake.forward;
+    table.forward_settle = null;
+    var bound: @import("../plugin/driver.zig").Bound = .{ .table = &table, .model = &entries, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(x.s);
+    x.plugin = &bound;
+    x.config = .{};
+    x.batched_kv_append_override = null;
+    var model: LoadedModel = undefined;
+    model.transformer = &x;
+    var slots: [2]Slot = undefined;
+    var states: [2]Generator.MtpRoundState = undefined;
+    for (&slots, &states, &entries) |*slot, *st, *e| {
+        slot.model = &model;
+        slot.moe_seq_offset = 0;
+        slot.legacy_gen = @as(Generator, undefined);
+        slot.legacy_gen.?.ctx = .{ .ssm_entries = e[0..1], .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .vision_embeddings = null, .capture_hidden = null };
+        st.* = .{
+            .chain = std.mem.zeroes(Generator.MtpPreDraft),
+            .tracing = false,
+            .ph = undefined,
+            .round_watch = undefined,
+            .kv_step_snap = 0,
+            .kv_snap = null,
+            .moe_seq_offset_snap = 0,
+            .verify_input = mlx.mlx_array_new_data(&[_]i32{ 1, 2 }, &.{ 1, 2 }, 2, .int32),
+            .verify_len = 2,
+        };
+    }
+    var sch: Scheduler = undefined;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 4 });
+    sch.allocator = failing.allocator();
+    var lanes = [_]*Slot{ &slots[0], &slots[1] };
+    var before: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+    {
+        defer for (&states) |*st| st.deinit(sch.allocator);
+        try testing.expectError(error.OutOfMemory, verifyGroupMerged(&sch, &states, &lanes));
+        try testing.expectEqual(2, slots[0].moe_seq_offset);
+        for (&entries) |*e| try testing.expect(e.spec_state_seq.ctx != null);
+    }
+    for (&entries) |*e| try testing.expect(e.spec_state_seq.ctx == null);
+    var after: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&after));
+    try testing.expect(after <= before);
 }
