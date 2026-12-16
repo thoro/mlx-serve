@@ -859,11 +859,13 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
         .{ .name = "reuse", .opts = .{ .bf16 = true, .overlap = true, .half = true, .reuse = true } },
         .{ .name = "combine", .opts = .{ .overlap = true, .fuse_combine = true } },
         .{ .name = "bf16+combine", .opts = .{ .bf16 = true, .overlap = true, .half = true, .reuse = true, .fuse_combine = true } },
+        .{ .name = "fp8direct", .opts = .{ .bf16 = true, .overlap = true, .direct = true, .fuse_combine = true } },
     };
     var single: [2][2]Metal.Cache = undefined;
     var continuation: [2]Scores = undefined;
     var ok = true;
     for (cases) |case| {
+        if (case.opts.direct and !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) continue;
         pair.options = case.opts;
         try resetPair(&pair);
         var rows: [prompt.len]Scores = undefined;

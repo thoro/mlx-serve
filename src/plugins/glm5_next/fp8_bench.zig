@@ -457,15 +457,16 @@ test "fp8 dynamic: prompt GEMM vs MLX BF16 and DeepSeek V4.1 MPP router" {
     }
 }
 
-fn tileCounts(ids: []const u32) struct { tiles: usize, loads: usize } {
+fn tileCounts(ids: []const u32, mode: fp.Gemm) struct { tiles: usize, loads: usize } {
     var counts: [288]usize = @splat(0);
     for (ids) |id| counts[id] += 1;
     var tiles: usize = 0;
     var loads: usize = 0;
+    const tile: usize = @intCast(mode.tile());
     for (counts) |count| {
-        const n = (count + fp.prompt_tile - 1) / fp.prompt_tile;
+        const n = (count + tile - 1) / tile;
         tiles += n;
-        loads += n / 4 + n % 4;
+        loads += if (mode == .reuse) n / 4 + n % 4 else n;
     }
     return .{ .tiles = tiles, .loads = loads };
 }
@@ -503,12 +504,14 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
             const jobs = rows * 8;
             var ids: [1024 * 8]u32 = undefined;
             drawInto(ids[0..jobs], experts);
-            const counts = tileCounts(ids[0..jobs]);
             const route = try g.adopt(mlx.mlx_array_new_data(&ids, &.{ @intCast(rows), 8 }, 2, .uint32));
-            var runs = try fp.Routes.initForBank(route, experts, s);
+            const runs = try fp.Routes.initForBank(route, experts, s);
             defer runs.deinit();
             const x = try g.adopt(try activations(if (gate) rows else jobs, k));
             const q = try g.adopt(try fp.quantize(x, true, s));
+            const direct = if (fp.directAvailable()) try fp.Routes.initMode(route, experts, .direct, s) else null;
+            defer if (direct) |r| r.deinit();
+            const planes = if (direct) |r| try g.adopt(try fp.quantizeFor(if (gate) x else try g.take(x, r.order.?, 0), true, .direct, s)) else null;
             var samples_ns: [modes.len][5]u64 = undefined;
             var baseline: ?Array = null;
             defer if (baseline) |v| {
@@ -517,18 +520,23 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
             for (0..6) |rep| {
                 for (0..modes.len) |idx| {
                     const arm = (idx + rep) % modes.len;
-                    runs.mode = modes[arm];
+                    const mode = modes[arm];
+                    var active = if (mode == .direct) direct orelse continue else runs;
+                    active.mode = mode;
+                    const input = if (mode == .direct) planes.? else q;
                     const sw = Stopwatch.init(t.io);
-                    const y = try fp.project(q, w[0], if (gate) w[1] else null, runs, if (gate) 10 else 0, if (gate) .bfloat16 else .float32, s);
+                    const y = try fp.project(input, w[0], if (gate) w[1] else null, active, if (gate) 10 else 0, if (gate) .bfloat16 else .float32, s);
                     defer _ = mlx.mlx_array_free(y);
                     try ops.eval(y);
                     try mlx.check(mlx.mlx_synchronize(s));
                     if (rep != 0) {
                         samples_ns[arm][rep - 1] = sw.read();
                     } else if (baseline) |ref_y| {
+                        const expected = if (gate and mode == .direct) try g.take(ref_y, active.order.?, 0) else ref_y;
+                        try ops.eval(expected);
                         const len = mlx.mlx_array_size(y);
                         const same = if (gate)
-                            std.mem.eql(u16, mlx.mlx_array_data_bfloat16(ref_y).?[0..len], mlx.mlx_array_data_bfloat16(y).?[0..len])
+                            std.mem.eql(u16, mlx.mlx_array_data_bfloat16(expected).?[0..len], mlx.mlx_array_data_bfloat16(y).?[0..len])
                         else
                             std.mem.eql(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(ref_y).?[0..len]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(y).?[0..len]));
                         try t.expect(same);
@@ -541,9 +549,11 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
                 }
             }
             for (modes, &samples_ns) |mode, *ns| {
+                if (mode == .direct and direct == null) continue;
+                const counts = tileCounts(ids[0..jobs], mode);
                 std.mem.sort(u64, ns, {}, std.sort.asc(u64));
                 std.debug.print("[glm5-routed] {s} mode={s} rows={d} jobs={d} tiles={d} weight_tiles={d} ns={d} TFLOP/s={d:.2}\n", .{
-                    if (gate) "gate_up" else "down", @tagName(mode), rows, jobs, counts.tiles, if (mode == .reuse) counts.loads else counts.tiles, ns[2], promptRate(jobs, if (gate) n * 2 else n, k, ns[2]),
+                    if (gate) "gate_up" else "down", @tagName(mode), rows, jobs, counts.tiles, counts.loads, ns[2], promptRate(jobs, if (gate) n * 2 else n, k, ns[2]),
                 });
             }
         }
@@ -644,7 +654,8 @@ test "fp8 dynamic: prompt GEMM rate counts a multiply and add per weight per row
 
 test "fp8 dynamic: routed prompt counts include a short tail but never pad for sharing" {
     const ids = @as([49]u32, @splat(0)) ++ @as([47]u32, @splat(2)) ++ @as([65]u32, @splat(3));
-    const run = tileCounts(&ids);
+    const run = tileCounts(&ids, .reuse);
+    try t.expectEqual(7, tileCounts(&ids, .direct).tiles);
     try t.expectEqual(12, run.tiles);
     try t.expectEqual(6, run.loads);
 }

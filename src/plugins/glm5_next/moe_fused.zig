@@ -56,13 +56,13 @@ pub const Prompt = struct {
 
 pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight, prompt: Prompt) !Array {
     const profile = prompt.profile;
-    var routes = if (ids) |v| try fp.Routes.initForBank(v, mlx.getShape(gate.codes)[0], s) else null;
-    if (routes) |*r| r.mode = prompt.mode;
+    const mode: fp.Gemm = if (mlx.getShape(x)[0] > 16) prompt.mode else .baseline;
+    const routes = if (ids) |v| try fp.Routes.initMode(v, mlx.getShape(gate.codes)[0], mode, s) else null;
     defer if (routes) |r| r.deinit();
     if (profile) |p| if (routes) |r| {
         if (r.starts) |a| try p.mark(.moe_sort, &.{ r.order.?, a[0], a[1] }) else if (r.order) |order| try p.mark(.moe_sort, &.{order});
     };
-    const q = prompt.quant orelse try fp.quantize(x, ids != null, s);
+    const q = prompt.quant orelse try fp.quantizeFor(x, ids != null, mode, s);
     defer if (prompt.quant == null) {
         _ = mlx.mlx_array_free(q);
     };
@@ -70,7 +70,7 @@ pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weigh
     const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
     defer _ = mlx.mlx_array_free(mid);
     if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
-    const hidden = try fp.quantize(mid, ids != null, s);
+    const hidden = try fp.quantizeFor(mid, ids != null, mode, s);
     defer _ = mlx.mlx_array_free(hidden);
     if (profile) |p| try p.mark(.moe_quant, &.{hidden});
     const result = try fp.project(hidden, down, null, routes, 0, prompt.dtype, s);

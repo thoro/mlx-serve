@@ -3,6 +3,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
+const fp = @import("../../quant/fp8_dynamic.zig");
 const log = @import("../../util/log.zig");
 const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 
@@ -10,6 +11,7 @@ pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
     profile: bool = false,
+    direct: bool = false,
     half: bool = false,
     reuse: bool = false,
     fuse_combine: bool = false,
@@ -19,14 +21,17 @@ pub const Options = struct {
             .bf16 = env.on(.GLM5_TP_BF16),
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
+            .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
         };
     }
 
-    pub fn gemm(o: Options, rows: u32, nax: bool) @import("../../quant/fp8_dynamic.zig").Gemm {
-        if (!nax or rows <= 16 or !o.half) return .baseline;
+    pub fn gemm(o: Options, rows: u32, nax: bool) fp.Gemm {
+        if (!nax or rows <= 16) return .baseline;
+        if (o.direct) return .direct;
+        if (!o.half) return .baseline;
         return if (o.reuse) .reuse else .half;
     }
 
@@ -35,7 +40,7 @@ pub const Options = struct {
     }
 
     pub fn wire(o: Options) i32 {
-        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile));
+        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) + 8 * @as(i32, @intFromBool(o.direct));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -197,4 +202,27 @@ test "glm5_next pair: fused transport leaves per-expert decode and short GEMV sp
     try std.testing.expect(opts.combine(17));
     try std.testing.expect(opts.combine(8192));
     try std.testing.expect(!(Options{}).combine(2048));
+}
+
+test "glm5_next pair: only effective FP8 direct on Metal 4.1 and NAX changes the handshake" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    const t = std.testing;
+    const off = env.override(.GLM5_TP_FP8_DIRECT, "0");
+    defer off.restore();
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const base = Options.read();
+    try t.expect(!base.direct);
+    const on = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    defer on.restore();
+    const opts = Options.read();
+    try t.expectEqual(base.wire() | 8, opts.wire());
+    try t.expectEqual(.direct, opts.gemm(17, true));
+    try t.expectEqual(.baseline, opts.gemm(16, true));
+    try t.expectEqual(.direct, (Options{ .direct = true, .half = true, .reuse = true }).gemm(2048, true));
+    device.device_override = .{ .nax = true, .os = .{ 26, 6 } };
+    try t.expectEqual(base.wire(), Options.read().wire());
+    device.device_override = .{ .os = .{ 27, 0 } };
+    try t.expect(!Options.read().direct);
 }

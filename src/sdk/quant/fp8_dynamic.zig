@@ -10,6 +10,12 @@ const block = @import("fp8_block128.zig");
 const source = @import("../../mlx/kernels.zig").source;
 pub const quant_source = source("kernels/linear/fp8_dynamic_quant.metal");
 pub const gemm_source = source("kernels/linear/fp8_dynamic_gemm.metal");
+pub const direct_source = source("kernels/linear/fp8_dynamic_direct.metal");
+pub const direct_header = source("kernels/linear/fp8_dynamic_direct_header.metal");
+pub const sort_source = source("kernels/linear/fp8_dynamic_sort.metal");
+pub const sort_inputs: []const [*:0]const u8 = &.{ "x", "order" };
+var direct_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sort_kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub const gemm_inputs: []const [*:0]const u8 = &.{ "x", "w", "sc", "up", "us", "order", "offs", "tiles" };
 pub const nax_header = source("kernels/hc/hc_prefill_nax_header.metal") ++ "\n#define FP8_NAX 1\n" ++ header;
 pub const max_rows: c_int = plan.prompt_rows;
@@ -39,7 +45,12 @@ pub fn claims(w: Array, sc: Array) bool {
     return grid128(w, sc) != null;
 }
 
-/// Flatten [rows,top] once. Both projections write in original slot order for the router weights.
+pub fn directAvailable() bool {
+    const d = device.device();
+    return d.nax and d.osAtLeast(27, 0);
+}
+
+/// Direct gate/up keeps sorted slots through the down quantizer. Down always restores router order.
 pub const Routes = struct {
     ids: Array,
     order: ?Array,
@@ -54,6 +65,10 @@ pub const Routes = struct {
     }
 
     pub fn initForBank(ids: Array, experts: c_int, s: mlx.mlx_stream) !Routes {
+        return initMode(ids, experts, .baseline, s);
+    }
+
+    pub fn initMode(ids: Array, experts: c_int, mode: Gemm, s: mlx.mlx_stream) !Routes {
         const sh = mlx.getShape(ids);
         if (mlx.mlx_array_dtype(ids) != .uint32 or sh.len != 2 or sh[0] < 1 or sh[0] > max_rows or sh[1] < 1 or sh[1] > 8) return error.InvalidFp8Routes;
         var flat = mlx.mlx_array_new();
@@ -74,7 +89,8 @@ pub const Routes = struct {
             errdefer for (starts) |v| {
                 _ = mlx.mlx_array_free(v);
             };
-            try runs.runStarts(sorted, experts, prompt_tile, &starts, s);
+            r.mode = mode;
+            try runs.runStarts(sorted, experts, mode.tile(), &starts, s);
             r.starts = starts;
             r.experts = experts;
         }
@@ -114,14 +130,22 @@ pub fn activation(rows: c_int, routed: bool, blocks: c_int) struct { tile: c_int
 /// Local single rows and routed slots use 32 packed words and a scale per block. Dense tiles store
 /// the same codes as exact halves in K-major order, with all F32 scales at the end.
 pub fn quantize(x: Array, routed: bool, s: mlx.mlx_stream) !Array {
+    return quantizeFor(x, routed, .baseline, s);
+}
+
+/// A rank-two buffer marks the direct layout: contiguous E4M3 rows followed by their F32 scales.
+pub fn quantizeFor(x: Array, routed: bool, mode: Gemm, s: mlx.mlx_stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const sh = mlx.getShape(x);
     if (mlx.mlx_array_dtype(x) != .bfloat16 or sh.len != 2 or sh[0] < 1 or sh[0] > (if (routed) 8 * max_rows else max_rows) or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidFp8Input;
     const blocks = @divExact(sh[1], 128);
     const layout = activation(sh[0], routed, blocks);
-    const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), &.{ sh[0], blocks, layout.words }, .uint32);
+    const direct = mode == .direct and sh[0] > 16;
+    const shape: []const c_int = if (direct) &.{ sh[0], blocks * 33 } else &.{ sh[0], blocks, layout.words };
+    const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), shape, .uint32);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE", layout.tile));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PLANES", @intFromBool(direct)));
     const k = try block.kernel(&quant_kernel, "fp8_dynamic_quant", &.{"x"}, "y", quant_source, header);
     return block.applyKernel(k, c, &.{x}, s);
 }
@@ -146,35 +170,67 @@ pub fn projection(rows: c_int, top: c_int, limit: c_int, n: c_int, blocks: c_int
     return .{ .launch = l, .tile = if (top == 0) rows else 1, .cols = cols, .split = split };
 }
 
-pub const Gemm = enum(c_int) { baseline, half, reuse };
 pub const prompt_tile = 16;
 
-/// Each nonempty expert can add at most one short tile. The two projections
-/// share the same run boundaries and never copy the bank or read counts back.
-pub fn gemmLaunch(jobs: c_int, experts: c_int, n: c_int, limit: c_int) plan.Launch {
-    const tile = prompt_tile;
-    const tiles = @divTrunc(jobs + tile - 1, tile) + @min(jobs, experts);
-    const cols: c_int = if (limit == 0) 32 else 16;
-    return .{ .grid = .{ 32, @divExact(n, cols), tiles }, .tg = .{ 32, 4, 1 } };
+pub const Gemm = enum(c_int) {
+    baseline,
+    half,
+    reuse,
+    direct,
+
+    pub fn tile(mode: Gemm) c_int {
+        return if (mode == .direct) 32 else prompt_tile;
+    }
+
+    /// Each nonempty expert adds at most one short tile. Both projections share the run boundaries.
+    pub fn launch(mode: Gemm, jobs: c_int, experts: c_int, n: c_int, limit: c_int) plan.Launch {
+        const per = mode.tile();
+        const tiles = @divTrunc(jobs + per - 1, per) + @min(jobs, experts);
+        const cols: c_int = if (limit == 0 or mode == .direct) 32 else 16;
+        return .{ .grid = .{ 32, @divExact(n, cols), tiles }, .tg = .{ 32, 4, 1 } };
+    }
+};
+
+pub fn sortLaunch(jobs: c_int, blocks: c_int) plan.Launch {
+    return .{ .grid = .{ blocks * 8, jobs, 1 }, .tg = .{ @min(blocks * 8, 128), 1, 1 } };
+}
+
+pub fn sortCodes(x: Array, order: Array, top: c_int, s: mlx.mlx_stream) !Array {
+    const sh = mlx.getShape(x);
+    const jobs = sh[0] * top;
+    const c = try config(sortLaunch(jobs, @divExact(sh[1], 33)), &.{ jobs, sh[1] }, .uint32);
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUTES", top));
+    const k = try block.kernel(&sort_kernel, "fp8_dynamic_sort", sort_inputs, "y", sort_source, header);
+    return block.applyKernel(k, c, &.{ x, order }, s);
 }
 
 fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream, g: plan.Grid, jobs: c_int) !Array {
     const top = if (routes) |r| r.top else 0;
     if (routes) |r| if (r.starts == null or r.experts != g.experts.?) return error.InvalidFp8Routes;
-    const mode: Gemm = if (routes) |r| r.mode else .baseline;
-    const c = try config(gemmLaunch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
+    const direct = mlx.getShape(x).len == 2;
+    const mode: Gemm = if (routes) |r| r.mode else if (direct) .direct else .baseline;
+    if (direct != (mode == .direct)) return error.InvalidFp8Routes;
+    if (direct and !directAvailable()) return error.Fp8DirectUnavailable;
+    const sorted = if (direct and top != 0 and up != null) try sortCodes(x, routes.?.order.?, top, s) else null;
+    defer if (sorted) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const c = try config(mode.launch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MODE", @backingInt(mode)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, if (direct) "PLANT" else "MODE", if (direct) 0 else @backingInt(mode)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUTES", top));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "LIMIT", limit));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
-    const k = if (device.naxAvailable())
+    const k = if (direct)
+        try block.kernel(&direct_kernel, "fp8_dynamic_direct", gemm_inputs, "y", direct_source, direct_header)
+    else if (device.naxAvailable())
         try block.kernel(&nax_kernel, "fp8_dynamic_gemm_nax", gemm_inputs, "y", gemm_source, nax_header)
     else
         try block.kernel(&gemm_kernel, "fp8_dynamic_gemm", gemm_inputs, "y", gemm_source, header);
     const u = up orelse w;
     const starts = if (routes) |r| r.starts.? else [2]Array{ x, x };
-    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
+    return block.applyKernel(k, c, &.{ sorted orelse x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
 }
 
 /// A positive limit fuses two first projections into BF16 clamped SwiGLU. Routed down returns unweighted F32 slots.
@@ -182,7 +238,11 @@ pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, 
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const g = try w.shape();
     const xs = mlx.getShape(x);
-    if (mlx.mlx_array_dtype(x) != .uint32 or xs.len != 3 or xs[2] != activation(xs[0], routes != null, xs[1]).words or xs[1] != @divExact(g.k, 128)) return error.InvalidFp8Input;
+    const blocks = @divExact(g.k, 128);
+    if (mlx.mlx_array_dtype(x) != .uint32) return error.InvalidFp8Input;
+    if (xs.len == 2) {
+        if (xs[1] != blocks * 33 or (if (routes) |r| r.rows else xs[0]) <= 16) return error.InvalidFp8Input;
+    } else if (xs.len != 3 or xs[1] != blocks or xs[2] != activation(xs[0], routes != null, blocks).words) return error.InvalidFp8Input;
     if ((g.experts != null) != (routes != null) or (dt != .float32 and dt != .bfloat16)) return error.InvalidFp8Projection;
     const rows = if (routes) |r| r.rows else xs[0];
     const top = if (routes) |r| r.top else 0;
@@ -205,6 +265,10 @@ pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, 
 }
 
 pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
+    return linearFor(x, w, sc, .baseline, s);
+}
+
+pub fn linearFor(x: Array, w: Array, sc: Array, mode: Gemm, s: mlx.mlx_stream) anyerror!Array {
     const xs = mlx.getShape(x);
     if (xs.len == 0 or xs.len > 8) return error.InvalidFp8Input;
     const weight = Weight{ .codes = w, .grid = sc };
@@ -215,7 +279,7 @@ pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &.{ @intCast(rows), g.k }, 2, s));
-    const q = try quantize(flat, false, s);
+    const q = try quantizeFor(flat, false, mode, s);
     defer _ = mlx.mlx_array_free(q);
     const y = try project(q, weight, null, null, 0, .bfloat16, s);
     if (xs.len == 2) return y;

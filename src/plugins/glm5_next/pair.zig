@@ -68,7 +68,7 @@ pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
-    const q = try g.adopt(try fp.quantize(row, false, m.s));
+    const q = try g.adopt(try fp.quantizeFor(row, false, if (m.pair_options.direct) .direct else .baseline, m.s));
     const part = try g.adopt(try fp.project(q, weight(o), null, null, 0, transport(m.pair_options, rows), m.s));
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
@@ -88,9 +88,11 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
+    const mode = if (sharedQuant(rows)) m.pair_options.gemm(@intCast(rows), device.naxAvailable()) else .baseline;
+    const dense: fp.Gemm = if (mode == .direct) .direct else .baseline;
     const y = switch (lw.mlp) {
         .dense => |*w| blk: {
-            const local = try partials(&g, row, null, w, .{ .dtype = transport(m.pair_options, rows) });
+            const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
             break :blk try sum(&g, m, local, rows);
         },
@@ -108,11 +110,10 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
 
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
-            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantize(row, true, m.s)) else null;
+            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
             if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
-            const mode = if (q != null) m.pair_options.gemm(@intCast(rows), device.naxAvailable()) else .baseline;
             const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
-            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q });
+            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
             if (rows > 1) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
                 const local = if (m.pair_options.combine(@intCast(rows)))
@@ -157,8 +158,9 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     var profile: Profile = undefined;
     if (f.rows > 1) {
         const opts = m.pair_options;
+        const mode = opts.gemm(f.rows, device.naxAvailable());
         @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={}\n", .{
-            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, device.naxAvailable(), fp.prompt_tile, @tagName(opts.gemm(f.rows, device.naxAvailable())), opts.combine(f.rows),
+            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, device.naxAvailable(), mode.tile(), @tagName(mode), opts.combine(f.rows),
         });
         if (opts.profile) {
             profile = .{};

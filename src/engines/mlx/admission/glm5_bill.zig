@@ -75,7 +75,12 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
 /// Routed F32 down and weighted slots plus both sides of the hidden sum, even when the link narrows.
 pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     if (!config.glm_fp8 or rows <= 1) return 0;
-    return rows *| config.hidden_size *| 4 *| (2 * @as(u64, config.num_experts_per_tok) + 2);
+    const top: u64 = config.num_experts_per_tok;
+    const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2);
+    // Admission can precede the device probe. Budget both planes whenever direct is requested.
+    if (rows <= 16 or !@import("../../../env.zig").on(.GLM5_TP_FP8_DIRECT)) return slots;
+    const codes = rows *| top *| config.hidden_size;
+    return slots +| codes +| (codes / 128 * @sizeOf(f32));
 }
 
 /// The host's hot prefix cache at its default cap: it keeps a request's decode-end checkpoint beside the decode, and

@@ -336,6 +336,7 @@ pub const vars = struct {
     // ── kill switches and opt-in arms ──
     pub const DSV41_COPY_SIZE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.3", .doc = "DeepSeek-V4.1 single-stream copy rounds verify the drafts their measured survival pays for (=0: every copied draft, as many as the match holds)" };
     pub const GLM5_TP_BF16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Send BF16 partials in multi-row GLM FP8 pair sums" };
+    pub const GLM5_TP_FP8_DIRECT: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Use E4M3 matrix operands for GLM pair prompts on NAX with Metal 4.1" };
     pub const GLM5_TP_HALF: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Use exact half operands in routed NAX GEMMs for GLM pair prompts" };
     pub const GLM5_TP_REUSE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Share a decoded weight tile across four SIMD groups with GLM5_TP_HALF" };
     pub const GLM5_TP_COMBINE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Fuse GLM pair prompt slot weighting, shared addition and transport cast" };

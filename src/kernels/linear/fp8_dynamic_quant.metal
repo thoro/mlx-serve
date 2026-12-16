@@ -8,11 +8,12 @@ const uint row = b / blocks;
 const uint base = (b % blocks) * TILE;
 constexpr bool FULL = (TILE & (TILE - 1)) == 0;
 const uint dst = (base + (FULL ? row ^ (lane * TILE / 32) : row)) * 32 + lane;
-const uint scale = TILE == 0 ? b * 33 + 32 : threads_per_grid.y * 64 + base + row;
+const uint packed_idx = b * (PLANES ? 32 : 33) + lane;
+const uint scale = PLANES ? threads_per_grid.y * 32 + b : TILE == 0 ? b * 33 + 32 : threads_per_grid.y * 64 + base + row;
 const uint2 raw = *(const device uint2*)(x + b * 128 + lane * 4);
 const float4 v(fp8r_bf_lo(raw.x), fp8r_bf_hi(raw.x), fp8r_bf_lo(raw.y), fp8r_bf_hi(raw.y));
 if (simd_any(any((as_type<uint4>(v) & 0x7f800000u) == 0x7f800000u))) {
-    if constexpr (TILE == 0) y[b * 33 + lane] = 0u;
+    if constexpr (TILE == 0) y[packed_idx] = 0u;
     else ((device uint2*)y)[dst] = uint2(0);
     if (lane == 0) y[scale] = 0x7fc00000u;
     return;
@@ -34,7 +35,7 @@ for (uint j = 0; j < 4; ++j) {
     word |= (code | ((as_type<uint>(v[j]) >> 24) & 128u)) << (8 * j);
 }
 if constexpr (TILE == 0) {
-    y[b * 33 + lane] = word;
+    y[packed_idx] = word;
 } else {
     half2 lo, hi;
     fp8r_halves(word, lo, hi);

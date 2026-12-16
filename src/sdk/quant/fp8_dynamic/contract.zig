@@ -14,6 +14,8 @@ const p_launch = metal.Launch{ .name = "fp8_dynamic_gemv", .inputs = fp.gemv_inp
 
 const g_launch = metal.Launch{ .name = "fp8_dynamic_gemm", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.gemm_source, .header = fp.header, .tg_bytes = 0, .m1 = 128, .m2 = 128 };
 const n_launch = metal.Launch{ .name = "fp8_dynamic_gemm_nax", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.gemm_source, .header = fp.nax_header, .tg_bytes = 32 * 33 * 8, .m1 = 128, .m2 = 128, .offline = false, .min_gen = 17 };
+const d_launch = metal.Launch{ .name = "fp8_dynamic_direct", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.direct_source, .header = fp.direct_header, .tg_bytes = 0, .m1 = 128, .m2 = 128, .offline = false, .min_gen = 17 };
+const sort_launch = metal.Launch{ .name = "fp8_dynamic_sort", .inputs = fp.sort_inputs, .outputs = &.{"y"}, .source = fp.sort_source, .header = fp.header, .tg_bytes = 0, .m1 = 128, .m2 = 128 };
 const device = @import("../../../mlx/device.zig");
 
 fn pack(x: []const u16, words: []u32) !void {
@@ -54,12 +56,27 @@ fn plant(x: []u16, k: usize) void {
     x[3 * k + 1] = 0xff80;
 }
 
+fn planes(q: []const u32, blocks: usize, order: ?[]const u32, top: usize, out: []u32) void {
+    const rows = out.len / (blocks * 33);
+    for (0..rows) |j| {
+        const row = if (order) |o| o[j] / top else j;
+        for (0..blocks) |b| {
+            const src = q[(row * blocks + b) * 33 ..][0..33];
+            const dst = j * blocks + b;
+            @memcpy(out[dst * 32 ..][0..32], src[0..32]);
+            out[rows * blocks * 32 + dst] = src[32];
+        }
+    }
+}
+
 const Quant = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &q_launch,
     x: Array = .{},
     words: []u32 = &.{},
     routed: bool = true,
+    direct: bool = false,
+    order: Array = .{},
     shape: Shape = undefined,
 
     pub fn deinit(c: *Quant) void {
@@ -70,10 +87,18 @@ const Quant = struct {
         if (z.k % 128 != 0 or z.rows > (if (c.routed) 8 * fp.max_rows else fp.max_rows)) return null;
         const blocks: c_int = @intCast(z.k / 128);
         const rows: c_int = @intCast(z.rows);
+        if (c.launch == &sort_launch) {
+            const l = fp.sortLaunch(rows * 8, blocks);
+            var g = metal.Geometry{ .grid = l.grid, .tg = l.tg, .poison = 12345 };
+            g.int("ROUTES", 8);
+            g.out(&.{ rows * 8, blocks * 33 }, .uint32);
+            return g;
+        }
         var g = metal.Geometry{ .grid = .{ 32, rows * blocks, 1 }, .tg = .{ 32, 1, 1 }, .poison = 12345 };
         const layout = fp.activation(rows, c.routed, blocks);
         g.int("TILE", layout.tile);
-        g.out(&.{ rows, blocks, layout.words }, .uint32);
+        g.int("PLANES", @intFromBool(c.direct));
+        if (c.direct) g.out(&.{ rows, blocks * 33 }, .uint32) else g.out(&.{ rows, blocks, layout.words }, .uint32);
         return g;
     }
     pub fn prepare(c: *Quant, z: Shape, fill: spec.Fill, seed: u64) !bool {
@@ -90,18 +115,32 @@ const Quant = struct {
         c.words = &.{};
         const layout = fp.activation(@intCast(z.rows), c.routed, @intCast(z.k / 128));
         const blocks = x.len / 128;
-        c.words = try a.alloc(u32, blocks * @as(usize, @intCast(layout.words)));
-        if (layout.tile != 0) {
+        const copies: usize = if (c.launch == &sort_launch) 8 else 1;
+        c.words = try a.alloc(u32, blocks * @as(usize, @intCast(layout.words)) * copies);
+        if (c.direct or layout.tile != 0) {
             const q = try a.alloc(u32, blocks * 33);
             defer a.free(q);
             try pack(x, q);
-            expand(q, z.rows, c.words);
+            if (c.launch == &sort_launch) {
+                const order = try a.alloc(u32, z.rows * 8);
+                defer a.free(order);
+                for (order, 0..) |*slot, i| slot.* = @intCast(i);
+                r.random().shuffle(u32, order);
+                const src = try a.alloc(u32, q.len);
+                defer a.free(src);
+                planes(q, z.k / 128, null, 1, src);
+                planes(q, z.k / 128, order, 8, c.words);
+                c.x = try c.rig.inputRaw(.uint32, &.{ @intCast(z.rows), @intCast(z.k / 128 * 33) }, std.mem.sliceAsBytes(src));
+                c.order = try c.rig.inputRaw(.uint32, &.{@intCast(order.len)}, std.mem.sliceAsBytes(order));
+                return true;
+            }
+            if (c.direct) planes(q, z.k / 128, null, 1, c.words) else expand(q, z.rows, c.words);
         } else try pack(x, c.words);
         c.x = try c.rig.inputRaw(.bfloat16, &.{ @intCast(z.rows), @intCast(z.k) }, std.mem.sliceAsBytes(x));
         return true;
     }
     pub fn run(c: *Quant) !void {
-        try c.rig.launch(c.launch, c.geometry(c.shape).?, &.{c.x});
+        try c.rig.launch(c.launch, c.geometry(c.shape).?, if (c.launch == &sort_launch) &.{ c.x, c.order } else &.{c.x});
     }
     pub fn count(c: *const Quant) usize {
         return c.words.len;
@@ -114,12 +153,14 @@ const Quant = struct {
         return if (std.mem.eql(u8, c.rig.outputBytes(), std.mem.sliceAsBytes(c.words))) null else "activation bytes or F32 scale differ";
     }
     fn wrapper(c: *Quant) !Array {
-        return fp.quantize(c.x, c.routed, c.rig.stream());
+        if (c.launch == &sort_launch) return fp.sortCodes(c.x, c.order, 8, c.rig.stream());
+        return fp.quantizeFor(c.x, c.routed, if (c.direct) .direct else .baseline, c.rig.stream());
     }
 };
 
 const Arm = enum { dense, partial, shared, gate, down };
-const Fault = enum { none, axes, early, route };
+const control_scale: f32 = 0.0014260032;
+const Fault = enum { none, axes, early, route, weight_first };
 const Case = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &p_launch,
@@ -133,6 +174,8 @@ const Case = struct {
     codes: []u8 = undefined,
     scales: []f32 = undefined,
     ids: []u32 = undefined,
+    order: ?[]u32 = null,
+    original: Array = .{},
     up_factor: f64 = 1,
 
     pub fn deinit(c: *Case) void {
@@ -157,10 +200,10 @@ const Case = struct {
         const jobs: c_int = @intCast(z.rows * c.top());
         const n: c_int = @intCast(z.n);
         if (c.launch != &p_launch) {
-            const l = fp.gemmLaunch(jobs, c.routes(), n, c.limit());
+            const l = c.mode.launch(jobs, c.routes(), n, c.limit());
             var g = metal.Geometry{ .grid = l.grid, .tg = l.tg };
             g.out(&.{ jobs, n }, c.dtype());
-            g.int("MODE", @backingInt(c.mode));
+            if (c.mode == .direct) g.int("PLANT", @intFromBool(c.fault == .weight_first)) else g.int("MODE", @backingInt(c.mode));
             g.int("ROUTES", c.routes());
             g.int("LIMIT", c.limit());
             g.dtype("T", c.dtype());
@@ -180,6 +223,7 @@ const Case = struct {
     pub fn prepare(c: *Case, z: Shape, fill: spec.Fill, seed: u64) !bool {
         if (c.geometry(z) == null) return false;
         c.rig.reset();
+        if (c.mode == .direct and !fp.directAvailable()) return error.NaxOnly;
         _ = c.arena.reset(.free_all);
         const a = c.arena.allocator();
         c.shape = z;
@@ -189,7 +233,7 @@ const Case = struct {
         const x = try a.alloc(u16, rows * z.k);
         var r = std.Random.DefaultPrng.init(seed);
         // Exact dyadic dots isolate the nonlinear BF16 boundaries from changes in F32 reduction order.
-        const dyadic = c.limit() != 0 and fill == .random;
+        const dyadic = c.mode != .direct and c.limit() != 0 and fill == .random;
         for (x, 0..) |*v, i| {
             const value: f32 = if (!dyadic) r.random().floatNorm(f32) else if (i % 128 == 0) 448 else @floatFromInt(r.random().int(i4));
             v.* = spec.toBf16(value);
@@ -205,12 +249,18 @@ const Case = struct {
                 b[127] = spec.toBf16(-64);
             }
         }
+        const boundary = c.mode == .direct and c.arm == .gate and fill == .random;
+        if (boundary) {
+            @memset(x[0..z.k], 0);
+            x[0] = spec.toBf16(2);
+        }
         try pack(x, c.q);
         const layout = fp.activation(@intCast(rows), c.launch != &p_launch or c.routes() != 0, @intCast(blocks));
         const wide = layout.tile != 0;
         const words = if (wide) try a.alloc(u32, rows * blocks * 65) else c.q;
         if (wide) expand(c.q, rows, words);
         c.args[0] = try c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks), layout.words }, std.mem.sliceAsBytes(words));
+        c.original = c.args[0];
         const experts = c.top();
         c.codes = try a.alloc(u8, experts * z.n * z.k);
         c.scales = try a.alloc(f32, experts * (z.n / 128) * blocks);
@@ -229,7 +279,12 @@ const Case = struct {
             v.* = if (fill == .stress) 1 else if (dyadic)
                 @as(f32, @floatFromInt(r.random().uintLessThan(u8, 8) + 1)) / 512
             else
-                0.001 + r.random().float(f32) * 0.01;
+                (0.001 + r.random().float(f32) * 0.01) * (if (c.mode == .direct) @as(f32, 0.025) else 1);
+        }
+        // The first dot lands just above a BF16 midpoint, exactly on it with the scales reversed.
+        if (boundary) {
+            c.codes[0] = ref.encode(352);
+            c.scales[0] = control_scale;
         }
         const sw = try a.dupe(f32, c.scales);
         switch (c.fault) {
@@ -256,6 +311,7 @@ const Case = struct {
         }
         c.ids = try a.alloc(u32, z.rows * experts);
         if (experts == 1) {
+            if (c.mode == .direct) c.args[0] = try c.directInput(null);
             @memset(c.ids, 0);
             @memset(c.args[5..], c.args[0]);
             return true;
@@ -268,6 +324,7 @@ const Case = struct {
         const ids = try a.dupe(u32, c.ids);
         if (c.fault == .route) std.mem.swap(u32, &ids[0], &ids[1]);
         const order = try a.alloc(u32, ids.len);
+        c.order = order;
         var starts: [9]i32 = @splat(0);
         var tiles: [9]i32 = @splat(0);
         var at: usize = 0;
@@ -277,8 +334,9 @@ const Case = struct {
                 at += 1;
             };
             starts[e + 1] = @intCast(at);
-            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + fp.prompt_tile - 1, fp.prompt_tile);
+            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + c.mode.tile() - 1, c.mode.tile());
         }
+        if (c.mode == .direct) c.args[0] = try c.directInput(order);
         const sh = [_]c_int{@intCast(ids.len)};
         const sorted = try c.rig.inputRaw(.uint32, &sh, std.mem.sliceAsBytes(order));
         if (c.launch == &p_launch) {
@@ -290,6 +348,13 @@ const Case = struct {
             c.args[7] = try c.rig.inputRaw(.int32, &.{9}, std.mem.asBytes(&tiles));
         }
         return true;
+    }
+    fn directInput(c: *Case, order: ?[]const u32) !Array {
+        const blocks = c.shape.k / 128;
+        const rows = if (order) |o| o.len else c.q.len / (33 * blocks);
+        const buf = try c.arena.allocator().alloc(u32, rows * blocks * 33);
+        planes(c.q, blocks, order, if (c.arm == .gate) c.top() else 1, buf);
+        return c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks * 33) }, std.mem.sliceAsBytes(buf));
     }
     pub fn run(c: *Case) !void {
         try c.rig.launch(c.launch, c.geometry(c.shape).?, c.args[0..c.launch.inputs.len]);
@@ -309,7 +374,7 @@ const Case = struct {
         const z = c.shape;
         const blocks = z.k / 128;
         for (want, mag, 0..) |*y, *m, i| {
-            const slot = i / z.n;
+            const slot = if (c.mode == .direct and c.arm == .gate) c.order.?[i / z.n] else i / z.n;
             const row = c.ids[slot] * z.n + i % z.n;
             const xr = if (c.arm == .gate) slot / c.top() else slot;
             var sum: f64 = 0;
@@ -332,18 +397,38 @@ const Case = struct {
         for (&terms, q, c.codes[0..128]) |*v, x, w| v.* = @as(f64, ref.decode(x)) * ref.decode(w);
         @memset(out, c.finish(spec.sumIn(acc, order, &terms)));
     }
+    pub fn replaced(c: *Case) ![]const u8 {
+        const y = try c.project(.baseline);
+        defer _ = mlx.mlx_array_free(y);
+        const bytes = try c.rig.bytesOf(&.{y});
+        if (c.mode != .direct or c.arm != .gate) return bytes;
+        const sorted = try c.arena.allocator().alloc(u8, bytes.len);
+        const stride = c.shape.n * 2;
+        for (c.order.?, 0..) |slot, i| @memcpy(sorted[i * stride ..][0..stride], bytes[slot * stride ..][0..stride]);
+        return sorted;
+    }
+
     fn wrapper(c: *Case) !Array {
+        return c.project(c.mode);
+    }
+
+    fn project(c: *Case, mode: fp.Gemm) !Array {
         const routes_opt: ?fp.Routes = if (c.routes() == 0) null else blk: {
             const ids = mlx.mlx_array_new_data(c.ids.ptr, &.{ @intCast(c.shape.rows), c.routes() }, 2, .uint32);
             defer _ = mlx.mlx_array_free(ids);
-            var routed = try fp.Routes.initForBank(ids, c.routes(), c.rig.stream());
-            routed.mode = c.mode;
-            break :blk routed;
+            break :blk try fp.Routes.initMode(ids, c.routes(), mode, c.rig.stream());
         };
         defer if (routes_opt) |r| r.deinit();
-        const w = fp.Weight{ .codes = c.args[1], .grid = c.args[2] };
+        const clean = c.fault == .axes or c.fault == .early;
+        const shape = mlx.getShape(c.args[2]);
+        const grid = if (clean) mlx.mlx_array_new_data(c.scales.ptr, shape.ptr, @intCast(shape.len), .float32) else c.args[2];
+        defer if (clean) {
+            _ = mlx.mlx_array_free(grid);
+        };
+        const w = fp.Weight{ .codes = c.args[1], .grid = grid };
         const up = fp.Weight{ .codes = c.args[3], .grid = c.args[4] };
-        return fp.project(c.args[0], w, if (c.limit() == 0) null else up, routes_opt, c.limit(), c.dtype(), c.rig.stream());
+        const x = if (mode != .direct) c.original else if (c.arm == .gate) try c.directInput(null) else c.args[0];
+        return fp.project(x, w, if (c.limit() == 0) null else up, routes_opt, c.limit(), c.dtype(), c.rig.stream());
     }
 };
 
@@ -374,11 +459,21 @@ pub fn register(set: *kc.Set) !void {
         .served = served ++ gemm_served,
         .nan = .{ .stated = "nonfinite BF16 poisons its 128-column block with zero codes and a NaN scale" },
     }, null);
-    inline for (.{ &p_launch, &g_launch, &n_launch, &n_launch, &n_launch }, .{ fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.half, fp.Gemm.reuse }) |launch, mode| {
+    inline for (.{ &q_launch, &sort_launch }) |launch| try set.add(Quant, .{ .rig = metal.Rig.init(set.a), .direct = true, .launch = launch }, .{
+        .name = if (launch == &q_launch) "fp8 dynamic plane quant" else "fp8 dynamic sorted planes",
+        .accum = .none,
+        .depth = depth,
+        .out = .u32,
+        .tiles = .{ .{ .size = 32, .min = 17 }, edges[1], edges[2] },
+        .served = gemm_served,
+        .nan = .{ .stated = "zero codes and a NaN scale stay together in each plane" },
+    }, null);
+    inline for (.{ &p_launch, &g_launch, &n_launch, &n_launch, &n_launch, &d_launch }, .{ fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.half, fp.Gemm.reuse, fp.Gemm.direct }) |launch, mode| {
         inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
-            if (mode != .baseline and arm != .gate and arm != .down) continue;
-            inline for (.{ Fault.none, Fault.axes, Fault.early, Fault.route }) |fault| {
-                if (fault != .none and !(arm == .partial and fault != .route) and !(arm == .down and fault == .route)) continue;
+            if (launch == &n_launch and mode != .baseline and arm != .gate and arm != .down) continue;
+            inline for (.{ Fault.none, Fault.axes, Fault.early, Fault.route, Fault.weight_first }) |fault| {
+                if (fault == .weight_first and mode != .direct) continue;
+                if (fault != .none and !(arm == .partial and fault != .route) and !(arm == .down and fault == .route) and !(arm == .gate and fault == .weight_first)) continue;
                 const c = Case{ .launch = launch, .mode = mode, .rig = metal.Rig.init(set.a), .arena = std.heap.ArenaAllocator.init(set.a), .arm = arm, .fault = fault };
                 try set.add(Case, c, .{
                     .name = "fp8 dynamic " ++ (if (launch == &p_launch) "" else if (launch == &g_launch) "gemm " else "nax ") ++ (if (mode == .baseline) "" else @tagName(mode) ++ " ") ++ @tagName(arm) ++ if (fault == .none) "" else " control " ++ @tagName(fault),
@@ -386,7 +481,8 @@ pub fn register(set: *kc.Set) !void {
                     .depth = depth,
                     .out = if (c.dtype() == .float32) .f32 else .bf16,
                     .tiles = if (launch == &p_launch) edges else .{ .{ .size = 32, .min = 17 }, edges[1], edges[2] },
-                    .nax = launch == &n_launch,
+                    .nax = launch == &n_launch or launch == &d_launch,
+                    .replaces = if (mode == .direct) n_launch.name else null,
                     .served = if (launch != &p_launch) gemm_served else if (c.routes() == 0) dense_served else served,
                     .ops = if (c.limit() != 0) 4 else 0,
                     .mids = if (c.limit() != 0) 1 else 0,
@@ -405,8 +501,8 @@ test "fp8 dynamic: contract gate controls and shipped wrappers" {
     try register(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
-    try t.expectEqual(@as(usize, if (device.naxAvailable()) 21 else 12), tally.passed);
-    try t.expectEqual(@as(usize, if (device.naxAvailable()) 11 else 6), tally.caught);
+    try t.expectEqual(@as(usize, if (fp.directAvailable()) 28 else if (device.naxAvailable()) 23 else 14), tally.passed);
+    try t.expectEqual(@as(usize, if (fp.directAvailable()) 16 else if (device.naxAvailable()) 11 else 6), tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null or (k.spec.nax and !device.naxAvailable())) continue;
         if (k.spec.out == .u32) try drift(Quant, k) else try drift(Case, k);
@@ -416,20 +512,14 @@ fn drift(comptime C: type, k: kc.gates.Kernel) !void {
     const c: *C = @ptrCast(@alignCast(k.ctx));
     // Drift checks the wrapper selected on this device. Both implementations still run the gates.
     if (c.launch == &g_launch and device.naxAvailable()) return;
+    if (c.launch == &d_launch and !fp.directAvailable()) return;
     for (k.spec.served) |z| {
         try t.expect(try c.prepare(z, .random, 7));
         try c.run();
         const y = try c.wrapper();
         defer _ = mlx.mlx_array_free(y);
         try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{y}));
-        if (C == Case and c.mode != .baseline) {
-            const mode = c.mode;
-            c.mode = .baseline;
-            defer c.mode = mode;
-            const baseline = try c.wrapper();
-            defer _ = mlx.mlx_array_free(baseline);
-            try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{baseline}));
-        }
+        if (C == Case and c.mode != .baseline) try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.replaced());
     }
 }
 
@@ -437,7 +527,7 @@ test "fp8 dynamic: every served dispatch fits M1 through M5" {
     const a = t.allocator;
     var errors: std.ArrayList(u8) = .empty;
     defer errors.deinit(a);
-    for ([_]*const metal.Launch{ &g_launch, &n_launch, &n_launch, &n_launch }, [_]fp.Gemm{ .baseline, .baseline, .half, .reuse }) |launch, mode| {
+    for ([_]*const metal.Launch{ &g_launch, &n_launch, &n_launch, &n_launch, &d_launch }, [_]fp.Gemm{ .baseline, .baseline, .half, .reuse, .direct }) |launch, mode| {
         for ([_]usize{ 17, 31, 32, 33, 512, 2048, 4096, 8192, 16384 }) |rows| {
             const z = Shape{ .rows = rows, .n = 4096, .k = 8192 };
             inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
@@ -535,12 +625,150 @@ test "fp8 dynamic: prompt blocks use packed codes for a whole chunk including ev
 
 test "fp8 dynamic: shared weights keep 16-row run boundaries and four complete SIMD groups" {
     for ([_]c_int{ 17, 32, 33, 4096, 16384 }) |rows| {
-        try t.expectEqual(@divTrunc(rows + 15, 16), fp.gemmLaunch(rows, 0, 4096, 0).grid[2]);
+        try t.expectEqual(@divTrunc(rows + 15, 16), fp.Gemm.baseline.launch(rows, 0, 4096, 0).grid[2]);
         for ([_]c_int{ 0, 10 }) |limit| {
-            const l = fp.gemmLaunch(8 * rows, 288, 1024, limit);
+            const l = fp.Gemm.baseline.launch(8 * rows, 288, 1024, limit);
             try t.expectEqual(@divTrunc(8 * rows + 15, 16) + @min(8 * rows, 288), l.grid[2]);
             try t.expectEqual(4, l.tg[1]);
             try t.expectEqual(0, @rem(l.grid[1], l.tg[1]));
         }
     }
+}
+
+test "fp8 dynamic: direct uses the same 32-row runs for gate and down with 32 columns per SIMD group" {
+    for ([_]c_int{ 17, 32, 33, 35, 79, 2048, 8192, 16384 }) |rows| {
+        for ([_]c_int{ 0, 10 }) |limit| {
+            const l = fp.Gemm.direct.launch(8 * rows, 288, 1024, limit);
+            try t.expectEqual(@divTrunc(8 * rows + 31, 32) + @min(8 * rows, 288), l.grid[2]);
+            try t.expectEqual(32, l.grid[1]);
+            try t.expectEqual([3]c_int{ 32, 4, 1 }, l.tg);
+            try t.expectEqual(@divTrunc(rows + 31, 32), fp.Gemm.direct.launch(rows, 0, 128, limit).grid[2]);
+        }
+    }
+}
+
+const Graph = @import("../../../mlx/ops.zig").Graph;
+const bank_experts = 15;
+
+fn routeIds(ids: []u32) void {
+    const rows = ids.len / 8;
+    if (rows != 79) {
+        for (ids, 0..) |*id, i| id.* = @intCast((i * 7) % bank_experts);
+        return;
+    }
+    const counts = [_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 65, 79, 79, 79, 79, 79, 27 };
+    var j: usize = 0;
+    for (counts, 0..) |n, e| {
+        for (j..j + n) |i| ids[i % rows * 8 + i / rows] = @intCast(e);
+        j += n;
+    }
+    std.debug.assert(j == ids.len);
+}
+
+fn finiteCode(i: usize) u8 {
+    return @intCast(i % 254 + @intFromBool(i % 254 >= 127));
+}
+
+fn testBank(g: *Graph, k: c_int, rng: std.Random) !fp.Weight {
+    const codes = try t.allocator.alloc(u8, @intCast(bank_experts * 128 * k));
+    defer t.allocator.free(codes);
+    rng.bytes(codes);
+    for (codes, 0..) |*v, i| {
+        if (v.* & 127 == 127) v.* -= 1;
+        if (i % @as(usize, @intCast(128 * k)) < 254) v.* = finiteCode(i);
+    }
+    var sw: [bank_experts * 64]f32 = undefined;
+    for (&sw) |*v| v.* = 0.00002 + 0.0002 * rng.float(f32);
+    return .{
+        .codes = try g.adopt(mlx.mlx_array_new_data(codes.ptr, &.{ bank_experts, 128, k }, 3, .uint8)),
+        .grid = try g.adopt(mlx.mlx_array_new_data(&sw, &.{ bank_experts, 1, @divExact(k, 128) }, 3, .float32)),
+    };
+}
+
+fn firstWeight(g: *Graph, w: fp.Weight) !fp.Weight {
+    return .{ .codes = try g.reshape(try g.sliceAxis(w.codes, 0, 0, 1), &.{ 128, -1 }), .grid = try g.reshape(try g.sliceAxis(w.grid, 0, 0, 1), &.{ 1, -1 }) };
+}
+
+fn outputs(g: *Graph, x: Array, ids: Array, w: fp.Weight, up: fp.Weight, mode: fp.Gemm) ![5]Array {
+    const s = g.s;
+    const k = mlx.getShape(x)[1];
+    const runs = try fp.Routes.initMode(ids, bank_experts, mode, s);
+    defer runs.deinit();
+    const dense = try firstWeight(g, w);
+    const q = try g.adopt(try fp.quantizeFor(x, true, mode, s));
+    const whole = try g.adopt(try fp.linearFor(x, dense.codes, dense.grid, mode, s));
+    const partial = try g.adopt(try fp.project(q, dense, null, null, 0, .float32, s));
+    const shared = try g.adopt(try fp.project(q, dense, try firstWeight(g, up), null, 10, .bfloat16, s));
+    const gate = try g.adopt(try fp.project(q, w, up, runs, 10, .bfloat16, s));
+    // Repeat a narrow gate across K to exercise the served down quantizer without a full model bank.
+    const jobs = runs.rows * runs.top;
+    const repeated = try g.broadcast(try g.reshape(gate, &.{ jobs, 1, 128 }), &.{ jobs, @divExact(k, 128), 128 });
+    const mid = try g.adopt(try fp.quantizeFor(try g.reshape(repeated, &.{ jobs, k }), true, mode, s));
+    const down = try g.adopt(try fp.project(mid, w, null, runs, 0, .float32, s));
+    const sorted = if (mode == .direct) gate else try g.take(gate, runs.order.?, 0);
+    return .{ whole, partial, shared, sorted, down };
+}
+
+test "fp8 dynamic: direct served projections match NAX bytes at every K and tail including nonfinite blocks" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !fp.directAvailable()) return error.SkipZigTest;
+    var rig = metal.Rig.init(t.allocator);
+    defer rig.deinit();
+    var prng = std.Random.DefaultPrng.init(1753);
+    const rng = prng.random();
+    for ([_]c_int{ 1024, 1536, 4096, 6144, 8192 }) |k| {
+        var bank = Graph.init(t.allocator, rig.stream());
+        defer bank.deinit();
+        const w = try testBank(&bank, k, rng);
+        const up = try testBank(&bank, k, rng);
+        const x = try t.allocator.alloc(u16, @intCast(2048 * k));
+        defer t.allocator.free(x);
+        for (x) |*v| v.* = spec.toBf16(rng.floatNorm(f32));
+        // With peak 448 both blocks have unit scale, including signed zeros and subnormals.
+        for (0..254) |i| x[i] = spec.toBf16(ref.decode(finiteCode(i)));
+        x[@intCast(3 * k - 1)] = 0x7f80;
+        for ([_]c_int{ 17, 32, 33, 35, 79, 2048 }) |rows| {
+            var ids: [2048 * 8]u32 = undefined;
+            routeIds(ids[0..@intCast(rows * 8)]);
+            var want: ?[]u8 = null;
+            defer if (want) |v| t.allocator.free(v);
+            for ([_]fp.Gemm{ .baseline, .direct }) |mode| {
+                var g = bank.scope();
+                defer g.deinit();
+                const input = try g.adopt(mlx.mlx_array_new_data(x.ptr, &.{ rows, k }, 2, .bfloat16));
+                const routes = try g.adopt(mlx.mlx_array_new_data(&ids, &.{ rows, 8 }, 2, .uint32));
+                const out = try outputs(&g, input, routes, w, up, mode);
+                const bytes = try rig.bytesOf(&out);
+                const linear = mlx.mlx_array_data_float32(out[1]).?;
+                try t.expect(std.math.isFinite(linear[0]) and std.math.isNan(linear[2 * 128]));
+                if (want) |v| try t.expectEqualSlices(u8, v, bytes) else want = try t.allocator.dupe(u8, bytes);
+            }
+        }
+    }
+}
+
+test "fp8 dynamic: direct control crosses a BF16 gate rounding boundary with the weight scale first" {
+    const sx: f32 = 2.0 / 448.0;
+    const dot: f32 = 448 * 352;
+    const good = (dot * sx) * control_scale;
+    const bad = (dot * control_scale) * sx;
+    try t.expectEqual(@as(f32, 0.7421875), ref.swiglu(good, good, 10));
+    try t.expectEqual(@as(f32, 0.73046875), ref.swiglu(bad, bad, 10));
+}
+
+test "fp8 dynamic: direct fixture covers the finite alphabet and the ragged expert runs" {
+    var x: [256]u16 = @splat(0);
+    for (0..254) |i| x[i] = spec.toBf16(ref.decode(finiteCode(i)));
+    var q: [256]u8 = undefined;
+    var sx: [2]f32 = undefined;
+    try ref.quantize(&x, &q, &sx);
+    for (0..254) |i| try t.expectEqual(finiteCode(i), q[i]);
+    var ids: [79 * 8]u32 = undefined;
+    routeIds(&ids);
+    var counts: [bank_experts]usize = @splat(0);
+    for (ids, 0..) |id, i| {
+        try t.expect(std.mem.indexOfScalar(u32, ids[i - i % 8 .. i], id) == null);
+        counts[id] += 1;
+    }
+    try t.expectEqualSlices(usize, &.{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }, counts[0..9]);
 }

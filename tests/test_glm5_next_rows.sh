@@ -7,7 +7,7 @@ if [[ -z ${GLM5_PAIR_URL:-} ]]; then echo "SKIP: GLM5_PAIR_URL not set"; exit 0;
 case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
-    wide|overlap|twolink|half|reuse|combine) width=16384 ;;
+    wide|overlap|twolink|half|reuse|combine|best|fp8direct) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}
@@ -119,7 +119,7 @@ for n in "${lengths[@]}"; do
         end')
     check_steps "$before" "$n"
     echo "$timing"
-    if [[ $phase != profile && ( $n == 16384 || ( $n == 4096 && $prev == 4096 ) ) ]]; then
+    if [[ $phase != profile && $phase != best && $phase != fp8direct && ( $n == 16384 || ( $n == 4096 && $prev == 4096 ) ) ]]; then
         if ! jq -e '.prefill_tps >= 5000' <<<"$timing" >/dev/null; then
             echo "$phase missed 5000 tok/s at $n rows" >&2
             failed=1
@@ -129,5 +129,6 @@ for n in "${lengths[@]}"; do
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
 echo "Ladder complete"
+if [[ $phase == best || $phase == fp8direct ]]; then [[ $mismatch == none ]] && exit 0; exit 1; fi
 if [[ $mismatch != none || $failed != 0 ]]; then exit 1; fi
 echo "Both prefill targets met with exact greedy IDs"
