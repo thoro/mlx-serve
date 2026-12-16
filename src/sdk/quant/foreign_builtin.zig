@@ -5,6 +5,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const gguf = @import("gguf/root.zig");
 const fp8_block128 = @import("fp8_block128.zig");
 const fp8_rows = @import("fp8_rows.zig");
+const dynamic = @import("fp8_dynamic.zig");
 const Format = @import("foreign.zig").Format;
 
 const Gguf = struct {
@@ -34,5 +35,6 @@ const Fp8Rows = struct {
 pub const formats = [_]Format{
     .{ .name = "gguf", .claims = &Gguf.claims, .linear = &Gguf.linear, .gather = &Gguf.gather },
     .{ .name = "fp8_block128", .claims = &fp8_block128.isBlockScaled, .linear = &Fp8Block128.linear },
+    .{ .name = "fp8_dynamic", .claims = &dynamic.claims, .linear = &dynamic.linear },
     .{ .name = "fp8_rows", .claims = &fp8_rows.isRowScaledFp8, .linear = &Fp8Rows.linear },
 };

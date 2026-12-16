@@ -6,6 +6,7 @@ const moe = @import("../../sdk/bases/blocks/moe.zig");
 const Linear = @import("../../sdk/bases/blocks/linear.zig").Linear;
 const glm5 = @import("glm5_next.zig");
 
+const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const Array = mlx.mlx_array;
 
 /// GLM's routed + shared experts in two dispatches; null (another quant mode, geometry or device) takes the block's
@@ -39,4 +40,46 @@ fn qb(b: moe.Bank) glm5.QBank {
 
 fn ql(l: Linear) glm5.QBank {
     return .{ .w = l.w, .s = l.s, .b = l.b, .bits = l.bits, .gs = l.group_size };
+}
+
+/// A local dense/shared FFN or a bank with [rows,top] route IDs. Sum ranks before rounding or weighting slots.
+pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight) !Array {
+    const routes = if (ids) |v| try fp.Routes.init(v, s) else null;
+    defer if (routes) |r| r.deinit();
+    const q = try fp.quantize(x, s);
+    defer _ = mlx.mlx_array_free(q);
+    const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(mid);
+    const hidden = try fp.quantize(mid, s);
+    defer _ = mlx.mlx_array_free(hidden);
+    return fp.project(hidden, down, null, routes, 0, .float32, s);
+}
+
+test "fp8 dynamic: GLM shared and routed down stay unweighted F32 before the rank sum" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = @import("std").testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var w: [2 * 128 * 128]u8 = @splat(0);
+    for (0..256) |i| w[i * 128] = 0x38;
+    const sc = [_]f32{ 1, 2 };
+    const bank = fp.Weight{ .codes = mlx.mlx_array_new_data(&w, &.{ 2, 128, 128 }, 3, .uint8), .grid = mlx.mlx_array_new_data(&sc, &.{ 2, 1, 1 }, 3, .float32) };
+    defer bank.deinit();
+    const shared = fp.Weight{ .codes = mlx.mlx_array_new_data(&w, &.{ 128, 128 }, 2, .uint8), .grid = mlx.mlx_array_new_data(&sc, &.{ 1, 1 }, 2, .float32) };
+    defer shared.deinit();
+    const input: [128]u16 = @splat(0x4140);
+    const x = mlx.mlx_array_new_data(&input, &.{ 1, 128 }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+    const ids = mlx.mlx_array_new_data(&[_]u32{ 1, 0 }, &.{ 1, 2 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    for ([_]bool{ false, true }) |routed| {
+        const a = if (routed) bank else shared;
+        const y = try fp8Partials(s, x, if (routed) ids else null, a, a, a);
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_array_eval(y));
+        try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y));
+        const values = mlx.mlx_array_data_float32(y).?;
+        for (0..mlx.mlx_array_size(y)) |i| try t.expectEqual(@as(f32, if (routed and i < 128) 200 else 100), values[i]);
+    }
 }
