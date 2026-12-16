@@ -48,7 +48,8 @@ pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const plugin = pluginBatchesPrefill(xfm);
     const recurrent = plugin and xfm.config.plugin.?.parsed.caps.merged_state;
     const audio = recurrent and xfm.config.plugin.?.parsed.caps.audio and slot.vision_embeddings != null;
-    const eligible = !no_batched_decode and (intree.inner(xfm) != null or plugin) and !slot.warm and
+    // Pieces decoded together must keep the file's solo prefill reductions.
+    const eligible = !no_batched_decode and !slot.preserve_prefill_width and (intree.inner(xfm) != null or plugin) and !slot.warm and
         (audio or (slot.vision_embeddings == null and slot.media.len == 0)) and slot.mrope_pos == null and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
         !(slot.enable_drafter and slot.drafter != null) and tail <= (if (audio) AUDIO_MAX_TAIL else GROUP_MAX_TAIL);
@@ -355,6 +356,7 @@ test "recurrent prefill: pluginBatchesPrefill: cap and hook together, neither al
     clip.dflash = null;
     clip.enable_drafter = false;
     clip.warm = false;
+    clip.preserve_prefill_width = false;
     try testing.expect(!factOf(&clip, false).eligible);
     binding.parsed.caps.audio = true;
     binding.parsed.caps.merged_state = true;
@@ -365,6 +367,9 @@ test "recurrent prefill: pluginBatchesPrefill: cap and hook together, neither al
     var order: [33]usize = undefined;
     const clips: [33]Fact = @splat(fact);
     try testing.expectEqual(32, groupOrder(&clips, &order));
+    clip.preserve_prefill_width = true;
+    try testing.expect(!factOf(&clip, false).eligible);
+    clip.preserve_prefill_width = false;
     try testing.expect(!factOf(&clip, true).eligible);
     clip.mrope_pos = &.{};
     try testing.expect(!factOf(&clip, false).eligible);

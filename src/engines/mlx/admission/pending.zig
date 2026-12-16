@@ -22,7 +22,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // Neither a boundary host nor a group waiting to forward is in the decode list yet.
     const group = @import("../batched/prefill_rows.zig").forSlot(slot);
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (group) |g| g.n else 0);
-    if (live == 0) sch.promise_ledger = .{};
+    // Even with no live decoders, a cancelled slot can still owe a release in the cleanup queue.
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
     const active_now = system.memoryNow().active;
     // Waiting audio spans share one forward's runtime floor. Keep the candidate's full bill
@@ -45,6 +45,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
 }
 
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
+    if (slot.memory_promised == 0) return;
     sch.promise_ledger.release(slot.memory_promised);
     slot.memory_promised = 0;
 }
@@ -239,4 +240,11 @@ test "recurrent prefill: an earlier arrival still owns its memory promise before
     slots[2].vision_embeddings = .{};
     try testing.expect(!slotHoldsForMemory(&sch, &slots[2]));
     try testing.expectEqual(12 << 30, sch.promise_ledger.promised);
+    // A previous cancellation can be waiting for cleanup when a new slot starts alone.
+    group.n = 0;
+    releasePromise(&sch, &slots[2]);
+    try testing.expect(!slotHoldsForMemory(&sch, &slots[2]));
+    releasePromise(&sch, &slots[0]);
+    releasePromise(&sch, &slots[1]);
+    try testing.expectEqual(4 << 30, sch.promise_ledger.promised);
 }
