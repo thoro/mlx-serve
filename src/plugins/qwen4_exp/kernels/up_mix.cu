@@ -4,7 +4,11 @@ using namespace mlx::core::cu;
 constexpr int ST = 3, K = 256, H = 2048;
 __shared__ __align__(16) T tile[ST][256][32];
 const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-const int m = blockIdx.x * 128, n = blockIdx.y * 32;
+// At long widths keep adjacent blocks on the same 128 activation rows.
+const bool long_prompt = act_shape[1] >= 2048;
+const int block = blockIdx.x + gridDim.x * blockIdx.y;
+const int m = (long_prompt ? block / 64 : blockIdx.x) * 128;
+const int n = (long_prompt ? block % 64 : blockIdx.y) * 32;
 const auto* weights = reinterpret_cast<const T*>(w);
 auto load = [&](int t) {
   #pragma unroll
@@ -58,18 +62,26 @@ for (int i = 0; i < 2; ++i) {
   #pragma unroll
   for (int j = 0; j < 2; ++j) {
     #pragma unroll
-    for (int u = 0; u < 4; ++u) {
+    for (int u = 0; u < 4; u += 2) {
       const int token = m + (warp / 2) * 32 + i * 16 + (u / 2) * 8 + lane / 4;
-      const int col = n + (warp % 2) * 16 + j * 8 + (lane % 4) * 2 + u % 2;
+      const int col = n + (warp % 2) * 16 + j * 8 + (lane % 4) * 2;
       if (token >= act_shape[1]) continue;
-      T sum = static_cast<T>(0.f);
+      T sum[2] = {T(0.f), T(0.f)};
       #pragma unroll
       for (int h = 0; h < 4; ++h) {
-        const T gate = Sigmoid{}(static_cast<T>(acc[i][h][j][u]));
-        const T p = Multiply{}(gate, normed[(static_cast<long>(token) * 4 + h) * H + col]);
-        sum = static_cast<T>(static_cast<float>(sum) + static_cast<float>(p));
+        const T* ptr = normed + (token * 4 + h) * H + col;
+        const __nv_bfloat162 v = (reinterpret_cast<uintptr_t>(ptr) & 3) == 0
+            ? *reinterpret_cast<const __nv_bfloat162*>(ptr)
+            : __halves2bfloat162(ptr[0], ptr[1]);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const T gate = Sigmoid{}(static_cast<T>(acc[i][h][j][u + p]));
+          const T prod = Multiply{}(gate, p == 0 ? v.x : v.y);
+          sum[p] = static_cast<T>(static_cast<float>(sum[p]) + static_cast<float>(prod));
+        }
       }
-      out[static_cast<long>(token) * H + col] = Multiply{}(sum, static_cast<T>(0.25f));
+      *reinterpret_cast<__nv_bfloat162*>(out + token * H + col) =
+          __halves2bfloat162(Multiply{}(sum[0], T(0.25f)), Multiply{}(sum[1], T(0.25f)));
     }
   }
 }

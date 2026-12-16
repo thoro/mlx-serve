@@ -94,14 +94,18 @@ test "qwen4_cuda: dense hyper-connection up and mix match cuBLAS and the CUDA mi
     const w = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 8192, 256 }, 2, .bfloat16, 0, 0.06, key });
     const packed_w = try g.call(mlx.mlx_view, .{ w, mlx.mlx_dtype.uint32 });
     const wt = try g.transpose(w, &.{ 1, 0 });
-    for ([_]c_int{ 239, 240, 256, 257, 319, 320, 336, 513, 530, 1024, 2048, 4095, 4096, 4114, 8192, 8193 }) |n| {
+    for ([_]c_int{ 239, 240, 256, 257, 319, 320, 336, 513, 530, 1024, 2047, 2048, 2049, 4095, 4096, 4114, 8192, 8193 }) |n| {
         var t = g.scope();
         defer t.deinit();
         const offset: c_int = if (n == 257) 1 else 0;
         const raw = try t.call(mlx.mlx_random_normal, .{ &[_]c_int{n * 256 + offset}, 1, .bfloat16, 0, 1, key });
         const act = try t.reshape(try t.sliceAxis(raw, 0, offset, n * 256 + offset), &.{ 1, n, 256 });
         const streams = [_]c_int{ 1, n, 4, 2048 };
-        const normed = try t.call(mlx.mlx_random_normal, .{ &streams, 4, .bfloat16, 0, 1, key });
+        // Contiguous BF16 slices can start halfway through a packed pair.
+        const start: c_int = if (n == 513 or n == 2049) 1 else 0;
+        const len = n * 8192;
+        const buf = try t.call(mlx.mlx_random_normal, .{ &[_]c_int{len + start}, 1, .bfloat16, 0, 1, key });
+        const normed = try t.reshape(try t.sliceAxis(buf, 0, start, start + len), &streams);
         const result = try denseUpMix(s, act, packed_w, normed);
         if (n == 239 or n == 8193) {
             try std.testing.expect(result == null);
