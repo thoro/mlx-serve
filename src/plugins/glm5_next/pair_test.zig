@@ -855,6 +855,10 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
         .{ .name = "overlap", .opts = .{ .overlap = true } },
         .{ .name = "bf16+overlap", .opts = .{ .bf16 = true, .overlap = true } },
         .{ .name = "profile", .opts = .{ .profile = true } },
+        .{ .name = "half", .opts = .{ .bf16 = true, .overlap = true, .half = true } },
+        .{ .name = "reuse", .opts = .{ .bf16 = true, .overlap = true, .half = true, .reuse = true } },
+        .{ .name = "combine", .opts = .{ .overlap = true, .fuse_combine = true } },
+        .{ .name = "bf16+combine", .opts = .{ .bf16 = true, .overlap = true, .half = true, .reuse = true, .fuse_combine = true } },
     };
     var single: [2][2]Metal.Cache = undefined;
     var continuation: [2]Scores = undefined;

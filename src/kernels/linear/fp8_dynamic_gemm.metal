@@ -3,7 +3,14 @@
 // Runs are padded independently on the GPU. Scatter only live slots to their original rows.
 const uint lane = thread_index_in_simdgroup;
 const uint tile = thread_position_in_grid.z;
-const uint base = thread_position_in_grid.y * (LIMIT ? 16 : 32);
+constexpr uint TM = 16;
+constexpr uint TN = LIMIT ? 16 : 32;
+uint base = thread_position_in_grid.y * TN;
+#ifdef FP8_NAX
+using Operand = metal::conditional_t<MODE == 0, bfloat16_t, half>;
+threadgroup half4 stage[MODE == 2 ? 32 * 33 : 1];
+bool share = false;
+#endif
 const uint blocks = x_shape[1];
 const uint n = w_shape[ROUTES ? 1 : 0];
 uint expert = 0, start = tile * TM, end = x_shape[0];
@@ -17,6 +24,18 @@ if constexpr (ROUTES != 0) {
     }
     start = offs[expert] + (tile - tiles[expert]) * TM;
     end = offs[expert + 1];
+#ifdef FP8_NAX
+    if constexpr (MODE == 2) {
+        // Transpose a 4x4 grid of SIMD groups within one run. Short tails retain the direct loads.
+        const uint rel = tile - tiles[expert];
+        const uint first_tile = tile - (rel % 4);
+        share = first_tile + 4 <= uint(tiles[expert + 1]);
+        if (share) {
+            start = offs[expert] + (rel - rel % 4 + simdgroup_index_in_threadgroup) * TM;
+            base = (thread_position_in_grid.y / 4 * 4 + rel % 4) * TN;
+        }
+    }
+#endif
 }
 const size_t first = size_t(expert) * n + base;
 const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
@@ -36,36 +55,59 @@ for (uint b = 0; b < blocks; ++b) {
     const size_t si = first / 128 * blocks + b;
     // The two fragments share a scale row. Scale only the completed 128-wide F32 dots.
 #ifdef FP8_NAX
-    hcn_acc part[TM/8] = {};
+    if (share) {
+        // Four threads decode each weight row. One extra half4 per row offsets successive banks.
+        const uint tid = simdgroup_index_in_threadgroup * 32 + lane;
+        const uint wr = tid / 4, wk = (tid % 4) * 8;
+        const size_t wi = ((first + wr % TN) * blocks + b) * 32 + wk;
+        const device uint* src = (LIMIT && wr >= TN) ? (const device uint*)up : (const device uint*)w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = 0; j < 8; j += 4) {
+            const uint4 words = *(const device uint4*)(src + wi + j);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                stage[wr * 33 + wk + j + i] = fp8r_h4(words[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    hcn_acc part[2] = {};
     #pragma unroll
     for (uint k = 0; k < 32; k += 4) {
-        metal::vec<bfloat16_t, 8> wt[2];
+        metal::vec<Operand, 8> a, wt[2];
         #pragma unroll
         for (uint h = 0; h < 2; ++h) {
             #pragma unroll
             for (uint v = 0; v < 2; ++v) {
-                const size_t row = first + fm + 8 * h + (LIMIT ? 0 : v * 16);
-                const size_t wi = (row * blocks + b) * 32 + k + fn;
-                const uint word = (LIMIT && v) ? ((const device uint*)up)[wi] : ((const device uint*)w)[wi];
+                const uint wr = fm + 8 * h + v * 16;
+                const size_t wi = ((first + wr % TN) * blocks + b) * 32 + k + fn;
+                if constexpr (MODE == 0) {
+                    const uint word = (LIMIT && v) ? ((const device uint*)up)[wi] : ((const device uint*)w)[wi];
+                    bfloat16_t codes[4];
+                    fp8r_bf4(word, codes);
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) wt[v][4*h+j] = codes[j];
+                } else {
+                    const device uint* src = (LIMIT && v) ? (const device uint*)up : (const device uint*)w;
+                    const half4 codes = share ? stage[wr * 33 + k + fn] : fp8r_h4(src[wi]);
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) wt[v][4*h+j] = codes[j];
+                }
+            }
+            const uint word = x[xb[h] + k + fn];
+            if constexpr (MODE == 0) {
                 bfloat16_t codes[4];
                 fp8r_bf4(word, codes);
                 #pragma unroll
-                for (uint j = 0; j < 4; ++j) wt[v][4*h+j] = codes[j];
-            }
-        }
-        // Each 16-row fragment gets the same two decoded weight fragments in the same K order.
-        #pragma unroll
-        for (uint r = 0; r < TM/16; ++r) {
-            metal::vec<bfloat16_t, 8> a;
-            #pragma unroll
-            for (uint h = 0; h < 2; ++h) {
-                bfloat16_t codes[4];
-                fp8r_bf4(x[xb[2*r+h] + k + fn], codes);
+                for (uint j = 0; j < 4; ++j) a[4*h+j] = codes[j];
+            } else {
+                const half4 codes = fp8r_h4(word);
                 #pragma unroll
                 for (uint j = 0; j < 4; ++j) a[4*h+j] = codes[j];
             }
-            hcn_mma<bfloat16_t>(part[2*r], part[2*r+1], a, wt[0], wt[1]);
         }
+        hcn_mma<Operand>(part[0], part[1], a, wt[0], wt[1]);
     }
 #else
     simdgroup_float8x8 dot[2][4];
@@ -102,7 +144,7 @@ for (uint b = 0; b < blocks; ++b) {
         #pragma unroll
         for (uint j = 0; j < 8; ++j) {
 #ifdef FP8_NAX
-            const float d = part[2 * (h / 2) + j / 4][4 * (h % 2) + j % 4] * 65536.0f;
+            const float d = part[j / 4][4 * h + j % 4] * (MODE == 0 ? 65536.0f : 1.0f);
 #else
             const float d = dot[h][j / 2].thread_elements()[j % 2];
 #endif

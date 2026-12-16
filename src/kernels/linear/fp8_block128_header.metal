@@ -38,6 +38,13 @@ static inline void fp8r_bf4(uint u, thread bfloat16_t* o) {
   o[3] = static_cast<bfloat16_t>(b.y);
 }
 
+// Restore the exact E4M3 values before half MMA so even the smallest code is normal.
+static inline half4 fp8r_h4(uint word) {
+  half2 lo, hi;
+  fp8r_halves(word, lo, hi);
+  return half4(lo.x, hi.x, lo.y, hi.y) * half(256);
+}
+
 // Two bf16 of one word -> floats (exact).
 static inline float fp8r_bf_lo(uint u) {
   return as_type<float>(u << 16);

@@ -13,7 +13,7 @@ const q_launch = metal.Launch{ .name = "fp8_dynamic_quant", .inputs = &.{"x"}, .
 const p_launch = metal.Launch{ .name = "fp8_dynamic_gemv", .inputs = fp.gemv_inputs, .outputs = &.{"y"}, .source = fp.gemv_source, .header = fp.header, .tg_bytes = fp.max_split_blocks * 16 * 2 * @sizeOf(f32), .m1 = 128, .m2 = 128 };
 
 const g_launch = metal.Launch{ .name = "fp8_dynamic_gemm", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.gemm_source, .header = fp.header, .tg_bytes = 0, .m1 = 128, .m2 = 128 };
-const n_launch = metal.Launch{ .name = "fp8_dynamic_gemm_nax", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.gemm_source, .header = fp.nax_header, .tg_bytes = 0, .m1 = 128, .m2 = 128, .offline = false, .min_gen = 17 };
+const n_launch = metal.Launch{ .name = "fp8_dynamic_gemm_nax", .inputs = fp.gemm_inputs, .outputs = &.{"y"}, .source = fp.gemm_source, .header = fp.nax_header, .tg_bytes = 32 * 33 * 8, .m1 = 128, .m2 = 128, .offline = false, .min_gen = 17 };
 const device = @import("../../../mlx/device.zig");
 
 fn pack(x: []const u16, words: []u32) !void {
@@ -123,7 +123,7 @@ const Fault = enum { none, axes, early, route };
 const Case = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &p_launch,
-    tile: c_int = 16,
+    mode: fp.Gemm = .baseline,
     arena: std.heap.ArenaAllocator,
     arm: Arm,
     fault: Fault,
@@ -157,10 +157,10 @@ const Case = struct {
         const jobs: c_int = @intCast(z.rows * c.top());
         const n: c_int = @intCast(z.n);
         if (c.launch != &p_launch) {
-            const l = fp.gemmLaunch(jobs, c.routes(), n, c.limit(), c.tile);
+            const l = fp.gemmLaunch(jobs, c.routes(), n, c.limit());
             var g = metal.Geometry{ .grid = l.grid, .tg = l.tg };
             g.out(&.{ jobs, n }, c.dtype());
-            g.int("TM", c.tile);
+            g.int("MODE", @backingInt(c.mode));
             g.int("ROUTES", c.routes());
             g.int("LIMIT", c.limit());
             g.dtype("T", c.dtype());
@@ -277,7 +277,7 @@ const Case = struct {
                 at += 1;
             };
             starts[e + 1] = @intCast(at);
-            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + c.tile - 1, c.tile);
+            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + fp.prompt_tile - 1, fp.prompt_tile);
         }
         const sh = [_]c_int{@intCast(ids.len)};
         const sorted = try c.rig.inputRaw(.uint32, &sh, std.mem.sliceAsBytes(order));
@@ -336,7 +336,9 @@ const Case = struct {
         const routes_opt: ?fp.Routes = if (c.routes() == 0) null else blk: {
             const ids = mlx.mlx_array_new_data(c.ids.ptr, &.{ @intCast(c.shape.rows), c.routes() }, 2, .uint32);
             defer _ = mlx.mlx_array_free(ids);
-            break :blk try fp.Routes.initForBank(ids, c.routes(), c.rig.stream());
+            var routed = try fp.Routes.initForBank(ids, c.routes(), c.rig.stream());
+            routed.mode = c.mode;
+            break :blk routed;
         };
         defer if (routes_opt) |r| r.deinit();
         const w = fp.Weight{ .codes = c.args[1], .grid = c.args[2] };
@@ -355,6 +357,7 @@ const served = &[_]Shape{
 };
 const gemm_served = &[_]Shape{
     .{ .rows = 17, .n = 256, .k = 256 }, .{ .rows = 33, .n = 128, .k = 512 },
+    .{ .rows = 79, .n = 256, .k = 256 },
 };
 const dense_served = served ++ [_]Shape{
     .{ .rows = 8, .n = 4096, .k = 2048 }, .{ .rows = 8, .n = 8192, .k = 128 },
@@ -371,13 +374,14 @@ pub fn register(set: *kc.Set) !void {
         .served = served ++ gemm_served,
         .nan = .{ .stated = "nonfinite BF16 poisons its 128-column block with zero codes and a NaN scale" },
     }, null);
-    inline for (.{ &p_launch, &g_launch, &n_launch, &n_launch }, .{ 16, 16, 16, 32 }) |launch, tile| {
+    inline for (.{ &p_launch, &g_launch, &n_launch, &n_launch, &n_launch }, .{ fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.baseline, fp.Gemm.half, fp.Gemm.reuse }) |launch, mode| {
         inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
+            if (mode != .baseline and arm != .gate and arm != .down) continue;
             inline for (.{ Fault.none, Fault.axes, Fault.early, Fault.route }) |fault| {
                 if (fault != .none and !(arm == .partial and fault != .route) and !(arm == .down and fault == .route)) continue;
-                const c = Case{ .launch = launch, .tile = tile, .rig = metal.Rig.init(set.a), .arena = std.heap.ArenaAllocator.init(set.a), .arm = arm, .fault = fault };
+                const c = Case{ .launch = launch, .mode = mode, .rig = metal.Rig.init(set.a), .arena = std.heap.ArenaAllocator.init(set.a), .arm = arm, .fault = fault };
                 try set.add(Case, c, .{
-                    .name = "fp8 dynamic " ++ (if (launch == &p_launch) "" else if (launch == &g_launch) "gemm " else if (tile == 32) "nax32 " else "nax ") ++ @tagName(arm) ++ if (fault == .none) "" else " control " ++ @tagName(fault),
+                    .name = "fp8 dynamic " ++ (if (launch == &p_launch) "" else if (launch == &g_launch) "gemm " else "nax ") ++ (if (mode == .baseline) "" else @tagName(mode) ++ " ") ++ @tagName(arm) ++ if (fault == .none) "" else " control " ++ @tagName(fault),
                     .accum = .f32,
                     .depth = depth,
                     .out = if (c.dtype() == .float32) .f32 else .bf16,
@@ -401,9 +405,8 @@ test "fp8 dynamic: contract gate controls and shipped wrappers" {
     try register(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
-    const families: usize = if (device.naxAvailable()) 4 else 2;
-    try t.expectEqual(2 + 5 * families, tally.passed);
-    try t.expectEqual(3 * families, tally.caught);
+    try t.expectEqual(@as(usize, if (device.naxAvailable()) 21 else 12), tally.passed);
+    try t.expectEqual(@as(usize, if (device.naxAvailable()) 11 else 6), tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null or (k.spec.nax and !device.naxAvailable())) continue;
         if (k.spec.out == .u32) try drift(Quant, k) else try drift(Case, k);
@@ -419,6 +422,14 @@ fn drift(comptime C: type, k: kc.gates.Kernel) !void {
         const y = try c.wrapper();
         defer _ = mlx.mlx_array_free(y);
         try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{y}));
+        if (C == Case and c.mode != .baseline) {
+            const mode = c.mode;
+            c.mode = .baseline;
+            defer c.mode = mode;
+            const baseline = try c.wrapper();
+            defer _ = mlx.mlx_array_free(baseline);
+            try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{baseline}));
+        }
     }
 }
 
@@ -426,11 +437,11 @@ test "fp8 dynamic: every served dispatch fits M1 through M5" {
     const a = t.allocator;
     var errors: std.ArrayList(u8) = .empty;
     defer errors.deinit(a);
-    for ([_]*const metal.Launch{ &g_launch, &n_launch, &n_launch }, [_]c_int{ 16, 16, 32 }) |launch, tile| {
+    for ([_]*const metal.Launch{ &g_launch, &n_launch, &n_launch, &n_launch }, [_]fp.Gemm{ .baseline, .baseline, .half, .reuse }) |launch, mode| {
         for ([_]usize{ 17, 31, 32, 33, 512, 2048, 4096, 8192, 16384 }) |rows| {
             const z = Shape{ .rows = rows, .n = 4096, .k = 8192 };
             inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
-                const c = Case{ .launch = launch, .tile = tile, .rig = metal.Rig.init(a), .arena = std.heap.ArenaAllocator.init(a), .arm = arm, .fault = .none };
+                const c = Case{ .launch = launch, .mode = mode, .rig = metal.Rig.init(a), .arena = std.heap.ArenaAllocator.init(a), .arm = arm, .fault = .none };
                 try limits(launch, z, c.geometry(z).?, &errors);
             }
         }
@@ -522,12 +533,14 @@ test "fp8 dynamic: prompt blocks use packed codes for a whole chunk including ev
     }
 }
 
-test "fp8 dynamic: two NAX row fragments halve the tile count without losing ragged expert tails" {
-    try t.expectEqual(16, fp.tileRows(false, true));
-    try t.expectEqual(16, fp.tileRows(true, false));
-    try t.expectEqual(32, fp.tileRows(true, true));
+test "fp8 dynamic: shared weights keep 16-row run boundaries and four complete SIMD groups" {
     for ([_]c_int{ 17, 32, 33, 4096, 16384 }) |rows| {
-        try t.expectEqual(@divTrunc(rows + 31, 32), fp.gemmLaunch(rows, 0, 4096, 0, 32).grid[2]);
-        try t.expectEqual(@divTrunc(8 * rows + 31, 32) + @min(8 * rows, 288), fp.gemmLaunch(8 * rows, 288, 1024, 10, 32).grid[2]);
+        try t.expectEqual(@divTrunc(rows + 15, 16), fp.gemmLaunch(rows, 0, 4096, 0).grid[2]);
+        for ([_]c_int{ 0, 10 }) |limit| {
+            const l = fp.gemmLaunch(8 * rows, 288, 1024, limit);
+            try t.expectEqual(@divTrunc(8 * rows + 15, 16) + @min(8 * rows, 288), l.grid[2]);
+            try t.expectEqual(4, l.tg[1]);
+            try t.expectEqual(0, @rem(l.grid[1], l.tg[1]));
+        }
     }
 }

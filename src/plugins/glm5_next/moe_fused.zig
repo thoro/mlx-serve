@@ -42,30 +42,72 @@ fn ql(l: Linear) glm5.QBank {
     return .{ .w = l.w, .s = l.s, .b = l.b, .bits = l.bits, .gs = l.group_size };
 }
 
-/// A local dense/shared FFN or a bank with [rows,top] route IDs. Sum ranks before rounding or weighting slots.
+/// The one-row path sums each F32 partial across ranks before weighting.
 pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight) !Array {
-    return fp8PartialsTimed(s, x, ids, gate, up, down, null);
+    return fp8PartialsTimed(s, x, ids, gate, up, down, .{});
 }
 
-pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight, profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile) !Array {
-    const routes = if (ids) |v| try fp.Routes.initForBank(v, mlx.getShape(gate.codes)[0], s) else null;
+pub const Prompt = struct {
+    profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile = null,
+    quant: ?Array = null,
+    mode: fp.Gemm = .baseline,
+    dtype: mlx.mlx_dtype = .float32,
+};
+
+pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight, prompt: Prompt) !Array {
+    const profile = prompt.profile;
+    var routes = if (ids) |v| try fp.Routes.initForBank(v, mlx.getShape(gate.codes)[0], s) else null;
+    if (routes) |*r| r.mode = prompt.mode;
     defer if (routes) |r| r.deinit();
     if (profile) |p| if (routes) |r| {
         if (r.starts) |a| try p.mark(.moe_sort, &.{ r.order.?, a[0], a[1] }) else if (r.order) |order| try p.mark(.moe_sort, &.{order});
     };
-    const q = try fp.quantize(x, ids != null, s);
-    defer _ = mlx.mlx_array_free(q);
-    if (profile) |p| try p.mark(.moe_quant, &.{q});
+    const q = prompt.quant orelse try fp.quantize(x, ids != null, s);
+    defer if (prompt.quant == null) {
+        _ = mlx.mlx_array_free(q);
+    };
+    if (prompt.quant == null) if (profile) |p| try p.mark(.moe_quant, &.{q});
     const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
     defer _ = mlx.mlx_array_free(mid);
     if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
     const hidden = try fp.quantize(mid, ids != null, s);
     defer _ = mlx.mlx_array_free(hidden);
     if (profile) |p| try p.mark(.moe_quant, &.{hidden});
-    const result = try fp.project(hidden, down, null, routes, 0, .float32, s);
+    const result = try fp.project(hidden, down, null, routes, 0, prompt.dtype, s);
     errdefer _ = mlx.mlx_array_free(result);
     if (profile) |p| try p.mark(.moe_down, &.{result});
     return result;
+}
+
+pub const combine_source = @import("../../mlx/kernels.zig").source("plugins/glm5_next/kernels/combine.metal");
+pub const combine_inputs: []const [*:0]const u8 = &.{ "down", "weights", "shared" };
+var combine_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn combine(s: mlx.mlx_stream, down: Array, weights: Array, shared: Array, dt: mlx.mlx_dtype) !Array {
+    const block = @import("../../sdk/quant/fp8_block128.zig");
+    const sh = mlx.getShape(shared);
+    const ws = mlx.getShape(weights);
+    const ds = mlx.getShape(down);
+    if (!mlx.streamIsGpu(s) or sh.len != 2 or ws.len != 2 or ds.len != 2 or
+        sh[0] != ws[0] or sh[0] < 2 or ws[1] < 1 or ws[1] > 8 or @rem(sh[1], 4) != 0 or
+        ds[0] != sh[0] * ws[1] or ds[1] != sh[1] or (dt != .float32 and dt != .bfloat16)) return error.InvalidFp8Combine;
+    for ([_]Array{ down, weights, shared }) |v| if (mlx.mlx_array_dtype(v) != .float32) return error.InvalidFp8Combine;
+    const k = try block.kernel(&combine_kernel, "glm5_fp8_combine", combine_inputs, "out", combine_source, "");
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, sh.ptr, sh.len, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(sh[1], 4), sh[0], 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(128, @divExact(sh[1], 4)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOP", ws[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+    return block.applyKernel(k, c, &.{ down, weights, shared }, s);
+}
+
+pub fn combineOps(g: *@import("../../mlx/ops.zig").Graph, routed: Array, weights: Array, shared: Array) !Array {
+    const ws = mlx.getShape(weights);
+    const slots = try g.reshape(routed, &.{ ws[0], ws[1], -1 });
+    const weighted = try g.mul(slots, try g.reshape(weights, &.{ ws[0], ws[1], 1 }));
+    return g.add(try g.sum(weighted, 1, false), shared);
 }
 
 test "fp8 dynamic: GLM shared and routed down stay unweighted F32 before the rank sum" {

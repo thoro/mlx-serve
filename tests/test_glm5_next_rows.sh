@@ -7,7 +7,7 @@ if [[ -z ${GLM5_PAIR_URL:-} ]]; then echo "SKIP: GLM5_PAIR_URL not set"; exit 0;
 case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
-    wide|overlap|tile32) width=16384 ;;
+    wide|overlap|twolink|half|reuse|combine) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}

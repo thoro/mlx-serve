@@ -2,7 +2,11 @@
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const Profile = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile;
+const prefill = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig");
+const Options = prefill.Options;
+const Profile = prefill.Profile;
+const moe = @import("moe_fused.zig");
+const device = @import("../../mlx/device.zig");
 const Graph = @import("../../mlx/ops.zig").Graph;
 const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
@@ -18,10 +22,22 @@ fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bo
     return g.adopt(.{ .ctx = out.ctx });
 }
 
+fn transport(opts: Options, rows: c_int) mlx.mlx_dtype {
+    return if (opts.narrow(@intCast(rows))) .bfloat16 else .float32;
+}
+
+fn expandF32(opts: Options, rows: c_int) bool {
+    return rows > 16 and transport(opts, rows) == .float32;
+}
+
+fn sharedQuant(rows: c_int) bool {
+    return rows > 16;
+}
+
 fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
     const dist = &m.dist.?;
-    const narrow = m.pair_options.narrow(@intCast(rows));
-    const input = try g.astype(part, if (narrow) .bfloat16 else .float32);
+    const dt = transport(m.pair_options, rows);
+    const input = if (mlx.mlx_array_dtype(part) == dt) part else try g.astype(part, dt);
     if (m.profile) |p| {
         try p.mark(.sum_cast, &.{input});
         // Rendezvous on a scalar after both GPU inputs are ready. The payload timing then excludes peer skew.
@@ -36,7 +52,8 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
         // Queue the CPU result alone. Enqueueing its GPU consumer here would block the next span.
         try @import("../../mlx/ops.zig").asyncMany(&.{full});
     }
-    const result = if (narrow) full else try g.astype(full, .bfloat16);
+    // Wide mHC rounds a full F32 sum in the expand load. Deferred hcPre still needs BF16.
+    const result = if (dt == .bfloat16 or expandF32(m.pair_options, rows)) full else try g.astype(full, .bfloat16);
     if (m.profile) |p| try p.mark(.sum_cast, &.{result});
     return result;
 }
@@ -45,14 +62,14 @@ fn weight(l: anytype) fp.Weight {
     return .{ .codes = l.w, .grid = l.s };
 }
 
-/// The absorbed DSA output is column split. Leave the down projection unrounded.
+/// The column-split DSA output is already the rank partial.
 pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
     const q = try g.adopt(try fp.quantize(row, false, m.s));
-    const part = try g.adopt(try fp.project(q, weight(o), null, null, 0, .float32, m.s));
+    const part = try g.adopt(try fp.project(q, weight(o), null, null, 0, transport(m.pair_options, rows), m.s));
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
 
@@ -62,8 +79,8 @@ pub fn attention(m: *const trunk.Model, part: Array) !Array {
     return g.escape(try sum(&g, m, part, mlx.getShape(part)[1]));
 }
 
-fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, profile: ?*Profile) !Array {
-    return g.adopt(try @import("moe_fused.zig").fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), profile));
+fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) !Array {
+    return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
 pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
@@ -73,7 +90,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     const row = try g.reshape(x, &.{ rows, -1 });
     const y = switch (lw.mlp) {
         .dense => |*w| blk: {
-            const local = try partials(&g, row, null, w, null);
+            const local = try partials(&g, row, null, w, .{ .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
             break :blk try sum(&g, m, local, rows);
         },
@@ -90,14 +107,18 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
             const weights = try g.mulScalar(try g.div(picked, denom), route.scale);
 
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
-            const routed = try partials(&g, row, ids, w, m.profile);
-            const shared = try partials(&g, row, null, &w.shared.?, m.profile);
+            // The shared and routed gate inputs have identical packed blocks above GEMV width.
+            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantize(row, true, m.s)) else null;
+            if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
+            const mode = if (q != null) m.pair_options.gemm(@intCast(rows), device.naxAvailable()) else .baseline;
+            const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
+            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q });
             if (rows > 1) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
-                const slots = try g.reshape(routed, &.{ rows, k, -1 });
-                const weighted = try g.mul(slots, try g.reshape(weights, &.{ rows, k, 1 }));
-                const total = try g.sum(weighted, 1, false);
-                const local = try g.add(total, shared);
+                const local = if (m.pair_options.combine(@intCast(rows)))
+                    try g.adopt(try moe.combine(m.s, routed, weights, shared, transport(m.pair_options, rows)))
+                else
+                    try moe.combineOps(&g, routed, weights, shared);
                 if (m.profile) |p| try p.mark(.moe_combine, &.{local});
                 break :blk try sum(&g, m, local, rows);
             }
@@ -136,8 +157,8 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     var profile: Profile = undefined;
     if (f.rows > 1) {
         const opts = m.pair_options;
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d}\n", .{
-            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, @import("../../mlx/device.zig").naxAvailable(), fp.promptTile(),
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={}\n", .{
+            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, device.naxAvailable(), fp.prompt_tile, @tagName(opts.gemm(f.rows, device.naxAvailable())), opts.combine(f.rows),
         });
         if (opts.profile) {
             profile = .{};
@@ -159,4 +180,18 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(h));
     if (m.profile) |p| p.report(m.dist.?.rank, st.slots.positions[0], f.rows);
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(h).ctx };
+}
+
+test "glm5_next pair: only 17+ row spans reuse packed inputs and consume F32 sums in expand" {
+    const t = std.testing;
+    for ([_]u32{ 1, 2, 16, 17, 2048 }) |rows| {
+        const f32_sum = Options{};
+        const bf16_sum = Options{ .bf16 = true };
+        try t.expectEqual(rows > 16, sharedQuant(@intCast(rows)));
+        try t.expectEqual(sharedQuant(@intCast(rows)), std.meta.eql(fp.activation(@intCast(rows), true, 32), fp.activation(@intCast(rows), false, 32)));
+        try t.expectEqual(rows > 16, expandF32(f32_sum, @intCast(rows)));
+        try t.expect(!expandF32(bf16_sum, @intCast(rows)));
+        try t.expectEqual(mlx.mlx_dtype.float32, transport(f32_sum, @intCast(rows)));
+        try t.expectEqual(if (rows == 1) mlx.mlx_dtype.float32 else mlx.mlx_dtype.bfloat16, transport(bf16_sum, @intCast(rows)));
+    }
 }

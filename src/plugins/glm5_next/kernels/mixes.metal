@@ -38,12 +38,24 @@ ssp[sg][lane] = ss;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid < 8) {
     float acc = 0.0f;
-    for (uint g = 0; g < SG; ++g)
-        for (uint l = 0; l < 32; ++l) {
-            const short q = short(l / 4);
-            if ((q & 4) + short((l / 2) % 4) == short(tid)) acc += ssp[g][l];
+    if constexpr (PAIR) {
+        // Four lanes per matrix row in ascending lane order.
+        const uint l = ((tid & 4) << 2) + ((tid & 3) << 1);
+        for (uint g = 0; g < SG; ++g) {
+            acc += ssp[g][l];
+            acc += ssp[g][l + 1];
+            acc += ssp[g][l + 8];
+            acc += ssp[g][l + 9];
         }
-    rowss[tid] = acc;
+        rowss[tid] = metal::precise::rsqrt(acc / float(K) + eps[0]);
+    } else {
+        for (uint g = 0; g < SG; ++g)
+            for (uint l = 0; l < 32; ++l) {
+                const short q = short(l / 4);
+                if ((q & 4) + short((l / 2) % 4) == short(tid)) acc += ssp[g][l];
+            }
+        rowss[tid] = acc;
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid < 8 * MIX) {
@@ -53,6 +65,6 @@ if (tid < 8 * MIX) {
     if (gr < rows) {
         float acc = 0.0f;
         for (uint g = 0; g < SG; ++g) acc += part[g][row][col];
-        mixes[(size_t)gr * MIX + col] = acc * metal::precise::rsqrt(rowss[row] / float(K) + eps[0]);
+        mixes[(size_t)gr * MIX + col] = acc * (PAIR ? rowss[row] : metal::precise::rsqrt(rowss[row] / float(K) + eps[0]));
     }
 }

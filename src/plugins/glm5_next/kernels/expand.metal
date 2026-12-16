@@ -3,7 +3,7 @@ const uint row = thread_position_in_grid.y;
 if (d4 >= uint(D / 4)) return;
 const auto pr = post + row * HC;
 const auto cb = comb + row * HC * HC;
-const float4 xv = float4(*(const device vec<T, 4>*)(x + (size_t)row * D + 4 * d4));
+const float4 xv = float4(vec<T, 4>(*(const device vec<X, 4>*)(x + (size_t)row * D + 4 * d4)));
 float4 sv[HC];
 for (int j = 0; j < HC; ++j)
     sv[j] = float4(*(const device vec<T, 4>*)(res + ((size_t)row * HC + j) * D + 4 * d4));

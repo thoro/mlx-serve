@@ -10,9 +10,28 @@ pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
     profile: bool = false,
+    half: bool = false,
+    reuse: bool = false,
+    fuse_combine: bool = false,
 
     pub fn read() Options {
-        return .{ .bf16 = env.on(.GLM5_TP_BF16), .overlap = env.on(.GLM5_TP_OVERLAP), .profile = env.on(.GLM5_TP_PROFILE) };
+        return .{
+            .bf16 = env.on(.GLM5_TP_BF16),
+            .overlap = env.on(.GLM5_TP_OVERLAP),
+            .profile = env.on(.GLM5_TP_PROFILE),
+            .half = env.on(.GLM5_TP_HALF),
+            .reuse = env.on(.GLM5_TP_REUSE),
+            .fuse_combine = env.on(.GLM5_TP_COMBINE),
+        };
+    }
+
+    pub fn gemm(o: Options, rows: u32, nax: bool) @import("../../quant/fp8_dynamic.zig").Gemm {
+        if (!nax or rows <= 16 or !o.half) return .baseline;
+        return if (o.reuse) .reuse else .half;
+    }
+
+    pub fn combine(o: Options, rows: u32) bool {
+        return o.fuse_combine and rows > 16;
     }
 
     pub fn wire(o: Options) i32 {
@@ -151,4 +170,31 @@ test "glm5_next pair: preserve the wait and payload time for each ordered sum" {
     try std.testing.expectEqual(2, p.sums.items.len);
     try std.testing.expectEqual(900, p.sums.items[0].wait_ns);
     try std.testing.expectEqual(500, p.sums.items[1].transfer_ns);
+}
+
+test "glm5_next pair: routed GEMM experiments only run on prompt tiles on NAX" {
+    const half = env.override(.GLM5_TP_HALF, "1");
+    defer half.restore();
+    const reuse = env.override(.GLM5_TP_REUSE, "0");
+    defer reuse.restore();
+    const opts = Options.read();
+    try std.testing.expectEqual(.baseline, opts.gemm(16, true));
+    try std.testing.expectEqual(.baseline, opts.gemm(2048, false));
+    try std.testing.expectEqual(.half, opts.gemm(17, true));
+    const both = env.override(.GLM5_TP_REUSE, "1");
+    defer both.restore();
+    try std.testing.expectEqual(.reuse, Options.read().gemm(8192, true));
+    try std.testing.expectEqual(.baseline, (Options{ .reuse = true }).gemm(8192, true));
+    try std.testing.expectEqual((Options{}).wire(), (Options{ .half = true, .reuse = true }).wire());
+}
+
+test "glm5_next pair: fused transport leaves per-expert decode and short GEMV spans alone" {
+    const marked = env.override(.GLM5_TP_COMBINE, "1");
+    defer marked.restore();
+    const opts = Options.read();
+    try std.testing.expect(!opts.combine(1));
+    try std.testing.expect(!opts.combine(16));
+    try std.testing.expect(opts.combine(17));
+    try std.testing.expect(opts.combine(8192));
+    try std.testing.expect(!(Options{}).combine(2048));
 }

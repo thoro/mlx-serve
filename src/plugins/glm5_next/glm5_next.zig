@@ -103,6 +103,7 @@ fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", HC));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SG", MIXES_SG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAIR", @intFromBool(pair)));
     const inputs = [_]mlx.mlx_array{ stream, fn_rows, params, eps_a };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -380,6 +381,15 @@ var expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// `post * x + comb^T @ stream`, in f32, back to the stream's dtype: the new stream.
 pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return expandOps(s, x, stream, c);
+    var xc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xc);
+    try mlx.check(mlx.mlx_astype(&xc, x, mlx.mlx_array_dtype(stream), s));
+    return expandPair(s, xc, stream, c);
+}
+
+/// The pair can supply its F32 sum directly. Round to the stream dtype before the first FMA.
+pub fn expandPair(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return expandOps(s, x, stream, c);
     const sh = mlx.getShape(stream);
     const dt = mlx.mlx_array_dtype(stream);
     const kern = expand_kernel orelse blk: {
@@ -394,18 +404,16 @@ pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *co
         expand_kernel = k;
         break :blk k;
     };
-    var xc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xc);
-    try mlx.check(mlx.mlx_astype(&xc, x, dt, s));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(sh[3], 4), sh[0] * sh[1], 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(256, @divTrunc(sh[3], 4)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "X", mlx.mlx_array_dtype(x)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", HC));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
-    const inputs = [_]mlx.mlx_array{ xc, stream, c.post, c.comb };
+    const inputs = [_]mlx.mlx_array{ x, stream, c.post, c.comb };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -1521,6 +1529,13 @@ test "glm5 mHC mixes and expand kernels match the op chain" {
         if (mlx.streamIsGpu(s)) {
             const a = try readF32(got, s, alloc);
             defer alloc.free(a);
+            if (rows >= MIXES_KERNEL_MIN_ROWS) {
+                const prompt = try mixes(s, stream, fn_rows, 1e-5, true);
+                defer _ = mlx.mlx_array_free(prompt);
+                const same = try readF32(prompt, s, alloc);
+                defer alloc.free(same);
+                try testing.expectEqualSlices(f32, a, same);
+            }
             const ssv = try readF32(stream, s, alloc);
             defer alloc.free(ssv);
             const K: usize = @intCast(HC * d);
@@ -1548,6 +1563,13 @@ test "glm5 mHC mixes and expand kernels match the op chain" {
         defer _ = mlx.mlx_array_free(out);
         const of = try readF32(out, s, alloc);
         defer alloc.free(of);
+        if (case.pair) {
+            const direct = try expandPair(s, xf, stream, &c);
+            defer _ = mlx.mlx_array_free(direct);
+            const fused = try readF32(direct, s, alloc);
+            defer alloc.free(fused);
+            try testing.expectEqualSlices(f32, of, fused);
+        }
         const xs = try readF32(x, s, alloc);
         defer alloc.free(xs);
         const ss = try readF32(stream, s, alloc);

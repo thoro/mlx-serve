@@ -185,7 +185,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
     if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
-    const res = try glm5.expand(m.s, out, stream.*, &c);
+    const res = if (m.dist != null) try glm5.expandPair(m.s, out, stream.*, &c) else try glm5.expand(m.s, out, stream.*, &c);
     _ = mlx.mlx_array_free(stream.*);
     stream.* = res;
     if (m.profile) |p| try p.mark(.mhc, &.{res});
