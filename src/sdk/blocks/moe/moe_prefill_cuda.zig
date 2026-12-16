@@ -26,11 +26,11 @@ fn sharedBytes() c_int {
 
 const HEADER = kernelSource("kernels/moe/moe_prefill_cuda_header.cu");
 
-// Grid (THREADS * N/128, E, splits): CTA (nt, e, z) computes y columns [nt*128, +128) for expert e's
+// Logical grid after msv_expert_block: CTA (nt, e, z) computes y columns [nt*128, +128) for expert e's
 // rows in 64-row tiles z, z+splits, ...
 const SOURCE = kernelSource("kernels/moe/moe_prefill_cuda.cu");
 
-// Grid (THREADS * I/64, E, splits): CTA (nt, e, z) computes act columns [nt*64, +64) of expert e's rows,
+// Logical CTA (nt, e, z) computes act columns [nt*64, +64) of expert e's rows,
 // B rows 0-63 from the gate bank and 64-127 from the up bank; x rows come through the routing map `rows`.
 // The epilogue is the chain's: each projection rounded to T, gate times its expert scale, then
 // silu(g) * u with MLX's own functors in that order.
@@ -409,6 +409,7 @@ test "moe_prefill_cuda: the sorted expert GEMM is bit-identical to gather_qmm (n
         .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .k = 640, .n = 2560, .rows = 700 },
         .{ .fmt = .mxfp8, .mode = "mxfp8", .group = 32, .bits = 8, .k = 2560, .n = 640, .rows = 1300 },
         .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .k = 256, .n = 128, .rows = 128 },
+        .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .k = 512, .n = 2048, .rows = 4114 },
     };
     const E: c_int = 32;
     for (cases, 0..) |cs, ci| {
@@ -705,17 +706,18 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
     if (!mlx.cudaAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const E: c_int = 32;
-    const K: c_int = 2560;
-    const I: c_int = 640;
     const T_: c_int = 130;
     const TOPK = 10;
     const R: c_int = T_ * TOPK;
-    const cases = [_]struct { fmt: Format, mode: [*:0]const u8, group: c_int, bits: c_int, gscale: bool }{
+    const cases = [_]struct { fmt: Format, mode: [*:0]const u8, group: c_int, bits: c_int, gscale: bool, k: c_int = 2560, i: c_int = 640 }{
         .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .gscale = true },
         .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .gscale = false },
         .{ .fmt = .mxfp8, .mode = "mxfp8", .group = 32, .bits = 8, .gscale = true },
+        .{ .fmt = .nvfp4, .mode = "nvfp4", .group = 16, .bits = 4, .gscale = true, .k = 2048, .i = 512 },
     };
     for (cases, 0..) |cs, ci| {
+        const K = cs.k;
+        const I = cs.i;
         var arrs: [16]mlx.mlx_array = undefined;
         var na: usize = 0;
         defer for (arrs[0..na]) |a| {

@@ -827,3 +827,16 @@ test "qwen4_cuda: kernel contract for dense prefill on sm_121" {
     const mix: kc.limits.CudaLaunch = .{ .name = "qwen4_up_mix", .threads = prefill.threads };
     try std.testing.expectEqual(0, try kc.limits.cuda(mix, .{ .regs = gb10.regs_thread, .static = 3 * 256 * 32 * 2 }, gb10, &notes, std.testing.allocator));
 }
+
+test "qwen4_cuda: kernel contract for clef W4A4 on sm_121" {
+    const w4a4 = @import("w4a4.zig");
+    const gb10 = kc.limits.target(121).?;
+    var notes: std.ArrayList(u8) = .empty;
+    defer notes.deinit(std.testing.allocator);
+    for (w4a4.names, 0..) |name, i| {
+        const launch: kc.limits.CudaLaunch = .{ .name = name, .threads = w4a4.threads };
+        // Include the CUDA module's 1 KiB static allocation in each block.
+        const shared: u32 = 1024 + if (i == 0) @as(u32, 16) else 2 * 192 * 18 * 4 + 8;
+        try std.testing.expectEqual(0, try kc.limits.cuda(launch, .{ .regs = gb10.regs_thread, .static = shared }, gb10, &notes, std.testing.allocator));
+    }
+}

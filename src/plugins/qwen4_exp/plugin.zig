@@ -261,6 +261,11 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
     });
     errdefer m.trunk.deinit();
+    if (config.of(ctx.parsed).modelopt and @import("../../env.zig").on(.MLX_SERVE_CLEF_W4A4) and ctx.dir.has("joint_head_config.json")) {
+        if (!Trunk.gb10()) return error.ClefW4A4RequiresGB10;
+        m.trunk.w4a4 = true;
+        log.warn("[clef] experimental W4A4 routed experts enabled (lossy)\n", .{});
+    }
     const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     if (requested != .off) {
         m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {

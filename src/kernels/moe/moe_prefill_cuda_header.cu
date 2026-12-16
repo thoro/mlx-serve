@@ -29,6 +29,18 @@ __device__ __forceinline__ float msv_e4m3(uint32_t s) {
   return __half2float(*reinterpret_cast<__half*>(&h));
 }
 __device__ __forceinline__ float msv_ue8m0(uint32_t s) { return s == 0 ? __int_as_float(0x00400000) : __int_as_float(s << 23); }
+// Adjacent row splits can reuse an expert's weight tiles in L2.
+struct MsvExpertBlock { uint32_t expert, split; };
+template<bool Group>
+__device__ __forceinline__ MsvExpertBlock msv_expert_block() {
+#if __CUDA_ARCH__ == 1210
+  if constexpr (Group) {
+    const uint32_t i = blockIdx.z * gridDim.y + blockIdx.y;
+    return {i / gridDim.z, i % gridDim.z};
+  }
+#endif
+  return {blockIdx.y, blockIdx.z};
+}
 // Rows [begin, end) of sorted `inds` equal to e: warp 0 runs a 32-ary search, a few rounds of loads.
 __device__ __forceinline__ void msv_expert_range(const uint32_t* inds, int R, uint32_t e, int* range) {
   const int lane = threadIdx.x & 31;
