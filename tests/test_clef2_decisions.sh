@@ -5,11 +5,12 @@ cd "$(dirname "$0")"
 python3 - "${CLEF_HTTP_URL:-http://127.0.0.1:8080}" <<'PY'
 import base64
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
 
-model = 'Cloudflare/clef-2'
+model = os.environ.get('CLEF_TEST_MODEL', 'Cloudflare/clef-2')
 fixtures = Path('fixtures/clef')
 
 def request(path, body=None):
