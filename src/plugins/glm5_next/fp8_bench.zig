@@ -192,10 +192,16 @@ fn finite(y: Array) !void {
         .float32 => for (mlx.mlx_array_data_float32(y).?[0..len]) |v| {
             if (!std.math.isFinite(v)) return error.NonFiniteOutput;
         },
-        .uint32 => for (0..len / 33) |i| {
-            if (!std.math.isFinite(@as(f32, @bitCast(mlx.mlx_array_data_uint32(y).?[33 * i + 32])))) return error.NonFiniteOutput;
-        },
+        .uint32 => try finiteScales(mlx.mlx_array_data_uint32(y).?[0..len], @intCast(mlx.getShape(y)[2])),
         else => return error.UnexpectedDtype,
+    }
+}
+
+fn finiteScales(words: []const u32, stride: usize) !void {
+    const blocks = @divExact(words.len, stride);
+    for (0..blocks) |i| {
+        const index = if (stride == 33) 33 * i + 32 else 64 * blocks + i;
+        if (!std.math.isFinite(@as(f32, @bitCast(words[index])))) return error.NonFiniteOutput;
     }
 }
 
@@ -478,4 +484,13 @@ test "glm5_next FP8 rank microbenchmark" {
 test "fp8 dynamic: benchmark refuses a routed allocation that would cross the process budget" {
     try checkBudget(128 << 20);
     try t.expectError(error.Fp8BenchMemory, checkBudget(800 << 20));
+}
+
+test "fp8 dynamic: benchmark checks the scale plane of predecoded rows" {
+    var words: [32 * 65]u32 = @splat(0);
+    words[32] = 0x7fc00000;
+    try t.expectError(error.NonFiniteOutput, finiteScales(words[0 .. 32 * 33], 33));
+    try finiteScales(&words, 65);
+    words[32 * 64] = 0x7fc00000;
+    try t.expectError(error.NonFiniteOutput, finiteScales(&words, 65));
 }

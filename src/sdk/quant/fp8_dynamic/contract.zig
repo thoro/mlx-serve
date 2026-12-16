@@ -67,9 +67,9 @@ const Quant = struct {
         const blocks: c_int = @intCast(z.k / 128);
         const rows: c_int = @intCast(z.rows);
         var g = metal.Geometry{ .grid = .{ 32, rows * blocks, 1 }, .tg = .{ 32, 1, 1 }, .poison = 12345 };
-        const tile = if (c.routed) 1 else rows;
-        g.int("TILE", tile);
-        g.out(&.{ rows, blocks, if (tile == 1) 33 else 65 }, .uint32);
+        const layout = fp.activation(rows, c.routed, blocks);
+        g.int("TILE", layout.tile);
+        g.out(&.{ rows, blocks, layout.words }, .uint32);
         return g;
     }
     pub fn prepare(c: *Quant, z: Shape, fill: spec.Fill, seed: u64) !bool {
@@ -84,10 +84,10 @@ const Quant = struct {
         if (fill == .nonfinite) plant(x, z.k);
         c.rig.a.free(c.words);
         c.words = &.{};
-        const wide = !c.routed and z.rows > 1;
+        const layout = fp.activation(@intCast(z.rows), c.routed, @intCast(z.k / 128));
         const blocks = x.len / 128;
-        c.words = try a.alloc(u32, blocks * @as(usize, if (wide) 65 else 33));
-        if (wide) {
+        c.words = try a.alloc(u32, blocks * @as(usize, @intCast(layout.words)));
+        if (layout.tile != 0) {
             const q = try a.alloc(u32, blocks * 33);
             defer a.free(q);
             try pack(x, q);
@@ -189,10 +189,11 @@ const Case = struct {
             }
         }
         try pack(x, c.q);
-        const wide = c.routes() == 0 and rows > 1;
+        const layout = fp.activation(@intCast(rows), c.routes() != 0, @intCast(blocks));
+        const wide = layout.tile != 0;
         const words = if (wide) try a.alloc(u32, rows * blocks * 65) else c.q;
         if (wide) expand(c.q, rows, words);
-        c.args[0] = try c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks), if (wide) 65 else 33 }, std.mem.sliceAsBytes(words));
+        c.args[0] = try c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks), layout.words }, std.mem.sliceAsBytes(words));
         const experts = c.top();
         c.codes = try a.alloc(u8, experts * z.n * z.k);
         c.scales = try a.alloc(f32, experts * (z.n / 128) * blocks);
@@ -296,6 +297,9 @@ const served = &[_]Shape{
     .{ .rows = 1, .n = 128, .k = 4096 }, .{ .rows = 8, .n = 128, .k = 13 * 128 },
     .{ .rows = 2, .n = 128, .k = 1536 }, .{ .rows = 8, .n = 128, .k = 17 * 128 },
 };
+const dense_served = served ++ [_]Shape{
+    .{ .rows = 8, .n = 4096, .k = 2048 }, .{ .rows = 8, .n = 8192, .k = 128 },
+};
 const edges = [3]spec.Tile{ .{ .size = 4 }, .{ .size = 128, .min = 128, .step = 128 }, .{ .size = 128, .min = 128, .step = 128 } };
 
 pub fn register(set: *kc.Set) !void {
@@ -318,7 +322,7 @@ pub fn register(set: *kc.Set) !void {
                 .depth = depth,
                 .out = if (c.dtype() == .float32) .f32 else .bf16,
                 .tiles = edges,
-                .served = served,
+                .served = if (c.routes() == 0) dense_served else served,
                 .ops = if (c.limit() != 0) 4 else 0,
                 .mids = if (c.limit() != 0) 1 else 0,
             }, if (fault == .none) null else .shapes);
@@ -357,7 +361,7 @@ test "fp8 dynamic: every served dispatch fits M1 through M5" {
     const a = t.allocator;
     var errors: std.ArrayList(u8) = .empty;
     defer errors.deinit(a);
-    for (served) |z| {
+    for (dense_served) |z| {
         for ([_]bool{ true, false }) |routed| {
             const q = Quant{ .rig = metal.Rig.init(a), .routed = routed };
             try limits(q.launch, z, q.geometry(z).?, &errors);
@@ -398,6 +402,35 @@ test "fp8 dynamic: short wide projections fold locally and long rank projections
         try t.expectEqual(48, fp.projection(m, 0, 0, 4096, 48).split);
     }
     try t.expectEqual(12, fp.projection(1, 8, 10, 8192, 12).split);
+}
+
+test "fp8 dynamic: only split dense projections predecode a single row" {
+    for ([_]bool{ false, true }) |routed| {
+        const q = Quant{ .rig = metal.Rig.init(t.allocator), .routed = routed };
+        for ([_]usize{ 8, 12, 15, 16, 32, 48, 64, 65 }) |blocks| {
+            const z = Shape{ .rows = 1, .n = 4096, .k = blocks * 128 };
+            const words = q.geometry(z).?.outs[0].shape[2];
+            const wide = !routed and blocks >= 16 and blocks <= 64;
+            try t.expectEqual(@as(c_int, if (wide) 65 else 33), words);
+        }
+    }
+}
+
+test "fp8 dynamic: eight rows share four outputs on wide projections within the scratch budget" {
+    for ([_]c_int{ 0, 10 }) |limit| {
+        const pair: c_int = if (limit == 0) 1 else 2;
+        for ([_]c_int{ 32, 48, 64 }) |blocks| {
+            const p = fp.projection(8, 0, limit, 4096, blocks);
+            try t.expectEqual(4, p.cols * pair);
+            try t.expectEqual(4096 * 4, p.launch.grid[1] * p.cols);
+            try t.expect(p.split * p.tile * p.cols * pair * @sizeOf(f32) <= p_launch.tg_bytes);
+        }
+        try t.expectEqual(2, fp.projection(8, 0, limit, 1024, 32).cols * pair);
+        try t.expectEqual(2, fp.projection(16, 0, limit, 4096, 64).cols * pair);
+        try t.expectEqual(2, fp.projection(8, 8, limit, 4096, 32).cols * pair);
+    }
+    try t.expectEqual(4, fp.projection(8, 0, 0, 8192, 12).cols);
+    try t.expectEqual(2, fp.projection(8, 0, 0, 4096, 8).cols);
 }
 
 fn limits(l: *const metal.Launch, z: Shape, g: metal.Geometry, errors: *std.ArrayList(u8)) !void {

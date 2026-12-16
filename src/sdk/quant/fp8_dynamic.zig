@@ -66,21 +66,30 @@ fn config(l: plan.Launch, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_fast
     return c;
 }
 
-fn blockWords(tile: c_int) c_int {
-    return if (tile == 1) 33 else 65;
+pub const max_split_blocks = 64;
+
+fn splitBlocks(rows: c_int, top: c_int, blocks: c_int) c_int {
+    const min_blocks: c_int = if (top == 0) 16 else 12;
+    return if (blocks >= min_blocks and blocks <= max_split_blocks and (top == 0 or rows == 1)) blocks else 0;
 }
 
-/// One row or routed slots use 32 packed words and a scale per block. Dense tiles store
+/// A zero quantizer tile keeps packed codes. Split dense projections reuse the decoded row across output tiles.
+pub fn activation(rows: c_int, routed: bool, blocks: c_int) struct { tile: c_int, words: c_int } {
+    if (routed or (rows == 1 and splitBlocks(rows, 0, blocks) == 0)) return .{ .tile = 0, .words = 33 };
+    return .{ .tile = rows, .words = 65 };
+}
+
+/// Local single rows and routed slots use 32 packed words and a scale per block. Dense tiles store
 /// the same codes as exact halves in K-major order, with all F32 scales at the end.
 pub fn quantize(x: Array, routed: bool, s: mlx.mlx_stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const sh = mlx.getShape(x);
     if (mlx.mlx_array_dtype(x) != .bfloat16 or sh.len != 2 or sh[0] < 1 or sh[0] > 128 or (!routed and sh[0] > 16) or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidFp8Input;
     const blocks = @divExact(sh[1], 128);
-    const tile = if (routed) 1 else sh[0];
-    const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), &.{ sh[0], blocks, blockWords(tile) }, .uint32);
+    const layout = activation(sh[0], routed, blocks);
+    const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), &.{ sh[0], blocks, layout.words }, .uint32);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE", tile));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE", layout.tile));
     const k = try block.kernel(&quant_kernel, "fp8_dynamic_quant", &.{"x"}, "y", quant_source, header);
     return block.applyKernel(k, c, &.{x}, s);
 }
@@ -93,13 +102,12 @@ pub const Projection = struct {
     split: c_int,
 };
 
-pub const max_split_blocks = 64;
-
 pub fn projection(rows: c_int, top: c_int, limit: c_int, n: c_int, blocks: c_int) Projection {
-    // Amortize the barrier and ordered fold over at least four blocks per SIMD group on dense tiles.
-    const min_blocks: c_int = if (top == 0) 16 else 12;
-    const split = if (blocks >= min_blocks and blocks <= max_split_blocks and (top == 0 or rows == 1)) blocks else 0;
-    const cols: c_int = if (limit == 0 and (top != 0 or rows >= 4)) 2 else 1;
+    const split = splitBlocks(rows, top, blocks);
+    // At eight rows four outputs fit the same scratch as two at sixteen. Keep at least 2048 SIMD groups.
+    const wide = top == 0 and rows == 8 and n >= 4096 and (split != 0 or n >= 8192);
+    const base_cols: c_int = if (limit == 0 and (top != 0 or rows >= 4)) 2 else 1;
+    const cols = if (wide) 2 * base_cols else base_cols;
     const ks: c_int = if (split != 0) 4 else 1;
     var l = plan.launch(.{ .r = cols, .ks = ks, .rg = @divExact(4, ks) }, n);
     l.grid[2] = @max(1, rows * top);
@@ -111,7 +119,7 @@ pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, 
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const g = try w.shape();
     const xs = mlx.getShape(x);
-    if (mlx.mlx_array_dtype(x) != .uint32 or xs.len != 3 or xs[2] != blockWords(if (routes == null) xs[0] else 1) or xs[1] != @divExact(g.k, 128)) return error.InvalidFp8Input;
+    if (mlx.mlx_array_dtype(x) != .uint32 or xs.len != 3 or xs[2] != activation(xs[0], routes != null, xs[1]).words or xs[1] != @divExact(g.k, 128)) return error.InvalidFp8Input;
     if ((g.experts != null) != (routes != null) or (dt != .float32 and dt != .bfloat16)) return error.InvalidFp8Projection;
     const rows = if (routes) |r| r.rows else xs[0];
     const top = if (routes) |r| r.top else 0;
