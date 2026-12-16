@@ -53,15 +53,7 @@ for (uint i = 0; i < 32; ++i) {
     const uint h = i / 16 * 2 + (i % 8) / 4;
     if (fm + 8 * h >= live) continue;
     float v = acc[0][i];
-    if constexpr (LIMIT != 0) {
-        const float u = acc[1][i];
-        const float gate = min(float(bfloat16_t(v)), float(LIMIT));
-        const float val = clamp(float(bfloat16_t(u)), -float(LIMIT), float(LIMIT));
-        const float silu = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate))));
-        const bool bad = ((as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u) ||
-                         ((as_type<uint>(u) & 0x7fffffffu) > 0x7f800000u);
-        v = bad ? as_type<float>(0x7fc00000u) : silu * val;
-    }
+    if constexpr (LIMIT != 0) v = fp8_swiglu(v, acc[1][i], LIMIT);
     y[size_t(slot[h]) * n + base + (i / 8) % 2 * 16 + fn + i % 4] = T(v);
 }
 #undef kernel

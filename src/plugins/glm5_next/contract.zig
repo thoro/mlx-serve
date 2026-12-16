@@ -120,6 +120,11 @@ fn depth(z: spec.Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try @import("mhc_contract.zig").register(set);
+    try registerCombine(set);
+}
+
+fn registerCombine(set: *kc.Set) !void {
     inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float32 }) |dt| {
         inline for (.{ false, true }) |control| {
             try set.add(Combine, .{ .rig = metal.Rig.init(set.a), .dt = dt, .control = control }, .{
@@ -141,7 +146,7 @@ test "glm5_next pair: FP8 combine matches MLX bytes at both transport widths" {
     const t = std.testing;
     var set = kc.Set.init(t.allocator);
     defer set.deinit();
-    try register(&set);
+    try registerCombine(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
     try t.expectEqual(2, tally.passed);
@@ -157,4 +162,10 @@ test "glm5_next pair: FP8 combine matches MLX bytes at both transport widths" {
             try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{out}));
         }
     }
+}
+
+test "glm5_next pair: fused mHC matches expand and mixes including the stream rounding control" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try @import("mhc_contract.zig").checkFused();
 }

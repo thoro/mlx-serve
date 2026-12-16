@@ -511,6 +511,8 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
             const q = try g.adopt(try fp.quantize(x, true, s));
             const direct = if (fp.directAvailable()) try fp.Routes.initMode(route, experts, .direct, s) else null;
             defer if (direct) |r| r.deinit();
+            const staged = if (direct != null) try fp.Routes.initMode(route, experts, .staged, s) else null;
+            defer if (staged) |r| r.deinit();
             const planes = if (direct) |r| try g.adopt(try fp.quantizeFor(if (gate) x else try g.take(x, r.order.?, 0), true, .direct, s)) else null;
             var samples_ns: [modes.len][5]u64 = undefined;
             var baseline: ?Array = null;
@@ -521,9 +523,14 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
                 for (0..modes.len) |idx| {
                     const arm = (idx + rep) % modes.len;
                     const mode = modes[arm];
-                    var active = if (mode == .direct) direct orelse continue else runs;
+                    if (mode == .split and !gate) continue;
+                    var active = switch (mode) {
+                        .staged => staged orelse continue,
+                        .split, .direct => direct orelse continue,
+                        else => runs,
+                    };
                     active.mode = mode;
-                    const input = if (mode == .direct) planes.? else q;
+                    const input = if (mode.planes()) planes.? else q;
                     const sw = Stopwatch.init(t.io);
                     const y = try fp.project(input, w[0], if (gate) w[1] else null, active, if (gate) 10 else 0, if (gate) .bfloat16 else .float32, s);
                     defer _ = mlx.mlx_array_free(y);
@@ -532,7 +539,7 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
                     if (rep != 0) {
                         samples_ns[arm][rep - 1] = sw.read();
                     } else if (baseline) |ref_y| {
-                        const expected = if (gate and mode == .direct) try g.take(ref_y, active.order.?, 0) else ref_y;
+                        const expected = if (gate and mode.planes()) try g.take(ref_y, active.order.?, 0) else ref_y;
                         try ops.eval(expected);
                         const len = mlx.mlx_array_size(y);
                         const same = if (gate)
@@ -549,7 +556,7 @@ test "fp8 dynamic: routed prompt GEMMs at the 4K and 16K overlap run lengths" {
                 }
             }
             for (modes, &samples_ns) |mode, *ns| {
-                if (mode == .direct and direct == null) continue;
+                if ((mode.planes() and direct == null) or (mode == .split and !gate)) continue;
                 const counts = tileCounts(ids[0..jobs], mode);
                 std.mem.sort(u64, ns, {}, std.sort.asc(u64));
                 std.debug.print("[glm5-routed] {s} mode={s} rows={d} jobs={d} tiles={d} weight_tiles={d} ns={d} TFLOP/s={d:.2}\n", .{

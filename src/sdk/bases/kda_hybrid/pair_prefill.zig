@@ -12,6 +12,8 @@ pub const Options = struct {
     overlap: bool = false,
     profile: bool = false,
     direct: bool = false,
+    split_banks: bool = false,
+    mhc_fuse: bool = false,
     half: bool = false,
     reuse: bool = false,
     fuse_combine: bool = false,
@@ -22,6 +24,8 @@ pub const Options = struct {
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
+            .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
+            .mhc_fuse = env.on(.GLM5_TP_MHC_FUSE),
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
@@ -30,9 +34,15 @@ pub const Options = struct {
 
     pub fn gemm(o: Options, rows: u32, nax: bool) fp.Gemm {
         if (!nax or rows <= 16) return .baseline;
+        if (o.direct and o.split_banks) return if (rows < 4096) .staged else .split;
         if (o.direct) return .direct;
         if (!o.half) return .baseline;
         return if (o.reuse) .reuse else .half;
+    }
+
+    pub fn fuseMhc(o: Options, rows: u32, width: u32) bool {
+        // Eight SIMD groups each read half of one stream in steps of eight.
+        return o.mhc_fuse and rows >= 4096 and width % 16 == 0;
     }
 
     pub fn combine(o: Options, rows: u32) bool {
@@ -225,4 +235,45 @@ test "glm5_next pair: only effective FP8 direct on Metal 4.1 and NAX changes the
     try t.expectEqual(base.wire(), Options.read().wire());
     device.device_override = .{ .os = .{ 27, 0 } };
     try t.expect(!Options.read().direct);
+}
+
+test "glm5_next pair: split banks pick run widths per span without changing the handshake" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const t = std.testing;
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    defer direct.restore();
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const split = env.override(.GLM5_TP_SPLIT_BANKS, "1");
+    defer split.restore();
+    const opts = Options.read();
+    const first = opts.split(8191);
+    try t.expectEqual(.staged, opts.gemm(first, true));
+    try t.expectEqual(.split, opts.gemm(8191 - first, true));
+    try t.expectEqual(.baseline, (Options{ .split_banks = true }).gemm(2048, true));
+    try t.expectEqual(.baseline, opts.gemm(16, true));
+    try t.expectEqual(.baseline, opts.gemm(2048, false));
+    const off = env.override(.GLM5_TP_SPLIT_BANKS, "0");
+    defer off.restore();
+    try t.expectEqual(opts.wire(), Options.read().wire());
+    try t.expectEqual(.direct, Options.read().gemm(first, true));
+}
+
+test "glm5_next pair: mHC fusion starts at 4096 rows in each span independently" {
+    const t = std.testing;
+    const off = env.override(.GLM5_TP_MHC_FUSE, "0");
+    defer off.restore();
+    const base = Options.read();
+    try t.expect(!base.fuseMhc(8192, 4096));
+    const on = env.override(.GLM5_TP_MHC_FUSE, "1");
+    defer on.restore();
+    const opts = Options.read();
+    try t.expectEqual(base.wire(), opts.wire());
+    try t.expect(!opts.fuseMhc(4095, 4096));
+    try t.expect(opts.fuseMhc(4096, 4096));
+    try t.expect(opts.fuseMhc(8192, 4096));
+    try t.expect(!opts.fuseMhc(8192, 4088));
 }

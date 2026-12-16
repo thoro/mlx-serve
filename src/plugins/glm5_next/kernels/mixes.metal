@@ -11,13 +11,36 @@ const short mr = (qid & 4) + short((lane / 2) % 4);
 const short mc = (qid & 2) * 2 + short(lane % 2) * 2;
 const int r = int(tg) * 8 + mr;
 const bool rv = r < rows;
+#ifdef GLM5_EXPAND
+const size_t rr = rv ? r : 0;
+const int stm = int(sg) * KS / D;
+const device T* rrow = res + rr * K;
+const device X* brow = x + rr * D;
+const float pr = post[rr * HC + stm];
+float cw[HC];
+for (int j = 0; j < HC; ++j) cw[j] = comb[(rr * HC + j) * HC + stm];
+#else
 const device T* xrow = stream + (size_t)(rv ? r : 0) * K;
+#endif
 simdgroup_matrix<float, 8, 8> a, b;
 simdgroup_matrix<float, 8, 8> c[MIX / 8];
 for (int t = 0; t < MIX / 8; ++t) c[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 float ss = 0.0f;
 for (int k0 = int(sg) * KS; k0 < int(sg + 1) * KS; k0 += 8) {
+#ifdef GLM5_EXPAND
+    const int d = k0 - stm * D + mc;
+    float2 e = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < HC; ++j)
+        e = fma(float2(cw[j]), float2(*(const device vec<T, 2>*)(rrow + j * D + d)), e);
+    const float2 xv = float2(vec<T, 2>(*(const device vec<X, 2>*)(brow + d)));
+    const float2 full = fma(float2(pr), xv, e);
+    const vec<T, 2> rounded = vec<T, 2>(full);
+    if (rv) *(device vec<T, 2>*)(stream + rr * K + k0 + mc) = rounded;
+    const float2 av = rv ? (PLANT ? full : float2(rounded)) : float2(0.0f);
+#else
     const float2 av = rv ? float2(float(xrow[k0 + mc]), float(xrow[k0 + mc + 1])) : float2(0.0f);
+#endif
     ss = fma(av.x, av.x, fma(av.y, av.y, ss));
     reinterpret_cast<thread float2&>(a.thread_elements()) = av;
     const device float* wcol = fn + (size_t)mc * K + k0 + mr;

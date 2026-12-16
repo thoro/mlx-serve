@@ -105,17 +105,21 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
         stream = g.escape(first);
     }
     const n_layers = cfg.num_hidden_layers;
+    var ready: [2]?Array = .{ null, null };
+    defer for (ready) |mix| {
+        if (mix) |a| _ = mlx.mlx_array_free(a);
+    };
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
     for (m.layers[0..n_layers], 0..) |*lw, li| {
         for ([_]bool{ true, false }) |attn| {
-            try sublayer(m, st, &stream, &deferred, lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
+            try sublayer(m, st, &stream, &deferred, &ready[0], lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
             if (split != 0) {
                 // Both spans exceed the deferred mHC width. Only conv, recurrence and KV cross this boundary.
                 var second = st.*;
                 const positions = [_]u32{st.slots.positions[0] + @as(u32, @intCast(split))};
                 second.slots.positions = &positions;
-                try sublayer(m, &second, &tail, &deferred, lw, attn, li, batch, seq_len - split, true);
+                try sublayer(m, &second, &tail, &deferred, &ready[1], lw, attn, li, batch, seq_len - split, true);
             }
         }
         // DFlash taps the MEAN of the layer's hyper-connection streams (SGLang's `hc_contract`).
@@ -154,7 +158,7 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
 
 /// One sublayer (attention when `attn`, else the MLP) inside its hyper-connection. For one token the expand stays
 /// in `deferred` (then `stream` is stale until the forward materializes it).
-fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferred, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !void {
+fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferred, ready: *?Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !void {
     const cfg = m.c;
     const w = if (attn) lw.attn_hc.? else lw.ffn_hc.?;
     const norm_w = if (attn) lw.input_norm else lw.post_norm;
@@ -178,14 +182,23 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         deferred.* = pre.defer_(out, stream.*);
         return;
     }
-    var c = try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
+    var c = if (ready.*) |mix| blk: {
+        defer _ = mlx.mlx_array_free(mix);
+        ready.* = null;
+        break :blk try glm5.collapseMixed(m.s, stream.*, mix, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps);
+    } else try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
     defer c.deinit();
     const normed = try m.rmsNorm(c.x, norm_w);
     defer _ = mlx.mlx_array_free(normed);
     if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
-    const res = if (m.dist != null) try glm5.expandPair(m.s, out, stream.*, &c) else try glm5.expand(m.s, out, stream.*, &c);
+    const res = if (m.dist == null)
+        try glm5.expand(m.s, out, stream.*, &c)
+    else if (m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size) and (attn or li + 1 < cfg.num_hidden_layers) and mlx.streamIsGpu(m.s)) blk: {
+        const next = if (attn) lw.ffn_hc.? else m.layers[li + 1].attn_hc.?;
+        break :blk try glm5.expandMixes(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, ready);
+    } else try glm5.expandPair(m.s, out, stream.*, &c);
     _ = mlx.mlx_array_free(stream.*);
     stream.* = res;
     if (m.profile) |p| try p.mark(.mhc, &.{res});

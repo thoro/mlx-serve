@@ -860,6 +860,7 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
         .{ .name = "combine", .opts = .{ .overlap = true, .fuse_combine = true } },
         .{ .name = "bf16+combine", .opts = .{ .bf16 = true, .overlap = true, .half = true, .reuse = true, .fuse_combine = true } },
         .{ .name = "fp8direct", .opts = .{ .bf16 = true, .overlap = true, .direct = true, .fuse_combine = true } },
+        .{ .name = "split", .opts = .{ .bf16 = true, .overlap = true, .direct = true, .split_banks = true, .fuse_combine = true } },
     };
     var single: [2][2]Metal.Cache = undefined;
     var continuation: [2]Scores = undefined;

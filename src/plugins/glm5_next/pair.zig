@@ -89,7 +89,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
     const mode = if (sharedQuant(rows)) m.pair_options.gemm(@intCast(rows), device.naxAvailable()) else .baseline;
-    const dense: fp.Gemm = if (mode == .direct) .direct else .baseline;
+    const dense = mode.dense();
     const y = switch (lw.mlp) {
         .dense => |*w| blk: {
             const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
@@ -158,9 +158,23 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     var profile: Profile = undefined;
     if (f.rows > 1) {
         const opts = m.pair_options;
-        const mode = opts.gemm(f.rows, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={}\n", .{
-            m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, device.naxAvailable(), mode.tile(), @tagName(mode), opts.combine(f.rows),
+        const split = opts.split(f.rows);
+        const span = if (split == 0) f.rows else split;
+        const mode = opts.gemm(span, device.naxAvailable());
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={}\n", .{
+            m.dist.?.rank,
+            st.slots.positions[0],
+            f.rows,
+            opts.bf16,
+            split,
+            opts.profile,
+            device.naxAvailable(),
+            mode.tile(),
+            @tagName(mode),
+            opts.combine(span),
+            @tagName(mode.kernel(0)),
+            @tagName(mode.dense()),
+            opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
         });
         if (opts.profile) {
             profile = .{};

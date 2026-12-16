@@ -67,7 +67,7 @@ pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weigh
         _ = mlx.mlx_array_free(q);
     };
     if (prompt.quant == null) if (profile) |p| try p.mark(.moe_quant, &.{q});
-    const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
+    const mid = try fp.projectFor(q, gate, up, routes, 10, .bfloat16, mode, s);
     defer _ = mlx.mlx_array_free(mid);
     if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
     const hidden = try fp.quantizeFor(mid, ids != null, mode, s);
