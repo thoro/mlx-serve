@@ -56,6 +56,12 @@ fn genJobRunMany(ctxs: []const *anyopaque) void {
     plugin_http.handleMany(p, first.lm.id, queued[0..ctxs.len]);
 }
 
+fn requestReserve(route: media_mod.GenRoute, peak: u64, resident: u64) u64 {
+    // A decision pins the loaded model. Reuse its load bill instead of parsing the expert index again.
+    if (route == .decisions and peak == 0) return resident;
+    return peak;
+}
+
 /// Dispatch a media-generation request to the inference thread. `lm` is the
 /// already-resolved + refcounted model (so it can't be evicted mid-gen). The
 /// generation runs on the scheduler's inference thread (the sole mlx caller);
@@ -71,7 +77,7 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     }
     var job = GenJob{ .allocator = allocator, .conn = stream, .body = body, .lm = lm, .route = route };
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
-    if (lm.media_plugin) |p| req.peak_bytes = p.requestPeak(body);
+    if (lm.media_plugin) |p| req.peak_bytes = requestReserve(route, p.requestPeak(body), lm.bytes_resident);
     if (route == .decisions) if (lm.media_plugin) |p| {
         req.merge = .{ .run_many = genJobRunMany, .weight = plugin_http.questionCount(body), .window_us = p.batch_window_us };
     };
@@ -187,4 +193,11 @@ test "genJobRun: stream OOM after SSE headers emits SSE error event, non-stream 
     defer testing.allocator.free(http_resp);
     try testing.expect(std.mem.startsWith(u8, http_resp, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, http_resp, "\"type\":\"out_of_memory\"") != null);
+}
+
+test "clef decision reserve reuses the load bill only when there is no request estimate" {
+    try std.testing.expectEqual(200, requestReserve(.decisions, 0, 200));
+    try std.testing.expectEqual(100, requestReserve(.decisions, 100, 200));
+    try std.testing.expectEqual(0, requestReserve(.decisions, 0, 0));
+    try std.testing.expectEqual(0, requestReserve(.image, 0, 200));
 }
