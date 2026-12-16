@@ -4,6 +4,7 @@ const t = std.testing;
 const Value = std.json.Value;
 const Bytes = []const u8;
 const mlx = @import("../../mlx/ffi.zig");
+const host = @import("../../sdk/host.zig");
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const ref = @import("../../sdk/quant/fp8_dynamic_ref.zig");
 const Stopwatch = @import("../../sdk/util/io_util.zig").Stopwatch;
@@ -29,6 +30,16 @@ fn compact(picks: [128]u32) [128]u32 {
     var out: [128]u32 = undefined;
     for (&out, picks) |*v, p| v.* = map[p];
     return out;
+}
+
+fn relocate(ids: [8]u32) [8]u32 {
+    var moved = ids;
+    for (&moved, 0..) |*id, i| {
+        id.* %= samples;
+        while (std.mem.indexOfScalar(u32, &ids, id.*) != null or std.mem.indexOfScalar(u32, moved[0..i], id.*) != null)
+            id.* += samples;
+    }
+    return moved;
 }
 
 fn releaseCodes(payload: ?*anyopaque) callconv(.c) void {
@@ -129,7 +140,24 @@ const Call = union(enum) {
         defer _ = mlx.mlx_array_free(warm);
         try mlx.check(mlx.mlx_array_eval(warm));
         try finite(warm);
-        const batch = 4;
+        try c.time(s, label, m, pool, used, bytes, 4, "");
+
+        // MLX counts whole banks towards its split limit even when only eight experts are read.
+        const h = try host.Host.process();
+        const limits = h.commandBufferLimits() orelse return error.NoBufferLimits;
+        var split = host.BufferSplit.of(h.t, 4096);
+        split.target_ops = 512;
+        split.follow(true);
+        defer split.follow(false);
+        var ops: i32 = 0;
+        var mb: i32 = 0;
+        if (!limits(h.gpu().ctx, 0, 0, &ops, &mb).isOk() or ops < split.target_ops or mb < split.target_mb)
+            return error.Fp8BenchBufferLimits;
+        try c.time(s, label, m, pool, used, bytes, 1, ".single");
+        try c.time(s, label, m, pool, used, bytes, 16, ".batch16");
+    }
+
+    fn time(c: Call, s: Stream, label: Bytes, m: usize, pool: usize, used: usize, bytes: usize, comptime batch: usize, suffix: Bytes) !void {
         var dispatch: [5]u64 = undefined;
         var elapsed: [5]u64 = undefined;
         for (&dispatch, &elapsed) |*d, *ns| {
@@ -143,14 +171,15 @@ const Call = union(enum) {
             defer _ = mlx.mlx_vector_array_free(outputs);
             try mlx.check(mlx.mlx_async_eval(outputs));
             d.* = sw.read();
-            try mlx.check(mlx.mlx_synchronize(s));
+            // The original record includes a stream sync. Wait on the submitted event for the one-buffer runs.
+            try mlx.check(if (batch == 4) mlx.mlx_synchronize(s) else mlx.mlx_eval(outputs));
             ns.* = sw.read();
         }
         std.mem.sort(u64, &dispatch, {}, std.sort.asc(u64));
         std.mem.sort(u64, &elapsed, {}, std.sort.asc(u64));
         const total: f64 = @as(f64, @floatFromInt(elapsed[2])) / batch;
         const submit: f64 = @as(f64, @floatFromInt(dispatch[2])) / batch;
-        std.debug.print("[fp8-bench] {s} rows={d} pool={d} U={d} bytes={d} submit_us={d:.3} ms/call={d:.6} useful_GB/s={d:.2}\n", .{ label, m, pool, used, bytes, submit / 1e3, total / 1e6, @as(f64, @floatFromInt(bytes)) / total });
+        std.debug.print("[fp8-bench] {s}{s} rows={d} pool={d} U={d} bytes={d} submit_us={d:.3} ms/call={d:.6} useful_GB/s={d:.2}\n", .{ label, suffix, m, pool, used, bytes, submit / 1e3, total / 1e6, @as(f64, @floatFromInt(bytes)) / total });
     }
 };
 
@@ -216,6 +245,24 @@ fn mlpBench(h: Shard, s: Stream, comptime label: Bytes, comptime prefix: Bytes, 
             try (Call{ .chain = .{ .x = x, .p = p, .ids = ids } }).measure(s, label ++ ".chain", m, pool, used, bytes * 3);
         }
     }
+    if (bank) try replay(p, s);
+}
+
+// Reverse the pool order after both runs. Move identical payloads between the two original-address trials.
+fn replay(p: Mlp, s: Stream) !void {
+    const x = try activations(1, 4096);
+    defer _ = mlx.mlx_array_free(x);
+    for ([_]usize{ 144, 288 }) |pool| {
+        const picks = compact(draw(pool))[0..8].*;
+        const moved = relocate(picks);
+        if (std.mem.max(u32, &moved) >= capacity) return error.Fp8BenchCapacity;
+        std.debug.print("[fp8-bench] pool={d} slots={any} moved={any}\n", .{ pool, picks, moved });
+        for ([_]Bytes{ "routed.chain.replay", "routed.chain.moved", "routed.chain.back" }, [_][8]u32{ picks, moved, picks }) |name, row| {
+            const ids = mlx.mlx_array_new_data(&row, &.{ 1, 8 }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(ids);
+            try (Call{ .chain = .{ .x = x, .p = p, .ids = ids } }).measure(s, name, 1, pool, 8, 8 * 3 * weightBytes(1024, 4096));
+        }
+    }
 }
 
 fn denseBench(h: Shard, s: Stream) !void {
@@ -253,7 +300,7 @@ fn benchmark(path: Bytes) !void {
     defer _ = mlx.mlx_set_cache_limit(&old, old);
     try mlx.check(mlx.mlx_clear_cache());
     try mlx.check(mlx.mlx_reset_peak_memory());
-    std.debug.print("[fp8-bench] rank={d} layer=3 samples={d} slots={d} repeated payloads, median of 5 x 4 calls\n", .{ rank.?, samples, capacity });
+    std.debug.print("[fp8-bench] rank={d} layer=3 samples={d} slots={d} repeated payloads, median of 5, original x4, .single x1 and .batch16 x16 in one buffer\n", .{ rank.?, samples, capacity });
     try denseBench(dense, s);
     for ([_]struct { Bytes, usize, usize, mlx.mlx_dtype }{
         .{ "q_a_proj", 1536, 4096, .bfloat16 }, .{ "kv_a_proj_with_mqa", 512, 4096, .bfloat16 }, .{ "q_b_proj", 8192, 1536, .bfloat16 }, .{ "o_proj", 4096, 8192, .float32 },
@@ -401,6 +448,18 @@ test "fp8 dynamic: compact routes preserve expert order and equality under the s
         for (ids, 0..) |v, i| {
             try t.expect(v < capacity);
             for (ids, 0..) |u, j| try t.expectEqual(std.math.order(picks[i], picks[j]), std.math.order(v, u));
+        }
+    }
+}
+
+test "fp8 dynamic: placement control moves all eight reads without changing their payloads" {
+    for ([_]usize{ 288, 144 }) |pool| {
+        const ids = compact(draw(pool))[0..8].*;
+        const moved = relocate(ids);
+        try t.expectEqual(8, distinct(&moved));
+        for (ids, moved) |original, other| {
+            try t.expect(other < capacity and std.mem.indexOfScalar(u32, &ids, other) == null);
+            try t.expectEqual(original % samples, other % samples);
         }
     }
 }

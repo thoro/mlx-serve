@@ -1,57 +1,97 @@
 #pragma clang fp contract(off) reassociate(off)
-// A SIMD group owns one output column. Dense rows share weights, routed rows use expert-major launch order.
+// One SIMD group per column tile, or four sharing K. A pair shares its activation decode.
+constexpr uint KS = SPLIT ? 4 : 1;
+constexpr uint OUT = LIMIT ? 2 : COLS;
+constexpr uint WIDTH = TILE <= 1 ? 1 : TILE <= 2 ? 2 : TILE <= 4 ? 4 : TILE <= 8 ? 8 : 16;
+constexpr uint LANES = 32 / WIDTH;
+threadgroup float part[SPLIT ? SPLIT * TILE * OUT : 1];
 const uint lane = thread_index_in_simdgroup;
-const uint col = thread_position_in_grid.y;
+const uint col = (thread_position_in_grid.y / KS) * COLS;
+const uint ks = thread_position_in_grid.y % KS;
 const uint job = thread_position_in_grid.z;
-const uint slot = ROUTES ? order[job] : job * TILE;
+const uint slot = ROUTES && ids_shape[0] > ROUTES ? order[job] : job;
 const uint expert = ROUTES ? ids[slot] : 0;
 const uint first = LIMIT ? slot / (ROUTES ? ROUTES : 1) : slot;
 const uint n = w_shape[ROUTES ? 1 : 0];
-const uint blocks = x_shape[1];
+const uint blocks = SPLIT ? SPLIT : x_shape[1];
 if (ROUTES && expert >= uint(w_shape[0])) {
-    if (!lane) y[slot * n + col] = T(as_type<float>(0x7fc00000u));
+    if (!ks && lane < COLS) y[slot * n + col + lane] = T(as_type<float>(0x7fc00000u));
     return;
 }
 const size_t row = size_t(expert) * n + col;
-float acc[TILE] = {};
-float u = 0.0f;
-for (uint b = 0; b < blocks; ++b) {
+const uint owner = lane / LANES;
+float acc[OUT] = {};
+for (uint b = ks; b < blocks; b += KS) {
     const size_t wi = (row * blocks + b) * 32 + lane;
     const size_t si = (row / 128) * blocks + b;
-    float f[4], g[4];
-    fp8r_dq4(((const device uint*)w)[wi], 256.0f, f);
-    if constexpr (LIMIT != 0) fp8r_dq4(((const device uint*)up)[wi], 256.0f, g);
+    float f[OUT][4];
+    fp8r_dq4(((const device uint*)w)[wi], 1.0f, f[0]);
+    if constexpr (LIMIT != 0) fp8r_dq4(((const device uint*)up)[wi], 1.0f, f[1]);
+    if constexpr (COLS == 2) fp8r_dq4(((const device uint*)w)[wi + blocks * 32], 1.0f, f[1]);
+
+    // Each E4M3 product is exact in F32. Both decoders leave a factor of 1/256 on the dot.
+    float dots[OUT][WIDTH] = {};
+    #pragma unroll
     for (uint j = 0; j < TILE; ++j) {
-        if (first + j >= uint(x_shape[0])) break;
-        const uint base = ((first + j) * blocks + b) * 33;
         float a[4];
-        fp8r_dq4(x[base + lane], 256.0f, a);
-        const float sx = as_type<float>(x[base + 32]);
-        float dot_w = 0.0f, dot_u = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            dot_w += a[i] * f[i];
-            if constexpr (LIMIT != 0) dot_u += a[i] * g[i];
+        fp8r_dq4(x[((first + j) * blocks + b) * 33 + lane], 1.0f, a);
+        #pragma unroll
+        for (uint v = 0; v < OUT; ++v) {
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) dots[v][j] = fma(a[i], f[v][i], dots[v][j]);
         }
-        for (ushort d = 16; d; d >>= 1) {
-            dot_w += simd_shuffle_xor(dot_w, d);
-            if constexpr (LIMIT != 0) dot_u += simd_shuffle_xor(dot_u, d);
+    }
+
+    // Keep half the rows at each XOR step and exchange the other half. Lane l finishes row l / LANES.
+    const uint xr = first + min(owner, uint(TILE - 1));
+    const float sx = as_type<float>(x[(xr * blocks + b) * 33 + 32]);
+    #pragma unroll
+    for (uint v = 0; v < OUT; ++v) {
+        #pragma unroll
+        for (ushort d = 16; d >= LANES; d >>= 1) {
+            const uint h = d / LANES;
+            #pragma unroll
+            for (uint j = 0; j < h; ++j) {
+                const float lo = dots[v][j], hi = dots[v][j + h];
+                dots[v][j] = ((lane & d) ? hi : lo) + simd_shuffle_xor((lane & d) ? lo : hi, d);
+            }
         }
-        acc[j] += (dot_w * sx) * sc[si];
-        if constexpr (LIMIT != 0) u += (dot_u * sx) * us[si];
+        float dot = dots[v][0];
+        #pragma unroll
+        for (ushort d = LANES / 2; d; d >>= 1) dot += simd_shuffle_xor(dot, d);
+        const float sw = LIMIT && v ? us[si] : sc[si];
+        const float term = ((dot * 65536.0f) * sx) * sw;
+        if constexpr (SPLIT != 0) {
+            if (lane % LANES == 0 && owner < TILE) part[(b * OUT + v) * TILE + owner] = term;
+        } else {
+            acc[v] += term;
+        }
     }
 }
-if (!lane) {
-    if constexpr (LIMIT != 0) {
-        // Preserve the projection, SiLU and product BF16 boundaries. Invalid blocks propagate through the clamp.
-        const float gate = min(float(bfloat16_t(acc[0])), float(LIMIT));
-        const float val = clamp(float(bfloat16_t(u)), -float(LIMIT), float(LIMIT));
-        const float silu = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate))));
-        const bool bad = ((as_type<uint>(acc[0]) & 0x7fffffffu) > 0x7f800000u) ||
-                         ((as_type<uint>(u) & 0x7fffffffu) > 0x7f800000u);
-        y[slot * n + col] = T(bad ? as_type<float>(0x7fc00000u) : silu * val);
-    } else {
-        for (uint j = 0; j < TILE && first + j < uint(x_shape[0]); ++j)
-            y[(slot + j) * n + col] = T(acc[j]);
+
+uint j = owner;
+if constexpr (SPLIT != 0) {
+    // Fold individual scaled blocks in K order. Summing four partials would change the F32 result.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks || lane >= TILE) return;
+    j = lane;
+    #pragma unroll 4
+    for (uint b = 0; b < SPLIT; ++b) {
+        #pragma unroll
+        for (uint v = 0; v < OUT; ++v) acc[v] += part[(b * OUT + v) * TILE + j];
     }
+} else if (lane % LANES || j >= TILE) return;
+
+const uint dst = (slot + j) * n + col;
+if constexpr (LIMIT != 0) {
+    // Preserve the projection, SiLU and product BF16 boundaries. Invalid blocks propagate through the clamp.
+    const float gate = min(float(bfloat16_t(acc[0])), float(LIMIT));
+    const float val = clamp(float(bfloat16_t(acc[1])), -float(LIMIT), float(LIMIT));
+    const float silu = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate))));
+    const bool bad = ((as_type<uint>(acc[0]) & 0x7fffffffu) > 0x7f800000u) ||
+                     ((as_type<uint>(acc[1]) & 0x7fffffffu) > 0x7f800000u);
+    y[dst] = T(bad ? as_type<float>(0x7fc00000u) : silu * val);
+} else {
+    for (uint v = 0; v < COLS; ++v) y[dst + v] = T(acc[v]);
 }
 #undef kernel

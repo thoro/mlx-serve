@@ -34,7 +34,7 @@ pub fn claims(w: Array, sc: Array) bool {
 /// Flatten [rows,top] once. Both projections write in original slot order for the later rank sum.
 pub const Routes = struct {
     ids: Array,
-    order: Array,
+    order: ?Array,
     rows: c_int,
     top: c_int,
 
@@ -44,6 +44,8 @@ pub const Routes = struct {
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, ids, &.{sh[0] * sh[1]}, 1, s));
+        // A single token has no cross-token expert reuse to sort for.
+        if (sh[0] == 1) return .{ .ids = flat, .order = null, .rows = 1, .top = sh[1] };
         var order = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(order);
         try mlx.check(mlx.mlx_argsort_axis(&order, flat, 0, s));
@@ -51,7 +53,7 @@ pub const Routes = struct {
     }
     pub fn deinit(r: Routes) void {
         _ = mlx.mlx_array_free(r.ids);
-        _ = mlx.mlx_array_free(r.order);
+        if (r.order) |order| _ = mlx.mlx_array_free(order);
     }
 };
 
@@ -76,8 +78,24 @@ pub fn quantize(x: Array, s: mlx.mlx_stream) !Array {
     return block.applyKernel(k, c, &.{x}, s);
 }
 
-pub fn tile(rows: c_int, top: c_int, limit: c_int) c_int {
-    return if (top > 0 or limit > 0) 1 else @min(rows, 4);
+pub const Projection = struct {
+    launch: plan.Launch,
+    tile: c_int,
+    cols: c_int,
+    /// Number of 128-wide blocks kept in threadgroup memory, or zero for a serial fold.
+    split: c_int,
+};
+
+pub const max_split_blocks = 64;
+
+pub fn projection(rows: c_int, top: c_int, limit: c_int, n: c_int, blocks: c_int) Projection {
+    // At least three blocks per SIMD group. Multiple routed tokens already supply parallel work.
+    const split = if (blocks >= 12 and blocks <= max_split_blocks and (top == 0 or rows == 1)) blocks else 0;
+    const cols: c_int = if (limit == 0 and (top != 0 or rows >= 4)) 2 else 1;
+    const ks: c_int = if (split != 0) 4 else 1;
+    var l = plan.launch(.{ .r = cols, .ks = ks, .rg = @divExact(4, ks) }, n);
+    l.grid[2] = @max(1, rows * top);
+    return .{ .launch = l, .tile = if (top == 0) rows else 1, .cols = cols, .split = split };
 }
 
 /// A positive limit fuses two first projections into BF16 clamped SwiGLU. Routed down returns unweighted F32 slots.
@@ -89,22 +107,21 @@ pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, 
     if ((g.experts != null) != (routes != null) or (dt != .float32 and dt != .bfloat16)) return error.InvalidFp8Projection;
     const rows = if (routes) |r| r.rows else xs[0];
     const top = if (routes) |r| r.top else 0;
+    if (routes) |r| if (rows > 1 and r.order == null) return error.InvalidFp8Routes;
     const jobs = rows * @max(1, top);
     if (rows < 1 or rows > 16 or xs[0] != (if (up != null) rows else jobs)) return error.InvalidFp8Rows;
     if (up) |u| {
         if (limit <= 0 or dt != .bfloat16 or !std.meta.eql(g, try u.shape())) return error.InvalidFp8Pair;
     } else if (limit != 0 or (routes != null and dt != .float32)) return error.InvalidFp8Projection;
-    const width = tile(rows, top, limit);
-    var l = plan.launch(.{ .r = 1, .rg = 4 }, g.n);
-    l.grid[2] = @divTrunc(jobs + width - 1, width);
-    const c = try config(l, &.{ jobs, g.n }, dt);
+    const p = projection(rows, top, limit, g.n, xs[1]);
+    const c = try config(p.launch, &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    inline for (.{ .{ "TILE", width }, .{ "ROUTES", top }, .{ "LIMIT", limit } }) |arg|
+    inline for (.{ .{ "TILE", p.tile }, .{ "ROUTES", top }, .{ "LIMIT", limit }, .{ "COLS", p.cols }, .{ "SPLIT", p.split } }) |arg|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, arg[0], arg[1]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
     const k = try block.kernel(&gemv_kernel, "fp8_dynamic_gemv", gemv_inputs, "y", gemv_source, header);
     const u = up orelse w;
-    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.ids else x, if (routes) |r| r.order else x }, s);
+    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.ids else x, if (routes) |r| r.order orelse r.ids else x }, s);
 }
 
 pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
@@ -188,8 +205,14 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
         defer _ = mlx.mlx_array_free(route);
         const routes = try Routes.init(route, s);
         defer routes.deinit();
+        try t.expectEqual(m == 1, routes.order == null);
         const quant = try quantize(input, s);
         defer _ = mlx.mlx_array_free(quant);
+        if (m == 2) {
+            var missing = routes;
+            missing.order = null;
+            try t.expectError(error.InvalidFp8Routes, project(quant, bank, up, missing, 10, .bfloat16, s));
+        }
         try mlx.check(mlx.mlx_array_eval(quant));
         const words = mlx.mlx_array_data_uint32(quant).?;
         for (0..m * 2) |b| {
@@ -240,5 +263,59 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
                 try t.expectEqual(ref.dot(&hq, wr, &hs, sw), d[slot * n + j]);
             }
         }
+    }
+}
+
+test "fp8 dynamic: 64-block partials and distinct dense gate/up at every width 1..16" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ref = @import("fp8_dynamic_ref.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const n = 128;
+    const k = 8192;
+    const blocks = k / 128;
+    var prng = std.Random.DefaultPrng.init(297);
+    const rng = prng.random();
+    const codes = try t.allocator.alloc(u8, 2 * n * k);
+    defer t.allocator.free(codes);
+    for (codes) |*v| v.* = rng.uintLessThan(u8, 127) | (rng.int(u8) & 128);
+    var sw: [2][blocks]f32 = undefined;
+    var weights: [2]Weight = undefined;
+    for (&weights, &sw, 0..) |*w, *sc, i| {
+        for (sc) |*v| v.* = 0.0001 + 0.0008 * rng.float(f32);
+        w.* = .{
+            .codes = mlx.mlx_array_new_data(codes[i * n * k ..].ptr, &.{ n, k }, 2, .uint8),
+            .grid = mlx.mlx_array_new_data(sc, &.{ 1, blocks }, 2, .float32),
+        };
+    }
+    defer for (weights) |w| w.deinit();
+    var x: [16 * k]u16 = undefined;
+    for (&x) |*v| v.* = plan.f32ToBf16(rng.floatNorm(f32));
+    var want: [16 * n]f32 = undefined;
+    var hidden: [16 * n]f32 = undefined;
+    for (1..17) |m| {
+        var q: [k]u8 = undefined;
+        var sx: [blocks]f32 = undefined;
+        try ref.quantize(x[(m - 1) * k ..][0..k], &q, &sx);
+        for (0..n) |j| {
+            const i = (m - 1) * n + j;
+            want[i] = ref.dot(&q, codes[j * k ..][0..k], &sx, &sw[0]);
+            hidden[i] = ref.swiglu(want[i], ref.dot(&q, codes[(n + j) * k ..][0..k], &sx, &sw[1]), 10);
+        }
+        const input = mlx.mlx_array_new_data(&x, &.{ @intCast(m), k }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(input);
+        const packed_x = try quantize(input, s);
+        defer _ = mlx.mlx_array_free(packed_x);
+        const partial = try project(packed_x, weights[0], null, null, 0, .float32, s);
+        defer _ = mlx.mlx_array_free(partial);
+        const mid = try project(packed_x, weights[0], weights[1], null, 10, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(mid);
+        try mlx.check(mlx.mlx_array_eval(partial));
+        try mlx.check(mlx.mlx_array_eval(mid));
+        const got_partial = mlx.mlx_array_data_float32(partial).?[0 .. m * n];
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0 .. m * n]), std.mem.sliceAsBytes(got_partial));
+        for (hidden[0 .. m * n], mlx.mlx_array_data_bfloat16(mid).?[0 .. m * n]) |h, got|
+            try t.expect(@abs(plan.bf16ToF32(got) - h) <= 0.016 * @abs(h) + 0x1p-120);
     }
 }

@@ -10,7 +10,7 @@ const t = std.testing;
 const Shape = spec.Shape;
 const Array = mlx.mlx_array;
 const q_launch = metal.Launch{ .name = "fp8_dynamic_quant", .inputs = &.{"x"}, .outputs = &.{"y"}, .source = fp.quant_source, .header = fp.header, .tg_bytes = 0, .m1 = 128, .m2 = 128 };
-const p_launch = metal.Launch{ .name = "fp8_dynamic_gemv", .inputs = fp.gemv_inputs, .outputs = &.{"y"}, .source = fp.gemv_source, .header = fp.header, .tg_bytes = 0, .m1 = 128, .m2 = 128 };
+const p_launch = metal.Launch{ .name = "fp8_dynamic_gemv", .inputs = fp.gemv_inputs, .outputs = &.{"y"}, .source = fp.gemv_source, .header = fp.header, .tg_bytes = fp.max_split_blocks * 16 * 2 * @sizeOf(f32), .m1 = 128, .m2 = 128 };
 
 fn pack(x: []const u16, words: []u32) !void {
     for (0..x.len / 128) |b| {
@@ -122,14 +122,16 @@ const Case = struct {
     }
     pub fn geometry(c: *const Case, z: Shape) ?metal.Geometry {
         if (z.k % 128 != 0 or z.n % 128 != 0 or z.rows > 16) return null;
-        const tile = fp.tile(@intCast(z.rows), c.routes(), c.limit());
         const jobs: c_int = @intCast(z.rows * c.top());
         const n: c_int = @intCast(z.n);
-        var g = metal.Geometry{ .grid = .{ 32, n, @divTrunc(jobs + tile - 1, tile) }, .tg = .{ 32, 4, 1 } };
+        const p = fp.projection(@intCast(z.rows), c.routes(), c.limit(), n, @intCast(z.k / 128));
+        var g = metal.Geometry{ .grid = p.launch.grid, .tg = p.launch.tg };
         g.out(&.{ jobs, n }, c.dtype());
-        g.int("TILE", tile);
+        g.int("TILE", p.tile);
         g.int("ROUTES", c.routes());
         g.int("LIMIT", c.limit());
+        g.int("COLS", p.cols);
+        g.int("SPLIT", p.split);
         g.dtype("T", c.dtype());
         return g;
     }
@@ -261,7 +263,10 @@ const Case = struct {
 fn depth(z: Shape) usize {
     return 3 + 5 + 2 + z.k / 128;
 }
-const served = &[_]Shape{ .{ .rows = 5, .n = 256, .k = 256 }, .{ .rows = 16, .n = 128, .k = 512 } };
+const served = &[_]Shape{
+    .{ .rows = 5, .n = 256, .k = 256 },  .{ .rows = 16, .n = 128, .k = 512 },
+    .{ .rows = 1, .n = 128, .k = 4096 }, .{ .rows = 8, .n = 128, .k = 13 * 128 },
+};
 const edges = [3]spec.Tile{ .{ .size = 4 }, .{ .size = 128, .min = 128, .step = 128 }, .{ .size = 128, .min = 128, .step = 128 } };
 
 pub fn register(set: *kc.Set) !void {
@@ -310,11 +315,13 @@ test "fp8 dynamic: contract gate controls and shipped wrappers" {
 }
 fn drift(comptime C: type, k: kc.gates.Kernel) !void {
     const c: *C = @ptrCast(@alignCast(k.ctx));
-    try t.expect(try c.prepare(k.spec.served[0], .random, 7));
-    try c.run();
-    const y = try c.wrapper();
-    defer _ = mlx.mlx_array_free(y);
-    try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{y}));
+    for (k.spec.served) |z| {
+        try t.expect(try c.prepare(z, .random, 7));
+        try c.run();
+        const y = try c.wrapper();
+        defer _ = mlx.mlx_array_free(y);
+        try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{y}));
+    }
 }
 
 test "fp8 dynamic: every served dispatch fits M1 through M5" {
@@ -329,6 +336,23 @@ test "fp8 dynamic: every served dispatch fits M1 through M5" {
             try limits(c.launch, z, c.geometry(z).?, &errors);
         }
     }
+}
+
+test "fp8 dynamic: dense jobs share weights across all rows and split long reductions" {
+    for (1..17) |rows| {
+        const m: c_int = @intCast(rows);
+        for ([_]c_int{ 0, 10 }) |limit| {
+            const p = fp.projection(m, 0, limit, 4096, 64);
+            try t.expectEqual(m, p.tile);
+            try t.expectEqual(1, p.launch.grid[2]);
+            try t.expectEqual(64, p.split);
+            try t.expectEqual(4096 * 4, p.launch.grid[1] * p.cols);
+        }
+        const bank = fp.projection(m, 8, 10, 1024, 32);
+        try t.expectEqual(1, bank.tile);
+        try t.expectEqual(8 * m, bank.launch.grid[2]);
+    }
+    try t.expectEqual(0, fp.projection(16, 0, 10, 4096, 65).split);
 }
 
 fn limits(l: *const metal.Launch, z: Shape, g: metal.Geometry, errors: *std.ArrayList(u8)) !void {
