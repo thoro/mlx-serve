@@ -1,12 +1,20 @@
-//! Dynamic E4M3FN decode on a whole 128 x 128 scale grid.
+//! Dynamic E4M3FN projections on a whole 128 x 128 scale grid.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const device = @import("../../mlx/device.zig");
+const runs = @import("gguf/kernels.zig");
 const plan = @import("fp8_block128_gemv.zig");
 const Array = mlx.mlx_array;
 const grid128 = @import("fp8_block128_claim.zig").grid128;
 const block = @import("fp8_block128.zig");
 const source = @import("../../mlx/kernels.zig").source;
 pub const quant_source = source("kernels/linear/fp8_dynamic_quant.metal");
+pub const gemm_source = source("kernels/linear/fp8_dynamic_gemm.metal");
+pub const gemm_inputs: []const [*:0]const u8 = &.{ "x", "w", "sc", "up", "us", "order", "offs", "tiles" };
+pub const nax_header = source("kernels/hc/hc_prefill_nax_header.metal") ++ "\n#define FP8_NAX 1\n" ++ header;
+pub const max_rows: c_int = plan.prompt_rows;
+var gemm_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub const gemv_source = source("kernels/linear/fp8_dynamic_gemv.metal");
 pub const header = block.header ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(128)\n";
 pub const gemv_inputs: []const [*:0]const u8 = &.{ "x", "w", "sc", "up", "us", "ids", "order" };
@@ -31,16 +39,22 @@ pub fn claims(w: Array, sc: Array) bool {
     return grid128(w, sc) != null;
 }
 
-/// Flatten [rows,top] once. Both projections write in original slot order for the later rank sum.
+/// Flatten [rows,top] once. Both projections write in original slot order for the router weights.
 pub const Routes = struct {
     ids: Array,
     order: ?Array,
     rows: c_int,
     top: c_int,
+    starts: ?[2]Array = null,
+    experts: c_int = 0,
 
     pub fn init(ids: Array, s: mlx.mlx_stream) !Routes {
+        return initForBank(ids, 0, s);
+    }
+
+    pub fn initForBank(ids: Array, experts: c_int, s: mlx.mlx_stream) !Routes {
         const sh = mlx.getShape(ids);
-        if (mlx.mlx_array_dtype(ids) != .uint32 or sh.len != 2 or sh[0] < 1 or sh[0] > 16 or sh[1] < 1 or sh[1] > 8) return error.InvalidFp8Routes;
+        if (mlx.mlx_array_dtype(ids) != .uint32 or sh.len != 2 or sh[0] < 1 or sh[0] > max_rows or sh[1] < 1 or sh[1] > 8) return error.InvalidFp8Routes;
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, ids, &.{sh[0] * sh[1]}, 1, s));
@@ -49,11 +63,28 @@ pub const Routes = struct {
         var order = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(order);
         try mlx.check(mlx.mlx_argsort_axis(&order, flat, 0, s));
-        return .{ .ids = flat, .order = order, .rows = sh[0], .top = sh[1] };
+        var r = Routes{ .ids = flat, .order = order, .rows = sh[0], .top = sh[1] };
+        if (sh[0] > 16) {
+            if (!mlx.streamIsGpu(s) or experts < 1) return error.InvalidFp8Routes;
+            var sorted = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sorted);
+            try mlx.check(mlx.mlx_take_axis(&sorted, flat, order, 0, s));
+            var starts: [2]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+            errdefer for (starts) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            try runs.runStarts(sorted, experts, 16, &starts, s);
+            r.starts = starts;
+            r.experts = experts;
+        }
+        return r;
     }
     pub fn deinit(r: Routes) void {
         _ = mlx.mlx_array_free(r.ids);
         if (r.order) |order| _ = mlx.mlx_array_free(order);
+        if (r.starts) |starts| for (starts) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
     }
 };
 
@@ -75,7 +106,7 @@ fn splitBlocks(rows: c_int, top: c_int, blocks: c_int) c_int {
 
 /// A zero quantizer tile keeps packed codes. Split dense projections reuse the decoded row across output tiles.
 pub fn activation(rows: c_int, routed: bool, blocks: c_int) struct { tile: c_int, words: c_int } {
-    if (routed or (rows == 1 and splitBlocks(rows, 0, blocks) == 0)) return .{ .tile = 0, .words = 33 };
+    if (routed or rows > 16 or (rows == 1 and splitBlocks(rows, 0, blocks) == 0)) return .{ .tile = 0, .words = 33 };
     return .{ .tile = rows, .words = 65 };
 }
 
@@ -84,7 +115,7 @@ pub fn activation(rows: c_int, routed: bool, blocks: c_int) struct { tile: c_int
 pub fn quantize(x: Array, routed: bool, s: mlx.mlx_stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const sh = mlx.getShape(x);
-    if (mlx.mlx_array_dtype(x) != .bfloat16 or sh.len != 2 or sh[0] < 1 or sh[0] > 128 or (!routed and sh[0] > 16) or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidFp8Input;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or sh.len != 2 or sh[0] < 1 or sh[0] > (if (routed) 8 * max_rows else max_rows) or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidFp8Input;
     const blocks = @divExact(sh[1], 128);
     const layout = activation(sh[0], routed, blocks);
     const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), &.{ sh[0], blocks, layout.words }, .uint32);
@@ -114,6 +145,31 @@ pub fn projection(rows: c_int, top: c_int, limit: c_int, n: c_int, blocks: c_int
     return .{ .launch = l, .tile = if (top == 0) rows else 1, .cols = cols, .split = split };
 }
 
+/// Each nonempty expert can add at most one short tile. The two projections
+/// share the same run boundaries and never copy the bank or read counts back.
+pub fn gemmLaunch(jobs: c_int, experts: c_int, n: c_int, limit: c_int) plan.Launch {
+    const tiles = @divTrunc(jobs + 15, 16) + @min(jobs, experts);
+    const cols: c_int = if (limit == 0) 32 else 16;
+    return .{ .grid = .{ 32, @divExact(n, cols), tiles }, .tg = .{ 32, 4, 1 } };
+}
+
+fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream, g: plan.Grid, jobs: c_int) !Array {
+    const top = if (routes) |r| r.top else 0;
+    if (routes) |r| if (r.starts == null or r.experts != g.experts.?) return error.InvalidFp8Routes;
+    const c = try config(gemmLaunch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUTES", top));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "LIMIT", limit));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+    const k = if (device.naxAvailable())
+        try block.kernel(&nax_kernel, "fp8_dynamic_gemm_nax", gemm_inputs, "y", gemm_source, nax_header)
+    else
+        try block.kernel(&gemm_kernel, "fp8_dynamic_gemm", gemm_inputs, "y", gemm_source, header);
+    const u = up orelse w;
+    const starts = if (routes) |r| r.starts.? else [2]Array{ x, x };
+    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
+}
+
 /// A positive limit fuses two first projections into BF16 clamped SwiGLU. Routed down returns unweighted F32 slots.
 pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
@@ -125,10 +181,11 @@ pub fn project(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, 
     const top = if (routes) |r| r.top else 0;
     if (routes) |r| if (rows > 1 and r.order == null) return error.InvalidFp8Routes;
     const jobs = rows * @max(1, top);
-    if (rows < 1 or rows > 16 or xs[0] != (if (up != null) rows else jobs)) return error.InvalidFp8Rows;
+    if (rows < 1 or rows > max_rows or xs[0] != (if (up != null) rows else jobs)) return error.InvalidFp8Rows;
     if (up) |u| {
         if (limit <= 0 or dt != .bfloat16 or !std.meta.eql(g, try u.shape())) return error.InvalidFp8Pair;
     } else if (limit != 0 or (routes != null and dt != .float32)) return error.InvalidFp8Projection;
+    if (rows > 16) return gemm(x, w, up, routes, limit, dt, s, g, jobs);
     const p = projection(rows, top, limit, g.n, xs[1]);
     const c = try config(p.launch, &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -147,7 +204,7 @@ pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
     const g = try weight.shape();
     if (g.experts != null or xs[xs.len - 1] != g.k) return error.InvalidFp8Projection;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(g.k));
-    if (rows < 1 or rows > 16) return error.InvalidFp8Rows;
+    if (rows < 1 or rows > max_rows) return error.InvalidFp8Rows;
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &.{ @intCast(rows), g.k }, 2, s));

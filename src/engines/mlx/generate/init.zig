@@ -286,7 +286,7 @@ pub fn initWithOptions(
         ssm_checkpoints.deinit(allocator);
     }
     const has_vision = ctx.vision_embeddings != null;
-    const want_ssm_cp = shouldCheckpointSsmPrefill(
+    const want_ssm_cp = !xfm.config.glm_fp8 and shouldCheckpointSsmPrefill(
         options.ssm_checkpoint_stride,
         ctx.ssm_entries != null and ctx.ssm_entries.?.len > 0,
     );
@@ -414,7 +414,13 @@ pub fn initWithOptions(
             prefix_len
         else
             ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
-        const loop_end = prefix_len - snapshot_backoff;
+        // Both ranks advance once per chunk. Include the logits row in the final chunk and
+        // never merge past the chosen width (including an explicit one-row reference run).
+        const pair = xfm.config.glm_fp8;
+        const loop_end = if (pair and options.prompt_logprobs == null)
+            pairPrefixLen(prompt_ids.len, PREFILL_CHUNK)
+        else
+            prefix_len - snapshot_backoff;
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
         // after it re-asks the same estimator. `cap_adapt` is the widest this arch forwards
@@ -509,7 +515,7 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            const end = if (pair) @min(pos + PREFILL_CHUNK, loop_end) else nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
             if (fold_tail and end == loop_end) {
                 folded_at = loop_end;
                 break;
@@ -544,7 +550,7 @@ pub fn initWithOptions(
             };
             errdefer ctx.no_logits = false;
             const from_prefill_rows = ctx.prefilled != null;
-            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
+            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and (pair or end < loop_end);
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
@@ -709,7 +715,7 @@ pub fn initWithOptions(
             var pending_widen: u32 = 0;
             var widen_confirm: ?*const fn (*anyopaque, usize, u32) bool = null;
             var widen_ctx: ?*anyopaque = null;
-            if (pos < loop_end) {
+            if (!pair and pos < loop_end) {
                 if (options.chunk_width_hook) |hk| {
                     const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
                     if (next_w != 0 and next_w != cur_chunk) {
@@ -1350,6 +1356,10 @@ fn snapshotAt(allocator: std.mem.Allocator, ctx: *ForwardCtx, pos: usize, s: mlx
     return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, s);
 }
 
+fn pairPrefixLen(rows: usize, chunk: usize) usize {
+    return (rows - 1) / chunk * chunk;
+}
+
 // ── tests ──
 
 const testing = std.testing;
@@ -1380,4 +1390,13 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+}
+
+test "glm5_next pair: one bounded tail, including an exact chunk and the one-row reference" {
+    const t = std.testing;
+    try t.expectEqual(0, pairPrefixLen(512, 2048));
+    try t.expectEqual(0, pairPrefixLen(2048, 2048));
+    try t.expectEqual(2048, pairPrefixLen(2049, 2048));
+    try t.expectEqual(2048, pairPrefixLen(4096, 2048));
+    try t.expectEqual(2047, pairPrefixLen(2048, 1));
 }

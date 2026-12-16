@@ -1030,6 +1030,7 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
+        if (self.glm_fp8) return @import("../quant/fp8_block128_gemv.zig").prompt_rows;
         return if (self.isDsv41()) 8192 else 0;
     }
 

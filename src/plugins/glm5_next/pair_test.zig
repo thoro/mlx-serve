@@ -42,13 +42,14 @@ test "glm5_next pair: replay inputs have finite projection scales and codes" {
 
 const D = 128;
 const steps = 4;
+const max_rows = 40;
 const Scores = [256]f32;
 const Row = [D]f32;
 const Streams = [4]Row;
 const State = struct {
     window: [3][3][3][2 * D]f32,
     matrix: [3][2][D]Row,
-    latent: [steps]Row,
+    latent: [max_rows]Row,
 };
 
 /// F64 accumulates the whole projection, attention and recurrence in double precision.
@@ -207,7 +208,7 @@ fn Scalar(comptime T: type) type {
                     for (query, 0..) |u, j| z += @as(T, u) * bf.bf16ToF32(k[j * D + i]);
                     v.* = round(round(z) * round(1 / @sqrt(@as(T, D))));
                 }
-                var scores: [steps]T = undefined;
+                var scores: [max_rows]T = undefined;
                 var denom: T = 0;
                 for (m.state.latent[0 .. m.pos + 1], 0..) |row, i| {
                     var z: T = 0;
@@ -236,7 +237,7 @@ fn Scalar(comptime T: type) type {
             try m.project(gate[0..width], try std.fmt.bufPrint(&buf, "{s}.down_proj.weight", .{prefix}), out, true);
         }
 
-        fn branch(m: Self, x: Row, attn: bool) !Row {
+        fn branch(m: Self, x: Row, attn: bool, chunk: bool) !Row {
             var parts: [3]Row = undefined;
             const routed = m.layer == 3 and !attn;
             var weights: [2]T = undefined;
@@ -258,6 +259,12 @@ fn Scalar(comptime T: type) type {
                 for (0..2) |i| weights[i] = 2.5 * scores[ids[i]] / (scores[ids[0]] + scores[ids[1]] + 1e-20);
                 try m.mlp(x, "mlp.shared_experts", &parts[2]);
             } else try m.mlp(x, "mlp", &parts[0]);
+            if (chunk) {
+                if (!routed) return parts[0];
+                var partial: Row = undefined;
+                for (&partial, 0..) |*v, i| v.* = @floatCast(weights[0] * parts[0][i] + weights[1] * parts[1][i] + parts[2][i]);
+                return partial;
+            }
             const count: usize = if (routed) 3 else 1;
             if (m.dist) |d| try exchange(d, false, std.mem.asBytes(&parts)[0 .. count * D * 4]);
             var y: Row = undefined;
@@ -267,7 +274,9 @@ fn Scalar(comptime T: type) type {
             return y;
         }
 
-        fn sublayer(m: Self, stream: *Streams, comptime attn: bool) !void {
+        const Mix = struct { post: [4]T, comb: [4][4]T };
+
+        fn collapse(m: Self, stream: *Streams, comptime attn: bool, saved: *Mix) Row {
             const prefix = if (attn) "hc_attn_" else "hc_ffn_";
             const scale = m.table(prefix ++ "scale");
             const base = m.table(prefix ++ "base");
@@ -299,43 +308,64 @@ fn Scalar(comptime T: type) type {
                 for (stream, 0..) |row, i| z += row[j] * (sigmoid(mix[i]) + 1e-6);
                 v.* = round(z);
             }
-            const y = try m.branch(norm(x, m.raw(if (attn) "input_layernorm.weight" else "post_attention_layernorm.weight")), attn);
+            saved.comb = comb;
+            for (&saved.post, mix[4..8]) |*v, a| v.* = 2 * sigmoid(a);
+            return norm(x, m.raw(if (attn) "input_layernorm.weight" else "post_attention_layernorm.weight"));
+        }
+
+        fn expand(stream: *Streams, mix: Mix, y: Row) void {
             const before = stream.*;
             for (stream, 0..) |*row, i| {
                 for (row, 0..) |*v, j| {
-                    var z: T = 2 * sigmoid(mix[4 + i]) * y[j];
-                    for (before, 0..) |r, k| z += r[j] * comb[k][i];
+                    var z: T = mix.post[i] * round(y[j]);
+                    for (before, 0..) |r, k| z += r[j] * mix.comb[k][i];
                     v.* = round(z);
                 }
             }
         }
 
         fn step(m: *Self, token: u32) !Scores {
-            return m.last(&.{token});
+            var scores: [1]Scores = undefined;
+            try m.run(&.{token}, &scores);
+            return scores[0];
         }
 
-        fn last(m: *Self, tokens: []const u32) !Scores {
-            var x: Row = undefined;
-            for (tokens) |token| x = try m.hidden(token);
-            var logits: Scores = undefined;
-            dense(&x, m.pack.data.get("lm_head.weight").?, logits[0..if (m.dist == null) @as(usize, 256) else 128]);
-            if (m.dist) |d| try exchange(d, true, std.mem.asBytes(&logits));
-            return logits;
-        }
-
-        fn hidden(m: *Self, token: u32) !Row {
+        fn run(m: *Self, tokens: []const u32, logits: []Scores) !void {
+            const start = m.pos;
             const emb = std.mem.bytesAsSlice(u16, m.pack.data.get("model.language_model.embed_tokens.weight").?);
-            var x: Row = undefined;
-            for (&x, emb[token * D ..][0..D]) |*v, b| v.* = bf.bf16ToF32(b);
-            var stream: Streams = @splat(x);
-            for (0..4) |i| {
-                m.layer = i;
-                try m.sublayer(&stream, true);
-                try m.sublayer(&stream, false);
+            var streams: [max_rows]Streams = undefined;
+            for (tokens, 0..) |token, i| {
+                var x: Row = undefined;
+                for (&x, emb[token * D ..][0..D]) |*v, b| v.* = bf.bf16ToF32(b);
+                streams[i] = @splat(x);
             }
-            for (&x, 0..) |*v, i| v.* = round((stream[0][i] + stream[1][i] + stream[2][i] + stream[3][i]) / 4);
-            m.pos += 1;
-            return norm(x, m.pack.data.get("model.language_model.norm.weight").?);
+            for (0..4) |layer| {
+                m.layer = layer;
+                inline for (.{ true, false }) |attn| {
+                    var mixes: [max_rows]Mix = undefined;
+                    var parts: [max_rows]Row = undefined;
+                    for (0..tokens.len) |i| {
+                        m.pos = start + i;
+                        const x = m.collapse(&streams[i], attn, &mixes[i]);
+                        parts[i] = try m.branch(x, attn, tokens.len > 1);
+                    }
+                    if (tokens.len > 1) try exchange(m.dist.?, false, std.mem.sliceAsBytes(parts[0..tokens.len]));
+                    for (0..tokens.len) |i| expand(&streams[i], mixes[i], parts[i]);
+                }
+            }
+            m.pos = start + tokens.len;
+            if (logits.len == 0) return;
+            var gathered: [2 * max_rows]Row = undefined;
+            for (logits, 0..) |*row, i| {
+                const stream = &streams[tokens.len - logits.len + i];
+                var x: Row = undefined;
+                for (&x, 0..) |*v, j| v.* = round((stream[0][j] + stream[1][j] + stream[2][j] + stream[3][j]) / 4);
+                dense(&norm(x, m.pack.data.get("model.language_model.norm.weight").?), m.pack.data.get("lm_head.weight").?, if (m.dist == null) row else &gathered[i]);
+            }
+            if (m.dist) |d| {
+                try exchange(d, true, std.mem.sliceAsBytes(gathered[0 .. 2 * logits.len]));
+                for (logits, 0..) |*row, i| row.* = gathered[i] ++ gathered[logits.len + i];
+            }
         }
     };
 }
@@ -360,6 +390,7 @@ fn Pair(comptime Rank: type) type {
         ranks: [2]Rank,
         stack: []align(16) u8,
         fault: Fault,
+        reverse_rows: bool = false,
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
         pending_gather: bool = false,
@@ -368,8 +399,10 @@ fn Pair(comptime Rank: type) type {
         tokens: []const u32 = &.{},
         calls: usize = 0,
         delayed: Row = undefined,
-        result: [3 * D]f32 = undefined,
-        other: anyerror!Scores = undefined,
+        result: [max_rows * 2 * D]f32 = undefined,
+        n_logits: usize = 0,
+        other_logits: [max_rows]Scores = undefined,
+        other: anyerror!void = undefined,
 
         fn ops(p: *Self, rank: u32) abi.DistOps {
             return .{ .ctx = p, .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
@@ -383,7 +416,7 @@ fn Pair(comptime Rank: type) type {
 
         fn worker() callconv(.c) noreturn {
             const p = current;
-            p.other = p.ranks[1].last(p.tokens);
+            p.other = p.ranks[1].run(p.tokens, p.other_logits[0..p.n_logits]);
             p.done = true;
             p.swap();
             unreachable;
@@ -394,7 +427,14 @@ fn Pair(comptime Rank: type) type {
         }
 
         fn last(p: *Self, tokens: []const u32) !Scores {
+            var scores: [1]Scores = undefined;
+            try p.run(tokens, &scores);
+            return scores[0];
+        }
+
+        fn run(p: *Self, tokens: []const u32, scores: []Scores) !void {
             current = p;
+            p.n_logits = scores.len;
             p.tokens = tokens;
             p.done = false;
             p.calls = 0;
@@ -404,13 +444,13 @@ fn Pair(comptime Rank: type) type {
                 .x86_64 => .{ .rsp = end - 8, .rbp = 0, .rip = @intFromPtr(&worker) },
                 else => return error.SkipZigTest,
             };
-            const first = p.ranks[0].last(tokens);
+            const first = p.ranks[0].run(tokens, scores);
             if (!p.done) p.swap();
-            const logits = try first;
+            try first;
             try t.expect(p.done);
-            try t.expectEqualSlices(f32, &logits, &try p.other);
-            try t.expectEqual(8 * tokens.len + 1, p.calls);
-            return logits;
+            try p.other;
+            for (scores, 0..) |*row, i| try t.expectEqualSlices(f32, row, &p.other_logits[i]);
+            try t.expectEqual(8 + @as(usize, @intFromBool(scores.len > 0)), p.calls);
         }
 
         fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
@@ -429,9 +469,9 @@ fn Pair(comptime Rank: type) type {
 
         fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
             const i = p.calls;
-            const sums = 8 * p.tokens.len;
+            const sums = 8;
             if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
-            const len: usize = if (i % 8 == 7) 3 * D else D;
+            const len = D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == 7) 3 else p.tokens.len);
             if (p.rank == 0) {
                 p.pending = x;
                 p.pending_gather = concat;
@@ -439,16 +479,17 @@ fn Pair(comptime Rank: type) type {
                 if (p.done or p.pending != null) return error.BadOrder;
             } else {
                 if (p.pending_gather != concat) return error.BadOrder;
-                var left: [3 * D]f32 = undefined;
-                var right: [3 * D]f32 = undefined;
+                var left: [max_rows * D]f32 = undefined;
+                var right: [max_rows * D]f32 = undefined;
                 try read(p.pending orelse return error.BadOrder, concat, left[0..len]);
                 try read(x, concat, right[0..len]);
                 if (concat) {
                     const reverse = p.fault == .swapped;
-                    @memcpy(p.result[0..D], if (reverse) right[0..D] else left[0..D]);
-                    @memcpy(p.result[D .. 2 * D], if (reverse) left[0..D] else right[0..D]);
+                    @memcpy(p.result[0..len], if (reverse) right[0..len] else left[0..len]);
+                    @memcpy(p.result[len .. 2 * len], if (reverse) left[0..len] else right[0..len]);
                 } else for (0..len) |j| {
-                    p.result[j] = left[j] + right[j];
+                    const row = if (i == 0 and p.reverse_rows) p.tokens.len - 1 - j / D else j / D;
+                    p.result[j] = left[j] + right[row * D + j % D];
                     if (i == 0 and p.fault == .missing) p.result[j] = left[j];
                     if (i < 6 and i % 2 == 0 and p.fault == .late) {
                         p.delayed[j] = right[j];
@@ -486,7 +527,10 @@ fn greedy(logits: Scores) !u32 {
 
 fn diff(a: Scores, b: Scores) f32 {
     var max: f32 = 0;
-    for (a, b) |x, y| max = @max(max, @abs(x - y));
+    for (a, b) |x, y| {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return std.math.inf(f32);
+        max = @max(max, @abs(x - y));
+    }
     return max;
 }
 
@@ -552,10 +596,76 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
                 m.pos = 0;
             }
             const last = try pair.last(tokens[0..3]);
-            try t.expectEqual(25, pair.calls);
+            try t.expectEqual(9, pair.calls);
             try t.expect(diff(last, expected[2]) <= bound);
             try t.expectEqual(tokens[4], try greedy(try pair.step(tokens[3])));
+            try checkChunks(&pair);
         } else try t.expect(max64 > bound and max32 > bound);
+    }
+}
+
+fn resetKda(rank: anytype) void {
+    if (@TypeOf(rank.*) == Scalar(f32)) {
+        @memset(std.mem.asBytes(&rank.state.window), 0);
+        @memset(std.mem.asBytes(&rank.state.matrix), 0);
+    } else for (rank.slot.ssm[0..3]) |*e| {
+        _ = mlx.mlx_array_free(e.ssm_state);
+        _ = mlx.mlx_array_free(e.conv_state);
+        e.* = .{ .conv_state = .{}, .ssm_state = .{}, .initialized = false };
+    }
+}
+
+fn resetPair(pair: anytype) !void {
+    for (&pair.ranks) |*m| {
+        if (@TypeOf(m.*) == Scalar(f32)) {
+            @memset(std.mem.asBytes(m.state), 0);
+            m.pos = 0;
+        } else {
+            m.slot.deinit();
+            try m.slot.init(4);
+        }
+    }
+}
+
+fn checkChunks(pair: anytype) !void {
+    const tokens = [_]u32{ 17, 139, 236, 227, 56, 71 };
+    var serial: [tokens.len + 3]Scores = undefined;
+    try resetPair(pair);
+    for (tokens, 0..) |token, i| serial[i] = try pair.step(token);
+    for (tokens.len..serial.len) |i| serial[i] = try pair.step(try greedy(serial[i - 1]));
+    for ([_]usize{ 2, 3, 6 }) |width| {
+        try resetPair(pair);
+        var all: [tokens.len]Scores = undefined;
+        var pos: usize = 0;
+        while (pos < tokens.len) : (pos += width) try pair.run(tokens[pos..][0..width], all[pos..][0..width]);
+        var delta: f32 = 0;
+        for (all, 0..) |got, i| delta = @max(delta, diff(got, serial[i]));
+        var got = all[tokens.len - 1];
+        for (tokens.len - 1..serial.len) |i| {
+            if (i >= tokens.len) got = try pair.step(try greedy(got));
+            delta = @max(delta, diff(got, serial[i]));
+            try t.expectEqual(try greedy(serial[i]), try greedy(got));
+        }
+        std.debug.print("chunk width={d} max={d:.6} greedy=4/4\n", .{ width, delta });
+        try t.expect(delta <= bound);
+    }
+    const Control = enum { none, missing, order, state };
+    for (std.enums.values(Control)) |fault| {
+        try resetPair(pair);
+        try pair.run(tokens[0..3], &.{});
+        if (fault == .state) for (&pair.ranks) |*m| resetKda(m);
+        pair.fault = if (fault == .missing) .missing else .none;
+        pair.reverse_rows = fault == .order;
+        const got = try pair.last(tokens[3..]);
+        pair.reverse_rows = false;
+        pair.fault = .none;
+        const delta = diff(got, serial[tokens.len - 1]);
+        std.debug.print("chunk {s} last={d:.6}\n", .{ @tagName(fault), delta });
+        try t.expect(std.math.isFinite(delta));
+        if (fault == .none) {
+            try t.expect(delta <= bound);
+            try t.expectEqual(try greedy(serial[tokens.len - 1]), try greedy(got));
+        } else try t.expect(delta > bound);
     }
 }
 
@@ -611,15 +721,16 @@ const Metal = struct {
 
     fn output(x: abi.Array, concat: bool, data: []const f32) abi.Array {
         if (concat) {
-            var codes: [256]u16 = undefined;
-            for (&codes, data[0..256]) |*b, v| b.* = bf.f32ToBf16(v);
-            return .{ .ctx = mlx.mlx_array_new_data(&codes, &.{ 2, 1, D }, 3, .bfloat16).ctx };
+            var codes: [max_rows * 256]u16 = undefined;
+            const n = mlx.mlx_array_size(.{ .ctx = x.ctx });
+            for (codes[0 .. n * 2], data[0 .. n * 2]) |*b, v| b.* = bf.f32ToBf16(v);
+            return .{ .ctx = mlx.mlx_array_new_data(&codes, &.{ 2, @intCast(n / D), D }, 3, .bfloat16).ctx };
         }
         const sh = mlx.getShape(.{ .ctx = x.ctx });
         return .{ .ctx = mlx.mlx_array_new_data(data.ptr, sh.ptr, @intCast(sh.len), .float32).ctx };
     }
 
-    fn last(m: *Metal, tokens: []const u32) !Scores {
+    fn run(m: *Metal, tokens: []const u32, scores: []Scores) !void {
         const h = [_]abi.Handle{m.slot.adapter.handle()};
         const pos = [_]u32{@intCast(m.slot.off)};
         var out: abi.ForwardOut = .{};
@@ -627,7 +738,8 @@ const Metal = struct {
             .mode = if (tokens.len == 1) .decode else .prefill,
             .rows = @intCast(tokens.len),
             .tokens = .of(tokens),
-            .logits = if (tokens.len == 1) .all_rows else .last_row,
+            .logits = if (scores.len == 0) .none else if (scores.len == tokens.len) .all_rows else .last_row,
+            .eval_every = if (tokens.len > 16) 2 else 0,
             .positions = .of(&pos),
             .caches = .of(&h),
             .cache_ops = &@import("../../engines/mlx/kv/cache_ops.zig").ops,
@@ -636,11 +748,11 @@ const Metal = struct {
             std.debug.print("rank failed: {s}\n", .{v.why.slice()});
             return error.GlmPairForward;
         }
-        defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        var scores: Scores = undefined;
-        try read(out.logits, true, &scores);
+        if (scores.len > 0) {
+            defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            try read(out.logits, true, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(scores)));
+        } else try t.expect(out.logits.ctx == null);
         m.slot.off += tokens.len;
-        return scores;
     }
 };
 
@@ -682,10 +794,25 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
         try t.expectEqual(try greedy(serial), tokens[i + 1]);
         try t.expect(diff(want, got) <= bound and diff(serial, got) <= bound);
     }
-    for (&pair.ranks) |*m| {
-        m.slot.deinit();
-        try m.slot.init(4);
+    try resetPair(&pair);
+    try t.expect(diff(decode[2], try pair.last(tokens[0..3])) <= bound);
+    try t.expect(diff(decode[3], try pair.step(tokens[3])) <= bound);
+    try checkChunks(&pair);
+
+    // Cross the fixture's pool budget, a full GEMM tile, and a chunk boundary.
+    var prompt: [35]u32 = undefined;
+    for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
+    var serial: [prompt.len]Scores = undefined;
+    try resetPair(&pair);
+    for (prompt, 0..) |token, i| serial[i] = try pair.step(token);
+    for (2..19) |n| {
+        try resetPair(&pair);
+        var rows: [prompt.len]Scores = undefined;
+        try pair.run(prompt[0..n], rows[0..n]);
+        try pair.run(prompt[n..], rows[n..]);
+        for (rows, serial) |got, want| {
+            _ = try greedy(got);
+            try t.expect(diff(got, want) <= bound);
+        }
     }
-    try t.expectEqualSlices(f32, &decode[2], &try pair.last(tokens[0..3]));
-    try t.expectEqualSlices(f32, &decode[3], &try pair.step(tokens[3]));
 }

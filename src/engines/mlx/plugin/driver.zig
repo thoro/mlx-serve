@@ -1638,7 +1638,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
-    const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
+    const drop_logits = head and ctx.no_logits and (module or xfm.config.glm_fp8) and !capture and !ctx.spec_verify and !want_hidden;
     row.*.rows = rows;
     row.base = base;
     row.head = head;

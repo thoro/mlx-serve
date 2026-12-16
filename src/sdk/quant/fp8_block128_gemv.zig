@@ -10,6 +10,9 @@ const std = @import("std");
 pub const scale_rows: u32 = 64;
 pub const scale_cols: u32 = 128;
 
+/// Maximum prompt rows per dynamic 128 x 128 projection.
+pub const prompt_rows = 2048;
+
 /// Whole 128 x 128 tiles. An expert axis is present even on a one-expert bank.
 pub const Grid = struct {
     n: c_int,

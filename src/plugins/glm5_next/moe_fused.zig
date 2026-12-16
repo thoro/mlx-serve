@@ -44,7 +44,7 @@ fn ql(l: Linear) glm5.QBank {
 
 /// A local dense/shared FFN or a bank with [rows,top] route IDs. Sum ranks before rounding or weighting slots.
 pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight) !Array {
-    const routes = if (ids) |v| try fp.Routes.init(v, s) else null;
+    const routes = if (ids) |v| try fp.Routes.initForBank(v, mlx.getShape(gate.codes)[0], s) else null;
     defer if (routes) |r| r.deinit();
     const q = try fp.quantize(x, ids != null, s);
     defer _ = mlx.mlx_array_free(q);

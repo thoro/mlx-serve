@@ -377,6 +377,7 @@ pub const warmForwardRows = sdk_bill.warmForwardRows;
 /// restored prefix: a warm prefill captures only over `seq - matched` (the entry's own
 /// checkpoints are already resident and merged, never re-allocated).
 pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64, matched: u64, chunk: u64) u64 {
+    if (config.glm_fp8) return 0;
     const per_cp = config.ssmCheckpointBytes();
     const launch_stride = launchSsmCheckpointStride();
     if (per_cp == 0 or launch_stride == 0) return 0;

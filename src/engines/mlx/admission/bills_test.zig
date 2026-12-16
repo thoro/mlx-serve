@@ -1775,3 +1775,9 @@ test "retainedSsmCheckpointBytes: zero when both RAM and disk prefix caching are
     try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, 8200, 8169, 4096));
     try t.expectEqual(cfg.ssmCheckpointBytes(), retainedSsmCheckpointBytes(&cfg, 8200, 8168, 4096));
 }
+
+test "glm5_next pair: only live KDA state, no prefix checkpoints" {
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    try std.testing.expectEqual(0, retainedSsmCheckpointBytes(&cfg, 786432, 0, 2048));
+}
