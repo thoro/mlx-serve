@@ -86,6 +86,7 @@ pub fn defersHost(xfm: *const Transformer) bool {
 pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
     const b = xfm.plugin orelse return;
     if (ctx.plugin_slot == 0) return;
+    if (xfm.config.glm_fp8) if (b.dist_peer) |p| @import("../cluster/distributed.zig").releasePairSlot(p, ctx.plugin_slot);
     if (!b.isRetainedSlot(ctx.plugin_slot)) {
         if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
     }

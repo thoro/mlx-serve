@@ -141,6 +141,11 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     if (ctx.span != null) return error.DistTensorPartMismatch;
     const c = config.of(ctx.parsed);
     const widths = try pack.Widths.init(c, .{ .rank = ctx.tp_rank, .size = ctx.tp_size });
+    const dist = ctx.distOps();
+    if (dist) |d| {
+        if (d.size < @sizeOf(abi.DistOps) or d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
+            return error.DistTensorPartMismatch;
+    }
     const local = try std.heap.c_allocator.create(config.Config);
     errdefer std.heap.c_allocator.destroy(local);
     local.* = c.*;
@@ -173,6 +178,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     };
     const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
     try guard.require(stats.available, 0);
+    if (dist) |d| m.dist = d.*;
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;

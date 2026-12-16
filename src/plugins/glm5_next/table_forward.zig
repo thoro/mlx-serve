@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const pair = @import("pair.zig");
 const glm5 = @import("glm5_next.zig");
 const slots_mod = @import("../../sdk/bases/kda_hybrid/slots.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
@@ -161,14 +162,21 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
 
 fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !Array {
     if (st.batched) return branchSlots(m, st.slots, normed, lw, attn, li);
-    return if (attn) switch (lw.mixer) {
+    if (!attn) {
+        if (m.dist != null) return pair.ffn(m, lw, normed);
+        return switch (lw.mlp) {
+            .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
+            .dense => |*dw| try m.denseMlp(dw, normed),
+        };
+    }
+    const part = switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
         .dsa => |*d| try dsaAttn(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len),
-        .mla => error.GlmLayerIsMla,
-    } else switch (lw.mlp) {
-        .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
-        .dense => |*dw| try m.denseMlp(dw, normed),
+        .mla => return error.GlmLayerIsMla,
     };
+    if (m.dist == null) return part;
+    defer _ = mlx.mlx_array_free(part);
+    return pair.attention(m, part);
 }
 
 /// One batched tick's branch: `normed` `[1, N, H]` holds N slots' next-token rows. The MLP and the projections read
@@ -450,6 +458,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
     try mlx.check(mlx.mlx_reshape(&flat, ot, &[_]c_int{ batch, seq_len, heads * hd }, 3, s));
     const of = try glm5.withDependency(flat, view.v);
     defer _ = mlx.mlx_array_free(of);
+    if (m.dist != null) return pair.dsaOut(m, &d.o, of);
     return m.mm(&d.o, of);
 }
 

@@ -677,17 +677,24 @@ const Hello = struct {
     avail_mib: i32,
     total_mib: i32,
     name_len: i32 = 0,
+    glm_steps: bool = true,
 
     fn here(name_len: usize) Hello {
         return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, 0, 0, 0 };
+        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, @intFromBool(h.glm_steps), 0, 0 };
     }
     fn parse(m: Msg) !Hello {
         if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
         if (m[4] < 0 or m[4] > 64) return error.DistBadMessage;
-        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4] };
+        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4], .glm_steps = m[5] == 1 };
+    }
+    fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
+        if (config.glm_fp8 and !h.glm_steps) {
+            log.err("[dist] glm5_next needs a worker with GLM tensor steps\n", .{});
+            return error.DistProtocolMismatch;
+        }
     }
 };
 
@@ -916,6 +923,7 @@ pub const Peer = struct {
     exchanges: u64 = 0,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
     peer_pos: usize = 0,
+    glm_pair: ?PairState = null,
     /// Rows mode: each Mac's time for one calibration pass, and the link's measured rate.
     host_calib_us: u64 = 0,
     worker_calib_us: u64 = 0,
@@ -1260,6 +1268,7 @@ pub fn release() void {
     p.shard = null;
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
+    p.glm_pair = null;
     const released = releaseEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -1376,6 +1385,7 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
 
 /// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
 pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
+    if (config.isGlm5()) return false;
     return config.isQwen4() or pluginHasDist(config);
 }
 
@@ -1529,6 +1539,10 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
         log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, size });
         return error.InvalidArgs;
     }
+    if (config.isGlm5() and (mode != .tensor or !config.glm_fp8 or !pluginSupportsTensor(config, size))) {
+        log.err("[dist] glm5_next requires --dist tensor with the two cut FP8 ranks\n", .{});
+        return error.DistArchUnsupported;
+    }
     switch (mode) {
         .rows => if (size > 2) {
             log.err("[dist] {d} Macs cannot run --dist rows: it pairs two Macs\n", .{size});
@@ -1582,7 +1596,9 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     switch (self.mode) {
         .tensor => {
+            try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
+            if (config.glm_fp8) self.glm_pair = .{};
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2439,6 +2455,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
+    if (config.isGlm5()) groupFits(pl.mode, &config, link.size) catch |err| {
+        fail.send(link, MISMATCH);
+        return err;
+    };
     if (pl.mode == .pipeline and pluginHasDist(&config)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
@@ -2689,13 +2709,63 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
     };
 }
 
+/// GLM uses word 3 for the step number (positions fit in 31 bits) and word 7 for the generation.
+/// A zero-row command releases both caches. A new generation must start at position zero.
+const PairState = struct {
+    serial: u32 = 0,
+    generation: u32 = 0,
+    position: u32 = 0,
+    slot: u32 = 0,
+
+    fn message(p: PairState, rows: i32, pos: u32, mode: abi.Mode, logits: abi.Logits, token: i32) Msg {
+        const gen = p.generation +% @as(u32, @intFromBool(p.position == 0));
+        return .{ OP_PLUGIN_TP, rows, @intCast(pos), @bitCast(p.serial +% 1), @backingInt(mode), token, @backingInt(logits), @bitCast(gen) };
+    }
+
+    fn accept(p: *PairState, m: Msg) !void {
+        if (m[1] < 0 or m[2] < 0) return error.DistBadMessage;
+        const gen: u32 = @bitCast(m[7]);
+        const seq: u32 = @bitCast(m[3]);
+        if (seq != p.serial +% 1 or m[2] != p.position or
+            (if (p.position == 0) m[1] == 0 or gen != p.generation +% 1 else gen != p.generation))
+            return error.DistPeerDiverged;
+        const end = p.position + @as(u32, @intCast(m[1]));
+        if (end > std.math.maxInt(i32)) return error.DistBadMessage;
+        p.position = if (m[1] == 0) 0 else end;
+        p.serial = seq;
+        p.generation = gen;
+    }
+};
+
+/// A peer may already be polling inside a collective. Closing the bell is the only safe exit.
+pub fn abortPair(err: anyerror) noreturn {
+    log.err("[dist] GLM tensor pair aborted: {s}\n", .{@errorName(err)});
+    std.process.exit(1);
+}
+
+pub fn releasePairSlot(self: *Peer, slot: u32) void {
+    const p = if (self.glm_pair) |*p| p else return;
+    if (!self.ready or p.position == 0 or slot != p.slot) return;
+    const msg = p.message(0, p.position, .decode, .none, 0);
+    p.accept(msg) catch |err| abortPair(err);
+    sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
+}
+
 /// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
-pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
+pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
     if (!self.ready) try self.awaitReady();
     if (tokens.len == 0) return error.DistBadMessage;
     const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
     const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
-    sendAll(&self.link, .{
+    errdefer if (self.glm_pair != null) abortPair(error.DistPeerDiverged);
+    if (self.glm_pair) |*p| {
+        if (pos == 0 and p.position != 0) releasePairSlot(self, p.slot);
+        if (pos > std.math.maxInt(i32) or (p.position != 0 and slot != p.slot)) return error.DistPeerDiverged;
+        const msg = p.message(rows_i32, @intCast(pos), mode, logits, tok0);
+        try p.accept(msg);
+        p.slot = slot;
+        try sendMsg(&self.link, msg, 1);
+    } else sendAll(&self.link, .{
         OP_PLUGIN_TP,
         rows_i32,
         @intCast(pos & 0x7fffffff),
@@ -2713,6 +2783,14 @@ pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, po
     self.exchanges += 1;
 }
 
+fn resetPluginCache(xfm: *@import("../transformer.zig").Transformer, cache_layers: u32) !void {
+    try xfm.cache.reinit(cache_layers, xfm.cache.config);
+    if (xfm.ssm_entries) |entries| for (entries) |*e| {
+        Loaded.freeEntry(e);
+        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+    };
+}
+
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
 fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
     const fail = struct {
@@ -2721,6 +2799,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         }
     };
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
+    if (config.glm_fp8) config.mtp_override = false;
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
@@ -2757,6 +2836,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
+    var pair: PairState = .{};
+    errdefer if (config.glm_fp8) abortPair(error.DistWorkerForward);
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
     var off: usize = 0;
@@ -2767,9 +2848,16 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
             OP_STOP => break,
             OP_RELEASE => return true,
             OP_PLUGIN_TP => {
-                if (m[1] <= 0 or m[2] < 0 or m[3] < 0) return error.DistBadMessage;
+                if (config.glm_fp8) {
+                    pair.accept(m) catch |err| abortPair(err);
+                    if (m[1] == 0) {
+                        try resetPluginCache(&xfm, cache_layers);
+                        off = 0;
+                        continue;
+                    }
+                } else if (m[1] <= 0 or m[2] < 0 or m[3] < 0) return error.DistBadMessage;
                 const rows: u32 = @intCast(m[1]);
-                const pos: usize = @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
+                const pos: usize = if (config.glm_fp8) @intCast(m[2]) else @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
                 const pos_u32 = std.math.cast(u32, pos) orelse return error.DistBadMessage;
                 const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
                 const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
@@ -2783,15 +2871,14 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
                     defer _ = mlx.mlx_array_free(id_arr);
                     const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
-                    for (0..rows) |i| tok_buf.items[i] = @intCast(raw_ids[i]);
+                    for (0..rows) |i| tok_buf.items[i] = std.math.cast(u32, raw_ids[i]) orelse return error.DistBadMessage;
                 }
 
-                if (pos == 0) {
-                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
-                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
-                        Loaded.freeEntry(e);
-                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
-                    };
+                if (config.glm_fp8) {
+                    for (tok_buf.items) |id| if (id >= config.vocab_size) return error.DistBadMessage;
+                    if (pos != off) return error.DistPeerDiverged;
+                } else if (pos == 0) {
+                    try resetPluginCache(&xfm, cache_layers);
                     off = 0;
                 } else if (pos < off) {
                     try xfm.cache.truncate(pos, s);
@@ -4053,6 +4140,13 @@ test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1
 
     var tp_binding: plugin_config.Binding = .{ .table = &Hooks.tensor_table };
     var tp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_tp", .num_hidden_layers = 8, .plugin = &tp_binding };
+    var glm: model_mod.ModelConfig = .{ .model_type = "glm5_next", .num_hidden_layers = 45, .plugin = &tp_binding };
+    try std.testing.expectError(error.DistArchUnsupported, groupFits(.tensor, &glm, 2));
+    for ([_]bool{ false, true }) |fp8| {
+        glm.glm_fp8 = fp8;
+        try std.testing.expect(!supportsPipeline(&glm));
+        try std.testing.expectError(error.DistArchUnsupported, groupFits(.pipeline, &glm, 2));
+    }
     var pp_binding: plugin_config.Binding = .{ .table = &Hooks.pipe_table };
     var pp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_pp", .num_hidden_layers = 8, .plugin = &pp_binding };
 
@@ -4451,4 +4545,38 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+test "glm5_next pair: reset and free fence generations and recurrent positions cannot rewind" {
+    const t = std.testing;
+    var state: PairState = .{};
+    try state.accept(.{ OP_PLUGIN_TP, 3, 0, 1, @backingInt(abi.Mode.prefill), 0, @backingInt(abi.Logits.last_row), 1 });
+    const decode: Msg = .{ OP_PLUGIN_TP, 1, 3, 2, @backingInt(abi.Mode.decode), 7, @backingInt(abi.Logits.all_rows), 1 };
+    for ([_][2]i32{ .{ 2, 0 }, .{ 2, 2 }, .{ 2, 4 }, .{ 3, 1 }, .{ 3, 3 }, .{ 7, 2 } }) |bad| {
+        var msg = decode;
+        msg[@intCast(bad[0])] = bad[1];
+        try t.expectError(error.DistPeerDiverged, state.accept(msg));
+    }
+    try state.accept(decode);
+    var free = state.message(0, 4, .decode, .none, 0);
+    try state.accept(free);
+    try t.expectError(error.DistPeerDiverged, state.accept(free));
+    free[3] += 1;
+    free[1] = 1;
+    free[2] = 0;
+    try t.expectError(error.DistPeerDiverged, state.accept(free));
+    free[7] = 2;
+    try state.accept(free);
+    try t.expectEqual(1, state.position);
+}
+
+test "glm5_next pair: only a GLM plan requires the worker's generation protocol" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try (try Hello.parse(hello)).checkPair(&cfg);
+    hello[5] = 0;
+    const old = try Hello.parse(hello);
+    try t.expectError(error.DistProtocolMismatch, old.checkPair(&cfg));
+    try old.checkPair(&.{ .model_type = "qwen4_exp" });
 }

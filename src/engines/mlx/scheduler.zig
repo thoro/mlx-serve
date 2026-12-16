@@ -873,6 +873,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     var owned_active: bool = true;
     defer if (owned_active) freeCpuState(self.allocator, &owned);
     applyModelSettings(owned.config, owned.chat_config, &settings, self.mtp_enabled);
+    if (owned.config.glm_fp8) {
+        owned.config.has_vision = false;
+        owned.config.mtp_override = false;
+        owned.config.kv_quant_override = .dense;
+    }
     // The resolved .gguf path (when this is a GGUF entry) is borrowed by
     // the LoadRequest until `done`; the engines dupe what they keep, so
     // it's released here on success AND failure.

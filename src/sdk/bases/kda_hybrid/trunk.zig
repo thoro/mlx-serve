@@ -167,6 +167,7 @@ pub const KdaConsts = struct {
 pub const Model = struct {
     c: *const Config,
     owns_config: bool = false,
+    dist: ?abi.DistOps = null,
     s: mlx.mlx_stream,
     caps: abi.Caps,
     embed: Linear,

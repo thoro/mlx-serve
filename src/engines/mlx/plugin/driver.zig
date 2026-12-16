@@ -1546,7 +1546,11 @@ fn forwardDistTensor(
     const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
     for (0..n) |i| toks[i] = @intCast(ptr[i]);
 
-    try distributed.broadcastPluginTpStep(peer, f.mode, f.logits, offset, toks);
+    if (peer.glm_pair != null and (f.positions.slice()[0] != offset or f.media.ctx != null or
+        f.embeds.ctx != null or f.capture_layers.len != 0 or (f.mode != .prefill and f.mode != .decode)))
+        return error.PluginForwardUnsupported;
+    try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, offset, toks);
+    errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
 
     var f_tp = f.*;
     f_tp.tokens = .of(toks);

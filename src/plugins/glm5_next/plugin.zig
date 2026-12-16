@@ -30,10 +30,29 @@ pub const table = abi.ModelTable{
     .weights = &.{ .resident_bytes = &residentBytes },
     .spec = &.{ .trunk_weight = &trunkWeight, .head = &head.hooks },
     .meters = &host.meters,
+    .dist = &.{ .plan = &noPlan, .serve = &noPipeline, .supports_tensor = &supportsTensor },
 };
 
 const Verdict = abi.Verdict;
 const Array = mlx.mlx_array;
+
+fn noPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+    return 0;
+}
+
+fn noPipeline(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) Verdict {
+    return Verdict.refuse(.unsupported, "glm5_next does not support pipeline parallelism");
+}
+
+fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+    if (p.private == null or hosts != 2) return false;
+    const c = config.of(p);
+    const pack = @import("rank_pack.zig");
+    const widths = pack.Widths.init(c, .{ .rank = 0, .size = hosts }) catch return false;
+    pack.releaseGeometry(c, widths) catch return false;
+    return c.dsa_index_topk == 2048 and c.swiglu_limit == 10 and c.moe_route_norm and
+        c.moe_n_group == 1 and c.moe_topk_group == 1 and c.router_scaling_factor == 2.5;
+}
 
 /// KDA layers keep a recurrent state; every fourth layer caches one latent row `k` and the indexer's key and pool
 /// gate `v` per token, unrotated.
@@ -88,7 +107,11 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *@import("../../abi/
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m = host.of(mp);
-    if (m.c.glm_fp8) return Verdict.refuse(.unsupported, "GLM FP8 tensor ranks support loading only");
+    if (m.c.glm_fp8) {
+        if (m.dist == null) return Verdict.refuse(.unsupported, "GLM FP8 forward requires both tensor ranks");
+        @import("pair.zig").forward(m, f, out) catch |err| return Verdict.named(.failed, @errorName(err));
+        return .ok;
+    }
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "glm5_next: forward mode not declared");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm5_next: a forward without cache_ops");
     trunk.bankPhase(m, if (f.mode == .batched_rows) @min(f.caches.len, fwd.MOE_DECODE_BATCH_MAX) else f.rows) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -195,4 +218,40 @@ test "glm5_next bill: a streaming pack bills its own decode room, a resident one
 test {
     _ = config;
     _ = fixture;
+}
+
+test "glm5_next pair: only the FP8 release can request tensor parallelism and it never drafts" {
+    const t = std.testing;
+    const json =
+        \\{"model_type":"glm5_next","text_config":{"vocab_size":154880,"hidden_size":4096,
+        \\"num_hidden_layers":45,"num_attention_heads":64,"n_routed_experts":288,"num_experts_per_tok":8,
+        \\"index_n_heads":32,"index_head_dim":128,"index_topk":2048,"index_kpool":4,"kv_lora_rank":512,
+        \\"q_lora_rank":1536,"qk_nope_head_dim":256,"moe_intermediate_size":2048,"intermediate_size":12288,
+        \\"n_shared_experts":1,"first_k_dense_replace":3,"routed_scaling_factor":2.5,"swiglu_limit":10,
+        \\"linear_attn_config":{"num_heads":64,"head_dim":128,"short_conv_kernel_size":4}},
+        \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
+    ;
+    var p: abi.Parsed = .{};
+    try t.expect(config.parseJson(json, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const dist = table.dist orelse return error.MissingTensorHooks;
+    try t.expect(dist.supportsTensor(&p, 2));
+    try t.expect(!dist.supportsTensor(&p, 1) and !dist.supportsTensor(&p, 4));
+    try t.expect(!p.caps.images and !p.caps.batches_decode and !p.caps.dflash_capture and p.spec.mtp_layout == .none);
+    const c = @constCast(config.of(&p));
+    c.num_attention_heads = 32;
+    try t.expect(!dist.supportsTensor(&p, 2));
+    c.num_attention_heads = 64;
+    c.glm_fp8 = false;
+    try t.expect(!dist.supportsTensor(&p, 2));
+}
+
+test "glm5_next pair: a diagnostic load with no collective group cannot run a partial forward" {
+    const c: config.Config = .{ .glm_fp8 = true };
+    var m: trunk.Model = undefined;
+    m.c = &c;
+    m.dist = null;
+    var out: abi.ForwardOut = .{};
+    const v = forward(&m, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{1}) }, &out);
+    try std.testing.expectEqualStrings("GLM FP8 forward requires both tensor ranks", v.why.slice());
 }

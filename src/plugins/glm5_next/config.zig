@@ -164,7 +164,8 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
     if (c.glm_fp8) {
         p.weights.quant_layout = abi.Str.of("glm53-fp8-128");
         p.shell.quant = .{ .bits = 8, .group_size = 128 };
-        p.caps.experts_stream = false;
+        p.caps = .{ .moe = true, .prompt_last_row = true };
+        p.spec = .{};
     }
     if (c.modelopt) p.weights.quant_layout = abi.Str.of("modelopt");
 }

@@ -29,19 +29,19 @@ const Array = mlx.mlx_array;
 const Tape = tape_mod.Tape;
 
 /// One slot's engine cache: the KV cache and a recurrent state per layer behind the engine's adapter.
-const Slot = struct {
+pub const Slot = struct {
     kv: KVCache,
     ssm: []SSMCacheEntry,
     off: usize = 0,
     adapter: cache_ops.Slot = undefined,
 
-    fn init(s: *Slot, layers: u32) !void {
+    pub fn init(s: *Slot, layers: u32) !void {
         s.* = .{ .kv = try KVCache.init(testing.allocator, layers), .ssm = try testing.allocator.alloc(SSMCacheEntry, layers) };
         for (s.ssm) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
         s.adapter = .{ .kv = &s.kv, .ssm = s.ssm };
     }
 
-    fn deinit(s: *Slot) void {
+    pub fn deinit(s: *Slot) void {
         for (s.ssm) |*e| for ([_]Array{ e.conv_state, e.ssm_state, e.spec_conv_input, e.spec_state_seq }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };

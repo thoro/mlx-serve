@@ -1,0 +1,691 @@
+//! Two cuts of the same finite four-layer model. The scalar oracle reads the original checkpoint keys.
+const std = @import("std");
+const t = std.testing;
+const fixture = @import("rank_fixture.zig");
+const abi = @import("../../abi/plugin.zig");
+const fp = @import("../../sdk/quant/fp8_dynamic_ref.zig");
+const bf = @import("../../sdk/quant/fp8_block128_gemv.zig");
+const cut = @import("../../sdk/weights/dist_cut.zig");
+
+const Pack = struct {
+    data: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn read(a: std.mem.Allocator, dir: std.Io.Dir) !Pack {
+        var pack: Pack = .{};
+        for (fixture.names) |name| {
+            const file = try dir.readFileAlloc(t.io, name, a, .limited(8 << 20));
+            var reader = std.Io.Reader.fixed(file);
+            const doc = try cut.readHeader(a, &reader);
+            const data = file[reader.seek..];
+            for (doc.object.keys(), doc.object.values()) |k, v| {
+                if (std.mem.eql(u8, k, "__metadata__")) continue;
+                const offsets = v.object.get("data_offsets").?.array.items;
+                try pack.data.put(a, k, data[@intCast(offsets[0].integer)..@intCast(offsets[1].integer)]);
+            }
+        }
+        return pack;
+    }
+};
+
+test "glm5_next pair: replay inputs have finite projection scales and codes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try fixture.numeric(tmp.dir);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const p = try Pack.read(arena.allocator(), tmp.dir);
+    const key = "model.language_model.layers.0.mlp.down_proj.weight";
+    const scales = std.mem.bytesAsSlice(f32, p.data.get(key ++ "_scale_inv").?);
+    try fp.validate(p.data.get(key).?, &.{ scales[0], scales[1] });
+    try t.expect(scales[0] != scales[1]);
+}
+
+const D = 128;
+const steps = 4;
+const Scores = [256]f32;
+const Row = [D]f32;
+const Streams = [4]Row;
+const State = struct {
+    window: [3][3][3][2 * D]f32,
+    matrix: [3][2][D]Row,
+    latent: [steps]Row,
+};
+
+/// F64 accumulates the whole projection, attention and recurrence in double precision.
+/// Both precisions retain the checkpoint's BF16 boundaries and dynamic activation quantizer.
+fn Scalar(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pack: Pack,
+        state: *State,
+        dist: ?abi.DistOps = null,
+        layer: usize = 0,
+        pos: usize = 0,
+
+        fn raw(m: Self, name: []const u8) []const u8 {
+            var buf: [192]u8 = undefined;
+            const key = std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.{s}", .{ m.layer, name }) catch unreachable;
+            return m.pack.data.get(key).?;
+        }
+
+        fn table(m: Self, name: []const u8) []align(1) const f32 {
+            return std.mem.bytesAsSlice(f32, m.raw(name));
+        }
+
+        fn round(x: T) f32 {
+            return fp.bf(@floatCast(x));
+        }
+
+        fn dot(x: []const f32, w: []align(1) const u16) T {
+            var sum: T = 0;
+            for (x, w) |v, code| sum += @as(T, v) * bf.bf16ToF32(code);
+            return sum;
+        }
+
+        fn dense(x: []const f32, bytes: []const u8, out: []f32) void {
+            const w = std.mem.bytesAsSlice(u16, bytes);
+            for (out, 0..) |*y, i| y.* = round(dot(x, w[i * x.len ..][0..x.len]));
+        }
+
+        fn project(m: Self, x: []const f32, name: []const u8, out: []f32, partial: bool) !void {
+            var buf: [192]u8 = undefined;
+            const w = m.raw(name);
+            const grid = m.table(try std.fmt.bufPrint(&buf, "{s}_scale_inv", .{name}));
+            const blocks = x.len / D;
+            var a: [512]u16 = undefined;
+            var q: [512]u8 = undefined;
+            var sx: [4]f32 = undefined;
+            for (x, 0..) |v, i| a[i] = bf.f32ToBf16(v);
+            try fp.quantize(a[0..x.len], q[0..x.len], sx[0..blocks]);
+            for (out, 0..) |*y, i| {
+                const codes = w[i * x.len ..][0..x.len];
+                var sw: [4]f32 = undefined;
+                const scales = sw[0..blocks];
+                @memcpy(scales, grid[(i / D) * blocks ..][0..blocks]);
+                const v = if (T == f64)
+                    fp.dot64(q[0..x.len], codes, sx[0..blocks], scales).sum
+                else
+                    fp.dot(q[0..x.len], codes, sx[0..blocks], scales);
+                y.* = if (partial) @floatCast(v) else round(v);
+            }
+        }
+
+        fn invRms(x: []const f32, eps: T) T {
+            var sq: T = 0;
+            for (x) |v| sq += @as(T, v) * v;
+            return 1 / @sqrt(sq / @as(T, @floatFromInt(x.len)) + eps);
+        }
+
+        fn norm(x: Row, bytes: []const u8) Row {
+            var y: Row = undefined;
+            const inv = invRms(&x, 1e-6);
+            for (x, std.mem.bytesAsSlice(u16, bytes), &y) |v, w, *o| o.* = round(v * inv * bf.bf16ToF32(w));
+            return y;
+        }
+
+        fn sigmoid(x: T) T {
+            return 1 / (1 + @exp(-x));
+        }
+
+        fn kda(m: Self, x: Row, out: *Row) void {
+            const n = if (m.dist == null) @as(usize, 2) else 1;
+            const a = "self_attn.";
+            var qkv: [3][2 * D]f32 = undefined;
+            inline for (.{ "q", "k", "v" }, 0..) |key, k| {
+                const window = &m.state.window[m.layer][k];
+                const conv = std.mem.bytesAsSlice(u16, m.raw(a ++ key ++ "_conv1d.weight"));
+                dense(&x, m.raw(a ++ key ++ "_proj.weight"), qkv[k][0 .. n * D]);
+                for (qkv[k][0 .. n * D], 0..) |*v, i| {
+                    var acc: T = @as(T, v.*) * bf.bf16ToF32(conv[4 * i + 3]);
+                    for (0..3) |j| acc += @as(T, window[j][i]) * bf.bf16ToF32(conv[4 * i + j]);
+                    window[0][i] = window[1][i];
+                    window[1][i] = window[2][i];
+                    window[2][i] = v.*;
+                    v.* = round(acc * sigmoid(acc));
+                }
+            }
+            var gates: [2][2 * D]f32 = undefined;
+            inline for (.{ "f", "g" }, 0..) |key, i| {
+                var low: Row = undefined;
+                dense(&x, m.raw(a ++ key ++ "_a_proj.weight"), &low);
+                dense(&low, m.raw(a ++ key ++ "_b_proj.weight"), gates[i][0 .. n * D]);
+            }
+            var b: [2]f32 = undefined;
+            dense(&x, m.raw(a ++ "b_proj.weight"), b[0..n]);
+            var merged: [2 * D]f32 = undefined;
+            for (0..n) |h| {
+                const lo = h * D;
+                const q = qkv[0][lo..][0..D];
+                const k = qkv[1][lo..][0..D];
+                const qi = invRms(q, @as(T, 1e-6) / D) / D;
+                const ki = invRms(k, @as(T, 1e-6) / D) / @sqrt(@as(T, D));
+                const decay = @exp(@as(T, m.table(a ++ "A_log")[h]));
+                const dt = m.table(a ++ "dt_bias");
+                var forget: [D]T = undefined;
+                for (0..D) |j| {
+                    q[j] = round(q[j] * qi);
+                    k[j] = round(k[j] * ki);
+                    forget[j] = @exp(-5 * sigmoid(decay * (gates[0][lo + j] + dt[lo + j])));
+                }
+                var y: Row = undefined;
+                for (&m.state.matrix[m.layer][h], 0..) |*state, i| {
+                    var pred: T = 0;
+                    for (0..D) |j| pred += state[j] * forget[j] * k[j];
+                    const delta = (qkv[2][lo + i] - pred) * sigmoid(b[h]);
+                    var z: T = 0;
+                    for (0..D) |j| {
+                        const next = state[j] * forget[j] + delta * k[j];
+                        state[j] = @floatCast(next);
+                        z += next * q[j];
+                    }
+                    y[i] = round(z);
+                }
+                for (norm(y, m.raw(a ++ "o_norm.weight")), 0..) |v, i| merged[lo + i] = round(v * sigmoid(gates[1][lo + i]));
+            }
+            dense(merged[0 .. n * D], m.raw(a ++ "o_proj.weight"), out);
+        }
+
+        fn dsa(m: Self, x: Row, out: *Row) !void {
+            const a = "self_attn.";
+            const n: usize = if (m.dist == null) 2 else 1;
+            var q: Row = undefined;
+            var latent: Row = undefined;
+            try m.project(&x, a ++ "q_a_proj.weight", &q, false);
+            try m.project(&x, a ++ "kv_a_proj_with_mqa.weight", &latent, false);
+            m.state.latent[m.pos] = norm(latent, m.raw(a ++ "kv_a_layernorm.weight"));
+            q = norm(q, m.raw(a ++ "q_a_layernorm.weight"));
+            var heads: [2 * D]f32 = undefined;
+            try m.project(&q, a ++ "q_b_proj.weight", heads[0 .. n * D], false);
+            const kv = m.raw(a ++ "kv_b_proj.weight");
+            for (0..n) |h| {
+                const w = kv[h * 4 * D * D ..];
+                const k = std.mem.bytesAsSlice(u16, w[0 .. 2 * D * D]);
+                const query = heads[h * D ..][0..D];
+                var lifted: Row = undefined;
+                for (&lifted, 0..) |*v, i| {
+                    var z: T = 0;
+                    for (query, 0..) |u, j| z += @as(T, u) * bf.bf16ToF32(k[j * D + i]);
+                    v.* = round(round(z) * round(1 / @sqrt(@as(T, D))));
+                }
+                var scores: [steps]T = undefined;
+                var denom: T = 0;
+                for (m.state.latent[0 .. m.pos + 1], 0..) |row, i| {
+                    var z: T = 0;
+                    for (row, lifted) |v, u| z += @as(T, v) * u;
+                    scores[i] = @exp(@as(T, round(z)));
+                    denom += scores[i];
+                }
+                for (&latent, 0..) |*v, i| {
+                    var z: T = 0;
+                    for (m.state.latent[0 .. m.pos + 1], 0..) |row, j| z += @as(T, row[i]) * round(scores[j] / denom);
+                    v.* = round(z);
+                }
+                dense(&latent, w[2 * D * D ..], query);
+            }
+            try m.project(heads[0 .. n * D], a ++ "o_proj.weight", out, true);
+        }
+
+        fn mlp(m: Self, x: Row, prefix: []const u8, out: *Row) !void {
+            const width: usize = (if (m.layer == 3) @as(usize, 512) else 256) / (if (m.dist == null) @as(usize, 1) else 2);
+            var gate: [512]f32 = undefined;
+            var up: [512]f32 = undefined;
+            var buf: [128]u8 = undefined;
+            try m.project(&x, try std.fmt.bufPrint(&buf, "{s}.gate_proj.weight", .{prefix}), gate[0..width], false);
+            try m.project(&x, try std.fmt.bufPrint(&buf, "{s}.up_proj.weight", .{prefix}), up[0..width], false);
+            for (gate[0..width], up[0..width]) |*v, u| v.* = fp.swiglu(v.*, u, 10);
+            try m.project(gate[0..width], try std.fmt.bufPrint(&buf, "{s}.down_proj.weight", .{prefix}), out, true);
+        }
+
+        fn branch(m: Self, x: Row, attn: bool) !Row {
+            var parts: [3]Row = undefined;
+            const routed = m.layer == 3 and !attn;
+            var weights: [2]T = undefined;
+            if (attn) {
+                if (m.layer < 3) m.kda(x, &parts[0]) else try m.dsa(x, &parts[0]);
+            } else if (routed) {
+                const bias = m.table("mlp.gate.e_score_correction_bias");
+                const router = std.mem.bytesAsSlice(u16, m.raw("mlp.gate.weight"));
+                var scores: [3]T = undefined;
+                for (0..3) |i| scores[i] = sigmoid(dot(&x, router[i * D ..][0..D]));
+                var ids = [_]usize{ 0, 1, 2 };
+                for (0..2) |i| {
+                    for (i + 1..3) |j| {
+                        if (scores[ids[j]] + bias[ids[j]] > scores[ids[i]] + bias[ids[i]]) std.mem.swap(usize, &ids[i], &ids[j]);
+                    }
+                    var buf: [32]u8 = undefined;
+                    try m.mlp(x, try std.fmt.bufPrint(&buf, "mlp.experts.{d}", .{ids[i]}), &parts[i]);
+                }
+                for (0..2) |i| weights[i] = 2.5 * scores[ids[i]] / (scores[ids[0]] + scores[ids[1]] + 1e-20);
+                try m.mlp(x, "mlp.shared_experts", &parts[2]);
+            } else try m.mlp(x, "mlp", &parts[0]);
+            const count: usize = if (routed) 3 else 1;
+            if (m.dist) |d| try exchange(d, false, std.mem.asBytes(&parts)[0 .. count * D * 4]);
+            var y: Row = undefined;
+            for (&y, 0..) |*o, i| {
+                o.* = if (routed) round(round(weights[0] * round(parts[0][i]) + weights[1] * round(parts[1][i])) + round(parts[2][i])) else round(parts[0][i]);
+            }
+            return y;
+        }
+
+        fn sublayer(m: Self, stream: *Streams, comptime attn: bool) !void {
+            const prefix = if (attn) "hc_attn_" else "hc_ffn_";
+            const scale = m.table(prefix ++ "scale");
+            const base = m.table(prefix ++ "base");
+            const matrix = std.mem.bytesAsSlice(u16, m.raw(prefix ++ "fn"));
+            const flat = std.mem.bytesAsSlice(f32, std.mem.asBytes(stream));
+            const inv = invRms(flat, 1e-6);
+            var mix: [24]T = undefined;
+            for (&mix, 0..) |*v, i| v.* = dot(flat, matrix[i * 512 ..][0..512]) * inv * scale[@min(2, i / 4)] + base[i];
+            var comb: [4][4]T = undefined;
+            for (&comb, 0..) |*row, i| {
+                const z = mix[8 + 4 * i ..][0..4];
+                const mx = @reduce(.Max, @as(@Vector(4, T), z.*));
+                for (row, z) |*v, u| v.* = @exp(u - mx);
+            }
+            for (0..20) |iteration| {
+                for (&comb) |*row| {
+                    const sum = @reduce(.Add, @as(@Vector(4, T), row.*)) + 1e-6;
+                    for (row) |*v| v.* = v.* / sum + (if (iteration == 0) @as(T, 1e-6) else 0);
+                }
+                for (0..4) |j| {
+                    var sum: T = 1e-6;
+                    for (comb) |row| sum += row[j];
+                    for (&comb) |*row| row[j] /= sum;
+                }
+            }
+            var x: Row = undefined;
+            for (&x, 0..) |*v, j| {
+                var z: T = 0;
+                for (stream, 0..) |row, i| z += row[j] * (sigmoid(mix[i]) + 1e-6);
+                v.* = round(z);
+            }
+            const y = try m.branch(norm(x, m.raw(if (attn) "input_layernorm.weight" else "post_attention_layernorm.weight")), attn);
+            const before = stream.*;
+            for (stream, 0..) |*row, i| {
+                for (row, 0..) |*v, j| {
+                    var z: T = 2 * sigmoid(mix[4 + i]) * y[j];
+                    for (before, 0..) |r, k| z += r[j] * comb[k][i];
+                    v.* = round(z);
+                }
+            }
+        }
+
+        fn step(m: *Self, token: u32) !Scores {
+            return m.last(&.{token});
+        }
+
+        fn last(m: *Self, tokens: []const u32) !Scores {
+            var x: Row = undefined;
+            for (tokens) |token| x = try m.hidden(token);
+            var logits: Scores = undefined;
+            dense(&x, m.pack.data.get("lm_head.weight").?, logits[0..if (m.dist == null) @as(usize, 256) else 128]);
+            if (m.dist) |d| try exchange(d, true, std.mem.asBytes(&logits));
+            return logits;
+        }
+
+        fn hidden(m: *Self, token: u32) !Row {
+            const emb = std.mem.bytesAsSlice(u16, m.pack.data.get("model.language_model.embed_tokens.weight").?);
+            var x: Row = undefined;
+            for (&x, emb[token * D ..][0..D]) |*v, b| v.* = bf.bf16ToF32(b);
+            var stream: Streams = @splat(x);
+            for (0..4) |i| {
+                m.layer = i;
+                try m.sublayer(&stream, true);
+                try m.sublayer(&stream, false);
+            }
+            for (&x, 0..) |*v, i| v.* = round((stream[0][i] + stream[1][i] + stream[2][i] + stream[3][i]) / 4);
+            m.pos += 1;
+            return norm(x, m.pack.data.get("model.language_model.norm.weight").?);
+        }
+    };
+}
+
+fn exchange(d: abi.DistOps, gather: bool, bytes: []align(4) u8) !void {
+    var values: []f32 = std.mem.bytesAsSlice(f32, bytes);
+    var out: abi.Array = .{};
+    const op = if (gather) d.all_gather else d.all_sum;
+    const v = op(d.ctx, .{ .ctx = @ptrCast(&values) }, &out);
+    if (!v.isOk()) return error.CollectiveFailed;
+    @memcpy(values, @as([*]const f32, @ptrCast(@alignCast(out.ctx.?)))[0..values.len]);
+}
+
+const Fault = enum { none, missing, late, swapped };
+const fiber = std.Io.fiber;
+
+/// The two forwards yield at DistOps calls on one thread. Only the test host reads back partials.
+fn Pair(comptime Rank: type) type {
+    return struct {
+        const Self = @This();
+        threadlocal var current: *Self = undefined;
+        ranks: [2]Rank,
+        stack: []align(16) u8,
+        fault: Fault,
+        contexts: [2]fiber.Context = undefined,
+        pending: ?abi.Array = null,
+        pending_gather: bool = false,
+        rank: usize = 0,
+        done: bool = false,
+        tokens: []const u32 = &.{},
+        calls: usize = 0,
+        delayed: Row = undefined,
+        result: [3 * D]f32 = undefined,
+        other: anyerror!Scores = undefined,
+
+        fn ops(p: *Self, rank: u32) abi.DistOps {
+            return .{ .ctx = p, .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
+        }
+
+        fn swap(p: *Self) void {
+            const from = p.rank;
+            p.rank ^= 1;
+            _ = fiber.contextSwitch(&.{ .old = &p.contexts[from], .new = &p.contexts[p.rank] });
+        }
+
+        fn worker() callconv(.c) noreturn {
+            const p = current;
+            p.other = p.ranks[1].last(p.tokens);
+            p.done = true;
+            p.swap();
+            unreachable;
+        }
+
+        fn step(p: *Self, token: u32) !Scores {
+            return p.last(&.{token});
+        }
+
+        fn last(p: *Self, tokens: []const u32) !Scores {
+            current = p;
+            p.tokens = tokens;
+            p.done = false;
+            p.calls = 0;
+            const end = @intFromPtr(p.stack.ptr) + p.stack.len;
+            p.contexts[1] = switch (@import("builtin").cpu.arch) {
+                .aarch64 => .{ .sp = end, .fp = 0, .pc = @intFromPtr(&worker) },
+                .x86_64 => .{ .rsp = end - 8, .rbp = 0, .rip = @intFromPtr(&worker) },
+                else => return error.SkipZigTest,
+            };
+            const first = p.ranks[0].last(tokens);
+            if (!p.done) p.swap();
+            const logits = try first;
+            try t.expect(p.done);
+            try t.expectEqualSlices(f32, &logits, &try p.other);
+            try t.expectEqual(8 * tokens.len + 1, p.calls);
+            return logits;
+        }
+
+        fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            return call(ctx, x, out, false);
+        }
+
+        fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            return call(ctx, x, out, true);
+        }
+
+        fn call(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array, concat: bool) abi.Verdict {
+            const p: *Self = @ptrCast(@alignCast(ctx.?));
+            p.arrive(x, out, concat) catch |err| return .named(.failed, @errorName(err));
+            return .ok;
+        }
+
+        fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
+            const i = p.calls;
+            const sums = 8 * p.tokens.len;
+            if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
+            const len: usize = if (i % 8 == 7) 3 * D else D;
+            if (p.rank == 0) {
+                p.pending = x;
+                p.pending_gather = concat;
+                p.swap();
+                if (p.done or p.pending != null) return error.BadOrder;
+            } else {
+                if (p.pending_gather != concat) return error.BadOrder;
+                var left: [3 * D]f32 = undefined;
+                var right: [3 * D]f32 = undefined;
+                try read(p.pending orelse return error.BadOrder, concat, left[0..len]);
+                try read(x, concat, right[0..len]);
+                if (concat) {
+                    const reverse = p.fault == .swapped;
+                    @memcpy(p.result[0..D], if (reverse) right[0..D] else left[0..D]);
+                    @memcpy(p.result[D .. 2 * D], if (reverse) left[0..D] else right[0..D]);
+                } else for (0..len) |j| {
+                    p.result[j] = left[j] + right[j];
+                    if (i == 0 and p.fault == .missing) p.result[j] = left[j];
+                    if (i < 6 and i % 2 == 0 and p.fault == .late) {
+                        p.delayed[j] = right[j];
+                        p.result[j] = left[j];
+                    }
+                    if (i < 6 and i % 2 == 1 and p.fault == .late) p.result[j] += p.delayed[j];
+                }
+                p.calls += 1;
+                p.pending = null;
+                p.swap();
+            }
+            if (Rank == Scalar(f32)) {
+                out.* = .{ .ctx = &p.result };
+            } else out.* = Rank.output(x, concat, &p.result);
+        }
+
+        fn read(x: abi.Array, concat: bool, dest: []f32) !void {
+            if (Rank == Scalar(f32)) {
+                const values: *[]f32 = @ptrCast(@alignCast(x.ctx.?));
+                if (values.len != dest.len * (if (concat) @as(usize, 2) else 1)) return error.BadPayload;
+                @memcpy(dest, values.*[0..dest.len]);
+            } else try Rank.read(x, concat, dest);
+        }
+    };
+}
+
+fn greedy(logits: Scores) !u32 {
+    var best: u32 = 0;
+    for (logits, 0..) |v, i| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogit;
+        if (v > logits[best]) best = @intCast(i);
+    }
+    return best;
+}
+
+fn diff(a: Scores, b: Scores) f32 {
+    var max: f32 = 0;
+    for (a, b) |x, y| max = @max(max, @abs(x - y));
+    return max;
+}
+
+fn newState(a: std.mem.Allocator) !*State {
+    const s = try a.create(State);
+    @memset(std.mem.asBytes(s), 0);
+    return s;
+}
+
+const bound: f32 = 1.0 / 16.0;
+
+test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy over recurrent steps" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var whole: Pack = undefined;
+    var parts: [2]Pack = undefined;
+    for (&parts, 0..) |*part, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.numeric(tmp.dir);
+        if (r == 0) whole = try Pack.read(a, tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        part.* = try Pack.read(a, tmp.dir);
+    }
+    var oracle: Scalar(f64) = .{ .pack = whole, .state = try newState(a) };
+    var uncut: Scalar(f32) = .{ .pack = whole, .state = try newState(a) };
+    var expected: [steps]Scores = undefined;
+    var tokens: [steps + 1]u32 = undefined;
+    tokens[0] = 17;
+    var logits: [steps]Scores = undefined;
+    for (0..steps) |i| {
+        expected[i] = try oracle.step(tokens[i]);
+        logits[i] = try uncut.step(tokens[i]);
+        tokens[i + 1] = try greedy(expected[i]);
+        var runner_up = -std.math.inf(f32);
+        for (expected[i], 0..) |v, j| if (j != tokens[i + 1]) {
+            runner_up = @max(runner_up, v);
+        };
+        std.debug.print("step {d} margin={d:.6}\n", .{ i, expected[i][tokens[i + 1]] - runner_up });
+        try t.expectEqual(tokens[i + 1], try greedy(logits[i]));
+    }
+    const stack = try a.alignedAlloc(u8, .@"16", 2 << 20);
+    for (std.enums.values(Fault)) |fault| {
+        var pair: Pair(Scalar(f32)) = .{ .ranks = undefined, .stack = stack, .fault = fault };
+        for (&pair.ranks, parts, 0..) |*m, pack, r| {
+            m.* = .{ .pack = pack, .state = try newState(a), .dist = pair.ops(@intCast(r)) };
+        }
+        var max64: f32 = 0;
+        var max32: f32 = 0;
+        var matched: usize = 0;
+        for (0..steps) |i| {
+            const got = try pair.step(tokens[i]);
+            max64 = @max(max64, diff(got, expected[i]));
+            max32 = @max(max32, diff(got, logits[i]));
+            matched += @intFromBool(try greedy(got) == tokens[i + 1]);
+        }
+        std.debug.print("pair {s} max64={d:.6} max32={d:.6} greedy={d}/{d} ids={any}\n", .{ @tagName(fault), max64, max32, matched, steps, tokens[1..] });
+        if (fault == .none) {
+            try t.expect(max64 <= bound and max32 <= bound and matched == steps);
+            for (&pair.ranks) |*m| {
+                m.state = try newState(a);
+                m.pos = 0;
+            }
+            const last = try pair.last(tokens[0..3]);
+            try t.expectEqual(25, pair.calls);
+            try t.expect(diff(last, expected[2]) <= bound);
+            try t.expectEqual(tokens[4], try greedy(try pair.step(tokens[3])));
+        } else try t.expect(max64 > bound and max32 > bound);
+    }
+}
+
+const mlx = @import("../../mlx/ffi.zig");
+const glm = @import("plugin.zig");
+const Metal = struct {
+    parsed: abi.Parsed = .{},
+    model: *anyopaque = undefined,
+    slot: @import("proof_test.zig").Slot = undefined,
+
+    fn open(m: *Metal, dir: std.Io.Dir, pins: []const @import("rank_pack.zig").Pin, d: abi.DistOps, s: mlx.mlx_stream) !void {
+        const model = @import("../../sdk/config/model.zig");
+        const Resident = @import("../../sdk/weights/resident.zig").Resident;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try dir.realPath(t.io, &buf)];
+        var cfg = try model.parseConfigLegacy(t.io, t.allocator, path);
+        defer cfg.deinit(t.allocator);
+        cfg.dist_shard = .{ .rank = d.rank, .size = 2 };
+        cfg.mtp_override = false;
+        var res = Resident.adopt(try model.loadGlmRank(t.io, t.allocator, path, &cfg, false, pins));
+        defer res.deinit();
+        const src = res.source();
+        const mem: @import("../../sdk/root.zig").fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = fixture.json }} };
+        const pd = mem.packDir();
+        try t.expect(glm.config.parseJson(fixture.json, true, &m.parsed).isOk());
+        errdefer glm.table.free_parsed(&m.parsed);
+        try m.slot.init(4);
+        errdefer m.slot.deinit();
+        var v: abi.Verdict = .{};
+        var ctx: abi.LoadCtx = .{ .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
+        m.model = glm.table.load(&ctx, &v) orelse return error.GlmPairLoad;
+        ctx.tp_rank ^= 1;
+        try t.expect(glm.table.load(&ctx, &v) == null);
+        try t.expectEqualStrings("DistTensorPartMismatch", v.why.slice());
+    }
+
+    fn close(m: *Metal) void {
+        m.slot.deinit();
+        glm.table.unload(m.model);
+        glm.table.free_parsed(&m.parsed);
+    }
+
+    fn read(x: abi.Array, concat: bool, dest: []f32) !void {
+        const a: mlx.mlx_array = .{ .ctx = x.ctx };
+        try t.expectEqual(dest.len, mlx.mlx_array_size(a));
+        try t.expectEqual(if (concat) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(a));
+        try mlx.check(mlx.mlx_array_eval(a));
+        if (concat) {
+            const data = mlx.mlx_array_data_bfloat16(a) orelse return error.NoData;
+            for (dest, data[0..dest.len]) |*v, b| v.* = bf.bf16ToF32(b);
+        } else @memcpy(dest, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0..dest.len]);
+    }
+
+    fn output(x: abi.Array, concat: bool, data: []const f32) abi.Array {
+        if (concat) {
+            var codes: [256]u16 = undefined;
+            for (&codes, data[0..256]) |*b, v| b.* = bf.f32ToBf16(v);
+            return .{ .ctx = mlx.mlx_array_new_data(&codes, &.{ 2, 1, D }, 3, .bfloat16).ctx };
+        }
+        const sh = mlx.getShape(.{ .ctx = x.ctx });
+        return .{ .ctx = mlx.mlx_array_new_data(data.ptr, sh.ptr, @intCast(sh.len), .float32).ctx };
+    }
+
+    fn last(m: *Metal, tokens: []const u32) !Scores {
+        const h = [_]abi.Handle{m.slot.adapter.handle()};
+        const pos = [_]u32{@intCast(m.slot.off)};
+        var out: abi.ForwardOut = .{};
+        const v = glm.table.forward(m.model, &.{
+            .mode = if (tokens.len == 1) .decode else .prefill,
+            .rows = @intCast(tokens.len),
+            .tokens = .of(tokens),
+            .logits = if (tokens.len == 1) .all_rows else .last_row,
+            .positions = .of(&pos),
+            .caches = .of(&h),
+            .cache_ops = &@import("../../engines/mlx/kv/cache_ops.zig").ops,
+        }, &out);
+        if (!v.isOk()) {
+            std.debug.print("rank failed: {s}\n", .{v.why.slice()});
+            return error.GlmPairForward;
+        }
+        defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        var scores: Scores = undefined;
+        try read(out.logits, true, &scores);
+        m.slot.off += tokens.len;
+        return scores;
+    }
+};
+
+test "glm5_next pair: both Metal table forwards against the whole F64 model" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pair: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = try a.alignedAlloc(u8, .@"16", 4 << 20), .fault = .none };
+    var whole: Pack = undefined;
+    var loaded: usize = 0;
+    defer for (pair.ranks[0..loaded]) |*m| m.close();
+    for (&pair.ranks, 0..) |*m, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.numeric(tmp.dir);
+        if (r == 0) whole = try Pack.read(a, tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        try m.open(tmp.dir, &pins, pair.ops(@intCast(r)), s);
+        loaded += 1;
+    }
+    var oracle: Scalar(f64) = .{ .pack = whole, .state = try newState(a) };
+    var uncut: Scalar(f32) = .{ .pack = whole, .state = try newState(a) };
+    var tokens: [steps + 1]u32 = undefined;
+    tokens[0] = 17;
+    var decode: [steps]Scores = undefined;
+    for (0..steps) |i| {
+        const token = tokens[i];
+        const want = try oracle.step(token);
+        const serial = try uncut.step(token);
+        const got = try pair.step(token);
+        decode[i] = got;
+        tokens[i + 1] = try greedy(got);
+        std.debug.print("Metal pair step {d} token {d} max64={d:.6} max32={d:.6}\n", .{ i, tokens[i + 1], diff(want, got), diff(serial, got) });
+        try t.expectEqual(try greedy(want), tokens[i + 1]);
+        try t.expectEqual(try greedy(serial), tokens[i + 1]);
+        try t.expect(diff(want, got) <= bound and diff(serial, got) <= bound);
+    }
+    for (&pair.ranks) |*m| {
+        m.slot.deinit();
+        try m.slot.init(4);
+    }
+    try t.expectEqualSlices(f32, &decode[2], &try pair.last(tokens[0..3]));
+    try t.expectEqualSlices(f32, &decode[3], &try pair.step(tokens[3]));
+}

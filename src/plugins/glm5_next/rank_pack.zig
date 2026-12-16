@@ -80,14 +80,19 @@ pub const Widths = struct {
 };
 
 /// The pinned shard schemas describe exactly one global geometry.
-pub fn release(c: anytype, w: Widths, vision: bool) !Options {
-    if (!c.glm_fp8 or c.dist_span != null or c.dist_dsv41 != null or c.stream_experts_override != null or
-        c.modelopt or c.expert_bank or c.num_hidden_layers != 45 or c.first_k_dense_replace != 3 or
+pub fn releaseGeometry(c: anytype, w: Widths) !void {
+    if (!c.glm_fp8 or c.modelopt or c.num_hidden_layers != 45 or c.first_k_dense_replace != 3 or
         c.hidden_size != 4096 or c.num_experts != 288 or c.num_experts_per_tok != 8 or
         w.kda != 32 or w.dsa != 32 or w.expert != 1024 or w.dense != 6144 or w.vocab_rows != 77440 or
         c.linear_key_head_dim != 128 or c.linear_conv_kernel_dim != 4 or c.dsa_head_dim != 256 or
         c.dsa_index_heads != 32 or c.dsa_index_head_dim != 128 or c.dsa_index_kpool != 4 or
         c.dsa_q_lora_rank != 1536 or c.dsa_kv_lora_rank != 512) return error.GlmRankGeometry;
+}
+
+pub fn release(c: anytype, w: Widths, vision: bool) !Options {
+    try releaseGeometry(c, w);
+    if (c.dist_span != null or c.dist_dsv41 != null or c.stream_experts_override != null or c.expert_bank)
+        return error.GlmRankGeometry;
     return .{ .sh = w.sh, .experts = c.num_experts, .vision = vision and c.has_vision, .mtp = c.mtp_override };
 }
 
@@ -96,6 +101,7 @@ pub const Options = struct {
     experts: u32,
     vision: bool = false,
     mtp: ?bool = null,
+    require_cut: bool = false,
 };
 
 pub const Family = enum { embedding, head, norms, mhc, kda, dsa, indexer, dense, router, shared, experts, mtp, vision };
@@ -323,6 +329,7 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
         var out: Io.Writer.Discarding = .init(&.{});
         const plan = try cutter.plan(fa, &doc, size, base, sh, expected, &out.writer);
         const local = plan.count == 0;
+        if (options.require_cut and !local) return error.GlmPairNeedsCut;
         if (cut != null and cut.? != local) return error.MixedTensorPlans;
         cut = local;
         if (loading) try src.reads.ensureTotalCapacityPrecise(gpa, plan.tensors.len);
@@ -649,4 +656,14 @@ test "glm5_next rank pack: KV splits and the reader peak at different times" {
     try t.expectEqual(loaded + (16 << 20), b.peak());
     b.plan_bytes = 16 << 20;
     try t.expectEqual(loaded + b.plan_bytes + buffer_bytes, b.peak());
+}
+
+test "glm5_next pair: a distributed load requires a marked cut" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.write(tmp.dir, false);
+    const opts: Options = .{ .sh = .{ .rank = 0, .size = 2 }, .experts = 3, .require_cut = true };
+    try t.expectError(error.GlmPairNeedsCut, read(t.allocator, t.io, tmp.dir, opts, &pins, null));
+    try fixture.split(tmp.dir, opts.sh.?, &pins);
+    _ = try read(t.allocator, t.io, tmp.dir, opts, &pins, null);
 }

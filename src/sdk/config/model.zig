@@ -4884,7 +4884,8 @@ fn pluginTensorNocache(config: *const ModelConfig) bool {
 }
 
 pub fn glmRankBytes(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const ModelConfig, sh: ?distributed.Shard) !u64 {
-    const options = try glm_rank.release(c, try glm_rank.Widths.init(c, sh), c.has_vision);
+    var options = try glm_rank.release(c, try glm_rank.Widths.init(c, sh), c.has_vision);
+    options.require_cut = c.plugin != null;
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     return (try glm_rank.read(a, io, dir, options, null, null)).peak();
@@ -4892,10 +4893,11 @@ pub fn glmRankBytes(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *cons
 
 pub fn loadGlmRank(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const ModelConfig, vision: bool, pins: ?[]const glm_rank.Pin) !Weights {
     const widths = try glm_rank.Widths.init(c, c.dist_shard);
-    const options: glm_rank.Options = if (builtin.is_test and pins != null)
+    var options: glm_rank.Options = if (builtin.is_test and pins != null)
         .{ .sh = c.dist_shard, .experts = c.num_experts, .vision = vision, .mtp = c.mtp_override }
     else
         try glm_rank.release(c, widths, vision);
+    options.require_cut = c.plugin != null;
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     const rank = @import("../../plugins/glm5_next/rank_weights.zig");

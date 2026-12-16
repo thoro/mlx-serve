@@ -14,7 +14,7 @@ pub const json =
     \\"num_attention_heads":2,"qk_nope_head_dim":128,"v_head_dim":128,"q_lora_rank":128,"kv_lora_rank":128,
     \\"index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":8,"intermediate_size":256,
     \\"n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":512,
-    \\"n_shared_experts":1,"linear_attn_config":{"num_heads":2,"head_dim":128,"short_conv_kernel_size":4}},
+    \\"routed_scaling_factor":2.5,"swiglu_limit":10,"n_shared_experts":1,"linear_attn_config":{"num_heads":2,"head_dim":128,"short_conv_kernel_size":4}},
     \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
 ;
 
@@ -22,6 +22,7 @@ const File = struct {
     header: Writer,
     data: Writer,
     schema: Writer,
+    numeric: bool = false,
 
     fn init(a: std.mem.Allocator) File {
         return .{ .header = .init(a), .data = .init(a), .schema = .init(a) };
@@ -47,7 +48,27 @@ const File = struct {
         });
         const buf = try f.data.writer.writableSlice(bytes);
         const tag = std.hash.Wyhash.hash(7, key);
-        for (buf, 0..) |*b, i| b.* = @truncate(tag +% i +% (i / 127));
+        if (!f.numeric) {
+            for (buf, 0..) |*b, i| b.* = @truncate(tag +% i +% (i / 127));
+            return;
+        }
+        var prng = std.Random.DefaultPrng.init(tag);
+        const rng = prng.random();
+        switch (rule.dtype) {
+            .F8_E4M3 => for (buf) |*b| {
+                const v = rng.int(u8);
+                b.* = (v & 128) | (32 + (v & 31));
+            },
+            .BF16 => for (std.mem.bytesAsSlice(u16, buf)) |*b| {
+                const norm = std.mem.endsWith(u8, key, "norm.weight");
+                const scale: f32 = if (std.mem.endsWith(u8, key, "conv1d.weight")) 0.8 else if (std.mem.endsWith(u8, key, "embed_tokens.weight")) 0.5 else 0.0625;
+                const x = if (norm) 1 else (2 * rng.float(f32) - 1) * scale;
+                b.* = @import("../../sdk/quant/fp8_block128_gemv.zig").f32ToBf16(x);
+            },
+            .F32 => for (std.mem.bytesAsSlice(f32, buf)) |*v| {
+                v.* = if (std.mem.endsWith(u8, key, "_scale_inv")) (1 + rng.float(f32)) * 0.023 else rng.float(f32) - 0.5;
+            },
+        }
     }
 
     fn tensor(f: *File, base: Bytes, leaf: Bytes, shape: []const usize) !void {
@@ -81,10 +102,19 @@ const File = struct {
 pub const names = [_]Bytes{ "first.safetensors", "second.safetensors" };
 
 pub fn write(dir: std.Io.Dir, mtp: bool) ![2]pack.Pin {
+    return writePack(dir, mtp, false);
+}
+
+pub fn numeric(dir: std.Io.Dir) ![2]pack.Pin {
+    return writePack(dir, false, true);
+}
+
+fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool) ![2]pack.Pin {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var files = [_]File{ .init(a), .init(a) };
+    for (&files) |*file| file.numeric = finite;
     const f = &files[0];
     const root = "model.language_model";
     try f.add("lm_head.weight", &.{ 256, 128 });

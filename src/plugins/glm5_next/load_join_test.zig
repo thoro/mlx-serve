@@ -262,3 +262,7 @@ test "glm5_next rank fixture load: refuse a guard above host memory" {
     const path = buf[0..try tmp.dir.realPath(testing.io, &buf)];
     try testing.expectError(error.GlmRankMemoryGuard, loadRank(.{ .path = path, .rank = 0 }, &pins));
 }
+
+test {
+    _ = @import("pair_test.zig");
+}
