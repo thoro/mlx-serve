@@ -160,6 +160,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
+    if (config.glm_fp8) w.print("{s}\"glm_submit\":{d}", .{ if (w.end > 1) "," else "", config.glm_submit }) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;

@@ -392,6 +392,7 @@ fn Pair(comptime Rank: type) type {
         fault: Fault,
         options: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options = .{},
         reverse_rows: bool = false,
+        expert_sum: usize = 7,
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
         pending_gather: bool = false,
@@ -487,7 +488,7 @@ fn Pair(comptime Rank: type) type {
             const barrier = profiled and !concat and i % 2 == 0;
             const index = if (profiled) i / 2 else i;
             const rows = if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
-            const len = if (barrier) 1 else D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == 7) 3 else rows);
+            const len = if (barrier) 1 else D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == p.expert_sum) 3 else rows);
             const narrow = !barrier and !concat and p.options.narrow(@intCast(p.tokens.len));
             if (p.rank == 0) {
                 p.pending = x;
@@ -718,7 +719,7 @@ const Metal = struct {
         try m.slot.init(4);
         errdefer m.slot.deinit();
         var v: abi.Verdict = .{};
-        var ctx: abi.LoadCtx = .{ .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
+        var ctx: abi.LoadCtx = .{ .settings_json = .of("{\"glm_submit\":0}"), .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
         m.model = glm.table.load(&ctx, &v) orelse return error.GlmPairLoad;
         ctx.tp_rank ^= 1;
         try t.expect(glm.table.load(&ctx, &v) == null);
@@ -841,6 +842,8 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     try t.expect(diff(decode[3], try pair.step(tokens[3])) <= bound);
     try checkChunks(&pair);
 
+    try checkDecode(&pair, a, s);
+
     // Cross the fixture's pool budget, a full GEMM tile, and a chunk boundary.
     var prompt: [35]u32 = undefined;
     for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
@@ -918,5 +921,75 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
             _ = try greedy(got);
             try t.expect(diff(got, want) <= bound);
         }
+    }
+}
+
+const Trace = @import("pair.zig").Trace;
+
+test "glm5_next pair: reject a displaced submit and swapped same-size sums" {
+    var a: Trace = .{};
+    var b: Trace = .{};
+    for (0..4) |li| {
+        for ([_]*Trace{ &a, &b }) |trace| {
+            trace.add(li, .attention);
+            trace.add(li, .ffn);
+        }
+        if (li % 2 == 0) a.add(li, .submit);
+        if (li % 2 == 1) b.add(li, .submit);
+    }
+    try t.expect(!a.eql(&b));
+    std.mem.swap(Trace.Event, &b.events[0], &b.events[1]);
+    try t.expect(!a.eql(&b));
+    b = a;
+    std.mem.swap(Trace.Event, &b.events[0], &b.events[1]);
+    try t.expect(!a.eql(&b));
+}
+
+fn swapExperts(pair: *Pair(Metal)) void {
+    for (&pair.ranks) |*rank| {
+        const m: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+        std.mem.swap(@TypeOf(m.layers[1].mlp), &m.layers[1].mlp, &m.layers[3].mlp);
+    }
+}
+
+fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !void {
+    // Put the fixture's expert before a KDA layer on both ranks.
+    pair.expert_sum = 3;
+    defer pair.expert_sum = 7;
+    swapExperts(pair);
+    defer swapExperts(pair);
+    var logits: [20]Scores = undefined;
+    var caches: [17][2]Metal.Cache = undefined;
+    var traces: [2]Trace = undefined;
+    Trace.record = &traces;
+    defer Trace.record = null;
+    defer pair.options = .{};
+    const Opts = @TypeOf(pair.options);
+    for ([_]Opts{ .{}, .{ .submit = 1 }, .{ .submit = 2 }, .{ .submit = 4 }, .{ .submit = 8 }, .{ .prefetch_mb = 24 }, .{ .submit = 4, .prefetch_mb = 24 } }, 0..) |opts, run| {
+        pair.options = opts;
+        const n = opts.submit;
+        try resetPair(pair);
+        var got: [20]Scores = undefined;
+        for (0..17) |i| {
+            traces = @splat(.{});
+            if (i == 0) {
+                try pair.run(&.{ 17, 139, 236, 227 }, got[0..4]);
+            } else got[i + 3] = try pair.step(try greedy(got[i + 2]));
+            var expected: Trace = .{};
+            for (0..4) |li| {
+                expected.add(li, .attention);
+                expected.add(li, .ffn);
+                if (i > 0 and li == 1 and opts.prefetch_mb != 0) expected.add(li, .prefetch);
+                if (n != 0 and li % n == 0) expected.add(li, .submit);
+            }
+            for (&traces) |*trace| try t.expect(expected.eql(trace));
+            for (&pair.ranks, &caches[i]) |*rank, *ref| {
+                const state = try rank.cache(a, s);
+                if (run == 0) ref.* = state else for (state, ref.*) |x, y| {
+                    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(x));
+                }
+            }
+        }
+        if (run == 0) logits = got else try t.expectEqualSlices(u8, std.mem.asBytes(&logits), std.mem.asBytes(&got));
     }
 }

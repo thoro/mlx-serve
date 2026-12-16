@@ -1,4 +1,4 @@
-//! GLM pair prompt reduction, including the rounding boundary at the collective.
+//! GLM pair prompt reduction and decode weight reads.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const Graph = @import("../../mlx/ops.zig").Graph;
@@ -115,11 +115,90 @@ const Combine = struct {
     }
 };
 
+const prefetch = @import("prefetch.zig");
+const read_launch = metal.Launch{
+    .name = "glm5_kda_prefetch",
+    .inputs = prefetch.inputs,
+    .outputs = prefetch.outputs,
+    .source = prefetch.source,
+    .contiguous = false,
+    .tg_bytes = 32,
+    .m1 = 256,
+    .m2 = 256,
+};
+
+const Read = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &read_launch,
+    z: spec.Shape = undefined,
+    args: [2]mlx.mlx_array = undefined,
+    expected: []u32 = &.{},
+    control: bool,
+
+    pub fn deinit(c: *Read) void {
+        c.rig.a.free(c.expected);
+        c.rig.deinit();
+    }
+    pub fn geometry(_: *const Read, z: spec.Shape) ?metal.Geometry {
+        if (z.rows == 0) return null;
+        const groups: c_int = @intCast(z.rows);
+        var g = metal.Geometry{ .grid = .{ groups * 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .poison = 0 };
+        g.out(&.{groups}, .uint32);
+        return g;
+    }
+    pub fn prepare(c: *Read, z: spec.Shape, fill: spec.Fill, seed: u64) !bool {
+        if (c.geometry(z) == null) return false;
+        c.rig.reset();
+        c.z = z;
+        c.rig.a.free(c.expected);
+        c.expected = &.{};
+        c.expected = try c.rig.a.alloc(u32, z.rows);
+        const words = try c.rig.a.alloc(u32, z.rows * 16384);
+        defer c.rig.a.free(words);
+        var rng = std.Random.DefaultPrng.init(seed);
+        rng.random().bytes(std.mem.sliceAsBytes(words));
+        if (fill == .nonfinite) words[0..2].* = .{ 0x7fc07f80, 0xff807fc1 };
+        for (c.expected, 0..) |*sum, i| {
+            sum.* = 0;
+            for (words[i * 16384 ..][0..16384]) |word| sum.* +%= word;
+        }
+        if (c.control and fill == .random) words[words.len - 1] ^= 1;
+        c.args = .{
+            try c.rig.inputRaw(.bfloat16, &.{ @intCast(z.rows * 8), 4096 }, std.mem.sliceAsBytes(words)),
+            try c.rig.input(.float32, &.{8}, &@as([8]f64, @splat(1))),
+        };
+        return true;
+    }
+    pub fn run(c: *Read) !void {
+        try c.rig.launch(c.launch, c.geometry(c.z).?, &c.args);
+    }
+    pub fn count(c: *const Read) usize {
+        return c.expected.len;
+    }
+    pub fn reference(c: *const Read, want: []f64, mag: []f64) !void {
+        for (want, c.expected) |*v, w| v.* = @floatFromInt(w);
+        @memset(mag, 0);
+    }
+    pub fn check(c: *Read, _: spec.Gate) !?[]const u8 {
+        return if (std.mem.eql(u8, c.rig.outputBytes(), std.mem.sliceAsBytes(c.expected))) null else "64 KiB checksum differs";
+    }
+};
+
 fn depth(z: spec.Shape) usize {
     return z.k + 1;
 }
 
 pub fn register(set: *kc.Set) !void {
+    inline for (.{ false, true }) |control| {
+        try set.add(Read, .{ .rig = metal.Rig.init(set.a), .control = control }, .{
+            .name = "glm5_next pair: KDA prefetch" ++ if (control) " altered tail" else "",
+            .accum = .none,
+            .depth = depth,
+            .out = .u32,
+            .nan = .{ .stated = "read BF16 payloads as raw words" },
+            .served = &.{ .{ .rows = 1, .n = 1, .k = 16384 }, .{ .rows = 384, .n = 1, .k = 16384 }, .{ .rows = 640, .n = 1, .k = 16384 } },
+        }, if (control) .shapes else null);
+    }
     inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float32 }) |dt| {
         inline for (.{ false, true }) |control| {
             try set.add(Combine, .{ .rig = metal.Rig.init(set.a), .dt = dt, .control = control }, .{
@@ -135,7 +214,7 @@ pub fn register(set: *kc.Set) !void {
     }
 }
 
-test "glm5_next pair: FP8 combine matches MLX bytes at both transport widths" {
+test "glm5_next pair: FP8 combine and KDA prefetch match contract bytes" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
@@ -144,10 +223,23 @@ test "glm5_next pair: FP8 combine matches MLX bytes at both transport widths" {
     try register(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
-    try t.expectEqual(2, tally.passed);
-    try t.expectEqual(2, tally.caught);
+    try t.expectEqual(3, tally.passed);
+    try t.expectEqual(3, tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null) continue;
+        if (k.spec.out == .u32) {
+            const c: *Read = @ptrCast(@alignCast(k.ctx));
+            for (k.spec.served) |z| {
+                try t.expect(try c.prepare(z, .random, 7));
+                try c.run();
+                var g = Graph.init(t.allocator, c.rig.stream());
+                defer g.deinit();
+                const wt = try g.transpose(c.args[0], &.{ 1, 0 });
+                const out = try g.adopt(try prefetch.read(g.s, wt, c.args[1], @intCast(z.rows)));
+                try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{out}));
+            }
+            continue;
+        }
         const c: *Combine = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |z| {
             try t.expect(try c.prepare(z, .random, 7));

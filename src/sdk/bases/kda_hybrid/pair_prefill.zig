@@ -8,6 +8,9 @@ const log = @import("../../util/log.zig");
 const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 
 pub const Options = struct {
+    pub const max_submit = 8;
+    submit: u8 = 0,
+    prefetch_mb: u32 = 0,
     bf16: bool = false,
     overlap: bool = false,
     profile: bool = false,
@@ -18,6 +21,8 @@ pub const Options = struct {
 
     pub fn read() Options {
         return .{
+            .submit = submitInterval(),
+            .prefetch_mb = env.int(.GLM5_TP_PREFETCH_MB, u32, 0),
             .bf16 = env.on(.GLM5_TP_BF16),
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
@@ -26,6 +31,23 @@ pub const Options = struct {
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
         };
+    }
+
+    pub fn submitInterval() u8 {
+        const n = env.int(.GLM5_TP_SUBMIT, u8, 0);
+        return if (n <= max_submit) n else 0;
+    }
+
+    pub fn plannedSubmit(settings: []const u8) !u8 {
+        const Plan = struct { glm_submit: u8 };
+        const p = try std.json.parseFromSlice(Plan, std.heap.c_allocator, settings, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        if (p.value.glm_submit > max_submit) return error.InvalidSubmitInterval;
+        return p.value.glm_submit;
+    }
+
+    pub fn earlySubmit(o: Options, rows: u32) ?u8 {
+        return if (o.submit != 0 and rows >= 1 and rows <= 16) o.submit else null;
     }
 
     pub fn gemm(o: Options, rows: u32, nax: bool) fp.Gemm {
@@ -225,4 +247,28 @@ test "glm5_next pair: only effective FP8 direct on Metal 4.1 and NAX changes the
     try t.expectEqual(base.wire(), Options.read().wire());
     device.device_override = .{ .os = .{ 27, 0 } };
     try t.expect(!Options.read().direct);
+}
+
+test "glm5_next pair: early submission is restricted to one through sixteen rows" {
+    const t = std.testing;
+    const mark = env.override(.GLM5_TP_SUBMIT, "4");
+    defer mark.restore();
+    try t.expectEqual(4, Options.read().submit);
+    for ([_]u8{ 0, 1, 2, 4, 8 }) |n| {
+        const opts = Options{ .submit = n };
+        for ([_]u32{ 1, 2, 16 }) |rows| try t.expectEqual(n, opts.earlySubmit(rows) orelse 0);
+        for ([_]u32{ 0, 17, 2048 }) |rows| try t.expectEqual(null, opts.earlySubmit(rows));
+    }
+}
+
+test "glm5_next pair: KDA read length is local to the rank" {
+    const off = env.override(.GLM5_TP_PREFETCH_MB, "0");
+    defer off.restore();
+    const base = Options.read();
+    const on = env.override(.GLM5_TP_PREFETCH_MB, "24");
+    defer on.restore();
+    const opts = Options.read();
+    try std.testing.expectEqual(0, base.prefetch_mb);
+    try std.testing.expectEqual(24, opts.prefetch_mb);
+    try std.testing.expectEqual(base.wire(), opts.wire());
 }

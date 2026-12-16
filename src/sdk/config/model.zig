@@ -336,6 +336,7 @@ pub const ModelConfig = struct {
     /// An NVIDIA ModelOpt checkpoint served as published (`modelopt_pack`).
     modelopt: bool = false,
     glm_fp8: bool = false,
+    glm_submit: u8 = 0,
     /// A GLM streaming pack (`expert_streaming`): the release's tensor names beside a bank its outside quant plugin
     /// streams, the trunk moved as ModelOpt's (`glm_adapt.adapt`). Set by `parseConfig`.
     expert_bank: bool = false,

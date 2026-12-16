@@ -23,6 +23,7 @@ const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
+const GlmOptions = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
@@ -679,10 +680,10 @@ const Hello = struct {
     name_len: i32 = 0,
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
-    const glm_protocol = 3;
+    const glm_protocol = 4;
 
     fn glmOptions() i32 {
-        return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
+        return GlmOptions.read().wire() | (meshSumFlags() << 4);
     }
 
     fn here(name_len: usize) Hello {
@@ -698,7 +699,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile and effective FP8 direct settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, effective FP8 direct and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -724,6 +725,7 @@ const Plan = struct {
     stages: bool = false,
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
+    glm_submit: u8 = 0,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -743,7 +745,7 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, 0 };
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, p.glm_submit };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -751,6 +753,8 @@ const Plan = struct {
         if (idm[0] != MAGIC) return error.DistProtocolMismatch;
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
+        if (idm[7] < 0 or idm[7] > GlmOptions.max_submit) return error.DistBadMessage;
+        p.glm_submit = @intCast(idm[7]);
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
@@ -1599,7 +1603,13 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
-    const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+    const pl: Plan = .{
+        .mode = self.mode,
+        .span = .{ .start = 0, .end = n, .total = n },
+        .hidden = @intCast(config.hidden_size),
+        .experts = @intCast(config.num_experts),
+        .glm_submit = if (config.glm_fp8) GlmOptions.submitInterval() else 0,
+    };
     switch (self.mode) {
         .tensor => {
             try self.worker().hello.checkPair(config);
@@ -2469,6 +2479,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
+    config.glm_submit = pl.glm_submit;
     if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
@@ -3077,6 +3088,7 @@ pub const ring_steps = [_]RingStep{
 
 pub const ProbeMode = enum {
     standard,
+    sum_sweep,
     chain,
     pair_soak,
     ring,
@@ -3098,6 +3110,7 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     var soak_secs: u64 = 0;
     var chain = false;
     var ring = false;
+    var sum_sweep = false;
     var rest: [16][]const u8 = undefined;
     var n_rest: usize = 0;
     var ai: usize = 0;
@@ -3112,6 +3125,8 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             soak_secs = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
             if (soak_secs == 0) return error.InvalidArgs;
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--sum-sweep")) {
+            sum_sweep = true;
         } else if (std.mem.eql(u8, args[ai], "--chain")) {
             chain = true;
         } else if (std.mem.eql(u8, args[ai], "--ring")) {
@@ -3122,9 +3137,12 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             n_rest += 1;
         }
     }
-    if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
+    if ((chain or sum_sweep) and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
-    const mode: ProbeMode = if (chain)
+    if (sum_sweep and (chain or cfg.size != 2)) return error.InvalidArgs;
+    const mode: ProbeMode = if (sum_sweep)
+        .sum_sweep
+    else if (chain)
         .chain
     else if (ring)
         (if (soak > 0 or soak_secs > 0) .ring_soak else .ring)
@@ -3256,7 +3274,81 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
     log.info("[dist-probe] ring soak rank {d}/{d}: {d} laps clean\n", .{ link.rank, link.size, laps });
 }
 
-/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
+fn meshSumFlags() i32 {
+    return @as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_F32))) |
+        (@as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_TAIL))) << 1) |
+        (@as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_FEWER_COPIES))) << 2);
+}
+
+const sweep_f32 = [_]usize{ 16384, 147456, 294912, 589824 };
+const bf = @import("../../../sdk/quant/fp8_block128_gemv.zig");
+
+// Small signed integers sum exactly in either format.
+fn sweepWord(comptime T: type, rank: u32, i: usize) T {
+    const v = @as(f32, @floatFromInt((i * (11 + rank * 6) + rank) % 127)) - 63;
+    return if (T == f32) v else bf.f32ToBf16(v);
+}
+
+fn checkSweep(comptime T: type, words: []const T) bool {
+    for (words, 0..) |got, i| {
+        const a = sweepWord(T, 0, i);
+        const b = sweepWord(T, 1, i);
+        const want = if (T == f32) a + b else bf.f32ToBf16(bf.bf16ToF32(a) + bf.bf16ToF32(b));
+        if (!std.mem.eql(u8, std.mem.asBytes(&got), std.mem.asBytes(&want))) return false;
+    }
+    return true;
+}
+
+fn pairIntSum(link: *const Link, value: i32) !i32 {
+    const x = mlx.mlx_array_new_int(value);
+    defer _ = mlx.mlx_array_free(x);
+    const y = try link.allSum(x);
+    defer _ = mlx.mlx_array_free(y);
+    var result: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&result, y));
+    return result;
+}
+
+fn sumSweep(io: std.Io, link: *const Link) !void {
+    const flags = meshSumFlags();
+    if (try pairIntSum(link, flags) != flags * 2) return error.DistProtocolMismatch;
+    inline for (.{ f32, u16 }) |T| {
+        const sizes = if (T == f32) sweep_f32 else [_]usize{ 65536, 262144, 491520, 524288, 593920, 655360 };
+        const dtype: mlx.mlx_dtype = if (T == f32) .float32 else .bfloat16;
+        for (sizes) |bytes| {
+            const words = try std.heap.c_allocator.alloc(T, bytes / @sizeOf(T));
+            defer std.heap.c_allocator.free(words);
+            for (words, 0..) |*w, i| w.* = sweepWord(T, link.rank, i);
+            const x = mlx.mlx_array_new_data(words.ptr, &.{@intCast(words.len)}, 1, dtype);
+            defer _ = mlx.mlx_array_free(x);
+            const warm = try link.allSum(x);
+            defer _ = mlx.mlx_array_free(warm);
+            try evalOne(warm);
+            const data = if (T == f32) mlx.mlx_array_data_float32(warm) else mlx.mlx_array_data_bfloat16(warm);
+            const ok = data != null and checkSweep(T, data.?[0..words.len]);
+            if (try pairIntSum(link, @intFromBool(ok)) != 2) return error.DistSumMismatch;
+            const iters = 200;
+            var total: u64 = 0;
+            var best: u64 = std.math.maxInt(u64);
+            for (0..iters + 6) |i| {
+                var sw = io_util.Stopwatch.init(io);
+                const result = try link.allSum(x);
+                defer _ = mlx.mlx_array_free(result);
+                try evalOne(result);
+                const ns = sw.read();
+                if (i >= 6) {
+                    total += ns;
+                    best = @min(best, ns);
+                }
+            }
+            log.info("[dist-probe] all_sum {s} {d} B: mean {d:.1} us, best {d:.1} us, bits ok\n", .{
+                @tagName(dtype), bytes, @as(f64, @floatFromInt(total)) / (iters * 1000), @as(f64, @floatFromInt(best)) / 1000,
+            });
+        }
+    }
+}
+
+/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain] [--sum-sweep]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     preferFastSynch();
@@ -3267,6 +3359,7 @@ pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     defer _ = mlx.mlx_stream_free(s);
     switch (probe.mode) {
         .pair_soak => return soakLink(io, &link, probe.next, probe.soak_iters, s),
+        .sum_sweep => return sumSweep(io, &link),
         .chain => return chainProbe(io, &link, s),
         .ring => return ringProbe(io, &link, probe.steps, s),
         .ring_soak => return soakRing(io, &link, probe.soak_iters, probe.soak_secs, s),
@@ -4582,13 +4675,13 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try (try Hello.parse(hello)).checkPair(&cfg);
-    for ([_]i32{ 1, 2, 4, 8 }) |bit| {
+    for ([_]i32{ 1, 2, 4, 8, 16, 32, 64 }) |bit| {
         hello[6] ^= bit;
         try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
         try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });
         hello[6] ^= bit;
     }
-    hello[5] = 2;
+    hello[5] = 3;
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
     hello[5] = 0;
     const old = try Hello.parse(hello);
@@ -4605,4 +4698,48 @@ test "glm5_next pair: limit one prompt step without reducing the served context 
     try std.testing.expectEqual(8192, cfg.cappedPrefillChunk(8192));
     try std.testing.expectEqual(1, cfg.cappedPrefillChunk(1));
     try std.testing.expectEqual(8192, (model_mod.ModelConfig{ .model_type = "glm5_next" }).cappedPrefillChunk(8192));
+}
+
+test "glm5_next pair: rank zero sets the submission interval for both ranks" {
+    const t = std.testing;
+    var plan0: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+    for ([_]u8{ 0, 1, 2, 4, 8 }) |n| {
+        plan0.glm_submit = n;
+        var worker = try Plan.parse(plan0.msg(1));
+        try t.expectEqual(123, try worker.takeIdMsg(plan0.idMsg(123)));
+        const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true, .glm_submit = worker.glm_submit };
+        var buf: [256]u8 = undefined;
+        try t.expectEqual(n, try GlmOptions.plannedSubmit(plugin_driver.loadSettings(&buf, &cfg)));
+    }
+    var bad = plan0.idMsg(123);
+    for ([_]i32{ -1, 9 }) |n| {
+        bad[7] = n;
+        try t.expectError(error.DistBadMessage, plan0.takeIdMsg(bad));
+    }
+}
+
+test {
+    _ = @import("sum_sweep.zig");
+}
+
+test "dist-probe sum sweep accepts the pair and rejects competing modes" {
+    const pair = .{ "--rank", "1", "--coordinator", "192.168.0.1:49180", "--device", "rdma_en3+rdma_en4" };
+    const sweep = try parseProbeArgs(&(.{"--sum-sweep"} ++ pair));
+    try std.testing.expectEqual(ProbeMode.sum_sweep, sweep.mode);
+    try std.testing.expectEqual(@as(u32, 1), sweep.cfg.rank);
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--chain" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--ring", "--sum-sweep" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--soak", "10" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--size", "3" })));
+}
+
+test "dist-probe sum sweep checks every GLM F32 word, including the last expert" {
+    const t = std.testing;
+    try t.expectEqualSlices(usize, &.{ 16384, 147456, 294912, 589824 }, &sweep_f32);
+    const words = try t.allocator.alloc(f32, 147456 / 4);
+    defer t.allocator.free(words);
+    for (words, 0..) |*x, i| x.* = sweepWord(f32, 0, i) + sweepWord(f32, 1, i);
+    try t.expect(checkSweep(f32, words));
+    words[words.len - 1] += 1;
+    try t.expect(!checkSweep(f32, words));
 }

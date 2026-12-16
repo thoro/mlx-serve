@@ -2,6 +2,8 @@
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
+const prefetch = @import("prefetch.zig");
 const prefill = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig");
 const Options = prefill.Options;
 const Profile = prefill.Profile;
@@ -13,6 +15,31 @@ const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
+const SumKind = enum { attention, dense, expert };
+var prefetch_engaged = false;
+
+pub const Trace = struct {
+    const Kind = enum { attention, ffn, submit, prefetch };
+    pub const Event = struct { layer: usize, kind: Kind };
+    pub var record: ?*[2]Trace = null;
+    events: [4 * 45]Event = undefined,
+    len: usize = 0,
+
+    pub fn add(trace: *Trace, layer: usize, kind: Kind) void {
+        trace.events[trace.len] = .{ .layer = layer, .kind = kind };
+        trace.len += 1;
+    }
+
+    pub fn eql(a: *const Trace, b: *const Trace) bool {
+        if (a.len != b.len) return false;
+        for (a.events[0..a.len], b.events[0..b.len]) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
+    pub fn note(m: *const trunk.Model, li: usize, kind: Kind) void {
+        if (@import("builtin").is_test) if (record) |r| r[m.dist.?.rank].add(li, kind);
+    }
+};
 
 fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
     var out: abi.Array = .{};
@@ -34,7 +61,24 @@ fn sharedQuant(rows: c_int) bool {
     return rows > 16;
 }
 
-fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
+fn withRead(g: *Graph, m: *const trunk.Model, li: usize, input: Array, full: Array) !Array {
+    if (li + 1 >= m.layers.len or m.layers[li + 1].mixer != .kda) return full;
+    const w = m.layers[li + 1].mixer.kda.qkv.w;
+    if (w.ctx == null or mlx.mlx_array_dtype(w) != .bfloat16) return full;
+    const n = prefetch.groups(m.pair_options.prefetch_mb, mlx.mlx_array_size(w) * 2);
+    if (n == 0) return full;
+    // The extra kernel input orders the read after the producer's fence update even on a wide tape.
+    // Depends returns the sum unchanged and holds its GPU consumer until both branches are encoded.
+    const read = try g.adopt(try prefetch.read(g.s, w, input, n));
+    if (!prefetch_engaged) {
+        prefetch_engaged = true;
+        log.info("[glm5-decode] KDA prefetch engaged groups={d}\n", .{n});
+    }
+    Trace.note(m, li, .prefetch);
+    return g.adopt(try @import("glm5_next.zig").withDependency(full, read));
+}
+
+fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, comptime kind: SumKind) !Array {
     const dist = &m.dist.?;
     const dt = transport(m.pair_options, rows);
     const input = if (mlx.mlx_array_dtype(part) == dt) part else try g.astype(part, dt);
@@ -45,7 +89,10 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
         try p.mark(.sum_wait, &.{try collective(g, dist, zero, false)});
         p.bytes += mlx.mlx_array_size(input) * mlx.mlx_array_itemsize(input);
     }
-    const full = try collective(g, dist, input, false);
+    Trace.note(m, li, if (kind == .attention) .attention else .ffn);
+    var full = try collective(g, dist, input, false);
+    if (kind == .expert and rows == 1 and m.pair_options.prefetch_mb != 0)
+        full = try withRead(g, m, li, input, full);
     if (m.profile) |p| {
         try p.mark(.sum_transfer, &.{full});
     } else if (m.pair_options.overlap and rows > 16) {
@@ -73,17 +120,17 @@ pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
 
-pub fn attention(m: *const trunk.Model, part: Array) !Array {
+pub fn attention(m: *const trunk.Model, part: Array, li: usize) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
-    return g.escape(try sum(&g, m, part, mlx.getShape(part)[1]));
+    return g.escape(try sum(&g, m, part, mlx.getShape(part)[1], li, .attention));
 }
 
 fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) !Array {
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
-pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
+pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
@@ -94,7 +141,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
         .dense => |*w| blk: {
             const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
-            break :blk try sum(&g, m, local, rows);
+            break :blk try sum(&g, m, local, rows, li, .dense);
         },
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
@@ -121,9 +168,9 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
                 else
                     try moe.combineOps(&g, routed, weights, shared);
                 if (m.profile) |p| try p.mark(.moe_combine, &.{local});
-                break :blk try sum(&g, m, local, rows);
+                break :blk try sum(&g, m, local, rows, li, .expert);
             }
-            const down = try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows);
+            const down = try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows, li, .expert);
             const slots = try g.astype(try g.sliceAxis(down, 0, 0, k), .float32);
             const weighted = try g.mul(slots, try g.reshape(weights, &.{ k, 1 }));
             const total = try g.astype(try g.sum(weighted, 0, true), .bfloat16);
@@ -159,7 +206,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     if (f.rows > 1) {
         const opts = m.pair_options;
         const mode = opts.gemm(f.rows, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={}\n", .{
+        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={}\n", .{
             m.dist.?.rank, st.slots.positions[0], f.rows, opts.bf16, opts.split(f.rows), opts.profile, device.naxAvailable(), mode.tile(), @tagName(mode), opts.combine(f.rows),
         });
         if (opts.profile) {
@@ -181,6 +228,12 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         out.logits = .{ .ctx = g.escape(try head(&g, m, input)).ctx };
     } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(h));
     if (m.profile) |p| p.report(m.dist.?.rank, st.slots.positions[0], f.rows);
+    const pos = st.slots.positions[0];
+    if (f.rows == 1 and pos > 0 and std.math.isPowerOfTwo(pos) and @import("../../env.zig").on(.STEP_TRACE)) {
+        var peak: usize = 0;
+        if (mlx.mlx_get_peak_memory(&peak) == 0)
+            log.info("[glm5-decode] rank={d} pos={d} peak_bytes={d}\n", .{ m.dist.?.rank, pos, peak });
+    }
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(h).ctx };
 }
 
@@ -196,4 +249,13 @@ test "glm5_next pair: only 17+ row spans reuse packed inputs and consume F32 sum
         try t.expectEqual(mlx.mlx_dtype.float32, transport(f32_sum, @intCast(rows)));
         try t.expectEqual(if (rows == 1) mlx.mlx_dtype.float32 else mlx.mlx_dtype.bfloat16, transport(bf16_sum, @intCast(rows)));
     }
+}
+
+test "glm5_next pair: KDA prefetch uses only complete 64 KiB groups" {
+    const t = std.testing;
+    const bytes = 12288 * 4096 * 2;
+    for ([_]u32{ 0, 24, 32, 40 }) |mb| try t.expectEqual(@as(c_int, @intCast(mb * 16)), prefetch.groups(mb, bytes));
+    try t.expectEqual(1, prefetch.groups(40, 98304));
+    try t.expectEqual(0, prefetch.groups(40, 65535));
+    try t.expectEqual(1536, prefetch.groups(std.math.maxInt(u32), bytes));
 }

@@ -91,6 +91,7 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
     }
 
     if (m.profile) |p| try p.mark(.embedding, &.{stream});
+    const early = if (m.dist != null) m.pair_options.earlySubmit(@intCast(seq_len)) else null;
     const split: c_int = if (m.dist != null) @intCast(m.pair_options.split(@intCast(seq_len))) else 0;
     var tail: Array = .{};
     defer if (tail.ctx != null) {
@@ -131,7 +132,9 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
             try mlx.check(mlx.mlx_mean_axis(&mean, stream, 2, false, m.s));
             _ = mlx.mlx_array_set(slot, mean);
         };
-        if (is_prefill and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == n_layers)) {
+        if (early) |every| {
+            if (li % every == 0) try submit(m, st.slots, stream, deferred, li);
+        } else if (is_prefill and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == n_layers)) {
             try st.slots.evalWith(stream, @intCast(li + 1));
             if (split != 0) try mlx.check(mlx.mlx_array_eval(tail));
             if (m.profile) |p| try p.mark(.eval, &.{});
@@ -150,6 +153,46 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
     defer _ = mlx.mlx_array_free(mean);
     try mlx.check(mlx.mlx_mean_axis(&mean, stream, 2, false, m.s));
     return m.rmsNorm(mean, m.final_norm);
+}
+
+var submit_engaged = false;
+
+// Only the new layers need roots. A deferred expand leaves the ordinary stream stale.
+fn submit(m: *const Model, sl: Slots, stream: Array, deferred: ?glm5.Deferred, li: usize) !void {
+    const max = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.max_submit;
+    var roots: [4 + 2 * max]Array = undefined;
+    var count: usize = 0;
+    if (deferred) |d| {
+        roots[0..4].* = .{ d.y, d.post, d.comb, d.h };
+        count = 4;
+    } else {
+        roots[0] = stream;
+        count = 1;
+    }
+    var views: [max]slots_mod.View = undefined;
+    var held: usize = 0;
+    defer for (views[0..held]) |*v| v.deinit();
+    const start = if (li == 0) 0 else li + 1 - m.pair_options.submit;
+    for (start..li + 1) |i| {
+        const layer: u32 = @intCast(i);
+        if (m.layers[i].mixer == .kda) {
+            roots[count] = sl.state(0, layer, .conv);
+            roots[count + 1] = sl.state(0, layer, .ssm);
+        } else {
+            views[held] = try sl.view(0, layer, m.s);
+            roots[count] = views[held].k;
+            roots[count + 1] = views[held].v;
+            held += 1;
+        }
+        if (roots[count].ctx == null or roots[count + 1].ctx == null) return error.MissingLayerState;
+        count += 2;
+    }
+    try @import("../../mlx/ops.zig").asyncMany(roots[0..count]);
+    if (!submit_engaged) {
+        submit_engaged = true;
+        @import("../../sdk/util/log.zig").info("[glm5-decode] early submit engaged every={d}\n", .{m.pair_options.submit});
+    }
+    pair.Trace.note(m, li, .submit);
 }
 
 /// One sublayer (attention when `attn`, else the MLP) inside its hyper-connection. For one token the expand stays
@@ -194,7 +237,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
 fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !Array {
     if (st.batched) return branchSlots(m, st.slots, normed, lw, attn, li);
     if (!attn) {
-        if (m.dist != null) return pair.ffn(m, lw, normed);
+        if (m.dist != null) return pair.ffn(m, lw, normed, li);
         return switch (lw.mlp) {
             .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
             .dense => |*dw| try m.denseMlp(dw, normed),
@@ -208,7 +251,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     if (m.dist == null) return part;
     defer _ = mlx.mlx_array_free(part);
     if (m.profile) |p| try p.mark(if (lw.mixer == .kda) .kda_output else .dsa_output, &.{part});
-    return pair.attention(m, part);
+    return pair.attention(m, part, li);
 }
 
 /// One batched tick's branch: `normed` `[1, N, H]` holds N slots' next-token rows. The MLP and the projections read

@@ -181,6 +181,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     if (dist) |d| {
         m.dist = d.*;
         m.pair_options = .read();
+        if (d.rank != 0) m.pair_options.submit = try @TypeOf(m.pair_options).plannedSubmit(ctx.settings_json.slice());
     }
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
@@ -197,6 +198,7 @@ pub fn report(m: *const trunk.Model, rank: u32) void {
         const b = @field(moe, key);
         info("[glm5-rank] rank={d} {s} u8={any} f32={any}\n", .{ rank, key, mlx.getShape(b.w), mlx.getShape(b.s) });
     }
+    if (m.dist != null) info("[glm5-decode] rank={d} submit={d} prefetch_mb={d}\n", .{ rank, m.pair_options.submit, m.pair_options.prefetch_mb });
     info("[glm5-rank] rank={d} mtp={}\n", .{ rank, m.mtp != null });
 }
 

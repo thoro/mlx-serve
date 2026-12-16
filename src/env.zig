@@ -335,6 +335,11 @@ pub const vars = struct {
 
     // ── kill switches and opt-in arms ──
     pub const DSV41_COPY_SIZE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.3", .doc = "DeepSeek-V4.1 single-stream copy rounds verify the drafts their measured survival pays for (=0: every copied draft, as many as the match holds)" };
+    pub const JACCL_MESH_REDUCE_F32: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "engines/mlx/cluster", .since = "unreleased", .doc = "Apply mesh pair sum options to F32" };
+    pub const JACCL_MESH_REDUCE_TAIL: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "engines/mlx/cluster", .since = "unreleased", .doc = "Post only useful bytes in mesh pair sums" };
+    pub const JACCL_MESH_REDUCE_FEWER_COPIES: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "engines/mlx/cluster", .since = "unreleased", .doc = "Reduce directly from local and received inputs in mesh pair sums" };
+    pub const GLM5_TP_PREFETCH_MB: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "MiB of next KDA projection to read during a one-row GLM expert sum" };
+    pub const GLM5_TP_SUBMIT: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "GLM pair rank 0 submits layer 0 then every N layers at 1-16 rows (1-8, 0 off)" };
     pub const GLM5_TP_BF16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Send BF16 partials in multi-row GLM FP8 pair sums" };
     pub const GLM5_TP_FP8_DIRECT: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Use E4M3 matrix operands for GLM pair prompts on NAX with Metal 4.1" };
     pub const GLM5_TP_HALF: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Use exact half operands in routed NAX GEMMs for GLM pair prompts" };
