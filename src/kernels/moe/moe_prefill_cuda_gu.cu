@@ -4,7 +4,8 @@ constexpr int GROUP = FMT == 3 ? 16 : 32;
 extern __shared__ __align__(128) uint8_t smem[];
 const uint32_t* lut = msv_lut<FMT, STG>(smem);
 __shared__ int range[2];
-const uint32_t e = blockIdx.y;
+const auto block = msv_expert_block<FMT == 3 && K == 2048 && I == 512>();
+const uint32_t e = block.expert;
 msv_expert_range(inds, inds_shape[0], e, range);
 const int begin = range[0], end = range[1];
 const long n0 = (long)e * I + blockIdx.x * 64;
@@ -14,7 +15,7 @@ const uint8_t* gsb = gs + n0 * (K / GROUP);
 const uint8_t* usb = us + n0 * (K / GROUP);
 const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3;
 T* tile = reinterpret_cast<T*>(smem);
-for (int r0 = begin + (int)blockIdx.z * 64; r0 < end; r0 += (int)gridDim.z * 64) {
+for (int r0 = begin + (int)block.split * 64; r0 < end; r0 += (int)gridDim.z * 64) {
   const int mv = end - r0 < 64 ? end - r0 : 64;
   float acc[2][4][4];
   msv_expert_tile<FMT, K, BDEP, STG, T>(smem, lut, mv,

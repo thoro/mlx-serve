@@ -110,7 +110,7 @@ fn rowScale(row: usize) f64 {
     return @as(f64, @floatFromInt(1 + row % 4)) / 256;
 }
 
-test "qwen4_cuda: clef W4A4 block scales and E2M1 nibbles reconstruct the exact FP4 grid" {
+test "kernel contract qwen4_cuda: clef W4A4 block scales and E2M1 nibbles reconstruct the exact FP4 grid" {
     if (!@import("trunk.zig").Trunk.gb10()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -137,7 +137,38 @@ test "qwen4_cuda: clef W4A4 block scales and E2M1 nibbles reconstruct the exact 
     }
 }
 
-test "qwen4_cuda: clef W4A4 mapped gate and up and contiguous down agree with f64 across empty experts and tails" {
+test "kernel contract qwen4_cuda: clef W4A4 rounds off-grid BF16 activations to the nearest representable value" {
+    if (!@import("trunk.zig").Trunk.gb10()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    var values: [512]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(71);
+    for (&values) |*v| v.* = rng.random().float(f32) * 11 - 5;
+    const input = try g.astype(try g.fromSlice(f32, &values, &.{ 1, 512 }), .bfloat16);
+    const packed_x = try g.adopt(try pack(s, input));
+    try ops.evalMany(&.{packed_x});
+    const words = mlx.mlx_array_data_uint32(packed_x).?;
+    const scales: [*]const u8 = @ptrCast(words + 512 / 8);
+    const global: f32 = @bitCast(words[512 / 8 + 512 / 64]);
+    var peak: f64 = 0;
+    for (values) |v| peak = @max(peak, @abs(rounded(v)));
+    try std.testing.expectApproxEqRel(peak / (6 * 448), @as(f64, global), 1e-6);
+    for (0..32) |block| {
+        var top: f64 = 0;
+        for (values[block * 16 ..][0..16]) |v| top = @max(top, @abs(rounded(v)));
+        const scale = ref.e4m3(scales[block]) * global;
+        for (0..127) |c| try std.testing.expect(@abs(top - 6 * scale) <= @abs(top - 6 * ref.e4m3(@intCast(c)) * global) + 1e-6);
+        for (block * 16..block * 16 + 16) |i| {
+            const code: u8 = @intCast((words[i / 8] >> @intCast((i % 8) * 4)) & 15);
+            const err = @abs(rounded(values[i]) - ref.e2m1(code) * scale);
+            for (0..16) |c| try std.testing.expect(err <= @abs(rounded(values[i]) - ref.e2m1(@intCast(c)) * scale) + 1e-6);
+        }
+    }
+}
+
+test "kernel contract qwen4_cuda: clef W4A4 mapped gate and up and contiguous down agree with f64 across empty experts and tails" {
     if (!@import("trunk.zig").Trunk.gb10()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);

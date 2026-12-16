@@ -6,15 +6,13 @@ __shared__ __align__(128) uint32_t buffers[2][HEIGHT * 18];
 __shared__ int range[2];
 const int t = threadIdx.x, lane = t & 31;
 const int wm = (t / 32) * 16;
-// Keep the row splits of an expert adjacent so they can share the weight tiles in L2.
-const int group = blockIdx.z * gridDim.y + blockIdx.y;
-const int split = group % gridDim.z;
-const int e = group / gridDim.z, col = blockIdx.x * BN;
+const auto block = msv_expert_block<true>();
+const int e = block.expert, col = blockIdx.x * BN;
 msv_expert_range(ids, ids_shape[0], e, range);
 const int end = range[1];
 const long base = (long)e * N + col;
 auto address = [](int r, int u) { return r * 16 + (u ^ ((r & 1) * 8)); };
-for (int start = range[0] + split * BM; start < end; start += gridDim.z * BM) {
+for (int start = range[0] + (int)block.split * BM; start < end; start += gridDim.z * BM) {
     auto input = [&](int row) {
         const int i = start + row < end ? start + row : start;
         return p + (long)(GU ? rows[i] : i) * STRIDE;
