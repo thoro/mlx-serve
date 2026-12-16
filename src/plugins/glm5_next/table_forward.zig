@@ -178,7 +178,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         deferred.* = pre.defer_(out, stream.*);
         return;
     }
-    var c = try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps);
+    var c = try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
     defer c.deinit();
     const normed = try m.rmsNorm(c.x, norm_w);
     defer _ = mlx.mlx_array_free(normed);

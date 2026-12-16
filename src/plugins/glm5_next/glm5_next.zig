@@ -45,13 +45,18 @@ const MIXES_SG: c_int = 8;
 const MIXES_KERNEL_MIN_ROWS: c_int = 512;
 var mixes_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// The per-token mixes `rms_norm(flatten(stream)) @ fn^T`, f32 [B, S, MIX]: the op chain below
-/// `MIXES_KERNEL_MIN_ROWS`, the kernel above.
-fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32) !mlx.mlx_array {
+fn useMixesKernel(rows: c_int, pair: bool) bool {
+    // Both spans need the same reduction. The op chain can round the normalized stream to TF32
+    // before the dot, enough to flip a later indexer pick after BF16 rank sums.
+    return if (pair) rows > HC_PRE_MAX_ROWS else rows >= MIXES_KERNEL_MIN_ROWS;
+}
+
+/// The per-token mixes `rms_norm(flatten(stream)) @ fn^T`, f32 [B, S, MIX].
+fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32, pair: bool) !mlx.mlx_array {
     const sh = mlx.getShape(stream);
     // A threadgroup per 8 rows streams the whole `fn`: at decode widths that is one core
     // reading 1.5 MB per sublayer, and MLX's GEMV spreads it instead.
-    if (sh[0] * sh[1] < MIXES_KERNEL_MIN_ROWS or !mlx.streamIsGpu(s)) {
+    if (!useMixesKernel(sh[0] * sh[1], pair) or !mlx.streamIsGpu(s)) {
         var y = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_astype(&y, stream, .float32, s));
@@ -112,10 +117,10 @@ fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: 
 
 /// Collapse the [B, S, HC, D] stream to one sublayer input, with the gates the
 /// matching `expand` needs.
-pub fn collapse(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, scale: mlx.mlx_array, base: mlx.mlx_array, iters: u32, hc_eps: f32, norm_eps: f32) !Collapsed {
+pub fn collapse(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, scale: mlx.mlx_array, base: mlx.mlx_array, iters: u32, hc_eps: f32, norm_eps: f32, pair: bool) !Collapsed {
     const sh = mlx.getShape(stream);
     if (sh.len != 4 or sh[2] != HC or @rem(sh[3], 4) != 0) return error.Glm5HcShape;
-    const m = try mixes(s, stream, fn_rows, norm_eps);
+    const m = try mixes(s, stream, fn_rows, norm_eps, pair);
     defer _ = mlx.mlx_array_free(m);
     if (!mlx.streamIsGpu(s)) return collapseOps(s, stream, m, scale, base, iters, hc_eps);
     const kernel = collapse_kernel orelse blk: {
@@ -1456,6 +1461,16 @@ test "glm5 NAX sparse latent attention matches the gathered sdpa" {
     try testing.expect(cos > 0.9999 and maxd < 0.05);
 }
 
+test "glm5_next pair: split and single spans use the same mHC reduction" {
+    const opts = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options{ .overlap = true };
+    for ([_]u32{ 34, 35, 512, 1023, 2048, 16384 }) |rows| {
+        const first = opts.split(rows);
+        for ([_]u32{ rows, first, rows - first }) |n| try testing.expect(useMixesKernel(@intCast(n), true));
+    }
+    try testing.expect(!useMixesKernel(1, true));
+    try testing.expect(!useMixesKernel(35, false));
+}
+
 test "glm5 mHC mixes and expand kernels match the op chain" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
@@ -1464,8 +1479,16 @@ test "glm5 mHC mixes and expand kernels match the op chain" {
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(3);
     const rand = prng.random();
-    for ([_]c_int{ 256, 4096 }) |d| {
-        const rows: c_int = MIXES_KERNEL_MIN_ROWS + 9;
+    const Case = struct { d: c_int, rows: c_int = MIXES_KERNEL_MIN_ROWS + 9, pair: bool = false };
+    for ([_]Case{
+        .{ .d = 256 },
+        .{ .d = 4096 },
+        .{ .d = 128, .rows = 17, .pair = true },
+        .{ .d = 128, .rows = 18, .pair = true },
+        .{ .d = 128, .rows = 35, .pair = true },
+    }) |case| {
+        const d = case.d;
+        const rows = case.rows;
         const n: usize = @intCast(rows * HC * d);
         const sv = try alloc.alloc(f32, n);
         defer alloc.free(sv);
@@ -1493,7 +1516,7 @@ test "glm5 mHC mixes and expand kernels match the op chain" {
 
         // mixes vs rms_norm(stream) @ fn^T in f64 (MLX's f32 matmul rounds on the tensor units;
         // off Metal the op chain's matmul rounds through TF32, past this bar).
-        const got = try mixes(s, stream, fn_rows, 1e-5);
+        const got = try mixes(s, stream, fn_rows, 1e-5, case.pair);
         defer _ = mlx.mlx_array_free(got);
         if (mlx.streamIsGpu(s)) {
             const a = try readF32(got, s, alloc);
@@ -1765,7 +1788,7 @@ test "glm5 one-token hcPre chain matches collapse, rms_norm and expand" {
     // Sublayer 1 from a materialized stream.
     var pre0 = try hcPre(s, stream, null, fn_rows, scale, base, nw, 20, 1e-6, 1e-5, 1e-5);
     defer pre0.deinit();
-    var c0 = try collapse(s, stream, fn_rows, scale, base, 20, 1e-6, 1e-5);
+    var c0 = try collapse(s, stream, fn_rows, scale, base, 20, 1e-6, 1e-5, false);
     defer c0.deinit();
     var n0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n0);
@@ -1803,7 +1826,7 @@ test "glm5 one-token hcPre chain matches collapse, rms_norm and expand" {
         defer alloc.free(b);
         try testing.expectEqualSlices(f32, b, a);
     }
-    var c1 = try collapse(s, got_h, fn_rows, scale, base, 20, 1e-6, 1e-5);
+    var c1 = try collapse(s, got_h, fn_rows, scale, base, 20, 1e-6, 1e-5, false);
     defer c1.deinit();
     var n1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n1);

@@ -409,7 +409,8 @@ fn Pair(comptime Rank: type) type {
             return .{ .ctx = p, .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
         }
 
-        fn swap(p: *Self) void {
+        // Keep caller-saved registers (including x18 on Linux arm64) out of the fiber switch.
+        noinline fn swap(p: *Self) void {
             const from = p.rank;
             p.rank ^= 1;
             _ = fiber.contextSwitch(&.{ .old = &p.contexts[from], .new = &p.contexts[p.rank] });
@@ -730,6 +731,23 @@ const Metal = struct {
         glm.table.free_parsed(&m.parsed);
     }
 
+    // Copy before decode appends to the same KV buffers. The value rows include unfinished pool gates.
+    const fields = [_][]const u8{ "conv0", "ssm0", "conv1", "ssm1", "conv2", "ssm2", "latent", "indexer" };
+    const Cache = [fields.len][]const f32;
+    fn cache(m: *Metal, a: std.mem.Allocator, s: mlx.mlx_stream) !Cache {
+        const kv = &m.slot.kv.entries[3];
+        var arrays: [fields.len]mlx.mlx_array = undefined;
+        for (m.slot.ssm[0..3], 0..) |e, i| {
+            arrays[2 * i] = e.conv_state;
+            arrays[2 * i + 1] = e.ssm_state;
+        }
+        arrays[6] = kv.key_view;
+        arrays[7] = kv.value_view;
+        var values: Cache = undefined;
+        for (&values, arrays) |*v, x| v.* = try @import("../../sdk/testing/parity.zig").evalToF32(a, x, mlx.mlx_array_size(x), s);
+        return values;
+    }
+
     fn read(x: abi.Array, bf16_input: bool, dest: []f32) !void {
         const a: mlx.mlx_array = .{ .ctx = x.ctx };
         try t.expectEqual(dest.len, mlx.mlx_array_size(a));
@@ -830,14 +848,60 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     try resetPair(&pair);
     for (prompt, 0..) |token, i| serial[i] = try pair.step(token);
     const next = try pair.step(17);
-    for ([_]@TypeOf(pair.options){ .{ .bf16 = true }, .{ .overlap = true }, .{ .bf16 = true, .overlap = true }, .{ .profile = true } }) |opts| {
-        pair.options = opts;
+    const Case = struct { name: []const u8, opts: @TypeOf(pair.options) };
+    const cases = [_]Case{
+        .{ .name = "f32", .opts = .{} },
+        .{ .name = "bf16", .opts = .{ .bf16 = true } },
+        .{ .name = "overlap", .opts = .{ .overlap = true } },
+        .{ .name = "bf16+overlap", .opts = .{ .bf16 = true, .overlap = true } },
+        .{ .name = "profile", .opts = .{ .profile = true } },
+    };
+    var single: [2][2]Metal.Cache = undefined;
+    var continuation: [2]Scores = undefined;
+    var ok = true;
+    for (cases) |case| {
+        pair.options = case.opts;
         try resetPair(&pair);
         var rows: [prompt.len]Scores = undefined;
         try pair.run(&prompt, &rows);
-        for (rows, serial) |got, want| try t.expect(diff(got, want) <= bound);
-        try t.expect(diff(try pair.step(17), next) <= bound);
+        var max: f32 = 0;
+        var worst: usize = 0;
+        for (rows, serial, 0..) |got, want, i| {
+            const delta = diff(got, want);
+            if (delta > max) {
+                max = delta;
+                worst = i;
+            }
+        }
+        const precision = @intFromBool(case.opts.bf16);
+        const baseline = !case.opts.overlap and !case.opts.profile;
+        var same = true;
+        for (&pair.ranks, &single[precision], 0..) |*rank, *ref, r| {
+            const offset = rank.slot.kv.entries[3].offset;
+            if (rank.slot.off != prompt.len or offset != prompt.len) {
+                std.debug.print("Metal pair {s} rank={d} pos={d} kv={d}\n", .{ case.name, r, rank.slot.off, offset });
+                same = false;
+            }
+            const cache = try rank.cache(a, s);
+            if (baseline) {
+                ref.* = cache;
+                continue;
+            }
+            for (cache, ref.*, Metal.fields) |got, want, field| {
+                if (!std.mem.eql(f32, got, want)) {
+                    std.debug.print("Metal pair {s} rank={d} cache={s} differs\n", .{ case.name, r, field });
+                    same = false;
+                }
+            }
+        }
+        const got = try pair.step(17);
+        if (baseline) continuation[precision] = got;
+        const delta = diff(got, next);
+        const span_delta = diff(got, continuation[precision]);
+        std.debug.print("Metal pair {s} row={d} max={d:.6} next={d:.6} single_next={d:.6} same_cache={}\n", .{ case.name, worst, max, delta, span_delta, same });
+        ok = ok and max <= bound and delta <= bound and same and span_delta == 0;
     }
+    try t.expect(ok);
     pair.options = .{};
     for (2..19) |n| {
         try resetPair(&pair);
