@@ -1,6 +1,7 @@
 #!/bin/bash
 # On 001 after join. Run reference at width 1, then chunked at width 2048 with the same file and deadline.
 set -euo pipefail
+trap 'echo "probe failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 if [[ -z ${GLM5_PAIR_URL:-} ]]; then echo "SKIP: GLM5_PAIR_URL not set"; exit 0; fi
 case ${1:-} in
     reference) width=1 ;;
