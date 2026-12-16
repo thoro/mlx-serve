@@ -147,7 +147,7 @@ pub fn affineRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
     return affineProjection(s, x, w, sc, bi, indices, bits, group, false);
 }
 
-/// A group of independent prompts permits the GEMM reduction order on half tiles as well.
+/// Grouped prompt and verify rows permit the GEMM reduction order on half tiles as well.
 pub fn affineProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, indices: ?mlx.mlx_array, bits: u32, group: u32, grouped: bool) !?mlx.mlx_array {
     const dense = indices == null;
     const inds = indices orelse w;
@@ -164,7 +164,8 @@ pub fn affineProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, s
         if (ws.len != 2 or R < 2 or R > 32) return null;
     } else {
         const is = mlx.getShape(inds);
-        if (ws.len != 3 or is.len != 1 or is[0] != R or !mlxTakesExpertPath(R, ws[0])) return null;
+        if (ws.len != 3 or is.len != 1 or is[0] != R or ws[0] <= 0) return null;
+        if (!mlxTakesExpertPath(R, ws[0]) and !(grouped and bits == 8 and R >= 256)) return null;
     }
     const E = if (dense) 1 else ws[0];
     const N = ws[ws.len - 2];
@@ -787,5 +788,28 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         if (!same) std.debug.print("gate_up {s} gscale={}: differs from the chain\n", .{ cs.mode, cs.gscale });
         try testing.expect(same);
+    }
+}
+
+test "recurrent batch: a grouped 16-lane verify can tile 288 expert rows without changing solo dispatch" {
+    if (!mlx.cudaAvailable() or !affineTails()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var g = @import("../../../mlx/ops.zig").Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const ids = try sortedIds(testing.allocator, 288, 128, 45);
+    defer testing.allocator.free(ids);
+    const inds = try g.fromSlice(u32, ids, &.{288});
+    const x = try g.ones(&.{ 288, 1, 256 }, .bfloat16);
+    const w = try g.zeros(&.{ 128, 192, 64 }, .uint32);
+    const sc = try g.ones(&.{ 128, 192, 4 }, .bfloat16);
+    const idx = try g.reshape(try g.arange(0, 128, 1, .bfloat16), &.{ 128, 1, 1 });
+    const bi = try g.contiguous(try g.broadcast(idx, &.{ 128, 192, 4 }));
+    try testing.expect(try sortedGatherAffine(s, x, w, sc, bi, inds, 8, 64) == null);
+    const y = try g.adopt((try affineProjection(s, x, w, sc, bi, inds, 8, 64, true)) orelse return error.Declined);
+    const f = try g.astype(y, .float32);
+    try mlx.check(mlx.mlx_array_eval(f));
+    const data = mlx.mlx_array_data_float32(f) orelse return error.TestUnexpectedResult;
+    for (ids, 0..) |id, i| {
+        for (data[i * 192 ..][0..192]) |v| try testing.expectEqual(@as(f32, @floatFromInt(256 * id)), v);
     }
 }

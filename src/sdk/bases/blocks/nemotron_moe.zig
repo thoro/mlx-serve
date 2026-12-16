@@ -105,10 +105,11 @@ pub const NemotronMoe = struct {
             return e;
         };
         const inds = try g.adopt(rt.inds);
+        const grouped = c.caches.len > 1 and (c.mode == .prefill or (c.mode == .batched_rows and c.rows > 1));
         const y = if (t <= GATHER_MAX_ROWS or (lane != .off and t <= row_exact.MAX_ROWS))
             try inPlace(w, lane, g, x_flat, inds, t, k, d)
         else
-            try sorted(w, g, x_flat, inds, t, k, d, c.mode == .prefill and c.caches.len > 1);
+            try sorted(w, g, x_flat, inds, t, k, d, grouped);
         return .{ .y = y, .scores = scores };
     }
 
