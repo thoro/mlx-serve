@@ -1,17 +1,20 @@
 using namespace mlx::core::cu;
-constexpr int BM = 32, BN = GU ? 64 : 128, STEP = 128;
+constexpr int BM = 64, BN = GU ? 64 : 128, STEP = 128;
 constexpr int STRIDE = K / 8 + K / 64 + 4;
 constexpr int HEIGHT = BM + 128;
 __shared__ __align__(128) uint32_t buffers[2][HEIGHT * 18];
 __shared__ int range[2];
 const int t = threadIdx.x, lane = t & 31;
-const int wm = (t / 64) * 16, wn = ((t / 32) & 1) * (BN / 2);
-const int e = blockIdx.y, col = blockIdx.x * BN;
+const int wm = (t / 32) * 16;
+// Keep the row splits of an expert adjacent so they can share the weight tiles in L2.
+const int group = blockIdx.z * gridDim.y + blockIdx.y;
+const int split = group % gridDim.z;
+const int e = group / gridDim.z, col = blockIdx.x * BN;
 msv_expert_range(ids, ids_shape[0], e, range);
 const int end = range[1];
 const long base = (long)e * N + col;
 auto address = [](int r, int u) { return r * 16 + (u ^ ((r & 1) * 8)); };
-for (int start = range[0] + blockIdx.z * BM; start < end; start += gridDim.z * BM) {
+for (int start = range[0] + split * BM; start < end; start += gridDim.z * BM) {
     auto input = [&](int row) {
         const int i = start + row < end ? start + row : start;
         return p + (long)(GU ? rows[i] : i) * STRIDE;
@@ -19,8 +22,11 @@ for (int start = range[0] + blockIdx.z * BM; start < end; start += gridDim.z * B
     auto stage = [&](int chunk) {
         uint32_t* dst = buffers[chunk & 1];
         const int r = t / 4, u = (t & 3) * 4;
-        const uint32_t* a = input(r);
-        msv_cp16(msv_smem(dst + address(r, u)), a + chunk * 16 + u, true);
+        #pragma unroll
+        for (int j = 0; j < BM; j += 32) {
+            const uint32_t* a = input(r + j);
+            msv_cp16(msv_smem(dst + address(r + j, u)), a + chunk * 16 + u, true);
+        }
         if (t < BM) {
             const auto* scales = input(t) + K / 8 + chunk * 2;
             asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::
@@ -38,7 +44,7 @@ for (int start = range[0] + blockIdx.z * BM; start < end; start += gridDim.z * B
         msv_commit();
     };
     stage(0);
-    float acc[8][4] = {};
+    float acc[16][4] = {};
     #pragma unroll 1
     for (int chunk = 0; chunk < K / STEP; ++chunk) {
         if (chunk + 1 < K / STEP) {
@@ -56,8 +62,8 @@ for (int start = range[0] + blockIdx.z * BM; start < end; start += gridDim.z * B
             // Selector zero reads A rows r and r+8 from lanes 0 and 1 of each quad, and B from lane 0.
             const uint32_t sa = sf[(wm + lane / 4 + (lane & 1) * 8) * 2 + h];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int r = BM + wn + (GU ? (j / 2) * 64 + (j % 2) * 16 : j * 16);
+            for (int j = 0; j < 8; ++j) {
+                const int r = BM + j * 16;
                 uint32_t b[4];
                 msv_ldsm4(msv_smem(tile + address(r + lane % 16, off)), b[0], b[1], b[2], b[3]);
                 #pragma unroll
@@ -81,19 +87,19 @@ for (int start = range[0] + blockIdx.z * BM; start < end; start += gridDim.z * B
         if (start + r < end) {
             const float scale = __uint_as_float(input(r)[K / 8 + K / 64]);
             #pragma unroll
-            for (int j = 0; j < (GU ? 4 : 8); ++j) {
+            for (int j = 0; j < (GU ? 8 : 16); ++j) {
                 __nv_bfloat162 pair;
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     T v = __float2bfloat16_rn(acc[j][h * 2 + i] * scale);
                     if (GU) {
                         v = Multiply{}(v, gs[e]);
-                        const T u = __float2bfloat16_rn(acc[j+4][h * 2 + i] * scale);
+                        const T u = __float2bfloat16_rn(acc[j+8][h * 2 + i] * scale);
                         v = Multiply{}(Multiply{}(v, Sigmoid{}(v)), u);
                     }
                     if (i) pair.y = v; else pair.x = v;
                 }
-                const int c = col + wn + j * 8 + (lane & 3) * 2;
+                const int c = col + j * 8 + (lane & 3) * 2;
                 *reinterpret_cast<__nv_bfloat162*>(out + (long)(start + r) * N + c) = pair;
             }
         }
