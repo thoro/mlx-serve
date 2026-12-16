@@ -116,14 +116,14 @@ const Mlp = struct {
 };
 
 const Call = union(enum) {
-    quant: Array,
+    quant: struct { x: Array, routed: bool = false },
     matmul: struct { x: Array, wt: Array },
     projection: struct { x: Array, w: fp.Weight, up: ?fp.Weight = null, routes: ?fp.Routes = null, dt: mlx.mlx_dtype },
     chain: struct { x: Array, p: Mlp, ids: ?Array },
 
     fn run(c: Call, s: Stream) !Array {
         switch (c) {
-            .quant => |x| return fp.quantize(x, s),
+            .quant => |q| return fp.quantize(q.x, q.routed, s),
             .matmul => |p| {
                 var y = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(y);
@@ -232,14 +232,14 @@ fn mlpBench(h: Shard, s: Stream, comptime label: Bytes, comptime prefix: Bytes, 
             const bytes = used * weightBytes(n, 4096);
             const x = try activations(m, 4096);
             defer _ = mlx.mlx_array_free(x);
-            const q = try fp.quantize(x, s);
+            const q = try fp.quantize(x, bank, s);
             defer _ = mlx.mlx_array_free(q);
             const gate = Call{ .projection = .{ .x = q, .w = p.gate, .up = p.up, .routes = routes, .dt = .bfloat16 } };
             try gate.measure(s, label ++ ".gate_up", m, pool, used, bytes * 2);
             const mid = try gate.run(s);
             defer _ = mlx.mlx_array_free(mid);
-            try (Call{ .quant = mid }).measure(s, label ++ ".quant_down", m, pool, used, mlx.mlx_array_size(mid) * 2);
-            const hidden = try fp.quantize(mid, s);
+            try (Call{ .quant = .{ .x = mid, .routed = bank } }).measure(s, label ++ ".quant_down", m, pool, used, mlx.mlx_array_size(mid) * 2);
+            const hidden = try fp.quantize(mid, bank, s);
             defer _ = mlx.mlx_array_free(hidden);
             try (Call{ .projection = .{ .x = hidden, .w = p.down, .routes = routes, .dt = .float32 } }).measure(s, label ++ ".down", m, pool, used, bytes);
             try (Call{ .chain = .{ .x = x, .p = p, .ids = ids } }).measure(s, label ++ ".chain", m, pool, used, bytes * 3);
@@ -313,8 +313,8 @@ fn benchmark(path: Bytes) !void {
         for (widths) |m| {
             const x = try activations(m, k);
             defer _ = mlx.mlx_array_free(x);
-            try (Call{ .quant = x }).measure(s, label, m, 0, 1, m * k * 2);
-            const q = try fp.quantize(x, s);
+            try (Call{ .quant = .{ .x = x } }).measure(s, label, m, 0, 1, m * k * 2);
+            const q = try fp.quantize(x, false, s);
             defer _ = mlx.mlx_array_free(q);
             try (Call{ .projection = .{ .x = q, .w = w, .dt = dt } }).measure(s, name, m, 0, 1, weightBytes(n, k));
         }

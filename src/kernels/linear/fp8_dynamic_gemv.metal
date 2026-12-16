@@ -1,9 +1,11 @@
 #pragma clang fp contract(off) reassociate(off)
-// One SIMD group per column tile, or four sharing K. A pair shares its activation decode.
+// One SIMD group per column tile, or four sharing K. A pair shares its activation reads.
 constexpr uint KS = SPLIT ? 4 : 1;
 constexpr uint OUT = LIMIT ? 2 : COLS;
 constexpr uint WIDTH = TILE <= 1 ? 1 : TILE <= 2 ? 2 : TILE <= 4 ? 4 : TILE <= 8 ? 8 : 16;
 constexpr uint LANES = 32 / WIDTH;
+constexpr bool PAIR = TILE == WIDTH && TILE > 1;
+constexpr uint LIVE = PAIR ? WIDTH / 2 : WIDTH;
 threadgroup float part[SPLIT ? SPLIT * TILE * OUT : 1];
 const uint lane = thread_index_in_simdgroup;
 const uint col = (thread_position_in_grid.y / KS) * COLS;
@@ -29,31 +31,46 @@ for (uint b = ks; b < blocks; b += KS) {
     if constexpr (LIMIT != 0) fp8r_dq4(((const device uint*)up)[wi], 1.0f, f[1]);
     if constexpr (COLS == 2) fp8r_dq4(((const device uint*)w)[wi + blocks * 32], 1.0f, f[1]);
 
-    // Each E4M3 product is exact in F32. Both decoders leave a factor of 1/256 on the dot.
-    float dots[OUT][WIDTH] = {};
+    // Both factors are exact E4M3 values divided by 256. Restore 2^16 before either scale.
+    float dots[OUT][LIVE] = {};
     #pragma unroll
     for (uint j = 0; j < TILE; ++j) {
         float a[4];
-        fp8r_dq4(x[((first + j) * blocks + b) * 33 + lane], 1.0f, a);
+        if constexpr (TILE == 1) {
+            fp8r_dq4(x[(first * blocks + b) * 33 + lane], 1.0f, a);
+        } else {
+            // Read XOR-16 partners consecutively so only half the dots stay live.
+            const uint r = PAIR ? (j / 2) + (j % 2) * LIVE : j;
+            const half4 q = ((const device half4*)x)[(b * TILE + r) * 32 + lane];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) a[i] = float(q[i]);
+        }
         #pragma unroll
         for (uint v = 0; v < OUT; ++v) {
+            float dot = 0.0f;
             #pragma unroll
-            for (uint i = 0; i < 4; ++i) dots[v][j] = fma(a[i], f[v][i], dots[v][j]);
+            for (uint i = 0; i < 4; ++i) dot = fma(a[i], f[v][i], dot);
+            if constexpr (PAIR) {
+                if (j % 2 == 0) dots[v][j / 2] = dot;
+                else dots[v][j / 2] += simd_shuffle_xor(dot, ushort(16));
+            } else dots[v][j] = dot;
         }
     }
 
-    // Keep half the rows at each XOR step and exchange the other half. Lane l finishes row l / LANES.
-    const uint xr = first + min(owner, uint(TILE - 1));
-    const float sx = as_type<float>(x[(xr * blocks + b) * 33 + 32]);
+    // Full tiles store row j ^ owner at j. The partner's j + h is already our j, with no selects.
+    const uint si_x = TILE == 1 ? (first * blocks + b) * 33 + 32 :
+        blocks * TILE * 64 + b * TILE + min(owner, uint(TILE - 1));
+    const float sx = as_type<float>(x[si_x]);
     #pragma unroll
     for (uint v = 0; v < OUT; ++v) {
         #pragma unroll
-        for (ushort d = 16; d >= LANES; d >>= 1) {
+        for (ushort d = PAIR ? 8 : 16; d >= LANES; d >>= 1) {
             const uint h = d / LANES;
             #pragma unroll
             for (uint j = 0; j < h; ++j) {
                 const float lo = dots[v][j], hi = dots[v][j + h];
-                dots[v][j] = ((lane & d) ? hi : lo) + simd_shuffle_xor((lane & d) ? lo : hi, d);
+                if constexpr (WIDTH == TILE) dots[v][j] = lo + simd_shuffle_xor(hi, d);
+                else dots[v][j] = ((lane & d) ? hi : lo) + simd_shuffle_xor((lane & d) ? lo : hi, d);
             }
         }
         float dot = dots[v][0];

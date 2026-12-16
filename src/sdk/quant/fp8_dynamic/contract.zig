@@ -27,6 +27,21 @@ fn pack(x: []const u16, words: []u32) !void {
     }
 }
 
+// Read the packed oracle in projection order. Each half is the exact E4M3 value divided by 256.
+fn expand(words: []const u32, rows: usize, out: []u32) void {
+    const blocks = words.len / (33 * rows);
+    const h = std.mem.bytesAsSlice(f16, std.mem.sliceAsBytes(out[0 .. rows * blocks * 64]));
+    for (0..blocks) |b| for (0..rows) |r| {
+        const dst = b * rows + r;
+        out[rows * blocks * 64 + dst] = words[(r * blocks + b) * 33 + 32];
+        for (0..128) |i| {
+            const src = if (std.math.isPowerOfTwo(rows)) r ^ (i * rows / 128) else r;
+            const codes = std.mem.sliceAsBytes(words[(src * blocks + b) * 33 ..][0..32]);
+            h[dst * 128 + i] = @floatCast(ref.decode(codes[i]) / 256);
+        }
+    };
+}
+
 fn plant(x: []u16, k: usize) void {
     x[0] = 0x7fc0;
     x[k] = 0x7f80;
@@ -40,18 +55,21 @@ const Quant = struct {
     launch: *const metal.Launch = &q_launch,
     x: Array = .{},
     words: []u32 = &.{},
+    routed: bool = true,
     shape: Shape = undefined,
 
     pub fn deinit(c: *Quant) void {
         c.rig.a.free(c.words);
         c.rig.deinit();
     }
-    pub fn geometry(_: *const Quant, z: Shape) ?metal.Geometry {
-        if (z.k % 128 != 0 or z.rows > 128) return null;
+    pub fn geometry(c: *const Quant, z: Shape) ?metal.Geometry {
+        if (z.k % 128 != 0 or z.rows > 128 or (!c.routed and z.rows > 16)) return null;
         const blocks: c_int = @intCast(z.k / 128);
         const rows: c_int = @intCast(z.rows);
         var g = metal.Geometry{ .grid = .{ 32, rows * blocks, 1 }, .tg = .{ 32, 1, 1 }, .poison = 12345 };
-        g.out(&.{ rows, blocks, 33 }, .uint32);
+        const tile = if (c.routed) 1 else rows;
+        g.int("TILE", tile);
+        g.out(&.{ rows, blocks, if (tile == 1) 33 else 65 }, .uint32);
         return g;
     }
     pub fn prepare(c: *Quant, z: Shape, fill: spec.Fill, seed: u64) !bool {
@@ -66,8 +84,15 @@ const Quant = struct {
         if (fill == .nonfinite) plant(x, z.k);
         c.rig.a.free(c.words);
         c.words = &.{};
-        c.words = try a.alloc(u32, x.len / 128 * 33);
-        try pack(x, c.words);
+        const wide = !c.routed and z.rows > 1;
+        const blocks = x.len / 128;
+        c.words = try a.alloc(u32, blocks * @as(usize, if (wide) 65 else 33));
+        if (wide) {
+            const q = try a.alloc(u32, blocks * 33);
+            defer a.free(q);
+            try pack(x, q);
+            expand(q, z.rows, c.words);
+        } else try pack(x, c.words);
         c.x = try c.rig.inputRaw(.bfloat16, &.{ @intCast(z.rows), @intCast(z.k) }, std.mem.sliceAsBytes(x));
         return true;
     }
@@ -85,7 +110,7 @@ const Quant = struct {
         return if (std.mem.eql(u8, c.rig.outputBytes(), std.mem.sliceAsBytes(c.words))) null else "activation bytes or F32 scale differ";
     }
     fn wrapper(c: *Quant) !Array {
-        return fp.quantize(c.x, c.rig.stream());
+        return fp.quantize(c.x, c.routed, c.rig.stream());
     }
 };
 
@@ -164,7 +189,10 @@ const Case = struct {
             }
         }
         try pack(x, c.q);
-        c.args[0] = try c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks), 33 }, std.mem.sliceAsBytes(c.q));
+        const wide = c.routes() == 0 and rows > 1;
+        const words = if (wide) try a.alloc(u32, rows * blocks * 65) else c.q;
+        if (wide) expand(c.q, rows, words);
+        c.args[0] = try c.rig.inputRaw(.uint32, &.{ @intCast(rows), @intCast(blocks), if (wide) 65 else 33 }, std.mem.sliceAsBytes(words));
         const experts = c.top();
         c.codes = try a.alloc(u8, experts * z.n * z.k);
         c.scales = try a.alloc(f32, experts * (z.n / 128) * blocks);
@@ -266,12 +294,13 @@ fn depth(z: Shape) usize {
 const served = &[_]Shape{
     .{ .rows = 5, .n = 256, .k = 256 },  .{ .rows = 16, .n = 128, .k = 512 },
     .{ .rows = 1, .n = 128, .k = 4096 }, .{ .rows = 8, .n = 128, .k = 13 * 128 },
+    .{ .rows = 2, .n = 128, .k = 1536 }, .{ .rows = 8, .n = 128, .k = 17 * 128 },
 };
 const edges = [3]spec.Tile{ .{ .size = 4 }, .{ .size = 128, .min = 128, .step = 128 }, .{ .size = 128, .min = 128, .step = 128 } };
 
 pub fn register(set: *kc.Set) !void {
-    try set.add(Quant, .{ .rig = metal.Rig.init(set.a) }, .{
-        .name = "fp8 dynamic quant",
+    inline for (.{ true, false }) |routed| try set.add(Quant, .{ .rig = metal.Rig.init(set.a), .routed = routed }, .{
+        .name = if (routed) "fp8 dynamic quant" else "fp8 dynamic dense quant",
         .accum = .none,
         .depth = depth,
         .out = .u32,
@@ -306,7 +335,7 @@ test "fp8 dynamic: contract gate controls and shipped wrappers" {
     try register(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
-    try t.expectEqual(6, tally.passed);
+    try t.expectEqual(7, tally.passed);
     try t.expectEqual(3, tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null) continue;
@@ -329,8 +358,10 @@ test "fp8 dynamic: every served dispatch fits M1 through M5" {
     var errors: std.ArrayList(u8) = .empty;
     defer errors.deinit(a);
     for (served) |z| {
-        const q = Quant{ .rig = metal.Rig.init(a) };
-        try limits(q.launch, z, q.geometry(z).?, &errors);
+        for ([_]bool{ true, false }) |routed| {
+            const q = Quant{ .rig = metal.Rig.init(a), .routed = routed };
+            try limits(q.launch, z, q.geometry(z).?, &errors);
+        }
         inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
             const c = Case{ .rig = metal.Rig.init(a), .arena = std.heap.ArenaAllocator.init(a), .arm = arm, .fault = .none };
             try limits(c.launch, z, c.geometry(z).?, &errors);
@@ -353,6 +384,20 @@ test "fp8 dynamic: dense jobs share weights across all rows and split long reduc
         try t.expectEqual(8 * m, bank.launch.grid[2]);
     }
     try t.expectEqual(0, fp.projection(16, 0, 10, 4096, 65).split);
+}
+
+test "fp8 dynamic: short wide projections fold locally and long rank projections split K" {
+    for (1..17) |rows| {
+        const m: c_int = @intCast(rows);
+        const q = fp.projection(m, 0, 0, 8192, 12);
+        try t.expectEqual(0, q.split);
+        try t.expectEqual(8192, q.launch.grid[1] * q.cols);
+        try t.expectEqual(1, q.launch.grid[2]);
+        try t.expectEqual(m, q.tile);
+        try t.expectEqual(32, fp.projection(m, 0, 10, 6144, 32).split);
+        try t.expectEqual(48, fp.projection(m, 0, 0, 4096, 48).split);
+    }
+    try t.expectEqual(12, fp.projection(1, 8, 10, 8192, 12).split);
 }
 
 fn limits(l: *const metal.Launch, z: Shape, g: metal.Geometry, errors: *std.ArrayList(u8)) !void {

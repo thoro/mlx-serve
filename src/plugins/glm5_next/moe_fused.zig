@@ -46,11 +46,11 @@ fn ql(l: Linear) glm5.QBank {
 pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight) !Array {
     const routes = if (ids) |v| try fp.Routes.init(v, s) else null;
     defer if (routes) |r| r.deinit();
-    const q = try fp.quantize(x, s);
+    const q = try fp.quantize(x, ids != null, s);
     defer _ = mlx.mlx_array_free(q);
     const mid = try fp.project(q, gate, up, routes, 10, .bfloat16, s);
     defer _ = mlx.mlx_array_free(mid);
-    const hidden = try fp.quantize(mid, s);
+    const hidden = try fp.quantize(mid, ids != null, s);
     defer _ = mlx.mlx_array_free(hidden);
     return fp.project(hidden, down, null, routes, 0, .float32, s);
 }
