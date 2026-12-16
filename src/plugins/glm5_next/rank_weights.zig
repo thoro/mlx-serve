@@ -9,6 +9,53 @@ const info = if (@import("builtin").is_test) std.debug.print else @import("../..
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const config = @import("config.zig");
 const pack = @import("rank_pack.zig");
+const env = @import("../../env.zig");
+const system = @import("../../sdk/util/system.zig");
+const Cap = @import("../../mlx/pool.zig").Cap;
+
+pub const Guard = struct {
+    floor: u64,
+
+    pub fn init() !Guard {
+        const raw = env.span(.GLM5_RANK_GUARD_GIB) orelse {
+            const diagnostic = @import("builtin").is_test and env.present(.GLM5_RANK_PACK);
+            return .{ .floor = if (diagnostic) 16 << 30 else 0 };
+        };
+        return parse(raw);
+    }
+
+    fn parse(raw: []const u8) !Guard {
+        const gib = std.fmt.parseUnsigned(u32, raw, 10) catch return error.InvalidGlmRankGuard;
+        return .{ .floor = @as(u64, gib) << 30 };
+    }
+
+    pub fn require(g: Guard, available: u64, need: u64) !void {
+        if (g.floor != 0 and available < g.floor +| need) {
+            std.debug.print("[glm5-rank] guard available={d} reserve={d} next={d} bytes\n", .{ available, g.floor, need });
+            return error.GlmRankMemoryGuard;
+        }
+    }
+
+    pub fn check(g: Guard, need: u64) !void {
+        if (g.floor != 0) try g.require(system.hostAvailableMemBytes(), need);
+    }
+};
+
+pub const Stats = struct { footprint: u64, available: u64, active: usize = 0, cache: usize = 0, peak: usize = 0 };
+
+pub fn measure(rank: u32, tag: []const u8, number: usize) !Stats {
+    var s: Stats = .{ .footprint = system.getAppMemFootprintBytes(), .available = system.hostAvailableMemBytes() };
+    try mlx.check(mlx.mlx_get_active_memory(&s.active));
+    try mlx.check(mlx.mlx_get_cache_memory(&s.cache));
+    try mlx.check(mlx.mlx_get_peak_memory(&s.peak));
+    std.debug.print("[glm5-rank] rank={d} stage={s} n={d} footprint={d} active={d} cache={d} peak={d} available={d} bytes\n", .{ rank, tag, number, s.footprint, s.active, s.cache, s.peak, s.available });
+    return s;
+}
+
+pub fn released(rank: u32) !Stats {
+    try mlx.check(mlx.mlx_clear_cache());
+    return measure(rank, "released", 0);
+}
 
 /// Borrowed from a bound Linear or Bank. A leading expert axis indexes both arrays.
 pub const Fp8 = struct {
@@ -30,8 +77,27 @@ pub const Fp8 = struct {
 const Sink = struct {
     weights: *Weights,
     gpu: *const host.abi.HostGpu,
+    rank: u32,
+    guard: Guard,
+
+    pub fn start(self: Sink, b: pack.Bill) !void {
+        for (std.enums.values(pack.Family)) |f| info("[glm5-rank] rank={d} {s}={d} bytes\n", .{ self.rank, @tagName(f), b.get(f) });
+        std.debug.print("[glm5-rank] rank={d} payload={d} resident={d} load_budget={d} guard={d} bytes\n", .{ self.rank, b.payload(), b.resident(), b.peak(), self.guard.floor });
+        const s = try measure(self.rank, "plan", 0);
+        try self.guard.require(s.available, b.peak() - b.plan_bytes);
+    }
+
+    pub fn check(self: Sink) !void {
+        try self.guard.check(0);
+    }
+
+    pub fn stage(self: Sink, tag: []const u8, n: usize) !void {
+        const s = try measure(self.rank, tag, n);
+        try self.guard.require(s.available, 0);
+    }
 
     fn create(self: Sink, d: pack.Destination, dt: mlx.mlx_dtype) !mlx.mlx_array {
+        try self.guard.check(d.bytes);
         var arr = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(arr);
         const v = self.gpu.alloc_uninit(self.gpu.ctx, &d.dims, d.ndim, @backingInt(dt), @ptrCast(&arr));
@@ -60,13 +126,14 @@ const Sink = struct {
 };
 
 pub fn load(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, options: pack.Options, pins: ?[]const pack.Pin) !Weights {
+    const guard = try Guard.init();
+    try mlx.check(mlx.mlx_clear_cache());
+    errdefer _ = mlx.mlx_clear_cache();
     var weights = Weights.init(a);
     errdefer weights.deinit();
-    const sink = Sink{ .weights = &weights, .gpu = (try host.Host.process()).gpu() };
-    const b = try pack.read(a, io, dir, options, pins, sink);
-    const r = options.sh.?.rank;
-    for (std.enums.values(pack.Family)) |f| info("[glm5-rank] rank={d} {s}={d} bytes\n", .{ r, @tagName(f), b.get(f) });
-    info("[glm5-rank] rank={d} payload={d} resident={d} load_budget={d} bytes\n", .{ r, b.payload(), b.resident(), b.peak() });
+    const sink = Sink{ .weights = &weights, .gpu = (try host.Host.process()).gpu(), .rank = options.sh.?.rank, .guard = guard };
+    const bill = try pack.read(a, io, dir, options, pins, sink);
+    try guard.check(bill.split);
     return weights;
 }
 
@@ -82,6 +149,10 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     parsed.private = local;
     var rank_ctx = ctx.*;
     rank_ctx.parsed = &parsed;
+    const guard = try Guard.init();
+    try guard.check(0);
+    const cap = Cap.lower(0);
+    defer cap.restore();
     const m = try trunk.load(&rank_ctx, .{});
     errdefer {
         m.deinit();
@@ -100,6 +171,8 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
             try checkMlp(moe.shared orelse return error.GlmBankGeometry);
         },
     };
+    const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
+    try guard.require(stats.available, 0);
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;
@@ -115,9 +188,19 @@ pub fn report(m: *const trunk.Model, rank: u32) void {
         const b = @field(moe, key);
         info("[glm5-rank] rank={d} {s} u8={any} f32={any}\n", .{ rank, key, mlx.getShape(b.w), mlx.getShape(b.s) });
     }
-    var active: usize = 0;
-    var peak: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_peak_memory(&peak);
-    info("[glm5-rank] rank={d} mtp={} active={d} peak={d} bytes\n", .{ rank, m.mtp != null, active, peak });
+    info("[glm5-rank] rank={d} mtp={}\n", .{ rank, m.mtp != null });
+}
+
+test "glm5_next rank guard: preserve the floor before a new buffer and catch a later drop" {
+    const t = std.testing;
+    const g = try Guard.parse("16");
+    try g.require(18 << 30, 2 << 30);
+    try t.expectError(error.GlmRankMemoryGuard, g.require(18 << 30, (2 << 30) + 1));
+    try t.expectError(error.GlmRankMemoryGuard, g.require((16 << 30) - 1, 0));
+    try t.expectError(error.GlmRankMemoryGuard, g.require(0, 0));
+    try t.expectError(error.InvalidGlmRankGuard, Guard.parse("1GB"));
+    try t.expectError(error.InvalidGlmRankGuard, Guard.parse("18446744073709551615"));
+    const high = env.override(.GLM5_RANK_GUARD_GIB, "4294967295");
+    defer high.restore();
+    try t.expectError(error.GlmRankMemoryGuard, (try Guard.init()).check(0));
 }

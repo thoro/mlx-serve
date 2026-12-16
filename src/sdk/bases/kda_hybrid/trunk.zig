@@ -612,6 +612,11 @@ const Loader = struct {
         var t = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(t);
         if (transpose) try mlx.check(mlx.mlx_transpose(&t, w, l.s)) else _ = mlx.mlx_array_set(&t, w);
+        // Rank tables arrive in their final F32 storage. A transpose only needs a view.
+        if (l.c.glm_fp8) {
+            if (mlx.mlx_array_dtype(t) != .float32) return error.GlmDtype;
+            return l.keep(t);
+        }
         var f = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f);
         try mlx.check(mlx.mlx_astype(&f, t, .float32, l.s));
@@ -674,8 +679,8 @@ const Loader = struct {
         var parts: [3]Triple = undefined;
         var conv_w: [3]Array = undefined;
         var any_scales = false;
-        // An outside plugin's pack ships q|k|v as one projection (`qkv_proj`) beside the joined conv.
-        const fused_qkv: ?Triple = if (l.quant.format != null and fused_conv.ctx != null) try l.tripleOpt(try std.fmt.bufPrint(&nb, "{s}.qkv_proj", .{base})) else null;
+        // The GLM rank reader and outside packs supply joined rows beside the joined conv.
+        const fused_qkv: ?Triple = if ((c.glm_fp8 or l.quant.format != null) and fused_conv.ctx != null) try l.tripleOpt(try std.fmt.bufPrint(&nb, "{s}.qkv_proj", .{base})) else null;
         if (fused_qkv == null) for (&parts, &conv_w, [_][]const u8{ "q", "k", "v" }) |*p, *cw, x| {
             p.* = try l.triple(try std.fmt.bufPrint(&nb, "{s}.{s}_proj", .{ base, x }));
             if (p.s.ctx != null) any_scales = true;

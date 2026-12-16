@@ -72,7 +72,29 @@ const rank_weights = @import("rank_weights.zig");
 const glm_plugin = @import("plugin.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 
-fn loadRank(path: []const u8, rank: u32, pins: ?[]const rank_pack.Pin, mtp: bool) !void {
+const RankSpec = struct {
+    path: []const u8,
+    rank: u32,
+    vision: bool = true,
+    mtp: bool = true,
+
+    fn parse(raw: []const u8) !RankSpec {
+        if (raw.len < 4 or (raw[0] != '0' and raw[0] != '1') or raw[1] != ':' or raw[2] != '/') return error.ExpectedRankAndAbsolutePath;
+        var spec = RankSpec{ .path = raw[2..], .rank = raw[0] - '0' };
+        if (std.mem.indexOfScalar(u8, spec.path, ':')) |at| {
+            var flags = std.mem.splitScalar(u8, spec.path[at + 1 ..], ',');
+            spec.path = spec.path[0..at];
+            while (flags.next()) |flag| {
+                if (std.mem.eql(u8, flag, "nomtp")) spec.mtp = false else if (std.mem.eql(u8, flag, "novision")) spec.vision = false else return error.ExpectedRankAndAbsolutePath;
+            }
+        }
+        return spec;
+    }
+};
+
+fn loadRank(spec: RankSpec, pins: ?[]const rank_pack.Pin) !void {
+    const path = spec.path;
+    const rank = spec.rank;
     const io = testing.io;
     const a = testing.allocator;
     var cfg = try model_cfg.parseConfigLegacy(io, a, path);
@@ -80,10 +102,21 @@ fn loadRank(path: []const u8, rank: u32, pins: ?[]const rank_pack.Pin, mtp: bool
     try testing.expect(cfg.glm_fp8);
     if (pins != null) try testing.expectError(error.DistTensorPartMismatch, model_cfg.loadModelWeights(io, a, path, &cfg, true));
     cfg.dist_shard = .{ .rank = rank, .size = 2 };
-    cfg.mtp_override = mtp;
-    const cfg_path = try std.fs.path.join(a, &.{ path, "config.json" });
-    defer a.free(cfg_path);
-    const json = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(16 << 20));
+    cfg.mtp_override = spec.mtp;
+    const vision = spec.vision and rank == 0;
+    const opts: rank_pack.Options = .{ .sh = cfg.dist_shard, .experts = cfg.num_experts, .vision = vision, .mtp = spec.mtp };
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    const cap = @import("../../mlx/pool.zig").Cap.lower(0);
+    defer cap.restore();
+    try mlx.check(mlx.mlx_clear_cache());
+    try mlx.check(mlx.mlx_reset_peak_memory());
+    const baseline = try rank_weights.measure(rank, "start", 0);
+    const guard = try rank_weights.Guard.init();
+    if (pins == null) try guard.require(baseline.available, 0);
+    const bill = try rank_pack.read(a, io, dir, opts, pins, null);
+    std.debug.print("[glm5-rank] rank={d} vision={} mtp={} resident={d} load_budget={d} bytes\n", .{ rank, vision, spec.mtp, bill.resident(), bill.peak() });
+    const json = try dir.readFileAlloc(io, "config.json", a, .limited(16 << 20));
     defer a.free(json);
     var p: abi.Parsed = .{};
     try testing.expect(glm_plugin.config.parseJson(json, true, &p).isOk());
@@ -92,12 +125,11 @@ fn loadRank(path: []const u8, rank: u32, pins: ?[]const rank_pack.Pin, mtp: bool
     const pd = mem.packDir();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    try mlx.check(mlx.mlx_reset_peak_memory());
-    const weights = if (pins) |tiny| try model_cfg.loadGlmRank(io, a, path, &cfg, true, tiny) else try model_cfg.loadModelWeights(io, a, path, &cfg, true);
+    const weights = if (pins) |tiny| try model_cfg.loadGlmRank(io, a, path, &cfg, vision, tiny) else try model_cfg.loadModelWeights(io, a, path, &cfg, vision);
     var res = resident.Resident.adopt(weights);
     var live = true;
     defer if (live) res.deinit();
-    try testing.expectEqual(rank == 0, res.weights.get("model.visual.post_layernorm.weight") != null);
+    try testing.expectEqual(vision, res.weights.get("model.visual.post_layernorm.weight") != null);
     // The engine transfers the tower out of the source map before the trunk binds.
     const tower = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(tower);
@@ -105,17 +137,42 @@ fn loadRank(path: []const u8, rank: u32, pins: ?[]const rank_pack.Pin, mtp: bool
     while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, "model.visual.")) {
         try mlx.check(mlx.mlx_vector_array_append_value(tower, entry.value_ptr.*));
     };
+    res.weights.dropPrefix("model.visual.");
     const src = res.source();
     var why: abi.Verdict = .{};
     const ctx: abi.LoadCtx = .{ .model_dir = .of(path), .dir = &pd, .parsed = &p, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = rank };
     const mp = glm_plugin.table.load(&ctx, &why) orelse {
         std.debug.print("rank load failed {s}\n", .{why.why.slice()});
+        if (std.mem.eql(u8, why.why.slice(), "GlmRankMemoryGuard")) return error.GlmRankMemoryGuard;
         return error.PluginLoad;
     };
     defer glm_plugin.table.unload(mp);
+    const m: *trunk.Model = @ptrCast(@alignCast(mp));
+    if (pins != null) {
+        const k = m.layers[0].mixer.kda;
+        const moe_layer = m.layers[3].mlp.moe;
+        const layer = "model.language_model.layers.";
+        inline for (.{
+            .{ "0.self_attn.qkv_proj.weight", k.qkv.w },
+            .{ "0.self_attn.conv1d.weight", k.conv_w },
+            .{ "0.attn_hc.fn", m.layers[0].attn_hc.?.fn_rows },
+            .{ "3.self_attn.indexer.index_kpool_compress_gate", m.layers[3].mixer.dsa.idx_gate_t },
+            .{ "3.mlp.gate.weight", moe_layer.router.w },
+            .{ "3.mlp.experts.down_proj.weight", moe_layer.down.w },
+        }) |pair| {
+            const original = res.weights.get(layer ++ pair[0]) orelse return error.MissingWeight;
+            try testing.expect(try dataOf(original) == try dataOf(pair[1]));
+        }
+    }
     res.deinit();
     live = false;
-    const m: *trunk.Model = @ptrCast(@alignCast(mp));
+    const final = try rank_weights.released(rank);
+    const resident_bytes = bill.resident();
+    if (final.footprint > resident_bytes + resident_bytes / 100 or final.footprint < resident_bytes - resident_bytes / 100)
+        std.debug.print("[glm5-rank] footprint differs by over 1%: footprint={d} resident={d} baseline={d} active_delta={d} bytes\n", .{ final.footprint, resident_bytes, baseline.footprint, final.active -| baseline.active });
+    try guard.require(final.available, 0);
+    try testing.expect(final.footprint > 0 and final.active > baseline.active and final.peak >= final.active);
+    try testing.expectEqual(0, final.cache);
     const h: i32 = @intCast(cfg.hidden_size);
     const e: i32 = @intCast(cfg.num_experts);
     const w: i32 = @intCast(cfg.moe_intermediate_size / 2);
@@ -151,7 +208,7 @@ fn loadRank(path: []const u8, rank: u32, pins: ?[]const rank_pack.Pin, mtp: bool
     _ = try rank_weights.Fp8.of(moe.shared.?.gate);
     _ = try rank_weights.Fp8.of(m.layers[0].mlp.dense.up);
     _ = try rank_weights.Fp8.of(dsa.q_b);
-    try testing.expectEqual(mtp, m.mtp != null);
+    try testing.expectEqual(spec.mtp, m.mtp != null);
     if (m.mtp) |head| _ = try rank_weights.Fp8.of(head.moe.down);
     try testing.expectEqual(cfg.vocab_size, m.c.vocab_size);
     try testing.expectEqual(@as(i32, @intCast(cfg.vocab_size / 2)), mlx.getShape(m.head.w)[0]);
@@ -170,13 +227,38 @@ test "glm5_next rank fixture load: both ranks bind the cut banks with and withou
         try rank_fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-        try loadRank(path, @intCast(r), &pins, mtp);
+        try loadRank(.{ .path = path, .rank = @intCast(r), .mtp = mtp }, &pins);
+        if (r == 0 and mtp) try loadRank(.{ .path = path, .rank = 0, .vision = false, .mtp = false }, &pins);
     };
 }
 
 test "glm5_next rank release load only" {
     const spec = @import("../../env.zig").span(.GLM5_RANK_PACK) orelse return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (spec.len < 4 or spec[0] < '0' or spec[0] > '1' or spec[1] != ':' or spec[2] != '/') return error.ExpectedRankAndAbsolutePath;
-    try loadRank(spec[2..], spec[0] - '0', null, true);
+    try loadRank(try RankSpec.parse(spec), null);
+}
+
+test "glm5_next rank load spec: select either omission or both and reject unknown options" {
+    const full = try RankSpec.parse("1:/pack");
+    try testing.expect(full.mtp and full.vision and full.rank == 1);
+    try testing.expect(!(try RankSpec.parse("0:/pack:novision")).vision);
+    try testing.expect(!(try RankSpec.parse("0:/pack:nomtp")).mtp);
+    const lean = try RankSpec.parse("0:/pack:novision,nomtp");
+    try testing.expectEqualStrings("/pack", lean.path);
+    try testing.expect(!lean.vision and !lean.mtp);
+    for ([_][]const u8{ "2:/pack", "0:pack", "1:/pack:", "1:/pack:mtp", "0:/pack:nope,novision" }) |bad|
+        try testing.expectError(error.ExpectedRankAndAbsolutePath, RankSpec.parse(bad));
+}
+
+test "glm5_next rank fixture load: refuse a guard above host memory" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const guard = @import("../../env.zig").override(.GLM5_RANK_GUARD_GIB, "4294967295");
+    defer guard.restore();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try rank_fixture.write(tmp.dir, true);
+    try rank_fixture.split(tmp.dir, .{ .rank = 0, .size = 2 }, &pins);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    try testing.expectError(error.GlmRankMemoryGuard, loadRank(.{ .path = path, .rank = 0 }, &pins));
 }

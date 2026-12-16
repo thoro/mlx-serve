@@ -13,6 +13,7 @@ const is_macos = builtin.os.tag == .macos;
 
 extern "c" var mach_task_self_: u32;
 extern "c" fn mach_host_self() u32;
+extern "c" fn mach_port_deallocate(task: u32, name: u32) i32;
 extern "c" fn task_info(task: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
 extern "c" fn host_statistics(host: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
 extern "c" fn host_statistics64(host: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
@@ -117,18 +118,21 @@ pub fn getAppRssMb() u32 {
     return @intCast(info.resident_size / (1024 * 1024));
 }
 
-/// Process physical memory footprint in MB (TASK_VM_INFO flavor 22). Unlike
+/// Process physical memory footprint in bytes (TASK_VM_INFO flavor 22). Unlike
 /// resident_size, this includes MLX's Metal/IOKit + compressed memory — the
 /// only figure that reflects a loaded model's true footprint on Apple Silicon.
 /// On Linux the honest analog is VmRSS (unified-memory footprint has no
 /// equivalent); swap-paged-out pages are invisible to it.
-pub fn getAppMemFootprintMb() u32 {
-    if (comptime !builtin.os.tag.isDarwin())
-        return @intCast(linuxProcStatusKib("VmRSS:") / 1024);
+pub fn getAppMemFootprintBytes() u64 {
+    if (comptime !builtin.os.tag.isDarwin()) return linuxProcStatusKib("VmRSS:") * 1024;
     var info = std.mem.zeroes(TaskVmInfo);
     var count: u32 = @sizeOf(TaskVmInfo) / @sizeOf(i32); // 38 = TASK_VM_INFO_REV1_COUNT
     if (task_info(mach_task_self_, 22, @ptrCast(&info), &count) != 0) return 0;
-    return @intCast(info.phys_footprint / (1024 * 1024));
+    return info.phys_footprint;
+}
+
+pub fn getAppMemFootprintMb() u32 {
+    return @intCast(getAppMemFootprintBytes() >> 20);
 }
 
 /// Bytes the OS will grant a new wiring: free (less speculative — free_count
@@ -400,7 +404,8 @@ pub fn parseOsReserveGib(raw: []const u8) error{InvalidOsReserve}!u64 {
     return @as(u64, n) << 30;
 }
 
-fn hostAvailableMemBytes() u64 {
+/// Reclaimable host RAM without credit for recent frees or a device pool. Zero on a failed query.
+pub fn hostAvailableMemBytes() u64 {
     if (comptime builtin.os.tag == .windows) return windowsMemStatus().ullAvailPhys;
     if (comptime !builtin.os.tag.isDarwin()) return linuxMemInfoKib("MemAvailable:") * 1024;
     return darwinFree(darwinVm() orelse return 0);
@@ -434,11 +439,13 @@ fn darwinVm() ?DarwinVm {
     if (sysctlbyname("hw.memsize", @ptrCast(&total_mem), &len, null, 0) != 0) return null;
 
     var page: usize = 0;
-    if (host_page_size(mach_host_self(), &page) != 0) return null;
+    const host = mach_host_self();
+    defer _ = mach_port_deallocate(mach_task_self_, host);
+    if (host_page_size(host, &page) != 0) return null;
 
     var vm = std.mem.zeroes(VmStats64);
     var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
-    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return null;
+    if (host_statistics64(host, 4, @ptrCast(&vm), &count) != 0) return null;
     return .{ .total = total_mem, .page = page, .vm = vm };
 }
 
@@ -879,4 +886,10 @@ test "prefix cache pressure: override file stays inert until set, then supplies 
             try t.expect(real == 1 or real == 2 or real == 4);
         }
     }
+}
+
+test "getAppMemFootprintBytes returns the process footprint in bytes" {
+    if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const bytes = getAppMemFootprintBytes();
+    try std.testing.expect(bytes > 1 << 20 and bytes < 1 << 40);
 }

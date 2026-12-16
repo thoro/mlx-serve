@@ -4898,13 +4898,19 @@ pub fn loadGlmRank(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const
         try glm_rank.release(c, widths, vision);
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
-    var w = try @import("../../plugins/glm5_next/rank_weights.zig").load(io, a, dir, options, pins);
+    const rank = @import("../../plugins/glm5_next/rank_weights.zig");
+    const cap = @import("../../mlx/pool.zig").Cap.lower(0);
+    defer cap.restore();
+    var w = try rank.load(io, a, dir, options, pins);
     errdefer w.deinit();
     try glm_adapt.renameGlmMtp(&w, "model.language_model", 45);
     try glm_adapt.renameHyperConnections(&w);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     try glm_adapt.splitKvB(&w, .{ .heads = widths.dsa, .nope = c.dsa_head_dim, .v = c.dsa_head_dim, .latent = c.dsa_kv_lora_rank }, s);
+    const stats = try rank.measure(widths.sh.rank, "adapted", 0);
+    const guard = try rank.Guard.init();
+    try guard.require(stats.available, 0);
     return w;
 }
 

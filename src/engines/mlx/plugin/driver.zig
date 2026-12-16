@@ -1132,7 +1132,12 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
-    defer res.deinit();
+    defer {
+        res.deinit();
+        if (config.glm_fp8) if (config.dist_shard) |sh| {
+            _ = @import("../../../plugins/glm5_next/rank_weights.zig").released(sh.rank) catch {};
+        };
+    }
     try quantizeHead(&res.weights, b, config, s);
     const src = res.source();
     var fs = try FsPackDir.open(io, model_dir);

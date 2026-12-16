@@ -11,7 +11,7 @@ const glm = @import("../../sdk/weights/glm5_cut.zig");
 const cutter = @import("../../sdk/weights/dist_cut.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const buffer_bytes = 256 << 10;
+const buffer_bytes = 4 << 20;
 const mtp_prefix = "model.language_model.layers.45.";
 const expert_marker = ".mlp.experts.";
 
@@ -119,11 +119,17 @@ fn family(k: Bytes) Family {
     return .norms;
 }
 
+fn widen(k: Bytes) bool {
+    return std.mem.endsWith(u8, k, "_fn") or std.mem.endsWith(u8, k, ".mlp.gate.weight") or
+        std.mem.endsWith(u8, k, "index_kpool_compress_gate") or std.mem.endsWith(u8, k, "index_kpool_compress_ape");
+}
+
 pub const Bill = struct {
     families: std.EnumArray(Family, u64) = .initFill(0),
     widened: u64 = 0,
-    temporary: u64 = 0,
-    join: u64 = 0,
+    expanded: u64 = 0,
+    plan_bytes: u64 = 0,
+    split: u64 = 0,
 
     pub fn get(b: Bill, f: Family) u64 {
         return b.families.get(f);
@@ -136,26 +142,19 @@ pub const Bill = struct {
     }
 
     pub fn resident(b: Bill) u64 {
-        return b.payload() + b.widened;
+        return b.payload() + b.widened + b.expanded;
     }
 
     pub fn peak(b: Bill) u64 {
-        return b.resident() + b.temporary + b.join + buffer_bytes;
+        // The read plan and its page buffer go away before the first KV split. A_log expands last.
+        return b.payload() + b.widened + @max(b.plan_bytes + buffer_bytes, b.split, b.expanded);
     }
 
     fn add(b: *Bill, k: Bytes, f: Family, bytes: u64) void {
         b.families.getPtr(f).* += bytes;
-        if (std.mem.endsWith(u8, k, "_fn") or std.mem.endsWith(u8, k, ".mlp.gate.weight") or
-            std.mem.endsWith(u8, k, "index_kpool_compress_gate") or std.mem.endsWith(u8, k, "index_kpool_compress_ape"))
-        {
-            b.widened += bytes;
-            b.temporary += bytes;
-        }
-        // The source holds the old tables through binding. Each joined projection replaces its three sources.
-        if (f == .kda and std.mem.endsWith(u8, k, ".q_proj.weight")) b.join = @max(b.join, bytes * 3);
-        if (std.mem.endsWith(u8, k, ".kv_b_proj.weight")) b.join = @max(b.join, bytes);
-        if (f == .kda and std.mem.endsWith(u8, k, ".dt_bias")) b.widened += bytes;
-        if (f == .kda and std.mem.endsWith(u8, k, "_conv1d.weight")) b.temporary += bytes;
+        if (widen(k)) b.widened += bytes;
+        if (std.mem.endsWith(u8, k, ".kv_b_proj.weight")) b.split = @max(b.split, bytes);
+        if (f == .kda and std.mem.endsWith(u8, k, ".dt_bias")) b.expanded += bytes;
     }
 };
 
@@ -167,6 +166,33 @@ pub const Destination = struct {
     bytes: usize,
 };
 
+// Darwin needs a page boundary for the offset, length and address of each uncached read.
+// The window also serves adjacent tensors and the two halves of whole-pack rows.
+const Pages = struct {
+    file: Io.File,
+    io: Io,
+    buf: []u8,
+    start: u64 = 0,
+    len: usize = 0,
+
+    fn copy(p: *Pages, off: u64, dst: []u8, sink: anytype) !void {
+        var done: usize = 0;
+        while (done < dst.len) {
+            const pos = off + done;
+            if (pos < p.start or pos >= p.start + p.len) {
+                try sink.check();
+                p.start = std.mem.alignBackward(u64, pos, std.heap.pageSize());
+                p.len = try p.file.readPositional(p.io, &.{p.buf}, p.start);
+                if (pos >= p.start + p.len) return error.EndOfStream;
+            }
+            const at: usize = @intCast(pos - p.start);
+            const n = @min(p.len - at, dst.len - done);
+            @memcpy(dst[done..][0..n], p.buf[at..][0..n]);
+            done += n;
+        }
+    }
+};
+
 const Read = struct {
     dest: Destination,
     offset: usize = 0,
@@ -174,17 +200,24 @@ const Read = struct {
     runs: usize,
     take: usize,
     skip: usize,
+    bank_layer: ?u8 = null,
+    to_f32: bool = false,
 
-    fn fill(r: Read, reader: *Io.File.Reader, sink: anytype) !void {
+    fn fill(r: Read, pages: *Pages, sink: anytype) !void {
         const buf = try sink.buffer(r.dest);
         if (buf.len != r.dest.bytes) return error.GlmBankGeometry;
         const dst = buf[r.offset..][0 .. r.runs * r.take];
-        try reader.seekTo(r.pos + if (r.runs == 1) r.skip else 0);
-        if (r.runs == 1) return reader.interface.readSliceAll(dst);
-        // Whole-pack column slices only. A cut tensor is always a single contiguous read.
         for (0..r.runs) |i| {
-            const row = try reader.interface.take(2 * r.take);
-            @memcpy(dst[i * r.take ..][0..r.take], row[r.skip..][0..r.take]);
+            try pages.copy(r.pos + r.skip + i * 2 * r.take, dst[i * r.take ..][0..r.take], sink);
+        }
+        // BF16 is the high half of F32. Expand backwards in the final allocation.
+        if (r.to_f32) {
+            var i = dst.len / 2;
+            while (i != 0) {
+                i -= 1;
+                const bits = std.mem.readInt(u16, dst[i * 2 ..][0..2], .little);
+                std.mem.writeInt(u32, buf[i * 4 ..][0..4], @as(u32, bits) << 16, .little);
+            }
         }
     }
 };
@@ -200,6 +233,7 @@ fn target(a: Allocator, tensor: anytype, key: Bytes, base: u64, experts: u32) !R
     };
     const d = &r.dest;
     if (std.mem.indexOf(u8, key, expert_marker)) |at| {
+        r.bank_layer = try shard.TensorCut.decimal(u8, key["model.language_model.layers.".len..at]);
         const prefix = at + expert_marker.len;
         const rest = key[prefix..];
         const dot = std.mem.indexOfScalar(u8, rest, '.').?;
@@ -212,6 +246,28 @@ fn target(a: Allocator, tensor: anytype, key: Bytes, base: u64, experts: u32) !R
         r.offset = expert * n;
     }
     for (tensor.shape, d.ndim - tensor.shape.len..) |dim, i| d.dims[i] = std.math.cast(i32, dim.integer) orelse return error.GlmBankGeometry;
+    if (r.bank_layer != null) return r;
+    if (widen(key)) {
+        r.to_f32 = true;
+        d.dtype = .F32;
+        d.bytes *= 2;
+    }
+    inline for (.{ "q", "k", "v" }, 0..) |part, i| {
+        const proj = ".self_attn." ++ part ++ "_proj.weight";
+        const conv = ".self_attn." ++ part ++ "_conv1d.weight";
+        const is_conv = std.mem.endsWith(u8, key, conv);
+        if (is_conv or std.mem.endsWith(u8, key, proj)) {
+            const suffix = if (is_conv) conv else proj;
+            d.name = try std.mem.concat(a, u8, &.{ key[0 .. key.len - suffix.len], if (is_conv) ".self_attn.conv1d.weight" else ".self_attn.qkv_proj.weight" });
+            r.offset = i * n;
+            d.bytes *= 3;
+            d.dims[0] *= 3;
+            // [C,1,K] and [C,K,1] have identical contiguous bytes.
+            if (is_conv) std.mem.swap(i32, &d.dims[1], &d.dims[2]);
+            return r;
+        }
+    }
+    d.name = try a.dupe(u8, key);
     return r;
 }
 
@@ -221,6 +277,8 @@ const Source = struct { file: Io.File, reads: std.ArrayList(Read) = .empty };
 pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]const Pin, sink: anytype) !Bill {
     if (!@import("builtin").is_test and pins != null) return error.GlmUnknownShard;
     const sh = try checkedShard(options.sh);
+    const loading = @TypeOf(sink) != @TypeOf(null);
+    if (loading) try sink.check();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -229,14 +287,26 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
     if (index != .object) return error.InvalidIndex;
     var map = index.object.get("weight_map") orelse return error.InvalidIndex;
     if (map != .object) return error.InvalidIndex;
+    const count = if (pins) |p| p.len else 62;
+    // Keep only the read descriptors and names through the payload reads. Only q_proj -> qkv_proj grows.
+    var names_len: usize = 0;
+    for (map.object.keys()) |key| names_len += key.len + 2;
+    const names = try gpa.alloc(u8, if (loading) names_len else 0);
+    defer gpa.free(names);
+    var strings = std.heap.FixedBufferAllocator.init(names);
     var sources: std.ArrayList(Source) = .empty;
-    defer for (sources.items) |src| src.file.close(io);
-    var bill: Bill = .{};
+    defer sources.deinit(gpa);
+    defer for (sources.items) |*src| {
+        src.file.close(io);
+        src.reads.deinit(gpa);
+    };
+    var bill: Bill = .{ .plan_bytes = names_len + map.object.count() * @sizeOf(Read) + count * @sizeOf(Source) };
+    var pending: [46]usize = @splat(0);
     var cut: ?bool = null;
     var head = false;
-    const count = if (pins) |p| p.len else 62;
-    try sources.ensureTotalCapacity(a, count);
+    try sources.ensureTotalCapacityPrecise(gpa, count);
     for (0..count) |i| {
+        if (loading) try sink.check();
         var file_arena = std.heap.ArenaAllocator.init(gpa);
         defer file_arena.deinit();
         const fa = file_arena.allocator();
@@ -255,6 +325,7 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
         const local = plan.count == 0;
         if (cut != null and cut.? != local) return error.MixedTensorPlans;
         cut = local;
+        if (loading) try src.reads.ensureTotalCapacityPrecise(gpa, plan.tensors.len);
         for (plan.tensors) |tensor| {
             const kv = map.object.fetchSwapRemove(tensor.name) orelse return error.InvalidIndex;
             if (kv.value != .string or !std.mem.eql(u8, kv.value.string, name)) return error.InvalidIndex;
@@ -264,20 +335,34 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
             if (f == .mtp and !(options.mtp orelse true)) continue;
             if (std.mem.eql(u8, key, mtp_prefix ++ "eh_proj.weight")) head = true;
             bill.add(key, f, tensor.runs * tensor.take);
-            if (@TypeOf(sink) != @TypeOf(null)) try src.reads.append(a, try target(a, tensor, key, base, options.experts));
+            if (!loading) continue;
+            const r = try target(strings.allocator(), tensor, key, base, options.experts);
+            if (r.bank_layer) |layer| pending[layer] += 1;
+            src.reads.appendAssumeCapacity(r);
         }
     }
     if (map.object.count() != 0) return error.InvalidIndex;
     if ((options.mtp == true or bill.get(.mtp) != 0) and !head) return error.NoMtpHead;
-    if (@TypeOf(sink) != @TypeOf(null)) {
-        const buf = try a.alloc(u8, buffer_bytes);
-        for (sources.items) |src| {
+    if (loading) {
+        _ = arena.reset(.free_all);
+        try sink.start(bill);
+        const buf = try std.heap.page_allocator.alloc(u8, buffer_bytes);
+        defer std.heap.page_allocator.free(buf);
+        for (sources.items, 1..) |src, i| {
             if (comptime @import("builtin").os.tag.isDarwin()) {
-                if (std.c.fcntl(src.file.handle, std.c.F.NOCACHE, @as(c_int, 1)) != 0) return error.NoCacheFcntl;
+                if (std.c.fcntl(src.file.handle, std.c.F.NOCACHE, @as(c_int, 1)) != 0 or
+                    std.c.fcntl(src.file.handle, std.c.F.RDAHEAD, @as(c_int, 0)) != 0) return error.NoCacheFcntl;
             }
-            var reader = src.file.reader(io, buf);
-            reader.mode = .positional_simple;
-            for (src.reads.items) |r| try r.fill(&reader, sink);
+            var pages: Pages = .{ .file = src.file, .io = io, .buf = buf };
+            for (src.reads.items) |r| {
+                try r.fill(&pages, sink);
+                if (r.bank_layer) |layer| {
+                    pending[layer] -= 1;
+                    if (pending[layer] == 0 and (layer % 10 == 0 or layer == 3 or layer == 45))
+                        try sink.stage("banks", layer);
+                }
+            }
+            try sink.stage("file", i);
         }
     }
     return bill;
@@ -309,6 +394,24 @@ test "glm5_next rank pack: validated local tensors are consumed exactly once" {
 
 const Buffers = struct {
     data: std.StringHashMap([]u8),
+    files: usize = 0,
+    n_banks: usize = 0,
+    banks: [2]usize = undefined,
+    stop_after_file: ?usize = null,
+
+    pub fn start(_: *Buffers, _: Bill) !void {}
+
+    pub fn check(b: *Buffers) !void {
+        if (b.stop_after_file == b.files) return error.GlmRankMemoryGuard;
+    }
+
+    pub fn stage(b: *Buffers, tag: []const u8, number: usize) !void {
+        if (std.mem.eql(u8, tag, "file")) b.files = number else {
+            b.banks[b.n_banks] = number;
+            b.n_banks += 1;
+        }
+    }
+
     fn init() Buffers {
         return .{ .data = .init(t.allocator) };
     }
@@ -351,7 +454,7 @@ test "glm5_next rank pack: both cut ranks match whole slices, numeric banks, opt
             try t.expectEqualSlices(u8, e.value_ptr.*, local.data.get(e.key_ptr.*).?);
             bytes += e.value_ptr.*.len;
         }
-        try t.expectEqual(bytes, after.payload());
+        try t.expectEqual(bytes, after.payload() + after.widened);
         try t.expect(after.peak() > after.resident() and after.resident() > bytes);
         try t.expectEqual(if (r == 0) @as(u64, 256) else 0, after.get(.vision));
         try t.expectEqual(r == 0, local.data.contains("model.visual.post_layernorm.weight"));
@@ -375,7 +478,7 @@ test "glm5_next rank pack: both cut ranks match whole slices, numeric banks, opt
         opt.mtp = false;
         opt.vision = false;
         const lean = try read(t.allocator, t.io, tmp.dir, opt, &pins, null);
-        try t.expectEqual(bytes - after.get(.mtp) - after.get(.vision), lean.payload());
+        try t.expectEqual(after.payload() - after.get(.mtp) - after.get(.vision), lean.payload());
         try t.expect(after.get(.mtp) > after.get(.experts));
     }
 }
@@ -443,4 +546,107 @@ test "glm5_next rank pack: a mismatched index fails before the first destination
     defer buffers.deinit();
     try t.expectError(error.InvalidIndex, read(t.allocator, t.io, tmp.dir, .{ .sh = sh, .experts = 3 }, &pins, &buffers));
     try t.expectEqual(0, buffers.data.count());
+}
+
+test "glm5_next rank pack: read directly into the joined rows and widened tables" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.write(tmp.dir, true);
+    for (0..2) |r| {
+        const sh: Shard = .{ .rank = @intCast(r), .size = 2 };
+        var sink = Buffers.init();
+        defer sink.deinit();
+        const b = try read(t.allocator, t.io, tmp.dir, .{ .sh = sh, .experts = 3 }, &pins, &sink);
+        const base = "model.language_model.layers.0.self_attn.";
+        const joined = sink.data.get(base ++ "qkv_proj.weight") orelse return error.MissingJoinedRows;
+        const conv = sink.data.get(base ++ "conv1d.weight") orelse return error.MissingJoinedConv;
+        inline for (.{ "q", "k", "v" }, 0..) |p, i| {
+            inline for (.{ "_proj.weight", "_conv1d.weight" }, .{ joined, conv }) |suffix, data| {
+                const key = base ++ p ++ suffix;
+                try t.expect(!sink.data.contains(key));
+                const n = data.len / 3;
+                const tag = std.hash.Wyhash.hash(7, key);
+                for (data[i * n ..][0..n], r * n..) |byte, j|
+                    try t.expectEqual(@as(u8, @truncate(tag +% j +% (j / 127))), byte);
+            }
+        }
+        const router = "model.language_model.layers.45.mlp.gate.weight";
+        const wide = sink.data.get(router).?;
+        try t.expectEqual(3 * 128 * 4, wide.len);
+        const tag = std.hash.Wyhash.hash(7, router);
+        for (0..3 * 128) |i| {
+            const j = 2 * i;
+            try t.expectEqualSlices(u8, &.{ 0, 0, @truncate(tag +% j +% (j / 127)), @truncate(tag +% j +% 1 +% ((j + 1) / 127)) }, wide[i * 4 ..][0..4]);
+        }
+        var allocated: u64 = 0;
+        var it = sink.data.valueIterator();
+        while (it.next()) |v| allocated += v.len;
+        try t.expectEqual(allocated + 3 * 128 * 4, b.resident());
+    }
+}
+
+test "glm5_next rank pack: report completed banks across shards and stop between reads" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.write(tmp.dir, true);
+    const opt: Options = .{ .sh = .{ .rank = 0, .size = 2 }, .experts = 3 };
+    try fixture.split(tmp.dir, opt.sh.?, &pins);
+    var complete = Buffers.init();
+    defer complete.deinit();
+    _ = try read(t.allocator, t.io, tmp.dir, opt, &pins, &complete);
+    try t.expectEqual(2, complete.files);
+    try t.expectEqualSlices(usize, &.{ 3, 45 }, complete.banks[0..complete.n_banks]);
+    var stopped = Buffers.init();
+    defer stopped.deinit();
+    stopped.stop_after_file = 1;
+    try t.expectError(error.GlmRankMemoryGuard, read(t.allocator, t.io, tmp.dir, opt, &pins, &stopped));
+    try t.expectEqual(1, stopped.files);
+    try t.expectEqual(0, stopped.n_banks);
+}
+
+test "glm5_next rank pack: one unaligned tensor spans full windows and a short final page" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const page = std.heap.pageSize();
+    const src = try t.allocator.alloc(u8, 3 * page + 37);
+    defer t.allocator.free(src);
+    for (src, 0..) |*b, i| b.* = @truncate(i + i / 127);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pages", .data = src });
+    const file = try tmp.dir.openFile(t.io, "pages", .{});
+    defer file.close(t.io);
+    const buf = try std.heap.page_allocator.alloc(u8, page);
+    defer std.heap.page_allocator.free(buf);
+    var pages: Pages = .{ .io = t.io, .file = file, .buf = buf };
+    var sink = Buffers.init();
+    defer sink.deinit();
+    const dst = try t.allocator.alloc(u8, src.len - 13);
+    defer t.allocator.free(dst);
+    try pages.copy(13, dst, &sink);
+    try t.expectEqualSlices(u8, src[13..], dst);
+    try t.expectEqual(page * 3, pages.start);
+    try t.expectEqual(37, pages.len);
+    try t.expectError(error.EndOfStream, pages.copy(src.len, dst[0..1], &sink));
+}
+
+test "glm5_next rank pack: a memory refusal before validation leaves the sink empty" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.write(tmp.dir, true);
+    var sink = Buffers.init();
+    defer sink.deinit();
+    sink.stop_after_file = 0;
+    try t.expectError(error.GlmRankMemoryGuard, read(t.allocator, t.io, tmp.dir, .{ .sh = .{ .rank = 0, .size = 2 }, .experts = 3 }, &pins, &sink));
+    try t.expectEqual(0, sink.data.count());
+}
+
+test "glm5_next rank pack: KV splits and the reader peak at different times" {
+    var b = Bill{};
+    for (0..12) |_| b.add("self_attn.kv_b_proj.weight", .dsa, 16 << 20);
+    b.add("layer.mlp.gate.weight", .router, 2304 << 10);
+    b.add("self_attn.dt_bias", .kda, 16384);
+    const loaded = (12 * 16 << 20) + (2 * 2304 << 10) + 16384;
+    try t.expectEqual(loaded + 16384, b.resident());
+    try t.expectEqual(loaded + (16 << 20), b.peak());
+    b.plan_bytes = 16 << 20;
+    try t.expectEqual(loaded + b.plan_bytes + buffer_bytes, b.peak());
 }
