@@ -51,7 +51,8 @@ prompt() {
     return 1
 }
 command -v jq >/dev/null
-steps >/dev/null
+# Before the load the cluster has no step counter yet: check only that the pair formed.
+request "$GLM5_PAIR_URL/props" | jq -e '.cluster | select(.mode == "tensor" and .size == 2 and .joined and .worker_model == "ok")' >/dev/null
 post v1/load-model "$(jq -nc --arg model "$HOME/glm53/pack" '{model:$model}')"
 echo
 request "$GLM5_PAIR_URL/v1/models" | jq -ce '
