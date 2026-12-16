@@ -25,7 +25,11 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     if (live == 0) sch.promise_ledger = .{};
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
     const active_now = system.memoryNow().active;
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+    // Waiting audio spans share one forward's runtime floor. Keep the candidate's full bill
+    // until it actually joins, and retain every per-slot promise outside this admission check.
+    const waiting = if (slot.vision_embeddings != null) if (group) |g| g.n else 0 else 0;
+    const shared = (waiting -| 1) * @import("../../../sdk/bill/prefill.zig").PREFILL_RUNTIME_FLOOR_BYTES;
+    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now) -| shared, sch.gen_reserve_bytes, live);
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
         if (slot.memory_promised == 0) {
             slot.memory_promised = bill[0];
@@ -185,8 +189,8 @@ test "recurrent prefill: an earlier arrival still owns its memory promise before
     const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
     const xf = @import("../transformer.zig");
     const Stub = struct {
-        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: xf.KVQuantConfig, _: bool) [2]u64 {
-            return .{ 4 << 30, 7 << 30 };
+        fn numbers(_: *const ModelConfig, _: usize, max_tokens: u32, _: xf.KVQuantConfig, _: bool) [2]u64 {
+            return .{ 4 << 30, if (max_tokens == 1) 7 << 30 else (14 << 30) - (256 << 20) };
         }
         fn rest(_: *anyopaque) void {}
     };
@@ -205,7 +209,7 @@ test "recurrent prefill: an earlier arrival still owns its memory promise before
     var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
     model.transformer = &xfm;
     model.config = &xfm.config;
-    var slots: [2]Slot = undefined;
+    var slots: [3]Slot = undefined;
     for (&slots) |*s| {
         s.model = &model;
         s.full_prompt = &.{};
@@ -214,8 +218,9 @@ test "recurrent prefill: an earlier arrival still owns its memory promise before
         s.enable_mtp = true;
         s.memory_hold_logged = false;
         s.memory_promised = 0;
+        s.vision_embeddings = .{};
     }
-    var group: rows.Group = .{ .members = &.{ &slots[0], &slots[1] }, .rest = Stub.rest, .rest_ctx = &sch };
+    var group: rows.Group = .{ .members = &.{ &slots[0], &slots[1], &slots[2] }, .rest = Stub.rest, .rest_ctx = &sch };
     const prev = rows.active;
     defer rows.active = prev;
     rows.active = &group;
@@ -223,4 +228,15 @@ test "recurrent prefill: an earlier arrival still owns its memory promise before
     group.n = 1;
     try testing.expect(slotHoldsForMemory(&sch, &slots[1]));
     try testing.expectEqual(0, slots[1].memory_promised);
+
+    // Two waiting clips share one runtime floor, but the ledger must still retain every slot's bill.
+    slots[1].max_tokens = 2;
+    slots[2].max_tokens = 2;
+    try testing.expect(!slotHoldsForMemory(&sch, &slots[1]));
+    group.n = 2;
+    slots[2].vision_embeddings = null;
+    try testing.expect(slotHoldsForMemory(&sch, &slots[2]));
+    slots[2].vision_embeddings = .{};
+    try testing.expect(!slotHoldsForMemory(&sch, &slots[2]));
+    try testing.expectEqual(12 << 30, sch.promise_ledger.promised);
 }
