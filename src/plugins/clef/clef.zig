@@ -581,8 +581,11 @@ fn geluClosure(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload:
     return 0;
 }
 
-// A Clef-2 decision is one variable-width prefill. GB10 spends more time
-// updating the CUDA graphs than it saves replaying them.
+// Updating a long or changing prefill costs more than replay saves.
+fn reuseGraphs(nvfp4: bool, previous: usize, width: usize) bool {
+    return nvfp4 and width != 0 and width <= 1024 and previous == width;
+}
+
 fn suspendDecisionGraphs(clef2: bool) ?bool {
     if (!clef2) return null;
     const cc = @import("../../mlx/device.zig").device().cuda_cc;
@@ -640,12 +643,14 @@ pub const Engine = struct {
     tok: tokenizer.Tokenizer,
     vision: ?qwen_vision.QwenVision = null,
     gelu: mlx.mlx_closure,
+    previous_text_len: usize,
 
     pub fn load(io: std.Io, a: Allocator, dir: []const u8, s: S) !*Engine {
         const self = try a.create(Engine);
         errdefer a.destroy(self);
         self.allocator = a;
         self.stream = s;
+        self.previous_text_len = 0;
         // The legacy parse alone: Clef's marker keeps the registry's claim off the pack, so the trunk is bound here.
         self.config = try model.parseConfigLegacy(io, a, dir);
         errdefer self.config.deinit(a);
@@ -837,7 +842,10 @@ pub const Engine = struct {
     }
 
     fn score(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, images: []const chat.ImageData) ![][]f64 {
-        const graphs = suspendDecisionGraphs(self.config.isQwen4());
+        const text_len = if (images.len == 0) enc.ids.len else 0;
+        const replay = reuseGraphs(self.config.modelopt, self.previous_text_len, text_len);
+        self.previous_text_len = text_len;
+        const graphs = suspendDecisionGraphs(self.config.isQwen4() and !replay);
         defer if (graphs) |was| {
             _ = mlx.setCudaGraphs(was);
         };
@@ -1212,4 +1220,12 @@ test "clef: ModelOpt keeps a BF16 lexical head and requires group-16 NVFP4 exper
     try configureTrunk(io, std.testing.allocator, dir, &c);
     try std.testing.expectEqual(@as(?bool, false), c.lm_head_mxfp8_override);
     try std.testing.expectEqual(@as(?bool, false), c.int8_prefill_override);
+}
+
+test "clef: CUDA graph reuse requires a repeated short NVFP4 text shape" {
+    try std.testing.expect(!reuseGraphs(true, 0, 530));
+    try std.testing.expect(reuseGraphs(true, 530, 530));
+    try std.testing.expect(!reuseGraphs(true, 530, 531));
+    try std.testing.expect(!reuseGraphs(true, 4114, 4114));
+    try std.testing.expect(!reuseGraphs(false, 530, 530));
 }

@@ -1005,6 +1005,17 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     if (!all_vis or nb <= block_topk) vis3 = try self.qsaBlockVisibility(offset, seq_len, nb, ratio);
 
     try self.qsa_consts.ensure(self.s, nb, ratio);
+    // Keep MLX's selection and tie rule. The unplaced CUDA mask arm consumes
+    // the same additive BF16 mask directly, without a boolean sheet per token.
+    const cuda = @import("../prefill_cuda.zig");
+    if (ctx.skip_lm_head and ctx.head_place == null and !ctx.spec_verify and solo and batch == 1 and offset == 0 and
+        cuda.supportsQsaMask(seq_len, nb, ratio, block_topk) and Trunk.qwen4_trace == null and
+        Trunk.gb10() and mlx.streamOnGpuDevice(self.s) and mlx.mlx_array_dtype(qk) == .bfloat16)
+    {
+        const part = try qsaTopBlocksOps(self.s, scores, vis3, self.qsa_consts.tie_bias, nb, block_topk);
+        defer _ = mlx.mlx_array_free(part);
+        return cuda.qsaMask(self.s, part);
+    }
     return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, self.qsa_consts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
 }
 
@@ -1566,4 +1577,37 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
 
 test {
     _ = batched_slots;
+}
+
+test "clef GB10: QSA additive prefill mask matches scatter, visibility and every causal tail" {
+    if (!Trunk.gb10()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x71E5);
+    for ([_]c_int{ 2052, 2053, 2054, 2055, 4114 }) |n| {
+        var g = @import("../../../mlx/ops.zig").Graph.init(a, s);
+        defer g.deinit();
+        const nb = @divTrunc(n, 4);
+        const shape = [_]c_int{ 1, n, nb };
+        const scores = if (n == 2052) try g.zeros(&shape, .float32) else try g.adopt(try qsaRandScoresF32(prng.random(), &shape));
+        const tie = try g.adopt(try tieBias(s, nb));
+        const sheet = try g.adopt(try qsaVisSheetForTest(s, 0, n, nb, 4));
+        const mask = try g.adopt(try qsaSelectMaskOps(a, s, scores, sheet, tie, 0, n, n, nb, 4, 512, 1));
+        const want = try g.where(mask, try g.scalar(0, .bfloat16), try g.scalar(-std.math.inf(f32), .bfloat16));
+        const part = try g.adopt(try qsaTopBlocksOps(s, scores, sheet, tie, nb, 512));
+        const got = try g.adopt(try @import("../prefill_cuda.zig").qsaMask(s, part));
+        try std.testing.expect(try @import("../../../sdk/testing/parity.zig").bf16BitEqual(want, got, s));
+    }
+}
+
+test "clef QSA mask declines partial contexts and unsupported block geometry" {
+    const fits = @import("../prefill_cuda.zig").supportsQsaMask;
+    try std.testing.expect(!fits(2051, 512, 4, 512));
+    try std.testing.expect(fits(2052, 513, 4, 512));
+    try std.testing.expect(fits(16384, 4096, 4, 512));
+    try std.testing.expect(!fits(16388, 4097, 4, 512));
+    try std.testing.expect(!fits(4114, 1030, 4, 512));
+    try std.testing.expect(!fits(4114, 1028, 4, 256));
+    try std.testing.expect(!fits(4114, 2057, 2, 512));
 }

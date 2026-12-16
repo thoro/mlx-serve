@@ -828,6 +828,15 @@ test "qwen4_cuda: kernel contract for dense prefill on sm_121" {
     try std.testing.expectEqual(0, try kc.limits.cuda(mix, .{ .regs = gb10.regs_thread, .static = 3 * 256 * 32 * 2 }, gb10, &notes, std.testing.allocator));
 }
 
+test "qwen4_cuda: kernel contract for clef QSA prefill mask on sm_121" {
+    const gb10 = kc.limits.target(121).?;
+    var notes: std.ArrayList(u8) = .empty;
+    defer notes.deinit(std.testing.allocator);
+    const prefill = @import("prefill_cuda.zig");
+    const mask: kc.limits.CudaLaunch = .{ .name = "clef_qsa_mask", .threads = prefill.threads };
+    try std.testing.expectEqual(0, try kc.limits.cuda(mask, .{ .regs = gb10.regs_thread, .static = prefill.mask_max_blocks + 1024 }, gb10, &notes, std.testing.allocator));
+}
+
 test "qwen4_cuda: kernel contract for clef W4A4 on sm_121" {
     const w4a4 = @import("w4a4.zig");
     const gb10 = kc.limits.target(121).?;

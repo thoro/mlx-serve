@@ -106,11 +106,16 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     }
     // Small-RAM Macs bound the pool DURING the generation: the post-request clear below can't help mid-loop.
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
-    var prev_mem_limit: usize = 0;
-    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
-    if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
+    const cuda = mlx.cudaAvailable();
+    const limit = if (req.decision and cuda)
+        decisionCacheLimit(@import("../../../mlx/device.zig").device().cuda_cc, status.getAvailableMemBytes())
+    else
+        256 << 20;
+    var prev_mem_limit: usize = 0;
+    const gen_mem_limit = genMemoryLimit(cuda, sch.gen_reserve_bytes);
+    if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, decisionMemoryLimit(lim, active_before, limit));
     runGenJobs(reqs);
     if (gen_mem_limit != null) {
         var tmp: usize = 0;
@@ -125,7 +130,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     // generation ratchets process RSS upward (observed ~100 GB by gen 2).
     var cached: usize = 0;
     if (req.decision) _ = mlx.mlx_get_cache_memory(&cached);
-    if (shouldClearCache(req.decision, cached)) _ = mlx.mlx_clear_cache();
+    if (shouldClearCache(req.decision, cached, limit)) _ = mlx.mlx_clear_cache();
     for (reqs) |r| {
         r.done_mu.lockUncancelable(sch.io);
         r.done = true;
@@ -159,10 +164,20 @@ fn genMemoryLimit(cuda: bool, est_peak: u64) ?usize {
     return if (cuda and est_peak > 0) @intCast(est_peak) else null;
 }
 
-/// Clear MLX's allocator cache after a job holding `cached` bytes: always for
-/// media, from 256 MiB for decision jobs.
-fn shouldClearCache(decision: bool, cached: usize) bool {
-    return !decision or cached >= 256 << 20;
+/// Clearing synchronizes the CUDA free streams and trims the pools. Keep a warm
+/// decision's scratch on GB10 while it costs at most a quarter of available memory.
+fn decisionCacheLimit(cc: [2]u8, available: u64) usize {
+    return if (cc[0] == 12 and cc[1] == 1 and available >= 8 << 30) 2 << 30 else 256 << 20;
+}
+
+/// MLX throttles the whole process. Other loaded models already count towards
+/// active memory, while the scheduler's bill covers only the requested model.
+fn decisionMemoryLimit(peak: usize, active: usize, cache_limit: usize) usize {
+    return if (cache_limit > 256 << 20) @max(peak, active +| cache_limit) else peak;
+}
+
+fn shouldClearCache(decision: bool, cached: usize, limit: usize) bool {
+    return !decision or cached >= limit;
 }
 
 // ── tests ──
@@ -174,10 +189,12 @@ test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's
     try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 4 << 30));
 }
 
-test "a media job always clears the allocator cache, a decision job only from 256 MiB" {
-    try testing.expect(shouldClearCache(false, 0));
-    try testing.expect(!shouldClearCache(true, (256 << 20) - 1));
-    try testing.expect(shouldClearCache(true, 256 << 20));
+test "a media job always clears the allocator cache, a decision job only at its limit" {
+    for ([_]usize{ 256 << 20, 2 << 30 }) |limit| {
+        try testing.expect(shouldClearCache(false, 0, limit));
+        try testing.expect(!shouldClearCache(true, limit - 1, limit));
+        try testing.expect(shouldClearCache(true, limit, limit));
+    }
 }
 
 test "runGenJobs: a latch the job raised is dropped, one from before the job stays" {
@@ -207,4 +224,22 @@ test "runGenJobs: a latch the job raised is dropped, one from before the job sta
 test "genYieldEnabled: off on CUDA, on elsewhere" {
     try std.testing.expect(!genYieldEnabled(true));
     try std.testing.expect(genYieldEnabled(false));
+}
+
+test "clef: only GB10 decisions with memory to spare retain the working buffers" {
+    try testing.expectEqual(2 << 30, decisionCacheLimit(.{ 12, 1 }, 16 << 30));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 1 }, 2 << 30));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 0 }, 16 << 30));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 0, 0 }, 16 << 30));
+}
+
+test "clef: a co-resident model can already exceed a decision's MLX throttle" {
+    const bill = 26 << 30;
+    const active = 40 << 30;
+    const warm = decisionCacheLimit(.{ 12, 1 }, 16 << 30);
+    try testing.expectEqual(42 << 30, decisionMemoryLimit(bill, active, warm));
+    try testing.expectEqual(bill, decisionMemoryLimit(bill, bill - (3 << 30), warm));
+    try testing.expectEqual((bill - (256 << 20)) + warm, decisionMemoryLimit(bill, bill - (256 << 20), warm));
+    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 1 }, 2 << 30)));
+    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 0 }, 16 << 30)));
 }
