@@ -166,6 +166,7 @@ pub const KdaConsts = struct {
 
 pub const Model = struct {
     c: *const Config,
+    owns_config: bool = false,
     s: mlx.mlx_stream,
     caps: abi.Caps,
     embed: Linear,
@@ -211,6 +212,7 @@ pub const Model = struct {
         for (m.owned.items) |a| _ = mlx.mlx_array_free(a);
         m.owned.deinit(gpa);
         gpa.free(m.layers);
+        if (m.owns_config) gpa.destroy(m.c);
     }
 
     pub fn ssmStateDtype(m: *const Model) mlx.mlx_dtype {
@@ -370,6 +372,7 @@ fn modeOf(m: config.QuantMode) QuantMode {
 pub fn resolve(c: *const Config, w: Array, sc: Array, in_dim: ?u32) QuantParams {
     const declared: QuantParams = .{ .bits = c.quant_bits, .group_size = c.quant_group_size, .mode = modeOf(c.quant_mode) };
     if (sc.ctx == null) return declared;
+    if (c.glm_fp8) return .{ .bits = 0, .group_size = 128 };
     const w_shape = mlx.getShape(w);
     const s_shape = mlx.getShape(sc);
     const w_cols: u32 = if (w_shape.len >= 2) @intCast(w_shape[w_shape.len - 1]) else 0;
@@ -717,8 +720,10 @@ const Loader = struct {
             var t = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(t);
             try mlx.check(mlx.mlx_swapaxes(&t, joined_conv, 1, 2, l.s));
-            joined_conv = try l.own(try array.materializedOwnedCopy(l.s, t));
-            try mlx.check(mlx.mlx_array_eval(joined_conv));
+            const converted = try l.own(try array.materializedOwnedCopy(l.s, t));
+            try mlx.check(mlx.mlx_array_eval(converted));
+            if (c.glm_fp8) l.dropOwned(joined_conv);
+            joined_conv = converted;
         }
         // A release storing the conv in f32 runs it in the model's bf16, as the reference loads it.
         if (mlx.mlx_array_dtype(joined_conv) == .float32) joined_conv = try l.own(try astypeEval(joined_conv, .bfloat16, l.s));
@@ -821,7 +826,7 @@ const Loader = struct {
         var d = try l.triple(try l.layerName(&nb, i, "mlp.down_proj"));
         for ([_]*Triple{ &g, &u, &d }) |t| try l.transposed(t);
         var gu: linear.Joined = .{};
-        if (g.s.ctx != null) {
+        if (!c.glm_fp8 and g.s.ctx != null) {
             const group = [_][3]*Array{ .{ &g.w, &g.s, &g.b }, .{ &u.w, &u.s, &u.b } };
             const orig = [_][3]Array{ .{ g.w, g.s, g.b }, .{ u.w, u.s, u.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
@@ -849,7 +854,7 @@ const Loader = struct {
         // mlx-lm quantizes the router under its module (`mlp.gate.gate_proj`); the reference keeps `mlp.gate`.
         const rt = if (!l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.weight", .{base})) and l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.gate_proj.weight", .{base}))) "mlp.gate.gate_proj" else "mlp.gate";
         const ex = if (l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_proj.weight", .{base}))) "mlp.experts" else "mlp.switch_mlp";
-        const lf: [3][]const u8 = .{ "weight", "scales", "biases" };
+        const lf: [3][]const u8 = .{ "weight", if (c.glm_fp8) "weight_scale_inv" else "scales", "biases" };
         var banks: [3]Triple = @splat(.{ .w = .{} });
         // An outside plugin's resident experts (a streaming pack's head) run as the block's format banks.
         const outside_banks: ?moe.FormatBanks = if (banked or l.has(try std.fmt.bufPrint(&nb, "{s}.{s}.gate_proj.weight", .{ base, ex }))) null else try l.quant.experts(try std.fmt.bufPrint(&nb, "{s}.mlp.experts", .{base}), c.hidden_size, c.moe_intermediate_size);
@@ -884,7 +889,11 @@ const Loader = struct {
         const up_scale = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.up_proj.expert_scale", .{base})));
         try l.transposed(&router);
         // GLM routes in f32 (`moe_router_dtype`).
-        if (glm and router.s.ctx == null) router.w = try l.f32Table(router.w, false);
+        if (glm and router.s.ctx == null) {
+            const transposed_router = router.w;
+            router.w = try l.f32Table(transposed_router, false);
+            if (c.glm_fp8) l.dropOwned(transposed_router);
+        }
         var pb: [112]u8 = undefined;
         const mlp_prefix = try std.fmt.bufPrint(&pb, "{s}.mlp", .{base});
         // The head's experts are no routed layer of the stream: they stay resident.
@@ -1080,13 +1089,13 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     errdefer gpa.destroy(m);
     m.* = .{ .c = c, .s = s, .caps = ctx.parsed.caps, .embed = undefined, .head = undefined, .final_norm = undefined };
     errdefer m.deinit();
-    m.quant = try outside_model.Load.open(gpa, ctx, src.*, s);
+    if (!c.glm_fp8) m.quant = try outside_model.Load.open(gpa, ctx, src.*, s);
     // The table is the load's: the weights it loaded stay the model's.
     defer m.quant.close();
     if (c.streamed_bank and m.quant.format == null) return error.StreamedBankUnclaimed;
     var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .hooks = hooks, .quant = &m.quant };
     defer l.f16_sources.deinit(gpa);
-    if (c.num_experts > 0 and !c.streamed_bank) m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
+    if (c.num_experts > 0 and !c.streamed_bank and !c.glm_fp8) m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
     if (m.experts) |*x| l.experts = x;
     var nb: [256]u8 = undefined;
     m.rms_eps = mlx.mlx_array_new_float(c.rms_norm_eps);
@@ -1126,6 +1135,7 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     m.layers = try l.layers();
     try evalTrunk(m);
     if (c.isGlm5()) m.mtp = l.head() catch |e| blk: {
+        if (c.glm_fp8) return e;
         log.warn("GLM MTP head: {s} — MTP off\n", .{@errorName(e)});
         break :blk null;
     };

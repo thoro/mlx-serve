@@ -331,7 +331,8 @@ pub fn prefillFfnWidth(config: *const model_mod.ModelConfig) u64 {
         config.shared_expert_intermediate_size;
     const dense_w: u64 = if (config.intermediate_size_declared) config.intermediate_size else 0;
     const w = @max(dense_w, moe_w);
-    return if (w > 0) w else config.intermediate_size;
+    const width = if (w > 0) w else config.intermediate_size;
+    return if (config.glm_fp8) width / 2 else width;
 }
 
 /// Estimate peak GPU memory for prefill and reject if it would exceed the Metal

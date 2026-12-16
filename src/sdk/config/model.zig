@@ -8,6 +8,7 @@ const json_text = @import("../util/json_text.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
+const glm_rank = @import("../../plugins/glm5_next/rank_pack.zig");
 const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
@@ -334,6 +335,7 @@ pub const ModelConfig = struct {
     indexer_compress_ratio: u32 = 0,
     /// An NVIDIA ModelOpt checkpoint served as published (`modelopt_pack`).
     modelopt: bool = false,
+    glm_fp8: bool = false,
     /// A GLM streaming pack (`expert_streaming`): the release's tensor names beside a bank its outside quant plugin
     /// streams, the trunk moved as ModelOpt's (`glm_adapt.adapt`). Set by `parseConfig`.
     expert_bank: bool = false,
@@ -1212,7 +1214,8 @@ pub const ModelConfig = struct {
         const conv_dim: u64 = 2 * @as(u64, self.linear_num_key_heads) * self.linear_key_head_dim +
             @as(u64, self.linear_num_value_heads) * self.linear_value_head_dim;
         const conv: u64 = @as(u64, self.linear_conv_kernel_dim) -| 1;
-        return linear_layers * (state + conv * conv_dim * 2);
+        const bytes = linear_layers * (state + conv * conv_dim * 2);
+        return if (self.glm_fp8) bytes / 2 else bytes;
     }
 
     /// Activation dtype: f16 for a Prism Hadamard pack (its own contract: f16
@@ -3291,6 +3294,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         // pooled indexer picks the tokens each query reads. Sigmoid noaux_tc MoE with one
         // ungated shared expert and a clamped SwiGLU; dense MLP on the leading layers.
         config.model_type = "glm5_next";
+        config.glm_fp8 = try glm_rank.declared(root);
+        if (config.glm_fp8) config.kv_quant_override = .dense;
         config.legacy.thinking = .on;
         config.legacy.caps.batch_pads_kv = false;
         config.legacy.caps.dflash_policy = true;
@@ -4864,7 +4869,7 @@ fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
             try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
         else
             try config.applyLayerSpan(sp),
-        .shard => |sh| if (plugin_config.hasDist(config)) {
+        .shard => |sh| if (config.glm_fp8 or plugin_config.hasDist(config)) {
             config.dist_shard = sh;
         } else try config.applyShard(sh),
         .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
@@ -4876,6 +4881,31 @@ fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
 fn pluginTensorNocache(config: *const ModelConfig) bool {
     const sh = config.dist_shard orelse return false;
     return plugin_config.supportsTensor(config, sh.size);
+}
+
+pub fn glmRankBytes(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const ModelConfig, sh: ?distributed.Shard) !u64 {
+    const options = try glm_rank.release(c, try glm_rank.Widths.init(c, sh), c.has_vision);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    return (try glm_rank.read(a, io, dir, options, null, null)).peak();
+}
+
+pub fn loadGlmRank(io: std.Io, a: std.mem.Allocator, path: []const u8, c: *const ModelConfig, vision: bool, pins: ?[]const glm_rank.Pin) !Weights {
+    const widths = try glm_rank.Widths.init(c, c.dist_shard);
+    const options: glm_rank.Options = if (builtin.is_test and pins != null)
+        .{ .sh = c.dist_shard, .experts = c.num_experts, .vision = vision, .mtp = c.mtp_override }
+    else
+        try glm_rank.release(c, widths, vision);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    var w = try @import("../../plugins/glm5_next/rank_weights.zig").load(io, a, dir, options, pins);
+    errdefer w.deinit();
+    try glm_adapt.renameGlmMtp(&w, "model.language_model", 45);
+    try glm_adapt.renameHyperConnections(&w);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try glm_adapt.splitKvB(&w, .{ .heads = widths.dsa, .nope = c.dsa_head_dim, .v = c.dsa_head_dim, .latent = c.dsa_kv_lora_rank }, s);
+    return w;
 }
 
 /// The text model's weights for `config`.
@@ -4893,6 +4923,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| {
         try applyPlannedPart(io, allocator, model_dir, config, part);
     };
+    if (config.glm_fp8) return loadGlmRank(io, allocator, model_dir, config, load_vision, null);
     const PluginKeep = struct {
         b: *const plugin_config.Binding,
         keep_vision_tower: bool,
@@ -10346,4 +10377,18 @@ test "loadModelWeights: cut metadata must name tensors in its own file" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var cfg: ModelConfig = .{ .dist_shard = .{ .rank = 0, .size = 2 } };
     try testing.expectError(error.InvalidTensorCut, loadModelWeights(testing.io, testing.allocator, buf[0..try tmp.dir.realPath(testing.io, &buf)], &cfg, false));
+}
+
+test "glm5_next rank admission: the checkpoint is local, the latent and token IDs stay global" {
+    const json =
+        \\{"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]},
+    ++ glm5_next_pack_json[1..];
+    var cfg = try parseConfigFromJson(testing.allocator, json);
+    defer cfg.deinit(testing.allocator);
+    try testing.expect(cfg.glm_fp8);
+    try testing.expectEqual(154880, cfg.vocab_size);
+    try testing.expectEqual(2 * (512 + 256) * 2, cfg.kvBytesPerToken());
+    try testing.expectEqual(6 * (32 * 128 * 128 * 4 + 3 * 3 * 32 * 128 * 2), cfg.ssmCheckpointBytes());
+    try testing.expectError(error.DistTensorPartMismatch, glmRankBytes(testing.io, testing.allocator, ".", &cfg, null));
+    try testing.expectError(error.GlmRankGeometry, glmRankBytes(testing.io, testing.allocator, ".", &cfg, .{ .rank = 0, .size = 2 }));
 }

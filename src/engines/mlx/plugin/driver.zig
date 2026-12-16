@@ -199,7 +199,7 @@ fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextA
 /// quantized to MXFP8 in the map, where the plugin reads it as any MXFP8 projection. A plugin that builds its own
 /// MXFP8 head is left to it (`intree.buildsMxfp8Head`).
 fn quantizeHead(w: *model.Weights, b: *const plugin_config.Binding, config: *const ModelConfig, s: mlx.mlx_stream) !void {
-    if (intree.buildsMxfp8Head(b.table)) return;
+    if (config.glm_fp8 or intree.buildsMxfp8Head(b.table)) return;
     if (!lmHeadMxfp8On(headMxfp8Setting(config), null, mlx.cudaIntegrated(), false, config.quant_bits)) return;
     var c = config.*;
     model.resolveWeightPrefix(&c, w);

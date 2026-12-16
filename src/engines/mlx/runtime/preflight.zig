@@ -156,6 +156,7 @@ fn residentModelDiskBytesCore(
     group_share: ?GroupShare,
 ) !u64 {
     const dist = @import("../cluster/distributed.zig");
+    if (config.glm_fp8) return model_mod.glmRankBytes(io, allocator, model_dir, config, config.dist_shard orelse dist.tensorHostShard(model_dir));
     if (config.dist_span == null) {
         if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
             if (pipeline_span) |span| {

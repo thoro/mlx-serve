@@ -42,6 +42,7 @@ pub const Config = struct {
     quant_mode: QuantMode = .affine,
     /// NVIDIA ModelOpt FP4 (`quantization_config.quant_method: modelopt`).
     modelopt: bool = false,
+    glm_fp8: bool = false,
     attn_output_gate: bool = false,
     has_explicit_layer_types: bool = false,
     layer_is_global: [128]bool = @splat(false),

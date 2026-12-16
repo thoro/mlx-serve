@@ -19,6 +19,7 @@ const Verdict = abi.Verdict;
 
 fn load(mp: *anyopaque, _: *const abi.LoadCtx) callconv(.c) Verdict {
     const m = host.of(mp);
+    if (m.c.glm_fp8) return Verdict.refuse(.unsupported, "GLM FP8 tensor ranks support loading only");
     if (m.mtp == null) return Verdict.refuse(.unsupported, "the pack ships no MTP head");
     trunk.readyHead(m) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
@@ -26,6 +27,7 @@ fn load(mp: *anyopaque, _: *const abi.LoadCtx) callconv(.c) Verdict {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m = host.of(mp);
+    if (m.c.glm_fp8) return Verdict.refuse(.unsupported, "GLM FP8 tensor ranks support loading only");
     if (!m.mtp_ready) return Verdict.refuse(.failed, "MTP head not loaded");
     const h = &m.mtp.?;
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "a head forward without cache_ops");

@@ -28,7 +28,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &layout },
     .weights = &.{ .resident_bytes = &residentBytes },
-    .spec = &.{ .trunk_weight = &host.trunkWeight, .head = &head.hooks },
+    .spec = &.{ .trunk_weight = &trunkWeight, .head = &head.hooks },
     .meters = &host.meters,
 };
 
@@ -54,12 +54,16 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     const c = config.of(p);
     out.* = .{
         .kv_per_token = @as(u64, c.attnLayerCount()) * (c.dsa_kv_lora_rank + 2 * c.dsa_index_head_dim) * 2,
-        .ssm_checkpoint = c.ssmCheckpointBytes(4),
+        .ssm_checkpoint = if (c.glm_fp8) c.ssmCheckpointBytes(4) / 2 else c.ssmCheckpointBytes(4),
         .flags = .{ .decode_room = if (c.streamed_bank) .billed else .by_name },
     };
 }
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+    if (config.of(ctx.parsed).glm_fp8) return @import("rank_weights.zig").bind(ctx) catch |err| {
+        out.* = Verdict.named(.failed, @errorName(err));
+        return null;
+    };
     return host.load(plugin.name, ctx, .{ .fused_decode = .{ .rows = glm5.MOE_DECODE_MAX_ROWS, .run = &moe_fused.fusedDecode } }, out);
 }
 
@@ -77,8 +81,14 @@ pub fn draftReadoutBytes(c: *const config.Config) u64 {
     return trunk.draftReadoutBytes(c.vocab_size, c.hidden_size, trunk.readoutBits(c));
 }
 
+fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *@import("../../abi/quant.zig").Weight) callconv(.c) Verdict {
+    if (host.of(mp).c.glm_fp8) return Verdict.refuse(.unsupported, "a tensor rank cannot lend the full vocabulary head");
+    return host.trunkWeight(mp, which, out);
+}
+
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m = host.of(mp);
+    if (m.c.glm_fp8) return Verdict.refuse(.unsupported, "GLM FP8 tensor ranks support loading only");
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "glm5_next: forward mode not declared");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm5_next: a forward without cache_ops");
     trunk.bankPhase(m, if (f.mode == .batched_rows) @min(f.caches.len, fwd.MOE_DECODE_BATCH_MAX) else f.rows) catch |e| return Verdict.named(.failed, @errorName(e));

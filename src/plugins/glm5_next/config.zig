@@ -51,6 +51,7 @@ fn readGlm(c: *Config, o: Objects) ParseError!void {
     const root = o.root;
     const cfg = o.cfg;
     c.model_type = "glm5_next";
+    c.glm_fp8 = @import("rank_pack.zig").declared(root) catch return error.Unsupported;
     c.weight_prefix = if (field(root, "text_config") != null) "language_model.model" else "model";
     c.has_sliding_window = false;
     c.rope_scaling_factor = 1.0;
@@ -160,6 +161,11 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
     p.spec = .{ .mtp_default_depth = 3, .mtp_layout = .in_checkpoint, .head_reads_final_norm = true, .policy = .{ .mtp_group_solo = true } };
     p.placeholder_ids.image = c.image_token_id;
     p.weights.prefix = abi.Str.of(c.weight_prefix);
+    if (c.glm_fp8) {
+        p.weights.quant_layout = abi.Str.of("glm53-fp8-128");
+        p.shell.quant = .{ .bits = 8, .group_size = 128 };
+        p.caps.experts_stream = false;
+    }
     if (c.modelopt) p.weights.quant_layout = abi.Str.of("modelopt");
 }
 
@@ -239,4 +245,85 @@ test "glm5_next config: a pack with EXL3 experts (expert_quant) is refused by na
     const v = parseJson(json, false, &p);
     try testing.expect(v.code == .unsupported and p.private == null);
     try testing.expect(std.mem.indexOf(u8, v.why.slice(), "expert_quant") != null);
+}
+
+test "glm5_next rank config: global discovery and strict top-level FP8" {
+    const json =
+        \\{"model_type":"glm5_next","text_config":{"vocab_size":154880,"hidden_size":4096,
+        \\"num_hidden_layers":45,"num_attention_heads":64,"n_routed_experts":288,"num_experts_per_tok":8,
+        \\"index_n_heads":32,"index_kpool":4,"kv_lora_rank":512,"moe_intermediate_size":2048,"intermediate_size":12288},
+        \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
+    ;
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(json, true, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqualStrings("glm53-fp8-128", p.weights.quant_layout.slice());
+    try testing.expectEqual(8, p.shell.quant.bits);
+    try testing.expectEqual(154880, p.shell.vocab_size);
+    try testing.expectEqual(64, p.shell.num_attention_heads);
+    try testing.expectEqual(288, of(&p).num_experts);
+    try testing.expectEqual(8, p.shell.num_experts_per_tok);
+    try testing.expectEqual(32, of(&p).dsa_index_heads);
+    try testing.expectEqual(512, of(&p).dsa_kv_lora_rank);
+    for ([_][2][]const u8{ .{ "fp8", "fp4" }, .{ "e4m3", "e5m2" }, .{ "dynamic", "static" }, .{ "128,128", "64,128" }, .{ "128,128", "128,64" } }) |wrong| {
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, json, wrong[0], wrong[1]);
+        defer testing.allocator.free(bad);
+        var q: abi.Parsed = .{};
+        const v = parseJson(bad, true, &q);
+        defer if (v.isOk()) freeParsed(&q);
+        try testing.expect(!v.isOk());
+    }
+}
+
+test "glm5_next rank widths: the local copy keeps global IDs, index and routing" {
+    const rank = @import("rank_pack.zig");
+    const c: Config = .{
+        .vocab_size = 154880,
+        .linear_num_key_heads = 64,
+        .linear_num_value_heads = 64,
+        .num_attention_heads = 64,
+        .num_key_value_heads = 64,
+        .dsa_index_heads = 32,
+        .dsa_kv_lora_rank = 512,
+        .num_experts = 288,
+        .num_experts_per_tok = 8,
+        .intermediate_size = 12288,
+        .moe_intermediate_size = 2048,
+        .shared_expert_intermediate_size = 2048,
+    };
+    for (0..2) |r| {
+        const w = try rank.Widths.init(&c, .{ .rank = @intCast(r), .size = 2 });
+        try testing.expectEqual(77440, w.vocab_rows);
+        var local = c;
+        w.apply(&local);
+        try testing.expectEqual(32, local.num_attention_heads);
+        try testing.expectEqual(32, local.linear_num_key_heads);
+        try testing.expectEqual(32, local.linear_num_value_heads);
+        try testing.expectEqual(1024, local.moe_intermediate_size);
+        try testing.expectEqual(1024, local.shared_expert_intermediate_size);
+        try testing.expectEqual(6144, local.intermediate_size);
+        try testing.expectEqual(154880, local.vocab_size);
+        try testing.expectEqual(288, local.num_experts);
+        try testing.expectEqual(8, local.num_experts_per_tok);
+        try testing.expectEqual(32, local.dsa_index_heads);
+        try testing.expectEqual(512, local.dsa_kv_lora_rank);
+    }
+}
+
+test "glm5_next rank config: refuse a flat FP8 declaration or a second layout" {
+    const flat =
+        \\{"model_type":"glm5_next_text","index_kpool":4,"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
+    ;
+    const nested =
+        \\{"model_type":"glm5_next","text_config":{"index_kpool":4,"quantization_config":{"quant_method":"fp8"}}}
+    ;
+    const mixed =
+        \\{"model_type":"glm5_next","text_config":{"index_kpool":4},"quantization":{"bits":4},"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
+    ;
+    for ([_][]const u8{ flat, nested, mixed }) |bad| {
+        var p: abi.Parsed = .{};
+        const v = parseJson(bad, true, &p);
+        defer if (v.isOk()) freeParsed(&p);
+        try testing.expect(!v.isOk());
+    }
 }

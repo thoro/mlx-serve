@@ -21,6 +21,7 @@ pub fn toModelConfig(c: *const Config) !model.ModelConfig {
     m.hidden_act = .silu;
     m.norm_has_offset = false;
     m.legacy.thinking = .on;
+    if (c.glm_fp8) m.kv_quant_override = .dense;
     if (c.isGlm5()) {
         m.legacy.caps.batch_pads_kv = false;
         m.legacy.caps.dflash_policy = true;

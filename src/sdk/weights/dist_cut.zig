@@ -45,7 +45,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) !void {
     try cutDir(a, io, dir, sh, &stdout.interface);
 }
 
-fn readHeader(a: Allocator, r: *Io.Reader) !Value {
+pub fn readHeader(a: Allocator, r: *Io.Reader) !Value {
     var prefix: [8]u8 = undefined;
     try r.readSliceAll(&prefix);
     const len = std.mem.readInt(u64, &prefix, .little);
@@ -166,7 +166,7 @@ const Plan = struct {
 };
 
 /// Header order is independent of data order. Keep the original ranges for reading while rewriting the JSON offsets.
-fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, pin: ?[]const u8, out: *Io.Writer) !Plan {
+pub fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, pin: ?[]const u8, out: *Io.Writer) !Plan {
     const bytes: usize = @intCast(whole - base);
     var meta = doc.object.get("__metadata__") orelse Value{ .object = .empty };
     const cut = try parseCut(a, meta);
@@ -214,7 +214,7 @@ fn plan(a: Allocator, doc: *Value, whole: u64, base: u64, sh: Shard, pin: ?[]con
             if (!std.mem.eql(u8, meta.object.get(Cut.part_key).?.string, if (sh.rank == 0) "0/2" else "1/2") or
                 !std.mem.eql(u8, meta.object.get(Cut.cut_key).?.string, try std.mem.join(a, ",", names.items))) return error.InvalidTensorCut;
             try schema.finish(try Cut.decimal(u64, size.string), expected);
-            return .{ .bytes = bytes };
+            return .{ .tensors = tensors.items, .bytes = bytes };
         }
         if (recorded != null) return error.InvalidTensorCut;
         try schema.finish(whole, expected);
@@ -243,7 +243,7 @@ fn createTemp(io: Io, dir: Io.Dir, name: []const u8, permissions: Io.File.Permis
 
 const Result = struct { payload: usize, saved: i128 = 0 };
 
-fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, pin: ?[]const u8, apply: bool, out: *Io.Writer) !Result {
+pub fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, pin: ?[]const u8, apply: bool, out: *Io.Writer) !Result {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();

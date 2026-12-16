@@ -1403,6 +1403,13 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
     };
 }
 
+/// Preflight runs before `planFor` can set a tensor rank on the host's config.
+pub fn tensorHostShard(model_dir: []const u8) ?Shard {
+    if (!serves(model_dir)) return null;
+    const g = cluster().group.?;
+    return if (g.mode == .tensor) .{ .rank = 0, .size = g.size } else null;
+}
+
 /// Whether a Thunderbolt pair holds `model_dir`: the worker joined, so no other load unloads it
 /// to make room (an explicit unload still does, on both Macs: `release`).
 pub fn holds(model_dir: []const u8) bool {
