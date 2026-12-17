@@ -470,7 +470,12 @@ fn decisionEmbedding(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, toke
     if (!ctx.skip_lm_head or ctx.spec_verify or ctx.batch_slots != null or ctx.ple_defer or self.spec_capture_ssm or !Trunk.gb10() or !mlx.streamOnGpuDevice(self.s)) return null;
     const st = self.qwen4.?;
     const table = &st.table.?;
-    if (st.gpu != null or table.embedded == null or table.head_bias != null or (table.fmt != .fp8 and table.fmt != .bf16)) return null;
+    if (st.gpu != null) return null;
+    switch (table.fmt) {
+        .fp8 => if (table.embedded == null or table.head_bias != null) return null,
+        .bf16 => {},
+        else => return null,
+    }
     if (mlx.mlx_array_dtype(tokens) != .uint32 or !std.mem.eql(c_int, mlx.getShape(tokens), &.{ 1, seq_len })) return null;
     const strides = mlx.arrayStridesIfAvailable(tokens) orelse return null;
     if (strides[1] != 1) return null;
@@ -480,14 +485,18 @@ fn decisionEmbedding(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, toke
     try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(stream, ctx.ssm_entries, true);
     const rows = try self.allocator.alloc(i64, ids.len * st.hash.n_heads);
     defer self.allocator.free(rows);
-    const prev = pleAdvanceSerial(st, entry, ids, false);
+    const prev = plePrevOf(entry, st.hash.eos);
     st.hash.rowIds(prev[0 .. st.hash.ngram_size - 1], ids, rows);
     const shape = [_]c_int{ 1, seq_len, @intCast(table.dim * st.hash.n_heads) };
-    if (table.fmt == .fp8) return try fp8Embedding(self.allocator, self.s, table, rows, &shape);
-    const bits = try self.allocator.alloc(u16, rows.len * table.dim);
-    defer self.allocator.free(bits);
-    if (!table.gatherRawBf16(rows, bits)) unreachable;
-    return mlx.mlx_array_new_data(bits.ptr, &shape, 3, .bfloat16);
+    const emb = if (table.fmt == .fp8) try fp8Embedding(self.allocator, self.s, table, rows, &shape) else blk: {
+        const bits = try self.allocator.alloc(u16, rows.len * table.dim);
+        defer self.allocator.free(bits);
+        if (!table.gatherRawBf16(rows, bits)) return null;
+        break :blk mlx.mlx_array_new_data(bits.ptr, &shape, 3, .bfloat16);
+    };
+    // A declined gather falls back to pleEmbedding, which advances this same history.
+    _ = pleAdvanceSerial(st, entry, ids, false);
+    return emb;
 }
 
 /// Qwen4ExpTextPLELayer.forward → the `[B,S,hc*hidden]` addend. Batched
@@ -1651,4 +1660,54 @@ test "clef GB10: FP8 row lookup across shards preserves BF16 rounding, signed ze
     const got = try fp8Embedding(a, s, &table, rows, &shape);
     defer _ = mlx.mlx_array_free(got);
     try std.testing.expect(try @import("../../sdk/testing/parity.zig").bf16BitEqual(want, got, s));
+}
+
+test "clef GB10: the first PLE gather overlaps the submitted residual and a declined gather leaves history alone" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !Trunk.gb10()) return error.SkipZigTest;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try @import("ple_table.zig").writeBf16Fixture(&td);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try td.dir.realPath(std.Io.Threaded.global_single_threaded.io(), &buf);
+    var fx: PleArmFixture = undefined;
+    fx.st = .{
+        .hash = try qwen4_mod.NgramHash.init(64, 2, 1, 3, 1, 1234, 0, 63),
+        .table = try qwen4_mod.NgramTable.openEmbedded(buf[0..len], .{ .rows = 3, .dim = 4, .shards = 2 }),
+    };
+    defer fx.st.deinit();
+    fx.xfm_bytes = @splat(0);
+    const x = fx.xfm();
+    x.allocator = testing.allocator;
+    x.qwen4 = &fx.st;
+    x.s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(x.s);
+    var ctx = fx.ctx();
+    ctx.skip_lm_head = true;
+    var entries = [_]SSMCacheEntry{pleArmEntry()};
+    ctx.ssm_entries = &entries;
+    const ids = [_]u32{ 7, 11 };
+    const tokens = mlx.mlx_array_new_data(&ids, &.{ 1, 2 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(tokens);
+    var g = ops.Graph.init(testing.allocator, x.s);
+    defer g.deinit();
+    const a = try g.ones(&.{ 3072, 3072 }, .float32);
+    var bias: [4]f32 = @splat(0);
+    fx.st.table.?.head_bias = &bias;
+    defer fx.st.table.?.head_bias = null;
+    try testing.expect(try decisionEmbedding(x, &ctx, a, tokens, &entries[0], 2) == null);
+    try testing.expect(!entries[0].ple_prev_valid);
+    fx.st.table.?.head_bias = null;
+
+    // A synchronized stream must finish the prefix, but the gather need not wait for it.
+    for (0..3) |_| {
+        const residual = try g.matmul(a, a);
+        const emb = try decisionEmbedding(x, &ctx, residual, tokens, &entries[0], 2) orelse return error.NoDecisionEmbedding;
+        defer _ = mlx.mlx_array_free(emb);
+        const pending = !mlx.arrayIsAvailable(residual);
+        try mlx.check(mlx.mlx_synchronize(x.s));
+        try testing.expect(mlx.arrayIsAvailable(residual));
+        try testing.expectEqual(11, entries[0].ple_prev[0]);
+        if (pending) return;
+    }
+    return error.BlockingCadence;
 }

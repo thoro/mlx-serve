@@ -52,7 +52,7 @@ pub fn submitCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry, enque
             }
         }
     }
-    if (extra == 0) {
+    if (extra == 0 and !enqueue) {
         try mlx.check(mlx.mlx_array_eval(h));
         return;
     }
