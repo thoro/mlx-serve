@@ -187,6 +187,13 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
     return true;
 }
 
+fn prefillLimits(chunk: u32, decoding: usize, live: usize, share: f32) struct { width: u32, share_cap: u32 } {
+    return .{
+        .width = companyPrefillChunk(chunk, decoding),
+        .share_cap = decodeShareAdmissionCap(live, share),
+    };
+}
+
 fn hasBatchPeer(sch: *Scheduler, slot: *const Slot) bool {
     if (sch.no_batched_decode) return false;
     sch.queue_mu.lockUncancelable(sch.io);
@@ -593,15 +600,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
-    // A company cap changes the CUDA reduction order at chunk seams.
-    // Keep the admitted width and its memory checks for reproducible oQ4e runs.
-    const solo_width = slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.gb10_oq4e else false;
-    const width = if (solo_width) req_prefill_chunk else companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch));
-    const share_cap = if (solo_width) 0 else decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare());
+    const live = scheduler_mod.liveDecodingCount(sch);
+    const solo_tail = hot_matched > 0 and slot.sampling.repeats() and if (intree.inner(xfm_ptr)) |t| t.oq4eSoloRows(live) else false;
+    const limits = prefillLimits(req_prefill_chunk, scheduler_mod.decodingCount(sch), live, prefillDecodeShare());
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = width,
+        .width = limits.width,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -610,7 +615,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
-        .solo_width = solo_width,
         .sch = sch,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
@@ -685,8 +689,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = width,
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, share_cap),
+            .pinned_prefill_chunk = limits.width,
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, limits.share_cap),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled
@@ -701,7 +705,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
-            .prefill_rows = if (solo_width and hot_matched > 0) null else pr_group,
+            .prefill_rows = if (solo_tail) null else pr_group,
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
@@ -857,4 +861,15 @@ test "GB10 affine batched MTP admission counts only live peers on this model" {
     sch.no_batched_decode = false;
     peer.cancelled.store(true, .release);
     try testing.expect(!hasBatchPeer(&sch, &slot));
+}
+
+test "GB10 affine batched prefill gives live decoders their share even at low load" {
+    const solo = prefillLimits(4096, 0, 0, 0.25);
+    try testing.expectEqual(4096, solo.width);
+    try testing.expectEqual(0, solo.share_cap);
+    for ([_]usize{ 1, 8, 9 }) |n| {
+        const busy = prefillLimits(4096, n, n, 0.25);
+        try testing.expectEqual(1024, busy.share_cap);
+        try testing.expectEqual(2048, busy.width);
+    }
 }

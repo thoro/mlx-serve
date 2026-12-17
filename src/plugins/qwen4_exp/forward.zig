@@ -380,7 +380,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             _ = mlx.mlx_array_free(row);
         };
         for (token_rows, ctxs, out_logits) |tokens, ctx, *out| {
-            const all = try self.forwardQwen4With(ctx, tokens);
+            const all = try forwardWithCapture(self, ctx, tokens, mlx.mlx_array_size(tokens) == 1);
             defer _ = mlx.mlx_array_free(all);
             out.* = try tokenSlice(self.s, all, mlx.getShape(all)[1] - 1, 1);
             filled += 1;
@@ -648,6 +648,10 @@ pub fn forwardQwen4Stream(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array)
 }
 
 pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    return forwardWithCapture(self, ctx, token_ids, self.cuda_decode_offsets != null);
+}
+
+fn forwardWithCapture(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, fold_tail: bool) !mlx.mlx_array {
     const stream_in = ctx.stream_in;
     self.fwd_gen +%= 1; // per-forward QSA scratch key
     const ml = self.moe_layers;
@@ -828,8 +832,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     }
     // A one-token tail needs the same folded HC write as solo decode.
     // The mixer's pending read leaves that pre-mixer stream in h.
-    const capture_tail = self.cuda_decode_offsets != null and ctx.capture_hidden != null;
-    if (ctx.capture_stream_all != null or (ctx.capture_hidden != null and !capture_tail) or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    if (ctx.capture_stream_all != null or (!fold_tail and (ctx.capture_hidden != null or ctx.capture_hidden_all != null))) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
     prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
@@ -837,7 +840,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
     // consumes `[B, L, hc*hidden]`, never the mixed 2560 (vLLM/SGLang).
-    if (!capture_tail) if (ctx.capture_hidden) |target| {
+    if (!fold_tail) if (ctx.capture_hidden) |target| {
         const hs = mlx.getShape(h);
         const last = hs[1] - 1;
         const start = [_]c_int{ 0, last, 0 };
@@ -848,10 +851,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_set(target, sliced);
         _ = mlx.mlx_array_free(sliced);
     };
-    if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
 
     const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
-    if (capture_tail) _ = mlx.mlx_array_set(ctx.capture_hidden.?, h);
+    if (fold_tail) if (ctx.capture_hidden) |target| {
+        _ = mlx.mlx_array_set(target, h);
+    };
+    if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };

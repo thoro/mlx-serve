@@ -258,6 +258,7 @@ pub fn qsaBatchedGatherAttn(
     ratio: c_int,
     attn_scale: f32,
     out_arms: []QsaArm,
+    solo_rounding: bool,
 ) !mlx.mlx_array {
     const qs = mlx.getShape(q_rope);
     const n: usize = @intCast(qs[0]);
@@ -357,7 +358,7 @@ pub fn qsaBatchedGatherAttn(
         if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and kv_view.has_split_prefix) {
             gathered = try qsa_decode.attendTwoSeg(s, q_slot, kv_view.prefix_k, kv_view.prefix_v, kv_view.tail_k, kv_view.tail_v, blk, ratio, attn_scale);
         }
-        if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and !kv_view.has_split_prefix and Trunk.gb10() and qsaBatchedGatherOn(seq_len)) {
+        if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and !kv_view.has_split_prefix and solo_rounding and qsaBatchedGatherOn(seq_len)) {
             const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
             gathered = try cuda.attend(s, q_slot, kv_view.k, kv_view.v, blk, ratio, attn_scale);
         }
@@ -417,6 +418,12 @@ pub fn qsaBatchedGatherAttn(
     return stacked;
 }
 
+fn allocViews(a: std.mem.Allocator, n: usize) ![]DenseKVView {
+    const views = try a.alloc(DenseKVView, n);
+    @memset(views, .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false });
+    return views;
+}
+
 pub fn qsaBatchedAttn(
     self: *Trunk,
     ctx: *ForwardCtx,
@@ -435,7 +442,7 @@ pub fn qsaBatchedAttn(
     };
     if (!any_blocks) return null;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
-    var views = try self.allocator.alloc(DenseKVView, slots.len);
+    var views = try allocViews(self.allocator, slots.len);
     defer {
         for (views) |*dv| dv.deinit();
         self.allocator.free(views);
@@ -455,7 +462,7 @@ pub fn qsaBatchedAttn(
         gather.qsa_batched_gather_logged = true;
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
-    const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms);
+    const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, self.cuda_decode_offsets != null);
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.qsa_arms.note(arm);
         if (self.cost_trace_active) self.cost_attention |= switch (arm) {
@@ -665,7 +672,7 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
 
     const solo0 = (try qsaDecodeGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(solo0);
-    const bat1 = try qsaBatchedGatherAttn(ta, s, q0, &.{view0}, &.{fx0.blocks}, &.{}, ratio, scale, &.{});
+    const bat1 = try qsaBatchedGatherAttn(ta, s, q0, &.{view0}, &.{fx0.blocks}, &.{}, ratio, scale, &.{}, false);
     defer _ = mlx.mlx_array_free(bat1);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat1, solo0, s));
 
@@ -677,7 +684,7 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
     try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
     const views = [_]DenseKVView{ view0, view1 };
     const blks = [_]mlx.mlx_array{ fx0.blocks, fx1.blocks };
-    const bat2 = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &.{});
+    const bat2 = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &.{}, false);
     defer _ = mlx.mlx_array_free(bat2);
     const solo1 = (try qsaDecodeGatherAttn(s, q1, &view1, fx1.blocks, ratio, scale)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(solo1);
@@ -762,11 +769,11 @@ test "qsa batched gather S=1: two or more slots take the fused kernel exactly as
                 try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
                 // The one N-slot launch builds its own config; a per-slot fallback reuses the solos' (dense always falls back).
                 const builds = qsaAttnCfgBuilds();
-                const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, &.{});
+                const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, &.{}, false);
                 defer _ = mlx.mlx_array_free(got);
                 try std.testing.expectEqual(builds + @intFromBool(views != &dviews), qsaAttnCfgBuilds());
                 try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
-                const again = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, &.{});
+                const again = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, &.{}, false);
                 _ = mlx.mlx_array_free(again);
                 try std.testing.expectEqual(builds + @intFromBool(views != &dviews), qsaAttnCfgBuilds());
             }
@@ -774,7 +781,7 @@ test "qsa batched gather S=1: two or more slots take the fused kernel exactly as
 
         const lone_ref = (try qsaDecodeGatherAttn(s, qs[0], &views[0], blks[0], ratio, scale)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(lone_ref);
-        const lone = try qsaBatchedGatherAttn(ta, s, qs[0], views[0..1], blks[0..1], &.{}, ratio, scale, &.{});
+        const lone = try qsaBatchedGatherAttn(ta, s, qs[0], views[0..1], blks[0..1], &.{}, ratio, scale, &.{}, false);
         defer _ = mlx.mlx_array_free(lone);
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(lone, lone_ref, s));
     }
@@ -830,7 +837,7 @@ test "qsa batched gather mixed group: a mask-only slot matches its solo masked S
     const views = [_]DenseKVView{ view0, view1 };
     const blks = [_]mlx.mlx_array{ fx0.blocks, .{ .ctx = null } };
     const masks = [_]mlx.mlx_array{ .{ .ctx = null }, fx1.mask };
-    const bat = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &masks, ratio, scale, &.{});
+    const bat = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &masks, ratio, scale, &.{}, false);
     defer _ = mlx.mlx_array_free(bat);
     var want = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(want);
@@ -886,7 +893,7 @@ test "qsa batched gather S=2 and S=4: N=1 is byte-identical to solo verify, N=2 
         const view1 = DenseKVView{ .k = k1, .v = v1, .owned = false };
         const solo0 = (try qsaVerifyGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(solo0);
-        const bat1 = try qsaBatchedGatherAttn(ta, s, q0, &.{view0}, &.{fx0.blocks}, &.{}, ratio, scale, &.{});
+        const bat1 = try qsaBatchedGatherAttn(ta, s, q0, &.{view0}, &.{fx0.blocks}, &.{}, ratio, scale, &.{}, false);
         defer _ = mlx.mlx_array_free(bat1);
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(bat1, solo0, s));
 
@@ -898,7 +905,7 @@ test "qsa batched gather S=2 and S=4: N=1 is byte-identical to solo verify, N=2 
         try mlx.check(mlx.mlx_concatenate_axis(&q_n2, qvec, 0, s));
         const views = [_]DenseKVView{ view0, view1 };
         const blks = [_]mlx.mlx_array{ fx0.blocks, fx1.blocks };
-        const bat2 = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &.{});
+        const bat2 = try qsaBatchedGatherAttn(ta, s, q_n2, &views, &blks, &.{}, ratio, scale, &.{}, false);
         defer _ = mlx.mlx_array_free(bat2);
         const solo1 = (try qsaVerifyGatherAttn(s, q1, &view1, fx1.blocks, ratio, scale)) orelse return error.GatherDeclined;
         defer _ = mlx.mlx_array_free(solo1);
@@ -1244,6 +1251,8 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
     var hosts: [N][]i32 = undefined;
     var qs: [N]mlx.mlx_array = undefined;
     var solos: [N]mlx.mlx_array = undefined;
+    // Exercise the solo kernel directly, including synthetic widths beyond the scheduler cutoff.
+    const cuda_solo = Trunk.gb10();
     for (0..N) |i| {
         caches[i] = try KVCache.init(ta, 1);
         const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
@@ -1256,7 +1265,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         hosts[i] = try qsaVerifyBlocksHost(ta, rnd, 1, kvs[i], kb, ratio);
         blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
         qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
-        solos[i] = (if (Trunk.gb10())
+        solos[i] = (if (cuda_solo)
             try @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig").attend(s, qs[i], views[i].k, views[i].v, blks[i], ratio, scale)
         else
             try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
@@ -1302,7 +1311,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         }
 
         var arms: [N]QsaArm = @splat(.mask);
-        const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n]);
+        const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n], cuda_solo);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
         for (arms[0..n]) |arm| try std.testing.expectEqual(QsaArm.decode_gather, arm);
@@ -1323,11 +1332,43 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
     var bad_views = [2]DenseKVView{ views[0], views[1] };
     bad_views[1].kv_cap = kvs[1] - 1;
     try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);
-    const fb1 = try qsaBatchedGatherAttn(ta, s, q2, &bad_views, blks[0..2], &.{}, ratio, scale, &.{});
+    const fb1 = try qsaBatchedGatherAttn(ta, s, q2, &bad_views, blks[0..2], &.{}, ratio, scale, &.{}, cuda_solo);
     defer _ = mlx.mlx_array_free(fb1);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(fb1, w2, s));
 
     bad_views[0].kv_cap = 0;
     bad_views[1].kv_cap = views[1].kv_cap;
     try std.testing.expect((try qsaSparseAttnFloor(s, q2, &bad_views, blks[0..2], ratio, scale, 1)) == null);
+}
+
+test "GB10 affine batched QSA can unwind before the first dense view is built" {
+    const views = try allocViews(std.testing.allocator, 2);
+    defer std.testing.allocator.free(views);
+    for (views) |*view| {
+        try std.testing.expect(view.k.ctx == null and view.v.ctx == null and !view.owned);
+        view.deinit();
+    }
+}
+
+test "GB10 affine batched QSA keeps ordinary gather rounding above eight rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !Trunk.gb10()) return error.SkipZigTest;
+    const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
+    const ops = @import("../../../mlx/ops.zig");
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const kv = gather.QSA_GATHER_MIN_KV_DEFAULT + 3;
+    const q = try g.adopt(try cuda.randomBf16(s, &.{ 1, 16, 1, 256 }, 10));
+    const k = try g.adopt(try cuda.randomBf16(s, &.{ 1, 2, kv, 256 }, 20));
+    const v = try g.adopt(try cuda.randomBf16(s, &.{ 1, 2, kv, 256 }, 30));
+    var rng = std.Random.DefaultPrng.init(123);
+    var fx = try QsaBlockFixture.build(rng.random(), 1, kv, 512, 4);
+    defer fx.deinit();
+    const views: [9]DenseKVView = @splat(.{ .k = k, .v = v, .owned = false });
+    const blocks: [9]mlx.mlx_array = @splat(fx.blocks);
+    const queries: [9]mlx.mlx_array = @splat(q);
+    const want = try g.adopt((try qsaDecodeGatherAttn(s, q, &views[0], fx.blocks, 4, 0.0625)) orelse return error.GatherDeclined);
+    const got = try g.adopt(try qsaBatchedGatherAttn(a, s, try g.concat(&queries, 0), &views, &blocks, &.{}, 4, 0.0625, &.{}, false));
+    try ops.expectBitEqual(want, try g.sliceAxis(got, 0, 0, 1));
 }

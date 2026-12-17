@@ -270,7 +270,9 @@ pub fn emptySlotCache(slot: *Slot) void {
         slot.cache.truncate(0, xf.s) catch {};
         if (xf.qwen4Trunk()) |t| {
             t.resetQsaPooledRope();
-            t.qwen4MtpResetOwned(slot.enable_mtp);
+            if (slot.legacy_gen) |*gen| if (gen.mtp_cache) |*mc| {
+                if (mc.* == .qwen4) t.qwen4MtpResetOwned(mc.qwen4.st);
+            };
         }
     }
     slot.moe_seq_offset = 0;
@@ -484,7 +486,6 @@ pub fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
 
 /// Context for `Generator.InitOptions.chunk_width_hook`. `cfg` is optional (embedded engines).
 pub const ChunkWidthCtx = struct {
-    solo_width: bool = false,
     sch: *Scheduler,
     cfg: ?*const model_mod.ModelConfig,
     kv_bits: u64,
@@ -514,7 +515,7 @@ pub fn chunkWidthCb(
     const pick = scheduler_mod.prefill_chunk_adapt orelse return cur;
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
-    if (wc.solo_width or !adaptiveChunkWidthFor(cfg)) return next;
+    if (!adaptiveChunkWidthFor(cfg)) return next;
     return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch), prefillDecodeShare());
 }
 

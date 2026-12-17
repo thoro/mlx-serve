@@ -33,8 +33,17 @@ pub fn forwardMoeBatchedDecode(self: *Trunk, next_tokens: []const u32, ctxs: []c
     defer _ = mlx.mlx_array_free(hidden);
     const logits = try self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, next_tokens, if (hidden_rows != null) &hidden else null, null);
     defer _ = mlx.mlx_array_free(logits);
-    if (hidden_rows) |out| out.* = try sliceBatchRows(self.allocator, self.s, hidden, next_tokens.len);
-    return sliceBatchRows(self.allocator, self.s, logits, next_tokens.len);
+    return sliceDecodeRows(self, hidden, logits, next_tokens.len, hidden_rows);
+}
+
+fn sliceDecodeRows(self: *Trunk, hidden: mlx.mlx_array, logits: mlx.mlx_array, n: usize, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {
+    const rows = try sliceBatchRows(self.allocator, self.s, logits, n);
+    errdefer {
+        for (rows) |row| _ = mlx.mlx_array_free(row);
+        self.allocator.free(rows);
+    }
+    if (hidden_rows) |out| out.* = try sliceBatchRows(self.allocator, self.s, hidden, n);
+    return rows;
 }
 
 /// A batched spec verify: `[N, S]` rows (every slot's `[t1, drafts…]`) with each recurrent row's state captured for
@@ -203,4 +212,21 @@ pub fn mergeSsmAcrossSlots(self: *Trunk, ctxs: []const *ForwardCtx, layer: usize
 pub fn splitSsmToSlots(self: *Trunk, m: *const SSMCacheEntry, ctxs: []const *ForwardCtx, layer: usize) !void {
     const lw = &self.moe_layers[layer];
     try group.ssmSplitLayer(self.s, m, ctxs, layer, .{ .linear = lw.is_linear, .ple = lw.ple != null });
+}
+
+test "GB10 affine batched decode transfers hidden rows only with logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var t: Trunk = undefined;
+    t.allocator = fail.allocator();
+    t.s = mlx.gpuStream();
+    const arr = mlx.mlx_array_new_data(&[_]i32{ 1, 2 }, &.{ 2, 1, 1 }, 3, .int32);
+    defer _ = mlx.mlx_array_free(arr);
+    var hidden: ?[]mlx.mlx_array = null;
+    defer if (hidden) |rows| {
+        for (rows) |row| _ = mlx.mlx_array_free(row);
+        t.allocator.free(rows);
+    };
+    try std.testing.expectError(error.OutOfMemory, sliceDecodeRows(&t, arr, arr, 2, &hidden));
+    try std.testing.expect(hidden == null);
 }

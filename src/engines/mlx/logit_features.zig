@@ -50,6 +50,11 @@ pub fn toolForceTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
 /// Commit `forced` through the model and publish it; an MTP or DFlash slot keeps
 /// speculating, any other decodes regular. False = the pending token stopped the slot first.
 pub fn commitForcedTick(sch: *Scheduler, slot: *Slot, gen: *Generator, forced: []const u32, reason: generate_mod.SpecDisableReason) !bool {
+    // The pipeline checks its lookahead. A token decided on spec exit has no lookahead.
+    if (!gen.has_pending_token and !gen.has_pending_logits and generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+        finishSlot(sch, slot, "stop");
+        return false;
+    }
     const r = try gen.commitForcedTokens(slot.allocator, forced);
     defer slot.allocator.free(r.emitted);
     for (r.emitted) |t| {
@@ -62,6 +67,7 @@ pub fn commitForcedTick(sch: *Scheduler, slot: *Slot, gen: *Generator, forced: [
         finishSlot(sch, slot, gen.finish_reason);
         return false;
     }
+    if (gen.mtp != null and gen.spec_disable_reason == .company) return true;
     if (!r.dflash_synced and !try gen.mtpResumeAfterForced(slot.allocator)) {
         gen.spec_disabled_runtime = true;
         gen.spec_disable_reason = reason;

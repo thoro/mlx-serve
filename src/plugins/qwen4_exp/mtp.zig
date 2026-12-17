@@ -500,8 +500,8 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     m.pos_base = -1;
 }
 
-pub fn qwen4MtpResetOwned(self: *Trunk, enable_mtp: bool) void {
-    if (enable_mtp) self.qwen4MtpReset() catch {};
+pub fn qwen4MtpResetOwned(self: *Trunk, owner: *const Qwen4MtpState) void {
+    if (self.qwen4_mtp_owner == owner) self.qwen4MtpReset() catch {};
 }
 
 /// Re-creates the head cache under `cfg` (the engine's choice for the head) with the HEAD's own geometry (layers +
@@ -2348,7 +2348,7 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
     }
 }
 
-test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
+test "qwen4MtpResetOwned: only the installed owner can clear the head" {
     const t = std.testing;
     var xfm: Trunk = undefined;
     xfm.outside = null;
@@ -2368,9 +2368,15 @@ test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
         m.qsa_marks.deinit();
         m.cache.deinit();
     }
-    xfm.qwen4MtpResetOwned(false);
+    var a: Qwen4MtpState = undefined;
+    var b: Qwen4MtpState = undefined;
+    xfm.config.num_hidden_layers = 0;
+    xfm.qwen4_mtp_owner = &a;
+    xfm.qwen4MtpResetOwned(&b);
     try t.expectEqual(@as(usize, 7), m.seq_offset);
     try t.expectEqual(@as(i32, 3), m.pos_base);
+    xfm.qwen4MtpResetOwned(&a);
+    try t.expectEqual(@as(usize, 0), m.seq_offset);
 }
 
 pub fn qwen4MtpForwardPlacedOn(self: *Trunk, st: *Qwen4MtpState, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, place: *HeadPlace, project: Qwen4MtpProject) !Qwen4MtpOut {
