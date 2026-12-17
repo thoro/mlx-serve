@@ -444,6 +444,7 @@ fn expandOps(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *con
 // ── DeepSeek sparse attention: token selection ─────────────────────────
 
 pub const Indexer = struct {
+    top2: bool = false,
     topk: c_int,
     kpool: c_int,
     heads: c_int,
@@ -707,6 +708,8 @@ pub fn selectTokensTimed(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_arr
 const DEC_SCORE_SGS: c_int = 8;
 const DEC_SCORE_PPS: c_int = 4;
 const DEC_SCORE_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score.metal");
+pub const SCORE4_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score4.metal");
+var score4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var dec_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The top SEL_K of one query's pool scores as token indices in `expandSelection`'s layout,
@@ -747,7 +750,7 @@ fn decodeSelectServes(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.ml
 }
 
 /// `decodeSelect`'s shape conditions short of the row count.
-fn decodeRowsServe(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) bool {
+pub fn decodeRowsServe(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) bool {
     const qs = mlx.getShape(q_idx);
     const dt = mlx.mlx_array_dtype(idx_cache);
     return mlx.streamIsGpu(s) and qs[0] == 1 and ix.heads == 32 and ix.head_dim == 128 and
@@ -755,10 +758,13 @@ fn decodeRowsServe(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.mlx_a
 }
 
 /// f32 [p] scores of one query at `q_pos` (`ws` carries the Dh^-0.5).
-fn decodeScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int) !mlx.mlx_array {
+pub fn decodeScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int) !mlx.mlx_array {
     const dims = mlx.mlx_array_new_data(&[_]i32{ q_pos, p }, &[_]c_int{2}, 1, .int32);
     defer _ = mlx.mlx_array_free(dims);
-    const sk = try decodeKernel(&dec_score_kernel, "glm5_dsa_decode_scores", &.{ "cache", "q", "w", "dims" }, DEC_SCORE_SOURCE, "");
+    const sk = if (ix.top2)
+        try decodeKernel(&score4_kernel, "glm5_dsa_decode_scores4", &.{ "cache", "q", "w", "dims" }, SCORE4_SOURCE, "")
+    else
+        try decodeKernel(&dec_score_kernel, "glm5_dsa_decode_scores", &.{ "cache", "q", "w", "dims" }, DEC_SCORE_SOURCE, "");
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{p}, 1, .float32));
@@ -773,27 +779,103 @@ fn decodeScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_
 }
 
 /// `selectRows` for one query at `q_pos` with `select_k` < `p` pools: int32 [1, 1, topk + kpool - 1].
-fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
+pub fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
     const scores = try decodeScores(s, q_idx, ws, idx_cache, ix, q_pos, p);
     defer _ = mlx.mlx_array_free(scores);
     return topkExpand(s, scores, ix, q_pos, p, select_k);
 }
 
-/// The chronological top `select_k` of `scores` [p] expanded to token indices.
-pub fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
-    const dims = mlx.mlx_array_new_data(&[_]i32{ q_pos, p }, &[_]c_int{2}, 1, .int32);
+pub fn twoStages(ix: Indexer, p: c_int) bool {
+    return ix.top2 and ix.kpool == 4 and ix.topk == 2048 and p > 8192;
+}
+
+pub fn candidateCount(p: c_int) c_int {
+    return @divTrunc(p + 4095, 4096) * 512;
+}
+
+pub const LOCAL_HEADER = "#define GLM_LOCAL\n" ++ TOPK_EXPAND_HEADER;
+pub const FINAL_HEADER = "#define GLM_FINAL\n" ++ TOPK_EXPAND_HEADER;
+var local_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var final_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const Stage = enum { single, local, final };
+
+/// Select in position order within each span so ties across spans keep the lower position.
+fn topStage(comptime stage: Stage, s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int, cand: mlx.mlx_array) !mlx.mlx_array {
+    const n = candidateCount(p);
+    const dims = mlx.mlx_array_new_data(&[_]i32{ q_pos, p, n }, &[_]c_int{3}, 1, .int32);
     defer _ = mlx.mlx_array_free(dims);
-    const tk = try decodeKernel(&topk_expand_kernel, "glm5_dsa_topk_expand", &.{ "scores", "dims" }, TOPK_EXPAND_SOURCE, TOPK_EXPAND_HEADER);
+    const tk = switch (stage) {
+        .single => try decodeKernel(&topk_expand_kernel, "glm5_dsa_topk_expand", &.{ "scores", "dims" }, TOPK_EXPAND_SOURCE, TOPK_EXPAND_HEADER),
+        .local => try decodeKernel(&local_kernel, "glm5_dsa_local_best", &.{ "scores", "dims" }, TOPK_EXPAND_SOURCE, LOCAL_HEADER),
+        .final => try decodeKernel(&final_kernel, "glm5_dsa_final_best", &.{ "scores", "dims", "cand" }, TOPK_EXPAND_SOURCE, FINAL_HEADER),
+    };
     const out_w = ix.topk + ix.kpool - 1;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 1, out_w }, 3, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 1024, 1, 1));
+    const shape: []const c_int = if (stage == .local) &.{n} else &.{ 1, 1, out_w };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, .int32));
+    const groups = if (stage == .local) @divTrunc(n, 512) else 1;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 1024 * groups, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1024, 1, 1));
     inline for (.{ .{ "SEL_K", select_k }, .{ "KPOOL", ix.kpool }, .{ "TOPK_W", ix.topk }, .{ "TAIL_W", ix.kpool - 1 }, .{ "OUT_W", out_w } }) |kv| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }
-    return applyOne(s, tk, cfg, &.{ scores, dims });
+    return applyOne(s, tk, cfg, if (stage == .final) &.{ scores, dims, cand } else &.{ scores, dims });
+}
+
+pub fn localBest(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int) !mlx.mlx_array {
+    return topStage(.local, s, scores, ix, q_pos, p, 512, .{});
+}
+
+pub fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
+    if (!twoStages(ix, p) or select_k != 512) return topStage(.single, s, scores, ix, q_pos, p, select_k, .{});
+    const cand = try localBest(s, scores, ix, q_pos, p);
+    defer _ = mlx.mlx_array_free(cand);
+    return topStage(.final, s, scores, ix, q_pos, p, select_k, cand);
+}
+
+const SelectionGraph = @import("../../mlx/ops.zig").Graph;
+pub const DecodeQuery = struct {
+    q: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    cache: mlx.mlx_array,
+    pos: c_int,
+
+    fn pools(row: DecodeQuery, ix: Indexer) c_int {
+        return @divTrunc(mlx.getShape(row.cache)[1], ix.kpool);
+    }
+};
+
+/// Keep independent chains per row. A verify can straddle the two-stage crossover.
+pub fn decodeQueries(g: *SelectionGraph, rows: []const DecodeQuery, ix: Indexer, out: []mlx.mlx_array) !void {
+    var scores: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
+    var cand: [HC_PRE_MAX_ROWS]mlx.mlx_array = @splat(.{});
+    const k = @divTrunc(ix.topk, ix.kpool);
+    for (rows, 0..) |r, i| scores[i] = try g.adopt(try decodeScores(g.s, r.q, r.ws, r.cache, ix, r.pos, r.pools(ix)));
+    for (rows, 0..) |r, i| {
+        const p = r.pools(ix);
+        if (twoStages(ix, p)) cand[i] = try g.adopt(try localBest(g.s, scores[i], ix, r.pos, p));
+    }
+    for (rows, out, 0..) |r, *dst, i| {
+        const p = r.pools(ix);
+        dst.* = try g.adopt(if (cand[i].ctx != null)
+            try topStage(.final, g.s, scores[i], ix, r.pos, p, k, cand[i])
+        else
+            try topStage(.single, g.s, scores[i], ix, r.pos, p, k, .{}));
+    }
+}
+
+pub fn warmSelection(s: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(s)) return;
+    var g = SelectionGraph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const ix = Indexer{ .topk = 2048, .kpool = 4, .heads = 32, .head_dim = 128, .top2 = true };
+    const p = 8193;
+    const q = try g.zeros(&.{ 1, 1, 32, 128 }, .bfloat16);
+    const w = try g.zeros(&.{ 1, 1, 32 }, .float32);
+    const cache = try g.zeros(&.{ 1, p * 4, 256 }, .bfloat16);
+    const sel = try g.adopt(try decodeSelect(s, q, w, cache, ix, p * 4 - 1, p, 512));
+    try mlx.check(mlx.mlx_array_eval(sel));
 }
 
 /// `selectTokens` for queries at positions `q_start .. q_start + S`.
@@ -826,28 +908,17 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
         var ws = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ws);
         try mlx.check(mlx.mlx_multiply(&ws, w, scale, s));
-        const qsh = mlx.getShape(q_idx);
+        var g = SelectionGraph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        var queries: [HC_PRE_MAX_ROWS]DecodeQuery = undefined;
         var rows_out: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
-        var n: usize = 0;
-        defer for (rows_out[0..n]) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        while (n < @as(usize, @intCast(sq))) : (n += 1) {
-            const i: c_int = @intCast(n);
-            var qi = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qi);
-            try mlx.check(mlx.mlx_slice(&qi, q_idx, &[_]c_int{ 0, i, 0, 0 }, 4, &[_]c_int{ 1, i + 1, qsh[2], qsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-            var wi = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wi);
-            try mlx.check(mlx.mlx_slice(&wi, ws, &[_]c_int{ 0, i, 0 }, 3, &[_]c_int{ 1, i + 1, qsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            rows_out[n] = try decodeSelect(s, qi, wi, idx_cache, ix, q_start + i, p, select_k);
+        const n: usize = @intCast(sq);
+        for (queries[0..n], 0..) |*row, index| {
+            const i: c_int = @intCast(index);
+            row.* = .{ .q = try g.sliceAxis(q_idx, 1, i, i + 1), .ws = try g.sliceAxis(ws, 1, i, i + 1), .cache = idx_cache, .pos = q_start + i };
         }
-        const vec = mlx.mlx_vector_array_new_data(&rows_out, n);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, s));
-        return out;
+        try decodeQueries(&g, queries[0..n], ix, rows_out[0..n]);
+        return g.escape(try g.concat(rows_out[0..n], 1));
     } else {
         // Scores: sum_h w_h * relu(q_h . pool_key) * Dh^-0.5, f32; pools a query cannot see lose.
         const pk = try storedPoolKeys(s, idx_cache, p, ix);
@@ -1283,9 +1354,8 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, inds: mlx.mlx_array, score
     const gu = try moeKernel(&moe_gate_up_kernel, "msv_glm5_moe_gate_up", &.{ "x", "indices", "order", "limit", "gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b", "sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b" }, &.{"out"}, kernelSource("plugins/glm5_next/kernels/moe_gate_up.metal"));
     var act = [1]mlx.mlx_array{undefined};
     try moeLaunch(s, gu, &.{ x, inds, order, lim, gate.w, gate.s, gate.b, up.w, up.s, up.b, sh_gate.w, sh_gate.s, sh_gate.b, sh_up.w, sh_up.s, sh_up.b }, &.{.{ .shape = &.{ rows, topk + 1, inter }, .dt = dt }}, &act, @divExact(inter, MOE_RPS * MOE_NSG), rows * (topk + 1), many, &.{
-        .{ "K", hidden },                 .{ "N", inter },     .{ "TOPK", topk },     .{ "NTOK", rows },                 .{ "RBITS", @intCast(gate.bits) }, .{ "RGS", @intCast(gate.gs) },
-        .{ "RPS", MOE_RPS },              .{ "NSG", MOE_NSG }, .{ "ESTRIDE", inter }, .{ "UP_OFF", 0 },                  .{ "SBITS", @intCast(sh_gate.bits) },
-        .{ "SGS", @intCast(sh_gate.gs) },
+        .{ "K", hidden },    .{ "N", inter },     .{ "TOPK", topk },     .{ "NTOK", rows }, .{ "RBITS", @intCast(gate.bits) },    .{ "RGS", @intCast(gate.gs) },
+        .{ "RPS", MOE_RPS }, .{ "NSG", MOE_NSG }, .{ "ESTRIDE", inter }, .{ "UP_OFF", 0 },  .{ "SBITS", @intCast(sh_gate.bits) }, .{ "SGS", @intCast(sh_gate.gs) },
     });
     defer _ = mlx.mlx_array_free(act[0]);
     const dn = try moeKernel(&moe_down_kernel, "msv_glm5_moe_down", &.{ "act", "indices", "scores", "down_w", "down_s", "down_b", "sh_down_w", "sh_down_s", "sh_down_b" }, &.{"out"}, kernelSource("plugins/glm5_next/kernels/moe_down.metal"));

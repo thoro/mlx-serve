@@ -384,7 +384,7 @@ fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, r
 pub fn history(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa) !Array {
     const kv_a = try pair.dsaInput(m, &d.kv_a, x);
     defer _ = mlx.mlx_array_free(kv_a);
-    return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history, null);
+    return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history, null, .{});
 }
 
 fn projectHeads(g: *Graph, m: *const Model, x: Array, l: *const trunk.Linear, rows: c_int) !Array {
@@ -405,6 +405,45 @@ fn projectHeads(g: *Graph, m: *const Model, x: Array, l: *const trunk.Linear, ro
     return g.concat(span, 0);
 }
 
+fn indexer(m: *const Model) glm5.Indexer {
+    return .{
+        .topk = @intCast(m.c.dsa_index_topk),
+        .kpool = @intCast(m.c.dsa_index_kpool),
+        .heads = @intCast(m.c.dsa_index_heads),
+        .head_dim = @intCast(m.c.dsa_index_head_dim),
+        .top2 = m.pair_options.dsa_top2,
+    };
+}
+
+fn indexInputs(g: *Graph, m: *const Model, d: *const trunk.Dsa, x: Array, qr: Array, v: Array) !struct { q: Array, w: Array, cache: Array } {
+    const ix = indexer(m);
+    const sh = mlx.getShape(qr);
+    const q = try g.adopt(try m.mm(&d.idx_wq_b, qr));
+    const wp = try g.adopt(try m.mm(&d.idx_wproj, x));
+    return .{
+        .q = try g.reshape(q, &.{ sh[0], sh[1], ix.heads, ix.head_dim }),
+        .w = try g.mulScalar(try g.astype(wp, .float32), 1.0 / @sqrt(@as(f32, @floatFromInt(ix.heads)))),
+        .cache = try g.reshape(v, &.{ sh[0], mlx.getShape(v)[2], 2 * ix.head_dim }),
+    };
+}
+
+// Project each sparse row at decode width, then schedule all scores before either selection stage.
+fn selectWindow(g: *Graph, m: *const Model, d: *const trunk.Dsa, x: Array, qr: Array, v: Array, pos: u32, out: []Array) !void {
+    const ix = indexer(m);
+    var inputs: [max_rows]glm5.DecodeQuery = undefined;
+    var n: usize = 0;
+    for (0..out.len) |i| {
+        const r: c_int = @intCast(i);
+        const end: c_int = @intCast(pos + i + 1);
+        if (glm5.selectsAll(end, ix)) continue;
+        const a = try indexInputs(g, m, d, try g.sliceAxis(x, 1, r, r + 1), try g.sliceAxis(qr, 1, r, r + 1), try g.sliceAxis(v, 2, 0, end));
+        if (!glm5.decodeRowsServe(m.s, a.q, a.cache, ix)) return;
+        inputs[n] = .{ .q = a.q, .ws = try g.mulScalar(a.w, 1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim)))), .cache = a.cache, .pos = end - 1 };
+        n += 1;
+    }
+    try glm5.decodeQueries(g, inputs[0..n], ix, out[out.len - n ..]);
+}
+
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
@@ -418,7 +457,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     const q_flat = try project(m, &d.q_b, q_resid);
     defer _ = mlx.mlx_array_free(q_flat);
     if (!m.pair_options.verifying or seq_len == 1)
-        return dsaProjected(m, sl, slot, x, d, layer, batch, seq_len, kv_a, q_resid, q_flat, .full, null);
+        return dsaProjected(m, sl, slot, x, d, layer, batch, seq_len, kv_a, q_resid, q_flat, .full, null, .{});
 
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
@@ -432,7 +471,8 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     const project_all = supported and opts.join_proj;
     const attend_all = supported and opts.join_attn and joint.samePath(pos, seq_len) and
         m.c.dsa_index_topk >= pos + @as(u32, @intCast(seq_len)) and @import("../../mlx/device.zig").naxAvailable();
-    const window = if (opts.dsa_rows or attend_all) try appendDsa(&g, m, cache, slot, x, d, layer, kv_a, null, true) else null;
+    const select_all = opts.dsa_top2 and mlx.streamIsGpu(m.s) and !glm5.selectsAll(@as(c_int, @intCast(pos)) + seq_len, indexer(m));
+    const window = if (opts.dsa_rows or attend_all or select_all) try appendDsa(&g, m, cache, slot, x, d, layer, kv_a, null, true) else null;
     const queries = if (project_all or attend_all)
         try g.reshape(try projectHeads(&g, m, q_flat, &d.embed_q, seq_len), &.{ seq_len, 32, 1, 512 })
     else
@@ -445,6 +485,8 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
         const flat = try g.reshape(out, &.{ 1, seq_len, -1 });
         return pair.dsaOut(m, &d.o, try g.adopt(try glm5.withDependency(flat, window.?.v)));
     }
+    var selected: [max_rows]Array = @splat(.{});
+    if (select_all) try selectWindow(&g, m, d, x, q_resid, window.?.v, pos, selected[0..@intCast(seq_len)]);
     var parts: [max_rows]Array = undefined;
     for (parts[0..@intCast(seq_len)], 0..) |*part, i| {
         const r: c_int = @intCast(i);
@@ -470,6 +512,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
             if (project_all) .{} else try g.sliceAxis(q_flat, 1, r, r + 1),
             if (queries) |q| .{ .latent = try g.sliceAxis(q, 0, r, r + 1) } else .partial,
             prefix,
+            selected[i],
         ));
     }
     const out = try g.concat(parts[0..@intCast(seq_len)], if (project_all) 0 else 1);
@@ -478,7 +521,8 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     return pair.dsaOut(m, &d.o, try g.reshape(y, &.{ 1, seq_len, -1 }));
 }
 
-const DsaView = struct { k: Array, v: Array };
+const dsa_cache = @import("dsa_cache.zig");
+const DsaView = dsa_cache.View;
 pub var test_window_appends: usize = 0;
 var window_logged = false;
 
@@ -492,8 +536,6 @@ fn dsaKeys(g: *Graph, m: *const Model, d: *const trunk.Dsa, x: Array, kv_a: Arra
 }
 
 fn appendDsa(g: *Graph, m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, kv_a: Array, qh: ?Array, window: bool) !DsaView {
-    const cfg = m.c;
-    const offset: c_int = if (sl) |cache| @intCast(cache.positions[slot]) else 0;
     const keys = if (!window) try dsaKeys(g, m, d, x, kv_a, qh) else blk: {
         // Keep the indexer projections at one row. A completed pool can read its whole tail before any append.
         var lat: [max_rows]Array = undefined;
@@ -507,26 +549,7 @@ fn appendDsa(g: *Graph, m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *
         }
         break :blk DsaView{ .k = try g.concat(lat[0..n], 1), .v = try g.concat(idx[0..n], 1) };
     };
-    const pool: c_int = @intCast(cfg.dsa_index_kpool);
-    const n_prev = @min(offset, pool - 1);
-    const prev = if (n_prev == 0) keys.v else blk: {
-        var cached = try sl.?.view(slot, layer, m.s);
-        defer cached.deinit();
-        const end = mlx.getShape(cached.v)[2];
-        const tail = try g.sliceAxis(cached.v, 2, end - n_prev, end);
-        break :blk try g.reshape(tail, &.{ mlx.getShape(x)[0], n_prev, -1 });
-    };
-    const pooled = try g.adopt(try glm5.withPooledKeys(m.s, prev, keys.v, d.idx_ape, offset, .{
-        .topk = @intCast(cfg.dsa_index_topk),
-        .kpool = pool,
-        .heads = @intCast(cfg.dsa_index_heads),
-        .head_dim = @intCast(cfg.dsa_index_head_dim),
-    }));
-    const k = try g.expandDims(keys.k, 1);
-    const v = try g.expandDims(pooled, 1);
-    const cache = sl orelse return .{ .k = k, .v = v };
-    var stored = try cache.append(slot, layer, k, v, m.s);
-    defer stored.deinit();
+    const stored = try dsa_cache.append(g, sl, slot, layer, keys, d.idx_ape, indexer(m), m.pair_options.dsa_tail, if (m.dist != null and @import("../../env.zig").on(.STEP_TRACE)) m.dist.?.rank else null);
     if (window) {
         if (@import("builtin").is_test) test_window_appends += 1;
         if (!window_logged) {
@@ -534,20 +557,18 @@ fn appendDsa(g: *Graph, m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *
             @import("../../sdk/util/log.zig").info("[glm5-decode] rank={d} dsa_rows engaged\n", .{m.dist.?.rank});
         }
     }
-    return .{ .k = try g.keep(stored.k), .v = try g.keep(stored.v) };
+    return stored;
 }
 
 const DsaOutput = union(enum) { full, history, partial, latent: Array };
 
-fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: DsaOutput, prepared: ?DsaView) !Array {
+fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: DsaOutput, prepared: ?DsaView, selection: Array) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = if (sl) |cache| cache.positions[slot] else 0;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.dsa_head_dim);
     const r: c_int = @intCast(cfg.dsa_kv_lora_rank);
-    const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
-    const ih: c_int = @intCast(cfg.dsa_index_heads);
 
     var qh = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(qh);
@@ -564,7 +585,7 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
     if (output == .history) return glm5.withDependency(view.k, view.v);
     if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));
-    const ix = glm5.Indexer{ .topk = @intCast(cfg.dsa_index_topk), .kpool = @intCast(cfg.dsa_index_kpool), .heads = ih, .head_dim = ihd };
+    const ix = indexer(m);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const none = Array{ .ctx = null };
 
@@ -637,30 +658,12 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
         } else if (glm5.selectsAll(t, ix)) {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_lat, q_abs, view.k, view.k, q_scale orelse 1.0, if (rows > 1) "causal" else "", none, none, false, s));
         } else {
-            const qr_s = try rowsFrom(q_resid, 1, sparse_from, s);
-            defer _ = mlx.mlx_array_free(qr_s);
-            const q_idx_flat = try m.mm(&d.idx_wq_b, qr_s);
-            defer _ = mlx.mlx_array_free(q_idx_flat);
-            var q_idx = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_idx);
-            try mlx.check(mlx.mlx_reshape(&q_idx, q_idx_flat, &[_]c_int{ batch, rows, ih, ihd }, 4, s));
-            const x_s = try rowsFrom(x, 1, sparse_from, s);
-            defer _ = mlx.mlx_array_free(x_s);
-            const wp = try m.mm(&d.idx_wproj, x_s);
-            defer _ = mlx.mlx_array_free(wp);
-            var wpf = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wpf);
-            try mlx.check(mlx.mlx_astype(&wpf, wp, .float32, s));
-            const hscale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ih))));
-            defer _ = mlx.mlx_array_free(hscale);
-            var wts = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wts);
-            try mlx.check(mlx.mlx_multiply(&wts, wpf, hscale, s));
-            var idx_cache = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(idx_cache);
-            try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ batch, t, 2 * ihd }, 3, s));
-            const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile);
-            defer _ = mlx.mlx_array_free(sel);
+            const sel = if (selection.ctx != null) selection else blk: {
+                const qr_s = try g.adopt(try rowsFrom(q_resid, 1, sparse_from, s));
+                const x_s = try g.adopt(try rowsFrom(x, 1, sparse_from, s));
+                const a = try indexInputs(&g, m, d, x_s, qr_s, view.v);
+                break :blk try g.adopt(try glm5.selectTokensTimed(s, a.q, a.w, a.cache, ix, m.profile));
+            };
             if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});
             const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0, m.pair_lossy.one_p and rows > 16) else null;
             const lat_out = nax orelse try glm5.sparseLatentAttention(s, q_abs, view.k, sel, q_scale, 64);

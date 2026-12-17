@@ -1860,6 +1860,7 @@ fn serialReference(p: *Pair(Metal), prompt: []const u32, ids: []u32, serial: []S
 
     p.options.fp8_tiles = true;
     p.options.dsa_rows = true;
+    p.options.dsa_tail = true;
     p.options.exact_rows = true;
     p.options.copy_enabled = true;
     p.options.kda_rows = true;

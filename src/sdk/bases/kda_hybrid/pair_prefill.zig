@@ -39,6 +39,8 @@ pub const Options = struct {
     join_attn: bool = false,
     join_proj: bool = false,
     dsa_rows: bool = false,
+    dsa_tail: bool = false,
+    dsa_top2: bool = false,
     kda_rows: bool = false,
     expert_rows: bool = false,
     router_rows: bool = false,
@@ -81,6 +83,8 @@ pub const Options = struct {
             .join_attn = env.one(.GLM5_TP_JOIN_ATTN),
             .join_proj = env.one(.GLM5_TP_JOIN_PROJ),
             .dsa_rows = env.one(.GLM5_TP_DSA_ROWS),
+            .dsa_tail = env.one(.GLM5_TP_DSA_TAIL),
+            .dsa_top2 = env.one(.GLM5_TP_DSA_TOP2),
             .kda_rows = env.one(.GLM5_TP_KDA_ROWS),
             .expert_rows = env.one(.GLM5_TP_EXPERT_ROWS),
             .router_rows = env.one(.GLM5_TP_ROUTER_ROWS),
@@ -142,7 +146,9 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return (@as(i32, @intFromBool(o.join_proj)) << 22) |
+        return (@as(i32, @intFromBool(o.dsa_top2)) << 24) |
+            (@as(i32, @intFromBool(o.dsa_tail)) << 23) |
+            (@as(i32, @intFromBool(o.join_proj)) << 22) |
             (@as(i32, @intFromBool(o.join_attn)) << 21) |
             (@as(i32, @intFromBool(o.draft4)) << 20) |
             (@as(i32, @intFromBool(o.draft_ahead)) << 19) |

@@ -39,7 +39,11 @@ const Array = mlx.mlx_array;
 
 fn releaseSlot(mp: *anyopaque, _: u32) callconv(.c) void {
     const m = host.of(mp);
-    if (m.dist != null) m.pair_state.deinit();
+    if (m.dist == null) return;
+    // The last speculative append can still be in flight when the trace samples layer 45.
+    if (m.pair_state.ahead.ctx != null and @import("../../env.zig").on(.STEP_TRACE))
+        _ = mlx.mlx_array_eval(m.pair_state.ahead);
+    m.pair_state.deinit();
 }
 
 fn noPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
@@ -222,6 +226,7 @@ test "glm5_next bill: a streaming pack bills its own decode room, a resident one
 }
 
 test {
+    _ = @import("dsa_cache.zig");
     _ = config;
     _ = fixture;
 }

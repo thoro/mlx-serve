@@ -1990,6 +1990,12 @@ pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
     log.info("[glm5-mtp] verify warmup complete ms={d}\n", .{total.read() / std.time.ns_per_ms});
 }
 
+// Only the explicit ID trace may disclose generated text. Keep the JSON inside a single log line.
+fn traceIds(a: std.mem.Allocator, ids: []const u32) !?[]u8 {
+    if (ids.len > 1024 or !std.mem.eql(u8, @import("../../../env.zig").span(.STEP_TRACE) orelse "", "ids")) return null;
+    return try std.json.Stringify.valueAlloc(a, ids, .{});
+}
+
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
 /// repeats it can continue the drafter's state (`adoptFor`). The oldest record goes first.
 pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32) void {
@@ -2006,6 +2012,10 @@ pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, gener
             var hash: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(generated), &hash, .{});
             log.info("[glm5-decode] prompt={d} generated={d} sha256={s}\n", .{ prompt.len, generated.len, std.fmt.bytesToHex(hash, .lower) });
+            if (traceIds(std.heap.c_allocator, generated) catch null) |payload| {
+                defer std.heap.c_allocator.free(payload);
+                log.info("[glm5-decode] ids={s}\n", .{payload});
+            }
         }
         return;
     };
@@ -3826,4 +3836,18 @@ test "glm5_next pair: the probe and live MTP mark a single prompt row as prefill
     try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
     config = .{ .mtp_override = true };
     try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
+}
+
+test "glm5_next pair: step trace only includes committed IDs when explicitly requested" {
+    const t = std.testing;
+    const env_mod = @import("../../../env.zig");
+    const plain = env_mod.override(.MLX_SERVE_DIAG, "step-trace");
+    defer plain.restore();
+    const ids = [_]u32{ 0, 154879, 1001 };
+    try t.expectEqual(null, try traceIds(t.allocator, &ids));
+    const detailed = env_mod.override(.MLX_SERVE_DIAG, "step-trace=ids");
+    defer detailed.restore();
+    const json = (try traceIds(t.allocator, &ids)).?;
+    defer t.allocator.free(json);
+    try t.expectEqualStrings("[0,154879,1001]", json);
 }
