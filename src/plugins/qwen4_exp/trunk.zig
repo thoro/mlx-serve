@@ -115,6 +115,7 @@ pub const Trunk = struct {
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     w8a8: @import("w8a8.zig").Bank = .{},
+    w4a4: bool = false,
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,

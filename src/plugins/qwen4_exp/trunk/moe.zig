@@ -19,6 +19,7 @@ const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
 const profile = @import("../../../engines/mlx/diag/profile.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const w4a4 = @import("../w4a4.zig");
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const ProfClock = profile.ProfClock;
 const decodeProfileEnabled = profile.decodeProfileEnabled;
@@ -695,6 +696,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 }
             }
         }
+        var fp4_act = false;
         if (fused_act == null and mapped_gate == null and input_view == null and mlx.cudaAvailable() and
             cfg.hidden_act == .silu and !cfg.swiglu_clamp and cfg.swiglu_limit == 0.0 and
             mw.up_expert_scale.ctx == null and
@@ -705,7 +707,11 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
             const fmt: @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").Format = if (gate_qp.mode == .nvfp4) .nvfp4 else .mxfp8;
             const gscale: ?mlx.mlx_array = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null;
-            fused_act = try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").gateUp(self.s, x_flat, row_map, sorted_inds, mw.switch_gate_w, mw.switch_gate_s, mw.switch_up_w, mw.switch_up_s, gscale, fmt);
+            fp4_act = self.w4a4 and fmt == .nvfp4 and down_qp.mode == .nvfp4 and gscale != null;
+            fused_act = if (fp4_act)
+                try w4a4.project(self.s, x_flat, sorted_inds, mw.switch_gate_w, mw.switch_gate_s, .{ .rows = row_map, .up = mw.switch_up_w, .scales = mw.switch_up_s, .global = gscale.? })
+            else
+                try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").gateUp(self.s, x_flat, row_map, sorted_inds, mw.switch_gate_w, mw.switch_gate_s, mw.switch_up_w, mw.switch_up_s, gscale, fmt);
         }
         var x_rep = input_view orelse mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_rep);
@@ -769,6 +775,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             null;
         if (int8_tiles) |tiles| {
             const out = try self.w8a8.expert(expert_act, mw.switch_down_w, null, tiles, self.s);
+            _ = mlx.mlx_array_free(down_3d);
+            down_3d = out;
+        } else if (fp4_act) {
+            const out = try w4a4.project(self.s, expert_act, sorted_inds, mw.switch_down_w, mw.switch_down_s, null);
             _ = mlx.mlx_array_free(down_3d);
             down_3d = out;
         } else if (paired) |value| {
