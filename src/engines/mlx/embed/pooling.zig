@@ -157,26 +157,40 @@ pub fn paddedRows(lengths: []u32, budget: usize, max_items: usize) usize {
     return rows;
 }
 
-/// An embedding pack's load-time warm-up (its decode-shape warm-up has no head to run): one 16-text batch, or with
-/// `full` (`--warmup-full`) batches of 16 to 128 texts, so the custom kernels compile and those row counts' GEMM
-/// shapes are tuned before the first request. Id 0 (a row every table has), positions within the declared limit.
-/// Returns rows.
+/// One 16-text batch, or 16 to 128 texts with `full`, plus short single texts for the GB10 padded path.
+/// Returns the rows forwarded through the whole model. Id 0 is present in every table.
 pub fn embedWarmup(xfm: *Transformer, full: bool) !usize {
     const a = std.heap.c_allocator;
     const len = warmupLen(xfm.config.max_position_embeddings);
-    const ids = try a.alloc(u32, len);
-    defer a.free(ids);
-    @memset(ids, 0);
+    const ids: [256]u32 = @splat(0);
     var total: usize = 0;
     const counts = [_]usize{ 16, 32, 48, 64, 128 };
     for (if (full) counts[0..] else counts[0..1]) |n| {
         const seqs = try a.alloc([]const u32, n);
         defer a.free(seqs);
-        for (seqs) |*q| q.* = ids;
+        for (seqs) |*q| q.* = ids[0..len];
         const rows = try computeEmbeddingsBatchWith(a, xfm, seqs, null);
         for (rows) |r| a.free(r);
         a.free(rows);
         total += n * len;
+    }
+    // The JIT and cuDNN plans live in this process, even when a warm marker skips the full sweep.
+    const limit = singleWarmupLimit(&xfm.config, embed_device.measured(xfm.s) and plugin_driver.paddedBytes(xfm) != 0);
+    for ([_]usize{ 1, 8, 16, 32, 64, 96, 128, 256 }) |n| {
+        if (n > limit) break;
+        a.free(try computeEmbedding(a, xfm, ids[0..n]));
+        total += n;
+    }
+    if (limit >= 16) {
+        defer _ = mlx.mlx_clear_cache();
+        // cuDNN keys each length separately. One attention call primes all layers at that length.
+        for (16..limit + 1) |n| {
+            var g = ops.Graph.init(a, xfm.s);
+            defer g.deinit();
+            const q = try warmHeads(&g, @intCast(n), 32);
+            const kv = try warmHeads(&g, @intCast(n), 8);
+            try ops.eval(try g.sdpa(q, kv, kv, 1.0 / @sqrt(128.0), .causal));
+        }
     }
     return total;
 }
@@ -185,6 +199,16 @@ pub fn embedWarmup(xfm: *Transformer, full: bool) !usize {
 /// only position 0, whatever the loaded position table holds.
 pub fn warmupLen(max_positions: u32) usize {
     return if (max_positions == 0) 1 else @min(232, @as(usize, max_positions));
+}
+
+fn singleWarmupLimit(cfg: *const model_mod.ModelConfig, padded: bool) usize {
+    if (!padded or cfg.num_attention_heads != 32 or cfg.num_key_value_heads != 8 or cfg.head_dim != 128) return 0;
+    return @min(cfg.max_position_embeddings, 256);
+}
+
+fn warmHeads(g: *ops.Graph, n: c_int, heads: c_int) !ops.Array {
+    // Strides are part of the plan key. Match the transposed views from qk_norm_rope_cuda.heads.
+    return g.transpose(try g.zeros(&.{ 1, n, heads, 128 }, .bfloat16), &.{ 0, 2, 1, 3 });
 }
 
 /// Each right-padded sequence's last real row, flat into `[lengths.len * max_len]`.
@@ -755,6 +779,34 @@ test "embedWarmup inputs: length within the declared positions, one position whe
     try testing.expectEqual(@as(usize, 128), warmupLen(128));
     try testing.expectEqual(@as(usize, 232), warmupLen(40960));
     try testing.expectEqual(@as(usize, 1), warmupLen(0));
+}
+
+test "embedWarmup: only a padded GB10 embedder with the measured heads warms single texts" {
+    var config = model_mod.ModelConfig{ .num_attention_heads = 32, .num_key_value_heads = 8, .head_dim = 128, .max_position_embeddings = 40960 };
+    try testing.expectEqual(0, singleWarmupLimit(&config, false));
+    try testing.expectEqual(256, singleWarmupLimit(&config, true));
+    config.max_position_embeddings = 17;
+    try testing.expectEqual(17, singleWarmupLimit(&config, true));
+    config.num_attention_heads = 16;
+    try testing.expectEqual(0, singleWarmupLimit(&config, true));
+    config.num_attention_heads = 32;
+    config.max_position_embeddings = 0;
+    try testing.expectEqual(0, singleWarmupLimit(&config, true));
+}
+
+test "embedWarmup: attention plans use the fused kernel's token-major strides" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for ([_]c_int{ 32, 8 }) |heads| {
+        const x = try warmHeads(&g, 17, heads);
+        try ops.eval(x);
+        try testing.expectEqualSlices(c_int, &.{ 1, heads, 17, 128 }, mlx.getShape(x));
+        const row: usize = @intCast(heads * 128);
+        const strides = mlx.arrayStridesIfAvailable(x) orelse return error.MissingStrides;
+        try testing.expectEqualSlices(usize, &.{ 17 * row, 128, row, 1 }, strides[0..4]);
+    }
 }
 
 test "pooling_cuda: trimmed last-token rows keep the zero signs of full MLX pooling" {
