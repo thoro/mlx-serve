@@ -105,14 +105,14 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         sch.queue_mu.unlock(sch.io);
     }
     // Small-RAM Macs bound the pool DURING the generation: the post-request clear below can't help mid-loop.
-    const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
+    const total = status.getTotalMemBytes();
+    const pool_cap = pool.forMediaJob(total);
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
     const cuda = mlx.cudaAvailable();
-    const limit = if (req.decision and cuda)
-        decisionCacheLimit(@import("../../../mlx/device.zig").device().cuda_cc, status.getAvailableMemBytes())
-    else
-        256 << 20;
+    const cc = if (req.decision and cuda) @import("../../../mlx/device.zig").device().cuda_cc else [2]u8{ 0, 0 };
+    const reserve = if (req.decision and cuda) status.osReserveBytes(total, mlx.weightsInDeviceMemory()) else 0;
+    var limit = if (req.decision and cuda) decisionCacheLimit(cc, status.getAvailableMemBytes(), reserve) else 256 << 20;
     var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(cuda, sch.gen_reserve_bytes);
     if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, decisionMemoryLimit(lim, active_before, limit));
@@ -129,7 +129,11 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     // of denoise/VAE/encoder buffers in one burst — without this, each
     // generation ratchets process RSS upward (observed ~100 GB by gen 2).
     var cached: usize = 0;
-    if (req.decision) _ = mlx.mlx_get_cache_memory(&cached);
+    if (req.decision) {
+        _ = mlx.mlx_get_cache_memory(&cached);
+        // Available memory already excludes the pool. Never credit it against the OS reserve.
+        if (cuda and cached != 0) limit = @min(limit, decisionCacheLimit(cc, status.getAvailableMemBytes(), reserve));
+    }
     if (shouldClearCache(req.decision, cached, limit)) _ = mlx.mlx_clear_cache();
     for (reqs) |r| {
         r.done_mu.lockUncancelable(sch.io);
@@ -165,9 +169,11 @@ fn genMemoryLimit(cuda: bool, est_peak: u64) ?usize {
 }
 
 /// Clearing synchronizes the CUDA free streams and trims the pools. Keep a warm
-/// decision's scratch on GB10 while it costs at most a quarter of available memory.
-fn decisionCacheLimit(cc: [2]u8, available: u64) usize {
-    return if (cc[0] == 12 and cc[1] == 1 and available >= 8 << 30) 2 << 30 else 256 << 20;
+/// decision's scratch on GB10 only with headroom above the OS reserve.
+fn decisionCacheLimit(cc: [2]u8, available: u64, reserve: u64) usize {
+    if (cc[0] != 12 or cc[1] != 1) return 256 << 20;
+    if (available <= reserve) return 0;
+    return if (available - reserve >= 8 << 30) 2 << 30 else 256 << 20;
 }
 
 /// MLX throttles the whole process. Other loaded models already count towards
@@ -227,19 +233,35 @@ test "genYieldEnabled: off on CUDA, on elsewhere" {
 }
 
 test "clef: only GB10 decisions with memory to spare retain the working buffers" {
-    try testing.expectEqual(2 << 30, decisionCacheLimit(.{ 12, 1 }, 16 << 30));
-    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 1 }, 2 << 30));
-    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 0 }, 16 << 30));
-    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 0, 0 }, 16 << 30));
+    try testing.expectEqual(2 << 30, decisionCacheLimit(.{ 12, 1 }, 16 << 30, 0));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 1 }, 2 << 30, 0));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 12, 0 }, 16 << 30, 0));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(.{ 0, 0 }, 16 << 30, 0));
 }
 
 test "clef: a co-resident model can already exceed a decision's MLX throttle" {
     const bill = 26 << 30;
     const active = 40 << 30;
-    const warm = decisionCacheLimit(.{ 12, 1 }, 16 << 30);
+    const warm = decisionCacheLimit(.{ 12, 1 }, 16 << 30, 0);
     try testing.expectEqual(42 << 30, decisionMemoryLimit(bill, active, warm));
     try testing.expectEqual(bill, decisionMemoryLimit(bill, bill - (3 << 30), warm));
     try testing.expectEqual((bill - (256 << 20)) + warm, decisionMemoryLimit(bill, bill - (256 << 20), warm));
-    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 1 }, 2 << 30)));
-    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 0 }, 16 << 30)));
+    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 1 }, 2 << 30, 0)));
+    try testing.expectEqual(bill, decisionMemoryLimit(bill, active, decisionCacheLimit(.{ 12, 0 }, 16 << 30, 0)));
+}
+
+test "clef: decision cache rechecks room above the OS reserve after the job" {
+    const gb10 = [2]u8{ 12, 1 };
+    const reserve = 8 << 30;
+    const before = decisionCacheLimit(gb10, 16 << 30, reserve);
+    try testing.expectEqual(2 << 30, before);
+    try testing.expectEqual(256 << 20, decisionCacheLimit(gb10, (16 << 30) - 1, reserve));
+    try testing.expectEqual(256 << 20, decisionCacheLimit(gb10, reserve + (512 << 20), reserve));
+    try testing.expectEqual(2 << 30, decisionCacheLimit(gb10, 8 << 30, 0));
+    const cached = 1536 << 20;
+    try testing.expect(!shouldClearCache(true, cached, before));
+    try testing.expect(shouldClearCache(true, cached, decisionCacheLimit(gb10, 15 << 30, reserve)));
+    for ([_]u64{ reserve, 7 << 30, 0 }) |available| {
+        try testing.expect(shouldClearCache(true, 1, decisionCacheLimit(gb10, available, reserve)));
+    }
 }
