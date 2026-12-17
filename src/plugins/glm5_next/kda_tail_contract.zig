@@ -126,6 +126,44 @@ const Data = struct {
         }
     }
 
+    fn underflow(d: *Data) void {
+        @memset(std.mem.asBytes(d), 0);
+        d.a1[0..2].* = .{ 1, 1 };
+        d.z1[0] = 1;
+        d.z1[64] = 1;
+        for (0..W) |j| {
+            const h = j / D;
+            const i = j % D;
+            const sign: f64 = if (h % 2 == 0) 1 else -1;
+            const tiny = sign * spec.fromBf16(@intCast(i));
+            const normal = sign * spec.fromBf16(@intCast(128 + i));
+            // Cancel normals within a GEMV lane and across lanes, covering both signs.
+            d.a2[j * D] = normal;
+            d.a2[j * D + 1] = -sign * 0x1p-126;
+            d.z2[j * D] = -normal;
+            d.z2[j * D + 64] = sign * 0x1p-126;
+
+            d.conv[C + j] = tiny;
+            d.conv[2 * C + j] = -tiny;
+            // Mix unit and small channels so the last Q/K scale can underflow.
+            const mixed = if (i % 2 == 0) 8 * normal else 1;
+            d.qkv[j] = if (h < 2) mixed else 1;
+            d.qkv[W + j] = if (h == 2 or h == 3) mixed else 0;
+            d.qkv[2 * W + j] = if (h < 2) tiny else if (i % 2 == 0) 1 else normal;
+            for (0..3) |p| d.weights[(p * W + j) * 4 + 3] = 1;
+            // Isolate decay with a zero key, including both sides of the F32 boundary.
+            d.state[j * D + i] = switch (h / 2) {
+                1 => 0,
+                2 => sign * 0x1p-149,
+                3 => sign * 0x1.fffffcp-127,
+                4 => sign * 0x1p-126,
+                5 => sign * 0x1p-122,
+                else => sign,
+            };
+            d.norm[i] = if (i % 2 == 0) 1 else @abs(normal);
+        }
+    }
+
     fn fill(d: *Data, mode: spec.Fill, seed: u64) void {
         if (mode == .stress) {
             @memset(std.mem.asBytes(d), 0);
@@ -362,14 +400,42 @@ fn same(step: usize, name: []const u8, want: Array, got: Array) !void {
     }
 }
 
+fn compareStep(c: *Case, g: *Graph, base: *tail.Inputs, i: usize) !void {
+    const want = try five(g, base.*);
+    const got = try tail.launch(g, H, c.x) orelse return error.SkipZigTest;
+    try @import("../../mlx/ops.zig").evalMany(&(want.result ++ got));
+    for (want.result, got, [_][]const u8{ "output", "conv", "state" }) |a, b, name| try same(i, name, a, b);
+    var geo = c.geometry(shape).?;
+    geo.out(&.{ 1, 1, W }, .bfloat16);
+    geo.out(&.{ 1, 1, W }, .bfloat16);
+    try c.rig.launch(c.launch, geo, &c.x.arrays());
+    try same(i, "a2", want.a, c.rig.output(3));
+    try same(i, "z2", want.z, c.rig.output(4));
+    base.conv_state = want.result[1];
+    base.state_in = want.result[2];
+    c.x.conv_state = got[1];
+    c.x.state_in = got[2];
+}
+
+test "glm5_next pair: KDA tail matches all five launches on subnormals and cancellation" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &projections };
+    defer c.deinit();
+    c.data = try t.allocator.create(Data);
+    c.data.?.underflow();
+    c.x = try c.data.?.bind(&c.rig);
+    var g = Graph.init(t.allocator, c.rig.stream());
+    defer g.deinit();
+    var base = c.x;
+    try compareStep(&c, &g, &base, 0);
+}
+
 test "glm5_next pair: KDA tail and gate projections match all five launches for 32 steps" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &projections };
     defer c.deinit();
-    var geo = c.geometry(shape).?;
-    geo.out(&.{ 1, 1, W }, .bfloat16);
-    geo.out(&.{ 1, 1, W }, .bfloat16);
     var prng = std.Random.DefaultPrng.init(5345);
     for ([_]bool{ true, false }) |cold| {
         try t.expect(try c.prepare(shape, .random, prng.random().int(u64)));
@@ -391,17 +457,7 @@ test "glm5_next pair: KDA tail and gate projections match all five launches for 
             base.a1 = c.x.a1;
             base.z1 = c.x.z1;
             base.b_in = c.x.b_in;
-            const want = try five(&g, base);
-            const got = try tail.launch(&g, H, c.x) orelse return error.SkipZigTest;
-            try @import("../../mlx/ops.zig").evalMany(&(want.result ++ got));
-            for (want.result, got, [_][]const u8{ "output", "conv", "state" }) |a, b, name| try same(i, name, a, b);
-            try c.rig.launch(c.launch, geo, &c.x.arrays());
-            try same(i, "a2", want.a, c.rig.output(3));
-            try same(i, "z2", want.z, c.rig.output(4));
-            base.conv_state = want.result[1];
-            base.state_in = want.result[2];
-            c.x.conv_state = got[1];
-            c.x.state_in = got[2];
+            try compareStep(&c, &g, &base, i);
         }
     }
 }

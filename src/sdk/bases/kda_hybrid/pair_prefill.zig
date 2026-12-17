@@ -121,6 +121,16 @@ pub const Options = struct {
     }
 };
 
+/// A subnormal sum of two BF16s is already an exact multiple of 2^-133. Widen it
+/// on the collective's CPU stream so the usual Metal cast decides how to flush it.
+pub fn finishKdaSum16(g: *ops.Graph, sum: mlx.mlx_array) !mlx.mlx_array {
+    const cs = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cs);
+    var cpu = ops.Graph.init(g.a, cs);
+    defer cpu.deinit();
+    return g.astype(try cpu.astype(sum, .float32), .bfloat16);
+}
+
 pub const Part = enum {
     embedding,
     mhc,

@@ -23,7 +23,8 @@ const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
-const GlmOptions = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+const glm_pair = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig");
+const GlmOptions = glm_pair.Options;
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
@@ -3464,9 +3465,15 @@ fn checkKdaBits(link: ?*const Link, s: mlx.mlx_stream) !void {
         const old = try gpu.astype(wide, .bfloat16);
         try evalOne(old);
         const direct = if (link) |l| try cpu.adopt(try l.allSum(if (l.rank == 0) left else right)) else try cpu.add(left, right);
-        try evalOne(direct);
+        const result = try glm_pair.finishKdaSum16(&gpu, direct);
+        try evalOne(result);
         const before = mlx.mlx_array_data_bfloat16(old) orelse return error.NoData;
-        const after = mlx.mlx_array_data_bfloat16(direct) orelse return error.NoData;
+        const after = mlx.mlx_array_data_bfloat16(result) orelse return error.NoData;
+        if (start == 512 * 512) {
+            const raw = mlx.mlx_array_data_bfloat16(direct) orelse return error.NoData;
+            const f = mlx.mlx_array_data_float32(wide) orelse return error.NoData;
+            std.debug.print("[dist-probe] KDA 0081 + 8080: f32={x:0>8} cast={x:0>4} sum16={x:0>4} final={x:0>4}\n", .{ @as(u32, @bitCast(f[0])), before[0], raw[0], after[0] });
+        }
         const n = @min(width, count - start);
         for (before[0..n], after[0..n], x[0..n], y[0..n]) |u, v, l, r| {
             if (u == v) continue;

@@ -100,7 +100,8 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
     const dist = &m.dist.?;
     const dtype = mlx.mlx_array_dtype(part);
     const dt = sumDtype(m.pair_options, rows, kind, dtype);
-    if (kind == .kda and rows == 1 and dt == .bfloat16 and !sum16_engaged) {
+    const kda_sum16 = kind == .kda and rows == 1 and dt == .bfloat16;
+    if (kda_sum16 and !sum16_engaged) {
         sum16_engaged = true;
         log.info("[glm5-decode] rank={d} kda_sum16 engaged\n", .{dist.rank});
     }
@@ -125,7 +126,12 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
     // A single row rounds the nine F32 expert sums inside the combine.
     if (kind == .expert and rows == 1) return full;
     // Wide mHC rounds a full F32 sum in the expand load. Deferred hcPre still needs BF16.
-    const result = if (dt == .bfloat16 or expandF32(m.pair_options, rows)) full else try g.astype(full, .bfloat16);
+    const result = if (kda_sum16)
+        try prefill.finishKdaSum16(g, full)
+    else if (dt == .bfloat16 or expandF32(m.pair_options, rows))
+        full
+    else
+        try g.astype(full, .bfloat16);
     if (m.profile) |p| try p.mark(.sum_cast, &.{result});
     return result;
 }
@@ -320,6 +326,57 @@ test "glm5_next pair: sum16 sends only a one-row BF16 KDA partial unchanged" {
             }
         }
     }
+}
+
+test "glm5_next pair: sum16 matches the wide KDA path at every signed subnormal" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Peer = struct {
+        fn add(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            if (mlx.mlx_array_dtype(.{ .ctx = x.ctx }) != mlx.mlx_array_dtype(.{ .ctx = ctx })) return .named(.failed, "wire dtype");
+            const cs = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(cs);
+            var y = mlx.mlx_array_new();
+            if (mlx.mlx_add(&y, .{ .ctx = x.ctx }, .{ .ctx = ctx }, cs) != 0) {
+                _ = mlx.mlx_array_free(y);
+                return .named(.failed, "add");
+            }
+            out.ctx = y.ctx;
+            return .ok;
+        }
+    };
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    // Cancel two normals down to 0..127 units of 2^-133 with either sign.
+    var a: [4096]u16 = undefined;
+    var b: [4096]u16 = undefined;
+    for (&a, &b, 0..) |*x, *y, i| {
+        const sign: u16 = if (i & 128 == 0) 0 else 0x8000;
+        x.* = sign | 0x0080 | @as(u16, @intCast(i % 128));
+        y.* = sign ^ 0x8080;
+    }
+    const part = try g.adopt(mlx.mlx_array_new_data(&a, &.{ 1, 1, a.len }, 3, .bfloat16));
+    const peer = try g.adopt(mlx.mlx_array_new_data(&b, &.{ 1, 1, b.len }, 3, .bfloat16));
+    var m = trunk.Model{
+        .c = undefined,
+        .s = s,
+        .caps = .{},
+        .embed = .{},
+        .head = .{},
+        .final_norm = .{},
+        .dist = .{ .world_size = 2, .all_sum = Peer.add, .all_gather = undefined },
+    };
+    m.dist.?.ctx = (try g.astype(peer, .float32)).ctx;
+    const wide = try sum(&g, &m, part, 1, 0, .kda);
+    const saved = sum16_engaged;
+    defer sum16_engaged = saved;
+    m.pair_options.kda_sum16 = true;
+    m.dist.?.ctx = peer.ctx;
+    const narrow = try sum(&g, &m, part, 1, 0, .kda);
+    try @import("../../mlx/ops.zig").evalMany(&.{ wide, narrow });
+    try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(wide).?[0..a.len], mlx.mlx_array_data_bfloat16(narrow).?[0..a.len]);
 }
 
 test {
