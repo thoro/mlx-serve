@@ -341,7 +341,7 @@ const exact = @import("bf16_rows.zig");
 
 fn project(m: *const Model, l: *const trunk.Linear, x: Array) !Array {
     if (m.pair_options.verifying and l.s.ctx == null) return exact.matmul(m, x, l.w);
-    return m.mm(l, x);
+    return pair.dsaInput(m, l, x);
 }
 
 fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, rows: usize) !Array {
@@ -372,9 +372,9 @@ fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, r
 
 /// Layer 45 history needs the latent, indexer key and pool gate only.
 pub fn history(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa) !Array {
-    const kv_a = try m.mm(&d.kv_a, x);
+    const kv_a = try pair.dsaInput(m, &d.kv_a, x);
     defer _ = mlx.mlx_array_free(kv_a);
-    return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history);
+    return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history, null);
 }
 
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
@@ -390,35 +390,103 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     const q_flat = try project(m, &d.q_b, q_resid);
     defer _ = mlx.mlx_array_free(q_flat);
     if (!m.pair_options.verifying or seq_len == 1)
-        return dsaProjected(m, sl, slot, x, d, layer, batch, seq_len, kv_a, q_resid, q_flat, .full);
+        return dsaProjected(m, sl, slot, x, d, layer, batch, seq_len, kv_a, q_resid, q_flat, .full, null);
 
-    // Advance the pools and select against each row's own prefix, including across the dense/sparse boundary.
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    const cache = sl.?;
+    const pos = cache.positions[slot];
+    const window = if (m.pair_options.dsa_rows) try appendDsa(&g, m, cache, slot, x, d, layer, kv_a, null, true) else null;
     var parts: [max_rows]Array = undefined;
-    for (0..@intCast(seq_len)) |i| {
+    for (parts[0..@intCast(seq_len)], 0..) |*part, i| {
         const r: c_int = @intCast(i);
-        var cache = sl.?;
-        cache.positions = &.{sl.?.positions[0] + @as(u32, @intCast(i))};
-        parts[i] = try g.adopt(try dsaProjected(
+        var row = cache;
+        const at = pos + @as(u32, @intCast(i));
+        row.positions = &.{at};
+        const end: c_int = @intCast(at + 1);
+        const prefix: ?DsaView = if (window) |view| .{
+            .k = try g.sliceAxis(view.k, 2, 0, end),
+            .v = try g.sliceAxis(view.v, 2, 0, end),
+        } else null;
+        part.* = try g.adopt(try dsaProjected(
             m,
-            cache,
+            row,
             0,
             try g.sliceAxis(x, 1, r, r + 1),
             d,
             layer,
             1,
             1,
-            try g.sliceAxis(kv_a, 1, r, r + 1),
+            if (window == null) try g.sliceAxis(kv_a, 1, r, r + 1) else .{},
             try g.sliceAxis(q_resid, 1, r, r + 1),
             try g.sliceAxis(q_flat, 1, r, r + 1),
             .partial,
+            prefix,
         ));
     }
     return pair.dsaOut(m, &d.o, try g.concat(parts[0..@intCast(seq_len)], 1));
 }
 
-fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: enum { full, history, partial }) !Array {
+const DsaView = struct { k: Array, v: Array };
+pub var test_window_appends: usize = 0;
+var window_logged = false;
+
+fn dsaKeys(g: *Graph, m: *const Model, d: *const trunk.Dsa, x: Array, kv_a: Array, qh: ?Array) !DsaView {
+    const lat = try g.adopt(try m.rmsNorm(kv_a, d.kv_a_norm));
+    if (qh) |q| if (m.profile) |p| try p.mark(.dsa_projection, &.{ q, lat });
+    const ik = try g.adopt(try m.mm(&d.idx_wk, x));
+    const key = try g.layerNorm(ik, d.idx_k_norm_w, d.idx_k_norm_b, 1e-6);
+    const gate = try g.matmul(try g.astype(x, .float32), d.idx_gate_t);
+    return .{ .k = lat, .v = try g.concat(&.{ key, try g.astype(gate, mlx.mlx_array_dtype(key)) }, -1) };
+}
+
+fn appendDsa(g: *Graph, m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, kv_a: Array, qh: ?Array, window: bool) !DsaView {
+    const cfg = m.c;
+    const offset: c_int = if (sl) |cache| @intCast(cache.positions[slot]) else 0;
+    const keys = if (!window) try dsaKeys(g, m, d, x, kv_a, qh) else blk: {
+        // Keep the indexer projections at one row. A completed pool can read its whole tail before any append.
+        var lat: [max_rows]Array = undefined;
+        var idx: [max_rows]Array = undefined;
+        const n: usize = @intCast(mlx.getShape(x)[1]);
+        for (0..n) |i| {
+            const r: c_int = @intCast(i);
+            const row = try dsaKeys(g, m, d, try g.sliceAxis(x, 1, r, r + 1), try g.sliceAxis(kv_a, 1, r, r + 1), null);
+            lat[i] = row.k;
+            idx[i] = row.v;
+        }
+        break :blk DsaView{ .k = try g.concat(lat[0..n], 1), .v = try g.concat(idx[0..n], 1) };
+    };
+    const pool: c_int = @intCast(cfg.dsa_index_kpool);
+    const n_prev = @min(offset, pool - 1);
+    const prev = if (n_prev == 0) keys.v else blk: {
+        var cached = try sl.?.view(slot, layer, m.s);
+        defer cached.deinit();
+        const end = mlx.getShape(cached.v)[2];
+        const tail = try g.sliceAxis(cached.v, 2, end - n_prev, end);
+        break :blk try g.reshape(tail, &.{ mlx.getShape(x)[0], n_prev, -1 });
+    };
+    const pooled = try g.adopt(try glm5.withPooledKeys(m.s, prev, keys.v, d.idx_ape, offset, .{
+        .topk = @intCast(cfg.dsa_index_topk),
+        .kpool = pool,
+        .heads = @intCast(cfg.dsa_index_heads),
+        .head_dim = @intCast(cfg.dsa_index_head_dim),
+    }));
+    const k = try g.expandDims(keys.k, 1);
+    const v = try g.expandDims(pooled, 1);
+    const cache = sl orelse return .{ .k = k, .v = v };
+    var stored = try cache.append(slot, layer, k, v, m.s);
+    defer stored.deinit();
+    if (window) {
+        if (@import("builtin").is_test) test_window_appends += 1;
+        if (!window_logged) {
+            window_logged = true;
+            @import("../../sdk/util/log.zig").info("[glm5-decode] rank={d} dsa_rows engaged\n", .{m.dist.?.rank});
+        }
+    }
+    return .{ .k = try g.keep(stored.k), .v = try g.keep(stored.v) };
+}
+
+fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: enum { full, history, partial }, prepared: ?DsaView) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = if (sl) |cache| cache.positions[slot] else 0;
@@ -437,69 +505,9 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
         try mlx.check(mlx.mlx_transpose_axes(&qh, q4, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
     }
 
-    const lat = try m.rmsNorm(kv_a, d.kv_a_norm);
-    defer _ = mlx.mlx_array_free(lat);
-    var lat4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lat4);
-    try mlx.check(mlx.mlx_reshape(&lat4, lat, &[_]c_int{ batch, 1, seq_len, r }, 4, s));
-
-    if (output != .history) if (m.profile) |p| try p.mark(.dsa_projection, &.{ qh, lat4 });
-    // Indexer key (LayerNorm) and pool gate (f32 projection, stored in the key's dtype).
-    const ik = try m.mm(&d.idx_wk, x);
-    defer _ = mlx.mlx_array_free(ik);
-    var ikn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ikn);
-    try mlx.check(mlx.mlx_fast_layer_norm(&ikn, ik, d.idx_k_norm_w, d.idx_k_norm_b, 1e-6, s));
-    var xf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xf);
-    try mlx.check(mlx.mlx_astype(&xf, x, .float32, s));
-    var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
-    try mlx.check(mlx.mlx_matmul(&gate, xf, d.idx_gate_t, s));
-    var gate_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate_c);
-    try mlx.check(mlx.mlx_astype(&gate_c, gate, mlx.mlx_array_dtype(ikn), s));
-    var idx_new = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(idx_new);
-    {
-        const parts = [_]Array{ ikn, gate_c };
-        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var cat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cat);
-        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, -1, s));
-        try mlx.check(mlx.mlx_reshape(&idx_new, cat, &[_]c_int{ batch, 1, seq_len, 2 * ihd }, 4, s));
-    }
-
-    // A row that completes a pool stores the pool's key (`glm5.withPooledKeys`).
-    const idx_rows = blk: {
-        var rows3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rows3);
-        try mlx.check(mlx.mlx_reshape(&rows3, idx_new, &[_]c_int{ batch, seq_len, 2 * ihd }, 3, s));
-        const kpool: c_int = @intCast(cfg.dsa_index_kpool);
-        const n_prev: c_int = @min(@as(c_int, @intCast(offset)), kpool - 1);
-        var prev = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prev);
-        if (n_prev > 0) {
-            var cached = try sl.?.view(slot, layer, s);
-            defer cached.deinit();
-            const vsh = mlx.getShape(cached.v);
-            var tail = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tail);
-            try mlx.check(mlx.mlx_slice(&tail, cached.v, &[_]c_int{ 0, 0, vsh[2] - n_prev, 0 }, 4, &[_]c_int{ vsh[0], vsh[1], vsh[2], vsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-            try mlx.check(mlx.mlx_reshape(&prev, tail, &[_]c_int{ batch, n_prev, 2 * ihd }, 3, s));
-        } else _ = mlx.mlx_array_set(&prev, rows3);
-        const pooled = try glm5.withPooledKeys(s, prev, rows3, d.idx_ape, @intCast(offset), .{ .topk = @intCast(cfg.dsa_index_topk), .kpool = kpool, .heads = ih, .head_dim = ihd });
-        defer _ = mlx.mlx_array_free(pooled);
-        var r4 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&r4, pooled, &[_]c_int{ batch, 1, seq_len, 2 * ihd }, 4, s));
-        break :blk r4;
-    };
-    defer _ = mlx.mlx_array_free(idx_rows);
-    // A teacher-forced head starts with empty history at each depth and leaves the trunk cache alone.
-    var stored = if (sl) |cache| try cache.append(slot, layer, lat4, idx_rows, s) else null;
-    defer if (stored) |*v| v.deinit();
-    const view: struct { k: Array, v: Array } = if (stored) |v| .{ .k = v.k, .v = v.v } else .{ .k = lat4, .v = idx_rows };
+    var g = Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const view = prepared orelse try appendDsa(&g, m, sl, slot, x, d, layer, kv_a, if (output == .history) null else qh, false);
     if (output == .history) return glm5.withDependency(view.k, view.v);
     if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));

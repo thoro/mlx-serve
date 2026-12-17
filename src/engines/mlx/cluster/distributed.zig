@@ -705,7 +705,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8, MTP depth, copied drafts, exact BF16 rows and JACCL sum settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8, MTP depth, copied drafts, exact BF16 rows, FP8 tiles, DSA rows and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -2814,6 +2814,7 @@ const PairState = struct {
         bin.count += 1;
         bin.accepted += r.accepted;
         bin.ns += ns;
+        if (env.on(.STEP_TRACE)) log.info("[glm5-mtp] generation={d} round={d} rows={d} accepted={d} elapsed_ns={d}\n", .{ p.generation, p.rounds, r.rows, r.accepted, ns });
     }
 
     fn canQueue(p: *const PairState, f: *const abi.Forward, pos: usize, bell_open: bool) bool {
@@ -5267,4 +5268,39 @@ test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
     var opts = GlmOptions.read();
     try opts.applyPlan("{\"glm_submit\":1,\"glm_mtp_depth\":2,\"mtp\":true}");
     try t.expect(opts.copy_enabled);
+}
+
+test "glm5_next pair: verify switches default off and must agree independently" {
+    const t = std.testing;
+    const a = env.override(.GLM5_TP_FP8_TILES, null);
+    defer a.restore();
+    const b = env.override(.GLM5_TP_DSA_ROWS, null);
+    defer b.restore();
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(0, hello[6] & (3 << 14));
+    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS }, 14..) |key, bit| {
+        const on = env.override(key, "1");
+        defer on.restore();
+        try t.expectEqual(1 << bit, Hello.glmOptions() ^ hello[6]);
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
+    }
+}
+
+test "glm5_next pair: warm every verify width on one scratch generation and release both ranks" {
+    const t = std.testing;
+    var p: PairState = .{ .depth = 1, .copy_enabled = true };
+    try p.accept(p.message(2048, 0, .prefill, .last_row, 0));
+    var seen: [PairState.max_rows]bool = @splat(false);
+    for (GlmOptions.warm_rows) |width| {
+        try t.expect(!seen[width - 1]);
+        seen[width - 1] = true;
+        const pos = p.position -| (p.verify_rows -| 1);
+        try p.accept(p.message(@intCast(width), pos, .verify, .all_rows, if (width > 2) -1 else 0));
+        try p.verified(width);
+    }
+    try t.expect(std.mem.allEqual(bool, &seen, true));
+    try p.accept(p.message(0, p.position, .decode, .none, 0));
+    try t.expectEqual(0, p.position);
+    try p.accept(p.message(2, 0, .prefill, .all_rows, 0));
+    try t.expectEqual(2, p.generation);
 }

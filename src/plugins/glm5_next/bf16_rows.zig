@@ -14,6 +14,7 @@ var kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
 var logged: [max_rows - 1]u8 = @splat(0);
 pub var test_launches: usize = 0;
+pub var test_last_width: usize = 0;
 
 pub fn supported(k: usize, n: usize) bool {
     // MLX changes the lane layout for short K and splits K for narrow outputs.
@@ -36,7 +37,7 @@ const Call = struct {
         return y;
     }
 
-    fn tile(c: Call, x: Array) !Array {
+    pub fn run(c: Call, x: Array) !Array {
         if (kernel == null) {
             const iv = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
             defer _ = mlx.mlx_vector_string_free(iv);
@@ -63,13 +64,20 @@ const Call = struct {
         var g = Graph.init(std.heap.c_allocator, c.s);
         defer g.deinit();
         const w = try g.transpose(c.wt, &.{ 1, 0 });
-        if (@import("builtin").is_test) test_launches += 1;
+        if (@import("builtin").is_test) {
+            test_launches += 1;
+            test_last_width = @intCast(r);
+        }
         return @import("../../sdk/quant/fp8_block128.zig").applyKernel(kernel.?, cfg, &.{ x, w }, c.s);
     }
 };
 
 /// One weight read for the whole verify window.
 pub fn project(s: mlx.mlx_stream, x: Array, wt: Array) !?Array {
+    return projectFor(s, x, wt, false);
+}
+
+fn projectFor(s: mlx.mlx_stream, x: Array, wt: Array, pad: bool) !?Array {
     const sh = mlx.getShape(x);
     const w = mlx.getShape(wt);
     if ((sh.len != 2 and !(sh.len == 3 and sh[0] == 1)) or w.len != 2 or
@@ -80,7 +88,8 @@ pub fn project(s: mlx.mlx_stream, x: Array, wt: Array) !?Array {
     if (mlx.arrayStridesIfAvailable(wt)) |st| {
         if (st[0] != 1 or st[1] != w[0]) return null;
     }
-    return try (Call{ .s = s, .wt = wt }).tile(x);
+    const call: Call = .{ .s = s, .wt = wt };
+    return if (pad) try @import("verify_rows.zig").tiled(s, x, max_rows, call) else try call.run(x);
 }
 
 /// Pair verify only. Return an owned array with the same shape and words as one MLX matmul per row.
@@ -88,7 +97,7 @@ pub fn matmul(m: *const trunk.Model, x: Array, wt: Array) !Array {
     const sh = mlx.getShape(x);
     const rows = sh[sh.len - 2];
     if (m.pair_options.exact_rows and rows >= 2 and rows <= max_rows and m.dist != null and m.dist.?.world_size == 2) {
-        if (try project(m.s, x, wt)) |y| {
+        if (try projectFor(m.s, x, wt, m.pair_options.copy_enabled)) |y| {
             const w = mlx.getShape(wt);
             const bit: u8 = switch (w[1]) {
                 12288 => 1,

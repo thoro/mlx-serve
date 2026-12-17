@@ -1960,6 +1960,33 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     return out.round;
 }
 
+/// The shell slot is scratch. The prompt joins the worker and the sweep crosses the sparse indexer's boundary.
+pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
+    const b = xfm.plugin orelse return error.NotPluginServed;
+    const peer = b.dist_peer orelse return error.DistWorkerNotJoined;
+    if (peer.glm_pair == null or !peer.glm_pair.?.copy_enabled or nativeStages(xfm) == 0) return error.NoMtpHead;
+    const total = @import("../../../sdk/util/io_util.zig").Stopwatch.init(io);
+    try xfm.resetCache();
+    var ctx = xfm.defaultCtx();
+    defer settle.release(xfm, &ctx);
+    ctx.prefill = true;
+    ctx.last_row_logits = true;
+    const ids: [2048]i32 = @splat(0);
+    const input = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(input);
+    _ = mlx.mlx_array_free(try xfm.forwardWith(&ctx, input));
+    ctx.prefill = false;
+    const drafts: [rounds.MAX_DRAFTS]u32 = @splat(0);
+    for (@import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.warm_rows) |rows| {
+        const start = total.read();
+        const r = try nativeRound(xfm, &ctx, 0, .{ .cap = rows - 1, .copy = if (rows > 2) drafts[0 .. rows - 1] else &.{} });
+        if (r.rows != rows) return error.GlmPairRows;
+        log.info("[glm5-mtp] warm rows={d} elapsed_us={d}\n", .{ rows, (total.read() - start) / std.time.ns_per_us });
+    }
+    try xfm.resetCache();
+    log.info("[glm5-mtp] verify warmup complete ms={d}\n", .{total.read() / std.time.ns_per_ms});
+}
+
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
 /// repeats it can continue the drafter's state (`adoptFor`). The oldest record goes first.
 pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32) void {

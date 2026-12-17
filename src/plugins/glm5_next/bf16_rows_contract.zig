@@ -232,7 +232,7 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
     var m: trunk.Model = undefined;
     m.s = s;
     m.dist = .{ .world_size = 2, .all_sum = undefined, .all_gather = undefined };
-    m.pair_options = .{ .exact_rows = true };
+    m.pair_options = .{ .exact_rows = true, .copy_enabled = true };
     const fast = h == 1 and bf.supported(k, n);
     for (1..bf.max_rows + 1) |rows| {
         var step = g.scope();
@@ -251,9 +251,14 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
         }
         const got = try step.adopt(try bf.matmul(&m, a, wt));
         try t.expectEqual(@as(usize, @intFromBool(fast and rows >= 2)), bf.test_launches - before);
+        if (fast and rows >= 2) try t.expectEqual(std.math.ceilPowerOfTwoAssert(usize, rows), bf.test_last_width);
         try t.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
         const ref = try words(want);
         try t.expectEqualSlices(u16, ref, try words(got));
+        if (fast and !std.math.isPowerOfTwo(rows)) {
+            const unpadded = try step.adopt(try bf.project(s, a, wt) orelse return error.KernelDeclined);
+            try t.expectEqualSlices(u16, try words(unpadded), try words(got));
+        }
         if (fast and rows == 1) {
             const tiled = try step.adopt(try bf.project(s, a, wt) orelse return error.KernelDeclined);
             try t.expectEqual(@as(usize, 1), bf.test_launches - before);

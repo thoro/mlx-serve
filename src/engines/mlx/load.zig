@@ -845,6 +845,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         };
     }
 
+    if (params.config.glm_fp8 and params.config.glm_mtp_depth != 0 and env.one(.GLM5_TP_COPY)) {
+        params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
+        try plugin_driver.warmGlmPair(xfm_ptr, sch.io);
+    }
+
     // ── Phase 05: install everything onto the LoadedModel entry, mark
     //    ready, and update the scheduler's borrowed views. The registry
     //    mutex guards the state transition + `current_resident_bytes`

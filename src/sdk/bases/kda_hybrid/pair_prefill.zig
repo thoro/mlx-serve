@@ -19,6 +19,8 @@ pub const Lossy = struct {
 pub const Options = struct {
     pub const max_submit = 8;
     pub const max_depth = 3;
+    // A one-row verify clears the shifted history, so it must run last.
+    pub const warm_rows = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1 };
     submit: u8 = 0,
     kda_sum16: bool = false,
     kda_tail: bool = false,
@@ -33,6 +35,8 @@ pub const Options = struct {
     profile: bool = false,
     direct: bool = false,
     exact_rows: bool = false,
+    fp8_tiles: bool = false,
+    dsa_rows: bool = false,
     lossy: Lossy = .{},
     half: bool = false,
     reuse: bool = false,
@@ -66,6 +70,8 @@ pub const Options = struct {
             .profile = env.on(.GLM5_TP_PROFILE),
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .exact_rows = env.one(.GLM5_TP_EXACT_ROWS),
+            .fp8_tiles = env.one(.GLM5_TP_FP8_TILES),
+            .dsa_rows = env.one(.GLM5_TP_DSA_ROWS),
             .lossy = .{
                 .one_p = env.on(.GLM5_TP_DSA_ONE_P) and @import("../../../mlx/device.zig").device().nax,
                 .int8 = env.on(.GLM5_TP_KDA_INT8) and @import("../../../mlx/device.zig").device().nax,
@@ -122,7 +128,9 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return (@as(i32, @intFromBool(o.copy_enabled)) << 13) |
+        return (@as(i32, @intFromBool(o.dsa_rows)) << 15) |
+            (@as(i32, @intFromBool(o.fp8_tiles)) << 14) |
+            (@as(i32, @intFromBool(o.copy_enabled)) << 13) |
             (@as(i32, @intFromBool(o.exact_rows)) << 12) |
             @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
             (@as(i32, @intFromBool(o.profile)) << 2) | (@as(i32, @intFromBool(o.direct)) << 3) |

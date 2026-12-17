@@ -1525,6 +1525,35 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         for (&p.ranks, &caches[i]) |*rank, *cache| cache.* = try rank.cache(a, s);
     }
 
+    p.options.fp8_tiles = true;
+    p.options.dsa_rows = true;
+    p.options.exact_rows = true;
+    p.options.copy_enabled = true;
+    // A second sweep on fresh state must request only Metal specializations exercised at load.
+    const fp8 = @import("../../sdk/quant/fp8_dynamic.zig");
+    var variants = fp8.TestVariants.init(t.allocator);
+    defer variants.deinit();
+    fp8.test_variants = &variants;
+    defer fp8.test_variants = null;
+    var warmed: usize = 0;
+    for (0..2) |pass| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.options.overlap = true;
+        const dummy: [16]u32 = @splat(0);
+        for (@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.warm_rows) |width| {
+            p.live = .{ .mode = .round, .depth = width - 1, .copy = if (width > 2) dummy[1..width] else &.{} };
+            try p.run(dummy[0..1], &.{});
+            const round = p.live.?.result[0];
+            try t.expectEqual(width, round.rows);
+            try keepRows(&p, round.n, s);
+        }
+        p.options.overlap = false;
+        try t.expect(variants.count() > 0);
+        if (pass == 0) warmed = variants.count() else try t.expectEqual(warmed, variants.count());
+    }
+
     var got: [16]Scores = undefined;
     for (2..17) |width| {
         try resetPair(&p);
@@ -1533,13 +1562,32 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         p.options.overlap = true;
         p.live.?.mode = .verify;
         for (0..21) |i| {
+            const forward = @import("table_forward.zig");
+            const before = forward.test_window_appends;
             try p.run(ids[i..][0..width], got[0..width]);
+            try t.expectEqual(2, forward.test_window_appends - before);
             for (got[0..width], serial[i..][0..width]) |*x, *y| try expectWords(y, x);
             try expectSaved(&p, caches[i..][0..width], s);
             try keepRows(&p, 1, s);
         }
         p.options.overlap = false;
     }
+
+    try t.expectEqual(warmed, variants.count());
+    // The untiled chain must give the same words and request a new specialization.
+    try resetPair(&p);
+    p.live = .{};
+    _ = try p.last(&prompt);
+    p.options.fp8_tiles = false;
+    p.options.dsa_rows = false;
+    p.live.?.mode = .verify;
+    try p.run(ids[0..3], got[0..3]);
+    for (got[0..3], serial[0..3]) |*x, *y| try expectWords(y, x);
+    try expectSaved(&p, caches[0..3], s);
+    try t.expect(variants.count() > warmed);
+    p.options.fp8_tiles = true;
+    p.options.dsa_rows = true;
+    fp8.test_variants = null;
 
     for (1..4) |d| for (0..d + 1) |accepted| {
         try resetPair(&p);
@@ -1603,7 +1651,6 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     }
 
     // A changed continuation forces each rollback. The next layer-45 round and sixteen steps must stay greedy.
-    p.options.copy_enabled = true;
     for ([_]usize{ 8, 16 }) |width| for (1..width + 1) |keep| {
         try resetPair(&p);
         p.live = .{};

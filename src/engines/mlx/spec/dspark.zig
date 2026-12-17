@@ -230,19 +230,19 @@ fn nativeBlock(self: *const Generator) u32 {
 const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0 };
 
 // The load sweep starts with plain steps, which discard the pair's shifted head inputs.
-// Use the 512-token pair estimates in milliseconds, interpolated between widths.
+// Warm pair estimates in milliseconds, including the dense FP8 tiles.
 pub fn glmCopyPolicy(depth: u32) DflashPol {
     var ladder: spec_rounds.Ladder = .{
-        .plain = 18.05,
-        .copies = .{ 18.05, 23.2, 27.2, 30.3, 34.4, 38.5, 42.45, 46.4, 50.2, 54.05, 57.9, 61.7, 65.5, 69.3, 73.1, 76.9 },
+        .plain = 17.9,
+        .copies = .{ 17.9, 23.1, 28.1, 31.9, 42.3, 44.3, 46.4, 52.5, 58.8, 63.4, 68.1, 71.7, 79.9, 81.8, 86.3, 92.3 },
         .drafts = @splat(std.math.inf(f32)),
         .block = depth,
     };
-    ladder.drafts[0..4].* = .{ 19.2, 24.3, 29.5, 33.7 };
+    ladder.drafts[0..4].* = .{ 19.2, 24.3, 30.4, 35.4 };
     var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
     // Give eight-token matches the same starting chance as longer copies, then learn separately.
     ctl.copy.hit[0] = ctl.copy.hit[1];
-    // The gain at sixteen rows is below the usual 2% tie even on a perfect copy.
+    // Compare the best copy rate against the head without a tie discount.
     ctl.copy.tie = 0;
     return .{ .rounds = ctl };
 }
@@ -1902,7 +1902,7 @@ test "glm5_next pair: copy rounds start at eight matches and respect the newest 
     try t.expectEqual(.draft, chooseNative(ctl, 2, .{ .suffix = 7, .draft = match.draft }, true).kind);
     for (0..20) |_| ctl.copy.observe(32, 15, 15);
     const long: [15]u32 = @splat(9);
-    try t.expectEqual(15, chooseNative(ctl, 2, .{ .suffix = 32, .draft = &long }, true).drafts);
+    try t.expectEqual(14, chooseNative(ctl, 2, .{ .suffix = 32, .draft = &long }, true).drafts);
     const cap = capAcceptedForTokenBudget(15, 97, 100);
     try t.expectEqual(2, chooseNative(ctl, 2, .{ .suffix = 32, .draft = long[0..cap] }, true).drafts);
     for (0..40) |_| ctl.acc.observe(2, 0, false);
@@ -1915,8 +1915,8 @@ test "glm5_next pair: copy rounds start at eight matches and respect the newest 
 test "glm5_next pair: copy rounds can price three layer 45 drafts" {
     const ctl = glmCopyPolicy(3).rounds.?;
     try testing.expectEqual(3, chooseNative(&ctl, 3, null, true).drafts);
-    try testing.expectEqual(@as(f32, 29.5), ctl.ladder.drafts[2]);
-    try testing.expectEqual(@as(f32, 33.7), ctl.ladder.drafts[3]);
+    try testing.expectEqual(@as(f32, 30.4), ctl.ladder.drafts[2]);
+    try testing.expectEqual(@as(f32, 35.4), ctl.ladder.drafts[3]);
 }
 
 // Probe 3 edit_rename: token IDs, layer 45 triples, then engine.py traces (source, hex width and kept).
@@ -1932,9 +1932,9 @@ test "glm5_next pair: copy rounds with replacements replay every edit_rename dec
     };
     const Case = struct { depth: u32, map: bool, head: u32, copies: u32, kept: u32 };
     for ([_]Case{
-        .{ .depth = 2, .map = true, .head = 56, .copies = 63, .kept = 780 },
-        .{ .depth = 3, .map = true, .head = 52, .copies = 62, .kept = 767 },
-        .{ .depth = 2, .map = false, .head = 160, .copies = 77, .kept = 464 },
+        .{ .depth = 2, .map = true, .head = 56, .copies = 69, .kept = 774 },
+        .{ .depth = 3, .map = true, .head = 52, .copies = 67, .kept = 763 },
+        .{ .depth = 2, .map = false, .head = 160, .copies = 84, .kept = 457 },
     }) |case| {
         const flag = env.override(.GLM5_TP_COPY_MAP, if (case.map) "1" else null);
         defer flag.restore();

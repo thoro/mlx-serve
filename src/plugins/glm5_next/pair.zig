@@ -13,6 +13,7 @@ const device = @import("../../mlx/device.zig");
 const Graph = @import("../../mlx/ops.zig").Graph;
 const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
+const Dense = @import("verify_rows.zig").Dense;
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const probe = @import("mtp_probe.zig");
@@ -141,14 +142,40 @@ fn weight(l: anytype) fp.Weight {
     return .{ .codes = l.w, .grid = l.s };
 }
 
+var tiles_logged = false;
+
+fn useTiles(m: *const trunk.Model, rows: c_int) bool {
+    if (!m.pair_options.fp8_tiles or rows < 2 or rows > max_rows or m.dist == null) return false;
+    if (!tiles_logged) {
+        tiles_logged = true;
+        log.info("[glm5-decode] rank={d} fp8_tiles engaged\n", .{m.dist.?.rank});
+    }
+    return true;
+}
+
+pub fn dsaInput(m: *const trunk.Model, l: *const trunk.Linear, x: Array) !Array {
+    const sh = mlx.getShape(x);
+    if (m.dist == null or sh.len != 3 or sh[0] != 1 or !useTiles(m, sh[1]) or l.ext != null or
+        l.s.ctx == null or l.lora_count != 0 or !fp.claims(l.w, l.s)) return m.mm(l, x);
+    const rows = sh[1];
+    var g = Graph.init(std.heap.c_allocator, m.s);
+    defer g.deinit();
+    const c: Dense = .{ .s = m.s, .w = weight(l), .dtype = .bfloat16 };
+    const y = try g.adopt(try c.project(try g.reshape(x, &.{ rows, -1 })));
+    return g.escape(try g.reshape(y, &.{ 1, rows, -1 }));
+}
+
 /// The column-split DSA output is already the rank partial.
 pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
-    const q = try g.adopt(try fp.quantizeFor(row, false, if (m.pair_options.direct) .direct else .baseline, m.s));
-    const part = try g.adopt(try fp.project(q, weight(o), null, null, 0, transport(m.pair_options, rows), m.s));
+    const c: Dense = .{ .s = m.s, .w = weight(o), .dtype = transport(m.pair_options, rows) };
+    const part = if (useTiles(m, rows)) try g.adopt(try c.project(row)) else blk: {
+        const q = try g.adopt(try fp.quantizeFor(row, false, if (m.pair_options.direct) .direct else .baseline, m.s));
+        break :blk try g.adopt(try fp.project(q, c.w, null, null, 0, c.dtype, m.s));
+    };
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
 
@@ -165,6 +192,12 @@ fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) 
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
+fn densePartials(g: *Graph, m: *const trunk.Model, row: Array, w: anytype, prompt: moe.Prompt) !Array {
+    if (!useTiles(m, mlx.getShape(row)[0])) return partials(g, row, null, w, prompt);
+    const c: Dense = .{ .s = g.s, .w = weight(w.gate), .up = weight(w.up), .down = weight(w.down), .dtype = prompt.dtype };
+    return g.adopt(try c.project(row));
+}
+
 fn expertVectors(g: *Graph, routed: Array, shared: Array, rows: c_int, k: c_int) !Array {
     return g.reshape(try g.concat(&.{
         try g.reshape(routed, &.{ rows, k, -1 }),
@@ -174,7 +207,7 @@ fn expertVectors(g: *Graph, routed: Array, shared: Array, rows: c_int, k: c_int)
 
 fn verifyExperts(g: *Graph, m: *const trunk.Model, li: usize, w: anytype, x: Array, ids: Array, rows: c_int, k: c_int) !Array {
     const cut = if (m.pair_options.overlap and rows >= 8) @divTrunc(rows, 2) else 0;
-    const shared = try partials(g, x, null, &w.shared.?, .{});
+    const shared = try densePartials(g, m, x, &w.shared.?, .{});
     if (cut == 0) {
         const routed = try partials(g, x, ids, w, .{});
         return sum(g, m, try expertVectors(g, routed, shared, rows, k), rows, li, .expert);
@@ -199,7 +232,7 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
     const dense: fp.Gemm = if (mode == .direct) .direct else .baseline;
     const y = switch (mlp.*) {
         .dense => |*w| blk: {
-            const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
+            const local = try densePartials(&g, m, row, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
             break :blk try sum(&g, m, local, rows, li, .dense);
         },
@@ -236,7 +269,7 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
                 const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
                 if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
                 const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
-                const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
+                const shared = try densePartials(&g, m, row, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
                 if (rows > 1) {
                     // Weight the F32 slots locally before narrowing the combined vector for transport.
                     const local = if (m.pair_options.combine(@intCast(rows)))
@@ -432,6 +465,7 @@ test "glm5_next pair: sum16 matches the wide KDA path at every signed subnormal"
 
 test {
     _ = probe;
+    _ = Dense;
     _ = @import("../../sdk/bases/kda_hybrid/pair_state.zig");
 }
 

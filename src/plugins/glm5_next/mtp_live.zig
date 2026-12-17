@@ -107,6 +107,8 @@ pub fn verify(g: *Graph, m: *trunk.Model, sl: slots.Slots, ids: Array) !struct {
 }
 
 fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
+    const trace = @import("../../env.zig").on(.STEP_TRACE);
+    const clock = if (trace) @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io()) else undefined;
     var g = Graph.init(alloc, m.s);
     defer g.deinit();
     const sl: slots.Slots = .{ .ops = f.cache_ops orelse return error.GlmPairCache, .caches = f.caches.slice(), .positions = f.positions.slice() };
@@ -157,13 +159,18 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
         try g.argmax(try g.where(.{ .ctx = f.suppress_mask.ctx }, try g.scalar(-std.math.inf(f32), .float32), logits), -1, false)
     else
         raw;
+    // Submit before timing the final wait. Earlier collectives can already be in flight.
+    if (trace) try ops.asyncMany(&.{ both, masked });
+    const built = if (trace) clock.read() else 0;
     try ops.evalMany(&.{ both, masked });
+    const waited = if (trace) clock.read() - built else 0;
     const data = mlx.mlx_array_data_uint32(both) orelse return error.NoData;
     const picks = mlx.mlx_array_data_uint32(masked) orelse return error.NoData;
     const n: usize = 2 * (d + 1);
     if (data[0] != data[n]) return error.GlmPairIdMismatch;
     const result = try decide(pos, f.tokens.slice()[0], data[1..n], data[n + 1 .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
-    if (copied and (!state.copy_logged or @import("../../env.zig").on(.STEP_TRACE))) {
+    if (trace) @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited });
+    if (copied and (!state.copy_logged or trace)) {
         @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} copy engaged pos={d} rows={d} copied={d}\n", .{ m.dist.?.rank, pos, result.rows, d });
         state.copy_logged = true;
     }
