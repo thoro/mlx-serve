@@ -480,9 +480,8 @@ pub fn qsaMaskBatched(self: *Trunk, slots: []const *ForwardCtx, qk: mlx.mlx_arra
     return concatAxis0(self.s, padded);
 }
 
-/// Fast path for batched S=1 decode on GPU: packs ring key shifts (up to 24 slots), batches
-/// query norm + RoPE once across all N slots, and packs pure-SIMD block scoring + radix top-k
-/// selection in balanced chunks of up to 12 slots. Returns false to fall back to the serial loop.
+/// Batched S=1 decode packs ring shifts, query norm and block selection.
+/// Returns false to fall back to the serial loop.
 fn qsaMaskBatchedFast(
     self: *Trunk,
     slots: []const *ForwardCtx,
@@ -507,7 +506,8 @@ fn qsaMaskBatchedFast(
     const strides3 = [_]c_int{ 1, 1, 1 };
     const strides4 = [_]c_int{ 1, 1, 1, 1 };
 
-    const packed_cuda = indexer_cuda.enabled(self.s) and N <= @import("decode_slots_cuda.zig").max_slots and
+    const cuda_max_slots = @import("decode_slots_cuda.zig").max_slots;
+    const packed_cuda = indexer_cuda.enabled(self.s) and N <= cuda_max_slots and
         cfg.head_dim == 256 and ratio == 4 and budget == 2048 and qsaBatchedGatherOn(1);
     if (!qsaBatchedIndexerSlotsEnabled() or seq_len != 1 or N < 2 or n_idx != 4 or idx_hd != 128 or
         (!mlx.streamIsGpu(self.s) and !packed_cuda) or mlx.mlx_array_dtype(qk) != .bfloat16 or
@@ -671,13 +671,27 @@ fn qsaMaskBatchedFast(
     for (slots, 0..) |sc, i| {
         rope_offs[i] = sc.qsa_pos_base + offsets[i] + (if (sc.mrope_pos != null) sc.mrope_delta else 0);
     }
-    const offs_arr = mlx.mlx_array_new_data(rope_offs.ptr, &[_]c_int{@intCast(N)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(offs_arr);
     const use_yarn = self.yarnActive();
+    const base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
     const freqs: mlx.mlx_array = if (use_yarn) self.rope_freqs_yarn.? else .{ .ctx = null };
-    var q_rope_all = mlx.mlx_array_new();
+    var q_rope_all: mlx.mlx_array = .{};
     defer _ = mlx.mlx_array_free(q_rope_all);
-    try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope_all, qt_all, rope_dims, false, .{ .value = cfg.rope_theta, .has_value = !use_yarn }, 1.0, offs_arr, freqs, self.s));
+    if (packed_cuda) {
+        // MLX's batched CUDA RoPE can round a BF16 coordinate across the top-k cutoff.
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        var rows: [cuda_max_slots]mlx.mlx_array = undefined;
+        for (rope_offs, 0..) |offset, i| {
+            const j: c_int = @intCast(i);
+            const row = try g.sliceAxis(qt_all, 0, j, j + 1);
+            rows[i] = try g.call(mlx.mlx_fast_rope, .{ row, rope_dims, false, base, 1.0, offset, freqs });
+        }
+        q_rope_all = try concatAxis0(self.s, rows[0..N]);
+    } else {
+        const offs_arr = mlx.mlx_array_new_data(rope_offs.ptr, &[_]c_int{@intCast(N)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(offs_arr);
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope_all, qt_all, rope_dims, false, base, 1.0, offs_arr, freqs, self.s));
+    }
     if (use_yarn) try self.yarnScaleRotated(&q_rope_all, rope_dims);
 
     // 4. Packed score + top-k select in balanced chunks of up to 12 sparse slots.
@@ -1626,4 +1640,109 @@ test "clef QSA mask declines partial contexts and unsupported block geometry" {
     try std.testing.expect(!fits(4114, 1030, 4, 512));
     try std.testing.expect(!fits(4114, 1028, 4, 256));
     try std.testing.expect(!fits(4114, 2057, 2, 512));
+}
+
+test "qwen4_exp qsa_slots_cuda: 32-slot indexer matches per-row RoPE at the top-512 cutoff" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !Trunk.gb10()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = @import("../../../mlx/ops.zig").Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var cache = try @import("../../../engines/mlx/kv/cache.zig").KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var state: @import("../qwen4_exp.zig").Qwen4State = undefined;
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    t.outside = null;
+    t.qwen4 = &state;
+    t.cuda_decode_offsets = null;
+    t.config = .{
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .rope_theta = 10_000_000,
+        .rms_norm_eps = 1e-6,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+    };
+    t.rope_freqs_yarn = null;
+    t.qsa_consts = .{};
+    defer t.qsa_consts.deinit();
+    t.qsa_score_bank_builds = 0;
+
+    const n = 32;
+    const qk = try g.ones(&.{ n, 1, 640 }, .bfloat16);
+    const ring = try g.zeros(&.{ 1, QSA_RING_ROWS, 128 }, .bfloat16);
+    var norm: [128]u16 = @splat(0);
+    norm[4] = 0x3f44;
+    norm[36] = 0x3ed5;
+    norm[7] = 0x3dca;
+    norm[39] = 0xbe90;
+    norm[64] = 0x3f80;
+    norm[65] = 0x3f80;
+    var fa: FullAttnWeights = undefined;
+    fa.idx_q_norm = try g.adopt(mlx.mlx_array_new_data(&norm, &.{128}, 1, .bfloat16));
+
+    // Block 511 scores halfway between adjacent BF16 values of the rotated coordinate read by block 512.
+    var offsets = [_]usize{ 4708, 4846 };
+    var pools: [2]mlx.mlx_array = undefined;
+    for (&pools, 0..) |*pool, i| {
+        var keys: [513][128]u16 = @splat(@splat(0));
+        for (keys[0..511]) |*key| key[64] = 0x3f80;
+        keys[511][64] = if (i == 0) 0x3a7c else 0x3941;
+        keys[511][65] = if (i == 0) 0x3600 else 0x3500;
+        keys[512][if (i == 0) 36 else 39] = 0x3f80;
+        const prefix = try g.adopt(mlx.mlx_array_new_data(&keys, &.{ 1, 513, 128 }, 3, .bfloat16));
+        pool.* = try g.padAxis(prefix, 1, 0, @intCast(offsets[i] / 4 - 513));
+    }
+
+    var ids: [2][n][512]i32 = undefined;
+    for (&ids, 0..) |*picks, arm| {
+        const saved = env.override(.MLX_SERVE_CUDA_QSA_SLOTS, if (arm == 0) null else "1");
+        defer saved.restore();
+        try testing.expectEqual(arm == 1, indexer_cuda.enabled(s));
+        var entries: [n]SSMCacheEntry = undefined;
+        var ctxs: [n]ForwardCtx = undefined;
+        var slots: [n]*ForwardCtx = undefined;
+        for (&slots, 0..) |*slot, i| {
+            const j = i % 2;
+            entries[i] = .{
+                .conv_state = .{},
+                .ssm_state = .{},
+                .initialized = false,
+                .aux_state = g.escape(ring),
+                .qsa_hist_rows = @intCast(offsets[j]),
+                .qsa_pooled = g.escape(pools[j]),
+            };
+            ctxs[i] = .{
+                .cache = &cache,
+                .moe_seq_offset = &offsets[j],
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .qsa_entry = &entries[i],
+            };
+            slot.* = &ctxs[i];
+        }
+        defer for (&entries) |*e| history.ssmFreeQsaState(e);
+        const mask = try t.qsaMaskBatched(&slots, qk, &fa, 0);
+        defer _ = mlx.mlx_array_free(mask);
+        defer for (ctxs) |ctx| {
+            _ = mlx.mlx_array_free(ctx.qsa_blocks);
+            _ = mlx.mlx_array_free(ctx.qsa_mask);
+        };
+        for (ctxs, picks) |ctx, *row| {
+            try testing.expect(ctx.qsa_blocks.ctx != null);
+            try testing.expectEqual(512, mlx.mlx_array_size(ctx.qsa_blocks));
+            try mlx.check(mlx.mlx_array_eval(ctx.qsa_blocks));
+            @memcpy(row, mlx.mlx_array_data_int32(ctx.qsa_blocks).?[0..512]);
+        }
+    }
+    try testing.expectEqualSlices(i32, &.{ ids[0][0][511], ids[0][1][511] }, &.{ ids[1][0][511], ids[1][1][511] });
+    for (ids[0], ids[1]) |want, got| {
+        try testing.expectEqual(511, want[511]);
+        try testing.expectEqualSlices(i32, &want, &got);
+    }
 }
