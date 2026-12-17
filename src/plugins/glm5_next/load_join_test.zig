@@ -189,7 +189,10 @@ fn loadRank(spec: RankSpec, pins: ?[]const rank_pack.Pin) !void {
         try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(f));
     for ([_]@TypeOf(moe.gate){ moe.gate, moe.up, moe.down }, 0..) |bank, i| {
         const fp = try rank_weights.Fp8.of(bank);
-        try testing.expectEqualSlices(i32, if (i == 2) &.{ e, h, w } else &.{ e, w, h }, fp.shape);
+        const n = if (i == 2) h else w;
+        const k = if (i == 2) w else h;
+        const tiled = try @import("../../sdk/quant/fp8_block128_gemv.zig").ExpertTiles.shape(e, n, k);
+        try testing.expectEqualSlices(i32, if (@import("../../env.zig").on(.GLM5_TP_TILED)) &tiled else &.{ e, n, k }, fp.shape);
     }
     if (pins != null) {
         const bank = try rank_weights.Fp8.of(moe.down);

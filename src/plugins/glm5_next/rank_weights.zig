@@ -8,6 +8,8 @@ const Weights = @import("../../sdk/weights/resident.zig").Weights;
 const info = if (@import("builtin").is_test) std.debug.print else @import("../../sdk/util/log.zig").info;
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const config = @import("config.zig");
+const ExpertTiles = @import("../../sdk/quant/fp8_block128_gemv.zig").ExpertTiles;
+const Options = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
 const pack = @import("rank_pack.zig");
 const env = @import("../../env.zig");
 const system = @import("../../sdk/util/system.zig");
@@ -68,6 +70,10 @@ pub const Fp8 = struct {
             mlx.mlx_array_dtype(proj.s) != .float32) return error.GlmDtype;
         const w = mlx.getShape(proj.w);
         const g = mlx.getShape(proj.s);
+        if (w.len == 5) {
+            _ = ExpertTiles.grid(w, g) orelse return error.InvalidFp8Layout;
+            return .{ .codes = proj.w, .grid = proj.s, .shape = w };
+        }
         if ((w.len != 2 and w.len != 3) or g.len != w.len or (w.len == 3 and w[0] != g[0])) return error.GlmScaleGrid;
         for (w[w.len - 2 ..], g[g.len - 2 ..]) |d, s| if (d <= 0 or @mod(d, 128) != 0 or @divExact(d, 128) != s) return error.GlmScaleGrid;
         return .{ .codes = proj.w, .grid = proj.s, .shape = w };
@@ -132,16 +138,24 @@ pub fn load(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, options: pack.Opt
     var weights = Weights.init(a);
     errdefer weights.deinit();
     const sink = Sink{ .weights = &weights, .gpu = (try host.Host.process()).gpu(), .rank = options.sh.?.rank, .guard = guard };
-    const bill = try pack.read(a, io, dir, options, pins, sink);
+    const opts = Options.read();
+    try opts.validate();
+    var layout = options;
+    layout.tiled = opts.tiled;
+    const bill = try pack.read(a, io, dir, layout, pins, sink);
     try guard.check(bill.split);
     return weights;
 }
+
+pub var test_warmed: usize = 0;
 
 pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     if (ctx.span != null) return error.DistTensorPartMismatch;
     const c = config.of(ctx.parsed);
     const widths = try pack.Widths.init(c, .{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     const dist = ctx.distOps();
+    const opts = Options.read();
+    try opts.validate();
     if (dist) |d| {
         if (d.size < @sizeOf(abi.DistOps) or d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
             return error.DistTensorPartMismatch;
@@ -168,27 +182,40 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     const head = mlx.getShape(m.head.w);
     if (head.len != 2 or head[0] != widths.vocab_rows or head[1] != c.hidden_size or mlx.mlx_array_dtype(m.head.w) != .bfloat16)
         return error.GlmRankGeometry;
-    if (m.mtp != null) try trunk.readyHead(m);
+    if (m.mtp) |head_weights| {
+        try trunk.readyHead(m);
+        try checkMlp(head_weights.moe, opts.tiled);
+    }
     for (m.layers) |layer| switch (layer.mlp) {
-        .dense => |d| try checkMlp(d),
+        .dense => |d| try checkMlp(d, false),
         .moe => |moe| {
-            try checkMlp(moe);
-            try checkMlp(moe.shared orelse return error.GlmBankGeometry);
+            try checkMlp(moe, opts.tiled);
+            try checkMlp(moe.shared orelse return error.GlmBankGeometry, false);
         },
     };
     const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
     try guard.require(stats.available, 0);
     if (dist) |d| {
         m.dist = d.*;
-        m.pair_options = .read();
+        m.pair_options = opts;
+        if (mlx.streamIsGpu(m.s)) {
+            const timer = @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+            const count = try @import("pair.zig").warmPrompt(m);
+            if (@import("builtin").is_test) test_warmed = count;
+            info("[glm5-rank] rank={d} prompt_variants={d} warm_us={d}\n", .{ d.rank, count, timer.read() / 1000 });
+            try guard.check(0);
+        }
     }
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;
 }
 
-fn checkMlp(mlp: anytype) !void {
-    inline for (.{ "gate", "up", "down" }) |key| _ = try Fp8.of(@field(mlp, key));
+fn checkMlp(mlp: anytype, tiled: bool) !void {
+    inline for (.{ "gate", "up", "down" }) |key| {
+        const bank = try Fp8.of(@field(mlp, key));
+        if ((bank.shape.len == 5) != tiled) return error.InvalidFp8Layout;
+    }
 }
 
 pub fn report(m: *const trunk.Model, rank: u32) void {

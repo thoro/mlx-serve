@@ -720,6 +720,13 @@ const Metal = struct {
         var v: abi.Verdict = .{};
         var ctx: abi.LoadCtx = .{ .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
         m.model = glm.table.load(&ctx, &v) orelse return error.GlmPairLoad;
+        const env = @import("../../env.zig");
+        if (env.on(.GLM5_TP_TILED)) {
+            const wrong = env.override(.GLM5_TP_TILED, "0");
+            defer wrong.restore();
+            try t.expect(glm.table.load(&ctx, &v) == null);
+            try t.expectEqualStrings("InvalidFp8Layout", v.why.slice());
+        }
         ctx.tp_rank ^= 1;
         try t.expect(glm.table.load(&ctx, &v) == null);
         try t.expectEqualStrings("DistTensorPartMismatch", v.why.slice());
@@ -919,5 +926,54 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
             _ = try greedy(got);
             try t.expect(diff(got, want) <= bound);
         }
+    }
+}
+
+test "glm5_next pair: both ranks warm the selected prompt variants at load" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
+    const env = @import("../../env.zig");
+    const weights = @import("rank_weights.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
+    defer t.allocator.free(stack);
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    defer direct.restore();
+    const split = env.override(.GLM5_TP_SPLIT_BANKS, "1");
+    defer split.restore();
+    const combine = env.override(.GLM5_TP_COMBINE, "1");
+    defer combine.restore();
+    const fuse = env.override(.GLM5_TP_MHC_FUSE, "1");
+    defer fuse.restore();
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const bf16 = env.override(.GLM5_TP_BF16, "1");
+    defer bf16.restore();
+    var prompt: [35]u32 = undefined;
+    for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
+    var reference: [prompt.len + 1]Scores = undefined;
+    for ([_]bool{ false, true }) |tiled| {
+        const tile = env.override(.GLM5_TP_TILED, if (tiled) "1" else "0");
+        defer tile.restore();
+        var pair: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .options = .read() };
+        var loaded: usize = 0;
+        defer for (pair.ranks[0..loaded]) |*m| m.close();
+        for (&pair.ranks, 0..) |*m, r| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const pins = try fixture.numeric(tmp.dir);
+            const rank: u32 = @intCast(r);
+            try fixture.split(tmp.dir, .{ .rank = rank, .size = 2 }, &pins);
+            weights.test_warmed = 0;
+            try m.open(tmp.dir, &pins, pair.ops(rank), s);
+            loaded += 1;
+            // Quantize, sort, one or two (run table, gate/up, down), three dense, combine and four mHC.
+            try t.expectEqual(@as(usize, if (tiled) 13 else 16), weights.test_warmed);
+        }
+        var rows: [prompt.len + 1]Scores = undefined;
+        try pair.run(&prompt, rows[0..prompt.len]);
+        rows[prompt.len] = try pair.step(17);
+        if (tiled) try t.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&rows)) else reference = rows;
     }
 }

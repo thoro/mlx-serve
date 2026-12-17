@@ -11,6 +11,7 @@ const glm = @import("../../sdk/weights/glm5_cut.zig");
 const cutter = @import("../../sdk/weights/dist_cut.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const ExpertTiles = @import("../../sdk/quant/fp8_block128_gemv.zig").ExpertTiles;
 const buffer_bytes = 4 << 20;
 const mtp_prefix = "model.language_model.layers.45.";
 const expert_marker = ".mlp.experts.";
@@ -102,6 +103,7 @@ pub const Options = struct {
     vision: bool = false,
     mtp: ?bool = null,
     require_cut: bool = false,
+    tiled: bool = false,
 };
 
 pub const Family = enum { embedding, head, norms, mhc, kda, dsa, indexer, dense, router, shared, experts, mtp, vision };
@@ -178,6 +180,7 @@ const Pages = struct {
     file: Io.File,
     io: Io,
     buf: []u8,
+    scratch: []u8 = &.{},
     start: u64 = 0,
     len: usize = 0,
 
@@ -213,6 +216,21 @@ const Read = struct {
         const buf = try sink.buffer(r.dest);
         if (buf.len != r.dest.bytes) return error.GlmBankGeometry;
         const dst = buf[r.offset..][0 .. r.runs * r.take];
+        if (r.bank_layer != null and r.dest.ndim == 5) {
+            const k = @as(usize, @intCast(r.dest.dims[2])) * 128;
+            if (k * 32 > pages.scratch.len or dst.len % (k * 32) != 0 or (r.runs != 1 and r.take != k)) return error.GlmBankGeometry;
+            const rows = pages.scratch[0 .. k * 32];
+            for (0..dst.len / rows.len) |group| {
+                const off = group * rows.len;
+                if (r.runs == 1) {
+                    try pages.copy(r.pos + r.skip + off, rows, sink);
+                } else for (0..32) |i| {
+                    try pages.copy(r.pos + r.skip + 2 * (off + i * k), rows[i * k ..][0..k], sink);
+                }
+                try ExpertTiles.pack(dst[off..][0..rows.len], rows, k);
+            }
+            return;
+        }
         for (0..r.runs) |i| {
             try pages.copy(r.pos + r.skip + i * 2 * r.take, dst[i * r.take ..][0..r.take], sink);
         }
@@ -343,7 +361,12 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
             if (std.mem.eql(u8, key, mtp_prefix ++ "eh_proj.weight")) head = true;
             bill.add(key, f, tensor.runs * tensor.take);
             if (!loading) continue;
-            const r = try target(strings.allocator(), tensor, key, base, options.experts);
+            var r = try target(strings.allocator(), tensor, key, base, options.experts);
+            if (options.tiled and r.bank_layer != null and r.dest.dtype == .F8_E4M3) {
+                const dims = r.dest.dims;
+                r.dest.dims = try ExpertTiles.shape(dims[0], dims[1], dims[2]);
+                r.dest.ndim = 5;
+            }
             if (r.bank_layer) |layer| pending[layer] += 1;
             src.reads.appendAssumeCapacity(r);
         }
@@ -360,7 +383,9 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
                 if (std.c.fcntl(src.file.handle, std.c.F.NOCACHE, @as(c_int, 1)) != 0 or
                     std.c.fcntl(src.file.handle, std.c.F.RDAHEAD, @as(c_int, 0)) != 0) return error.NoCacheFcntl;
             }
-            var pages: Pages = .{ .file = src.file, .io = io, .buf = buf };
+            // Borrow one group of 32 rows from the page buffer, keeping the load budget fixed.
+            const end = if (options.tiled) buffer_bytes - 32 * 4096 else buf.len;
+            var pages: Pages = .{ .file = src.file, .io = io, .buf = buf[0..end], .scratch = buf[end..] };
             for (src.reads.items) |r| {
                 try r.fill(&pages, sink);
                 if (r.bank_layer) |layer| {
@@ -666,4 +691,44 @@ test "glm5_next pair: a distributed load requires a marked cut" {
     try t.expectError(error.GlmPairNeedsCut, read(t.allocator, t.io, tmp.dir, opts, &pins, null));
     try fixture.split(tmp.dir, opts.sh.?, &pins);
     _ = try read(t.allocator, t.io, tmp.dir, opts, &pins, null);
+}
+
+test "glm5_next rank pack: tile only routed codes on either rank and preserve every scale and byte count" {
+    for (0..2) |r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.write(tmp.dir, true);
+        const sh: Shard = .{ .rank = @intCast(r), .size = 2 };
+        var opt: Options = .{ .sh = sh, .experts = 3, .vision = true, .mtp = true };
+        var plain = Buffers.init();
+        defer plain.deinit();
+        const bill = try read(t.allocator, t.io, tmp.dir, opt, &pins, &plain);
+        opt.tiled = true;
+        for ([_]bool{ false, true }) |cut| {
+            if (cut) try fixture.split(tmp.dir, sh, &pins);
+            var tiled = Buffers.init();
+            defer tiled.deinit();
+            try t.expectEqualDeep(bill, try read(t.allocator, t.io, tmp.dir, opt, &pins, &tiled));
+            var it = plain.data.iterator();
+            var banks: usize = 0;
+            while (it.next()) |e| {
+                const name = e.key_ptr.*;
+                const src = e.value_ptr.*;
+                const dst = tiled.data.get(name).?;
+                if (std.mem.indexOf(u8, name, expert_marker) == null or !std.mem.endsWith(u8, name, ".weight")) {
+                    try t.expectEqualSlices(u8, src, dst);
+                    continue;
+                }
+                banks += 1;
+                const k: usize = if (std.mem.endsWith(u8, name, "down_proj.weight")) 256 else 128;
+                for (src, 0..) |v, i| {
+                    const row = i / k;
+                    const j = (row / 32 * k + (i % k) / 128 * 128) * 32 + row % 32 * 128 + i % 128;
+                    if (v != dst[j]) return error.WrongExpertTile;
+                }
+                if (k == 256) try t.expect(!std.mem.eql(u8, src, dst));
+            }
+            try t.expectEqual(6, banks);
+        }
+    }
 }

@@ -13,6 +13,7 @@ pub const Options = struct {
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
+    tiled: bool = false,
     mhc_fuse: bool = false,
     half: bool = false,
     reuse: bool = false,
@@ -25,6 +26,7 @@ pub const Options = struct {
             .profile = env.on(.GLM5_TP_PROFILE),
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
+            .tiled = env.on(.GLM5_TP_TILED),
             .mhc_fuse = env.on(.GLM5_TP_MHC_FUSE),
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
@@ -32,9 +34,13 @@ pub const Options = struct {
         };
     }
 
+    pub fn validate(o: Options) !void {
+        if (o.tiled and !(o.direct and o.split_banks)) return error.GlmTiledNeedsDirectSplit;
+    }
+
     pub fn gemm(o: Options, rows: u32, nax: bool) fp.Gemm {
         if (!nax or rows <= 16) return .baseline;
-        if (o.direct and o.split_banks) return if (rows < 4096) .staged else .split;
+        if (o.direct and o.split_banks) return if (!o.tiled and rows < 3072) .staged else .split;
         if (o.direct) return .direct;
         if (!o.half) return .baseline;
         return if (o.reuse) .reuse else .half;
@@ -50,7 +56,8 @@ pub const Options = struct {
     }
 
     pub fn wire(o: Options) i32 {
-        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) + 8 * @as(i32, @intFromBool(o.direct));
+        return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
+            8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -250,9 +257,9 @@ test "glm5_next pair: split banks pick run widths per span without changing the 
     const split = env.override(.GLM5_TP_SPLIT_BANKS, "1");
     defer split.restore();
     const opts = Options.read();
-    const first = opts.split(8191);
+    const first = opts.split(6143);
     try t.expectEqual(.staged, opts.gemm(first, true));
-    try t.expectEqual(.split, opts.gemm(8191 - first, true));
+    try t.expectEqual(.split, opts.gemm(6143 - first, true));
     try t.expectEqual(.baseline, (Options{ .split_banks = true }).gemm(2048, true));
     try t.expectEqual(.baseline, opts.gemm(16, true));
     try t.expectEqual(.baseline, opts.gemm(2048, false));
@@ -276,4 +283,30 @@ test "glm5_next pair: mHC fusion starts at 4096 rows in each span independently"
     try t.expect(opts.fuseMhc(4096, 4096));
     try t.expect(opts.fuseMhc(8192, 4096));
     try t.expect(!opts.fuseMhc(8192, 4088));
+}
+
+test "glm5_next pair: tiled banks require direct split kernels and advertise their layout" {
+    const t = std.testing;
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    defer direct.restore();
+    const banks = env.override(.GLM5_TP_SPLIT_BANKS, "1");
+    defer banks.restore();
+    const base = Options.read();
+    const tile = env.override(.GLM5_TP_TILED, "1");
+    defer tile.restore();
+    const opts = Options.read();
+    try opts.validate();
+    try t.expectEqual(base.wire() | 16, opts.wire());
+    try t.expectEqual(.baseline, opts.gemm(16, true));
+    for ([_]u32{ 17, 1024, 2048, 3071, 3072, 8192 }) |n| {
+        try t.expectEqual(.split, opts.gemm(n, true));
+        try t.expectEqual(.direct, opts.gemm(n, true).kernel(0));
+    }
+    try t.expectError(error.GlmTiledNeedsDirectSplit, (Options{ .tiled = true, .direct = true }).validate());
+    device.device_override = .{ .nax = true, .os = .{ 26, 6 } };
+    try t.expectError(error.GlmTiledNeedsDirectSplit, Options.read().validate());
 }

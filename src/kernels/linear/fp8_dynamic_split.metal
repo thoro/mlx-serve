@@ -4,7 +4,7 @@ constexpr uint BANKS = LIMIT ? 2 : 1, RT = STAGED ? 2 : 1;
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const uint bank = sg % BANKS, part = sg / BANKS;
 const uint tile = threadgroup_position_in_grid.z, base = threadgroup_position_in_grid.y * 32;
-const uint blocks = x_shape[1] / 33, K = blocks * 128, n = w_shape[ROUTES ? 1 : 0];
+const uint blocks = x_shape[1] / 33, K = blocks * 128, n = TILED ? w_shape[1] * 32 : w_shape[ROUTES ? 1 : 0];
 uint expert = 0, start = tile * 32 * RT, end = x_shape[0];
 if constexpr (ROUTES != 0) {
     uint hi = w_shape[0];
@@ -34,7 +34,7 @@ alignas(128) threadgroup uchar ws[STAGED ? BANKS * WT : 1];
 threadgroup float ups[LIMIT ? RT * 32 * 32 : 1];
 float acc[32] = {};
 for (uint b = 0; b < blocks; ++b) {
-    const size_t wi = first * K + b * 128;
+    const size_t wi = first * K + size_t(b) * (TILED ? 4096 : 128);
     if constexpr (STAGED) {
         // Even a completely idle row tile copies weights and participates in both barriers.
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -58,8 +58,8 @@ for (uint b = 0; b < blocks; ++b) {
         else fp8_dot<16, threadgroup metal::metal_fp8_e4m3_format>(xp, wp, K, 128, live, c);
     } else {
         const device uchar* wp = (bank ? up : w) + wi;
-        if (live > 16) fp8_block<32>(xp, wp, K, live, c);
-        else fp8_block<16>(xp, wp, K, live, c);
+        if (live > 16) fp8_block<32>(xp, wp, K, TILED ? 128 : K, live, c);
+        else fp8_block<16>(xp, wp, K, TILED ? 128 : K, live, c);
     }
     const size_t si = first / 128 * blocks + b;
     const float sw = bank ? us[si] : sc[si];

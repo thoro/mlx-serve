@@ -15,7 +15,7 @@ const uint job = thread_position_in_grid.z;
 const uint slot = ROUTES && ids_shape[0] > ROUTES ? order[job] : job;
 const uint expert = ROUTES ? ids[slot] : 0;
 const uint first = LIMIT ? slot / (ROUTES ? ROUTES : 1) : slot;
-const uint n = w_shape[ROUTES ? 1 : 0];
+const uint n = TILED ? w_shape[1] * 32 : w_shape[ROUTES ? 1 : 0];
 const uint blocks = SPLIT ? SPLIT : x_shape[1];
 if (ROUTES && expert >= uint(w_shape[0])) {
     if (!ks && lane < COLS) y[slot * n + col + lane] = T(as_type<float>(0x7fc00000u));
@@ -25,12 +25,12 @@ const size_t row = size_t(expert) * n + col;
 const uint owner = lane / LANES;
 float acc[OUT] = {};
 for (uint b = ks; b < blocks; b += KS) {
-    const size_t wi = (row * blocks + b) * 32 + lane;
+    const size_t wi = TILED ? row / 32 * 32 * blocks * 32 + size_t(b) * 1024 + row % 32 * 32 + lane : (row * blocks + b) * 32 + lane;
     const size_t si = (row / 128) * blocks + b;
     float f[OUT][4];
     #pragma unroll
     for (uint c = 0; c < COLS; ++c) {
-        const size_t at = wi + c * blocks * 32;
+        const size_t at = wi + c * (TILED ? 32 : blocks * 32);
         fp8r_dq4(((const device uint*)w)[at], 1.0f, f[c]);
         if constexpr (LIMIT != 0) fp8r_dq4(((const device uint*)up)[at], 1.0f, f[COLS + c]);
     }

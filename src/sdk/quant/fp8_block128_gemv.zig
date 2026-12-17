@@ -18,6 +18,7 @@ pub const Grid = struct {
     n: c_int,
     k: c_int,
     experts: ?c_int = null,
+    tiled: bool = false,
 
     pub fn of(w: []const c_int, s: []const c_int) ?Grid {
         if ((w.len != 2 and w.len != 3) or s.len != w.len) return null;
@@ -27,6 +28,33 @@ pub const Grid = struct {
             if (d <= 0 or @rem(d, scale_cols) != 0 or @divExact(d, scale_cols) != tiles) return null;
         }
         return .{ .n = w[i], .k = w[i + 1], .experts = if (i == 1) w[0] else null };
+    }
+};
+
+/// Only resident routed codes carry the two tile axes. Scales stay [expert, N/128, K/128].
+pub const ExpertTiles = struct {
+    pub fn shape(e: c_int, n: c_int, k: c_int) ![5]c_int {
+        if (e <= 0 or n <= 0 or k <= 0 or @rem(n, 128) != 0 or @rem(k, 128) != 0) return error.InvalidFp8Layout;
+        return .{ e, @divExact(n, 32), @divExact(k, 128), 32, 128 };
+    }
+
+    pub fn grid(w: []const c_int, s: []const c_int) ?Grid {
+        if (w.len != 5 or w[3] != 32 or w[4] != 128) return null;
+        const n = std.math.mul(c_int, w[1], 32) catch return null;
+        const k = std.math.mul(c_int, w[2], 128) catch return null;
+        var g = Grid.of(&.{ w[0], n, k }, s) orelse return null;
+        g.tiled = true;
+        return g;
+    }
+
+    pub fn pack(dst: []u8, src: []const u8, k: usize) !void {
+        if (k == 0 or k > src.len / 32 or k % 128 != 0 or dst.len != src.len or src.len % (32 * k) != 0) return error.InvalidFp8Layout;
+        for (0..src.len / (32 * k)) |group| {
+            const start = group * 32 * k;
+            for (0..k / 128) |b| for (0..32) |r| {
+                @memcpy(dst[start + b * 4096 + r * 128 ..][0..128], src[start + r * k + b * 128 ..][0..128]);
+            };
+        }
     }
 };
 
@@ -175,4 +203,15 @@ test "fp8 dynamic: exact dense and expert grids, distinct from row scales and 64
     try testing.expect(Grid.of(&.{ 129, 128 }, &.{ 1, 1 }) == null);
     try testing.expect(Grid.of(&.{ 128, 127 }, &.{ 1, 1 }) == null);
     try testing.expect(Grid.of(&.{ 0, 128, 128 }, &.{ 0, 1, 1 }) == null);
+}
+
+test "fp8 dynamic: tiled bank shape and scale grid must describe the same projection" {
+    const shape = try ExpertTiles.shape(288, 1024, 4096);
+    try testing.expectEqual([5]c_int{ 288, 32, 32, 32, 128 }, shape);
+    try testing.expectEqual(Grid{ .experts = 288, .n = 1024, .k = 4096, .tiled = true }, ExpertTiles.grid(&shape, &.{ 288, 8, 32 }).?);
+    try testing.expect(ExpertTiles.grid(&shape, &.{ 288, 32, 8 }) == null);
+    try testing.expect(ExpertTiles.grid(&.{ 288, 32, 32, 128, 32 }, &.{ 288, 8, 32 }) == null);
+    try testing.expect(ExpertTiles.grid(&.{ 288, 1024, 4096 }, &.{ 288, 8, 32 }) == null);
+    try testing.expectError(error.InvalidFp8Layout, ExpertTiles.shape(288, 1024, 200));
+    try testing.expectError(error.InvalidFp8Layout, ExpertTiles.pack(&.{}, &.{}, 128));
 }

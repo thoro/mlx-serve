@@ -1,7 +1,7 @@
 #pragma clang fp contract(off) reassociate(off)
 const uint lane = thread_index_in_simdgroup;
 const uint tile = thread_position_in_grid.z, base = thread_position_in_grid.y * 32;
-const uint blocks = x_shape[1] / 33, K = blocks * 128, n = w_shape[ROUTES ? 1 : 0];
+const uint blocks = x_shape[1] / 33, K = blocks * 128, n = TILED ? w_shape[1] * 32 : w_shape[ROUTES ? 1 : 0];
 uint expert = 0, start = tile * 32, end = x_shape[0];
 if constexpr (ROUTES != 0) {
     uint hi = w_shape[0];
@@ -31,14 +31,14 @@ for (uint b = 0; b < blocks; ++b) {
     float sx[4];
     #pragma unroll
     for (uint h = 0; h < 4; ++h) sx[h] = as_type<float>(scales[row[h] * blocks + b]);
-    const size_t si = first / 128 * blocks + b, wi = first * K + b * 128;
+    const size_t si = first / 128 * blocks + b, wi = first * K + size_t(b) * (TILED ? 4096 : 128);
     const device uchar* xp = (const device uchar*)x + size_t(start) * K + b * 128;
     #pragma unroll
     for (uint g = 0; g < (LIMIT ? 2 : 1); ++g) {
         const device uchar* wp = (g ? up : w) + wi;
         float c[32] = {};
-        if (live > 16) fp8_block<32>(xp, wp, K, live, c);
-        else fp8_block<16>(xp, wp, K, live, c);
+        if (live > 16) fp8_block<32>(xp, wp, K, TILED ? 128 : K, live, c);
+        else fp8_block<16>(xp, wp, K, TILED ? 128 : K, live, c);
         const float sw = g ? us[si] : sc[si];
         // MPP destination order is row half, column half, then two rows of four columns.
         #pragma unroll

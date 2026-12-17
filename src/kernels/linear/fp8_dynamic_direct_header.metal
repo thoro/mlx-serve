@@ -24,8 +24,8 @@ inline void fp8_dot(const device uchar* xp, WP wp, int K, int stride, int live, 
 }
 
 template <int M>
-inline void fp8_block(const device uchar* xp, const device uchar* wp, int K, int live, thread float* c) {
-    fp8_dot<M, device metal::metal_fp8_e4m3_format>(xp, (device uchar*)wp, K, K, live, c);
+inline void fp8_block(const device uchar* xp, const device uchar* wp, int K, int stride, int live, thread float* c) {
+    fp8_dot<M, device metal::metal_fp8_e4m3_format>(xp, (device uchar*)wp, K, stride, live, c);
 }
 
 inline float fp8_swiglu(float v, float u, int limit) {

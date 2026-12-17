@@ -9,7 +9,7 @@ case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine) width=16384 ;;
-    best|fp8direct|split|split+mhc) width=16384; compare=1 ;;
+    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled) width=16384; compare=1 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}
@@ -103,6 +103,7 @@ else
 fi
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
 lengths=(512 512 1024 2048 4096 4096 8192 16384)
+if [[ $phase == split+mhc-* ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 6142 6144); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
 failed=0
 prev=0

@@ -14,6 +14,47 @@ const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
 
+pub fn warmPrompt(m: *const trunk.Model) !usize {
+    const glm = @import("glm5_next.zig");
+    const ops = @import("../../mlx/ops.zig");
+    const opts = m.pair_options;
+    const nax = device.naxAvailable();
+    const rows = 17;
+    const top: c_int = @intCast(m.c.num_experts_per_tok);
+    const dt = transport(opts, rows);
+    var count = try fp.warmPrompt(m.s, @intCast(m.c.num_experts), top, opts.gemm(rows, nax), opts.gemm(fp.max_rows, nax), opts.tiled);
+    var g = Graph.init(std.heap.c_allocator, m.s);
+    defer g.deinit();
+    if (opts.combine(rows)) {
+        const slots = try g.zeros(&.{ rows * top, 128 }, .float32);
+        const weights = try g.zeros(&.{ rows, top }, .float32);
+        const shared = try g.zeros(&.{ rows, 128 }, .float32);
+        try ops.eval(try g.adopt(try moe.combine(m.s, slots, weights, shared, dt)));
+        count += 1;
+    }
+    const w = m.layers[0].attn_hc.?;
+    const d: c_int = @intCast(m.c.hidden_size);
+    const stream = try g.zeros(&.{ 1, rows, glm.HC, d }, .bfloat16);
+    const x = try g.zeros(&.{ 1, rows, d }, dt);
+    const mix = try g.adopt(try glm.mixes(m.s, stream, w.fn_rows, m.c.rms_norm_eps, true));
+    var c = try glm.collapseMixed(m.s, stream, mix, w.scale, w.base, m.c.dsv4_hc_sinkhorn_iters, m.c.dsv4_hc_eps);
+    defer c.deinit();
+    const mhc = [_]Array{ mix, c.x, try g.adopt(try glm.expandPair(m.s, x, stream, &c)) };
+    try ops.evalMany(&mhc);
+    count += mhc.len;
+    if (opts.fuseMhc(fp.max_rows, m.c.hidden_size)) {
+        var next: ?Array = null;
+        defer if (next) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        try ops.eval(try g.adopt(try glm.expandMixes(m.s, x, stream, &c, w.fn_rows, m.c.rms_norm_eps, &next)));
+        count += 1;
+    }
+    try mlx.check(mlx.mlx_synchronize(m.s));
+    try mlx.checkError();
+    return count;
+}
+
 fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
     var out: abi.Array = .{};
     const op = if (gather) dist.all_gather else dist.all_sum;
@@ -161,7 +202,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={}\n", .{
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -175,6 +216,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             @tagName(mode.kernel(0)),
             @tagName(mode.dense()),
             opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
+            opts.tiled,
         });
         if (opts.profile) {
             profile = .{};

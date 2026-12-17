@@ -39,7 +39,12 @@ pub const Weight = struct {
     }
 
     fn shape(w: Weight) !plan.Grid {
-        return grid128(w.codes, w.grid) orelse error.InvalidFp8Grid;
+        if (w.codes.ctx == null or w.grid.ctx == null or mlx.mlx_array_dtype(w.codes) != .uint8 or
+            mlx.mlx_array_dtype(w.grid) != .float32) return error.InvalidFp8Grid;
+        const codes = mlx.getShape(w.codes);
+        const scales = mlx.getShape(w.grid);
+        if (codes.len == 5) return plan.ExpertTiles.grid(codes, scales) orelse error.InvalidFp8Layout;
+        return plan.Grid.of(codes, scales) orelse error.InvalidFp8Grid;
     }
 };
 
@@ -237,18 +242,15 @@ pub fn sortCodes(x: Array, order: Array, top: c_int, s: mlx.mlx_stream) !Array {
 fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream, g: plan.Grid, jobs: c_int, mode: Gemm) !Array {
     const top = if (routes) |r| r.top else 0;
     if (routes) |r| if (r.starts == null or r.experts != g.experts.?) return error.InvalidFp8Routes;
-    const direct = mlx.getShape(x).len == 2;
-    if (direct != mode.planes()) return error.InvalidFp8Routes;
+    const direct = mode.planes();
     const split = mode == .split or mode == .staged;
+    if (g.tiled and (!direct or mode == .staged)) return error.InvalidFp8Layout;
     if (direct and !directAvailable()) return error.Fp8DirectUnavailable;
-    const sorted = if (direct and top != 0 and up != null) try sortCodes(x, routes.?.order.?, top, s) else null;
-    defer if (sorted) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
     const c = try config(mode.launch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, if (direct) "PLANT" else "MODE", if (direct) 0 else @backingInt(mode)));
     if (split) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "STAGED", @intFromBool(mode == .staged)));
+    if (direct) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILED", @intFromBool(g.tiled)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUTES", top));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "LIMIT", limit));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
@@ -262,7 +264,7 @@ fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx
         try block.kernel(&gemm_kernel, "fp8_dynamic_gemm", gemm_inputs, "y", gemm_source, header);
     const u = up orelse w;
     const starts = if (routes) |r| r.starts.? else [2]Array{ x, x };
-    return block.applyKernel(k, c, &.{ sorted orelse x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
+    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
 }
 
 /// A positive limit fuses two first projections into BF16 clamped SwiGLU. Routed down returns unweighted F32 slots.
@@ -287,17 +289,25 @@ pub fn projectFor(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_in
     const jobs = rows * @max(1, top);
     if (rows < 1 or rows > max_rows or xs[0] != (if (up != null) rows else jobs)) return error.InvalidFp8Rows;
     if (up) |u| {
-        if (limit <= 0 or dt != .bfloat16 or !std.meta.eql(g, try u.shape())) return error.InvalidFp8Pair;
+        const ug = try u.shape();
+        if (g.tiled != ug.tiled) return error.InvalidFp8Layout;
+        if (limit <= 0 or dt != .bfloat16 or !std.meta.eql(g, ug)) return error.InvalidFp8Pair;
     } else if (limit != 0 or (routes != null and dt != .float32)) return error.InvalidFp8Projection;
     if (rows > 16) {
         const mode: Gemm = if (routes) |r| r.mode else if (requested) |m| m.dense() else if (xs.len == 2) .direct else .baseline;
-        return gemm(x, w, up, routes, limit, dt, s, g, jobs, mode.kernel(limit));
+        if (mode.planes() != (xs.len == 2)) return error.InvalidFp8Routes;
+        const sorted = if (mode.planes() and top != 0 and up != null) try sortCodes(x, routes.?.order.?, top, s) else null;
+        defer if (sorted) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        return gemm(sorted orelse x, w, up, routes, limit, dt, s, g, jobs, mode.kernel(limit));
     }
     const p = projection(rows, top, limit, g.n, xs[1]);
     const c = try config(p.launch, &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     inline for (.{ .{ "TILE", p.tile }, .{ "ROUTES", top }, .{ "LIMIT", limit }, .{ "COLS", p.cols }, .{ "SPLIT", p.split } }) |arg|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, arg[0], arg[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILED", @intFromBool(g.tiled)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
     const k = try block.kernel(&gemv_kernel, "fp8_dynamic_gemv", gemv_inputs, "y", gemv_source, header);
     const u = up orelse w;
@@ -331,6 +341,55 @@ pub fn linearFor(x: Array, w: Array, sc: Array, mode: Gemm, s: mlx.mlx_stream) a
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, y, &shape, xs.len, s));
     return out;
+}
+
+/// Use the served expert count for E in runStarts. MLX specializes arrays shorter than eight
+/// elements as constant pointers, so even the synthetic dense scale grid needs eight entries.
+pub fn warmPrompt(s: mlx.mlx_stream, experts: c_int, top: c_int, short: Gemm, long: Gemm, tiled: bool) !usize {
+    const ops = @import("../../mlx/ops.zig");
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const rows = 17;
+    const q = try g.adopt(try quantizeFor(try g.zeros(&.{ rows, 128 }, .bfloat16), true, short, s));
+    const dense = Weight{
+        .codes = try g.zeros(&.{ 1024, 128 }, .uint8),
+        .grid = try g.zeros(&.{ 8, 1 }, .float32),
+    };
+    const common = [_]Array{
+        q,
+        try g.adopt(try projectFor(q, dense, dense, null, 10, .bfloat16, short, s)),
+        try g.adopt(try project(q, dense, null, null, 0, .bfloat16, s)),
+        try g.adopt(try project(q, dense, null, null, 0, .float32, s)),
+    };
+    try ops.evalMany(&common);
+    var count: usize = common.len;
+    const bank = Weight{
+        .codes = try g.zeros(if (tiled) &try plan.ExpertTiles.shape(experts, 128, 128) else &.{ experts, 128, 128 }, .uint8),
+        .grid = try g.zeros(&.{ experts, 1, 1 }, .float32),
+    };
+    const shape = try bank.shape();
+    const ids = try g.zeros(&.{ rows, top }, .uint32);
+    const jobs = rows * top;
+    var sorted: ?Array = null;
+    const modes = [_]Gemm{ short, long };
+    const n_modes: usize = if (short == long) 1 else 2;
+    for (modes[0..n_modes]) |mode| {
+        const r = try Routes.initMode(ids, experts, mode, s);
+        defer r.deinit();
+        if (mode.planes() and sorted == null) {
+            sorted = try g.adopt(try sortCodes(q, r.order.?, top, s));
+            count += 1;
+        }
+        const down = sorted orelse try g.zeros(&.{ jobs, 1, 33 }, .uint32);
+        const routed = [_]Array{
+            r.starts.?[0],
+            try g.adopt(try gemm(sorted orelse q, bank, bank, r, 10, .bfloat16, s, shape, jobs, mode)),
+            try g.adopt(try gemm(down, bank, null, r, 0, .float32, s, shape, jobs, mode.kernel(0))),
+        };
+        try ops.evalMany(&routed);
+        count += routed.len;
+    }
+    return count;
 }
 
 const t = std.testing;
