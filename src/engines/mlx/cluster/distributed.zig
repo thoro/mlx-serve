@@ -705,7 +705,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8, MTP depth and JACCL sum settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8, MTP depth, copied drafts, exact BF16 rows and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -1656,7 +1656,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         .tensor => {
             try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
-            if (config.glm_fp8) self.glm_pair = .{ .queue = pl.glm_queue, .depth = pl.glm_mtp_depth };
+            if (config.glm_fp8) self.glm_pair = .{ .queue = pl.glm_queue, .depth = pl.glm_mtp_depth, .copy_enabled = env.one(.GLM5_TP_COPY) };
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2780,18 +2780,24 @@ const PairState = struct {
     count: usize = 0,
     queued_steps: u32 = 0,
     depth: u8 = 0,
+    copy_enabled: bool = false,
+    copied: bool = false,
     draft_ready: bool = false,
     verify_rows: u32 = 0,
     rounds: u32 = 0,
     drafts: u32 = 0,
     accepted: u32 = 0,
     elapsed_ns: u64 = 0,
+    bins: [2][max_rows]Bin = @splat(@splat(.{})),
+
+    const max_rows = @import("../../../sdk/spec/rounds.zig").MAX_ROWS;
+    const Bin = struct { count: u32 = 0, accepted: u32 = 0, ns: u64 = 0 };
 
     fn verified(p: *PairState, rows: u32) !void {
         if (rows == 0 or rows > p.verify_rows) return error.DistPeerDiverged;
         if (rows == p.verify_rows) return;
         // A gap in layer 45's history reduces the entire round to the pending token on both ranks.
-        if (rows != 1) return error.DistPeerDiverged;
+        if (rows != 1 or p.copy_enabled) return error.DistPeerDiverged;
         p.position -= p.verify_rows - 1;
         p.verify_rows = 1;
         p.draft_ready = false;
@@ -2804,6 +2810,10 @@ const PairState = struct {
         p.drafts += r.rows - 1;
         p.accepted += r.accepted;
         p.elapsed_ns += ns;
+        const bin = &p.bins[@intFromBool(p.copied)][r.rows - 1];
+        bin.count += 1;
+        bin.accepted += r.accepted;
+        bin.ns += ns;
     }
 
     fn canQueue(p: *const PairState, f: *const abi.Forward, pos: usize, bell_open: bool) bool {
@@ -2855,6 +2865,14 @@ const PairState = struct {
         if (p.rounds != 0) {
             const ms = @as(f64, @floatFromInt(p.elapsed_ns)) / @as(f64, @floatFromInt(p.rounds)) / 1e6;
             log.info("[glm5-mtp] rank={d} generation={d} depth={d} rounds={d} drafts={d} accepted={d} ms_per_round={d:.3}\n", .{ rank, p.generation, p.depth, p.rounds, p.drafts, p.accepted, ms });
+            for (&p.bins, 0..) |*bins, source| for (bins, 0..) |*bin, drafts| {
+                if (bin.count == 0) continue;
+                const mean = @as(f64, @floatFromInt(bin.ns)) / @as(f64, @floatFromInt(bin.count)) / 1e6;
+                log.info("[glm5-mtp] generation={d} source={s} rows={d} copied={d} rounds={d} drafts={d} accepted={d} ms_per_round={d:.3}\n", .{
+                    p.generation, if (source == 1) @as([]const u8, "copy") else "layer45", drafts + 1, source * drafts, bin.count, drafts * bin.count, bin.accepted, mean,
+                });
+                bin.* = .{};
+            };
             p.rounds = 0;
             p.drafts = 0;
             p.accepted = 0;
@@ -2878,8 +2896,15 @@ const PairState = struct {
         const seq: u32 = @bitCast(m[3]);
         const pos: u32 = @intCast(m[2]);
         const verify = m[4] == @backingInt(abi.Mode.verify);
-        if (verify and (p.depth == 0 or pos == 0 or m[1] < 1 or m[1] > 1 + p.depth or
-            (m[1] > 1 and !p.draft_ready) or m[6] != @backingInt(abi.Logits.all_rows))) return error.DistBadMessage;
+        // A negative token marks a verify with the entire [t1, drafts...] in the prompt ID payload.
+        const copied = verify and m[5] == -1;
+        if (verify) {
+            if (p.depth == 0 or pos == 0 or m[1] < 1 or (!p.draft_ready and (p.copy_enabled or m[1] > 1)) or
+                m[6] != @backingInt(abi.Logits.all_rows)) return error.DistBadMessage;
+            if (copied) {
+                if (!p.copy_enabled or m[1] < 2 or m[1] > max_rows) return error.DistBadMessage;
+            } else if (m[5] < 0 or m[1] > 1 + p.depth) return error.DistBadMessage;
+        }
         // A verify leaves the worker at the end of the window until the next header names the kept prefix.
         const first = if (p.verify_rows != 0) p.position - p.verify_rows + 1 else p.position;
         if (p.count == p.pending.len or seq != p.serial +% 1 or pos < first or pos > p.position or
@@ -2888,6 +2913,7 @@ const PairState = struct {
         const end = pos + @as(u32, @intCast(m[1]));
         if (end > std.math.maxInt(i32)) return error.DistBadMessage;
         p.draft_ready = m[1] != 0 and (m[4] == @backingInt(abi.Mode.prefill) or (verify and m[1] > 1));
+        p.copied = copied;
         p.verify_rows = if (verify) @intCast(m[1]) else 0;
         p.position = if (m[1] == 0) 0 else end;
         p.serial = seq;
@@ -2895,14 +2921,21 @@ const PairState = struct {
     }
 };
 
-pub fn startPairRound(self: *Peer, slot: u32, pos: u32, token: u32, cap: u32) !u32 {
+pub fn startPairRound(self: *Peer, slot: u32, pos: u32, token: u32, cap: u32, copy: []const u32) !u32 {
     const p = if (self.glm_pair) |*p| p else return error.DistBadMessage;
     if (p.slot != slot or !self.ready) return error.DistPeerDiverged;
     p.drain();
-    const depth = if (p.draft_ready) @min(cap, p.depth) else 0;
-    const msg = p.message(1 + @as(i32, depth), pos, .verify, .all_rows, @intCast(token));
+    if (copy.len >= PairState.max_rows or copy.len > cap) return error.DistBadMessage;
+    const depth: u32 = if (copy.len > 0) @intCast(copy.len) else if (p.draft_ready) @min(cap, p.depth) else 0;
+    const msg = p.message(@intCast(1 + depth), pos, .verify, .all_rows, if (copy.len > 0) -1 else @intCast(token));
     try p.accept(msg);
     sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
+    if (p.copied) {
+        var ids: [PairState.max_rows]u32 = undefined;
+        ids[0] = token;
+        @memcpy(ids[1 .. depth + 1], copy);
+        sendPluginIds(&self.link, ids[0 .. depth + 1]) catch |err| abortPair(err);
+    }
     self.exchanges += 1;
     return depth;
 }
@@ -2959,12 +2992,14 @@ pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi
         @intFromEnum(logits),
         0,
     });
-    if (tokens.len > 1) {
-        const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(a);
-        for (1..self.link.size) |r| try sendNow(&self.link, a, @intCast(r));
-    }
+    if (tokens.len > 1) try sendPluginIds(&self.link, tokens);
     self.exchanges += 1;
+}
+
+fn sendPluginIds(link: *const Link, tokens: []const u32) !void {
+    const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    for (1..link.size) |r| try sendNow(link, a, @intCast(r));
 }
 
 fn resetPluginCache(xfm: *@import("../transformer.zig").Transformer, cache_layers: u32) !void {
@@ -3019,7 +3054,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
-    var pair: PairState = .{ .queue = config.glm_fp8 and queue, .depth = config.glm_mtp_depth };
+    var pair: PairState = .{ .queue = config.glm_fp8 and queue, .depth = config.glm_mtp_depth, .copy_enabled = env.one(.GLM5_TP_COPY) };
     errdefer if (config.glm_fp8) abortPair(error.DistWorkerForward);
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
@@ -3057,7 +3092,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 if (queued != null) {
                     const zero: i32 = 0;
                     ids = mlx.mlx_array_new_data(&zero, &.{ 1, 1 }, 2, .int32);
-                } else if (rows == 1 or verify) {
+                } else if (rows == 1 or (verify and !pair.copied)) {
                     if (m[5] < 0) return error.DistBadMessage;
                     try tok_buf.append(allocator, @intCast(m[5]));
                 } else {
@@ -3093,7 +3128,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     .logits = logits_mode,
                     .want_hidden = logits_mode == .none,
                     .rows = rows,
-                    .tokens = .of(tok_buf.items),
+                    .tokens = .of(if (pair.copied) tok_buf.items[0..1] else tok_buf.items),
+                    .draft_ids = .of(if (pair.copied) tok_buf.items[1..] else &.{}),
                     .accept_cap = if (verify) rows - 1 else 0,
                     .ids = .{ .ctx = ids.ctx },
                     .slots = .of(&slot_ids),
@@ -5191,5 +5227,40 @@ test "glm5_next pair: live MTP history gap commits only the pending token" {
     try t.expectEqual(1, p.rounds);
     try t.expectEqual(123, p.elapsed_ns);
     try t.expectError(error.DistBadMessage, p.accept(p.message(3, 15, .verify, .all_rows, 0)));
+    p.copy_enabled = true;
+    try t.expectError(error.DistBadMessage, p.accept(p.message(1, 15, .verify, .all_rows, 0)));
+    p.copy_enabled = false;
     try p.accept(p.message(1, 15, .verify, .all_rows, 0));
+}
+
+test "glm5_next pair: copy rounds require a payload marker and settle at every kept position" {
+    const t = std.testing;
+    for (2..17) |width| for (1..width + 1) |keep| {
+        var p: PairState = .{ .depth = 2, .draft_ready = true, .position = 2047 };
+        const msg = p.message(@intCast(width), 2047, .verify, .all_rows, -1);
+        try t.expectError(error.DistBadMessage, p.accept(msg));
+        p.copy_enabled = true;
+        try t.expectError(error.DistBadMessage, p.accept(p.message(17, 2047, .verify, .all_rows, -1)));
+        try t.expectError(error.DistBadMessage, p.accept(p.message(1, 2047, .verify, .all_rows, -1)));
+        try p.accept(msg);
+        try t.expectError(error.DistPeerDiverged, p.accept(p.message(2, 2047, .verify, .all_rows, 5)));
+        try t.expectError(error.DistPeerDiverged, p.accept(p.message(2, p.position + 1, .verify, .all_rows, 5)));
+        try p.accept(p.message(3, @intCast(2047 + keep), .verify, .all_rows, 5));
+        try t.expectError(error.DistPeerDiverged, p.verified(1));
+    };
+}
+
+test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
+    const t = std.testing;
+    const unset = env.override(.GLM5_TP_COPY, null);
+    defer unset.restore();
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(0, hello[6] & (1 << 13));
+    const on = env.override(.GLM5_TP_COPY, "1");
+    defer on.restore();
+    try t.expectEqual(1 << 13, Hello.glmOptions() ^ hello[6]);
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
+    var opts = GlmOptions.read();
+    try opts.applyPlan("{\"glm_submit\":1,\"glm_mtp_depth\":2,\"mtp\":true}");
+    try t.expect(opts.copy_enabled);
 }

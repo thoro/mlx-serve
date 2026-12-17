@@ -30,6 +30,10 @@ pub const ROW_TIE: f32 = 0.02;
 /// The row count with the best expected tokens per ms. `p[k]` is the probability that draft k is
 /// accepted given drafts 0..k-1 were; `costs` are the round's ms by rows.
 pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
+    return chooseWithin(p, costs, ROW_TIE);
+}
+
+fn chooseWithin(p: []const f32, costs: *const Costs, tie: f32) Choice {
     const n: usize = @min(p.len, MAX_DRAFTS); // typed: a bare @min narrows to u4 and n + 2 overflows at 15
     var tokens: [MAX_ROWS + 1]f32 = undefined;
     tokens[1] = 1;
@@ -41,7 +45,7 @@ pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
     var best: f32 = 0;
     for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
     for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
+        if (tokens[r] / costs[r] >= best * (1 - tie)) return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
     }
     return .{ .rows = 1, .tokens = 1, .ms = costs[1] };
 }
@@ -99,6 +103,7 @@ pub const CopyStats = struct {
     const PRIOR_WEIGHT: f32 = 3;
     const KEEP: f32 = 0.95;
 
+    tie: f32 = ROW_TIE,
     hit: [2]f32 = .{ PRIOR[0] * PRIOR_WEIGHT, PRIOR[1] * PRIOR_WEIGHT },
     tries: [2]f32 = .{ PRIOR_WEIGHT, PRIOR_WEIGHT },
 
@@ -124,7 +129,7 @@ pub fn copyChoice(copy: *const CopyStats, suffix: u32, len: usize, costs: *const
     var p: [MAX_DRAFTS]f32 = undefined;
     const n = @min(len, MAX_DRAFTS);
     @memset(p[0..n], copy.probability(suffix));
-    return chooseRows(p[0..n], costs);
+    return chooseWithin(p[0..n], costs, copy.tie);
 }
 
 /// How often a drafter's draft is kept, by its place in the block and given the drafts before it were: counts of this

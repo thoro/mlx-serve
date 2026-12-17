@@ -490,8 +490,9 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             if (p.live) |l| {
-                const expected: usize = if (l.mode == .round) 10 + 3 * @as(usize, l.result[0].rows - 1) else 9;
-                try t.expectEqual(expected, p.calls);
+                const expected: usize = if (l.mode != .round) 9 else if (l.copy.len > 0) 10 else 10 + 3 * @as(usize, l.result[0].rows - 1);
+                const split = p.options.overlap and (if (l.mode == .verify) tokens.len >= 8 else l.copy.len >= 7);
+                try t.expectEqual(expected + @as(usize, @intFromBool(split)), p.calls);
                 if (l.mode == .round) try t.expectEqualDeep(l.result[0], l.result[1]);
                 for (scores, 0..) |*row, i| try expectWords(row, &p.other_logits[i]);
                 return;
@@ -564,9 +565,11 @@ fn Pair(comptime Rank: type) type {
                     defer _ = mlx.mlx_stream_free(stream);
                     var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, stream);
                     defer g.deinit();
-                    const expert = !concat and l.mode == .verify and p.calls == 7;
+                    const expert = !concat and l.mode == .verify and p.calls >= 7;
                     if (expert) {
-                        try t.expectEqual(p.tokens.len * 3 * D, mlx.mlx_array_size(left));
+                        const split_at = if (p.options.overlap and p.tokens.len >= 8) p.tokens.len / 2 else p.tokens.len;
+                        const rows = if (p.calls == 7) split_at else p.tokens.len - split_at;
+                        try t.expectEqual(rows * 3 * D, mlx.mlx_array_size(left));
                         try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(left));
                     }
                     const y = if (concat) try g.concat(&.{ left, right }, 0) else if (expert and l.narrow)
@@ -1408,6 +1411,8 @@ const live_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const Live = struct {
     mode: enum { plain, verify, round } = .plain,
     depth: u32 = 0,
+    copy: []const u32 = &.{},
+    wrong_id: bool = false,
     narrow: bool = false,
     result: [2]abi.Round = @splat(.{}),
     joined: mlx.mlx_array = .{},
@@ -1420,16 +1425,26 @@ const Live = struct {
             var out: abi.ForwardOut = .{};
             const nd = glm.table.spec.?.native_drafter.?;
             try t.expect(nd.active.?(rank.model));
+            var changed: [15]u32 = undefined;
+            const copy = if (index == 1 and l.wrong_id) blk: {
+                @memcpy(changed[0..l.copy.len], l.copy);
+                changed[l.copy.len - 1] ^= 1;
+                break :blk changed[0..l.copy.len];
+            } else l.copy;
+            const depth: u32 = if (copy.len != 0) @intCast(copy.len) else l.depth;
             const v = nd.step(rank.model, &.{
                 .mode = .verify,
                 .tokens = .of(tokens),
-                .rows = l.depth + 1,
-                .accept_cap = l.depth,
+                .draft_ids = .of(copy),
+                .rows = depth + 1,
+                .accept_cap = depth,
                 .positions = .of(&pos),
                 .caches = .of(&h),
                 .cache_ops = &live_ops.ops,
             }, &out);
             if (!v.isOk()) {
+                if (std.mem.eql(u8, v.why.slice(), "GlmPairIdMismatch")) return error.GlmPairIdMismatch;
+                if (std.mem.eql(u8, v.why.slice(), "GlmPairHistory")) return error.GlmPairHistory;
                 std.debug.print("live round failed: {s}\n", .{v.why.slice()});
                 return error.GlmPairRound;
             }
@@ -1499,7 +1514,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     }
     var prompt: [2040]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
-    var ids: [25]u32 = undefined;
+    var ids: [36]u32 = undefined;
     var serial: [ids.len]Scores = undefined;
     var caches: [ids.len][2]Metal.Cache = undefined;
     p.options = .{ .mtp_depth = 2, .bf16 = true, .submit = 1, .kda_tail = true, .kda_sum16 = true, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } };
@@ -1510,11 +1525,12 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         for (&p.ranks, &caches[i]) |*rank, *cache| cache.* = try rank.cache(a, s);
     }
 
-    var got: [4]Scores = undefined;
-    for (2..5) |width| {
+    var got: [16]Scores = undefined;
+    for (2..17) |width| {
         try resetPair(&p);
         p.live = .{};
         _ = try p.last(&prompt);
+        p.options.overlap = true;
         p.live.?.mode = .verify;
         for (0..21) |i| {
             try p.run(ids[i..][0..width], got[0..width]);
@@ -1522,6 +1538,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
             try expectSaved(&p, caches[i..][0..width], s);
             try keepRows(&p, 1, s);
         }
+        p.options.overlap = false;
     }
 
     for (1..3) |d| for (0..d + 1) |accepted| {
@@ -1584,6 +1601,66 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         for (&p.ranks) |*rank|
             try t.expectEqual(prompt.len + keep + 1, live_host.of(rank.model).pair_state.history.?.seqLen(0));
     }
+
+    // A changed continuation forces each rollback. The next layer-45 round and sixteen steps must stay greedy.
+    p.options.copy_enabled = true;
+    for ([_]usize{ 8, 16 }) |width| for (1..width + 1) |keep| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.options.overlap = keep % 2 == 0;
+        var draft = ids[1..16].*;
+        if (keep < width) draft[keep - 1] ^= 1;
+        p.live = .{ .mode = .round, .copy = draft[0 .. width - 1] };
+        try p.run(&.{ids[0]}, &.{});
+        p.options.overlap = false;
+        const copy = p.live.?.result[0];
+        try t.expectEqual(width, copy.rows);
+        try t.expectEqual(keep, copy.n);
+        try t.expectEqualSlices(u32, ids[0..keep], copy.tokens[0..copy.n]);
+        try t.expectEqual(ids[keep], copy.next_token);
+        try keepRows(&p, keep, s);
+        p.live = .{ .mode = .round, .depth = 2 };
+        try p.run(&.{copy.next_token}, &.{});
+        const next = p.live.?.result[0];
+        const end = keep + next.n;
+        try t.expectEqual(3, next.rows);
+        try t.expectEqualSlices(u32, ids[keep..end], next.tokens[0..next.n]);
+        try t.expectEqual(ids[end], next.next_token);
+        for (&p.ranks) |*rank|
+            try t.expectEqual(prompt.len + keep + 1, live_host.of(rank.model).pair_state.history.?.seqLen(0));
+        try keepRows(&p, next.n, s);
+        p.live = .{};
+        for (end..end + 16) |i| try expectWords(&serial[i], &try p.step(ids[i]));
+    };
+
+    for ([_]bool{ true, false }) |bad_id| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.live = .{ .mode = .round, .copy = ids[1..16], .wrong_id = bad_id };
+        if (bad_id) {
+            try t.expectError(error.GlmPairIdMismatch, p.run(&.{ids[0]}, &.{}));
+            try t.expectError(error.GlmPairIdMismatch, p.other);
+            continue;
+        }
+        try p.run(&.{ids[0]}, &.{});
+        try keepRows(&p, 16, s);
+        p.live = .{ .mode = .round, .copy = ids[17..32] };
+        try p.run(&.{ids[16]}, &.{});
+        try t.expectEqual(16, p.live.?.result[0].n);
+        try t.expectEqual(ids[32], p.live.?.result[0].next_token);
+        try keepRows(&p, 16, s);
+        for (&p.ranks) |*rank| {
+            const history = &live_host.of(rank.model).pair_state.history.?;
+            try t.expectEqual(prompt.len + 15, history.seqLen(0));
+            try history.truncate(prompt.len + 14, s);
+        }
+        p.live = .{ .mode = .round, .depth = 1 };
+        try t.expectError(error.GlmPairHistory, p.run(&.{ids[32]}, &.{}));
+        try t.expectError(error.GlmPairHistory, p.other);
+    }
+    p.options.copy_enabled = false;
 
     // The rank's prompt tail is one row. Cancel with an open verify, restart, and interpose a queued plain step.
     var expected: [10]u32 = undefined;

@@ -18,6 +18,7 @@ const concatAxis1 = @import("../../mlx/array.zig").concatAxis1;
 const glm_moe = @import("../../sdk/bases/kda_hybrid/moe.zig");
 
 const Array = mlx.mlx_array;
+const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
 const Slots = slots_mod.Slots;
 const Model = trunk.Model;
 const Layer = trunk.Layer;
@@ -348,7 +349,7 @@ fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, r
     defer g.deinit();
     var all: kda.Pre = undefined;
     inline for (.{ "qkv", "z", "a", "b" }) |key| @field(all, key) = try g.adopt(try project(m, &@field(la, key), x));
-    var outputs: [4]Array = undefined;
+    var outputs: [max_rows]Array = undefined;
     for (0..rows) |i| {
         const r: c_int = @intCast(i);
         var row: kda.Pre = undefined;
@@ -394,7 +395,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     // Advance the pools and select against each row's own prefix, including across the dense/sparse boundary.
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
-    var parts: [4]Array = undefined;
+    var parts: [max_rows]Array = undefined;
     for (0..@intCast(seq_len)) |i| {
         const r: c_int = @intCast(i);
         var cache = sl.?;

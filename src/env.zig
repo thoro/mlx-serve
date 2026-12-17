@@ -346,6 +346,7 @@ pub const vars = struct {
     pub const GLM5_TP_SUBMIT: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "GLM pair rank 0 submits layer 0 then every N layers at 1-16 rows (1-8, 0 off)" };
     pub const GLM5_TP_KDA_SUM16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Sum one-row GLM pair BF16 KDA outputs directly in BF16 (rank 0)" };
     pub const GLM5_TP_KDA_TAIL: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Fuse the BF16 KDA tail on one-row GLM pair decode (per rank)" };
+    pub const GLM5_TP_COPY: Var = .{ .kind = .tuning, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Verify copied continuations alongside greedy GLM tensor pair MTP (both ranks)" };
     pub const GLM5_TP_MTP: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Greedy GLM tensor pair draft depth (0 off, 1 or 2, both ranks)" };
     pub const GLM5_TP_QUEUE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "engines/mlx/cluster", .since = "unreleased", .doc = "Queue the next GLM pair decode on a lazy token (rank 0, requires GLM5_TP_SUBMIT)" };
     pub const GLM5_TP_BF16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Send BF16 partials in multi-row GLM FP8 pair sums" };

@@ -6,11 +6,13 @@ const Entry = @import("kda.zig").Entry;
 const KVCache = @import("../../kv/cache.zig").KVCache;
 const alloc = std.heap.c_allocator;
 
-pub const max_rows = 4;
+pub const max_rows = @import("../../spec/rounds.zig").MAX_ROWS;
 pub const State = struct {
     history: ?KVCache = null,
     hidden: mlx.mlx_array = .{},
     ids: mlx.mlx_array = .{},
+    copied: bool = false,
+    copy_logged: bool = false,
     base: u32 = 0,
     rows: u32 = 0,
     saved: [][max_rows]Entry = &.{},
@@ -20,6 +22,7 @@ pub const State = struct {
         if (self.ids.ctx != null) _ = mlx.mlx_array_free(self.ids);
         self.hidden = .{};
         self.ids = .{};
+        self.copied = false;
     }
 
     pub fn deinit(self: *State) void {
@@ -31,6 +34,7 @@ pub const State = struct {
     }
 
     pub fn begin(self: *State, layers: usize, pos: u32, rows: u32) !void {
+        if (self.rows != 0 or rows < 2 or rows > max_rows) return error.GlmPairRows;
         if (self.saved.len == 0) {
             self.saved = try alloc.alloc([max_rows]Entry, layers);
             @memset(self.saved, @splat(.{}));
@@ -87,10 +91,21 @@ test "glm5_next pair: live MTP restores both recurrent arrays at every retained 
         try t.expectError(error.GlmPairPosition, state.settle(sl));
         pos[0] += @intCast(keep);
         try state.settle(sl);
+        for (state.saved[0]) |row| try t.expect(!row.initialized and row.conv_state.ctx == null and row.ssm_state.ctx == null);
         var value: i32 = undefined;
         try mlx.check(mlx.mlx_array_item_int32(&value, sl.state(0, 0, .conv)));
         try t.expectEqual(@as(i32, @intCast(keep)), value);
         try mlx.check(mlx.mlx_array_item_int32(&value, sl.state(0, 0, .ssm)));
         try t.expectEqual(@as(i32, @intCast(keep + 10)), value);
     };
+}
+
+test "glm5_next pair: copy rounds hold and release sixteen recurrent rows" {
+    const t = std.testing;
+    try t.expectEqual(16, max_rows);
+    var state: State = .{};
+    defer state.deinit();
+    try t.expectError(error.GlmPairRows, state.begin(1, 42, 17));
+    try state.begin(1, 42, 16);
+    try t.expectError(error.GlmPairRows, state.begin(1, 43, 2));
 }

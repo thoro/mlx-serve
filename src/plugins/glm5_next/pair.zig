@@ -17,6 +17,7 @@ const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const probe = @import("mtp_probe.zig");
 const Array = mlx.mlx_array;
+const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
 const SumKind = enum { kda, attention, dense, expert };
 var sum16_engaged = false;
 var prefetch_engaged = false;
@@ -164,6 +165,31 @@ fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) 
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
+fn expertVectors(g: *Graph, routed: Array, shared: Array, rows: c_int, k: c_int) !Array {
+    return g.reshape(try g.concat(&.{
+        try g.reshape(routed, &.{ rows, k, -1 }),
+        try g.reshape(shared, &.{ rows, 1, -1 }),
+    }, 1), &.{ rows * (k + 1), -1 });
+}
+
+fn verifyExperts(g: *Graph, m: *const trunk.Model, li: usize, w: anytype, x: Array, ids: Array, rows: c_int, k: c_int) !Array {
+    const cut = if (m.pair_options.overlap and rows >= 8) @divTrunc(rows, 2) else 0;
+    const shared = try partials(g, x, null, &w.shared.?, .{});
+    if (cut == 0) {
+        const routed = try partials(g, x, ids, w, .{});
+        return sum(g, m, try expertVectors(g, routed, shared, rows, k), rows, li, .expert);
+    }
+    // Submit only the first F32 sum on the CPU stream. Its GPU consumer waits until both halves are in flight.
+    const left = try partials(g, try g.sliceAxis(x, 0, 0, cut), try g.sliceAxis(ids, 0, 0, cut), w, .{});
+    const first = try expertVectors(g, left, try g.sliceAxis(shared, 0, 0, cut), cut, k);
+    const a = try collective(g, &m.dist.?, first, false);
+    try @import("../../mlx/ops.zig").asyncMany(&.{a});
+    const right = try partials(g, try g.sliceAxis(x, 0, cut, rows), try g.sliceAxis(ids, 0, cut, rows), w, .{});
+    const last = try expertVectors(g, right, try g.sliceAxis(shared, 0, cut, rows), rows - cut, k);
+    const b = try sum(g, m, last, rows - cut, li, .expert);
+    return g.concat(&.{ a, b }, 0);
+}
+
 pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x: Array, li: usize, routes: ?*probe.Routes) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
@@ -182,8 +208,8 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
             const k: c_int = @intCast(w.top_k);
             const exact = m.pair_options.verifying and rows > 1;
             const opts = m.pair_options.oneRow(if (exact) 1 else rows, m.c.hidden_size, m.c.num_experts, k);
-            var choices: [4]Array = undefined;
-            var scores: [4]Array = undefined;
+            var choices: [max_rows]Array = undefined;
+            var scores: [max_rows]Array = undefined;
             const calls: usize = if (exact) @intCast(rows) else 1;
             for (0..calls) |i| {
                 const r: c_int = @intCast(i);
@@ -205,27 +231,24 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
             const weights = scores[0];
             if (routes) |r| try r.record(ids);
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
-            // The shared and routed gate inputs have identical packed blocks above GEMV width.
-            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
-            if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
-            const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
-            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
-            if (rows > 1 and !exact) {
-                // Weight the F32 slots locally before narrowing the combined vector for transport.
-                const local = if (m.pair_options.combine(@intCast(rows)))
-                    try g.adopt(try moe.combine(m.s, routed, weights, shared, transport(m.pair_options, rows)))
-                else
-                    try moe.combineOps(&g, routed, weights, shared);
-                if (m.profile) |p| try p.mark(.moe_combine, &.{local});
-                break :blk try sum(&g, m, local, rows, li, .expert);
-            }
-            // The wire carries k routed vectors and the shared vector per row, all before rounding.
-            const local = if (exact) try g.reshape(try g.concat(&.{
-                try g.reshape(routed, &.{ rows, k, -1 }),
-                try g.reshape(shared, &.{ rows, 1, -1 }),
-            }, 1), &.{ rows * (k + 1), -1 }) else try g.concat(&.{ routed, shared }, 0);
-            const down = try sum(&g, m, local, rows, li, .expert);
-            var outputs: [4]Array = undefined;
+            const down = if (exact) try verifyExperts(&g, m, li, w, row, ids, rows, k) else normal: {
+                // The shared and routed gate inputs have identical packed blocks above GEMV width.
+                const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
+                if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
+                const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
+                const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
+                if (rows > 1) {
+                    // Weight the F32 slots locally before narrowing the combined vector for transport.
+                    const local = if (m.pair_options.combine(@intCast(rows)))
+                        try g.adopt(try moe.combine(m.s, routed, weights, shared, transport(m.pair_options, rows)))
+                    else
+                        try moe.combineOps(&g, routed, weights, shared);
+                    if (m.profile) |p| try p.mark(.moe_combine, &.{local});
+                    break :blk try sum(&g, m, local, rows, li, .expert);
+                }
+                break :normal try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows, li, .expert);
+            };
+            var outputs: [max_rows]Array = undefined;
             for (0..calls) |i| {
                 const start = @as(c_int, @intCast(i)) * (k + 1);
                 const vectors = if (exact) try g.sliceAxis(down, 0, start, start + k + 1) else down;
@@ -415,8 +438,9 @@ test {
 test "glm5_next pair: live MTP commits exactly the greedy prefix, leaves stops pending and rejects split votes" {
     const t = std.testing;
     const live = @import("mtp_live.zig");
-    for (0..3) |d| for (0..d + 1) |a| {
-        var votes = [_]u32{ 2, 3, 4, 5, 6 };
+    for (0..max_rows) |d| for (0..d + 1) |a| {
+        var votes: [2 * max_rows - 1]u32 = undefined;
+        for (&votes, 2..) |*id, n| id.* = @intCast(n);
         for (0..a) |i| votes[d + i] = votes[i];
         const ids = votes[0 .. 2 * d + 1];
         const r = try live.decide(10, 1, ids, ids, ids[d..], &.{});
@@ -448,7 +472,7 @@ test "glm5_next pair: live MTP transports each row before rounding even with BF1
     const x = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ 1.003, -1.003, 1, -1 }, &.{ 4, 1 }, 2, .float32));
     const y = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ -1, 1, 0, 0 }, &.{ 4, 1 }, 2, .float32));
     var opts: Options = .{ .bf16 = true, .kda_sum16 = true, .verifying = true };
-    for (2..5) |n| {
+    for (2..max_rows + 1) |n| {
         const rows: c_int = @intCast(n);
         inline for (.{ SumKind.expert, SumKind.attention, SumKind.dense }) |kind|
             try t.expectEqual(mlx.mlx_dtype.float32, sumDtype(opts, rows, kind, .float32));
@@ -485,4 +509,19 @@ test "glm5_next pair: live MTP dense projections preserve one-row matrix product
             try t.expectEqualSlices(f32, want[0 .. n * 2], mlx.mlx_array_data_float32(read).?[0 .. n * 2]);
         }
     }
+}
+
+test "glm5_next pair: copy rounds keep greedy IDs up to a stop and refuse one wrong worker ID" {
+    const t = std.testing;
+    const live = @import("mtp_live.zig");
+    var votes: [31]u32 = undefined;
+    for (0..16) |i| votes[15 + i] = @intCast(100 + i);
+    @memcpy(votes[0..15], votes[15..30]);
+    const stopped = try live.decide(10, 99, &votes, &votes, votes[15..], &.{108});
+    try t.expectEqual(9, stopped.n);
+    try t.expectEqual(108, stopped.next_token);
+    try t.expectEqualSlices(u32, votes[15..23], stopped.tokens[1..stopped.n]);
+    var worker = votes;
+    worker[14] ^= 1;
+    try t.expectError(error.GlmPairIdMismatch, live.decide(10, 99, &votes, &worker, votes[15..], &.{}));
 }

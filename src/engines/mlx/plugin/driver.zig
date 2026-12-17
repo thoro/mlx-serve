@@ -1943,7 +1943,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     if (pair) |peer| {
         clock = .init(std.Io.Threaded.global_single_threaded.io());
         round.mode = .verify;
-        round.accept_cap = try distributed.startPairRound(peer, slot_ids[0], pos[0], t1, ask.cap);
+        round.accept_cap = try distributed.startPairRound(peer, slot_ids[0], pos[0], t1, ask.cap, ask.copy);
         round.rows = 1 + round.accept_cap;
     }
     errdefer if (pair != null) distributed.abortPair(error.PluginForwardFailed);

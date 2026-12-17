@@ -23,6 +23,7 @@ pub const Options = struct {
     kda_tail: bool = false,
     mtp_probe: bool = false,
     mtp_depth: u8 = 0,
+    copy_enabled: bool = false,
     verifying: bool = false,
     prefetch_mb: u32 = 0,
     decode: Decode = .{},
@@ -52,6 +53,7 @@ pub const Options = struct {
             .kda_tail = env.one(.GLM5_TP_KDA_TAIL),
             .mtp_probe = probePath() != null,
             .mtp_depth = liveDepth(null),
+            .copy_enabled = env.one(.GLM5_TP_COPY),
             .decode = .{
                 .router1 = env.on(.GLM5_TP_ROUTER1),
                 .route1 = env.on(.GLM5_TP_ROUTE1),
@@ -119,7 +121,8 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return (@as(i32, @intFromBool(o.exact_rows)) << 12) |
+        return (@as(i32, @intFromBool(o.copy_enabled)) << 13) |
+            (@as(i32, @intFromBool(o.exact_rows)) << 12) |
             @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
             (@as(i32, @intFromBool(o.profile)) << 2) | (@as(i32, @intFromBool(o.direct)) << 3) |
             (@as(i32, @intFromBool(o.lossy.one_p)) << 7) | (@as(i32, @intFromBool(o.lossy.int8)) << 8) |

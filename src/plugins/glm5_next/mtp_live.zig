@@ -14,6 +14,7 @@ const head = @import("head.zig");
 const pair = @import("pair.zig");
 const fwd = @import("table_forward.zig");
 const alloc = std.heap.c_allocator;
+const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
 
 pub fn decide(pos: u32, token: u32, local: []const u32, remote: []const u32, picks: []const u32, stops: []const u32) !abi.Round {
     if (!std.mem.eql(u32, local, remote)) return error.GlmPairIdMismatch;
@@ -59,18 +60,26 @@ pub fn prefill(g: *Graph, m: *trunk.Model, pos: u32, ids: Array, h: Array) !void
     state.hidden = g.escape(try g.sliceAxis(h, 1, n - 1, n));
 }
 
-// Only the first draft's cache entry used the trunk hidden. Replace all later inputs with verified rows.
+// A copy has no head entries. A layer-45 chain has one valid entry (t1) and speculative ones.
+// The next header tells both ranks which shifted (token, trunk hidden) pairs to append.
 fn source(g: *Graph, m: *trunk.Model, pos: u32) !?Array {
     const state = &m.pair_state;
     const cache = if (state.history) |*v| v else return null;
     if (state.hidden.ctx == null or pos == 0) return null;
     if (state.ids.ctx == null) return if (cache.seqLen(0) == pos - 1) state.hidden else null;
-    if (pos <= state.base or cache.seqLen(0) < state.base) return null;
-    const accepted: c_int = @intCast(pos - state.base - 1);
-    if (accepted >= mlx.getShape(state.hidden)[1]) return null;
-    try cache.truncate(state.base, m.s);
-    if (accepted > 0) _ = try append(g, m, try g.sliceAxis(state.ids, 1, 1, accepted + 1), try g.sliceAxis(state.hidden, 1, 0, accepted), false);
-    return try g.sliceAxis(state.hidden, 1, accepted, accepted + 1);
+    const first: c_int = @intFromBool(!state.copied);
+    const start = if (state.copied) state.base - 1 else state.base;
+    if (pos <= state.base or cache.seqLen(0) < start) return null;
+    const keep: c_int = @intCast(pos - state.base);
+    const count = keep - first;
+    if (count >= mlx.getShape(state.hidden)[1]) return null;
+    try cache.truncate(start, m.s);
+    if (count > 0) {
+        const updated = try append(g, m, try g.sliceAxis(state.ids, 1, first, keep), try g.sliceAxis(state.hidden, 1, 0, count), false);
+        if (state.copied) try ops.asyncMany(&.{updated});
+    }
+    if (cache.seqLen(0) != pos - 1) return error.GlmPairHistory;
+    return try g.sliceAxis(state.hidden, 1, count, count + 1);
 }
 
 fn active(mp: *anyopaque) callconv(.c) bool {
@@ -85,11 +94,11 @@ fn step(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
     return .ok;
 }
 
-pub const hooks: abi.NativeDrafter = .{ .step = &step, .active = &active, .every_round = true };
+pub const hooks: abi.NativeDrafter = .{ .step = &step, .active = &active };
 
 pub fn verify(g: *Graph, m: *trunk.Model, sl: slots.Slots, ids: Array) !struct { Array, Array } {
     const rows: u32 = @intCast(mlx.getShape(ids)[1]);
-    if (rows == 0 or rows > 4) return error.GlmPairRows;
+    if (rows == 0 or rows > max_rows) return error.GlmPairRows;
     if (rows > 1) try m.pair_state.begin(m.layers.len, sl.positions[0], rows);
     m.pair_options.verifying = true;
     defer m.pair_options.verifying = false;
@@ -104,32 +113,45 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     const state = &m.pair_state;
     const pos = sl.positions[0];
     try state.settle(sl);
-    const depth = @min(f.accept_cap, m.pair_options.mtp_depth);
-    const first = if (depth > 0) try source(&g, m, pos) else null;
+    const copy = f.draft_ids.slice();
+    const copied = copy.len != 0;
+    if (copied and (!m.pair_options.copy_enabled or copy.len >= max_rows or copy.len != f.accept_cap or f.rows != 1 + copy.len))
+        return error.GlmPairRows;
+    const depth: u8 = if (copied) @intCast(copy.len) else @min(f.accept_cap, m.pair_options.mtp_depth);
+    const need_history = depth > 0 or state.copied;
+    const first = if (need_history) try source(&g, m, pos) else null;
+    if (m.pair_options.copy_enabled and need_history and first == null) return error.GlmPairHistory;
     const d = if (first != null) depth else 0;
     if (d != 0 and state.ids.ctx == null)
-        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} engaged depth={d} pos={d}\n", .{ m.dist.?.rank, d, pos });
-    var inputs: [3]Array = undefined;
-    inputs[0] = try g.adopt(try host.hostIds(f.tokens.slice()));
-    if (first) |prev| {
-        var h = prev;
-        for (0..d) |i| {
-            h = try append(&g, m, inputs[i], h, true);
-            inputs[i + 1] = try g.astype(try g.argmax(try pair.head(&g, m, h), -1, true), .int32);
+        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} engaged depth={d} pos={d} copied={d}\n", .{ m.dist.?.rank, m.pair_options.mtp_depth, pos, copy.len });
+    const ids = if (copied) blk: {
+        var tokens: [max_rows]u32 = undefined;
+        tokens[0] = f.tokens.slice()[0];
+        @memcpy(tokens[1 .. d + 1], copy);
+        break :blk try g.adopt(try host.hostIds(tokens[0 .. d + 1]));
+    } else blk: {
+        var inputs: [3]Array = undefined;
+        inputs[0] = try g.adopt(try host.hostIds(f.tokens.slice()));
+        if (first) |prev| {
+            var h = prev;
+            for (0..d) |i| {
+                h = try append(&g, m, inputs[i], h, true);
+                inputs[i + 1] = try g.astype(try g.argmax(try pair.head(&g, m, h), -1, true), .int32);
+            }
         }
-    }
-    const ids = if (d == 0) inputs[0] else try g.concat(inputs[0 .. d + 1], 1);
+        break :blk if (d == 0) inputs[0] else try g.concat(inputs[0 .. d + 1], 1);
+    };
     const h, const logits = try verify(&g, m, sl, ids);
+    const saved = if (copied) try g.concat(&.{ first.?, h }, 1) else h;
     state.clearInputs();
     if (d != 0) {
-        state.hidden = g.escape(h);
+        state.hidden = g.escape(saved);
         state.ids = g.escape(ids);
+        state.copied = copied;
     }
     // Both ranks check raw argmaxes. Rank zero alone owns the request's reserved-token mask.
     const raw = try g.argmax(logits, -1, false);
-    const votes = if (d == 0) raw else try g.concat(&.{
-        try g.astype(try g.sliceAxis(try g.reshape(ids, &.{-1}), 0, 1, d + 1), .uint32), raw,
-    }, 0);
+    const votes = try g.concat(&.{ try g.astype(try g.reshape(ids, &.{-1}), .uint32), raw }, 0);
     const both = try pair.collective(&g, &m.dist.?, votes, true);
     const masked = if (f.suppress_mask.ctx != null)
         try g.argmax(try g.where(.{ .ctx = f.suppress_mask.ctx }, try g.scalar(-std.math.inf(f32), .float32), logits), -1, false)
@@ -138,6 +160,43 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     try ops.evalMany(&.{ both, masked });
     const data = mlx.mlx_array_data_uint32(both) orelse return error.NoData;
     const picks = mlx.mlx_array_data_uint32(masked) orelse return error.NoData;
-    const n: usize = 2 * d + 1;
-    return decide(pos, f.tokens.slice()[0], data[0..n], data[n .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
+    const n: usize = 2 * (d + 1);
+    if (data[0] != data[n]) return error.GlmPairIdMismatch;
+    const result = try decide(pos, f.tokens.slice()[0], data[1..n], data[n + 1 .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
+    if (copied and (!state.copy_logged or @import("../../env.zig").on(.STEP_TRACE))) {
+        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} copy engaged pos={d} rows={d} copied={d}\n", .{ m.dist.?.rank, pos, result.rows, d });
+        state.copy_logged = true;
+    }
+    return result;
+}
+
+test "glm5_next pair: copy rounds refuse short layer 45 history before any collective" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: trunk.Model = undefined;
+    m.s = s;
+    m.pair_options = .{ .mtp_depth = 2, .copy_enabled = true };
+    m.pair_state = .{ .base = 10, .copied = true, .history = try @import("../../sdk/kv/cache.zig").KVCache.init(t.allocator, 1) };
+    defer m.pair_state.deinit();
+    m.pair_state.ids = try host.hostIds(&.{ 2, 3 });
+    m.pair_state.hidden = try host.hostIds(&.{ 1, 2, 3 });
+    var slot: Cache.Slot = .{ .kv = &m.pair_state.history.? };
+    var f: abi.Forward = .{
+        .mode = .verify,
+        .tokens = .of(&.{5}),
+        .rows = 3,
+        .accept_cap = 2,
+        .caches = .of(&.{slot.handle()}),
+        .cache_ops = &Cache.ops,
+        .positions = .of(&.{12}),
+    };
+    try t.expectError(error.GlmPairHistory, run(&m, &f));
+    f.draft_ids = .of(&.{ 6, 7 });
+    try t.expectError(error.GlmPairHistory, run(&m, &f));
+    f.accept_cap = 1;
+    try t.expectError(error.GlmPairRows, run(&m, &f));
+    f.accept_cap = 2;
+    m.pair_options.copy_enabled = false;
+    try t.expectError(error.GlmPairRows, run(&m, &f));
 }

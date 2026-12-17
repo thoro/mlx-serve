@@ -39,7 +39,7 @@ fn plant(x: []u16, w: []u16, k: usize) void {
 fn serial(g: *Graph, x: Array, wt: Array) !Array {
     const sh = mlx.getShape(x);
     const axis = sh.len - 2;
-    var parts: [8]Array = undefined;
+    var parts: [bf.max_rows]Array = undefined;
     const rows = parts[0..@intCast(sh[axis])];
     for (rows, 0..) |*p, i| {
         const r: c_int = @intCast(i);
@@ -59,8 +59,8 @@ const Case = struct {
         c.rig.deinit();
     }
     pub fn geometry(_: *const Case, z: spec.Shape) ?metal.Geometry {
-        if (z.rows < 1 or z.rows > 4 or !bf.supported(z.k, z.n)) return null;
-        var geo = metal.Geometry{ .grid = .{ @intCast(z.n * 8), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        if (z.rows < 1 or z.rows > bf.max_rows or !bf.supported(z.k, z.n)) return null;
+        var geo = metal.Geometry{ .grid = .{ @as(c_int, @intCast(z.n)) * bf.threadsPerOutput(z.rows), 1, 1 }, .tg = .{ 256, 1, 1 } };
         geo.out(&.{ @intCast(z.rows), @intCast(z.n) }, .bfloat16);
         geo.int("R", z.rows);
         geo.int("K", z.k);
@@ -164,6 +164,9 @@ pub fn register(set: *kc.Set) !void {
                 .{ .rows = 3, .n = 12288, .k = 4096 },
                 .{ .rows = 4, .n = 4096, .k = 1536 },
                 .{ .rows = 1, .n = 4096, .k = 128 },
+                .{ .rows = 8, .n = 4096, .k = 128 },
+                .{ .rows = 9, .n = 4096, .k = 128 },
+                .{ .rows = 16, .n = 4096, .k = 128 },
                 .{ .rows = 4, .n = 77440, .k = 4096 },
             },
             .tiles = .{ .{ .size = 4 }, .{ .size = 32, .min = 4096, .step = 32 }, .{ .size = 128, .min = 128, .step = 128 } },
@@ -212,7 +215,7 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
     const k: usize = @intCast(p.k);
     const n: usize = @intCast(p.n);
     const h: usize = @intCast(p.heads);
-    const x = try t.allocator.alloc(u16, 8 * h * k);
+    const x = try t.allocator.alloc(u16, bf.max_rows * h * k);
     defer t.allocator.free(x);
     const w = try t.allocator.alloc(u16, h * n * k);
     defer t.allocator.free(w);
@@ -221,7 +224,7 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
     random(rng.random(), w);
     const head = n == 77440;
     if (head) plant(x, w, k);
-    const xs = [_]c_int{ 1, p.heads, 8, p.k };
+    const xs = [_]c_int{ 1, p.heads, bf.max_rows, p.k };
     const ws: []const c_int = if (h == 1) &.{ p.n, p.k } else &.{ p.heads, p.n, p.k };
     const raw = try g.adopt(mlx.mlx_array_new_data(w.ptr, ws.ptr, @intCast(ws.len), .bfloat16));
     const wt = try g.call(mlx.mlx_swapaxes, .{ raw, -1, -2 });
@@ -231,8 +234,7 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
     m.dist = .{ .world_size = 2, .all_sum = undefined, .all_gather = undefined };
     m.pair_options = .{ .exact_rows = true };
     const fast = h == 1 and bf.supported(k, n);
-    const end: usize = if (k == 4096 and n == 4096) 9 else 5;
-    for (1..end) |rows| {
+    for (1..bf.max_rows + 1) |rows| {
         var step = g.scope();
         defer step.deinit();
         const r: c_int = @intCast(rows);
@@ -248,19 +250,19 @@ fn compare(s: mlx.mlx_stream, p: Projection) !void {
             m.pair_options.exact_rows = true;
         }
         const got = try step.adopt(try bf.matmul(&m, a, wt));
-        try t.expectEqual(@as(usize, @intFromBool(fast and rows >= 2 and rows <= 4)), bf.test_launches - before);
+        try t.expectEqual(@as(usize, @intFromBool(fast and rows >= 2)), bf.test_launches - before);
         try t.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
         const ref = try words(want);
         try t.expectEqualSlices(u16, ref, try words(got));
-        if (fast and (rows == 1 or rows > 4)) {
+        if (fast and rows == 1) {
             const tiled = try step.adopt(try bf.project(s, a, wt) orelse return error.KernelDeclined);
-            try t.expectEqual(if (rows == 1) @as(usize, 1) else 2, bf.test_launches - before);
+            try t.expectEqual(@as(usize, 1), bf.test_launches - before);
             try t.expectEqualSlices(u16, ref, try words(tiled));
         }
         if (head) {
             try t.expectEqual(0, try greedy(&step, want));
             try t.expectEqual(0, try greedy(&step, got));
-            if (rows > 1 and @import("../../mlx/device.zig").deviceGeneration().gen >= 15) {
+            if (rows > 1 and rows <= 4 and @import("../../mlx/device.zig").deviceGeneration().gen >= 15) {
                 const wide = try step.matmul(a, wt);
                 try t.expect(!std.mem.eql(u16, ref, try words(wide)));
                 try t.expectEqual(1, try greedy(&step, wide));
@@ -287,4 +289,14 @@ test "glm5_next pair: exact BF16 rows match one-row MLX words and greedy IDs at 
         .{ .k = 8192, .n = 4096 },
         .{ .k = 4096, .n = 77440 },
     }) |p| try compare(s, p);
+}
+
+test "glm5_next pair: copy rounds cover each output once in one BF16 dispatch" {
+    const case: Case = undefined;
+    for (1..17) |r| {
+        const geo = case.geometry(.{ .rows = r, .k = 4096, .n = 12288 }) orelse return error.KernelDeclined;
+        const outputs: usize = if (r <= 4) 4 else if (r <= 8) 2 else 1;
+        try t.expectEqual(12288, @divExact(geo.grid[0], 32) * @as(c_int, @intCast(outputs)));
+    }
+    try t.expect(case.geometry(.{ .rows = 17, .k = 4096, .n = 4096 }) == null);
 }

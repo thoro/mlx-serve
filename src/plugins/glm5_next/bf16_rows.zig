@@ -11,13 +11,18 @@ pub const source = @import("../../mlx/kernels.zig").source("plugins/glm5_next/ke
 pub const inputs: []const [*:0]const u8 = &.{ "x", "weight" };
 pub const outputs: []const [*:0]const u8 = &.{"out"};
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
-var logged: [3]u8 = @splat(0);
+pub const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
+var logged: [max_rows - 1]u8 = @splat(0);
 pub var test_launches: usize = 0;
 
 pub fn supported(k: usize, n: usize) bool {
     // MLX changes the lane layout for short K and splits K for narrow outputs.
     return n >= 4096 and n % 32 == 0 and k >= 128 and k % 128 == 0 and
         k < 16 * n and k <= std.math.maxInt(u32) / n;
+}
+
+pub fn threadsPerOutput(rows: usize) c_int {
+    return if (rows <= 4) 8 else if (rows <= 8) 16 else 32;
 }
 
 const Call = struct {
@@ -47,7 +52,7 @@ const Call = struct {
         const n = mlx.getShape(c.wt)[1];
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n * 8, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n * threadsPerOutput(@intCast(r)), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
         const shape = [_]c_int{ 1, r, n };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape[3 - sh.len ..].ptr, sh.len, .bfloat16));
@@ -63,7 +68,7 @@ const Call = struct {
     }
 };
 
-/// One dispatch at 1..4 rows, two at 5..8. The caller limits live verify to 2..4.
+/// One weight read for the whole verify window.
 pub fn project(s: mlx.mlx_stream, x: Array, wt: Array) !?Array {
     const sh = mlx.getShape(x);
     const w = mlx.getShape(wt);
@@ -71,18 +76,18 @@ pub fn project(s: mlx.mlx_stream, x: Array, wt: Array) !?Array {
         sh[sh.len - 1] != w[0] or !supported(@intCast(w[0]), @intCast(w[1])) or
         mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(wt) != .bfloat16 or !mlx.streamIsGpu(s)) return null;
     const rows = sh[sh.len - 2];
-    if (rows < 1 or rows > 8) return null;
+    if (rows < 1 or rows > max_rows) return null;
     if (mlx.arrayStridesIfAvailable(wt)) |st| {
         if (st[0] != 1 or st[1] != w[0]) return null;
     }
-    return try eachRows(x, 4, s, Call{ .s = s, .wt = wt }, Call.tile);
+    return try (Call{ .s = s, .wt = wt }).tile(x);
 }
 
 /// Pair verify only. Return an owned array with the same shape and words as one MLX matmul per row.
 pub fn matmul(m: *const trunk.Model, x: Array, wt: Array) !Array {
     const sh = mlx.getShape(x);
     const rows = sh[sh.len - 2];
-    if (m.pair_options.exact_rows and rows >= 2 and rows <= 4 and m.dist != null and m.dist.?.world_size == 2) {
+    if (m.pair_options.exact_rows and rows >= 2 and rows <= max_rows and m.dist != null and m.dist.?.world_size == 2) {
         if (try project(m.s, x, wt)) |y| {
             const w = mlx.getShape(wt);
             const bit: u8 = switch (w[1]) {

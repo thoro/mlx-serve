@@ -66,10 +66,16 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const prefill_scratch = envelope +| pairScratch(config, fwd) +| dq_weights +| indexer +| gather +| seq *| view_tok +| layer_kv;
 
     // A decode graph spans every layer: at the last grow all old buffers sit beside the new rows.
-    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
+    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok +| copyStates(config, output);
 
     const gross = resident +| @max(prefill_scratch, decode_growth) +| PREFILL_RUNTIME_FLOOR_BYTES;
     return (gross -| warm.creditedRows(seq) *| kv_tok) * 5 / 4;
+}
+
+fn copyStates(config: *const model_mod.ModelConfig, output: u64) u64 {
+    if (!config.glm_fp8 or config.glm_mtp_depth == 0 or !@import("../../../env.zig").one(.GLM5_TP_COPY)) return 0;
+    // The resident bill already includes one capture.
+    return @min(output -| 1, @import("../../../sdk/spec/rounds.zig").MAX_DRAFTS) *| config.ssmCheckpointBytes();
 }
 
 /// Routed F32 down and weighted slots plus both sides of the hidden sum, even when the link narrows.
@@ -145,7 +151,7 @@ pub fn glm5DecodeMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, ma
     const view_tok: u64 = if (kv_bits < 16) glm5DequantWidth(config) else 0;
     const resident = seq *| kv_tok +| retainedSsmCheckpointBytes(config, seq, 0, chunk) +|
         4 *| config.ssmCheckpointBytes() +| slotFixedKvBytes(config, kv_bits, chunk);
-    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
+    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok +| copyStates(config, output);
     return (resident +| decode_growth +| PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4 +| GLM5_HOT_CACHE_BYTES;
 }
 
@@ -513,4 +519,23 @@ test "glm5_next pair: 16K bills both routed F32 sheets and pair buffers beyond t
     const row_bytes = @as(u64, cfg.hidden_size) * 4 * (2 * cfg.num_experts_per_tok + 2);
     const common = 3 * 8 * @max(@as(u64, cfg.hidden_size), prefillFfnWidth(&cfg)) * 2;
     try std.testing.expect(wide - narrow >= (rows - 2048) * (common + row_bytes) * 5 / 4);
+}
+
+test "glm5_next pair: copy rounds reserve the extra recurrent states only with live MTP" {
+    const t = std.testing;
+    const env = @import("../../../env.zig");
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    var served = @import("../../../host/registry/served_context.zig").decide(.{ .model_max = cfg.contextCap(), .launch_ctx = cfg.ctx_override });
+    cfg.served = &served;
+    const off = env.override(.GLM5_TP_COPY, null);
+    defer off.restore();
+    const plain = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
+    cfg.glm_mtp_depth = 2;
+    const fixed = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
+    const on = env.override(.GLM5_TP_COPY, "1");
+    defer on.restore();
+    try t.expect(glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{}) >= fixed + 15 * cfg.ssmCheckpointBytes());
+    cfg.glm_mtp_depth = 0;
+    try t.expectEqual(plain, glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{}));
 }

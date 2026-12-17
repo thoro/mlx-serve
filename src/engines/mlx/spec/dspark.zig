@@ -151,7 +151,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
 
 /// Whether this tick is a plain step of the serial pipeline: the policy owes one, or no round pays.
 fn staysPlain(self: *Generator, pol: *DflashPol, allocator: std.mem.Allocator) !bool {
-    if (pol.pin_rows != 0) return false;
+    if (pol.pin_rows != 0 or self.xfm.config.glm_fp8) return false;
     if (plugin_driver.nativeDrafter(self.xfm) == null) return !pol.drafting.shouldDraft() and self.dflashCanPipeline();
     if (!self.dflashCanPipeline()) return false;
     if (pol.timing) |*t| return t.next().?.kind == .plain;
@@ -229,6 +229,24 @@ fn nativeBlock(self: *const Generator) u32 {
 /// of at most `drafts`, or a plain step.
 const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0 };
 
+// The load sweep starts with plain steps, which discard the pair's shifted head inputs.
+// Use the 512-token pair estimates in milliseconds, interpolated between widths.
+pub fn glmCopyPolicy(depth: u32) DflashPol {
+    var ladder: spec_rounds.Ladder = .{
+        .plain = 18.05,
+        .copies = .{ 18.05, 23.2, 27.2, 30.3, 34.4, 38.5, 42.45, 46.4, 50.2, 54.05, 57.9, 61.7, 65.5, 69.3, 73.1, 76.9 },
+        .drafts = @splat(std.math.inf(f32)),
+        .block = depth,
+    };
+    ladder.drafts[0..3].* = .{ 19.2, 24.3, 29.9 };
+    var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
+    // Give eight-token matches the same starting chance as longer copies, then learn separately.
+    ctl.copy.hit[0] = ctl.copy.hit[1];
+    // The gain at sixteen rows is below the usual 2% tie even on a perfect copy.
+    ctl.copy.tie = 0;
+    return .{ .rounds = ctl };
+}
+
 /// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
 /// load's timing runs next, or (no policy) the drafter's block.
 fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garbage: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
@@ -241,12 +259,20 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
         return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) garbage[0..r.drafts] else &.{} };
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
+    const match = (try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
+    return chooseNative(ctl, block, match, self.xfm.config.glm_fp8);
+}
+
+fn chooseNative(ctl: *const spec_rounds.Controller, block: u32, match: ?mtp_lookup.Match, pair: bool) NativePlan {
     var plan: NativePlan = .{ .kind = .plain };
-    if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |m| if (m.suffix >= mtp_lookup.STRONG_SUFFIX) {
+    const min_suffix = if (pair) mtp_lookup.MIN_SUFFIX else mtp_lookup.STRONG_SUFFIX;
+    if (match) |m| if (m.suffix >= min_suffix) {
         plan.copy = m.draft;
         plan.suffix = m.suffix;
     };
     const r = ctl.choose(block, plan.suffix, @intCast(plan.copy.len));
+    // A plain step loses the previous hidden row needed by layer 45.
+    if (pair and r.kind == .plain) return .{ .kind = .draft, .drafts = @min(1, block) };
     plan.kind = r.kind;
     plan.drafts = r.drafts;
     plan.copy = if (r.kind == .copy) plan.copy[0..r.drafts] else &.{};
@@ -540,7 +566,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
     const ask: plugin_driver.RoundAsk = .{
-        .cap = if (plan.kind == .draft and !self.dspark_stochastic) @min(nativeBlock(self), budget) else plan.drafts,
+        .cap = if (plan.kind == .draft and !self.dspark_stochastic and !self.xfm.config.glm_fp8) @min(nativeBlock(self), budget) else plan.drafts,
         .stops = self.eos_token_ids,
         .copy = plan.copy,
         .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{},
@@ -1826,4 +1852,31 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     try testing.expect(gen.done);
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+test "glm5_next pair: copy rounds start at eight matches and respect the newest token and budget" {
+    const t = std.testing;
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7 });
+    var pol = glmCopyPolicy(2);
+    const ctl = &pol.rounds.?;
+    const match = idx.matchBest(8, 15).?;
+    try t.expectEqual(8, match.suffix);
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }, match.draft);
+    const plan = chooseNative(ctl, 2, match, true);
+    try t.expectEqual(.copy, plan.kind);
+    try t.expect(plan.copy.len > 0 and plan.copy.len <= 7);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, match, false).kind);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, .{ .suffix = 7, .draft = match.draft }, true).kind);
+    for (0..20) |_| ctl.copy.observe(32, 15, 15);
+    const long: [15]u32 = @splat(9);
+    try t.expectEqual(15, chooseNative(ctl, 2, .{ .suffix = 32, .draft = &long }, true).drafts);
+    const cap = capAcceptedForTokenBudget(15, 97, 100);
+    try t.expectEqual(2, chooseNative(ctl, 2, .{ .suffix = 32, .draft = long[0..cap] }, true).drafts);
+    for (0..40) |_| ctl.acc.observe(2, 0, false);
+    try t.expectEqual(.plain, chooseNative(ctl, 2, null, false).kind);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, null, true).kind);
+    try t.expectEqual(1, chooseNative(ctl, 2, null, true).drafts);
+    try t.expectEqual(0, chooseNative(ctl, 0, null, true).drafts);
 }
