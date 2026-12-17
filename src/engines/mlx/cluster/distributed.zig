@@ -317,6 +317,7 @@ const Bell = struct {
 
     const msg_byte: u8 = 1;
     const pipe_byte: u8 = 2;
+    const step_byte: u8 = 3;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -659,6 +660,10 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
     if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    return recvHeader(link, src);
+}
+
+fn recvHeader(link: *const Link, src: u32) !Msg {
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -680,7 +685,7 @@ const Hello = struct {
     name_len: i32 = 0,
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
-    const glm_protocol = 4;
+    const glm_protocol = 5;
 
     fn glmOptions() i32 {
         return GlmOptions.read().wire() | (meshSumFlags() << 4);
@@ -726,6 +731,13 @@ const Plan = struct {
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
     glm_submit: u8 = 0,
+    glm_queue: bool = false,
+    const queue_bit = 1 << 4;
+
+    fn setGlm(p: *Plan, submit: u8) void {
+        p.glm_submit = submit;
+        p.glm_queue = submit != 0 and env.on(.GLM5_TP_QUEUE);
+    }
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -745,7 +757,8 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, p.glm_submit };
+        const glm = p.glm_submit | @as(u8, if (p.glm_queue) queue_bit else 0);
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, glm };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -753,8 +766,10 @@ const Plan = struct {
         if (idm[0] != MAGIC) return error.DistProtocolMismatch;
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
-        if (idm[7] < 0 or idm[7] > GlmOptions.max_submit) return error.DistBadMessage;
-        p.glm_submit = @intCast(idm[7]);
+        const submit = idm[7] & ~@as(i32, queue_bit);
+        if (submit < 0 or submit > GlmOptions.max_submit or idm[7] == queue_bit) return error.DistBadMessage;
+        p.glm_submit = @intCast(submit);
+        p.glm_queue = idm[7] & queue_bit != 0;
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
@@ -1250,6 +1265,7 @@ fn noteJob(split: [2]u32, line: []const u8) void {
 pub fn shutdown() void {
     const p = peer() orelse return;
     if (cluster().stopping.swap(true, .acq_rel)) return;
+    if (p.glm_pair) |*pair| pair.drain();
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
@@ -1270,6 +1286,7 @@ pub fn shutdown() void {
 pub fn release() void {
     const p = peer() orelse return;
     if (!p.ready) return;
+    if (p.glm_pair) |*pair| pair.drain();
     // Cleared first, and kept cleared past a worker the release missed: the ranks it did reach wait for a plan, and a
     // control message sent as if the model were still loaded would meet that plan's magic word.
     p.planned = false;
@@ -1603,18 +1620,18 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
-    const pl: Plan = .{
+    var pl: Plan = .{
         .mode = self.mode,
         .span = .{ .start = 0, .end = n, .total = n },
         .hidden = @intCast(config.hidden_size),
         .experts = @intCast(config.num_experts),
-        .glm_submit = if (config.glm_fp8) GlmOptions.submitInterval() else 0,
     };
+    if (config.glm_fp8) pl.setGlm(GlmOptions.submitInterval());
     switch (self.mode) {
         .tensor => {
             try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
-            if (config.glm_fp8) self.glm_pair = .{};
+            if (config.glm_fp8) self.glm_pair = .{ .queue = pl.glm_queue };
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2480,7 +2497,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         return err;
     };
     config.glm_submit = pl.glm_submit;
-    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
+    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl.glm_queue) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2733,8 +2750,65 @@ const PairState = struct {
     generation: u32 = 0,
     position: u32 = 0,
     slot: u32 = 0,
+    queue: bool = false,
+    pending: [2]mlx.mlx_array = undefined,
+    count: usize = 0,
+    queued_steps: u32 = 0,
 
-    fn message(p: PairState, rows: i32, pos: u32, mode: abi.Mode, logits: abi.Logits, token: i32) Msg {
+    fn canQueue(p: *const PairState, f: *const abi.Forward, pos: usize, bell_open: bool) bool {
+        return p.queue and bell_open and p.position != 0 and p.position == pos and p.slot == f.slots.slice()[0] and
+            f.defer_host and !f.prefill and f.mode == .decode and f.rows == 1 and f.logits == .all_rows and !f.want_hidden;
+    }
+
+    // Both ranks derive the same header. A normal bell must drain even before posting the RDMA receive.
+    fn onBell(p: *PairState, byte: u8, comptime wait: anytype) !?Msg {
+        const step = byte == Bell.step_byte;
+        if (step) {
+            if (!p.queue or p.position == 0) return error.DistBadMessage;
+        } else if (byte != Bell.msg_byte) return error.DistBadMessage;
+        while (p.count > @as(usize, @intFromBool(step))) {
+            try wait(p.pending[0]);
+            p.count -= 1;
+            if (p.count > 0) p.pending[0] = p.pending[1];
+        }
+        return if (step) p.message(1, p.position, .decode, .all_rows, 0) else null;
+    }
+
+    fn finish(x: mlx.mlx_array) !void {
+        defer _ = mlx.mlx_array_free(x);
+        try evalOne(x);
+    }
+
+    fn drain(p: *PairState) void {
+        _ = p.onBell(Bell.msg_byte, finish) catch |err| abortPair(err);
+    }
+
+    fn keep(p: *PairState, logits: mlx.mlx_array) !void {
+        if (p.count == p.pending.len or logits.ctx == null) return error.DistPeerDiverged;
+        p.pending[p.count] = logits;
+        p.count += 1;
+    }
+
+    // The final gather covers the step's collectives, even if the generator drops its lookahead.
+    pub fn hold(p: *PairState, rank: u32, logits: abi.Array) !void {
+        if (logits.ctx == null) return error.PluginForwardFailed;
+        var owned = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(owned);
+        try mlx.check(mlx.mlx_array_set(&owned, .{ .ctx = logits.ctx }));
+        if (rank != 0) try @import("../../../mlx/ops.zig").asyncMany(&.{owned});
+        try p.keep(owned);
+        p.queued_steps += 1;
+    }
+
+    fn report(p: *PairState, rank: u32) void {
+        defer p.queued_steps = 0;
+        if (!env.on(.STEP_TRACE)) return;
+        var peak: usize = 0;
+        if (mlx.mlx_get_peak_memory(&peak) == 0)
+            log.info("[glm5-decode] rank={d} generation={d} queued={d} peak_bytes={d}\n", .{ rank, p.generation, p.queued_steps, peak });
+    }
+
+    fn message(p: *const PairState, rows: i32, pos: u32, mode: abi.Mode, logits: abi.Logits, token: i32) Msg {
         const gen = p.generation +% @as(u32, @intFromBool(p.position == 0));
         return .{ OP_PLUGIN_TP, rows, @intCast(pos), @bitCast(p.serial +% 1), @backingInt(mode), token, @backingInt(logits), @bitCast(gen) };
     }
@@ -2743,7 +2817,7 @@ const PairState = struct {
         if (m[1] < 0 or m[1] > @import("../../../sdk/quant/fp8_block128_gemv.zig").prompt_rows or m[2] < 0) return error.DistBadMessage;
         const gen: u32 = @bitCast(m[7]);
         const seq: u32 = @bitCast(m[3]);
-        if (seq != p.serial +% 1 or m[2] != p.position or
+        if (p.count == p.pending.len or seq != p.serial +% 1 or m[2] != p.position or
             (if (p.position == 0) m[1] == 0 or gen != p.generation +% 1 else gen != p.generation))
             return error.DistPeerDiverged;
         const end = p.position + @as(u32, @intCast(m[1]));
@@ -2754,6 +2828,17 @@ const PairState = struct {
     }
 };
 
+pub fn queuePairStep(self: *Peer, f: *const abi.Forward, pos: usize) bool {
+    const p = if (self.glm_pair) |*p| p else return false;
+    const bell = self.link.bells[1];
+    if (!self.ready or !p.canQueue(f, pos, bell.open()) or mlx.arrayIsAvailable(.{ .ctx = f.ids.ctx })) return false;
+    const step = p.onBell(Bell.step_byte, PairState.finish) catch |err| abortPair(err);
+    p.accept(step.?) catch |err| abortPair(err);
+    bell.ringWith(Bell.step_byte) catch |err| abortPair(err);
+    self.exchanges += 1;
+    return true;
+}
+
 /// A peer may already be polling inside a collective. Closing the bell is the only safe exit.
 pub fn abortPair(err: anyerror) noreturn {
     log.err("[dist] GLM tensor pair aborted: {s}\n", .{@errorName(err)});
@@ -2763,6 +2848,8 @@ pub fn abortPair(err: anyerror) noreturn {
 pub fn releasePairSlot(self: *Peer, slot: u32) void {
     const p = if (self.glm_pair) |*p| p else return;
     if (!self.ready or p.position == 0 or slot != p.slot) return;
+    p.drain();
+    p.report(0);
     const msg = p.message(0, p.position, .decode, .none, 0);
     p.accept(msg) catch |err| abortPair(err);
     sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
@@ -2776,6 +2863,7 @@ pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi
     const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
     errdefer if (self.glm_pair != null) abortPair(error.DistPeerDiverged);
     if (self.glm_pair) |*p| {
+        p.drain();
         if (pos == 0 and p.position != 0) releasePairSlot(self, p.slot);
         if (pos > std.math.maxInt(i32) or (p.position != 0 and slot != p.slot)) return error.DistPeerDiverged;
         const msg = p.message(rows_i32, @intCast(pos), mode, logits, tok0);
@@ -2809,7 +2897,7 @@ fn resetPluginCache(xfm: *@import("../transformer.zig").Transformer, cache_layer
 }
 
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
-fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, queue: bool) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
@@ -2853,14 +2941,15 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
-    var pair: PairState = .{};
+    var pair: PairState = .{ .queue = config.glm_fp8 and queue };
     errdefer if (config.glm_fp8) abortPair(error.DistWorkerForward);
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
     var off: usize = 0;
     var forwards: u64 = 0;
     while (true) {
-        const m = try recvMsg(link, 0);
+        const queued = try pair.onBell(try link.bells[0].wait(), PairState.finish);
+        const m = queued orelse try recvHeader(link, 0);
         switch (m[0]) {
             OP_STOP => break,
             OP_RELEASE => return true,
@@ -2868,6 +2957,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 if (config.glm_fp8) {
                     pair.accept(m) catch |err| abortPair(err);
                     if (m[1] == 0) {
+                        pair.report(link.rank);
                         try resetPluginCache(&xfm, cache_layers);
                         off = 0;
                         continue;
@@ -2880,11 +2970,18 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
 
                 tok_buf.clearRetainingCapacity();
-                try tok_buf.resize(allocator, rows);
-                if (rows == 1) {
+                var ids: mlx.mlx_array = .{};
+                defer if (ids.ctx != null) {
+                    _ = mlx.mlx_array_free(ids);
+                };
+                if (queued != null) {
+                    const zero: i32 = 0;
+                    ids = mlx.mlx_array_new_data(&zero, &.{ 1, 1 }, 2, .int32);
+                } else if (rows == 1) {
                     if (m[5] < 0) return error.DistBadMessage;
-                    tok_buf.items[0] = @intCast(m[5]);
+                    try tok_buf.append(allocator, @intCast(m[5]));
                 } else {
+                    try tok_buf.resize(allocator, rows);
                     const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
                     defer _ = mlx.mlx_array_free(id_arr);
                     const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
@@ -2915,6 +3012,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     .want_hidden = logits_mode == .none,
                     .rows = rows,
                     .tokens = .of(tok_buf.items),
+                    .ids = .{ .ctx = ids.ctx },
                     .slots = .of(&slot_ids),
                     .positions = .of(&positions),
                     .caches = .of(&handles),
@@ -2935,7 +3033,9 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
                     if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
                 }
-                if (out.logits.ctx != null) {
+                if (queued != null) {
+                    try pair.hold(link.rank, out.logits);
+                } else if (out.logits.ctx != null) {
                     try evalOne(.{ .ctx = out.logits.ctx });
                 } else if (out.hidden.ctx != null) {
                     try evalOne(.{ .ctx = out.hidden.ctx });
@@ -4681,7 +4781,7 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
         try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });
         hello[6] ^= bit;
     }
-    hello[5] = 3;
+    hello[5] = 4;
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
     hello[5] = 0;
     const old = try Hello.parse(hello);
@@ -4712,10 +4812,109 @@ test "glm5_next pair: rank zero sets the submission interval for both ranks" {
         try t.expectEqual(n, try GlmOptions.plannedSubmit(plugin_driver.loadSettings(&buf, &cfg)));
     }
     var bad = plan0.idMsg(123);
-    for ([_]i32{ -1, 9 }) |n| {
+    for ([_]i32{ -1, 9, 16, 25, 33 }) |n| {
         bad[7] = n;
         try t.expectError(error.DistBadMessage, plan0.takeIdMsg(bad));
     }
+}
+
+test "glm5_next pair: rank zero enables the queue only with early submit" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |on| {
+        const mark = env.override(.GLM5_TP_QUEUE, if (on) "1" else "0");
+        defer mark.restore();
+        for ([_]u8{ 0, 1, 4, 8 }) |n| {
+            var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+            pl.setGlm(n);
+            const other = env.override(.GLM5_TP_QUEUE, if (on) "0" else "1");
+            defer other.restore();
+            var worker = try Plan.parse(pl.msg(1));
+            _ = try worker.takeIdMsg(pl.idMsg(123));
+            try t.expectEqual(n, worker.glm_submit);
+            try t.expectEqual(on and n != 0, worker.glm_queue);
+        }
+    }
+}
+
+test "glm5_next pair: a lazy step needs a live matching slot, an open bell and all logits" {
+    const t = std.testing;
+    var p: PairState = .{ .queue = true, .position = 5, .slot = 7 };
+    var f: abi.Forward = .{ .rows = 1, .mode = .decode, .logits = .all_rows, .tokens = .{}, .slots = .of(&.{7}), .defer_host = true };
+    try t.expect(p.canQueue(&f, 5, true));
+    try t.expect(!p.canQueue(&f, 5, false));
+    try t.expect(!p.canQueue(&f, 4, true));
+    p.slot = 8;
+    try t.expect(!p.canQueue(&f, 5, true));
+    p.slot = 7;
+    f.logits = .last_row;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.logits = .all_rows;
+    f.prefill = true;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.prefill = false;
+    f.defer_host = false;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.defer_host = true;
+    f.rows = 2;
+    try t.expect(!p.canQueue(&f, 5, true));
+    try t.expectError(error.DistBadMessage, p.onBell(Bell.pipe_byte, PairState.finish));
+    p.queue = false;
+    try t.expectError(error.DistBadMessage, p.onBell(Bell.step_byte, PairState.finish));
+}
+
+test "glm5_next pair: stop with lookahead at every position, drain both ranks and restart" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var fds: [2]std.c.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    const host: Bell = .{ .fd = fds[0] };
+    const worker: Bell = .{ .fd = fds[1] };
+    const Ticket = struct {
+        done: bool = false,
+        fn finish(a: mlx.mlx_array) !void {
+            const x: *@This() = @ptrCast(@alignCast(a.ctx.?));
+            try t.expect(!x.done);
+            x.done = true;
+        }
+    };
+    var ranks: [2]PairState = @splat(.{ .queue = true });
+    for (0..9) |stop| {
+        const prompt = ranks[0].message(4, 0, .prefill, .last_row, 0);
+        for (&ranks) |*p| try p.accept(prompt);
+        const first = ranks[0].message(1, 4, .decode, .all_rows, 17);
+        for (&ranks) |*p| try p.accept(first);
+        var tickets: [2][9]Ticket = @splat(@splat(.{}));
+        for (0..stop + 1) |i| {
+            try host.ringWith(Bell.step_byte);
+            for (&ranks, 0..) |*p, r| {
+                if (i >= 2) try t.expectError(error.DistPeerDiverged, p.accept(p.message(1, p.position, .decode, .all_rows, 0)));
+                const byte = if (r == 0) Bell.step_byte else try worker.wait();
+                const step = (try p.onBell(byte, Ticket.finish)).?;
+                try t.expectEqual(@as(i32, @intCast(5 + i)), step[2]);
+                try p.accept(step);
+                if (i >= 2) try t.expect(tickets[r][i - 2].done);
+                if (i > 0) try t.expect(!tickets[r][i - 1].done);
+                try p.keep(.{ .ctx = &tickets[r][i] });
+            }
+        }
+        try host.ring();
+        const release_msg = ranks[0].message(0, ranks[0].position, .decode, .none, 0);
+        for (&ranks, 0..) |*p, r| {
+            const byte = if (r == 0) Bell.msg_byte else try worker.wait();
+            try t.expect(try p.onBell(byte, Ticket.finish) == null);
+            for (tickets[r][0 .. stop + 1]) |ticket| try t.expect(ticket.done);
+            try p.accept(release_msg);
+            try t.expectEqual(0, p.position);
+            try t.expectEqual(stop + 1, p.generation);
+        }
+    }
+    // Drop a step bell. The next header must expose the missing collective.
+    for (&ranks) |*p| try p.accept(p.message(2, 0, .prefill, .last_row, 0));
+    try ranks[0].accept((try ranks[0].onBell(Bell.step_byte, Ticket.finish)).?);
+    try t.expectError(error.DistPeerDiverged, ranks[1].accept(ranks[0].message(0, 3, .decode, .none, 0)));
 }
 
 test {

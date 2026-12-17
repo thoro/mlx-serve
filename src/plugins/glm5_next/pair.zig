@@ -211,7 +211,13 @@ fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
 pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     if (f.mode != .decode and f.mode != .prefill) return error.GlmPairMode;
     if (f.media.ctx != null or f.embeds.ctx != null or f.capture_layers.len != 0) return error.GlmPairTextOnly;
-    if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0 or f.rows > fp.max_rows or f.tokens.len != f.rows) return error.GlmPairRows;
+    if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0 or f.rows > fp.max_rows) return error.GlmPairRows;
+    const queued = f.ids.ctx != null;
+    if (queued) {
+        const id: Array = .{ .ctx = f.ids.ctx };
+        if (f.rows != 1 or f.mode != .decode or f.logits != .all_rows or f.tokens.len != 0 or m.pair_options.submit == 0 or
+            mlx.mlx_array_dtype(id) != .int32 or !std.mem.eql(c_int, mlx.getShape(id), &.{ 1, 1 })) return error.GlmPairRows;
+    } else if (f.tokens.len != f.rows) return error.GlmPairRows;
     const ops = f.cache_ops orelse return error.GlmPairCache;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
@@ -238,7 +244,9 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         p.deinit();
         m.profile = null;
     };
-    const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
+    const local = try g.adopt(try host.tokenIds(f));
+    // Keep the CPU sum and its GPU embedding consumer in the same layer-zero submission.
+    const ids = if (queued) try collective(&g, &m.dist.?, local, false) else local;
     const h = try g.adopt(try fwd.hidden(m, &st, ids));
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
     if (f.logits != .none) {

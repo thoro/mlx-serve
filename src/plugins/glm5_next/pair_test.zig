@@ -396,6 +396,8 @@ fn Pair(comptime Rank: type) type {
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
         pending_gather: bool = false,
+        token_sum: mlx.mlx_array = .{},
+        token_done: bool = false,
         rank: usize = 0,
         done: bool = false,
         tokens: []const u32 = &.{},
@@ -444,6 +446,7 @@ fn Pair(comptime Rank: type) type {
             p.n_logits = scores.len;
             p.tokens = tokens;
             p.done = false;
+            p.token_done = false;
             p.calls = 0;
             const end = @intFromPtr(p.stack.ptr) + p.stack.len;
             p.contexts[1] = switch (@import("builtin").cpu.arch) {
@@ -456,6 +459,7 @@ fn Pair(comptime Rank: type) type {
             try first;
             try t.expect(p.done);
             try p.other;
+            if (Rank == Metal) try t.expectEqual(p.ranks[0].ids.ctx != null, p.token_done);
             for (scores, 0..) |*row, i| try t.expectEqualSlices(f32, row, &p.other_logits[i]);
             try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
         }
@@ -480,6 +484,30 @@ fn Pair(comptime Rank: type) type {
         }
 
         fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
+            if (Rank == Metal and p.ranks[0].ids.ctx != null and !p.token_done) {
+                const id: mlx.mlx_array = .{ .ctx = x.ctx };
+                if (concat or p.calls != 0 or mlx.mlx_array_dtype(id) != .int32 or
+                    !std.mem.eql(c_int, mlx.getShape(id), &.{ 1, 1 })) return error.BadOrder;
+                if (p.rank == 0) {
+                    if (mlx.arrayIsAvailable(id)) return error.EarlyReadback;
+                    p.pending = x;
+                    p.swap();
+                    if (!p.token_done) return error.BadOrder;
+                    out.* = .{ .ctx = p.token_sum.ctx };
+                    p.token_sum = .{};
+                } else {
+                    const cs = mlx.mlx_default_cpu_stream_new();
+                    defer _ = mlx.mlx_stream_free(cs);
+                    var sum_id = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_add(&sum_id, .{ .ctx = p.pending.?.ctx }, id, cs));
+                    try mlx.check(mlx.mlx_array_set(&p.token_sum, sum_id));
+                    out.* = .{ .ctx = sum_id.ctx };
+                    p.pending = null;
+                    p.token_done = true;
+                    p.swap();
+                }
+                return;
+            }
             const i = p.calls;
             const sums = p.sumCalls();
             if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
@@ -699,6 +727,7 @@ const Metal = struct {
     parsed: abi.Parsed = .{},
     model: *anyopaque = undefined,
     slot: @import("proof_test.zig").Slot = undefined,
+    ids: mlx.mlx_array = .{},
 
     fn open(m: *Metal, dir: std.Io.Dir, pins: []const @import("rank_pack.zig").Pin, d: abi.DistOps, s: mlx.mlx_stream) !void {
         const model = @import("../../sdk/config/model.zig");
@@ -780,7 +809,8 @@ const Metal = struct {
         const v = glm.table.forward(m.model, &.{
             .mode = if (tokens.len == 1) .decode else .prefill,
             .rows = @intCast(tokens.len),
-            .tokens = .of(tokens),
+            .tokens = if (m.ids.ctx == null) .of(tokens) else .{},
+            .ids = .{ .ctx = m.ids.ctx },
             .logits = if (scores.len == 0) .none else if (scores.len == tokens.len) .all_rows else .last_row,
             .eval_every = if (tokens.len > 16) 2 else 0,
             .positions = .of(&pos),
@@ -843,6 +873,7 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     try checkChunks(&pair);
 
     try checkDecode(&pair, a, s);
+    try checkQueue(&pair, a, s);
 
     // Cross the fixture's pool budget, a full GEMM tile, and a chunk boundary.
     var prompt: [35]u32 = undefined;
@@ -1031,5 +1062,90 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
             }
         }
         if (run == 0) logits = got else try t.expectEqualSlices(u8, std.mem.asBytes(&logits), std.mem.asBytes(&got));
+    }
+}
+
+fn queuedStep(pair: *Pair(Metal), token: mlx.mlx_array, worker: u32) !Scores {
+    var traces: [2]Trace = @splat(.{});
+    Trace.record = &traces;
+    defer Trace.record = null;
+    pair.ranks[0].ids = token;
+    pair.ranks[1].ids = try @import("../../sdk/bases/kda_hybrid/host.zig").hostIds(&.{worker});
+    defer {
+        _ = mlx.mlx_array_free(pair.ranks[1].ids);
+        for (&pair.ranks) |*r| r.ids = .{};
+    }
+    const scores = try pair.step(0);
+    try t.expect(traces[0].len != 0 and traces[0].eql(&traces[1]));
+    return scores;
+}
+
+fn checkQueue(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !void {
+    const Graph = @import("../../mlx/ops.zig").Graph;
+    const prompt = [_]u32{ 17, 139, 236, 227 };
+    defer pair.options = .{};
+    for ([_]u8{ 1, 4 }) |n| {
+        pair.options = .{ .submit = n };
+        for ([_]f32{ 0, 0.8 }) |temp| {
+            // Prompt, synchronous first token, then 32 lazy samples.
+            var logits: [34]Scores = undefined;
+            var ids: [33]i32 = undefined;
+            var caches: [34][2]Metal.Cache = undefined;
+            for ([_]bool{ false, true }) |queued| {
+                try resetPair(pair);
+                var got = try pair.last(&prompt);
+                for (0..logits.len) |i| {
+                    if (i > 0) {
+                        var g = Graph.init(t.allocator, s);
+                        defer g.deinit();
+                        const input = try g.astype(try g.fromSlice(f32, &got, &.{ 1, 1, got.len }), .bfloat16);
+                        const draw = try g.adopt(@import("../../engines/mlx/sampling/lazy.zig").sampleTokenLazy(input, .{
+                            .seed = 523,
+                            .draw = i - 1,
+                            .temperature = temp,
+                        }, s));
+                        const id = try g.astype(try g.reshape(draw, &.{ 1, 1 }), .int32);
+                        if (queued and i > 1) got = try queuedStep(pair, id, 0);
+                        var token: i32 = undefined;
+                        try mlx.check(mlx.mlx_array_eval(id));
+                        try mlx.check(mlx.mlx_array_item_int32(&token, id));
+                        if (!queued or i == 1) got = try pair.step(@intCast(token));
+                        if (!queued) ids[i - 1] = token else try t.expectEqual(ids[i - 1], token);
+                    }
+                    if (!queued) logits[i] = got else try t.expectEqualSlices(u8, std.mem.asBytes(&logits[i]), std.mem.asBytes(&got));
+                    for (&pair.ranks, &caches[i]) |*rank, *ref| {
+                        const state = try rank.cache(a, s);
+                        if (!queued) ref.* = state else for (state, ref.*) |x, y| {
+                            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(x));
+                        }
+                    }
+                }
+            }
+            // Stop after each short prefix plus one lookahead, then replay on fresh cache slots.
+            for (0..6) |stop| {
+                try resetPair(pair);
+                _ = try pair.last(&prompt);
+                for (ids[0 .. stop + 2], 0..) |token, i| {
+                    var g = Graph.init(t.allocator, s);
+                    defer g.deinit();
+                    const id = try g.astype(try g.fromSlice(u32, &.{@intCast(token)}, &.{ 1, 1 }), .int32);
+                    const got = if (i == 0) try pair.step(@intCast(token)) else try queuedStep(pair, id, 0);
+                    try t.expectEqualSlices(u8, std.mem.asBytes(&logits[i + 1]), std.mem.asBytes(&got));
+                }
+            }
+            try resetPair(pair);
+            _ = try pair.last(&prompt);
+            const first = try pair.step(@intCast(ids[0]));
+            try t.expectEqualSlices(u8, std.mem.asBytes(&logits[1]), std.mem.asBytes(&first));
+            var g = Graph.init(t.allocator, s);
+            defer g.deinit();
+            const id = try g.astype(try g.fromSlice(u32, &.{17}, &.{ 1, 1 }), .int32);
+            const corrupt = try queuedStep(pair, id, 1);
+            try resetPair(pair);
+            _ = try pair.last(&prompt);
+            _ = try pair.step(@intCast(ids[0]));
+            const clean = try pair.step(17);
+            try t.expect(diff(clean, corrupt) > 0);
+        }
     }
 }

@@ -11,7 +11,7 @@ case $phase in
     dsa_one_p|kda_int8|both) width=16384; lossy=1 ;;
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
-    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2) width=16384; lengths=(512 512 4096 4096) ;;
+    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2|decode-best|decode-queue|decode-best2) width=16384; lengths=(512 512 4096 4096) ;;
     wide|overlap|twolink|half|reuse|combine|best|fp8direct|decode-n[014]|decode-exact|decode-p0|decode-p24|decode-p32|decode-p40) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
@@ -121,6 +121,59 @@ else
     if [[ $phase == chunked || $phase == profile ]]; then exit 1; fi
 fi
 fi
+# Each printable token has its own SSE chunk. Asking for logprobs would bypass the queue.
+case $phase in
+decode-best|decode-queue|decode-best2)
+    body=$(jq -nc --argjson ids "$ids" '{model:"pack",prompt:$ids,temperature:0,max_tokens:64,stream:true,stream_options:{include_usage:true}}')
+    stream_reply() { request --no-buffer --data "$1" "$GLM5_PAIR_URL/v1/completions"; }
+    stream_tokens() {
+        stream_reply "$1" | jq -Rsce '
+          [split("\n")[] | select(startswith("data: ")) | .[6:] | rtrimstr("\r")] |
+          select(.[-1]=="[DONE]") | .[:-1] | map(fromjson) |
+          select(.[-1].usage.completion_tokens==64 and .[-1].usage.prompt_tokens==2048 and
+                 .[-2].choices[0].finish_reason=="length") |
+          [.[].choices[] | select(.finish_reason==null and .logprobs==null) | .text] | select(length==64)'
+    }
+    greedy_stream() {
+        stream_tokens "$body" | jq -e --slurpfile tok "$HOME/glm53/pack/tokenizer.json" --slurpfile ref "$file" '
+          [.[] | select(test("^[ -~]+$")) | gsub(" ";"Ġ") | $tok[0].model.vocab[.] | numbers] |
+          length==64 and .==$ref[0].generated' >/dev/null
+    }
+    before=$(steps)
+    greedy_stream
+    greedy_stream
+    after=$(steps)
+    (( after-before >= 128 && after-before <= 130 ))
+    # Close after four chunks. Curl must see the closed pipe and the pair must stop before 64 steps.
+    if prefix=$(stream_reply "$body" 2>/dev/null | {
+        seen=0
+        while IFS= read -r line; do
+            [[ $line == 'data: '* ]] || continue
+            printf '%s\n' "$line"
+            if (( ++seen == 4 )); then break; fi
+        done
+    }); then
+        echo 'Stream ran to completion during cancellation check' >&2
+        exit 1
+    else
+        [[ $? == 23 ]]
+    fi
+    greedy_stream
+    end=$(steps)
+    count=$((end-after))
+    (( count >= 68 && count < 128 ))
+    jq -Rse '[split("\n")[] | select(startswith("data: ")) | .[6:] | fromjson |
+        .choices[] | select(.finish_reason==null and (.text|length)>0)] | length==4' <<<"$prefix" >/dev/null
+    echo "64/64 streamed IDs matched twice and after cancellation"
+    seeded=$(stream_tokens "$(jq -c '.temperature=0.8 | .seed=523' <<<"$body")")
+    if [[ $phase == decode-best ]]; then
+        printf '%s\n' "$seeded" >"$file.seeded"
+    else
+        [[ $seeded == "$(cat "$file.seeded")" ]]
+    fi
+    echo "Seeded stream complete"
+    ;;
+esac
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
 if [[ -n $tasks || $lossy == 1 ]]; then lengths=(4096 4096 16384); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi

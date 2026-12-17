@@ -1526,6 +1526,7 @@ fn forwardDistTensor(
     f: *const abi.Forward,
     token_ids: Array,
     offset: usize,
+    lookahead: bool,
     peer: *distributed.Peer,
     out: *abi.ForwardOut,
     captured: []abi.Array,
@@ -1543,19 +1544,23 @@ fn forwardDistTensor(
     } else {
         try mlx.check(mlx.mlx_astype(&ids_i32, token_ids, .int32, s));
     }
-    try mlx.check(mlx.mlx_array_eval(ids_i32));
-    const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
-    for (0..n) |i| toks[i] = @intCast(ptr[i]);
-
     if (peer.glm_pair != null and (f.positions.slice()[0] != offset or f.media.ctx != null or
         f.embeds.ctx != null or f.capture_layers.len != 0 or (f.mode != .prefill and f.mode != .decode)))
         return error.PluginForwardUnsupported;
-    try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, offset, toks);
-    errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
 
     var f_tp = f.*;
-    f_tp.tokens = .of(toks);
-    f_tp.ids = .{};
+    const queued = lookahead and distributed.queuePairStep(peer, f, offset);
+    if (queued) {
+        f_tp.ids = .{ .ctx = ids_i32.ctx };
+    } else {
+        try mlx.check(mlx.mlx_array_eval(ids_i32));
+        const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
+        for (0..n) |i| toks[i] = @intCast(ptr[i]);
+        try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, offset, toks);
+        f_tp.tokens = .of(toks);
+        f_tp.ids = .{};
+    }
+    errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
     if (f_tp.logits == .none) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {
@@ -1563,8 +1568,8 @@ fn forwardDistTensor(
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
-    // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
-    // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
+    // The generator submits the queued logits together with its sample. A header step drains here.
+    if (queued) return peer.glm_pair.?.hold(0, out.logits);
     {
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -1756,7 +1761,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, ctx.pair_lookahead, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
