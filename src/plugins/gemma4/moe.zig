@@ -16,6 +16,7 @@ const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
+const gather_cuda = @import("gather_cuda.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const compiled_mod = @import("../gemma3/compiled.zig");
@@ -90,6 +91,7 @@ fn product(w: *const Weights, parent: *Graph, gate: Array, up: Array) !Array {
 }
 
 fn expertMm(g: *Graph, x: Array, bank: *const Bank, lhs: Array, rhs: Array, is_sorted: bool) !Array {
+    if (is_sorted and lhs.ctx == null) if (try gather_cuda.sorted(g, x, bank, rhs)) |out| return out;
     var y = mlx.mlx_array_new();
     gatherExpertMm(&y, x, bank.w, bank.s, bank.b, lhs, rhs, bank.qp.bits, bank.qp.group_size, bank.qp.mode, is_sorted, g.s) catch |e| {
         _ = mlx.mlx_array_free(y);
@@ -114,6 +116,9 @@ pub fn forward(w: *const Weights, parent: *Graph, eps: f32, router_x: Array, x: 
     const S = xs[1];
     const D = xs[xs.len - 1];
     const K = ops.shape(r.inds)[ops.shape(r.inds).len - 1];
+    if (S == 1 and B <= gather_cuda.max_decode_rows and mlx.cudaAvailable()) {
+        if (try direct(w, g, x, r)) |y| return parent.keep(y);
+    }
     if (B * S > 1 or B * S * K >= 64) {
         const s = try sorted(w, g, x, r, B, S, D, K);
         if (s.reduced) return parent.keep(s.out);
@@ -175,4 +180,56 @@ fn sorted(w: *const Weights, g: *Graph, x: Array, r: Routed, B: c_int, S: c_int,
     if (try verify_kernels.moePrefillExpertReduce(g.s, down, inv, r.scores)) |sum| return .{ .out = try g.adopt(sum), .reduced = true };
     const unsorted = try g.take(down, inv, 0);
     return .{ .out = try g.reshape(unsorted, &.{ B, S, K, ops.shape(unsorted)[1] }), .reduced = false };
+}
+
+fn direct(w: *const Weights, g: *Graph, x: Array, r: Routed) !?Array {
+    const ids = try g.reshape(r.inds, &.{-1});
+    const pair = (try gather_cuda.decodeGateUp(g, x, w, ids)) orelse return null;
+    const gate = try g.call(mlx.mlx_squeeze, .{pair[0]});
+    const up = try g.call(mlx.mlx_squeeze, .{pair[1]});
+    const act = try product(w, g, gate, up);
+    const down = try gather_cuda.decodeDown(g, act, &w.down, ids);
+    const rows = try g.reshape(down, &.{ ops.shape(x)[0], 1, 8, 2816 });
+    return try g.sum(try g.mul(rows, try g.expandDims(r.scores, -1)), -2, false);
+}
+
+test "gemma4_cuda: direct GeGLU routing matches the sorted expert sum for one to four slots" {
+    const std = @import("std");
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    var g = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    var act: Compiled = undefined;
+    act.init(g.s, 0);
+    defer act.deinit();
+    const w: Weights = .{
+        .gate = try gather_cuda.testBank(&g, 2816, 704, try g.call(mlx.mlx_random_key, .{@as(u64, 34)})),
+        .up = try gather_cuda.testBank(&g, 2816, 704, try g.call(mlx.mlx_random_key, .{@as(u64, 35)})),
+        .down = try gather_cuda.testBank(&g, 704, 2816, try g.call(mlx.mlx_random_key, .{@as(u64, 36)})),
+        .experts = 128,
+        .top_k = 8,
+        .router = .{},
+        .router_scale = .{},
+        .compiled = &act,
+    };
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 37)});
+    for ([_]c_int{ 1, 2, 3, 4 }) |b| {
+        var ids: [32]u32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = @intCast((45 * i + i / 8 + 127) % 128);
+        const r: Routed = .{
+            .inds = try g.fromSlice(u32, ids[0..@intCast(b * 8)], &.{ b, 1, 8 }),
+            .scores = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ b, 1, 8 }, 3, .bfloat16, 0, 0.1, key }),
+        };
+        const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ b, 1, 2816 }, 3, .bfloat16, 0, 0.5, key });
+        const flat = try g.reshape(r.inds, &.{-1});
+        const pair = (try gather_cuda.decodeGateUp(&g, x, &w, flat)) orelse return error.Declined;
+        const x5 = try g.reshape(x, &.{ b, 1, 1, 1, 2816 });
+        for (pair, [_]*const Bank{ &w.gate, &w.up }) |raw, bank| {
+            const projection = try expertMm(&g, x5, bank, .{}, r.inds, false);
+            try ops.expectBitEqual(raw, try g.reshape(projection, &.{ b * 8, 1, 704 }));
+        }
+        const want = try sorted(&w, &g, x, r, b, 1, 2816, 8);
+        const expected = if (want.reduced) want.out else try g.sum(try g.mul(want.out, try g.expandDims(r.scores, -1)), -2, false);
+        const got = (try direct(&w, &g, x, r)) orelse return error.Declined;
+        try ops.expectBitEqual(got, expected);
+    }
 }
