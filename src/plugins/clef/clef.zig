@@ -588,6 +588,15 @@ fn geluClosure(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload:
     return 0;
 }
 
+// A Clef-2 decision is one variable-width prefill. GB10 spends more time
+// updating the CUDA graphs than it saves replaying them.
+fn suspendDecisionGraphs(clef2: bool) ?bool {
+    if (!clef2) return null;
+    const cc = @import("../../mlx/device.zig").device().cuda_cc;
+    if (cc[0] != 12 or cc[1] != 1) return null;
+    return mlx.setCudaGraphs(false);
+}
+
 pub const Engine = struct {
     allocator: Allocator,
     stream: S,
@@ -797,6 +806,10 @@ pub const Engine = struct {
     }
 
     fn score(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, images: []const chat.ImageData) ![][]f64 {
+        const graphs = suspendDecisionGraphs(self.config.isQwen4());
+        defer if (graphs) |was| {
+            _ = mlx.setCudaGraphs(was);
+        };
         const hidden_states = try self.hidden(a, enc.ids, images);
         defer free(hidden_states);
         return self.scoreHidden(a, enc, qs, hidden_states);
@@ -946,6 +959,16 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
         error.ClefImageUrlUnsupported => "remote image URLs are not supported; send a base64 image or data URL",
         else => null,
     };
+}
+
+test "clef: only Clef-2 suspends GB10 graphs, preserving the previous setting" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const saved = mlx.setCudaGraphs(true);
+    defer _ = mlx.setCudaGraphs(saved);
+    try std.testing.expect(suspendDecisionGraphs(false) == null);
+    try std.testing.expectEqual(@as(?bool, true), suspendDecisionGraphs(true));
+    try std.testing.expectEqual(@as(?bool, false), suspendDecisionGraphs(true));
+    try std.testing.expect(!mlx.setCudaGraphs(true));
 }
 
 test "clef: rendering, option ordering and confidence follow the joint schema contract" {

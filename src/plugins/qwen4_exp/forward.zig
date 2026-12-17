@@ -563,9 +563,13 @@ fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
     return if (captures) 0 else 8;
 }
 
-fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
+fn submitHiddenPrefill(ctx: *const ForwardCtx, gb10: bool) bool {
+    return gb10 and ctx.skip_lm_head and !ctx.spec_verify and ctx.batch_slots == null;
+}
+
+fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, overlap: bool) CadenceAction {
     if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
-    return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
+    return if (overlap and cadence > 1 and done != layers) .submit else .wait;
 }
 
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
@@ -666,6 +670,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const gpu = @import("../../mlx/device.zig").device();
         break :blk gpu.nax and gpu.dies == 2;
     } else false;
+    const overlap = dual_nax or (is_prefill and self.dist_peer == null and submitHiddenPrefill(ctx, Trunk.gb10()) and
+        ml[0].hc_attn != null and ml[0].hc_attn.?.up_rows.ctx != null and mlx.streamOnGpuDevice(self.s));
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
@@ -756,7 +762,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
         };
-        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
+        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, overlap)) {
             .skip => {},
             .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
             .wait => try evalCadencePoint(h, ctx.ssm_entries),
@@ -2565,4 +2571,20 @@ test "qwen4 prefill submits intermediate checkpoints but waits at the last layer
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
     try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
+}
+
+test "qwen4 prefill queues hidden states on GB10 and leaves chat unchanged" {
+    var ctx: ForwardCtx = undefined;
+    ctx.batch_slots = null;
+    ctx.skip_lm_head = false;
+    ctx.spec_verify = false;
+    try std.testing.expect(!submitHiddenPrefill(&ctx, true));
+    ctx.skip_lm_head = true;
+    try std.testing.expect(!submitHiddenPrefill(&ctx, false));
+    const submit = submitHiddenPrefill(&ctx, true);
+    ctx.spec_verify = true;
+    try std.testing.expect(!submitHiddenPrefill(&ctx, true));
+    try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(530, 4, 40, 4, submit));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4114, 4, 40, 1, submit));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4114, 40, 40, 4, submit));
 }

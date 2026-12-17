@@ -707,12 +707,15 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             const gscale: ?mlx.mlx_array = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null;
             fused_act = try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").gateUp(self.s, x_flat, row_map, sorted_inds, mw.switch_gate_w, mw.switch_gate_s, mw.switch_up_w, mw.switch_up_s, gscale, fmt);
         }
-        var x_gathered = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_gathered);
-        if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_take_axis(&x_gathered, x_flat, lhs_idx, 0, self.s));
         var x_rep = input_view orelse mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_rep);
-        if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, D }, 3, self.s));
+        if (fused_act == null and mapped_gate == null and input_view == null) {
+            const dense = if (mw.switch_gate_s.ctx == null) try @import("../prefill_cuda.zig").gatherDenseRows(self.s, x_flat, lhs_idx) else null;
+            var x_gathered = dense orelse mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_gathered);
+            if (dense == null) try mlx.check(mlx.mlx_take_axis(&x_gathered, x_flat, lhs_idx, 0, self.s));
+            try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, D }, 3, self.s));
+        }
         const projection_lhs = if (input_view != null) indexed_lhs else no_idx;
         if (input_view != null) {
             verify_projection.mtp_verify_indexed_input_calls +%= 1;

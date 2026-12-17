@@ -741,6 +741,7 @@ test {
     _ = @import("oracle_test.zig");
     _ = @import("cost_profile.zig");
     _ = @import("trunk.zig");
+    _ = @import("prefill_cuda.zig");
     _ = @import("outside.zig");
     _ = trunk_load;
 }
