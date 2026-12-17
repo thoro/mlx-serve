@@ -140,6 +140,12 @@ fn affineSplits(n_tiles: c_int, experts: c_int, gb10: bool) c_int {
     return std.math.clamp(@divTrunc(16384, n_tiles * experts), 1, 8);
 }
 
+fn matvecSplits(tiles_m: c_int, n_tiles: c_int, experts: c_int, gb10: bool) c_int {
+    // A z-split revisits the bank after every other expert. Keep a full grid on one sweep.
+    if (gb10 and experts > 1 and n_tiles * experts >= GB10_SINGLE_SPLIT_BLOCKS) return 1;
+    return std.math.clamp(@divTrunc(tiles_m + experts - 1, experts), 1, 8);
+}
+
 // Other CUDA families have not been checked bit for bit against MLX's reduction order for the partial-tile mat-vec.
 pub const tail_targets = [_]usize{ 120, 121 };
 
@@ -199,9 +205,10 @@ fn projectAffine(s: mlx.mlx_stream, x: mlx.mlx_array, rows: ?mlx.mlx_array, w: m
     const b: c_int = @intCast(bits);
     const gs: c_int = @intCast(group);
     const cc = @import("../../../mlx/device.zig").device().cuda_cc;
-    const gb10 = cc[0] == 12 and cc[1] == 1 and bits == 4 and group == 64;
-    if (rows != null and !gb10) return null;
-    if ((dense or grouped) and (cc[0] != 12 or cc[1] != 1)) return null;
+    const gb10 = cc[0] == 12 and cc[1] == 1;
+    const vec = gb10 and bits == 4 and group == 64;
+    if (rows != null and !vec) return null;
+    if ((dense or grouped) and !gb10) return null;
     if (ws[ws.len - 1] * 32 != K * b) return null;
     if (K <= 0 or N <= 0) return null;
     const partial = @rem(K, BK) != 0 or @rem(N, BN) != 0;
@@ -226,7 +233,7 @@ fn projectAffine(s: mlx.mlx_stream, x: mlx.mlx_array, rows: ?mlx.mlx_array, w: m
     };
     const n_tiles = if (matvec) @divExact(N, 8) else @divTrunc(N + BN - 1, BN);
     const tiles_m = if (matvec) @divTrunc(R + 3, 4) else @divTrunc(R + BM - 1, BM);
-    const splits = if (matvec) std.math.clamp(@divTrunc(tiles_m + E - 1, E), 1, 8) else affineSplits(n_tiles, E, gb10);
+    const splits = if (matvec) matvecSplits(tiles_m, n_tiles, E, gb10) else affineSplits(n_tiles, E, vec);
     const c = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &[_]c_int{ R, N }, 2, .bfloat16));
@@ -235,14 +242,14 @@ fn projectAffine(s: mlx.mlx_stream, x: mlx.mlx_array, rows: ?mlx.mlx_array, w: m
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
     // MLX keys the compiled module by these alone: the scales' dtype has to be among them.
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "S", sd));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "VEC", @intFromBool(gb10)));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "VEC", @intFromBool(vec)));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "MAPPED", @intFromBool(rows != null)));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BITS", b));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "GS", gs));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "K", K));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "N", N));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "STG", STAGES));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", if (gb10 and K == GB10_DOWN_K) 1 else PREFETCH));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", if (vec and K == GB10_DOWN_K) 1 else PREFETCH));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "DENSE", @intFromBool(dense)));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "MATVEC", @intFromBool(matvec)));
     const ins = [_]mlx.mlx_array{ x, w, sc, bi, inds, rows orelse inds };
@@ -260,7 +267,7 @@ fn projectAffine(s: mlx.mlx_stream, x: mlx.mlx_array, rows: ?mlx.mlx_array, w: m
     if (dense) return out;
     if (!affine_engaged) {
         affine_engaged = true;
-        log.info("[moe] CUDA prefill expert GEMM engaged: affine {d}-bit g{d} K={d} N={d} experts={d} mapped={}\n", .{ bits, group, K, N, E, rows != null });
+        log.info("[moe] CUDA prefill expert GEMM engaged: affine {d}-bit g{d} K={d} N={d} experts={d} mapped={} matvec={} splits={d}\n", .{ bits, group, K, N, E, rows != null, matvec, splits });
     }
     affine_served += 1;
     return out;
@@ -867,6 +874,16 @@ test "moe_cuda: GB10 affine prefill shares a weight tile across a hot expert's r
         }
         try testing.expectEqual(@as(c_int, 1), affineSplits(N / BN, E, true));
     }
+}
+
+test "moe_prefill_cuda: GB10 expert mat-vec uses a single sweep on a full grid" {
+    for ([_]c_int{ 1856, 2688 }) |n| {
+        try testing.expectEqual(1, matvecSplits(639, @divExact(n, 8), 128, true));
+        try testing.expectEqual(1, matvecSplits(3072, @divExact(n, 8), 128, true));
+        try testing.expectEqual(5, matvecSplits(639, @divExact(n, 8), 128, false));
+    }
+    try testing.expectEqual(5, matvecSplits(20, 32, 4, true));
+    try testing.expectEqual(8, matvecSplits(8, 1024, 1, true));
 }
 
 test "recurrent batch: a grouped 16-lane verify can tile 288 expert rows without changing solo dispatch" {
