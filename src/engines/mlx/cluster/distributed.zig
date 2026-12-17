@@ -3140,6 +3140,7 @@ pub const ring_steps = [_]RingStep{
 
 pub const ProbeMode = enum {
     standard,
+    sum_scatter,
     chain,
     pair_soak,
     ring,
@@ -3159,6 +3160,7 @@ pub const ProbePlan = struct {
 pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     var soak: u64 = 0;
     var soak_secs: u64 = 0;
+    var scatter = false;
     var chain = false;
     var ring = false;
     var rest: [16][]const u8 = undefined;
@@ -3175,6 +3177,9 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             soak_secs = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
             if (soak_secs == 0) return error.InvalidArgs;
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--sum-scatter")) {
+            if (scatter) return error.InvalidArgs;
+            scatter = true;
         } else if (std.mem.eql(u8, args[ai], "--chain")) {
             chain = true;
         } else if (std.mem.eql(u8, args[ai], "--ring")) {
@@ -3187,7 +3192,10 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     }
     if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
-    const mode: ProbeMode = if (chain)
+    if (scatter and (cfg.size != 2 or chain or ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
+    const mode: ProbeMode = if (scatter)
+        .sum_scatter
+    else if (chain)
         .chain
     else if (ring)
         (if (soak > 0 or soak_secs > 0) .ring_soak else .ring)
@@ -3359,8 +3367,85 @@ fn probeGlm(io: std.Io, args: []const []const u8) !void {
     }
 }
 
-/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
-/// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
+const ScatterProbe = struct {
+    const sizes = [_]usize{ 17, 18, 35, 1024, 2048, 2049, 4096, 4097, 8192 };
+    const bits = [_]u16{ 0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080, 0x7f80, 0xff80, 0x7fc1, 0x3f80 };
+
+    fn fill(data: []u16, width: usize, rank: u32) void {
+        for (0..data.len / width) |row| {
+            const dst = data[row * width ..][0..width];
+            for (dst, 0..) |*x, j| x.* = bits[(row + j + if (rank == 0) 0 else j / bits.len) % bits.len];
+            dst[0] = @intCast(0x3000 + row);
+        }
+    }
+
+    fn pad(data: []u16, width: usize, rows: usize) void {
+        if (rows % 2 == 0) return;
+        const h = (rows + 1) / 2 * width;
+        @memmove(data[h..], data[h - width .. rows * width]);
+    }
+
+    fn compare(rank: usize, all: []const u16, half: []const u16, gathered: []const u16) !void {
+        const h = half.len;
+        const halves = [2][]const u16{ all[0..h], all[all.len - h ..] };
+        if (std.mem.eql(u16, halves[1 - rank], half)) return error.WrongHalf;
+        if (!std.mem.eql(u16, halves[rank], half)) return error.ScatterMismatch;
+        for (halves, 0..) |want, i| {
+            if (!std.mem.eql(u16, want, gathered[i * h ..][0..h])) return error.GatherMismatch;
+        }
+    }
+
+    const hidden = 4096;
+
+    fn words(x: mlx.mlx_array, rows: usize) ![]const u16 {
+        if (mlx.mlx_array_dtype(x) != .bfloat16 or
+            !std.mem.eql(c_int, mlx.getShape(x), &.{ @intCast(rows), hidden })) return error.ScatterShape;
+        return (mlx.mlx_array_data_bfloat16(x) orelse return error.NoData)[0 .. rows * hidden];
+    }
+
+    fn checkCase(link: *const Link, rows: usize) !void {
+        const h = (rows + 1) / 2;
+        const data = try std.heap.c_allocator.alloc(u16, 2 * h * hidden);
+        defer std.heap.c_allocator.free(data);
+        fill(data[0 .. rows * hidden], hidden, link.rank);
+        const x = mlx.mlx_array_new_data(data.ptr, &.{ @intCast(rows), hidden }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const all = try link.allSum(x);
+        defer _ = mlx.mlx_array_free(all);
+        try evalOne(all);
+
+        // Only the scatter duplicates the middle row of an odd span.
+        pad(data, hidden, rows);
+        const padded = mlx.mlx_array_new_data(data.ptr, &.{ @intCast(2 * h), hidden }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(padded);
+        const d = makeDistOps(link);
+        var out: abi.Array = .{};
+        if (!d.sum_scatter.?(d.ctx, .{ .ctx = padded.ctx }, &out).isOk()) return error.ScatterFailed;
+        const half: mlx.mlx_array = .{ .ctx = out.ctx };
+        defer _ = mlx.mlx_array_free(half);
+        try evalOne(half);
+        const restored = try link.allGather(half);
+        defer _ = mlx.mlx_array_free(restored);
+        try evalOne(restored);
+        try compare(link.rank, try words(all, rows), try words(half, h), try words(restored, 2 * h));
+    }
+
+    fn run(link: *const Link) !void {
+        var failed = false;
+        for (sizes) |rows| {
+            checkCase(link, rows) catch |err| {
+                log.err("[dist-probe] sum_scatter rank={d} rows={d} result=FAIL reason={s}\n", .{ link.rank, rows, @errorName(err) });
+                failed = true;
+                continue;
+            };
+            log.info("[dist-probe] sum_scatter rank={d} rows={d} result=PASS\n", .{ link.rank, rows });
+        }
+        if (failed) return error.ScatterProbeFailed;
+    }
+};
+
+/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain | --sum-scatter]`:
+/// joins the group to measure the link or check the pair's BF16 collectives.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     preferFastSynch();
     if (args.len > 0 and std.mem.eql(u8, args[0], "--glm-bill")) return probeGlm(io, args[1..]);
@@ -3370,6 +3455,7 @@ pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     switch (probe.mode) {
+        .sum_scatter => return ScatterProbe.run(&link),
         .pair_soak => return soakLink(io, &link, probe.next, probe.soak_iters, s),
         .chain => return chainProbe(io, &link, s),
         .ring => return ringProbe(io, &link, probe.steps, s),
@@ -4848,39 +4934,7 @@ test "glm5_next pair: JACCL sum scatter equals each rank's all sum bytes on two 
     if (rank > 1 or parts.next() != null) return error.InvalidArgs;
     var link = try Link.open(t.io, .{ .rank = rank, .coordinator = coordinator, .device = device });
     defer link.deinit();
-    const d = makeDistOps(&link);
-    const bits = [_]u16{ 0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080, 0x7f80, 0xff80, 0x7fc1, 0x3f80 };
-    const width = 4096;
-    for ([_]usize{ 17, 18, 35, 1024, 2048, 2049, 4096, 4097, 8192 }) |n| {
-        const h = (n + 1) / 2;
-        const data = try t.allocator.alloc(u16, 2 * h * width);
-        defer t.allocator.free(data);
-        for (0..2 * h) |i| {
-            const row = i - @as(usize, @intFromBool(n % 2 == 1 and i >= h));
-            const dst = data[i * width ..][0..width];
-            for (dst, 0..) |*x, j| x.* = bits[(j + if (rank == 0) 0 else j / bits.len) % bits.len];
-            dst[0] = @intCast(0x3000 + row);
-        }
-        const x = mlx.mlx_array_new_data(data.ptr, &.{ @intCast(2 * h), width }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(x);
-        const all = try link.allSum(x);
-        defer _ = mlx.mlx_array_free(all);
-        try evalOne(all);
-        var out: abi.Array = .{};
-        try t.expect(d.sum_scatter.?(d.ctx, .{ .ctx = x.ctx }, &out).isOk());
-        const half: mlx.mlx_array = .{ .ctx = out.ctx };
-        defer _ = mlx.mlx_array_free(half);
-        try evalOne(half);
-        try t.expectEqual(h * width, mlx.mlx_array_size(half));
-        const values = mlx.mlx_array_data_bfloat16(all) orelse return error.NoData;
-        const got = (mlx.mlx_array_data_bfloat16(half) orelse return error.NoData)[0 .. h * width];
-        try t.expectEqualSlices(u16, values[rank * h * width ..][0 .. h * width], got);
-        try t.expect(!std.mem.eql(u16, values[(rank ^ 1) * h * width ..][0 .. h * width], got));
-        const restored = try link.allGather(half);
-        defer _ = mlx.mlx_array_free(restored);
-        try evalOne(restored);
-        try t.expectEqualSlices(u16, values[0 .. 2 * h * width], (mlx.mlx_array_data_bfloat16(restored) orelse return error.NoData)[0 .. 2 * h * width]);
-    }
+    try ScatterProbe.run(&link);
 }
 
 test "glm5_next pair: header probe bills the unchanged sort scratch and refuses one byte short" {
@@ -4898,5 +4952,57 @@ test "glm5_next pair: header probe bills the unchanged sort scratch and refuses 
         const short = glmProbeBill(&c, tokens, 1, 1024, expected + 1023);
         try t.expect(short.needed > short.available);
         try t.expectEqual(0, glmProbeBill(&c, tokens, 1, 1024, 1023).available);
+    }
+}
+
+test "dist-probe --sum-scatter only accepts a pair and no other probe" {
+    const t = std.testing;
+    const args = [_][]const u8{ "--sum-scatter", "--coordinator", "192.168.0.1:49186", "--device", "rdma_en3+rdma_en4" };
+    for ([_][]const u8{ "0", "1" }, 0..) |r, rank| {
+        const probe = try parseProbeArgs(&(args ++ .{ "--rank", r, "--size", "2" }));
+        try t.expectEqual(ProbeMode.sum_scatter, probe.mode);
+        try t.expectEqual(rank, probe.cfg.rank);
+        try t.expectEqualStrings(args[4], probe.cfg.device);
+    }
+    const pair = args ++ .{ "--rank", "0" };
+    try t.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--size", "3" })));
+    for ([_][]const u8{ "--ring", "--chain", "--sum-scatter" }) |flag|
+        try t.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{flag})));
+    for ([_][]const u8{ "--soak", "--soak-secs" }) |flag|
+        try t.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ flag, "1" })));
+}
+
+test "dist-probe --sum-scatter CPU reference checks both halves, odd padding and every gathered word" {
+    const t = std.testing;
+    const bf = @import("../../../sdk/quant/fp8_block128_gemv.zig");
+    const width = 32;
+    for (ScatterProbe.sizes) |rows| {
+        const words = rows * width;
+        const h = (rows + 1) / 2 * width;
+        const a = try t.allocator.alloc(u16, 2 * h);
+        defer t.allocator.free(a);
+        const b = try t.allocator.alloc(u16, 2 * h);
+        defer t.allocator.free(b);
+        const all = try t.allocator.alloc(u16, words);
+        defer t.allocator.free(all);
+        ScatterProbe.fill(a[0..words], width, 0);
+        ScatterProbe.fill(b[0..words], width, 1);
+        for (ScatterProbe.bits) |v| try t.expect(std.mem.indexOfScalar(u16, a[0..width], v) != null);
+        for (all, 0..) |*v, i| v.* = bf.f32ToBf16(bf.bf16ToF32(a[i]) + bf.bf16ToF32(b[i]));
+        ScatterProbe.pad(a, width, rows);
+        ScatterProbe.pad(b, width, rows);
+        for (a, b) |*x, y| x.* = bf.f32ToBf16(bf.bf16ToF32(x.*) + bf.bf16ToF32(y));
+        for (0..2) |rank| {
+            const own = a[rank * h ..][0..h];
+            try ScatterProbe.compare(rank, all, own, a);
+            try t.expectError(error.WrongHalf, ScatterProbe.compare(rank, all, a[(1 - rank) * h ..][0..h], a));
+            own[1] ^= 0x8000;
+            try t.expectError(error.ScatterMismatch, ScatterProbe.compare(rank, all, own, a));
+            own[1] ^= 0x8000;
+            const other = (1 - rank) * h;
+            a[other] ^= 1;
+            try t.expectError(error.GatherMismatch, ScatterProbe.compare(rank, all, own, a));
+            a[other] ^= 1;
+        }
     }
 }
