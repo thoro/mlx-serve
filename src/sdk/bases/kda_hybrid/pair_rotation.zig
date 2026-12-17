@@ -1,15 +1,18 @@
-//! A GLM rank owns one cursor. The ordered tensor steps supply the same prompt boundaries on both ranks.
+//! A GLM rank owns one cursor. The ordered tensor steps supply the same chunk boundaries on both ranks.
 const std = @import("std");
 const env = @import("../../../env.zig");
 const Rotation = @This();
 
-pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, last, order, exchange, split, both };
-const capacity = 256;
-pub const max_bytes = capacity * 9;
-arms: [capacity]Arm = undefined,
+pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, set, last, order, exchange, split, both };
+const Entry = struct { arm: Arm, select: bool = false };
+const suffix = "+select";
+const capacity = 512;
+pub const max_bytes = capacity * "exchange+select,".len - 1;
+arms: [capacity]Entry = undefined,
 len: usize = 0,
 cursor: usize = 0,
 n: u64 = 0,
+selected: bool = false,
 
 pub fn raw() []const u8 {
     return env.span(.GLM5_TP_ROTATE) orelse "";
@@ -23,7 +26,9 @@ pub fn read() !Rotation {
     var names = std.mem.splitScalar(u8, list, ',');
     while (names.next()) |name| {
         if (r.len == capacity) return error.GlmRotationTooLong;
-        r.arms[r.len] = std.meta.stringToEnum(Arm, name) orelse return error.GlmRotationArm;
+        const select = std.mem.endsWith(u8, name, suffix);
+        const base = if (select) name[0 .. name.len - suffix.len] else name;
+        r.arms[r.len] = .{ .arm = std.meta.stringToEnum(Arm, base) orelse return error.GlmRotationArm, .select = select };
         r.len += 1;
     }
     return r;
@@ -33,8 +38,14 @@ pub fn uses(r: *const Rotation, arm: Arm) bool {
     return has(r.arms[0..r.len], arm);
 }
 
-fn has(arms: []const Arm, arm: Arm) bool {
-    for (arms) |a| if (a == arm or a == .all) return true;
+fn has(arms: []const Entry, arm: Arm) bool {
+    for (arms) |a| {
+        if (a.arm == arm) return true;
+        if (a.arm == .all) switch (arm) {
+            .route, .mhc, .groups, .single, .window, .down, .lift => return true,
+            else => {},
+        };
+    }
     return false;
 }
 
@@ -46,8 +57,12 @@ pub fn off(o: anytype) void {
     apply(&.{}, o);
 }
 
-fn apply(arms: []const Arm, o: anytype) void {
-    o.kda160 = false;
+fn apply(arms: []const Entry, o: anytype) void {
+    o.dsa_select = false;
+    for (arms) |a| if (a.select) {
+        o.dsa_select = true;
+        break;
+    };
     o.route_fuse = has(arms, .route);
     o.mhc_one = has(arms, .mhc);
     o.wide_groups = has(arms, .groups);
@@ -55,9 +70,10 @@ fn apply(arms: []const Arm, o: anytype) void {
     o.kda_window = has(arms, .window);
     o.down_2x2 = has(arms, .down);
     o.keep_lift = has(arms, .lift);
+    if (has(arms, .set)) o.includeSet(o.dsa_select);
     o.last_rows = false;
     o.row_split = .off;
-    for (arms) |arm| switch (arm) {
+    for (arms) |entry| switch (entry.arm) {
         .last => o.last_rows = true,
         .both => {
             o.last_rows = true;
@@ -75,13 +91,19 @@ fn apply(arms: []const Arm, o: anytype) void {
 }
 
 pub fn start(r: *Rotation, pos: u32, rows: u32, o: anytype) ?Arm {
-    if (pos != 0 or r.len == 0) return null;
+    if (rows <= 16) return null;
+    if (r.len == 0) {
+        o.* = o.gated(pos, rows);
+        return null;
+    }
     r.n += 1;
-    var arm: Arm = .off;
-    if (rows > 16 and rows != 2049) {
-        arm = r.arms[r.cursor];
+    var entry = Entry{ .arm = .off };
+    if (rows != 2049) {
+        entry = r.arms[r.cursor];
         r.cursor = (r.cursor + 1) % r.len;
     }
-    apply(&.{arm}, o);
-    return arm;
+    r.selected = entry.select;
+    apply(&.{entry}, o);
+    if (entry.arm == .set) o.* = o.gated(pos, rows);
+    return entry.arm;
 }

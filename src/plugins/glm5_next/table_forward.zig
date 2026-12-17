@@ -360,7 +360,7 @@ const Pipeline = struct {
         sl.positions = &position;
         const part = switch (lw.mixer) {
             .kda => try promptKda(m, sl, a.input.x, lw, i / 2, p.keep(j, i), true),
-            .dsa => |*d| try dsaSpan(m, sl, 0, a.input.x, d, @intCast(i / 2), 1, a.slice.n, if (p.keep_lift) &p.lift else null, true),
+            .dsa => |*d| try dsaSpan(m, sl, 0, a.input.x, d, @intCast(i / 2), 1, a.slice.n, if (p.keep_lift) &p.lift else null, true, selectCalls(m)),
             .mla => return error.GlmLayerIsMla,
         };
         a.part = if (part.ctx != null) try a.g.adopt(part) else .{};
@@ -572,7 +572,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     }
     const part = switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
-        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift, false),
+        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift, false, selectCalls(m)),
         .mla => return error.GlmLayerIsMla,
     };
     if (m.dist == null) return part;
@@ -658,7 +658,7 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
-    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null, false);
+    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null, false, null);
 }
 
 const Lift = struct { keys: Array, values: Array };
@@ -700,7 +700,11 @@ fn denseAttention(g: *@import("../../mlx/ops.zig").Graph, m: *const Model, d: *c
     return .{ .keys = keys, .values = values, .out = try g.sdpa(q_rows, keys, values, scale, .causal) };
 }
 
-fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache, ordered: bool) !Array {
+fn selectCalls(m: *Model) ?*u32 {
+    return if (m.pair_options.dsa_select) &m.pair_calls.dsa_select else null;
+}
+
+fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache, ordered: bool, select_calls: ?*u32) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = sl.positions[slot];
@@ -876,7 +880,7 @@ fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Ds
             var idx_cache = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(idx_cache);
             try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ batch, t, 2 * ihd }, 3, s));
-            const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile);
+            const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile, select_calls);
             defer _ = mlx.mlx_array_free(sel);
             if (ordered) try @import("../../mlx/ops.zig").asyncMany(&.{ q_abs, view.k, view.v, sel });
             if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});

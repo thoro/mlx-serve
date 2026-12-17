@@ -29,12 +29,35 @@ pub const RowSplit = enum(u2) {
     }
 };
 
+const Gate = struct {
+    min_rows: u32 = 17,
+    max_rows: u32 = std.math.maxInt(u32),
+    first_pos: u32 = 0,
+    last_pos: u32 = std.math.maxInt(u32),
+
+    fn allows(g: Gate, rows: u32, pos: u32) bool {
+        return rows >= g.min_rows and rows <= g.max_rows and pos >= g.first_pos and pos <= g.last_pos;
+    }
+};
+
+const gates = .{
+    .route_fuse = Gate{ .max_rows = 4096 },
+    .wide_groups = Gate{ .max_rows = 4096 },
+    .kda_single = Gate{ .max_rows = 4096 },
+    .mhc_one = Gate{ .min_rows = 8192 },
+    .down_2x2 = Gate{},
+    .dsa_select = Gate{},
+    .keep_lift = Gate{ .last_pos = 0 },
+    .kda_window = Gate{ .max_rows = 0 },
+};
+
 pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
     no_drain: bool = false,
     checkpoint_order: bool = false,
-    kda160: bool = false,
+    dsa_select: bool = false,
+    set: bool = false,
     kda_single: bool = false,
     kda_window: bool = false,
     down_2x2: bool = false,
@@ -55,13 +78,35 @@ pub const Options = struct {
     reuse: bool = false,
     fuse_combine: bool = false,
 
+    /// Both spans use the first span's width, including an odd final row in span B.
+    pub fn gated(o: Options, pos: u32, rows: u32) Options {
+        const first = o.split(rows);
+        var active = o;
+        inline for (comptime std.meta.fieldNames(@TypeOf(gates))) |field| {
+            @field(active, field) = @field(o, field) and @field(gates, field).allows(if (first == 0) rows else first, pos);
+        }
+        return active;
+    }
+
+    pub fn includeSet(o: *Options, select: bool) void {
+        inline for (comptime std.meta.fieldNames(@TypeOf(gates))) |field| {
+            if (@field(gates, field).max_rows > 0) @field(o, field) = true;
+        }
+        o.dsa_select = select;
+    }
+
     /// Admission reads the schedule before the device probe.
     pub fn schedule() Options {
         return baseSchedule().forRotation();
     }
 
     fn forRotation(o: Options) Options {
-        if (Rotation.raw().len == 0) return o;
+        if (Rotation.raw().len == 0) {
+            if (!o.set) return o;
+            var opts = o;
+            opts.includeSet(true);
+            return opts;
+        }
         const rotation = Rotation.read() catch return o; // Invalid settings fail validation before load.
         var opts = o;
         rotation.prepare(&opts);
@@ -70,6 +115,7 @@ pub const Options = struct {
 
     fn baseSchedule() Options {
         return .{
+            .set = env.on(.GLM5_TP_SET),
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .no_drain = env.on(.GLM5_TP_NO_DRAIN),
             .keep_lift = env.on(.GLM5_TP_KEEP_LIFT),
@@ -88,11 +134,12 @@ pub const Options = struct {
             .overlap = sched.overlap,
             .no_drain = sched.no_drain,
             .checkpoint_order = env.on(.GLM5_TP_CKPT_ORDER),
-            .kda160 = env.on(.GLM5_TP_KDA160),
+            .set = sched.set,
+            .dsa_select = env.on(.GLM5_TP_DSA_SELECT),
             .kda_single = env.on(.GLM5_TP_KDA_SINGLE),
             .kda_window = env.on(.GLM5_TP_KDA_WINDOW),
             .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
-            .keep_pool = env.on(.GLM5_TP_KEEP_POOL),
+            .keep_pool = sched.set or env.on(.GLM5_TP_KEEP_POOL),
             .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
             .wide_groups = env.on(.GLM5_TP_WIDE_GROUPS),
             .keep_lift = sched.keep_lift,
@@ -144,12 +191,13 @@ pub const Options = struct {
     pub fn wire(o: Options) i32 {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
             8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
-            64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
+            64 * @as(i32, @intFromBool(o.checkpoint_order)) +
             256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
             1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
             4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse)) +
             16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift)) +
-            65536 * @as(i32, @intFromBool(o.last_rows)) + 131072 * @as(i32, @backingInt(o.row_split));
+            65536 * @as(i32, @intFromBool(o.last_rows)) + 131072 * @as(i32, @backingInt(o.row_split)) +
+            524288 * @as(i32, @intFromBool(o.dsa_select)) + 1048576 * @as(i32, @intFromBool(o.set));
     }
 
     pub const LastRows = enum {
@@ -479,8 +527,6 @@ test "glm5_next pair: prompt kernel choices are independent and down needs tiled
     try t.expect(!opts.pairedDown(opts.gemm(16, true)));
     try t.expect(!opts.pairedDown(opts.gemm(17, false)));
     try t.expect(opts.pairedDown(opts.gemm(17, true)));
-    opts.kda160 = true;
-    try t.expectEqual(base.wire() | 384, opts.wire());
     opts.tiled = false;
     try t.expect(!opts.pairedDown(opts.gemm(4096, true)));
 }
@@ -512,14 +558,14 @@ test "glm5_next pair: one-launch mHC chooses each span independently through the
 }
 
 test "glm5_next pair: each prefill switch owns one distinct hello bit" {
-    const flags = .{ .GLM5_TP_KDA160, .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT };
+    const flags = .{ .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT, .GLM5_TP_LAST_ROWS };
     inline for (flags, 0..) |flag, i| {
         const off = env.override(flag, "0");
         defer off.restore();
         const base = Options.read().wire();
         const on = env.override(flag, "1");
         defer on.restore();
-        try std.testing.expectEqual(@as(i32, 128) << i, base ^ Options.read().wire());
+        try std.testing.expectEqual(@as(i32, 256) << i, base ^ Options.read().wire());
     }
 }
 
@@ -533,30 +579,31 @@ test "glm5_next pair: lift reuse requires two spans straddling the dense limit" 
     }
 }
 
-test "glm5_next pair: rotation prepares the union and changes only at prompt boundaries" {
+test "glm5_next pair: rotation prepares the union and preserves the 2049-row exception" {
     const t = std.testing;
     const base = (Options{}).wire();
-    const list = "off,route,mhc,groups,single,window,down,lift,all,off2";
+    const list = "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,last,order,exchange,split,both";
     const rotate = env.override(.GLM5_TP_ROTATE, list ++ "," ++ list ++ "," ++ list ++ "," ++ list);
     defer rotate.restore();
     const union_bits = 8192 | 2048 | 16384 | 512 | 1024 | 256 | 32768;
-    try t.expectEqual(base | union_bits, Options.read().wire());
+    const set_bits = 2048 | 256 | 32768 | 524288;
+    const last = 65536;
+    const order = 131072;
+    const split = 3 * order;
+    try t.expectEqual(base | union_bits | set_bits | last | split, Options.read().wire());
     try t.expect(Options.schedule().keep_lift);
     var opts = Options{ .overlap = true, .checkpoint_order = true, .keep_pool = true, .mhc_fuse = true };
     const fixed = opts.wire();
     var a = try Rotation.read();
     var b = try Rotation.read();
-    try t.expectEqual(40, a.len);
+    try t.expectEqual(64, a.len);
     for (0..5) |_| {
-        for ([_]i32{ 0, 8192, 2048, 16384, 512, 1024, 256, 32768, union_bits, 0 }, a.arms[0..10]) |bits, arm| {
+        for ([_]i32{ 0, 8192, 2048, 16384, 512, 1024, 256, 32768, union_bits, 0, set_bits, last, order, 2 * order, split, last | split }, std.enums.values(Rotation.Arm)) |bits, arm| {
             for ([_]*Rotation{ &a, &b }) |r| {
-                for ([_]u32{ 1, 16, 2049 }) |n| {
-                    try t.expectEqual(.off, r.start(0, n, &opts).?);
-                    try t.expectEqual(fixed, opts.wire());
-                }
+                try t.expectEqual(.off, r.start(0, 2049, &opts).?);
+                try t.expectEqual(fixed, opts.wire());
                 try t.expectEqual(arm, r.start(0, 16384, &opts).?);
                 try t.expectEqual(fixed | bits, opts.wire());
-                try t.expect(r.start(16384, 2049, &opts) == null);
                 try t.expect(r.start(18433, 1, &opts) == null);
                 try t.expectEqual(fixed | bits, opts.wire());
                 try t.expect(opts.mhc_fuse);
@@ -567,7 +614,7 @@ test "glm5_next pair: rotation prepares the union and changes only at prompt bou
 
 test "glm5_next pair: rotation rejects unknown arms and profiling, empty preserves fixed options" {
     const t = std.testing;
-    for ([_][:0]const u8{ "pool", "kda160", "off,", "route,,down", "other" }) |invalid| {
+    for ([_][:0]const u8{ "pool", "kda160", "off,", "route,,down", "other", "+select", "set+select+select", "off+bad" }) |invalid| {
         const bad = env.override(.GLM5_TP_ROTATE, invalid);
         defer bad.restore();
         try t.expectError(error.GlmRotationArm, Options.read().validate());
@@ -591,9 +638,9 @@ test "glm5_next pair: rotation rejects unknown arms and profiling, empty preserv
 
 test "glm5_next pair: rotation refuses direct profiling and overlong lists" {
     const t = std.testing;
-    var long: [1027:0]u8 = undefined;
-    for (0..256) |i| long[4 * i ..][0..4].* = "off,".*;
-    long[1024..].* = "off".*;
+    var long: [2051:0]u8 = undefined;
+    for (0..512) |i| long[4 * i ..][0..4].* = "off,".*;
+    long[2048..].* = "off".*;
     const too_many = env.override(.GLM5_TP_ROTATE, &long);
     defer too_many.restore();
     try t.expectError(error.GlmRotationTooLong, Rotation.read());
@@ -644,4 +691,120 @@ test "glm5_next pair: split arms wrap without leaking switches into all or contr
     const invalid = env.override(.GLM5_TP_ROW_SPLIT, "typo");
     defer invalid.restore();
     try t.expectError(error.GlmRowSplit, o.validate());
+}
+
+test "glm5_next pair: deep chunks consume the same rotation on both ranks and leave decode alone" {
+    const t = std.testing;
+    const rotate = env.override(.GLM5_TP_ROTATE, "off,route,mhc,groups");
+    defer rotate.restore();
+    var a = try Rotation.read();
+    var b = try Rotation.read();
+    for ([_]*Rotation{ &a, &b }) |r| {
+        var o: Options = .{ .overlap = true };
+        for ([_]Rotation.Arm{ .off, .route, .mhc, .groups }, 0..) |arm, i| {
+            const pos: u32 = @intCast(i * 16384);
+            try t.expectEqual(arm, r.start(pos, 16384, &o));
+            const saved = o;
+            for ([_]u32{ 1, 16 }) |n| try t.expect(r.start(pos + 16384, n, &o) == null);
+            try t.expectEqualDeep(saved, o);
+            try t.expectEqual((i + 1) % 4, r.cursor);
+        }
+    }
+}
+
+test "glm5_next pair: a full rotation accepts a selection suffix on every arm" {
+    const entry = "exchange+select,";
+    var names: [entry.len * 512 - 1:0]u8 = undefined;
+    for (0..511) |i| names[i * entry.len ..][0..entry.len].* = entry.*;
+    names[511 * entry.len ..].* = "exchange+select".*;
+    try std.testing.expectEqual(names.len, Rotation.max_bytes);
+    const rotate = env.override(.GLM5_TP_ROTATE, &names);
+    defer rotate.restore();
+    const r = try Rotation.read();
+    try std.testing.expectEqual(512, r.len);
+    try std.testing.expect(r.uses(.exchange) and !r.uses(.window));
+}
+
+test "glm5_next pair: set gates both spans by the first span and the chunk position" {
+    const t = std.testing;
+    const set = env.override(.GLM5_TP_SET, "1");
+    defer set.restore();
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const opts = Options.read();
+    try t.expect(opts.keep_pool and Options.schedule().keep_lift);
+    for ([_]u32{ 17, 2048, 4096, 4097, 8191, 8192 }) |span| {
+        for ([_]u32{ 0, 16384, 131072, 245760 }) |pos| {
+            const o = opts.gated(pos, span * 2 + 1);
+            try t.expectEqual(span <= 4096, o.route_fuse);
+            try t.expectEqual(span <= 4096, o.wide_groups);
+            try t.expectEqual(span <= 4096, o.kda_single);
+            try t.expectEqual(span >= 8192, o.mhc_one);
+            try t.expectEqual(pos == 0, o.keep_lift);
+            try t.expect(o.down_2x2 and o.dsa_select and !o.kda_window);
+        }
+    }
+    const bounded = Gate{ .first_pos = 16384, .last_pos = 131072 };
+    for ([_]u32{ 0, 16384, 131072, 245760 }, [_]bool{ false, true, true, false }) |pos, active|
+        try t.expectEqual(active, bounded.allows(8192, pos));
+}
+
+test "glm5_next pair: fixed switches gate again on the next chunk and explicit arms bypass gates" {
+    const t = std.testing;
+    const fixed = Options{ .mhc_one = true, .route_fuse = true, .kda_window = true };
+    try t.expect(!fixed.gated(0, 4096).mhc_one and fixed.gated(0, 4096).route_fuse);
+    try t.expect(!fixed.gated(16384, 8192).route_fuse and fixed.gated(16384, 8192).mhc_one);
+    try t.expect(!fixed.gated(0, 17).kda_window);
+    const rotate = env.override(.GLM5_TP_ROTATE, "set,route+select,off+select,mhc+select,window");
+    defer rotate.restore();
+    var r = try Rotation.read();
+    var o = Options.read();
+    try t.expect(o.kda_window and o.route_fuse and o.mhc_one and o.dsa_select and o.keep_lift);
+    try t.expectEqual(.set, r.start(0, 8192, &o).?);
+    try t.expect(o.mhc_one and !o.dsa_select and !o.route_fuse and !o.kda_window);
+    try t.expectEqual(.route, r.start(8192, 8192, &o).?);
+    try t.expect(o.route_fuse and o.dsa_select and !o.mhc_one);
+    try t.expectEqual(.off, r.start(16384, 17, &o).?);
+    try t.expect(!o.route_fuse and o.dsa_select);
+    try t.expectEqual(.mhc, r.start(16401, 17, &o).?);
+    try t.expect(o.mhc_one and o.dsa_select);
+    try t.expectEqual(.window, r.start(16418, 17, &o).?);
+    try t.expect(o.kda_window and !o.dsa_select);
+}
+
+test "glm5_next pair: hello distinguishes last rows, row split, selection and set in combination" {
+    var seen: std.StaticBitSet(32) = .empty;
+    for (std.enums.values(RowSplit)) |mode| {
+        for (0..8) |flags| {
+            const o = Options{
+                .row_split = mode,
+                .last_rows = flags & 1 != 0,
+                .dsa_select = flags & 2 != 0,
+                .set = flags & 4 != 0,
+            };
+            const bits: usize = @intCast(o.wire() >> 16);
+            try std.testing.expect(bits < 32 and !seen.isSet(bits));
+            seen.set(bits);
+        }
+    }
+}
+
+test "glm5_next pair: selected split chunks alternate with gated chunks without leaking options" {
+    const t = std.testing;
+    const list = env.override(.GLM5_TP_ROTATE, "both+select,set,exchange+select,off2");
+    defer list.restore();
+    var r = try Rotation.read();
+    var o = Options{ .overlap = true, .no_drain = true };
+    r.prepare(&o);
+    try t.expect(o.last_rows and o.row_split == .split and o.dsa_select and o.mhc_one);
+    try t.expectEqual(.both, r.start(0, 16384, &o).?);
+    try t.expect(o.dsa_select and !o.mhc_one);
+    try t.expectEqual(.none, o.lastRows(16384, .none, true));
+    try t.expectEqual(.split, o.rowMode(16384, .none));
+    try t.expectEqual(.set, r.start(16384, 16384, &o).?);
+    try t.expect(o.mhc_one and !o.dsa_select and !o.keep_lift and !o.last_rows and o.row_split == .off);
+    try t.expectEqual(.exchange, r.start(32768, 4096, &o).?);
+    try t.expect(o.dsa_select and o.rowMode(4096, .last_row) == .exchange);
+    try t.expectEqual(.off2, r.start(36864, 4096, &o).?);
+    try t.expect(!o.dsa_select and o.row_split == .off);
 }

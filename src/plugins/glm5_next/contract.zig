@@ -120,6 +120,7 @@ fn depth(z: spec.Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try @import("dsa_select_contract.zig").register(set);
     try @import("mhc_contract.zig").register(set);
     try registerCombine(set);
     try @import("router_contract.zig").register(set);
@@ -139,6 +140,10 @@ fn registerCombine(set: *kc.Set) !void {
             }, if (control) .shapes else null);
         }
     }
+}
+
+test {
+    _ = @import("dsa_select_contract.zig");
 }
 
 test "glm5_next pair: FP8 combine matches MLX bytes at both transport widths" {
