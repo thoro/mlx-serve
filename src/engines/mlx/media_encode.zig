@@ -353,7 +353,7 @@ pub const EMBED_PASS_ROWS: usize = embed_pooling.EMBED_TOKEN_BUDGET;
 
 /// One queued request as a drain pass prices it: its model, whether it runs alone (media), the texts per forward
 /// its model takes, and its texts.
-/// `on`: its model's stream is on the measured GPU, whose plan (`embed_pooling.planFor`) the pass prices it by.
+/// `on` selects the shared plan for both pricing and execution.
 pub const PassItem = struct { model: usize, alone: bool, max_items: usize, seqs: []const []const u32, on: bool = true };
 
 /// How many of `items` (queue order) one drain pass takes: the first always, then each next one while the forwards
@@ -397,14 +397,13 @@ pub fn embedPassTake(queue: []const *EmbedRequest, budget: usize) usize {
     const n = @min(queue.len, EMBED_DRAIN_MAX);
     for (queue[0..n], items[0..n]) |r, *it| {
         const batches = if (r.model.transformer) |x| plugin_driver.batchesEmbeddings(&x.config) else true;
-        const on = if (r.model.transformer) |x| embed_device.measured(x.s) else false;
+        const on = if (r.model.transformer) |x| embed_pooling.planFor(embed_device.measured(x.s), x.config.is_encoder_only).shared else false;
         it.* = .{ .model = @intFromPtr(r.model), .alone = r.vision_embeddings != null, .max_items = if (batches) embed_pooling.EMBED_MAX_BATCH else 1, .seqs = r.token_seqs, .on = on };
     }
     return drainTake(items[0..n], budget);
 }
 
-/// A drain pass by each request's own stream: main's (`mainPassTake`) when the first request's model is off the
-/// measured GPU, else `passTake` over the requests before the first that is off it.
+/// Only the shared plan prices requests together, up to the first request with a different plan.
 pub fn drainTake(items: []const PassItem, budget: usize) usize {
     if (items.len == 0) return 0;
     if (!items[0].on) return mainPassTake(items.len);
@@ -413,9 +412,8 @@ pub fn drainTake(items: []const PassItem, budget: usize) usize {
     return passTake(items[0..n], budget);
 }
 
-/// Whether `n` requests of one model share forwards: on the measured GPU only (elsewhere each runs alone, as main).
-fn sharesGroup(dev: Device, n: usize) bool {
-    return n > 1 and dev.on;
+fn sharesGroup(dev: Device, n: usize, encoder_only: bool) bool {
+    return n > 1 and embed_pooling.planFor(dev.on, encoder_only).shared;
 }
 
 /// The requests main's drain pass takes from the queue's front (off the measured GPU): up to `MAIN_DRAIN`.
@@ -426,10 +424,7 @@ pub fn mainPassTake(queued: usize) usize {
 /// Main's drain pass: up to 4 requests, each served alone.
 pub const MAIN_DRAIN: usize = 4;
 
-/// Queued embedding requests, on the measured GPU those of one model sharing their forwards (elsewhere each alone, as
-/// on main): their texts form
-/// one list, which `computeEmbeddingsBatchWith` sorts by length and cuts into budgeted sub-batches, and each request
-/// gets its own rows back. A request carrying media runs alone, as does one whose model has no other request queued.
+/// Shared requests form one length-sorted list per model. Media always runs alone.
 pub fn runEmbedRequests(sch: *Scheduler, reqs: []const *EmbedRequest) void {
     std.debug.assert(reqs.len <= EMBED_DRAIN_MAX);
     if (!embed_device.defaultMeasured()) {
@@ -450,7 +445,9 @@ pub fn runEmbedRequests(sch: *Scheduler, reqs: []const *EmbedRequest) void {
             if (lead.vision_embeddings != null) break;
         }
         const dev = deviceOf(lead.model);
-        if (sharesGroup(dev, n)) runEmbedGroupWith(sch.io, group[0..n], dev, modelForward) else for (group[0..n]) |r| runEmbedRequest(sch, r);
+        if (sharesGroup(dev, n, lead.model.transformer.?.config.is_encoder_only)) {
+            runEmbedGroupWith(sch.io, group[0..n], dev, modelForward);
+        } else for (group[0..n]) |r| runEmbedRequest(sch, r);
     }
 }
 
@@ -713,7 +710,10 @@ test "drainTake: a request off the measured GPU is priced by main's drain, and e
     try testing.expectEqual(@as(usize, 3), drainTake(&items, 32_768));
     try testing.expectEqual(MAIN_DRAIN, drainTake(items[3..], 32_768));
     try testing.expectEqual(@as(usize, 0), drainTake(items[0..0], 32_768));
-    try testing.expect(sharesGroup(.{ .on = true }, 2) and !sharesGroup(.{ .on = false }, 2) and !sharesGroup(.{ .on = true }, 1));
+    try testing.expect(sharesGroup(.{ .on = true }, 2, false));
+    try testing.expect(!sharesGroup(.{ .on = true }, 2, true));
+    try testing.expect(!sharesGroup(.{ .on = false }, 2, false));
+    try testing.expect(!sharesGroup(.{ .on = true }, 1, false));
 }
 
 test "runEmbedRequestWith and runEmbedGroupWith: on the measured GPU the settle counts in the wait, not the forward time" {

@@ -1471,6 +1471,13 @@ The MTP head gathers the shifted prompt again when appending history. Letting it
 only zero drafts on a quantized pack. Both gathers now use the same substitution. The MTP proof compares the cached
 keys for an audio token and its stand-in, using distinct in-range IDs so a missed swap fails safely.
 
+### Encoder batches and BF16 rounding
+
+EmbeddingGemma 2 changed vectors when the GB10 decoder embedding scheduler combined requests and sorted
+them into larger forwards. Changing the matmul height changes the reduction order. Keep the encoder's
+64-text cap, request boundaries and input order in both queue admission and execution.
+`tests/test_embeddings.sh` [4d] compares a 128-text request with two separate halves, component for component.
+
 ### An embeddings request killed a DeepSeek-V4.1 server
 Defect: `POST /v1/embeddings` against a loaded DeepSeek-V4.1 logged `[mlx] expected a non-empty mlx_array` twice, then
 segfaulted the server. Cause: the embedding forward asks the plugin for hidden rows only (`want_hidden`, no logits);
