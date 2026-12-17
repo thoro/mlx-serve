@@ -275,6 +275,13 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
+        if (@import("indexer_cuda.zig").enabled(s) and qsaBatchedGatherOn(seq_len)) {
+            const slots = @import("decode_slots_cuda.zig");
+            if (try slots.attend(allocator, s, q_rope, views, blocks, ratio, attn_scale, solo_rounding)) |out| {
+                for (out_arms) |*a| a.* = .decode_gather;
+                return out;
+            }
+        }
         const chunk_max: usize = if (views[0].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
@@ -1371,4 +1378,48 @@ test "GB10 affine batched QSA keeps ordinary gather rounding above eight rows" {
     const want = try g.adopt((try qsaDecodeGatherAttn(s, q, &views[0], fx.blocks, 4, 0.0625)) orelse return error.GatherDeclined);
     const got = try g.adopt(try qsaBatchedGatherAttn(a, s, try g.concat(&queries, 0), &views, &blocks, &.{}, 4, 0.0625, &.{}, false));
     try ops.expectBitEqual(want, try g.sliceAxis(got, 0, 0, 1));
+}
+
+test "qwen4_exp qsa_slots_cuda: match each GB10 decode reference at every admitted width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !Trunk.gb10()) return error.SkipZigTest;
+    const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
+    const ops = @import("../../../mlx/ops.zig");
+    const slots = @import("decode_slots_cuda.zig");
+    const s = mlx.gpuStream();
+    const scale = 1.0 / 16.0;
+    var rand = std.Random.DefaultPrng.init(123);
+    const n = slots.max_slots;
+    // The aligned and odd tails use different matrix reductions in the array-masked path.
+    for (0..5) |case| {
+        var g = ops.Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        var views: [n]DenseKVView = undefined;
+        var blocks: [n]mlx.mlx_array = undefined;
+        var queries: [n]mlx.mlx_array = undefined;
+        var split: [Trunk.OQ4E_SOLO_MAX_SLOTS]mlx.mlx_array = undefined;
+        var stock: [n]mlx.mlx_array = undefined;
+        for (0..n) |i| {
+            const tail = if (case == 4) i % 4 else case;
+            const kv: c_int = @intCast(4644 + tail + 4 * (i % 5));
+            const cap: c_int = @intCast(4864 + i * 32);
+            const k = try g.adopt(try cuda.randomBf16(s, &.{ 1, 2, cap, 256 }, 100 + i));
+            const v = try g.adopt(try cuda.randomBf16(s, &.{ 1, 2, cap, 256 }, 200 + i));
+            views[i] = .{ .k = try g.sliceAxis(k, 2, 0, kv), .v = try g.sliceAxis(v, 2, 0, kv), .kv_cap = cap, .owned = false };
+            const picks = try qsaVerifyBlocksHost(std.testing.allocator, rand.random(), 1, kv, 512, 4);
+            defer std.testing.allocator.free(picks);
+            blocks[i] = try g.adopt(mlx.mlx_array_new_data(picks.ptr, &[_]c_int{ 1, 1, 512 }, 3, .int32));
+            queries[i] = try g.adopt(try cuda.randomBf16(s, &.{ 1, 16, 1, 256 }, 300 + i));
+            if (i < split.len) split[i] = try g.adopt((try cuda.attend(s, queries[i], views[i].k, views[i].v, blocks[i], 4, scale)) orelse return error.SplitDeclined);
+            stock[i] = try g.adopt((try qsaDecodeGatherAttn(s, queries[i], &views[i], blocks[i], 4, scale)) orelse return error.GatherDeclined);
+        }
+        for (2..n + 1) |width| {
+            const q = try g.concat(queries[0..width], 0);
+            const solo = width <= split.len;
+            const ref = if (solo) split[0..width] else stock[0..width];
+            try std.testing.expect(try slots.attend(std.testing.allocator, s, q, views[0..width], blocks[0..width], 4, scale, !solo) == null);
+            try std.testing.expect(try slots.attend(std.testing.allocator, s, q, views[0..width], blocks[0..width], 8, scale, solo) == null);
+            const got = try g.adopt((try slots.attend(std.testing.allocator, s, q, views[0..width], blocks[0..width], 4, scale, solo)) orelse return error.SlotsDeclined);
+            try ops.expectBitEqual(got, try g.concat(ref, 0));
+        }
+    }
 }

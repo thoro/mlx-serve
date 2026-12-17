@@ -3,6 +3,7 @@
 //! (up to 24 slots) and pure-SIMD block scoring (up to 12 slots, keeping `qsaSelectTopBlocks`
 //! on its 8-bit digit kernel and score sheets L2-resident).
 
+const indexer_cuda = @import("indexer_cuda.zig");
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
@@ -235,7 +236,7 @@ fn getScoreSlotsKernel() !mlx.mlx_fast_metal_kernel {
 /// Shift `k` full rings (`rings[0..k]`, each `[1, 32, 128]` bf16) left by 1 and append
 /// `k_new [k, 1, 128]` bf16. Returns `[k, 32, 128]` bf16; null when declined.
 pub fn qsaRingAppendSlots(s: mlx.mlx_stream, k_new: mlx.mlx_array, rings: []const mlx.mlx_array) !?mlx.mlx_array {
-    if (!qsaBatchedIndexerSlotsEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (!qsaBatchedIndexerSlotsEnabled() or (!mlx.streamIsGpu(s) and !indexer_cuda.enabled(s))) return null;
     if (rings.len == 0 or rings.len > QSA_RING_SLOTS_MAX) return null;
     if (QSA_RING_ROWS != 32) return null;
     if (k_new.ctx == null or mlx.mlx_array_dtype(k_new) != .bfloat16) return null;
@@ -247,6 +248,7 @@ pub fn qsaRingAppendSlots(s: mlx.mlx_stream, k_new: mlx.mlx_array, rings: []cons
         if (rsh.len != 3 or rsh[0] != 1 or rsh[1] != QSA_RING_ROWS or rsh[2] != 128) return null;
     }
 
+    if (indexer_cuda.enabled(s)) return try indexer_cuda.append(s, k_new, rings);
     if (!ringSlotsReady(s)) return null;
     const kernel = getRingSlotsKernel() catch return null;
     const k_c: c_int = @intCast(rings.len);
@@ -483,6 +485,63 @@ test "qsaScoreSlots + qsaSelectTopBlocks matches per-slot composed scores across
             defer _ = mlx.mlx_array_free(got_picks);
             try mlx.check(mlx.mlx_slice(&got_picks, batched_picks, &[_]c_int{ 0, j_c, 0 }, 3, &[_]c_int{ 1, j_c + 1, kb }, 3, &strides3, 3, s));
             try t.expect(try qsaArraysAllEqual(got_picks, want_picks, s));
+        }
+    }
+}
+
+test "qwen4_exp qsa_slots_cuda: raw ring and new keys at every packed width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../trunk.zig").Trunk.gb10()) return error.SkipZigTest;
+    const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
+    const ops = @import("../../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const keys = try g.adopt(try cuda.randomBf16(s, &.{ QSA_RING_SLOTS_MAX, 1, 640 }, 1));
+    const last = try g.sliceAxis(keys, 2, 512, 640);
+    var rings: [QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined;
+    var want: [QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined;
+    for (0..rings.len) |i| {
+        const j: c_int = @intCast(i);
+        rings[i] = try g.adopt(try cuda.randomBf16(s, &.{ 1, QSA_RING_ROWS, 128 }, i + 2));
+        want[i] = try g.concat(&.{ try g.sliceAxis(rings[i], 1, 1, QSA_RING_ROWS), try g.sliceAxis(last, 0, j, j + 1) }, 1);
+        const got = try indexer_cuda.append(s, try g.sliceAxis(last, 0, 0, j + 1), rings[0 .. i + 1]);
+        try ops.expectBitEqual(try g.adopt(got), try g.concat(want[0 .. i + 1], 0));
+    }
+}
+
+test "qwen4_exp qsa_slots_cuda: packed scores match the strided score bank bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../trunk.zig").Trunk.gb10()) return error.SkipZigTest;
+    const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
+    const select = @import("../../../sdk/blocks/attention/sparse_block/select.zig");
+    const ops = @import("../../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const nbs = [_]c_int{ 513, 550, 1024, 1161, 1162, 1163, 1164, 1165, 1200, 1501, 2047, 2048 };
+    const none = mlx.mlx_array{ .ctx = null };
+    const q = try g.adopt(try cuda.randomBf16(s, &.{ nbs.len, 4, 1, 128 }, 400));
+    var banks: [nbs.len]mlx.mlx_array = undefined;
+    var want: [nbs.len]mlx.mlx_array = undefined;
+    var picks: [nbs.len]mlx.mlx_array = undefined;
+    for (nbs, 0..) |nb, i| {
+        const j: c_int = @intCast(i);
+        const pool = try g.adopt(try cuda.randomBf16(s, &.{ 1, nb, 128 }, 500 + i));
+        const kt = try g.adopt(try qsaScoreK32tFromPooled(s, pool));
+        var buf = mlx.mlx_array{ .ctx = null };
+        var bank = mlx.mlx_array{ .ctx = null };
+        var count: c_int = 0;
+        try @import("history.zig").capBufAppend(s, &buf, &bank, &count, kt, 3, 2304);
+        defer _ = mlx.mlx_array_free(buf);
+        banks[i] = try g.adopt(bank);
+        const bias = try g.adopt(try select.tieBias(s, nb));
+        want[i] = try g.adopt(try qsaScoreSheetComposed(s, try g.sliceAxis(q, 0, j, j + 1), bank));
+        picks[i] = try g.adopt(try select.qsaSelectComposedOps(s, want[i], none, bias, 1, nb, 512, 512, true));
+        const got = try g.adopt(try indexer_cuda.scores(s, try g.sliceAxis(q, 0, 0, j + 1), banks[0 .. i + 1], nbs[0 .. i + 1], nb));
+        const selected = try g.adopt(try select.qsaSelectComposedOps(s, got, none, bias, j + 1, nb, 512, 512, true));
+        try std.testing.expect(try qsaArraysAllEqual(try g.concat(picks[0 .. i + 1], 1), selected, s));
+        for (0..i + 1) |k| {
+            const row: c_int = @intCast(k);
+            try ops.expectBitEqual(try g.slice(got, &.{ 0, row, 0 }, &.{ 1, row + 1, nbs[k] }), want[k]);
         }
     }
 }

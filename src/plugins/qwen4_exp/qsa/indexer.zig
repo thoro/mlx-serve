@@ -4,6 +4,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
+const indexer_cuda = @import("indexer_cuda.zig");
 const qsa_row_mask = @import("../../../sdk/blocks/attention/sparse_block/row_mask.zig");
 const history = @import("history.zig");
 const mtp = @import("../mtp.zig");
@@ -506,8 +507,10 @@ fn qsaMaskBatchedFast(
     const strides3 = [_]c_int{ 1, 1, 1 };
     const strides4 = [_]c_int{ 1, 1, 1, 1 };
 
+    const packed_cuda = indexer_cuda.enabled(self.s) and N <= @import("decode_slots_cuda.zig").max_slots and
+        cfg.head_dim == 256 and ratio == 4 and budget == 2048 and qsaBatchedGatherOn(1);
     if (!qsaBatchedIndexerSlotsEnabled() or seq_len != 1 or N < 2 or n_idx != 4 or idx_hd != 128 or
-        !mlx.streamIsGpu(self.s) or mlx.mlx_array_dtype(qk) != .bfloat16 or
+        (!mlx.streamIsGpu(self.s) and !packed_cuda) or mlx.mlx_array_dtype(qk) != .bfloat16 or
         env.onCached(&prof_mod.qwen4_no_pooled_env, .QWEN4_NO_POOLED) or
         env.onCached(&prof_mod.qwen4_debug_scores_env, .QWEN4_DEBUG_SCORES) or
         env.onCached(&prof_mod.qwen4_profile_qsa_env, .QWEN4_PROFILE_QSA))
@@ -521,8 +524,11 @@ fn qsaMaskBatchedFast(
         const offset: c_int = @intCast(sc.moe_seq_offset.*);
         if (!qsaEntrySatisfiesForward(e, offset)) return error.QsaHistoryGap;
         if (sc.mrope_cos_cur != null or sc.head_rope_pos.ctx != null or sc.head_place != null) return false;
+        if (packed_cuda and (sc.cache.config.isQuant() or sc.mrope_pos != null or @divTrunc(offset + 1, ratio) > indexer_cuda.max_blocks)) return false;
         if (offset + 1 > budget + ratio - 1) any_sparse = true;
     }
+
+    if (packed_cuda and !any_sparse) return false;
 
     var k_raw_all = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k_raw_all);
@@ -700,7 +706,7 @@ fn qsaMaskBatchedFast(
                 if (run_end > s_idx and cand_max > cand_min * 2) break;
                 nb_min = cand_min;
                 nb_max = cand_max;
-                pooled_ptrs[run_end - s_idx] = e.qsa_pooled;
+                pooled_ptrs[run_end - s_idx] = if (packed_cuda) try self.qsaScoreBank(e, 1, nb, idx_hd) else e.qsa_pooled;
                 run_nbs[run_end - s_idx] = nb;
                 run_end += 1;
             }
@@ -710,17 +716,27 @@ fn qsaMaskBatchedFast(
             var q_chunk = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(q_chunk);
             try mlx.check(mlx.mlx_slice(&q_chunk, q_rope_all, &[_]c_int{ @intCast(s_idx), 0, 0, 0 }, 4, &[_]c_int{ @intCast(run_end), n_idx, 1, idx_hd }, 4, &strides4, 4, self.s));
-            if (try qsaScoreSlots(self.s, q_chunk, pooled_ptrs[0..run_len], run_nbs[0..run_len], nb_max)) |scores| {
+            const sheet: ?mlx.mlx_array = if (packed_cuda)
+                try indexer_cuda.scores(self.s, q_chunk, pooled_ptrs[0..run_len], run_nbs[0..run_len], nb_max)
+            else
+                try qsaScoreSlots(self.s, q_chunk, pooled_ptrs[0..run_len], run_nbs[0..run_len], nb_max);
+            if (sheet) |scores| {
                 defer _ = mlx.mlx_array_free(scores);
-                var bounds_host: [QSA_SCORE_SLOTS_MAX]i32 = undefined;
-                const blks = Blocks{ .size = @intCast(ratio), .top_k = @intCast(block_topk) };
-                for (0..run_len) |bb| {
-                    const slot_i = s_idx + bb;
-                    blks.selectBounds(bounds_host[bb .. bb + 1], offsets[slot_i], run_nbs[bb], qsaAllBlocksVisible(offsets[slot_i], run_nbs[bb], ratio));
-                }
-                const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{@intCast(run_len)}, 1, .int32);
-                defer _ = mlx.mlx_array_free(bounds);
-                if (try qsaSelectTopBlocks(self.s, scores, bounds, block_topk)) |picks| {
+                // Every complete block is visible at decode. The CUDA score kernel pads shorter rows with -inf.
+                const selected: ?mlx.mlx_array = if (packed_cuda)
+                    try self.qsaChunkSelect(scores, .{ .ctx = null }, 0, @intCast(run_len), nb_max, ratio, block_topk, block_topk, true)
+                else metal: {
+                    var bounds_host: [QSA_SCORE_SLOTS_MAX]i32 = undefined;
+                    const blks = Blocks{ .size = @intCast(ratio), .top_k = @intCast(block_topk) };
+                    for (0..run_len) |bb| {
+                        const slot_i = s_idx + bb;
+                        blks.selectBounds(bounds_host[bb .. bb + 1], offsets[slot_i], run_nbs[bb], qsaAllBlocksVisible(offsets[slot_i], run_nbs[bb], ratio));
+                    }
+                    const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{@intCast(run_len)}, 1, .int32);
+                    defer _ = mlx.mlx_array_free(bounds);
+                    break :metal try qsaSelectTopBlocks(self.s, scores, bounds, block_topk);
+                };
+                if (selected) |picks| {
                     defer _ = mlx.mlx_array_free(picks);
                     for (0..run_len) |bb| {
                         const slot_i = s_idx + bb;
@@ -1498,6 +1514,7 @@ test "qsaMaskBatched: batched-slots fast path matches per-slot loop on masks, qs
         for ([_]bool{ false, true }, 0..) |fast_on, ri| {
             batched_slots.qsa_batched_indexer_slots_override = fast_on;
             var t: Trunk = undefined;
+            t.cuda_decode_offsets = null;
             t.outside = null;
             t.s = s;
             t.allocator = alloc;

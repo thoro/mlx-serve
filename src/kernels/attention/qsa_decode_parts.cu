@@ -1,5 +1,7 @@
 const int r = blockIdx.z;
+#ifndef MSV_QSA_SLOTS
 const int kL = k_shape[2] - ((int)gridDim.z - 1) + r;
+#endif
 const int split = blockIdx.x;
 const int hk = blockIdx.y;
 const int lane = threadIdx.x & 31;
