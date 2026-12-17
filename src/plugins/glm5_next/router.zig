@@ -60,16 +60,21 @@ pub const place = Stage{
 
 const Output = struct { []const c_int, mlx.mlx_dtype };
 
-fn dispatch(g: *Graph, comptime stage: Stage, args: [stage.inputs.len]Array, grid: c_int, outputs: [stage.outputs.len]Output, param: c_int) ![stage.outputs.len]Array {
-    const cache = struct {
+fn KernelCache(comptime stage: Stage) type {
+    return struct {
+        const name = stage.name;
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
     };
+}
+
+fn dispatch(g: *Graph, comptime stage: Stage, args: [stage.inputs.len]Array, grid: c_int, outputs: [stage.outputs.len]Output, param: c_int) ![stage.outputs.len]Array {
+    const cache = KernelCache(stage);
     if (cache.kernel == null) {
         const iv = mlx.mlx_vector_string_new_data(stage.inputs.ptr, stage.inputs.len);
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(stage.outputs.ptr, stage.outputs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new(stage.name, iv, ov, stage.body, stage.header, true, false);
+        const k = mlx.mlx_fast_metal_kernel_new(cache.name, iv, ov, stage.body, stage.header, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         cache.kernel = k;
     }
@@ -127,6 +132,13 @@ pub fn fused(g: *Graph, x: Array, raw: Array, bias: Array, scale: f32, mode: fp.
     } };
 }
 
+test "glm5_next pair: route selection, table and place cache distinct kernels" {
+    const select = &KernelCache(route).kernel;
+    const runs = &KernelCache(table).kernel;
+    const order = &KernelCache(place).kernel;
+    try std.testing.expect(select != runs and runs != order and order != select);
+}
+
 test "glm5_next pair: route fuse requires wide BF16 spans and the release layout" {
     const t = std.testing;
     try t.expect(eligible(17, 4096, 288, 8, .bfloat16, .bfloat16));
@@ -140,6 +152,8 @@ test "glm5_next pair: route fuse requires wide BF16 spans and the release layout
 test "glm5_next pair: route fuse matches MLX ids, weights, stable slots and tables byte for byte" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !naxAvailable()) return error.SkipZigTest;
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
     const t = std.testing;
     const bf16 = @import("../../sdk/testing/kernel_contract/spec.zig").toBf16;
     const s = mlx.gpuStream();
@@ -154,13 +168,22 @@ test "glm5_next pair: route fuse matches MLX ids, weights, stable slots and tabl
     bias[287] = 2;
     // The first row ties across SIMD lanes and across groups of 32.
     for ([_]usize{ 1, 4, 33, 65, 128, 202, 244, 273 }) |e| bias[e] = 0.375;
-    for ([_]c_int{ 17, 35, 1023, 2048, 2049, 4096, 8192 }) |n| {
+    for ([_]c_int{ 17, 35, 1023, 2048, 2049, 4096, 8192, 1365, 1366 }) |n| {
         var g = Graph.init(t.allocator, s);
         defer g.deinit();
         const data = try t.allocator.alloc(u16, @as(usize, @intCast(n)) * 4096);
         defer t.allocator.free(data);
         for (data) |*v| v.* = bf16(rand.floatNorm(f32));
         @memset(data[0..4096], 0);
+        if (n == 1365 or n == 1366) {
+            // Expert 287's second logit is zero with split K and one with a single accumulator.
+            @memset(data[4096..8192], bf16(1));
+            const last = w[287 * 4096 ..];
+            @memset(last, 0);
+            last[0] = bf16(0x1p26);
+            last[2048] = bf16(-0x1p26);
+            last[3968] = bf16(1);
+        }
         const x = try g.adopt(mlx.mlx_array_new_data(data.ptr, &.{ n, 4096 }, 2, .bfloat16));
         const raw = try g.adopt(mlx.mlx_array_new_data(w.ptr, &.{ 288, 4096 }, 2, .bfloat16));
         const b = try g.adopt(mlx.mlx_array_new_data(&bias, &.{288}, 1, .float32));

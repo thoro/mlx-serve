@@ -19,8 +19,9 @@ const router = @import("router.zig");
 fn canFuse(m: *const trunk.Model, layer: *const trunk.Layer, row: Array) bool {
     if (!m.pair_options.route_fuse) return false;
     const raw = layer.pair_router orelse return false;
+    // Stock F32 matmul uses a different reduction when TF32 is disabled.
     return router.eligible(mlx.getShape(row)[0], m.c.hidden_size, m.c.num_experts, m.c.num_experts_per_tok, mlx.mlx_array_dtype(row), mlx.mlx_array_dtype(raw)) and
-        device.naxAvailable() and mlx.streamIsGpu(m.s);
+        device.tf32Matmul() and mlx.streamIsGpu(m.s);
 }
 
 pub fn warmPrompt(m: *trunk.Model) !usize {

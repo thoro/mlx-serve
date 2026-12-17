@@ -274,8 +274,13 @@ test "glm5_next pair: a breached limit and unload return retained Metal buffers"
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const pool = @import("../cluster/glm_pool.zig");
-    const enabled = @import("../../../env.zig").override(.GLM5_TP_KEEP_POOL, "1");
+    const env = @import("../../../env.zig");
+    const enabled = env.override(.GLM5_TP_KEEP_POOL, "1");
     defer enabled.restore();
+    const pressure = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, "/dev/null");
+    defer pressure.restore();
+    const cap = @import("../../../mlx/pool.zig").Cap.raise(16 << 20);
+    defer cap.restore();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     clearUnloadedPool();
@@ -285,12 +290,15 @@ test "glm5_next pair: a breached limit and unload return retained Metal buffers"
             const ops = @import("../../../mlx/ops.zig");
             var g = ops.Graph.init(std.testing.allocator, s);
             defer g.deinit();
-            try ops.eval(try g.zeros(&.{1024 * 1024}, .float32));
+            try ops.eval(try g.arange(0, 1 << 20, 1, .float32));
         }
+        // Metal can retain a buffer until the command buffer's completion handler runs.
+        try mlx.check(mlx.mlx_synchronize(s));
+        const bytes = system.memoryNow().pool;
+        try std.testing.expect(bytes >= 4 << 20);
         var state: pool.State = .{};
         pool.boundary(&state, .cleanup, 35);
-        const bytes = system.memoryNow().pool;
-        try std.testing.expect(bytes > 0);
+        try std.testing.expectEqual(bytes, system.memoryNow().pool);
         if (unload) {
             clearUnloadedPool();
         } else {

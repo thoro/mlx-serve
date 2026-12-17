@@ -17,17 +17,24 @@ operand a(xr, ext(4096, live), strides), b(wr, ext(4096, 32), strides);
 auto ak = a.template slice<128, 16>(0, 0);
 auto bk = b.template slice<128, 32>(0, 0);
 auto d = op.template get_destination_cooperative_tensor<decltype(ak), decltype(bk), float>();
-#pragma unroll
-for (short i = 0; i < 16; ++i) d[i] = 0.0f;
-for (int k = 0; k < 4096; k += 128) {
-    auto lhs = a.template slice<128, 16>(k, 0);
-    auto rhs = b.template slice<128, 32>(k, 0);
-    op.run(lhs, rhs, d);
+// MLX's NAX matmul splits K at 2048 when K >= 3 * max(rows, 288).
+const int span = 3 * rows <= 4096 ? 2048 : 4096;
+float total_dot[16] = {};
+for (int start = 0; start < 4096; start += span) {
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) d[i] = 0.0f;
+    for (int k = start; k < start + span; k += 128) {
+        auto lhs = a.template slice<128, 16>(k, 0);
+        auto rhs = b.template slice<128, 32>(k, 0);
+        op.run(lhs, rhs, d);
+    }
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) total_dot[i] += d[i];
 }
 #pragma unroll
 for (short i = 0; i < 16; ++i) {
     auto ix = d.get_multidimensional_index(i);
-    logits[ix[1]][sg * 32 + ix[0]] = d[i];
+    logits[ix[1]][sg * 32 + ix[0]] = total_dot[i];
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint r = sg; r < uint(live); r += 9) {
