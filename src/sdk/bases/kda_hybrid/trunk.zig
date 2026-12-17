@@ -173,7 +173,15 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
-    pair_calls: struct { kda_window: u32 = 0, mhc_one: u32 = 0, mhc_counter: u32 = 0 } = .{},
+    pair_calls: struct {
+        kda_window: u32 = 0,
+        mhc_one: u32 = 0,
+        mhc_counter: u32 = 0,
+        wide_quant: u32 = 0,
+        wide_norm: u32 = 0,
+        kept_lifts: u32 = 0,
+    } = .{},
+    wide_quant: ?*u32 = null,
     pair_fused_routes: u32 = 0,
     profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
@@ -247,7 +255,7 @@ pub const Model = struct {
         const y = if (l.ext) |*e|
             try e.matmul(x, m.s)
         else if (m.pair_options.direct and fp8_claim.grid128(l.w, l.s) != null)
-            try @import("../../quant/fp8_dynamic.zig").linearFor(x, l.w, l.s, .direct, m.s)
+            try @import("../../quant/fp8_dynamic.zig").linearGrouped(x, l.w, l.s, .direct, m.wide_quant, m.s)
         else
             try qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
         if (l.lora_count == 0) return y;

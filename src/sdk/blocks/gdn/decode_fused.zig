@@ -349,7 +349,7 @@ const GDN_NORMGATE_SOURCE = kernelSource("kernels/gdn/gdn_normgate.metal");
 var gdn_normgate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_normgate_engaged: bool = false;
 var gdn_normgate_declined: bool = false;
-const GdnNormGateCfgKey = struct { hv: c_int, seq: c_int, batch: c_int, zs: c_int, zo: c_int, swish: bool, dt: mlx.mlx_dtype, tab: bool };
+const GdnNormGateCfgKey = struct { hv: c_int, seq: c_int, batch: c_int, zs: c_int, zo: c_int, swish: bool, dt: mlx.mlx_dtype, tab: bool, group_rows: c_int = 1 };
 var gdn_normgate_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var gdn_normgate_cfg_key: GdnNormGateCfgKey = std.mem.zeroes(GdnNormGateCfgKey);
 
@@ -369,17 +369,21 @@ fn getGdnNormGateKernel() !mlx.mlx_fast_metal_kernel {
 
 /// `rms_norm(y) * silu(z)` flattened to [B, S, Hv*Dv]. Null → composed chain.
 pub fn gdnNormGateFused(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, batch: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, false);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, .{});
 }
 
 /// `gdnNormGateFused` with MLX's sigmoid op itself (its table) at any width: the composed chain's bytes (a verify).
 pub fn gdnNormGateChain(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, batch: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, true);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, .{ .table = true });
 }
 
 /// `gdnNormGateFused` over one slot's prompt rows (`promptRows`), served whatever `gdnPrefillFusedFor` says.
 pub fn gdnNormGatePrompt(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, seq: c_int) !?mlx.mlx_array {
-    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, true, false);
+    return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, .{ .prompt = true });
+}
+
+pub fn gdnNormGateKda(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, norm_w: mlx.mlx_array, eps: mlx.mlx_array, hv: c_int, dv: c_int, batch: c_int, seq: c_int, wide_calls: ?*u32) !?mlx.mlx_array {
+    return normGate(s, y, z, 0, hv * dv, norm_w, eps, false, hv, dv, batch, seq, .{ .wide_calls = wide_calls });
 }
 
 fn normGate(
@@ -395,11 +399,10 @@ fn normGate(
     dv: c_int,
     batch: c_int,
     seq: c_int,
-    prompt: bool,
-    table: bool,
+    opts: struct { prompt: bool = false, table: bool = false, wide_calls: ?*u32 = null },
 ) !?mlx.mlx_array {
     if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
-    const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
+    const prefill = promptRows(opts.prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
     const batch_decode = seq == 1 and batch >= 1 and batch <= (if (naxAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS);
     if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
@@ -423,16 +426,17 @@ fn normGate(
         return null;
     }
     if (mlx.cudaAvailable()) return normGateCuda(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, prefill, dt);
-    const tab = sigTable(seq, table);
-    const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = tab };
+    const tab = sigTable(seq, opts.table);
+    // z indexes the head by threadgroup, so only y may span multiple SIMD groups.
+    const group_rows: c_int = if (!prefill) 1 else if (opts.wide_calls != null) 4 else 2;
+    const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = tab, .group_rows = group_rows };
     if (gdn_normgate_cfg == null or !std.meta.eql(gdn_normgate_cfg_key, key)) {
         if (gdn_normgate_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         const config = mlx.mlx_fast_metal_kernel_config_new();
         const out_shape = [_]c_int{ batch, seq, hv * dv };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, batch * seq, hv));
-        // Two rows per threadgroup at prefill widths: one simdgroup each, the same sums, more groups in flight.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, if (prefill) 2 else 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, group_rows, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
         const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off }, .{ "TAB", @as(c_int, @intFromBool(tab)) } };
         inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
@@ -450,6 +454,7 @@ fn normGate(
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    if (group_rows == 4) opts.wide_calls.?.* += 1;
     if (!gdn_normgate_engaged) {
         gdn_normgate_engaged = true;
         log.info("[gdn] fused norm-gate engaged: Hv={d} S={d} gate={s}\n", .{ hv, seq, if (swish) "swish" else "sigmoid" });
@@ -558,4 +563,45 @@ test "glm5_next pair: KDA window only serves one prompt with separate packed QKV
     in.b_stride -= 1;
     in.qkv_off = 4;
     try std.testing.expect(!in.useWindow(.bfloat16));
+}
+
+test "glm5_next pair: wide gated norm keeps each head in its own group" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const pending = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(pending);
+    const ops = @import("../../../mlx/ops.zig");
+    const parity = @import("../../testing/parity.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(237);
+    const hv = 32;
+    const stride = hv * 128;
+    for ([_]c_int{ 16, 17, 35, 1023, 2048, 2049, 8192 }) |rows| {
+        var g = ops.Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        const y = try g.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 1, rows, hv, 128 }, -2, 2, s));
+        const z = try g.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 1, rows, stride }, -2, 2, s));
+        const w = try g.adopt(try parity.testRandUniformBf16(prng.random(), &.{128}, 0.5, 1.5, s));
+        const eps = try g.scalar(1e-6, .float32);
+        const old = try g.adopt((try gdnNormGateFused(s, y, z, 0, stride, w, eps, false, hv, 128, 1, rows)).?);
+        var calls: u32 = 0;
+        const wide = try g.adopt((try gdnNormGateKda(s, y, z, w, eps, hv, 128, 1, rows, &calls)).?);
+        try std.testing.expectEqual(@as(u32, @intFromBool(rows > 16)), calls);
+        try std.testing.expectEqual(@as(c_int, if (rows > 16) 4 else 1), gdn_normgate_cfg_key.group_rows);
+        try ops.expectBitEqual(wide, old);
+        if (rows == 35) {
+            // Alias all heads to one gate without racing writes in the kernel.
+            const heads = try g.reshape(z, &.{ 1, rows, hv, 128 });
+            const shared = try g.broadcast(try g.sliceAxis(heads, 2, 0, 1), mlx.getShape(heads));
+            const bad = try g.adopt((try gdnNormGateKda(s, y, try g.reshape(shared, mlx.getShape(z)), w, eps, hv, 128, 1, rows, &calls)).?);
+            try std.testing.expect(!try parity.bf16BitsEqual(old, bad));
+            const zero = try g.zeros(&.{ 1, 1, hv, 128 }, .bfloat16);
+            const inf = try g.full(mlx.getShape(zero), try g.scalar(std.math.inf(f32), .bfloat16), .bfloat16);
+            const special = try g.concat(&.{ zero, inf, try g.sliceAxis(y, 1, 2, rows) }, 1);
+            const a = try g.adopt((try gdnNormGateFused(s, special, z, 0, stride, w, eps, false, hv, 128, 1, rows)).?);
+            const b = try g.adopt((try gdnNormGateKda(s, special, z, w, eps, hv, 128, 1, rows, &calls)).?);
+            try std.testing.expect(try parity.bf16BitsEqual(a, b));
+        }
+    }
 }

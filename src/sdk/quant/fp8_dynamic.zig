@@ -156,6 +156,16 @@ pub fn quantize(x: Array, routed: bool, s: mlx.mlx_stream) !Array {
 
 /// A rank-two buffer marks the direct layout: contiguous E4M3 rows followed by their F32 scales.
 pub fn quantizeFor(x: Array, routed: bool, mode: Gemm, s: mlx.mlx_stream) !Array {
+    return quantizeGrouped(x, routed, mode, null, s);
+}
+
+fn quantLaunch(rows: c_int, blocks: c_int, mode: Gemm, wide: bool) plan.Launch {
+    // MLX dispatches threads, so the last group can contain fewer than four complete SIMD groups.
+    const height: c_int = if (wide and mode.planes() and rows > 16) 4 else 1;
+    return .{ .grid = .{ 32, rows * blocks, 1 }, .tg = .{ 32, height, 1 } };
+}
+
+pub fn quantizeGrouped(x: Array, routed: bool, mode: Gemm, wide_calls: ?*u32, s: mlx.mlx_stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.Fp8DynamicNeedsMetal;
     const sh = mlx.getShape(x);
     if (mlx.mlx_array_dtype(x) != .bfloat16 or sh.len != 2 or sh[0] < 1 or sh[0] > (if (routed) 8 * max_rows else max_rows) or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidFp8Input;
@@ -163,12 +173,15 @@ pub fn quantizeFor(x: Array, routed: bool, mode: Gemm, s: mlx.mlx_stream) !Array
     const layout = activation(sh[0], routed, blocks);
     const direct = mode.planes() and sh[0] > 16;
     const shape: []const c_int = if (direct) &.{ sh[0], blocks * 33 } else &.{ sh[0], blocks, layout.words };
-    const c = try config(plan.launch(.{ .r = 1, .rg = 1 }, sh[0] * blocks), shape, .uint32);
+    const launch = quantLaunch(sh[0], blocks, mode, wide_calls != null);
+    const c = try config(launch, shape, .uint32);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE", layout.tile));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PLANES", @intFromBool(direct)));
     const k = try block.kernel(&quant_kernel, "fp8_dynamic_quant", &.{"x"}, "y", quant_source, header);
-    return block.applyKernel(k, c, &.{x}, s);
+    const result = try block.applyKernel(k, c, &.{x}, s);
+    if (launch.tg[1] > 1) wide_calls.?.* += 1;
+    return result;
 }
 
 pub const Projection = struct {
@@ -341,6 +354,10 @@ pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
 }
 
 pub fn linearFor(x: Array, w: Array, sc: Array, mode: Gemm, s: mlx.mlx_stream) anyerror!Array {
+    return linearGrouped(x, w, sc, mode, null, s);
+}
+
+pub fn linearGrouped(x: Array, w: Array, sc: Array, mode: Gemm, wide_calls: ?*u32, s: mlx.mlx_stream) anyerror!Array {
     const xs = mlx.getShape(x);
     if (xs.len == 0 or xs.len > 8) return error.InvalidFp8Input;
     const weight = Weight{ .codes = w, .grid = sc };
@@ -351,7 +368,7 @@ pub fn linearFor(x: Array, w: Array, sc: Array, mode: Gemm, s: mlx.mlx_stream) a
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &.{ @intCast(rows), g.k }, 2, s));
-    const q = try quantizeFor(flat, false, mode, s);
+    const q = try quantizeGrouped(flat, false, mode, wide_calls, s);
     defer _ = mlx.mlx_array_free(q);
     const y = try project(q, weight, null, null, 0, .bfloat16, s);
     if (xs.len == 2) return y;
@@ -589,5 +606,61 @@ test "fp8 dynamic: 64-block partials and distinct dense gate/up at every width 1
         try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0 .. m * n]), std.mem.sliceAsBytes(got_partial));
         for (hidden[0 .. m * n], mlx.mlx_array_data_bfloat16(mid).?[0 .. m * n]) |h, got|
             try t.expect(@abs(plan.bf16ToF32(got) - h) <= 0.016 * @abs(h) + 0x1p-120);
+    }
+}
+
+test "fp8 dynamic: wide prompt groups keep one SIMD per block and a short final group" {
+    for (std.enums.values(Gemm)) |mode| {
+        for ([_]c_int{ 1, 16, 17, 35, 1023, 2048, 2049, 8192 }) |rows| {
+            const old = quantLaunch(rows, 3, mode, false);
+            const wide = quantLaunch(rows, 3, mode, true);
+            try t.expectEqual([3]c_int{ 32, rows * 3, 1 }, wide.grid);
+            try t.expectEqual(old.grid, wide.grid);
+            try t.expectEqual([3]c_int{ 32, 1, 1 }, old.tg);
+            try t.expectEqual([3]c_int{ 32, if (mode.planes() and rows > 16) 4 else 1, 1 }, wide.tg);
+        }
+    }
+}
+
+test "fp8 dynamic: wide quantization and sorted planes match every word including zero and nonfinite blocks" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const pending = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(pending);
+    const ops = @import("../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(381);
+    for ([_]c_int{ 17, 35, 1023, 2048, 2049, 8192, 16384, 65536 }) |rows| {
+        var g = ops.Graph.init(t.allocator, s);
+        defer g.deinit();
+        const width: c_int = switch (rows) {
+            35 => 384,
+            2049 => 8192,
+            16384, 65536 => 1024,
+            else => 4096,
+        };
+        const zero = try g.zeros(&.{ 1, 128 }, .bfloat16);
+        const inf = try g.full(&.{ 1, 128 }, try g.scalar(std.math.inf(f32), .bfloat16), .bfloat16);
+        const rest = try g.adopt(try @import("../testing/parity.zig").testRandUniformBf16(prng.random(), &.{ 1, rows * width - 256 }, -2, 2, s));
+        const x = try g.reshape(try g.concat(&.{ zero, inf, rest }, 1), &.{ rows, width });
+        const old = try g.adopt(try quantizeFor(x, true, .split, s));
+        var calls: u32 = 0;
+        const wide = try g.adopt(try quantizeGrouped(x, true, .split, &calls, s));
+        try t.expectEqual(1, calls);
+        try ops.expectBitEqual(wide, old);
+        if (rows <= 8192) {
+            const order = try g.astype(try g.arange(@floatFromInt(rows - 1), -1, -1, .int32), .uint32);
+            const a = try g.adopt(try sortCodes(old, order, 1, s));
+            const b = try g.adopt(try sortCodes(wide, order, 1, s));
+            try ops.expectBitEqual(b, a);
+        }
+        if (rows == 35) {
+            const scaled = try g.mul(x, try g.scalar(2, .bfloat16));
+            const bad = try g.adopt(try quantizeGrouped(scaled, true, .split, &calls, s));
+            try ops.eval(bad);
+            const scale = 32 * 3 * 35 + 2;
+            try t.expect(mlx.mlx_array_data_uint32(bad).?[scale] != mlx.mlx_array_data_uint32(old).?[scale]);
+        }
     }
 }

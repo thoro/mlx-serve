@@ -18,6 +18,8 @@ pub const Options = struct {
     down_2x2: bool = false,
     keep_pool: bool = false,
     route_fuse: bool = false,
+    wide_groups: bool = false,
+    keep_lift: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -33,6 +35,7 @@ pub const Options = struct {
         return .{
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .no_drain = env.on(.GLM5_TP_NO_DRAIN),
+            .keep_lift = env.on(.GLM5_TP_KEEP_LIFT),
             .profile = env.on(.GLM5_TP_PROFILE),
         };
     }
@@ -54,6 +57,8 @@ pub const Options = struct {
             .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
             .keep_pool = env.on(.GLM5_TP_KEEP_POOL),
             .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
+            .wide_groups = env.on(.GLM5_TP_WIDE_GROUPS),
+            .keep_lift = sched.keep_lift,
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -102,11 +107,20 @@ pub const Options = struct {
             64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
             256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
             1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
-            4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse));
+            4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse)) +
+            16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
         return o.bf16 and rows > 1;
+    }
+
+    /// Only span B with both dense and sparse queries reuses span A's lift.
+    pub fn liftPrefix(o: Options, rows: u64, topk: u32, pool: u32) u32 {
+        if (!o.keep_lift or rows > fp.max_rows or pool == 0) return 0;
+        const dense_end = (@as(u64, topk / pool) + 1) * pool - 1;
+        const first = o.split(@intCast(rows));
+        return if (rows > dense_end and first < dense_end) first else 0;
     }
 
     /// Keep both halves on GEMM. The second span takes the odd row.
@@ -428,7 +442,7 @@ test "glm5_next pair: one-launch mHC chooses each span independently through the
 }
 
 test "glm5_next pair: each prefill switch owns one distinct hello bit" {
-    const flags = .{ .GLM5_TP_KDA160, .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE };
+    const flags = .{ .GLM5_TP_KDA160, .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT };
     inline for (flags, 0..) |flag, i| {
         const off = env.override(flag, "0");
         defer off.restore();
@@ -436,5 +450,15 @@ test "glm5_next pair: each prefill switch owns one distinct hello bit" {
         const on = env.override(flag, "1");
         defer on.restore();
         try std.testing.expectEqual(@as(i32, 128) << i, base ^ Options.read().wire());
+    }
+}
+
+test "glm5_next pair: lift reuse requires two spans straddling the dense limit" {
+    const on = Options{ .keep_lift = true, .overlap = true };
+    for ([_]u32{ 17, 35, 2048, 2051, 2052, 3000, 3927, 4096, 4101, 4102, 16384 }) |rows| {
+        const prefix = if (rows > 2051 and rows < 4102) rows / 2 else 0;
+        try std.testing.expectEqual(prefix, on.liftPrefix(rows, 2048, 4));
+        try std.testing.expectEqual(0, (Options{ .overlap = true }).liftPrefix(rows, 2048, 4));
+        try std.testing.expectEqual(0, (Options{ .keep_lift = true }).liftPrefix(rows, 2048, 4));
     }
 }

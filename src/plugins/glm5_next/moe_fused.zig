@@ -52,6 +52,7 @@ pub const Prompt = struct {
     profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile = null,
     quant: ?Array = null,
     paired_down: bool = false,
+    wide_quant: ?*u32 = null,
     mode: fp.Gemm = .baseline,
     dtype: mlx.mlx_dtype = .float32,
 };
@@ -66,7 +67,7 @@ pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weigh
     if (profile) |p| if (routes) |r| {
         if (r.starts) |a| try p.mark(.moe_sort, &.{ r.order.?, a[0], a[1] }) else if (r.order) |order| try p.mark(.moe_sort, &.{order});
     };
-    const q = prompt.quant orelse try fp.quantizeFor(x, ids != null, mode, s);
+    const q = prompt.quant orelse try fp.quantizeGrouped(x, ids != null, mode, prompt.wide_quant, s);
     defer if (prompt.quant == null) {
         _ = mlx.mlx_array_free(q);
     };
@@ -74,7 +75,7 @@ pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weigh
     const mid = try fp.projectFor(q, gate, up, routes, 10, .bfloat16, mode, s);
     defer _ = mlx.mlx_array_free(mid);
     if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
-    const hidden = try fp.quantizeFor(mid, ids != null, mode, s);
+    const hidden = try fp.quantizeGrouped(mid, ids != null, mode, prompt.wide_quant, s);
     defer _ = mlx.mlx_array_free(hidden);
     if (profile) |p| try p.mark(.moe_quant, &.{hidden});
     const result = try fp.project(hidden, down, null, routes, 0, prompt.dtype, s);

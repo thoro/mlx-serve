@@ -63,6 +63,7 @@ pub const Step = struct {
     media_offset: usize = 0,
     /// Evaluate the stream (and the recurrent states) every this many layers of a wide forward; 0 = never.
     eval_every: u32 = 0,
+    lift: ?*LiftCache = null,
 };
 
 const Checkpoint = struct {
@@ -173,6 +174,9 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         _ = mlx.mlx_array_free(stream);
         stream = g.escape(first);
     }
+    const keep_lift = split != 0 and st.slots.positions[0] == 0 and
+        m.pair_options.liftPrefix(@intCast(seq_len), cfg.dsa_index_topk, cfg.dsa_index_kpool) != 0 and
+        @import("../../mlx/device.zig").naxAvailable();
     const n_layers = cfg.num_hidden_layers;
     var ready: [2]Ready = @splat(.{});
     defer for (&ready) |*r| {
@@ -186,13 +190,17 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
     var window_start: usize = 0;
     for (m.layers[0..n_layers], 0..) |*lw, li| {
         for ([_]bool{ true, false }) |attn| {
-            try sublayer(m, st, &stream, &deferred, &ready[0], lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
+            var lift: LiftCache = .{};
+            defer lift.deinit();
+            var first = st.*;
+            if (keep_lift and attn and lw.mixer == .dsa) first.lift = &lift;
+            try sublayer(m, &first, &stream, &deferred, &ready[0], lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
             if (split != 0) {
-                // Both spans exceed the deferred mHC width. Only conv, recurrence and KV cross this boundary.
-                var second = st.*;
+                var second = first;
                 const positions = [_]u32{st.slots.positions[0] + @as(u32, @intCast(split))};
                 second.slots.positions = &positions;
                 try sublayer(m, &second, &tail, &deferred, &ready[1], lw, attn, li, batch, seq_len - split, true);
+                m.pair_calls.kept_lifts += @intFromBool(lift.reused);
             }
         }
         // DFlash taps the MEAN of the layer's hyper-connection streams (SGLang's `hc_contract`).
@@ -334,7 +342,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     }
     const part = switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
-        .dsa => |*d| try dsaAttn(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len),
+        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift),
         .mla => return error.GlmLayerIsMla,
     };
     if (m.dist == null) return part;
@@ -420,6 +428,49 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null);
+}
+
+const Lift = struct { keys: Array, values: Array };
+const LiftCache = struct {
+    prefix: ?Lift = null,
+    reused: bool = false,
+
+    fn deinit(c: *LiftCache) void {
+        if (c.prefix) |p| {
+            _ = mlx.mlx_array_free(p.keys);
+            _ = mlx.mlx_array_free(p.values);
+        }
+    }
+};
+
+fn liftEnd(offset: c_int, rows: c_int, reuse: bool) c_int {
+    // MLX takes GEMV at one row and wide GEMV through 15 for a transposed BF16 weight.
+    // Span B has at least 17 rows. Trim any extra lifts before causal attention.
+    return offset + if (reuse) @max(16, rows) else rows;
+}
+
+fn denseAttention(g: *@import("../../mlx/ops.zig").Graph, m: *const Model, d: *const trunk.Dsa, kv: Array, qh: Array, offset: c_int, rows: c_int, scale: f32, cache: ?*LiftCache) !struct { keys: Array, values: Array, out: Array } {
+    const prefix = if (cache) |c| c.prefix else null;
+    const kv_rows = try g.sliceAxis(kv, 2, if (prefix != null) offset else 0, liftEnd(offset, rows, prefix != null));
+    var keys = try g.adopt(try headMm(m, kv_rows, &d.embed_q, false));
+    var values = try g.adopt(try headMm(m, kv_rows, &d.unembed, true));
+    if (prefix) |p| {
+        if (rows < 16) {
+            keys = try g.sliceAxis(keys, 2, 0, rows);
+            values = try g.sliceAxis(values, 2, 0, rows);
+        }
+        keys = try g.concat(&.{ p.keys, keys }, 2);
+        values = try g.concat(&.{ p.values, values }, 2);
+        cache.?.reused = true;
+    } else if (cache) |c| {
+        if (offset == 0) c.prefix = .{ .keys = g.escape(keys), .values = g.escape(values) };
+    }
+    const q_rows = try g.sliceAxis(qh, 2, 0, rows);
+    return .{ .keys = keys, .values = values, .out = try g.sdpa(q_rows, keys, values, scale, .causal) };
+}
+
+fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = sl.positions[slot];
@@ -521,18 +572,12 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
         _ = mlx.mlx_array_free(a);
     };
     if (seq_len > glm5.HC_PRE_MAX_ROWS and dense_rows > 0) {
-        var kv_rows = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(kv_rows);
-        try mlx.check(mlx.mlx_slice(&kv_rows, view.k, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ batch, 1, @as(c_int, @intCast(offset)) + dense_rows, r }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-        const keys = try headMm(m, kv_rows, &d.embed_q, false);
-        defer _ = mlx.mlx_array_free(keys);
-        const values = try headMm(m, kv_rows, &d.unembed, true);
-        defer _ = mlx.mlx_array_free(values);
-        var q_rows = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_rows);
-        try mlx.check(mlx.mlx_slice(&q_rows, qh, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ batch, heads, dense_rows, hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-        parts[0] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&parts[0], q_rows, keys, values, scale, "causal", none, none, false, s));
+        var g = @import("../../mlx/ops.zig").Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const reuse = lift != null and view.raw.bits == 0 and d.embed_q.s.ctx == null and d.unembed.s.ctx == null and
+            mlx.mlx_array_dtype(view.k) == .bfloat16 and mlx.mlx_array_dtype(d.embed_q.w) == .bfloat16 and mlx.mlx_array_dtype(d.unembed.w) == .bfloat16;
+        const dense = try denseAttention(&g, m, d, view.k, qh, @intCast(offset), dense_rows, scale, if (reuse) lift else null);
+        parts[0] = g.escape(dense.out);
         if (m.profile) |p| try p.mark(.dsa_attention, &.{parts[0]});
     }
     const sparse_from: c_int = if (seq_len > glm5.HC_PRE_MAX_ROWS) dense_rows else 0;
@@ -749,5 +794,67 @@ test "glm5_next pair: no drain normalizes exactly the last row at release width"
         try ops.expectBitEqual(last, try g.sliceAxis(all, 1, n - 1, n));
         const previous = try g.sliceAxis(all, 1, n - 2, n - 1);
         try std.testing.expect(!try @import("../../sdk/testing/parity.zig").bf16BitsEqual(last, previous));
+    }
+}
+
+test "glm5_next pair: short dense tails stay on GEMM without moving the attention boundary" {
+    for (2052..4102) |n| {
+        const first: c_int = @intCast(n / 2);
+        const rows = 2051 - first;
+        const end = liftEnd(first, rows, true);
+        try std.testing.expectEqual(first + @max(rows, 16), end);
+        try std.testing.expect(end <= n);
+        try std.testing.expectEqual(2051, liftEnd(first, rows, false));
+    }
+}
+
+test "glm5_next pair: retained DSA keys, values and causal attention match a full lift" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const pending = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(pending);
+    const ops = @import("../../mlx/ops.zig");
+    const parity = @import("../../sdk/testing/parity.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(963);
+    var weights = ops.Graph.init(std.testing.allocator, s);
+    defer weights.deinit();
+    var m: Model = undefined;
+    m.s = s;
+    m.pair_options = .{ .overlap = true, .keep_lift = true };
+    var d: trunk.Dsa = undefined;
+    d.embed_q = .{ .w = try weights.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 32, 512, 256 }, -0.1, 0.1, s)) };
+    d.unembed = .{ .w = try weights.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 32, 256, 512 }, -0.1, 0.1, s)) };
+    for ([_]c_int{ 2052, 3000, 3927, 4096, 4101, 4102 }) |n| {
+        var g = weights.scope();
+        defer g.deinit();
+        const first = @divTrunc(n, 2);
+        const dense = 2051 - first;
+        const kv = try g.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 1, 1, n, 512 }, -1, 1, s));
+        const q = try g.adopt(try parity.testRandUniformBf16(prng.random(), &.{ 1, n - first, 32, 256 }, -1, 1, s));
+        const qh = try g.transpose(q, &.{ 0, 2, 1, 3 });
+        var cache: LiftCache = .{};
+        defer cache.deinit();
+        const keep = m.pair_options.liftPrefix(@intCast(n), 2048, 4) != 0;
+        const a = try denseAttention(&g, &m, &d, try g.sliceAxis(kv, 2, 0, first), qh, 0, first, 1.0 / 16.0, if (keep) &cache else null);
+        try ops.eval(a.out);
+        if (dense == 0) {
+            try std.testing.expect(cache.prefix == null);
+            continue;
+        }
+        const old = try denseAttention(&g, &m, &d, kv, qh, first, dense, 1.0 / 16.0, null);
+        const got = try denseAttention(&g, &m, &d, kv, qh, first, dense, 1.0 / 16.0, &cache);
+        try std.testing.expect(cache.reused);
+        try ops.expectBitEqual(got.keys, old.keys);
+        try ops.expectBitEqual(got.values, old.values);
+        try ops.expectBitEqual(got.out, old.out);
+        if (n == 4096) {
+            const neighbor = try g.sliceAxis(got.values, 2, first - 1, first);
+            const wrong = try g.sliceUpdate(got.values, neighbor, &.{ 0, 0, first, 0 }, &.{ 1, 32, first + 1, 256 });
+            const bad = try g.sdpa(try g.sliceAxis(qh, 2, 0, dense), got.keys, wrong, 1.0 / 16.0, .causal);
+            try std.testing.expect(!try parity.bf16BitsEqual(old.values, wrong));
+            try std.testing.expect(!try parity.bf16BitsEqual(old.out, bad));
+        }
     }
 }

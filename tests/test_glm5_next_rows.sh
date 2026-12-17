@@ -9,7 +9,7 @@ case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine) width=16384 ;;
-    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-window|split+mhc-one|split+mhc-window-one|split+mhc-pool|split+mhc-router|split+mhc-pool-router|split+mhc-all|split+mhc-recheck) width=16384; compare=1 ;;
+    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-window|split+mhc-one|split+mhc-window-one|split+mhc-pool|split+mhc-router|split+mhc-pool-router|split+mhc-groups|split+mhc-lift|split+mhc-all|split+mhc-recheck) width=16384; compare=1 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}
@@ -108,6 +108,7 @@ fi
 lengths=(512 512 1024 2048 4096 4096 8192 16384)
 if [[ $phase == split+mhc-* ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 6142 6144); fi
 if [[ ${3:-} == repeat16k ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 16384 6142 6144); fi
+if [[ ${3:-} == repeatall ]]; then lengths=(512 512 1024 1024 2048 2048 4096 4096 8192 8192 16384 16384 6142 6142 6144 6144); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
 failed=0
 prev=0
@@ -122,7 +123,7 @@ for n in "${lengths[@]}"; do
            and (.response | length) > 0 then
           {phase:$phase,prompt:$n,repeat:($n == $prev),generated:.eval_count,prefill_tps:($n*1e9/.prompt_eval_duration),
            decode_tps:(63e9/.eval_duration),prefill_ns:.prompt_eval_duration,decode_ns:.eval_duration} +
-          (if $compare == "repeat16k" then {reply:[.response, (.thinking // "")]} else {} end)
+          (if $compare == "repeat16k" or $compare == "repeatall" then {reply:[.response, (.thinking // "")]} else {} end)
         else error("Bad timing response for \($n) rows: \({done,prompt_eval_count,eval_count,prompt_eval_duration,eval_duration,error})")
         end')
     check_steps "$before" "$n"
@@ -138,7 +139,7 @@ done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
 # The 2048-token parity prompt splits below the one-launch threshold. Check both plans against the same build.
 parity=${3:-}
-if [[ $parity == repeat16k ]]; then parity=${4:-}; fi
+if [[ $parity == repeat16k || $parity == repeatall ]]; then parity=${4:-}; fi
 if [[ -n $parity ]]; then
     for n in 4096 8192; do
         greedy_ids "$n"

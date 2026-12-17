@@ -1122,7 +1122,15 @@ test "glm5_next pair: KDA window and one-launch mHC keep both chunks and greedy 
     try expectPromptParity(.kernels);
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels }) !void {
+test "glm5_next pair: wide groups and DSA lift reuse preserve logits, greedy IDs and state" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
+    const pending = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(pending);
+    try expectPromptParity(.reuse);
+}
+
+fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1150,7 +1158,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels }) !void {
                 .bf16 = true,
                 .overlap = true,
                 .no_drain = comparison != .pipeline or arm == 1,
-                .checkpoint_order = comparison == .kernels or (comparison == .order and arm == 1),
+                .checkpoint_order = comparison == .kernels or comparison == .reuse or (comparison == .order and arm == 1),
                 .direct = direct,
                 .tiled = direct,
                 .split_banks = true,
@@ -1171,6 +1179,43 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels }) !void {
     var tokens: [8192 + 35]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .reuse) {
+        const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
+        for (&pairs) |*p| for (&p.ranks) |*rank| {
+            const m: *Model = @ptrCast(@alignCast(rank.model));
+            // Move the fixture's dense limit to 35, leaving three dense queries in span B.
+            @constCast(m.c).dsa_index_topk = 32;
+        };
+        for ([_]bool{ true, false, true }, [_]bool{ false, true, true }) |wide, lift| {
+            pairs[1].options.wide_groups = wide;
+            pairs[1].options.keep_lift = lift;
+            for (&pairs) |*p| try resetPair(p);
+            for ([_]usize{ 64, 64, 1 }, 0..) |n, i| {
+                try expectPromptChunk(&pairs, tokens[i * 64 ..][0..n], n);
+                for (&pairs[1].ranks) |*rank| {
+                    const m: *const Model = @ptrCast(@alignCast(rank.model));
+                    try t.expectEqual(@as(u32, if (wide and n > 1) 26 else 0), m.pair_calls.wide_quant);
+                    try t.expectEqual(@as(u32, if (wide and n > 1) 6 else 0), m.pair_calls.wide_norm);
+                    try t.expectEqual(@as(u32, @intFromBool(lift and i == 0)), m.pair_calls.kept_lifts);
+                }
+            }
+        }
+        pairs[1].options.wide_groups = false;
+        pairs[1].options.keep_lift = true;
+        for (&pairs) |*p| for (&p.ranks) |*rank| {
+            const m: *Model = @ptrCast(@alignCast(rank.model));
+            @constCast(m.c).dsa_index_topk = 2048;
+        };
+        for ([_]usize{ 3000, 4102 }) |n| {
+            for (&pairs) |*p| try resetPair(p);
+            try expectPromptChunk(&pairs, tokens[0..n], n);
+            for (&pairs[1].ranks) |*rank| {
+                const m: *const Model = @ptrCast(@alignCast(rank.model));
+                try t.expectEqual(@as(u32, @intFromBool(n == 3000)), m.pair_calls.kept_lifts);
+            }
+        }
+        return;
+    }
     if (comparison == .kernels) {
         for ([_]bool{ true, false, true }, [_]bool{ false, true, true }) |window, one| {
             pairs[1].options.kda_window = window;

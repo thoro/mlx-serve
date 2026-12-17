@@ -4664,10 +4664,10 @@ test "glm5_next pair: independent prompt kernel settings reject a mismatched ran
     try (try Hello.parse(h.msg())).checkPair(&cfg);
 }
 
-test "glm5_next pair: KDA window and one-launch mHC reject a mismatched rank" {
+test "glm5_next pair: prompt launches and lift reuse reject a mismatched rank" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     const h = Hello{ .avail_mib = 1, .total_mib = 2 };
-    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE }) |flag| {
+    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT }) |flag| {
         const off = env.override(flag, "0");
         defer off.restore();
         const remote_hello = h.msg();

@@ -191,7 +191,7 @@ pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
-    const q = try g.adopt(try fp.quantizeFor(row, false, if (m.pair_options.direct) .direct else .baseline, m.s));
+    const q = try g.adopt(try fp.quantizeGrouped(row, false, if (m.pair_options.direct) .direct else .baseline, m.wide_quant, m.s));
     const part = try g.adopt(try fp.project(q, weight(o), null, null, 0, transport(m.pair_options, rows), m.s));
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
@@ -215,7 +215,7 @@ pub fn ffn(m: *trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     const dense = mode.dense();
     const y = switch (lw.mlp) {
         .dense => |*w| blk: {
-            const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
+            const local = try partials(&g, row, null, w, .{ .wide_quant = m.wide_quant, .mode = dense, .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
             break :blk try sum(&g, m, local, rows);
         },
@@ -231,10 +231,10 @@ pub fn ffn(m: *trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
             const weights = selected.weights;
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
-            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
+            const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeGrouped(row, true, mode, m.wide_quant, m.s)) else null;
             if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
-            const routed = try partials(&g, row, ids, w, .{ .routes = selected.routes, .profile = m.profile, .quant = q, .mode = mode, .paired_down = m.pair_options.pairedDown(mode) });
-            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
+            const routed = try partials(&g, row, ids, w, .{ .routes = selected.routes, .profile = m.profile, .quant = q, .wide_quant = m.wide_quant, .mode = mode, .paired_down = m.pair_options.pairedDown(mode) });
+            const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .wide_quant = m.wide_quant, .mode = dense });
             if (rows > 1) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
                 const local = if (m.pair_options.combine(@intCast(rows)))
@@ -318,7 +318,13 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
     m.pair_fused_routes = 0;
     m.pair_calls = .{};
+    if (m.pair_options.wide_groups and f.rows > 16) m.wide_quant = &m.pair_calls.wide_quant;
+    defer m.wide_quant = null;
     const result = try fwd.hiddenRows(m, &st, ids, prompt);
+    if (f.rows > 1) @import("../../sdk/util/log.zig").info("[glm5-prefill-reuse] rank={d} pos={d} rows={d} wide_groups={} wide_quant={d} wide_norm={d} keep_lift={} kept_lifts={d}\n", .{
+        m.dist.?.rank,          st.slots.positions[0],    f.rows,                  m.pair_options.wide_groups, m.pair_calls.wide_quant,
+        m.pair_calls.wide_norm, m.pair_options.keep_lift, m.pair_calls.kept_lifts,
+    });
     if (f.rows > 1 and (m.pair_options.kda_window or m.pair_options.mhc_one)) {
         const calls = m.pair_calls;
         @import("../../sdk/util/log.zig").info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d} mhc_counter={d}\n", .{

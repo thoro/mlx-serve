@@ -589,7 +589,8 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
     // rms_norm(y) * sigmoid(z) straight to the out projection's input (decode and verify widths).
     if (fused_prework) {
         if (m.kda.eps.ctx == null) m.kda.eps = mlx.mlx_array_new_float(c.rms_norm_eps);
-        if (try decode_fused.gdnNormGateFused(s, y_bthd, z_proj, 0, value_dim, la.norm_w, m.kda.eps, false, num_v_heads, dv, batch, seq_len)) |flat|
+        const wide = if (prefill_fused and m.pair_options.wide_groups) &m.pair_calls.wide_norm else null;
+        if (try decode_fused.gdnNormGateKda(s, y_bthd, z_proj, la.norm_w, m.kda.eps, num_v_heads, dv, batch, seq_len, wide)) |flat|
             return outProj(m, la, flat, given != null);
     }
     // A model's own epilogue (`!fused_prework` holds on these rows already: kept to say so).

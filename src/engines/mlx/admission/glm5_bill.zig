@@ -83,8 +83,13 @@ pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     const top: u64 = config.num_experts_per_tok;
     // One extra cadence of four BF16 mHC streams per layer can coexist with the current one.
     const cadence = @import("../../../sdk/bases/run.zig").PREFILL_EVAL_CADENCE_DEFAULT;
-    const streams = (pairWindows(config, rows) - 1) *| cadence *| rows *| 4 *| config.hidden_size *| 2;
-    const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2) +| streams;
+    const windows = pairWindows(config, rows);
+    const streams = (windows - 1) *| cadence *| rows *| 4 *| config.hidden_size *| 2;
+    const opts = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.schedule();
+    const prefix = opts.liftPrefix(rows, config.dsa_index_topk, config.dsa_index_kpool);
+    // Each live DSA window can retain both BF16 lifts for this rank's half of the heads.
+    const lifts = windows *| prefix *| (config.num_attention_heads / 2) *| config.dsa_head_dim *| 4;
+    const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2) +| streams +| lifts;
     // Admission can precede the device probe. Budget both planes whenever direct is requested.
     if (rows <= 16 or !@import("../../../env.zig").on(.GLM5_TP_FP8_DIRECT)) return slots;
     const codes = rows *| top *| config.hidden_size;
@@ -548,4 +553,25 @@ test "glm5_next pair: no drain reserves a second four-layer window only for over
     const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
     defer profile.restore();
     try std.testing.expectEqual(base, glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{}));
+}
+
+test "GLM bill: reserve the retained BF16 key and value prefix per live pair window" {
+    const env = @import("../../../env.zig");
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    for ([_]bool{ false, true }) |pipeline| {
+        const drain = env.override(.GLM5_TP_NO_DRAIN, if (pipeline) "1" else "0");
+        defer drain.restore();
+        for ([_]u64{ 2051, 2052, 4096, 4101, 4102, 16384 }) |n| {
+            const off = env.override(.GLM5_TP_KEEP_LIFT, "0");
+            defer off.restore();
+            const base = pairScratch(&cfg, n);
+            const on = env.override(.GLM5_TP_KEEP_LIFT, "1");
+            defer on.restore();
+            const extra = if (n > 2051 and n < 4102) (n / 2) * 32 * 256 * 4 else 0;
+            try std.testing.expectEqual(base + extra * (1 + @as(u64, @intFromBool(pipeline))), pairScratch(&cfg, n));
+        }
+    }
 }
