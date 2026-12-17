@@ -14,7 +14,7 @@ const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
 
-pub fn warmPrompt(m: *const trunk.Model) !usize {
+pub fn warmPrompt(m: *trunk.Model) !usize {
     const glm = @import("glm5_next.zig");
     const ops = @import("../../mlx/ops.zig");
     const opts = m.pair_options;
@@ -22,7 +22,18 @@ pub fn warmPrompt(m: *const trunk.Model) !usize {
     const rows = 17;
     const top: c_int = @intCast(m.c.num_experts_per_tok);
     const dt = transport(opts, rows);
-    var count = try fp.warmPrompt(m.s, @intCast(m.c.num_experts), top, opts.gemm(rows, nax), opts.gemm(fp.max_rows, nax), opts.tiled);
+    const short = opts.gemm(rows, nax);
+    var count = try fp.warmPrompt(m.s, @intCast(m.c.num_experts), top, short, opts.gemm(fp.max_rows, nax), opts.tiled, opts.pairedDown(short));
+    if (opts.kda160 or opts.kda_single) {
+        const kda = @import("../../sdk/blocks/kda/recurrence.zig");
+        const heads = m.c.linear_num_value_heads;
+        if (kda.pairPlan(heads, @import("../../sdk/util/system.zig").gpuCoreCount(), opts.kda_single)) |plan| {
+            if (try kda.probe(m.s, @intCast(heads), .bfloat16, plan)) {
+                m.kda.pair_plan = plan;
+                count += 1;
+            }
+        }
+    }
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     if (opts.combine(rows)) {
@@ -153,7 +164,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
             const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
             if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
-            const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
+            const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode, .paired_down = m.pair_options.pairedDown(mode) });
             const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
             if (rows > 1) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
@@ -203,7 +214,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={}\n", .{
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -220,6 +231,9 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.tiled,
             pipelined,
             pipelined and opts.checkpoint_order,
+            span > 16 and m.kda.pair_plan != null,
+            opts.pairedDown(mode),
+            span > 16 and m.kda.pair_plan != null and m.kda.pair_plan.?.single,
         });
         if (opts.profile) {
             profile = .{};

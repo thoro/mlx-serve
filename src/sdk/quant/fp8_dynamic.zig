@@ -64,6 +64,7 @@ pub const Routes = struct {
     rows: c_int,
     top: c_int,
     starts: ?[2]Array = null,
+    paired_tiles: ?Array = null,
     experts: c_int = 0,
     mode: Gemm = .baseline,
 
@@ -76,6 +77,10 @@ pub const Routes = struct {
     }
 
     pub fn initMode(ids: Array, experts: c_int, mode: Gemm, s: mlx.mlx_stream) !Routes {
+        return initPrompt(ids, experts, mode, false, s);
+    }
+
+    pub fn initPrompt(ids: Array, experts: c_int, mode: Gemm, paired_down: bool, s: mlx.mlx_stream) !Routes {
         const sh = mlx.getShape(ids);
         if (mlx.mlx_array_dtype(ids) != .uint32 or sh.len != 2 or sh[0] < 1 or sh[0] > max_rows or sh[1] < 1 or sh[1] > 8) return error.InvalidFp8Routes;
         var flat = mlx.mlx_array_new();
@@ -98,6 +103,14 @@ pub const Routes = struct {
             };
             r.mode = mode;
             try runs.runStarts(sorted, experts, mode.tile(), &starts, s);
+            if (paired_down) {
+                if (mode.kernel(0) != .direct) return error.InvalidFp8Routes;
+                var pairs: [2]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+                defer _ = mlx.mlx_array_free(pairs[0]);
+                errdefer _ = mlx.mlx_array_free(pairs[1]);
+                try runs.runStarts(sorted, experts, 64, &pairs, s);
+                r.paired_tiles = pairs[1];
+            }
             r.starts = starts;
             r.experts = experts;
         }
@@ -106,6 +119,7 @@ pub const Routes = struct {
     pub fn deinit(r: Routes) void {
         _ = mlx.mlx_array_free(r.ids);
         if (r.order) |order| _ = mlx.mlx_array_free(order);
+        if (r.paired_tiles) |tiles| _ = mlx.mlx_array_free(tiles);
         if (r.starts) |starts| for (starts) |v| {
             _ = mlx.mlx_array_free(v);
         };
@@ -225,6 +239,12 @@ pub const Gemm = enum(c_int) {
     }
 };
 
+/// Two 32-row tiles of the same expert, each with two 32-column SIMD groups.
+pub fn pairedDownLaunch(jobs: c_int, experts: c_int, n: c_int) plan.Launch {
+    const pairs = @divTrunc(jobs + 63, 64) + @min(jobs, experts);
+    return .{ .grid = .{ 32, @divExact(n, 32), 2 * pairs }, .tg = .{ 32, 2, 2 } };
+}
+
 pub fn sortLaunch(jobs: c_int, blocks: c_int) plan.Launch {
     return .{ .grid = .{ blocks * 8, jobs, 1 }, .tg = .{ @min(blocks * 8, 128), 1, 1 } };
 }
@@ -246,7 +266,9 @@ fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx
     const split = mode == .split or mode == .staged;
     if (g.tiled and (!direct or mode == .staged)) return error.InvalidFp8Layout;
     if (direct and !directAvailable()) return error.Fp8DirectUnavailable;
-    const c = try config(mode.launch(jobs, g.experts orelse 0, g.n, limit), &.{ jobs, g.n }, dt);
+    const pairs = if (routes != null and limit == 0) routes.?.paired_tiles else null;
+    const launch = if (pairs != null) pairedDownLaunch(jobs, g.experts.?, g.n) else mode.launch(jobs, g.experts orelse 0, g.n, limit);
+    const c = try config(launch, &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, if (direct) "PLANT" else "MODE", if (direct) 0 else @backingInt(mode)));
     if (split) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "STAGED", @intFromBool(mode == .staged)));
@@ -264,7 +286,7 @@ fn gemm(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_int, dt: mlx
         try block.kernel(&gemm_kernel, "fp8_dynamic_gemm", gemm_inputs, "y", gemm_source, header);
     const u = up orelse w;
     const starts = if (routes) |r| r.starts.? else [2]Array{ x, x };
-    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], starts[1] }, s);
+    return block.applyKernel(k, c, &.{ x, w.codes, w.grid, u.codes, u.grid, if (routes) |r| r.order.? else x, starts[0], pairs orelse starts[1] }, s);
 }
 
 /// A positive limit fuses two first projections into BF16 clamped SwiGLU. Routed down returns unweighted F32 slots.
@@ -345,7 +367,7 @@ pub fn linearFor(x: Array, w: Array, sc: Array, mode: Gemm, s: mlx.mlx_stream) a
 
 /// Use the served expert count for E in runStarts. MLX specializes arrays shorter than eight
 /// elements as constant pointers, so even the synthetic dense scale grid needs eight entries.
-pub fn warmPrompt(s: mlx.mlx_stream, experts: c_int, top: c_int, short: Gemm, long: Gemm, tiled: bool) !usize {
+pub fn warmPrompt(s: mlx.mlx_stream, experts: c_int, top: c_int, short: Gemm, long: Gemm, tiled: bool, paired_down: bool) !usize {
     const ops = @import("../../mlx/ops.zig");
     var g = ops.Graph.init(std.heap.c_allocator, s);
     defer g.deinit();
@@ -374,7 +396,7 @@ pub fn warmPrompt(s: mlx.mlx_stream, experts: c_int, top: c_int, short: Gemm, lo
     const modes = [_]Gemm{ short, long };
     const n_modes: usize = if (short == long) 1 else 2;
     for (modes[0..n_modes]) |mode| {
-        const r = try Routes.initMode(ids, experts, mode, s);
+        const r = try Routes.initPrompt(ids, experts, mode, paired_down, s);
         defer r.deinit();
         if (mode.planes() and sorted == null) {
             sorted = try g.adopt(try sortCodes(q, r.order.?, top, s));
@@ -388,6 +410,7 @@ pub fn warmPrompt(s: mlx.mlx_stream, experts: c_int, top: c_int, short: Gemm, lo
         };
         try ops.evalMany(&routed);
         count += routed.len;
+        if (r.paired_tiles != null) count += 1;
     }
     return count;
 }

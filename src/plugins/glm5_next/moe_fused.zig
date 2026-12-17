@@ -50,6 +50,7 @@ pub fn fp8Partials(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up
 pub const Prompt = struct {
     profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile = null,
     quant: ?Array = null,
+    paired_down: bool = false,
     mode: fp.Gemm = .baseline,
     dtype: mlx.mlx_dtype = .float32,
 };
@@ -57,7 +58,7 @@ pub const Prompt = struct {
 pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weight, up: fp.Weight, down: fp.Weight, prompt: Prompt) !Array {
     const profile = prompt.profile;
     const mode: fp.Gemm = if (mlx.getShape(x)[0] > 16) prompt.mode else .baseline;
-    const routes = if (ids) |v| try fp.Routes.initMode(v, mlx.getShape(gate.codes)[0], mode, s) else null;
+    const routes = if (ids) |v| try fp.Routes.initPrompt(v, mlx.getShape(gate.codes)[0], mode, prompt.paired_down, s) else null;
     defer if (routes) |r| r.deinit();
     if (profile) |p| if (routes) |r| {
         if (r.starts) |a| try p.mark(.moe_sort, &.{ r.order.?, a[0], a[1] }) else if (r.order) |order| try p.mark(.moe_sort, &.{order});

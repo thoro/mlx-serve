@@ -992,7 +992,9 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
     var prompt: [35]u32 = undefined;
     for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
     var reference: [prompt.len + 1]Scores = undefined;
-    for ([_]bool{ false, true }) |tiled| {
+    for ([_]bool{ false, true, true }, [_]bool{ false, false, true }) |tiled, paired| {
+        const down = env.override(.GLM5_TP_DOWN_2X2, if (paired) "1" else "0");
+        defer down.restore();
         const tile = env.override(.GLM5_TP_TILED, if (tiled) "1" else "0");
         defer tile.restore();
         var pair: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .options = .read() };
@@ -1008,7 +1010,7 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
             try m.open(tmp.dir, &pins, pair.ops(rank), s);
             loaded += 1;
             // Quantize, sort, one or two (run table, gate/up, down), three dense, combine and four mHC.
-            try t.expectEqual(@as(usize, if (tiled) 13 else 16), weights.test_warmed);
+            try t.expectEqual(@as(usize, if (paired) 14 else if (tiled) 13 else 16), weights.test_warmed);
         }
         var rows: [prompt.len + 1]Scores = undefined;
         try pair.run(&prompt, rows[0..prompt.len]);

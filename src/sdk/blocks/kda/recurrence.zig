@@ -15,7 +15,7 @@ var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var launchable: ?bool = null;
 var engaged = false;
 
-pub const Plan = struct { ntg: c_int, rows: c_int };
+pub const Plan = struct { ntg: c_int, rows: c_int, single: bool = false };
 
 /// Threadgroups (one per core) and value rows per threadgroup for `h * dv` rows, or null.
 pub fn planFor(h: c_int, dv: c_int, cores: c_int) ?Plan {
@@ -25,6 +25,13 @@ pub fn planFor(h: c_int, dv: c_int, cores: c_int) ?Plan {
     if (ntg < 1) return null;
     const rows = 2 * @divTrunc(@divTrunc(total, 2) + ntg - 1, ntg);
     return if (rows <= MAX_ROWS) .{ .ntg = ntg, .rows = rows } else null;
+}
+
+pub fn pairPlan(h: u32, cores: u32, single: bool) ?Plan {
+    if (h != 32 or cores != 80) return null;
+    var plan = planFor(32, 128, 160).?;
+    plan.single = single;
+    return plan;
 }
 
 fn getKernel() !mlx.mlx_fast_metal_kernel {
@@ -93,7 +100,7 @@ fn launch(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_arra
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, plan.rows * 8 * plan.ntg, 1, b));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, plan.rows * 8, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "InT", dt));
-    inline for (.{ .{ "Dk", 128 }, .{ "Dv", 128 }, .{ "H", h }, .{ "NTG", plan.ntg }, .{ "MR", plan.rows } }) |ta| {
+    inline for (.{ .{ "Dk", 128 }, .{ "Dv", 128 }, .{ "H", h }, .{ "NTG", plan.ntg }, .{ "MR", plan.rows }, .{ "SLOTS", if (plan.single) @as(c_int, 1) else 2 } }) |ta| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, ta[0], ta[1]));
     }
     const inputs = [_]mlx.mlx_array{ q, k, v, a, beta, a_log, dt_bias, lower_bound, state, t_arr };
@@ -119,12 +126,7 @@ fn launch(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_arra
 pub fn recur(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, a: mlx.mlx_array, beta: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, lower_bound: f32, state: mlx.mlx_array) !Out {
     const h = mlx.getShape(q)[2];
     const plan = planFor(h, 128, @intCast(status.gpuCoreCount())).?;
-    const out = try recurAt(s, q, k, v, a, beta, a_log, dt_bias, lower_bound, state, plan);
-    if (!engaged) {
-        engaged = true;
-        @import("../../util/log.zig").info("[kda] per-core prefill recurrence engaged ({d} threadgroups x {d} rows)\n", .{ plan.ntg, plan.rows });
-    }
-    return out;
+    return recurAt(s, q, k, v, a, beta, a_log, dt_bias, lower_bound, state, plan);
 }
 
 /// `recur` at a caller's plan, which the caller probes (`probe`) before it calls: its row ranges, not a row's
@@ -146,7 +148,12 @@ pub fn recurAt(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     const lbv = [1]f32{lower_bound};
     const lb = mlx.mlx_array_new_data(&lbv, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(lb);
-    return launch(s, q, k, v, a_c, beta_c, alog, dtb, lb, state, plan);
+    const out = try launch(s, q, k, v, a_c, beta_c, alog, dtb, lb, state, plan);
+    if (!engaged) {
+        engaged = true;
+        @import("../../util/log.zig").info("[kda] per-core prefill recurrence engaged ({d} threadgroups x {d} rows)\n", .{ plan.ntg, plan.rows });
+    }
+    return out;
 }
 
 // ── decode ─────────────────────────────────────────────────────────────
@@ -587,4 +594,54 @@ test "kda decode step in two launches (9 and 16 rows) equals the one-row steps, 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try kdaRowsCase(9);
     try kdaRowsCase(16);
+}
+
+test "glm5_next pair: KDA160 uses two groups per core only for the 32-head rank on 80 cores" {
+    try testing.expectEqual(Plan{ .ntg = 160, .rows = 26 }, pairPlan(32, 80, false).?);
+    try testing.expectEqual(null, pairPlan(64, 80, true));
+    try testing.expectEqual(null, pairPlan(32, 40, true));
+}
+
+test "glm5_next pair: KDA160 keeps the 80-group KDA output and state bytes" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const h = 32;
+    const t = 35;
+    var prng = std.Random.DefaultPrng.init(178);
+    const data = try testing.allocator.alloc(f32, h * 128 * 128);
+    defer testing.allocator.free(data);
+    for (data) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const state = try g.fromSlice(f32, data, &.{ 1, h, 128, 128 });
+    const q = try g.astype(try g.fromSlice(f32, data, &.{ 1, t, h, 128 }), .bfloat16);
+    const k = try g.astype(try g.fromSlice(f32, data[t * h * 128 ..], &.{ 1, t, h, 128 }), .bfloat16);
+    const values = try g.astype(try g.fromSlice(f32, data[2 * t * h * 128 ..], &.{ 1, t, h, 128 }), .bfloat16);
+    const alog = try g.fromSlice(f32, data, &.{h});
+    for (data[0 .. t * h]) |*v| v.* = prng.random().float(f32);
+    const beta = try g.astype(try g.fromSlice(f32, data, &.{ 1, t, h }), .bfloat16);
+    // Retain history long enough for small changes to the state update to matter.
+    for (data[0 .. h * 128]) |*v| v.* = -6 + 3 * (prng.random().float(f32) - 0.5);
+    const bias = try g.fromSlice(f32, data, &.{h * 128});
+    var out: [3]Out = undefined;
+    for ([_]Plan{ planFor(h, 128, 80).?, pairPlan(h, 80, false).?, pairPlan(h, 80, true).? }, &out) |plan, *v| {
+        if (!try probe(s, h, .bfloat16, plan)) return error.SkipZigTest;
+        const r = try recurAt(s, q, k, values, q, beta, alog, bias, -8, state, plan);
+        v.* = .{ .y = try g.adopt(r.y), .state = try g.adopt(r.state) };
+    }
+    for (out[1..]) |candidate| {
+        try ops.expectBitEqual(out[0].y, candidate.y);
+        try ops.expectBitEqual(out[0].state, candidate.state);
+    }
+    const bad = try recurAt(s, q, k, try g.neg(values), q, beta, alog, bias, -8, state, pairPlan(h, 80, true).?);
+    defer _ = mlx.mlx_array_free(bad.y);
+    defer _ = mlx.mlx_array_free(bad.state);
+    try testing.expect(!try @import("../../testing/parity.zig").bf16BitEqual(out[0].y, bad.y, s));
+    try ops.eval(bad.state);
+    const want = mlx.mlx_array_data_float32(out[0].state) orelse return error.NoData;
+    const got = mlx.mlx_array_data_float32(bad.state) orelse return error.NoData;
+    try testing.expect(!std.mem.eql(f32, want[0..data.len], got[0..data.len]));
 }

@@ -47,7 +47,7 @@ fn gateOf(a: Val, dtb: f64, alog: f64) Val {
 
 // ── the per-core prefill recurrence ──
 
-const Plan = struct { ntg: c_int, mr: c_int };
+const Plan = struct { ntg: c_int, mr: c_int, single: bool = false };
 
 fn coreLaunch(comptime plan: Plan) metal.Launch {
     return .{
@@ -55,8 +55,8 @@ fn coreLaunch(comptime plan: Plan) metal.Launch {
         .inputs = &.{ "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound", "state_in", "T" },
         .outputs = &.{ "y", "state_out" },
         .source = kernelSource("kernels/kda/kda_percore.metal"),
-        // k_s, q_s [2][12][136] and v_s [12][MR] bf16, g_s [2][12][132] and b_s [2][12] f32.
-        .tg_bytes = 2 * 2 * 12 * 136 * 2 + 12 * @as(u32, @intCast(plan.mr)) * 2 + 2 * 12 * 132 * 4 + 2 * 12 * 4,
+        // Each staged head has BF16 q/k and F32 gate/beta. The value tile is shared.
+        .tg_bytes = (if (plan.single) 1 else 2) * 12 * (2 * 136 * 2 + 132 * 4 + 4) + 12 * @as(u32, @intCast(plan.mr)) * 2,
         .m1 = 1024,
         .m2 = 1024,
         .adapts = true,
@@ -101,6 +101,7 @@ const Core = struct {
         inline for (.{ .{ "Dk", D }, .{ "Dv", D }, .{ "H", H } }) |kv| g.int(kv[0], kv[1]);
         g.int("NTG", p.ntg);
         g.int("MR", p.mr);
+        g.int("SLOTS", if (p.single) @as(c_int, 1) else 2);
         return g;
     }
 
@@ -558,6 +559,8 @@ fn kdaSpec(comptime name: []const u8, part: Part, served: []const Shape, tiled: 
 
 const plan80 = Plan{ .ntg = 80, .mr = 104 };
 const plan64 = Plan{ .ntg = 64, .mr = 128 };
+const aligned = Plan{ .ntg = 5 * H, .mr = 26, .single = true };
+const coreSingle = coreLaunch(aligned);
 const core80 = coreLaunch(plan80);
 const core64 = coreLaunch(plan64);
 const step4 = stepLaunch(.b4);
@@ -567,7 +570,7 @@ const step8 = stepLaunch(.b8);
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     const prefill = tokens(&.{ 1, 64 });
-    inline for (.{ .{ plan80, &core80, "80 cores" }, .{ plan64, &core64, "64 cores" } }) |p| {
+    inline for (.{ .{ plan80, &core80, "80 cores" }, .{ plan64, &core64, "64 cores" }, .{ aligned, &coreSingle, "one staged head" } }) |p| {
         try set.add(Core, .init(a, p[1], p[0], .act), kdaSpec("kda_percore bf16, " ++ p[2] ++ " (y)", .act, prefill, 12), null);
         try set.add(Core, .init(a, p[1], p[0], .state), kdaSpec("kda_percore bf16, " ++ p[2] ++ " (state)", .state, prefill, 12), null);
     }
@@ -617,7 +620,7 @@ test "kernel contract kda: each declared launch is the shipped wrapper's, byte f
             const t: *Core = @ptrCast(@alignCast(k.ctx));
             // Each registered plan through the wrappers' launch (`recurAt`: `recur` at this GPU's plan, a model's own
             // route at its own), whatever this GPU's core count.
-            const plan = kr.Plan{ .ntg = t.plan.ntg, .rows = t.plan.mr };
+            const plan = kr.Plan{ .ntg = t.plan.ntg, .rows = t.plan.mr, .single = t.plan.single };
             if (!(kr.probe(t.rig.stream(), H, .bfloat16, plan) catch false)) continue;
             try std.testing.expect(try t.prepare(shape, .random, 7));
             var geo = t.geometry(shape).?;

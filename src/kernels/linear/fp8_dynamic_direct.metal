@@ -1,6 +1,6 @@
 #pragma clang fp contract(off) reassociate(off)
 const uint lane = thread_index_in_simdgroup;
-const uint tile = thread_position_in_grid.z, base = thread_position_in_grid.y * 32;
+const uint tile = threadgroup_position_in_grid.z, base = thread_position_in_grid.y * 32;
 const uint blocks = x_shape[1] / 33, K = blocks * 128, n = TILED ? w_shape[1] * 32 : w_shape[ROUTES ? 1 : 0];
 uint expert = 0, start = tile * 32, end = x_shape[0];
 if constexpr (ROUTES != 0) {
@@ -11,7 +11,8 @@ if constexpr (ROUTES != 0) {
         if (uint(tiles[mid]) <= tile) expert = mid;
         else hi = mid;
     }
-    start = offs[expert] + (tile - tiles[expert]) * 32;
+    const uint part = (tile - tiles[expert]) * threads_per_threadgroup.z + thread_position_in_threadgroup.z;
+    start = offs[expert] + part * 32;
     end = offs[expert + 1];
 }
 if (start >= end) return;

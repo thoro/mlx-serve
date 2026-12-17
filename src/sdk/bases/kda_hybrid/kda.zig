@@ -556,7 +556,10 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         _ = mlx.mlx_array_free(e.ssm_state);
         e.ssm_state = r.state;
     } else if (kda_fused) {
-        const r = try kda_recurrence.recur(s, q_scaled, k_scaled, v_heads, a_proj, beta, la.a_log_h, la.dt_f32, c.kda_gate_lower_bound, e.ssm_state);
+        const r = if (is_prefill and seq_len > 16 and m.kda.pair_plan != null)
+            try kda_recurrence.recurAt(s, q_scaled, k_scaled, v_heads, a_proj, beta, la.a_log_h, la.dt_f32, c.kda_gate_lower_bound, e.ssm_state, m.kda.pair_plan.?)
+        else
+            try kda_recurrence.recur(s, q_scaled, k_scaled, v_heads, a_proj, beta, la.a_log_h, la.dt_f32, c.kda_gate_lower_bound, e.ssm_state);
         _ = mlx.mlx_array_free(y_bthd);
         y_bthd = r.y;
         _ = mlx.mlx_array_free(e.ssm_state);

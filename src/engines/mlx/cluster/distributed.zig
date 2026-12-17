@@ -4643,3 +4643,22 @@ test "glm5_next pair: no drain reports a latched collective error in the same pr
     try std.testing.expectError(error.MlxFailure, finishGlmPrompt(1, 2048));
     try std.testing.expect(!mlx.errorPending());
 }
+
+test "glm5_next pair: independent prompt kernel settings reject a mismatched rank" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    const off = h.msg();
+    const kda = env.override(.GLM5_TP_KDA160, "1");
+    defer kda.restore();
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(off)).checkPair(&cfg));
+    const kda_only = h.msg();
+    const down = env.override(.GLM5_TP_DOWN_2X2, "1");
+    defer down.restore();
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(kda_only)).checkPair(&cfg));
+    const both = h.msg();
+    const single = env.override(.GLM5_TP_KDA_SINGLE, "1");
+    defer single.restore();
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(both)).checkPair(&cfg));
+    try (try Hello.parse(h.msg())).checkPair(&cfg);
+}

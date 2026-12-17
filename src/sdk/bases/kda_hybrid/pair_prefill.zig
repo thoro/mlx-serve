@@ -12,6 +12,9 @@ pub const Options = struct {
     overlap: bool = false,
     no_drain: bool = false,
     checkpoint_order: bool = false,
+    kda160: bool = false,
+    kda_single: bool = false,
+    down_2x2: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -41,6 +44,9 @@ pub const Options = struct {
             .overlap = sched.overlap,
             .no_drain = sched.no_drain,
             .checkpoint_order = env.on(.GLM5_TP_CKPT_ORDER),
+            .kda160 = env.on(.GLM5_TP_KDA160),
+            .kda_single = env.on(.GLM5_TP_KDA_SINGLE),
+            .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -64,6 +70,10 @@ pub const Options = struct {
         return if (o.reuse) .reuse else .half;
     }
 
+    pub fn pairedDown(o: Options, mode: fp.Gemm) bool {
+        return o.down_2x2 and o.tiled and mode == .split;
+    }
+
     pub fn fuseMhc(o: Options, rows: u32, width: u32) bool {
         // Eight SIMD groups each read half of one stream in steps of eight.
         return o.mhc_fuse and rows >= 4096 and width % 16 == 0;
@@ -76,7 +86,8 @@ pub const Options = struct {
     pub fn wire(o: Options) i32 {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
             8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
-            64 * @as(i32, @intFromBool(o.checkpoint_order));
+            64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
+            256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -358,4 +369,20 @@ test "glm5_next pair: no drain checkpoint order has its own rank handshake bit" 
     defer on.restore();
     const opts = Options.read();
     try std.testing.expectEqual(base.wire() | 64, opts.wire());
+}
+
+test "glm5_next pair: prompt kernel choices are independent and down needs tiled direct" {
+    const t = std.testing;
+    const base = Options{ .direct = true, .split_banks = true, .tiled = true };
+    var opts = base;
+    opts.down_2x2 = true;
+    try t.expectEqual(base.wire() | 256, opts.wire());
+    try t.expect(!base.pairedDown(.split));
+    try t.expect(!opts.pairedDown(opts.gemm(16, true)));
+    try t.expect(!opts.pairedDown(opts.gemm(17, false)));
+    try t.expect(opts.pairedDown(opts.gemm(17, true)));
+    opts.kda160 = true;
+    try t.expectEqual(base.wire() | 384, opts.wire());
+    opts.tiled = false;
+    try t.expect(!opts.pairedDown(opts.gemm(4096, true)));
 }

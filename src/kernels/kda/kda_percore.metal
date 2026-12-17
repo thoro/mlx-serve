@@ -13,20 +13,21 @@
     const int r1 = 2 * (((tg + 1) * (TOTAL / 2)) / NTG);
     const int nrows = r1 - r0;
     const int hA = r0 / Dv;
-    const int nh = (r1 - 1) / Dv - hA + 1;  // heads covered: 1 or 2
+    static_assert(SLOTS == 2 || NTG % H == 0, "a group could cross heads");
+    const int nh = SLOTS == 1 ? 1 : (r1 - 1) / Dv - hA + 1;
     const int rg = tid / 8;  // value row within the range
     const int ln = tid % 8;  // 16-channel segment
     const int d0 = ln * 16;
     const bool active = r0 + rg < r1;
-    const int slot = active ? ((r0 + rg) / Dv - hA) : 0;
+    const int slot = SLOTS > 1 && active ? ((r0 + rg) / Dv - hA) : 0;
     const bool qb2 = (ln & 4) != 0, qb1 = (ln & 2) != 0;
     const int ysel = (qb2 ? 2 : 0) + (qb1 ? 1 : 0);
 
-    threadgroup InT k_s[2][TB][Dk + 8];
-    threadgroup InT q_s[2][TB][Dk + 8];
-    threadgroup float g_s[2][TB][Dk + 4];
+    threadgroup InT k_s[SLOTS][TB][Dk + 8];
+    threadgroup InT q_s[SLOTS][TB][Dk + 8];
+    threadgroup float g_s[SLOTS][TB][Dk + 4];
     threadgroup InT v_s[TB][MR];
-    threadgroup float b_s[2][TB];
+    threadgroup float b_s[SLOTS][TB];
 
     const size_t qk_row = (size_t)H * Dk;
     const size_t v_row = (size_t)H * Dv;
@@ -48,8 +49,8 @@
         for (int i = 0; i < 4; ++i) st[i] = S_in[i];
     }
 
-    // register prefetch of one block for both head slots
-    constexpr int NQK = (2 * TB * (Dk / 4) + NT - 1) / NT;
+    // register prefetch of one block for the staged heads
+    constexpr int NQK = (SLOTS * TB * (Dk / 4) + NT - 1) / NT;
     constexpr int NV = (TB * (MR / 2) + NT - 1) / NT;
     vec<InT, 4> pk[NQK], pq[NQK], pa[NQK];
     float4 gv[NQK];
@@ -105,7 +106,7 @@
 
         for (int j = 0; j < NQK; ++j) {
             const int p = tid + j * NT;
-            const int s = min(p / (TB * (Dk / 4)), 1);
+            const int s = min(p / (TB * (Dk / 4)), SLOTS - 1);
             const int c4 = (p % (TB * (Dk / 4))) % (Dk / 4);
             for (int c = 0; c < 4; ++c) {
                 const float x = decay[s] * (static_cast<float>(pa[j][c]) + dtb[s][4 * c4 + c]);
@@ -541,7 +542,7 @@ for (int t = 0; t < tt; ++t)
 
         for (int j = 0; j < NQK; ++j) {
             const int p = tid + j * NT;
-            const int s = min(p / (TB * (Dk / 4)), 1);
+            const int s = min(p / (TB * (Dk / 4)), SLOTS - 1);
             const int c4 = (p % (TB * (Dk / 4))) % (Dk / 4);
             for (int c = 0; c < 4; ++c) {
                 const float x = decay[s] * (static_cast<float>(pa[j][c]) + dtb[s][4 * c4 + c]);

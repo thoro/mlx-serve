@@ -154,6 +154,7 @@ pub const LingHead = struct {
 
 /// The KDA layers' constants, built on first use in the projections' dtype (the legacy `gdn_*` caches).
 pub const KdaConsts = struct {
+    pair_plan: ?@import("../../blocks/kda/recurrence.zig").Plan = null,
     q_scale: Array = .{},
     k_scale: Array = .{},
     ones: Array = .{},

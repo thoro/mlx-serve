@@ -171,6 +171,7 @@ const Case = struct {
     arm: Arm,
     fault: Fault,
     tiled: bool = false,
+    paired: bool = false,
     plain: [2]Array = undefined,
     shape: Shape = undefined,
     args: [8]Array = undefined,
@@ -204,7 +205,7 @@ const Case = struct {
         const jobs: c_int = @intCast(z.rows * c.top());
         const n: c_int = @intCast(z.n);
         if (c.launch != &p_launch) {
-            const l = c.mode.launch(jobs, c.routes(), n, c.limit());
+            const l = if (c.paired) fp.pairedDownLaunch(jobs, c.routes(), n) else c.mode.launch(jobs, c.routes(), n, c.limit());
             var g = metal.Geometry{ .grid = l.grid, .tg = l.tg };
             g.out(&.{ jobs, n }, c.dtype());
             if (c.mode.planes()) g.int("PLANT", @intFromBool(c.fault == .weight_first)) else g.int("MODE", @backingInt(c.mode));
@@ -355,7 +356,8 @@ const Case = struct {
                 at += 1;
             };
             starts[e + 1] = @intCast(at);
-            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + c.mode.tile() - 1, c.mode.tile());
+            const per = if (c.paired) 64 else c.mode.tile();
+            tiles[e + 1] = tiles[e] + @divTrunc(starts[e + 1] - starts[e] + per - 1, per);
         }
         if (c.mode.planes()) c.args[0] = try c.directInput(order);
         const sh = [_]c_int{@intCast(ids.len)};
@@ -447,7 +449,7 @@ const Case = struct {
         const routes_opt: ?fp.Routes = if (c.routes() == 0) null else blk: {
             const ids = mlx.mlx_array_new_data(c.ids.ptr, &.{ @intCast(c.shape.rows), c.routes() }, 2, .uint32);
             defer _ = mlx.mlx_array_free(ids);
-            break :blk try fp.Routes.initMode(ids, c.routes(), mode, c.rig.stream());
+            break :blk try fp.Routes.initPrompt(ids, c.routes(), mode, c.paired and !plain, c.rig.stream());
         };
         defer if (routes_opt) |r| r.deinit();
         const clean = c.fault == .axes or c.fault == .early;
@@ -520,26 +522,28 @@ pub fn register(set: *kc.Set) !void {
         .nan = .{ .stated = "zero codes and a NaN scale stay together in each plane" },
     }, null);
     inline for (.{
-        .{ &p_launch, fp.Gemm.baseline, false },  .{ &g_launch, fp.Gemm.baseline, false },
-        .{ &n_launch, fp.Gemm.baseline, false },  .{ &n_launch, fp.Gemm.half, false },
-        .{ &n_launch, fp.Gemm.reuse, false },     .{ &d_launch, fp.Gemm.direct, false },
-        .{ &split_launch, fp.Gemm.split, false }, .{ &split_launch, fp.Gemm.staged, false },
-        .{ &p_launch, fp.Gemm.baseline, true },   .{ &split_launch, fp.Gemm.split, true },
-        .{ &d_launch, fp.Gemm.direct, true },
+        .{ &p_launch, fp.Gemm.baseline, .plain },  .{ &g_launch, fp.Gemm.baseline, .plain },
+        .{ &n_launch, fp.Gemm.baseline, .plain },  .{ &n_launch, fp.Gemm.half, .plain },
+        .{ &n_launch, fp.Gemm.reuse, .plain },     .{ &d_launch, fp.Gemm.direct, .plain },
+        .{ &split_launch, fp.Gemm.split, .plain }, .{ &split_launch, fp.Gemm.staged, .plain },
+        .{ &p_launch, fp.Gemm.baseline, .tiled },  .{ &split_launch, fp.Gemm.split, .tiled },
+        .{ &d_launch, fp.Gemm.direct, .tiled },    .{ &d_launch, fp.Gemm.direct, .paired },
     }) |variant| {
-        const launch, const mode, const tiled = variant;
+        const launch, const mode, const layout = variant;
+        const tiled = layout != .plain;
+        const paired = layout == .paired;
         inline for (.{ Arm.dense, Arm.partial, Arm.shared, Arm.gate, Arm.down }) |arm| {
             if (comptime !serves(mode, arm)) continue;
             if (tiled and arm != .down and (arm != .gate or mode == .direct)) continue;
             inline for (std.enums.values(Fault)) |fault| {
                 if (comptime !controlFor(mode, arm, fault, tiled)) continue;
-                const c = Case{ .launch = launch, .mode = mode, .rig = metal.Rig.init(set.a), .arena = std.heap.ArenaAllocator.init(set.a), .arm = arm, .fault = fault, .tiled = tiled };
+                const c = Case{ .launch = launch, .mode = mode, .rig = metal.Rig.init(set.a), .arena = std.heap.ArenaAllocator.init(set.a), .arm = arm, .fault = fault, .tiled = tiled, .paired = paired };
                 try set.add(Case, c, .{
-                    .name = "fp8 dynamic " ++ (if (tiled) "tiled " else "") ++ (if (launch == &p_launch) "" else if (launch == &g_launch) "gemm " else "nax ") ++ (if (mode == .baseline) "" else @tagName(mode) ++ " ") ++ @tagName(arm) ++ if (fault == .none) "" else " control " ++ @tagName(fault),
+                    .name = "fp8 dynamic " ++ (if (paired) "paired " else "") ++ (if (tiled) "tiled " else "") ++ (if (launch == &p_launch) "" else if (launch == &g_launch) "gemm " else "nax ") ++ (if (mode == .baseline) "" else @tagName(mode) ++ " ") ++ @tagName(arm) ++ if (fault == .none) "" else " control " ++ @tagName(fault),
                     .accum = .f32,
                     .depth = depth,
                     .out = if (c.dtype() == .float32) .f32 else .bf16,
-                    .tiles = if (launch == &p_launch) edges else .{ .{ .size = if (mode == .staged) 64 else 32, .min = 17 }, edges[1], edges[2] },
+                    .tiles = if (launch == &p_launch) edges else .{ .{ .size = if (mode == .staged or paired) 64 else 32, .min = 17 }, edges[1], edges[2] },
                     .nax = launch == &n_launch or mode.planes(),
                     .replaces = if (tiled) launch.name else if (mode.planes()) n_launch.name else null,
                     .served = if (launch != &p_launch) gemm_served else if (c.routes() == 0) dense_served else served,
@@ -560,8 +564,8 @@ test "fp8 dynamic: contract gate controls and shipped wrappers" {
     try register(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
-    try t.expectEqual(@as(usize, if (fp.directAvailable()) 36 else if (device.naxAvailable()) 25 else 16), tally.passed);
-    try t.expectEqual(@as(usize, if (fp.directAvailable()) 26 else if (device.naxAvailable()) 13 else 8), tally.caught);
+    try t.expectEqual(@as(usize, if (fp.directAvailable()) 37 else if (device.naxAvailable()) 25 else 16), tally.passed);
+    try t.expectEqual(@as(usize, if (fp.directAvailable()) 27 else if (device.naxAvailable()) 13 else 8), tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null or (k.spec.nax and !device.naxAvailable())) continue;
         if (k.spec.out == .u32) try drift(Quant, k) else try drift(Case, k);
@@ -896,4 +900,11 @@ test "fp8 dynamic: direct fixture covers the finite alphabet and the ragged expe
         counts[id] += 1;
     }
     try t.expectEqualSlices(usize, &.{ 0, 1, 15, 16, 17, 31, 32, 33, 64, 65 }, counts[0..10]);
+}
+
+test "fp8 dynamic: keep each two-by-two down group within one expert" {
+    const l = fp.pairedDownLaunch(4096 * 8, 288, 4096);
+    try t.expectEqual([3]c_int{ 32, 2, 2 }, l.tg);
+    try t.expectEqual([3]c_int{ 32, 128, 2 * (512 + 288) }, l.grid);
+    try t.expectEqual([3]c_int{ 32, 4, 1 }, fp.Gemm.direct.launch(4096 * 8, 288, 4096, 0).tg);
 }
