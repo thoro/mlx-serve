@@ -41,7 +41,7 @@ const MAX_BATCH_ROWS = @import("batched/layered.zig").MAX_BATCH_ROWS;
 const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
 const warm_requests = @import("warm_requests.zig");
-const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const drainSideQueuesForPass = @import("runtime/loop.zig").drainSideQueuesForPass;
 
 /// Caller holds queue_mu. Recheck arrivals under the lock before the short, wakeable retry wait.
 fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
@@ -80,7 +80,7 @@ fn parkLocked(sch: *Scheduler, wake_ms: ?u32) void {
     sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
 }
 
-const ChatPassMode = enum { main, yield };
+pub const ChatPassMode = enum { main, yield };
 pub const ChatPassResult = enum { shutdown, idle, ran };
 
 /// What became of a slot `prefillAdmitted` took through admission and prefill.
@@ -101,7 +101,7 @@ pub const AdmitOutcome = enum {
 /// publish and move into `decoding`. The caller holds the slot's `in_pass`.
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
-    // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
+    // A requeued slot is billed again. A decoding slot releases its promise at cull or cleanup.
     if (outcome != .decoding) releasePromise(sch, slot);
     return outcome;
 }
@@ -349,7 +349,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
-    var ran = mode == .yield and drainSideQueues(sch);
+    var ran = mode == .yield and drainSideQueuesForPass(sch, mode);
     var to_prefill: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_prefill: usize = 0;
     {

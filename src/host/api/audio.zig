@@ -138,11 +138,11 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     var pending: [max_pieces]Piece = undefined;
     var submitted: usize = 0;
     var consumed: usize = 0;
-    defer for (consumed..submitted) |i| {
-        const job = pending[i % window].running;
-        job.stream.cancel();
-        job.done();
-    };
+    defer {
+        // done() can wait for an in-flight pass. Signal all siblings before waiting for any.
+        for (consumed..submitted) |i| pending[i % window].running.stream.cancel();
+        for (consumed..submitted) |i| pending[i % window].running.done();
+    }
     var start: usize = 0;
     for (ends) |end| {
         // Admit pieces ahead of the reader. Timeline offsets and speaker columns stay in file order.
@@ -291,6 +291,7 @@ fn finishPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, fo
     };
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
+    if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) return null;
     const raw = try decodeTokens(allocator, lm, tok, result.token_ids, false);
     const t = transcription_mod.splitOutput(raw, form.language);
     log.info("  <- {d}+{d} tokens ({d}ms) [{s}] language={s}\n", .{ result.prompt_tokens, result.completion_tokens, piece.timer.read() / std.time.ns_per_ms, result.finish_reason, t.language orelse "?" });
@@ -755,4 +756,42 @@ test "transcription pieces: only plain greedy decode shares slots within a file"
     try expect(1, pieceWindow(true, true, 0, 4));
     try expect(1, pieceWindow(true, false, 0.1, 4));
     try expect(1, pieceWindow(true, false, 0, 1));
+}
+
+test "transcription pieces: a disconnect during collection returns no partial transcript for alignment" {
+    const t = std.testing;
+    var fds: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(1, 1, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    var conn: Conn = undefined;
+    conn.stream = .{ .socket = .{ .handle = fds[0], .address = undefined } };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.io = t.io;
+    sch.allocator = arena.allocator();
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.submit_cond = .init;
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    sch.offloaded = .empty;
+    sch.cleanup_queue = .empty;
+    sch.queue_cap = 2;
+    sch.in_flight = 0;
+    sch.shutdown = .init(false);
+    sch.kv_quant_config = .dense;
+    var lm: LoadedModel = undefined;
+    var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 0 };
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(sch.allocator, .byte_level_bpe);
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.engine = null;
+    lm.prefix_cache = null;
+    const job = try mlx_engine.Running.submit(&sch, .{ .model = &lm, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 3, .eos_token_ids = &.{} });
+    job.stream.pushToken(1);
+    _ = std.c.close(fds[1]);
+    const heard = try finishPiece(sch.allocator, &conn, &lm, .{ .file = "", .format = .verbose_json }, .{ .running = job, .timer = Stopwatch.init(t.io) });
+    try t.expect(job.stream.cancelled.load(.acquire));
+    try t.expect(heard == null);
 }

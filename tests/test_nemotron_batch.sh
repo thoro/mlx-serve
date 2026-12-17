@@ -34,6 +34,8 @@ def engaged(start):
 if len(clips) == 1:
     start = pathlib.Path(log).stat().st_size
     text, words = transcribe(clips[0])
+    assert transcribe(clips[0]) == (text, words)
+    assert b"[batched-prefill] engaged" not in pathlib.Path(log).read_bytes()[start:]
     engaged(start)
     assert words[-1]["end"] > 185
     assert all(a["end"] <= b["start"] + 0.001 for a, b in zip(words, words[1:]))

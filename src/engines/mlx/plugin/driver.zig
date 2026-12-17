@@ -2617,25 +2617,21 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
+    defer freeOut(&out, &.{});
     if (!v.isOk()) {
-        freeOut(&out, &.{});
         log.err("[plugin] {s}: batched verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
     if (mg) |m| try m.finish(xfm, ctxs, true);
-    settleTick(xfm, ctxs, f.defer_host, out.owed) catch |e| {
-        freeOut(&out, &.{});
-        return e;
-    };
+    try settleTick(xfm, ctxs, f.defer_host, out.owed);
     const hidden: Array = .{ .ctx = out.hidden.ctx };
-    defer _ = mlx.mlx_array_free(hidden);
     const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
     const nc: c_int = @intCast(n);
     try mlx.check(mlx.mlx_reshape(hidden_all, hidden, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
     const h = mlx.getShape(hidden_all.*)[2];
     try mlx.check(mlx.mlx_slice(hidden_last, hidden_all.*, &[_]c_int{ 0, width - 1, 0 }, 3, &[_]c_int{ nc, width, h }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
     var shaped = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(shaped);
     try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
     return shaped;
 }

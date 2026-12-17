@@ -158,6 +158,10 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
 /// Cleanup, vision and embed work, drained on the inference thread. Returns
 /// whether there was any.
 pub fn drainSideQueues(sch: *Scheduler) bool {
+    return drainSideQueuesForPass(sch, .main);
+}
+
+pub fn drainSideQueuesForPass(sch: *Scheduler, mode: @import("../step.zig").ChatPassMode) bool {
     // 0a. Drain slots queued for cleanup. Conn threads hand finished
     //     slots here in `complete()` — we own the mlx stream binding,
     //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
@@ -219,6 +223,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         }
     }
     for (cleanup_batch[0..cleanup_n]) |s| {
+        // complete() can unlist a cancelled slot before the decode cull sees it.
+        @import("../admission/pending.zig").releasePromise(sch, s);
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -249,7 +255,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
     }
-    if (vision_n != 0) drainVision(sch, vision_batch[0..vision_n]);
+    if (vision_n != 0) drainVision(sch, vision_batch[0..vision_n], mode == .main);
     if (embed_n > 0) runEmbedRequests(sch, embed_batch[0..embed_n]);
     for (export_batch[0..export_n]) |req| peer_transfer.runCacheExportRequest(sch, req);
     for (import_batch[0..import_n]) |req| peer_transfer.runCacheImportRequest(sch, req);
@@ -266,10 +272,10 @@ fn audioGroup(req: *const VisionEncodeRequest) ?usize {
 
 /// Each encoder wakes a connection that then submits its prompt. Finish a queued burst for one
 /// model before admission so its first prompt does not start a solo prefill ahead of the others.
-fn drainVision(sch: *Scheduler, batch: []const *VisionEncodeRequest) void {
+fn drainVision(sch: *Scheduler, batch: []const *VisionEncodeRequest, may_wait: bool) void {
     var model = if (sch.no_batched_decode) null else audioGroup(batch[0]);
     // A cached tower may finish before a peer has even submitted its encoder request.
-    const collect = if (model != null and batch.len == 1 and sch.max_concurrent > 1)
+    const collect = if (may_wait and model != null and batch.len == 1 and sch.max_concurrent > 1)
         (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }).toDeadline(sch.io)
     else
         null;
@@ -290,7 +296,7 @@ fn drainVision(sch: *Scheduler, batch: []const *VisionEncodeRequest) void {
         }
         if (n >= limit or sch.vision_queue.items.len == 0) {
             // Only a burst waits for its last connection.
-            if (n < 2) return;
+            if (!may_wait or n < 2) return;
             const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(3), .clock = .awake } }).toDeadline(sch.io);
             while (sch.pending.items.len < n and !sch.shutdown.load(.acquire)) {
                 sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
@@ -307,3 +313,116 @@ fn drainVision(sch: *Scheduler, batch: []const *VisionEncodeRequest) void {
 }
 
 // ── tests ──
+
+fn initSideQueues(sch: *Scheduler) void {
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.submit_cond = .init;
+    sch.shutdown = .init(false);
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    sch.offloaded = .empty;
+    sch.vision_queue = .empty;
+    sch.embed_queue = .empty;
+    sch.cache_import_queue = .empty;
+    sch.cache_export_queue = .empty;
+    sch.cleanup_queue = .empty;
+}
+
+test "speech cancellation: cleanup retires only the unmaterialized promise while a peer decodes" {
+    const scheduler = @import("../scheduler.zig");
+    var sch: Scheduler = undefined;
+    initSideQueues(&sch);
+    sch.in_flight = 3;
+    sch.metrics = null;
+    sch.hot_prefix_cache = null;
+    sch.hot_cache_digests = &.{};
+    sch.digest_mu = .init;
+    sch.promise_ledger = .{};
+    try sch.cleanup_queue.ensureUnusedCapacity(testing.allocator, sch.in_flight);
+    defer sch.cleanup_queue.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    model.engine = null;
+    model.transformer = null;
+    model.prefix_cache = null;
+    var peer: Slot = undefined;
+    try sch.decoding.append(testing.allocator, &peer);
+    sch.promise_ledger.admit(100, 0);
+    for ([_]u64{ 20, 0 }) |bill| {
+        const s = try Slot.init(testing.allocator, testing.io, &.{ .num_hidden_layers = 0 }, .{
+            .model = &model,
+            .prompt_ids = &.{1},
+            .sampling = .{},
+            .max_tokens = 128,
+            .eos_token_ids = &.{},
+            .enable_mtp = true,
+            .vision_embeddings = mlx.mlx_array_new_int(1),
+        }, .dense);
+        s.state = .decoding;
+        s.memory_promised = bill;
+        sch.promise_ledger.admit(bill, 0);
+        try sch.decoding.append(testing.allocator, s);
+        scheduler.complete(&sch, s);
+    }
+    try testing.expectEqual(120, sch.promise_ledger.promised);
+    try testing.expect(drainSideQueues(&sch));
+    try testing.expectEqual(100, sch.promise_ledger.promised);
+    try testing.expectEqual(&peer, sch.decoding.items[0]);
+}
+
+test "audio collection: a media yield serves queued encoders without waiting for more" {
+    const Probe = struct {
+        var waits: usize = 0;
+        fn wait(ctx: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            waits += 1;
+            return testing.io.vtable.futexWait(ctx, ptr, expected, timeout);
+        }
+    };
+    var vt = testing.io.vtable.*;
+    vt.futexWait = Probe.wait;
+    var sch: Scheduler = undefined;
+    initSideQueues(&sch);
+    sch.io.vtable = &vt;
+    sch.no_batched_decode = false;
+    sch.max_concurrent = 4;
+    defer sch.vision_queue.deinit(testing.allocator);
+    var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{};
+    cfg.legacy.caps = .{ .audio = true, .merged_state = true, .batches_prefill = true };
+    model.config = &cfg;
+    model.vision_encoder = null;
+    var req: VisionEncodeRequest = .{ .model = &model, .items = &.{.{ .audio = "" }}, .item_keys = &.{0}, .item_tokens = &.{}, .allocator = testing.allocator };
+    defer if (req.error_name) |name| testing.allocator.free(name);
+    try sch.vision_queue.append(testing.allocator, &req);
+    Probe.waits = 0;
+    try testing.expectEqual(.ran, chatPass(&sch, .yield));
+    try testing.expect(req.done);
+    try testing.expectEqual(0, Probe.waits);
+}
+
+test "speech cancellation: completion needs no allocation to hand a live promise back" {
+    const scheduler = @import("../scheduler.zig");
+    var sch: Scheduler = undefined;
+    initSideQueues(&sch);
+    sch.in_flight = 0;
+    sch.queue_cap = 2;
+    sch.kv_quant_config = .dense;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.cleanup_queue.deinit(testing.allocator);
+    var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{ .num_hidden_layers = 0 };
+    model.engine = null;
+    model.transformer = null;
+    model.config = &cfg;
+    model.prefix_cache = null;
+    const slot = try scheduler.submit(&sch, .{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 1, .eos_token_ids = &.{} });
+    slot.memory_promised = 10;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    sch.allocator = failing.allocator();
+    scheduler.complete(&sch, slot);
+    try testing.expectEqual(1, sch.cleanup_queue.items.len);
+    sch.cleanup_queue.items[0].deinit();
+}

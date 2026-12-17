@@ -562,8 +562,7 @@ pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, true);
 }
 
-/// `submit` from the inference thread: it is the thread that frees queue room, so a full queue is
-/// `error.QueueFull`, never a wait.
+/// The inference thread and a connection holding earlier pieces must never wait for queue room.
 pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     self.queue_mu.lockUncancelable(self.io);
     const full = self.in_flight >= self.queue_cap;
@@ -597,7 +596,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer {
         if (params.nonblocking) slot.vision_embeddings = null;
-        slot.deinit();
+        slot.deinitUnpublished();
     }
 
     self.queue_mu.lockUncancelable(self.io);
@@ -626,15 +625,14 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         slot.holds_session = true;
     }
 
+    errdefer if (slot.holds_session) releaseSessionLocked(self, slot);
+    // Every published slot needs a cleanup entry, even if allocation fails during cancellation.
+    try self.cleanup_queue.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
     if (params.model.engine) |e| {
         // The engine holds `in_pass` until its `finished` event; `complete` waits that out.
-        self.offloaded.append(self.allocator, slot) catch |err| {
-            if (slot.holds_session) releaseSessionLocked(self, slot);
-            return err;
-        };
+        try self.offloaded.append(self.allocator, slot);
         engine_requests.submit(slot, e) catch |err| {
             _ = self.offloaded.pop();
-            if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
         };
         self.in_flight += 1;
@@ -642,12 +640,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         self.queue_cond.broadcast(self.io);
         return slot;
     }
-    self.pending.append(self.allocator, slot) catch |err| {
-        // Release the session claim before bubbling the error — the caller
-        // never gets the slot, so `complete` won't run for it.
-        if (slot.holds_session) releaseSessionLocked(self, slot);
-        return err;
-    };
+    try self.pending.append(self.allocator, slot);
     self.in_flight += 1;
     self.queue_cond.broadcast(self.io);
     return slot;
@@ -754,14 +747,7 @@ pub fn complete(self: *Scheduler, slot: *Slot) void {
         unlistLocked(self, slot);
     }
 
-    self.cleanup_queue.append(self.allocator, slot) catch {
-        // OOM on the cleanup list — fall back to inline deinit. This
-        // races on mlx but is strictly better than the leak; the slot
-        // is no longer referenced from pending/decoding above.
-        self.queue_mu.unlock(self.io);
-        slot.deinit();
-        self.queue_mu.lockUncancelable(self.io);
-    };
+    self.cleanup_queue.appendAssumeCapacity(slot);
     if (self.in_flight > 0) self.in_flight -= 1;
     self.queue_cond.broadcast(self.io); // wake inference thread to drain
     self.submit_cond.broadcast(self.io); // wake any blocked submitter
@@ -1538,6 +1524,7 @@ test "complete: a slot its pass puts back in pending while complete waits is unl
     sch.offloaded = .empty;
     sch.cleanup_queue = .empty;
     sch.in_flight = 1;
+    try sch.cleanup_queue.ensureUnusedCapacity(testing.allocator, 1);
     defer sch.pending.deinit(testing.allocator);
     defer sch.cleanup_queue.deinit(testing.allocator);
     var slot: Slot = undefined;
@@ -1592,4 +1579,37 @@ test "transcription pieces: a follow-up submission cannot wait for the caller's 
     lm.config = null;
     const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 1, .eos_token_ids = &.{}, .nonblocking = true };
     try testing.expectError(error.QueueFull, submit(&sch, params));
+}
+
+test "transcription pieces: losing the last queue position leaves the live recurrent group untouched" {
+    var buf: [@sizeOf(Slot) + 16384]u8 = undefined;
+    var storage = std.heap.FixedBufferAllocator.init(&buf);
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.allocator = storage.allocator();
+    sch.queue_mu = .init;
+    sch.queue_cap = 1;
+    sch.in_flight = 1;
+    sch.shutdown = .init(false);
+    sch.kv_quant_config = .dense;
+    var x: Transformer = undefined;
+    x.plugin = null;
+    x.config = .{ .num_hidden_layers = 1, .has_hybrid_layers = true };
+    var model: LoadedModel = undefined;
+    model.engine = null;
+    model.transformer = &x;
+    model.config = &x.config;
+    model.prefix_cache = null;
+    const params: SubmitParams = .{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 1, .eos_token_ids = &.{}, .nonblocking = true };
+    // Plant the unpublished allocation's address as a canary for a group lookup.
+    x.ssm_group = .{};
+    const probe = try Slot.init(sch.allocator, sch.io, &x.config, params, .dense);
+    var keys = [_]usize{@intFromPtr(probe.ssm_entries.?.ptr)};
+    probe.deinit();
+    storage.reset();
+    var gens = [_]u64{1};
+    var members = [_][]SSMCacheEntry{&.{}};
+    x.ssm_group = .{ .live = true, .n_live = 2, .keys = &keys, .gens = &gens, .member_entries = &members };
+    try testing.expectError(error.QueueFull, submitWaiting(&sch, params, false));
+    try testing.expectEqual(2, x.ssm_group.n_live);
 }
