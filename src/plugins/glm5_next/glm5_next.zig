@@ -979,10 +979,14 @@ pub const select_source = kernelSource("plugins/glm5_next/kernels/dsa_select.met
 pub const select_header = kernelSource("plugins/glm5_next/kernels/dsa_select_header.metal");
 var select_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+fn selectDims(pools: c_int) mlx.mlx_array {
+    return mlx.mlx_array_new_data(&[_]i32{pools}, &[_]c_int{1}, 1, .int32);
+}
+
 pub fn selectPools(s: mlx.mlx_stream, scores: mlx.mlx_array) !mlx.mlx_array {
     const sh = mlx.getShape(scores);
     if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(scores) != .float32 or sh.len != 3 or sh[2] <= 512) return error.GlmSelectShape;
-    const dims = mlx.mlx_array_new_int(sh[2]);
+    const dims = selectDims(sh[2]);
     defer _ = mlx.mlx_array_free(dims);
     const kernel = try decodeKernel(&select_kernel, "glm5_dsa_select", &.{ "scores", "dims" }, select_source, select_header);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -2532,4 +2536,12 @@ test "hcRowsServes: a width the kernel's pairs cannot split stays on the compose
 test "glm5_next pair: one mHC group per eight rows including the tail" {
     for ([_]c_int{ 17, 35, 1023, 2048, 2049, 3072, 4096, 8192 }, [_]c_int{ 3, 5, 128, 256, 257, 384, 512, 1024 }) |rows, groups|
         try std.testing.expectEqual(groups, mixesGroups(rows));
+}
+
+test "glm5_next pair: DSA selector takes a one-element int32 buffer for dims[0]" {
+    const dims = selectDims(2049);
+    defer _ = mlx.mlx_array_free(dims);
+    try std.testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(dims));
+    try std.testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(dims));
+    try std.testing.expectEqual(2049, mlx.mlx_array_data_int32(dims).?[0]);
 }
