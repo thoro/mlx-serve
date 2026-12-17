@@ -62,6 +62,11 @@ fn requestReserve(route: media_mod.GenRoute, peak: u64, resident: u64) u64 {
     return peak;
 }
 
+fn decisionMerge(can_batch: bool, body: []const u8, window_us: u32) ?scheduler_mod.Merge {
+    if (!can_batch) return null;
+    return .{ .run_many = genJobRunMany, .weight = plugin_http.questionCount(body), .window_us = window_us };
+}
+
 /// Dispatch a media-generation request to the inference thread. `lm` is the
 /// already-resolved + refcounted model (so it can't be evicted mid-gen). The
 /// generation runs on the scheduler's inference thread (the sole mlx caller);
@@ -79,7 +84,7 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
     if (lm.media_plugin) |p| req.peak_bytes = requestReserve(route, p.requestPeak(body), lm.bytes_resident);
     if (route == .decisions) if (lm.media_plugin) |p| {
-        req.merge = .{ .run_many = genJobRunMany, .weight = plugin_http.questionCount(body), .window_us = p.batch_window_us };
+        req.merge = decisionMerge(p.table.step_batch != null, body, p.batch_window_us);
     };
     scheduler.runGeneration(&req) catch |err| switch (err) {
         error.Shutdown => {
@@ -200,4 +205,12 @@ test "clef decision reserve reuses the load bill only when there is no request e
     try std.testing.expectEqual(100, requestReserve(.decisions, 100, 200));
     try std.testing.expectEqual(0, requestReserve(.decisions, 0, 0));
     try std.testing.expectEqual(0, requestReserve(.image, 0, 200));
+}
+
+test "clef: only a batch-capable decision job requests a merge window and question weight" {
+    const body = "{\"questions\":{\"first\":{},\"second\":{}}}";
+    try std.testing.expect(decisionMerge(false, body, 15) == null);
+    const merge = decisionMerge(true, body, 15).?;
+    try std.testing.expectEqual(2, merge.weight);
+    try std.testing.expectEqual(15, merge.window_us);
 }
