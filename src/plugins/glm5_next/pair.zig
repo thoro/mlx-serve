@@ -15,6 +15,11 @@ const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
 
 const router = @import("router.zig");
+const log = @import("../../sdk/util/log.zig");
+
+fn nowNs() i96 {
+    return std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot).toNanoseconds();
+}
 
 fn canFuse(m: *const trunk.Model, layer: *const trunk.Layer, row: Array) bool {
     if (!m.pair_options.route_fuse) return false;
@@ -26,7 +31,7 @@ fn canFuse(m: *const trunk.Model, layer: *const trunk.Layer, row: Array) bool {
 
 pub fn warmPrompt(m: *trunk.Model) !usize {
     const variants = try warmVariants(m);
-    if (m.pair_rotation.len == 0) return variants;
+    if (m.pair_rotation.len == 0 and !m.pair_options.set) return variants;
     const saved = m.pair_options;
     defer m.pair_options = saved;
     prefill.Rotation.off(&m.pair_options);
@@ -43,7 +48,7 @@ fn warmVariants(m: *trunk.Model) !usize {
     const dt = transport(opts, rows);
     const short = opts.gemm(rows, nax);
     var count = try fp.warmPrompt(m.s, @intCast(m.c.num_experts), top, short, opts.gemm(fp.max_rows, nax), opts.tiled, opts.pairedDown(short));
-    if (opts.kda160 or opts.kda_single) {
+    if (opts.kda_single) {
         const kda = @import("../../sdk/blocks/kda/recurrence.zig");
         const heads = m.c.linear_num_value_heads;
         if (kda.pairPlan(heads, @import("../../sdk/util/system.zig").gpuCoreCount(), opts.kda_single)) |plan| {
@@ -55,6 +60,11 @@ fn warmVariants(m: *trunk.Model) !usize {
     }
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    if (opts.dsa_select) {
+        const scores = try g.zeros(&.{ 1, rows, 513 }, .float32);
+        try ops.eval(try g.adopt(try glm.selectPools(m.s, scores)));
+        count += 1;
+    }
     if (opts.kda_window) {
         const h: c_int = @intCast(m.c.linear_num_value_heads);
         const ch = 3 * h * 128;
@@ -272,6 +282,7 @@ fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
 }
 
 pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const start_ns = if (m.pair_rotation.len != 0 and f.rows > 16) nowNs() else 0;
     if (f.mode != .decode and f.mode != .prefill) return error.GlmPairMode;
     if (f.media.ctx != null or f.embeds.ctx != null or f.capture_layers.len != 0) return error.GlmPairTextOnly;
     if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0 or f.rows > fp.max_rows or f.tokens.len != f.rows) return error.GlmPairRows;
@@ -282,19 +293,47 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
-    if (m.pair_rotation.start(st.slots.positions[0], f.rows, &m.pair_options)) |arm| {
-        @import("../../sdk/util/log.zig").info("[glm5-rotate] rank={d} n={d} arm={s} rows={d}\n", .{
-            m.dist.?.rank, m.pair_rotation.n, @tagName(arm), f.rows,
+    const pos = st.slots.positions[0];
+    const fixed = m.pair_options;
+    defer if (m.pair_rotation.len == 0 and f.rows > 16) {
+        m.pair_options = fixed;
+    };
+    const rotated = m.pair_rotation.start(pos, f.rows, &m.pair_options);
+    const suffix: []const u8 = if (m.pair_rotation.selected) "+select" else "";
+    if (rotated) |arm| {
+        log.info("[glm5-rotate] rank={d} n={d} arm={s}{s} rows={d}\n", .{
+            m.dist.?.rank, m.pair_rotation.n, @tagName(arm), suffix, f.rows,
         });
     }
+    defer if (rotated) |arm| {
+        log.info("[glm5-chunk] rank={d} pos={d} rows={d} arm={s}{s} start_ns={d} end_ns={d}\n", .{
+            m.dist.?.rank, pos, f.rows, @tagName(arm), suffix, start_ns, nowNs(),
+        });
+    };
     var profile: Profile = undefined;
     const pipelined = m.pair_options.pipelined(f.rows);
+    if (f.rows > 1 and m.pair_options.profile) {
+        profile = .{};
+        try profile.start(m.s);
+        m.profile = &profile;
+    }
+    defer if (m.profile) |p| {
+        p.deinit();
+        m.profile = null;
+    };
+    const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
+    const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
+    m.pair_fused_routes = 0;
+    m.pair_calls = .{};
+    if (m.pair_options.wide_groups and f.rows > 16) m.wide_quant = &m.pair_calls.wide_quant;
+    defer m.wide_quant = null;
+    const result = try fwd.hiddenRows(m, &st, ids, prompt);
     if (f.rows > 1) {
         const opts = m.pair_options;
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={}\n", .{
+        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -311,38 +350,27 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.tiled,
             pipelined,
             pipelined and opts.checkpoint_order,
-            span > 16 and m.pairPlan() != null,
+            m.pair_calls.single,
             opts.pairedDown(mode),
-            span > 16 and m.pairPlan() != null and m.pairPlan().?.single,
+            m.pair_calls.single,
+            m.pair_fused_routes != 0,
+            m.pair_calls.mhc_one != 0,
+            m.pair_calls.wide_quant != 0 or m.pair_calls.wide_norm != 0,
+            m.pair_calls.single,
+            m.pair_calls.dsa_select != 0,
         });
-        if (opts.profile) {
-            profile = .{};
-            try profile.start(m.s);
-            m.profile = &profile;
-        }
     }
-    defer if (m.profile) |p| {
-        p.deinit();
-        m.profile = null;
-    };
-    const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
-    const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
-    m.pair_fused_routes = 0;
-    m.pair_calls = .{};
-    if (m.pair_options.wide_groups and f.rows > 16) m.wide_quant = &m.pair_calls.wide_quant;
-    defer m.wide_quant = null;
-    const result = try fwd.hiddenRows(m, &st, ids, prompt);
-    if (f.rows > 1) @import("../../sdk/util/log.zig").info("[glm5-prefill-reuse] rank={d} pos={d} rows={d} wide_groups={} wide_quant={d} wide_norm={d} keep_lift={} kept_lifts={d}\n", .{
+    if (f.rows > 1) log.info("[glm5-prefill-reuse] rank={d} pos={d} rows={d} wide_groups={} wide_quant={d} wide_norm={d} keep_lift={} kept_lifts={d}\n", .{
         m.dist.?.rank,          st.slots.positions[0],    f.rows,                  m.pair_options.wide_groups, m.pair_calls.wide_quant,
         m.pair_calls.wide_norm, m.pair_options.keep_lift, m.pair_calls.kept_lifts,
     });
     if (f.rows > 1 and (m.pair_rotation.len != 0 or m.pair_options.kda_window or m.pair_options.mhc_one)) {
         const calls = m.pair_calls;
-        @import("../../sdk/util/log.zig").info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d}\n", .{
+        log.info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d}\n", .{
             m.dist.?.rank, st.slots.positions[0], f.rows, calls.kda_window, calls.mhc_one,
         });
     }
-    if (f.rows > 1) @import("../../sdk/util/log.zig").info("[glm5-router] rank={d} pos={d} rows={d} enabled={} fused_calls={d}\n", .{
+    if (f.rows > 1) log.info("[glm5-router] rank={d} pos={d} rows={d} enabled={} fused_calls={d}\n", .{
         m.dist.?.rank, st.slots.positions[0], f.rows, m.pair_options.route_fuse, m.pair_fused_routes,
     });
     const h = try g.adopt(result orelse return);

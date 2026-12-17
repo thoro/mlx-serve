@@ -3294,10 +3294,51 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
     log.info("[dist-probe] ring soak rank {d}/{d}: {d} laps clean\n", .{ link.rank, link.size, laps });
 }
 
+fn glmProbeBill(config: *const model_mod.ModelConfig, rows: u32, output: u32, weights: u64, ceiling: u64) @import("../../../abi/engine.zig").Bill {
+    const chunk = 16384;
+    return .{
+        .needed = @import("../admission/prefill_chunk.zig").prefillNeededAtChunk(config, rows, output, 16, chunk, .{}),
+        .available = ceiling -| weights,
+        .chunk = chunk,
+    };
+}
+
+/// Local to one rank. Read only the headers, before either process opens the link.
+fn probeGlm(io: std.Io, args: []const []const u8) !void {
+    if (args.len < 3) return error.InvalidArgs;
+    const rank = try std.fmt.parseUnsigned(u32, args[0], 10);
+    if (rank > 1) return error.InvalidArgs;
+    const a = std.heap.c_allocator;
+    var c = try model_mod.parseConfigLegacy(io, a, args[1]);
+    defer c.deinit(a);
+    if (!c.glm_fp8) return error.GlmRankGeometry;
+    c.has_vision = false;
+    c.mtp_override = false;
+    c.dist_shard = .{ .rank = rank, .size = 2 };
+    var ctx = @import("../../../host/registry/served_context.zig").decide(.{ .model_max = c.contextCap(), .launch_ctx = 786432 });
+    c.served = &ctx;
+    const weights = try model_mod.glmRankBytes(io, a, args[1], &c, c.dist_shard);
+    const mem = @import("../../../host/registry/memory_ceiling.zig");
+    mem.applyGpuCeilingEnv();
+    const ceiling = mem.staticGpuMemoryCeiling();
+    const live = mem.currentGpuMemoryCeiling(&c, 0);
+    for (args[2..]) |arg| {
+        const rows = try std.fmt.parseUnsigned(u32, arg, 10);
+        if (rows == 0 or rows > ctx.tokens -| 64) return error.InvalidArgs;
+        for ([_]u32{ 1, 64 }) |output| {
+            const bill = glmProbeBill(&c, rows, output, weights, ceiling);
+            log.info("[glm5-bill] rank={d} select={} rows={d} output={d} chunk={d} weights={d} needed={d} available={d} live={d}\n", .{
+                rank, env.on(.GLM5_TP_DSA_SELECT), rows, output, bill.chunk, weights, bill.needed, bill.available, live -| weights,
+            });
+        }
+    }
+}
+
 /// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     preferFastSynch();
+    if (args.len > 0 and std.mem.eql(u8, args[0], "--glm-bill")) return probeGlm(io, args[1..]);
     const probe = try parseProbeArgs(args);
     var link = try Link.open(io, probe.cfg);
     defer link.deinit();
@@ -4672,13 +4713,13 @@ test "glm5_next pair: independent prompt kernel settings reject a mismatched ran
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     const h = Hello{ .avail_mib = 1, .total_mib = 2 };
     const off = h.msg();
-    const kda = env.override(.GLM5_TP_KDA160, "1");
-    defer kda.restore();
+    const select = env.override(.GLM5_TP_DSA_SELECT, "1");
+    defer select.restore();
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(off)).checkPair(&cfg));
-    const kda_only = h.msg();
+    const select_only = h.msg();
     const down = env.override(.GLM5_TP_DOWN_2X2, "1");
     defer down.restore();
-    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(kda_only)).checkPair(&cfg));
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(select_only)).checkPair(&cfg));
     const both = h.msg();
     const single = env.override(.GLM5_TP_KDA_SINGLE, "1");
     defer single.restore();
@@ -4689,7 +4730,7 @@ test "glm5_next pair: independent prompt kernel settings reject a mismatched ran
 test "glm5_next pair: prompt launches and lift reuse reject a mismatched rank" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     const h = Hello{ .avail_mib = 1, .total_mib = 2 };
-    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT }) |flag| {
+    inline for (.{ .GLM5_TP_SET, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT }) |flag| {
         const off = env.override(flag, "0");
         defer off.restore();
         const remote_hello = h.msg();
@@ -4718,12 +4759,12 @@ test "glm5_next pair: pool and router each require matching ranks" {
 test "glm5_next pair: rotation hello checks order, repeats and both off names" {
     const t = std.testing;
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
-    const list = "off,route,mhc,route,off2";
+    const list = "off,route+select,mhc,route,off2";
     const sender = env.override(.GLM5_TP_ROTATE, list);
     defer sender.restore();
     const msg = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try t.expectEqual(@as(i32, list.len), msg[7]);
-    for ([_][:0]const u8{ list, "off,mhc,route,route,off2", "off2,route,mhc,route,off", "off,route,mhc,off2", "" }) |other| {
+    for ([_][:0]const u8{ list, "off,route,mhc,route+select,off2", "off2,route+select,mhc,route,off", "off,route,mhc,off2", "" }) |other| {
         const receiver = env.override(.GLM5_TP_ROTATE, other);
         defer receiver.restore();
         var h = try Hello.parse(msg);
@@ -4738,4 +4779,22 @@ test "glm5_next pair: rotation and profiling cannot open a tensor link" {
     const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
     defer profile.restore();
     try std.testing.expectError(error.GlmRotationProfile, checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .tensor));
+}
+
+test "glm5_next pair: header probe bills the unchanged sort scratch and refuses one byte short" {
+    const t = std.testing;
+    var c = @import("../admission/bills_test.zig").glm5TestConfig();
+    c.glm_fp8 = true;
+    const tokens = 266240;
+    const expected = @import("../admission/glm5_bill.zig").glm5PrefillMemoryNeeded(&c, tokens, 1, 16, 16384, .{});
+    for ([_][:0]const u8{ "0", "1" }) |value| {
+        const flag = env.override(.GLM5_TP_DSA_SELECT, value);
+        defer flag.restore();
+        const bill = glmProbeBill(&c, tokens, 1, 1024, expected + 1024);
+        try t.expectEqual(expected, bill.needed);
+        try t.expectEqual(expected, bill.available);
+        const short = glmProbeBill(&c, tokens, 1, 1024, expected + 1023);
+        try t.expect(short.needed > short.available);
+        try t.expectEqual(0, glmProbeBill(&c, tokens, 1, 1024, 1023).available);
+    }
 }

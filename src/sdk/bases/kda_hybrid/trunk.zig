@@ -180,6 +180,8 @@ pub const Model = struct {
         wide_quant: u32 = 0,
         wide_norm: u32 = 0,
         kept_lifts: u32 = 0,
+        single: bool = false,
+        dsa_select: u32 = 0,
     } = .{},
     wide_quant: ?*u32 = null,
     pair_fused_routes: u32 = 0,
@@ -216,7 +218,7 @@ pub const Model = struct {
     serial_rows: bool = false,
 
     pub fn pairPlan(m: *const Model) ?@import("../../blocks/kda/recurrence.zig").Plan {
-        return if (m.pair_options.kda_single or m.pair_options.kda160) m.kda.pair_plan else null;
+        return if (m.pair_options.kda_single) m.kda.pair_plan else null;
     }
 
     pub fn deinit(m: *Model) void {
