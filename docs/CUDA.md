@@ -248,11 +248,14 @@ Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads t
 | Patch | What it changes | Could be a kernel we pass in? |
 |---|---|---|
 | `mlx-cuda-qmv-rows.patch` | rows kernel inside `quantized_matmul` | Done on sm_120 (`sdk/blocks/qmm/qmv_cuda.zig`); GB10 keeps the patch until it is measured there |
+| `mlx-cuda-qmv-aligned.patch` | wider loads for aligned bf16 × affine 4-bit group-64 rows on GB10 | Part of the rows kernel above. Compare MLX stages with `tests/test_cuda_affine.sh` |
+| `mlx-cuda-qmm-gb10.patch` | earlier 128-row tiles and 512-row groups for long, aligned dense bf16 × affine 4-bit group-64 projections on GB10 | No. Tile selection lives in MLX's `qmm_sm80` |
 | `mlx-cuda-qmm-read-weights-once.patch` | folds `[B, M, K]` batches into rows | Yes: `qmv_cuda` flattens leading dims; the stock path could reshape before the call |
 | `mlx-cuda-sdpa-head-dim-256-512.patch` | fused attention at head dims 256 and 512 | Possible, as a custom attention kernel (as `msv_attn_p256` is on Metal) |
 | `mlx-cuda-row-dot-matvec.patch` | 16-byte mat-vecs for bf16/fp8/fp4 rows and few-row fp gathers; `device_info` reports `integrated` | Partly: a `cuda_kernel` could take the expert gather, but gemv and `quantized_matmul` dispatch inside MLX |
 | `mlx-cuda-sorted-gather-experts.patch` | the sorted fp expert gather's grid: CTAs per (N tile, expert), heavy experts split | No: it reuses `qmm_sm80`'s mainloop |
 | `mlx-cuda-graphs-switch.patch` | `mlx_cuda_set_graphs`: CUDA graphs on or off at runtime | No: the encoder's mode |
+| `mlx-cuda-prebuild-qmm.patch` | Linux GB10 builds precompile common bf16 group-64 affine matmuls and the 32-row 8-bit group-32 tile used by Qwen MTP. Compare against a JIT build with `tests/test_cuda_qmm_aot.sh` | No. Uses MLX's own CUDA templates |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
 | `mlx-cuda-custom-kernel-disk-cache.patch` | `cuda_kernel` modules go to the disk kernel cache like MLX's own | No: MLX's JIT cache |
 | `mlx-cuda-windows-toolkit-dirs.patch` | DLL search folders on Windows | No: not a kernel |

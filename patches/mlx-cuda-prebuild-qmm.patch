@@ -1,0 +1,169 @@
+On GB10 ship the common bf16 group-64 affine QMM tiles and the 32-row
+8-bit group-32 tile for Qwen MTP with libmlx.
+Use the same MLX templates, launch geometry and arguments as the JIT.
+Other builds and layouts keep the JIT.
+
+diff --git a/mlx/backend/cuda/CMakeLists.txt b/mlx/backend/cuda/CMakeLists.txt
+index 9d41e7f..b35482b 100644
+--- a/mlx/backend/cuda/CMakeLists.txt
++++ b/mlx/backend/cuda/CMakeLists.txt
+@@ -196,6 +196,10 @@ message(STATUS "CUDA architectures: ${MLX_CUDA_ARCHITECTURES}")
+ set_target_properties(mlx PROPERTIES CUDA_ARCHITECTURES
+                                      "${MLX_CUDA_ARCHITECTURES}")
+
++if(MLX_CUDA_ARCHITECTURES MATCHES "^121[af]?(-real)?$")
++  target_compile_definitions(mlx PRIVATE MLX_PREBUILD_GB10_QMM)
++endif()
++
+ # Pass the list of cuda arch to code.
+ set(MLX_CUDA_ARCH_LIST)
+ foreach(arch IN LISTS MLX_CUDA_ARCHITECTURES)
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+index c7c5c60..12ee882 100644
+--- a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+@@ -65,10 +65,31 @@ void qmm_naive(
+       ctype_s,
+       cta_tiler_to_string(cta_tiler));
+
+-  cu::JitModule& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
+-    return std::make_tuple(
+-        false, jit_source_qmm_naive, std::vector{kernel_name});
+-  });
++  auto get_kernel = [&]() {
++#ifdef MLX_PREBUILD_GB10_QMM
++    if (mode == QuantizationMode::Affine && x.dtype() == bfloat16 &&
++        group_size == 64 && bits == 4 && transpose && !has_k_residue &&
++        encoder.device().compute_capability_major() == 12 &&
++        encoder.device().compute_capability_minor() == 1) {
++      auto prebuilt = []<int M>() {
++        using Tile = cute::Shape<cute::Int<M>, cute::_128, cute::_64>;
++        using T = cutlass::bfloat16_t;
++        return qmm_symbol(cu::qmm_naive_kernel<
++            64, true, false, true, T, cutlass::uint4b_t, T, Tile>);
++      };
++      switch (cute::size<0>(cta_tiler)) {
++        case 16: return prebuilt.template operator()<16>();
++        case 32: return prebuilt.template operator()<32>();
++        case 64: return prebuilt.template operator()<64>();
++      }
++    }
++#endif
++    auto& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
++      return std::make_tuple(
++          false, jit_source_qmm_naive, std::vector{kernel_name});
++    });
++    return mod.get_kernel(kernel_name);
++  };
+
+   encoder.set_input_array(x);
+   encoder.set_input_array(w);
+@@ -98,7 +119,7 @@ void qmm_naive(
+       x.itemsize() * (cute::cosize(sA_layout) + cute::cosize(sB_layout));
+
+   encoder.add_kernel_node_ex(
+-      mod.get_kernel(kernel_name),
++      get_kernel(),
+       num_blocks,
+       block_dims,
+       {},
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
+@@ -82,14 +82,6 @@ void qmm_sm80(
+   };
+   std::string kernel_name = make_kernel_name(tile_m);
+
+-  cu::JitModule& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
+-    auto kernel_names = grouped_tiles
+-        ? std::vector{make_kernel_name(64), make_kernel_name(128)}
+-        : std::vector{kernel_name};
+-    return std::make_tuple(
+-        false, jit_source_qmm_sm80, std::move(kernel_names));
+-  });
+-
+   encoder.set_input_array(x);
+   encoder.set_input_array(w);
+   encoder.set_input_array(scales);
+@@ -116,15 +108,55 @@ void qmm_sm80(
+           cute::cosize(sB_layout) * bits / 8,
+       cute::cosize(sC_layout) * x.itemsize());
+
+-  auto kernel = mod.get_kernel(kernel_name, [&](CUfunction kernel) {
++  auto configure = [&](CUfunction kernel) {
+     if (smem_bytes > 48000) {
+       cuFuncSetAttribute(
+           kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes);
+     }
+-  });
++  };
++  auto get_kernel = [&]() {
++#ifdef MLX_PREBUILD_GB10_QMM
++    if (mode == QuantizationMode::Affine && x.dtype() == bfloat16 &&
++        bits == 8 && group_size == 32 && tile_m == 32 &&
++        encoder.device().compute_capability_major() == 12 &&
++        encoder.device().compute_capability_minor() == 1) {
++      using Tile = cute::Shape<cute::_32, cute::_128, cute::_64>;
++      using T = cutlass::bfloat16_t;
++      return qmm_symbol(cu::qmm_sm80_kernel<32, T, uint8_t, T, Tile>);
++    }
++    if (mode == QuantizationMode::Affine && x.dtype() == bfloat16 &&
++        group_size == 64 && (bits == 4 || bits == 8) &&
++        encoder.device().compute_capability_major() == 12 &&
++        encoder.device().compute_capability_minor() == 1) {
++      auto prebuilt = [&]<int M>() {
++        using Tile = cute::Shape<cute::Int<M>, cute::_128, cute::_64>;
++        using T = cutlass::bfloat16_t;
++        auto kernel = bits == 4
++            ? qmm_symbol(cu::qmm_sm80_kernel<64, T, cutlass::uint4b_t, T, Tile>)
++            : qmm_symbol(cu::qmm_sm80_kernel<64, T, uint8_t, T, Tile>);
++        configure(kernel);
++        return kernel;
++      };
++      switch (tile_m) {
++        case 16: return prebuilt.template operator()<16>();
++        case 32: return prebuilt.template operator()<32>();
++        case 64: return prebuilt.template operator()<64>();
++        case 128: return prebuilt.template operator()<128>();
++      }
++    }
++#endif
++    auto& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
++      auto kernel_names = grouped_tiles
++          ? std::vector{make_kernel_name(64), make_kernel_name(128)}
++          : std::vector{kernel_name};
++      return std::make_tuple(
++          false, jit_source_qmm_sm80, std::move(kernel_names));
++    });
++    return mod.get_kernel(kernel_name, configure);
++  };
+
+   encoder.add_kernel_node_ex(
+-      kernel,
++      get_kernel(),
+       num_blocks,
+       block_dims,
+       {},
+diff --git a/mlx/backend/cuda/quantized/qmm/qmm_utils.h b/mlx/backend/cuda/quantized/qmm/qmm_utils.h
+index 8e54e2e..d8aafbe 100644
+--- a/mlx/backend/cuda/quantized/qmm/qmm_utils.h
++++ b/mlx/backend/cuda/quantized/qmm/qmm_utils.h
+@@ -4,6 +4,18 @@
+
+ namespace mlx::core {
+
++#ifdef MLX_PREBUILD_GB10_QMM
++// Resolve the symbol on the current device. The encoder uses the same
++// driver handle and kernel arguments as for an NVRTC module.
++template <typename Kernel>
++CUfunction qmm_symbol(Kernel kernel) {
++  cudaFunction_t function;
++  CHECK_CUDA_ERROR(cudaGetFuncBySymbol(
++      &function, reinterpret_cast<const void*>(kernel)));
++  return function;
++}
++#endif
++
+ inline auto
+ make_problem_shape(const array& x, const array& w, const array& out) {
+   int m = out.ndim() > 1 ? out.shape(-2) : 1;

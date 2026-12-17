@@ -1,0 +1,76 @@
+On GB10 each lane of the affine 4-bit rows kernel reads 16 bf16 activations
+per row. Give CUTLASS the alignment for two 128-bit loads and one 64-bit
+weight load. Keep the same dots and warp reduction for every input.
+
+diff --git a/mlx/backend/cuda/quantized/qmm/qmv.cu b/mlx/backend/cuda/quantized/qmm/qmv.cu
+--- a/mlx/backend/cuda/quantized/qmm/qmv.cu
++++ b/mlx/backend/cuda/quantized/qmm/qmv.cu
+@@ -232,5 +232,6 @@
+     typename T,
+     typename Q,
+-    typename S>
++    typename S,
++    bool wide_loads = false>
+ __global__ void qmv_rows_kernel(
+     const T* x,
+@@ -262,7 +263,10 @@
+   auto dequant_dot_tile = [&](int idx) {
+     constexpr int N = elems_per_thread;
++    using WVec = cuda::std::conditional_t<
++        wide_loads, cutlass::AlignedArray<Q, N, 8>, cutlass::Array<Q, N>>;
++    using XVec = cuda::std::conditional_t<
++        wide_loads, cutlass::AlignedArray<T, N, 16>, cutlass::Array<T, N>>;
+     S scale = scales[idx / group_size];
+-    auto w_vec =
+-        *(reinterpret_cast<const cutlass::Array<Q, N>*>(w + w_step(idx)));
++    auto w_vec = *reinterpret_cast<const WVec*>(w + w_step(idx));
+     cutlass::NumericArrayConverter<T, Q, N> converter_tq;
+     cutlass::Array<T, N> w_dq = converter_tq(w_vec);
+@@ -287,6 +291,6 @@
+ #pragma unroll
+     for (int m = 0; m < ROWS; ++m) {
+-      auto x_vec = *(reinterpret_cast<const cutlass::Array<T, N>*>(
+-          x + static_cast<int64_t>(m) * k + idx));
++      auto x_vec =
++          *reinterpret_cast<const XVec*>(x + static_cast<int64_t>(m) * k + idx);
+       float dot{0};
+ #pragma unroll
+@@ -384,5 +388,5 @@
+     int l,
+     bool broadcast_w,
+-    int max_rows,
++    const Device& device,
+     F&& launch_kernel) {
+   constexpr int rows_per_block = 8;
+@@ -396,5 +400,5 @@
+       &x, &w, &scales, &biases, &global_scale, &out, &n, &k, &broadcast_w};
+
+-  if (m >= 2 && m <= max_rows && l == 1 && !global_scale) {
++  if (m >= 2 && m <= qmv_max_rows(device) && l == 1 && !global_scale) {
+     dim3 row_blocks{uint32_t(cuda::ceil_div(n, rows_per_block)), 1, 1};
+     void* row_args[] = {&x, &w, &scales, &biases, &out, &n, &k};
+@@ -411,4 +415,17 @@
+             Q,
+             S>;
++        if constexpr (
++            group_size == 64 && cuda::std::is_same_v<Q, cutlass::uint4b_t> &&
++            cuda::std::is_same_v<T, cutlass::bfloat16_t>) {
++          // A contiguous slice may start partway through a vector.
++          if (device.compute_capability_major() == 12 &&
++              device.compute_capability_minor() == 1 &&
++              reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
++              reinterpret_cast<uintptr_t>(w) % 8 == 0) {
++            kernel = &qmv_rows_kernel<
++                ROWS, rows_per_block, elems_per_thread, group_size, has_bias,
++                has_residue_k.value, T, Q, S, true>;
++          }
++        }
+         launch_kernel(
+             reinterpret_cast<void*>(kernel), row_blocks, block_dims, row_args);
+@@ -624,5 +641,5 @@
+               l,
+               broadcast_w,
+-              qmv_max_rows(encoder.device()),
++              encoder.device(),
+               [&](auto* kernel, dim3 num_blocks, dim3 block_dims, void** args) {
+                 encoder.add_kernel_node_raw(
