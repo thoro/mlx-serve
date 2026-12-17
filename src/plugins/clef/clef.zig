@@ -597,6 +597,45 @@ fn suspendDecisionGraphs(clef2: bool) ?bool {
     return mlx.setCudaGraphs(false);
 }
 
+fn configureTrunk(io: std.Io, a: Allocator, dir: []const u8, c: *model.ModelConfig) !void {
+    const qwen4 = c.isQwen4() and c.isMoe();
+    const qwen35 = std.mem.startsWith(u8, c.model_type, "qwen3_5") and !c.isMoe();
+    if ((!qwen35 and !qwen4) or c.hadamard_block != 0) return error.ClefUnsupportedBase;
+    if (!c.modelopt) return;
+    if (!qwen4) return error.ClefUnsupportedModelOptLayout;
+
+    const j = @import("../../sdk/config/json.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+    defer d.close(io);
+    const raw = try d.readFileAlloc(io, "config.json", alloc, .limited(1 << 20));
+    const root = j.object(try std.json.parseFromSliceLeaky(V, alloc, raw, .{})) orelse return error.InvalidConfig;
+    const text = j.object(root.get("text_config")) orelse root;
+    if (!std.mem.eql(u8, j.string(text.get("dtype")) orelse "", "bfloat16")) return error.ClefExpectedBfloat16;
+    const q = j.object(root.get("quantization_config")) orelse return error.ClefUnsupportedModelOptLayout;
+    if (!std.mem.eql(u8, j.string(q.get("quant_algo")) orelse "", "MIXED_PRECISION")) return error.ClefUnsupportedModelOptLayout;
+    const layers = j.object(q.get("quantized_layers")) orelse return error.ClefUnsupportedModelOptLayout;
+    var buf: [128]u8 = undefined;
+    for (0..c.num_hidden_layers) |i| {
+        const key = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.mlp.experts", .{i});
+        const spec = j.object(layers.get(key)) orelse return error.ClefMissingModelOptExperts;
+        if (!std.mem.eql(u8, j.string(spec.get("quant_algo")) orelse "", "W4A16_NVFP4") or j.int(spec.get("group_size")) != 16)
+            return error.ClefUnsupportedModelOptExperts;
+    }
+    if (layers.count() != c.num_hidden_layers) {
+        if (layers.count() != c.num_hidden_layers + 1 or c.ple_layer_idx < 0) return error.ClefUnsupportedModelOptLayout;
+        const key = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding", .{c.ple_layer_idx});
+        const spec = j.object(layers.get(key)) orelse return error.ClefUnsupportedModelOptLayout;
+        if (!std.mem.eql(u8, j.string(spec.get("quant_algo")) orelse "", "FP8")) return error.ClefUnsupportedModelOptTable;
+    }
+
+    // Only the routed experts and optional n-gram table are quantized in this pack.
+    c.lm_head_mxfp8_override = false;
+    c.int8_prefill_override = false;
+}
+
 pub const Engine = struct {
     allocator: Allocator,
     stream: S,
@@ -617,9 +656,8 @@ pub const Engine = struct {
         // The legacy parse alone: Clef's marker keeps the registry's claim off the pack, so the trunk is bound here.
         self.config = try model.parseConfigLegacy(io, a, dir);
         errdefer self.config.deinit(a);
-        const qwen4 = self.config.isQwen4() and self.config.isMoe();
-        const qwen35 = std.mem.startsWith(u8, self.config.model_type, "qwen3_5") and !self.config.isMoe();
-        if ((!qwen35 and !qwen4) or self.config.hadamard_block != 0) return error.ClefUnsupportedBase;
+        try configureTrunk(io, a, dir, &self.config);
+        const qwen4 = self.config.isQwen4();
         const cfg_path = try std.fmt.allocPrint(a, "{s}/joint_head_config.json", .{dir});
         defer a.free(cfg_path);
         const f = try std.Io.Dir.openFileAbsolute(io, cfg_path, .{});
@@ -1163,4 +1201,24 @@ test "clef: the served qwen3_5 trunk's hidden rows are bit-equal to the engine's
     var tape = try tape_mod.Tape.player(@embedFile("fixtures/trunk.tape"));
     try tape.expectNext(h, false);
     try tape.expectDone();
+}
+
+test "clef: ModelOpt keeps a BF16 lexical head and requires group-16 NVFP4 experts" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const json_start =
+        \\{"text_config":{"dtype":"bfloat16"},"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{
+        \\ "model.language_model.layers.0.ple.ple_embedding.ngram_embedding":{"quant_algo":"FP8"},
+        \\ "model.language_model.layers.0.mlp.experts":{"quant_algo":"W4A16_NVFP4","group_size":
+    ;
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .modelopt = true, .quant_mode = .nvfp4, .quant_bits = 4, .num_experts = 256, .num_hidden_layers = 1, .ple_layer_idx = 0 };
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json_start ++ "32}}}}" });
+    try std.testing.expectError(error.ClefUnsupportedModelOptExperts, configureTrunk(io, std.testing.allocator, dir, &c));
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json_start ++ "16}}}}" });
+    try configureTrunk(io, std.testing.allocator, dir, &c);
+    try std.testing.expectEqual(@as(?bool, false), c.lm_head_mxfp8_override);
+    try std.testing.expectEqual(@as(?bool, false), c.int8_prefill_override);
 }
