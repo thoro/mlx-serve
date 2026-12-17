@@ -13,8 +13,11 @@ trap 'rm -rf "$tmp"' EXIT
 #include <mlx/mlx.h>
 #include <mlx/backend/cuda/device.h>
 #include <cstdio>
+#include <cstdlib>
 
-int main(int argc, char**) {
+extern "C" bool mlx_cuda_set_small_graphs(bool) __attribute__((weak));
+
+int main() {
     using namespace mlx::core;
     auto& enc = cu::get_command_encoder(default_stream(Device::gpu));
     auto& dev = enc.device();
@@ -28,22 +31,36 @@ int main(int argc, char**) {
     cudaGraph_t child;
     cudaGraphNode_t node;
     if (cudaGraphCreate(&child, 0) || cudaGraphAddEmptyNode(&node, child, nullptr, 0)) return 1;
-    int ops = 0, mb = 0;
-    while (!enc.needs_commit() && ops < 1024) {
+    auto check = [&](int expected_ops, int expected_mb) {
+        int ops = 0, mb = 0;
+        while (!enc.needs_commit() && ops < 1024) {
+            enc.add_graph_node(child, "empty", false);
+            ++ops;
+        }
+        enc.commit();
+        while (!enc.needs_commit() && mb < 2048) {
+            enc.set_input_array(input);
+            ++mb;
+        }
         enc.add_graph_node(child, "empty", false);
-        ++ops;
-    }
-    enc.commit();
+        enc.commit();
+        std::printf("first commit at %d ops or %d MiB\n", ops, mb);
+        return ops == expected_ops + 1 && mb == expected_mb + 1;
+    };
+    auto small = [](bool on) { return mlx_cuda_set_small_graphs && mlx_cuda_set_small_graphs(on); };
+    const bool custom_ops = std::getenv("MLX_MAX_OPS_PER_BUFFER");
+    const bool custom_mb = std::getenv("MLX_MAX_MB_PER_BUFFER");
+    int ops = custom_ops ? 7 : 40, mb = custom_mb ? 13 : 128;
+    if (!check(ops, mb)) return 1;
+    bool was = small(true);
+    if (!check(custom_ops ? ops : 20, custom_mb ? mb : 25)) return 1;
+    if (was || !small(was) || !check(ops, mb)) return 1;
     cudaGraphDestroy(child);
-    while (!enc.needs_commit() && mb < 2048) {
-        enc.set_input_array(input);
-        ++mb;
-    }
-    std::printf("first commit at %d ops or %d MiB\n", ops, mb);
-    return argc == 1 ? ops != 41 || mb != 129 : ops != 8 || mb != 14;
 }
 CPP
 export LD_LIBRARY_PATH="$prefix/lib:$cuda/lib64:${LD_LIBRARY_PATH:-}"
 unset MLX_MAX_OPS_PER_BUFFER MLX_MAX_MB_PER_BUFFER MLX_USE_CUDA_GRAPHS
 "$tmp/limits"
-MLX_MAX_OPS_PER_BUFFER=7 MLX_MAX_MB_PER_BUFFER=13 "$tmp/limits" override
+MLX_MAX_OPS_PER_BUFFER=7 "$tmp/limits"
+MLX_MAX_MB_PER_BUFFER=13 "$tmp/limits"
+MLX_MAX_OPS_PER_BUFFER=7 MLX_MAX_MB_PER_BUFFER=13 "$tmp/limits"

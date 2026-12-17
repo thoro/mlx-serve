@@ -38,6 +38,7 @@ pub const EMBED_MAX_BATCH: usize = 512;
 pub const EMBED_TOKEN_BUDGET: usize = 64 * 512;
 
 var trim_logged = false;
+var graphs_logged = false;
 
 /// Shared forwards sort by length. Encoder-only packs keep their original request boundaries
 /// and 64-text batches because changing the matmul height can change BF16 rounding.
@@ -407,12 +408,21 @@ pub fn computeEmbeddingsBatchWith(
         for (results) |r| allocator.free(r);
         allocator.free(results);
     }
+    const fast = embed_device.measured(xfm.s);
+    const padded = fast and plugin_driver.paddedBytes(xfm) != 0;
+    const previous = if (padded) mlx.setSmallCudaGraphs(true) else null;
+    defer if (previous) |was| {
+        _ = mlx.setSmallCudaGraphs(was);
+    };
+    if (previous != null and !graphs_logged) {
+        graphs_logged = true;
+        log.info("[embed] scoped GB10 graph limits engaged\n", .{});
+    }
     defer {
         _ = mlx.mlx_synchronize(xfm.s);
         xfm.resetCache() catch {};
         _ = mlx.mlx_clear_cache();
     }
-    const fast = embed_device.measured(xfm.s);
     const plan = planFor(fast, xfm.config.is_encoder_only);
     const max_items: usize = if (plugin_driver.batchesEmbeddings(&xfm.config)) plan.max_items else 1;
     // Longest first, so each sub-batch pads to texts of about its own length; results go back to input order. Main's

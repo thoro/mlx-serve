@@ -175,6 +175,8 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   }
   echo "== patch mlx: CUDA matmul takes a row-padded operand's stride as cuBLAS's leading dimension"
   apply_exact mlx-cuda-matmul-row-stride.patch
+  echo "== patch mlx: scoped GB10 embedding graph limits"
+  apply_exact mlx-cuda-embedding-graphs.patch
 fi
 
 # The omarchy tree carries this merged already; only the pinned upstream source needs it.
