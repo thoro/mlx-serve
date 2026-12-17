@@ -220,6 +220,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
         // record must not outlive the bytes `s.deinit()` frees.
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
+        const cap = pool.cleanupCap(pair_pool);
+        defer cap.restore();
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
         s.deinit();

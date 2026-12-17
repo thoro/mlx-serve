@@ -105,19 +105,18 @@ else
     if [[ $phase == chunked || $phase == profile ]]; then exit 1; fi
 fi
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
+mode=${3:-}
+if [[ $mode == warmrepeatall ]]; then mode=repeatall; fi
 lengths=(512 512 1024 2048 4096 4096 8192 16384)
 if [[ $phase == split+mhc-* ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 6142 6144); fi
-if [[ ${3:-} == repeat16k ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 16384 6142 6144); fi
-if [[ ${3:-} == repeatall ]]; then lengths=(512 512 1024 1024 2048 2048 4096 4096 8192 8192 16384 16384 6142 6142 6144 6144); fi
+if [[ $mode == repeat16k ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 16384 6142 6144); fi
+if [[ $mode == repeatall ]]; then lengths=(512 512 1024 1024 2048 2048 4096 4096 8192 8192 16384 16384 6142 6142 6144 6144); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
-failed=0
-prev=0
-for n in "${lengths[@]}"; do
-    prompt "$n"
+measure_prompt() {
     before=$(steps)
     timing=$(post api/generate "$(jq -nc --arg p "$text" '
         {model:"pack",raw:true,stream:false,prompt:$p,options:{temperature:0,num_predict:64}}')" |
-        jq -ce --argjson n "$n" --arg phase "$phase" --argjson prev "$prev" --arg compare "${3:-}" '
+        jq -ce --argjson n "$n" --arg phase "$phase" --argjson prev "$prev" --arg compare "$mode" '
         if .done and .prompt_eval_count == $n and .eval_count == 64 and
            (.prompt_eval_duration | type == "number" and . > 0) and (.eval_duration | type == "number" and . > 0)
            and (.response | length) > 0 then
@@ -127,6 +126,16 @@ for n in "${lengths[@]}"; do
         else error("Bad timing response for \($n) rows: \({done,prompt_eval_count,eval_count,prompt_eval_duration,eval_duration,error})")
         end')
     check_steps "$before" "$n"
+}
+failed=0
+prev=0
+for n in "${lengths[@]}"; do
+    prompt "$n"
+    if [[ ${3:-} == warmrepeatall && $n != "$prev" ]]; then
+        measure_prompt
+        echo "Warm-up complete at $n rows"
+    fi
+    measure_prompt
     echo "$timing"
     if [[ $phase != profile && $compare == 0 && ( $n == 16384 || ( $n == 4096 && $prev == 4096 ) ) ]]; then
         if ! jq -e '.prefill_tps >= 5000' <<<"$timing" >/dev/null; then
@@ -138,7 +147,7 @@ for n in "${lengths[@]}"; do
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
 # The 2048-token parity prompt splits below the one-launch threshold. Check both plans against the same build.
-parity=${3:-}
+parity=$mode
 if [[ $parity == repeat16k || $parity == repeatall ]]; then parity=${4:-}; fi
 if [[ -n $parity ]]; then
     for n in 4096 8192; do

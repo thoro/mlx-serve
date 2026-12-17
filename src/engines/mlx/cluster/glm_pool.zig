@@ -1,6 +1,7 @@
 //! Rank zero's MLX allocator pool, owned by the GLM tensor plan on the inference thread.
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const Cap = @import("../../../mlx/pool.zig").Cap;
 const system = @import("../../../sdk/util/system.zig");
 const env = @import("../../../env.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -8,6 +9,7 @@ const nowMs = @import("../../../sdk/util/crt.zig").monotonicMs;
 
 const Boundary = enum { chunk, finish, cleanup, idle };
 const gib = 1 << 30;
+const max_limit = 8 * gib;
 
 pub const State = struct {
     deadline: ?i64 = null,
@@ -19,14 +21,22 @@ pub const State = struct {
             return false;
         }
         const keep = bytes <= p.limit;
-        // A larger prompt pays the clear once. Never raise MLX's own cache limit.
-        if (at == .finish) p.limit = std.math.clamp(bytes, 6 * gib, 8 * gib);
+        // Equal-length prompts can leave different buffers behind. Allow for that and slot cleanup.
+        if (at == .finish) p.limit = std.math.clamp(bytes +| bytes / 8, 6 * gib, max_limit);
         if (!keep or bytes == 0) p.deadline = null else if (at != .idle) {
             p.deadline = now + 30_000;
         }
         return keep;
     }
 };
+
+/// Metal checks its cap before adding a freed buffer. At the ceiling, keep the prompt
+/// buffers and return the slot's buffers directly so a final free cannot force a full clear.
+pub fn cleanupCap(pool: ?*const State) Cap {
+    const p = pool orelse return .{};
+    if (p.deadline == null or p.limit != max_limit or !env.on(.GLM5_TP_KEEP_POOL)) return .{};
+    return Cap.lower(@intCast(system.memoryNow().pool));
+}
 
 pub fn forModel(model: ?*const @import("../transformer.zig").Transformer) ?*State {
     const xfm = model orelse return null;
@@ -82,4 +92,48 @@ test "glm5_next pair: pool bounds, pressure and idle" {
         try t.expect(!p.retain(at, gib, 2, 1));
         try t.expectEqual(null, p.deadline);
     }
+}
+
+test "glm5_next pair: the repeated 16384-row prompt keeps its slightly larger pool" {
+    const t = std.testing;
+    var p: State = .{};
+    try t.expectEqual(6 * gib, p.limit);
+    try t.expect(!p.retain(.finish, 8_484_720_131, 1, 0));
+    try t.expectEqual(8 * gib, p.limit);
+    try t.expect(p.retain(.cleanup, 568_311_808, 1, 10));
+    try t.expect(p.retain(.finish, 8_486_047_349, 1, 5_000));
+    try t.expect(p.retain(.cleanup, 8_486_047_349, 1, 5_010));
+    try t.expect(!p.retain(.cleanup, 8 * gib + 1, 1, 5_020));
+}
+
+test "glm5_next pair: capped cleanup keeps the prompt pool and releases slot buffers" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const enabled = env.override(.GLM5_TP_KEEP_POOL, "1");
+    defer enabled.restore();
+    const cap = Cap.raise(16 << 20);
+    defer cap.restore();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const ops = @import("../../../mlx/ops.zig");
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const prompt = try g.arange(0, 1 << 20, 1, .float32);
+    const slot = try g.arange(0, 1 << 19, 1, .float32);
+    const next = try g.arange(0, 1 << 18, 1, .float32);
+    try ops.evalMany(&.{ prompt, slot, next });
+    try mlx.check(mlx.mlx_synchronize(s));
+    _ = mlx.mlx_clear_cache();
+    defer _ = mlx.mlx_clear_cache();
+    g.drop(prompt);
+    const bytes = system.memoryNow().pool;
+    try std.testing.expect(bytes >= 4 << 20);
+    {
+        const held = cleanupCap(&.{ .limit = max_limit, .deadline = 1 });
+        defer held.restore();
+        g.drop(slot);
+        try std.testing.expectEqual(bytes, system.memoryNow().pool);
+    }
+    g.drop(next);
+    try std.testing.expect(system.memoryNow().pool > bytes);
 }
