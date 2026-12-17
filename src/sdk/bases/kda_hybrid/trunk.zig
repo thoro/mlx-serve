@@ -172,6 +172,7 @@ pub const Model = struct {
     c: *const Config,
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
+    pair_pool_cap: @import("../../../mlx/pool.zig").Cap = .{},
     pair_options: @import("pair_prefill.zig").Options = .{},
     pair_rotation: @import("pair_rotation.zig") = .{},
     pair_calls: struct {
@@ -236,6 +237,7 @@ pub const Model = struct {
         m.owned.deinit(gpa);
         gpa.free(m.layers);
         if (m.owns_config) gpa.destroy(m.c);
+        m.pair_pool_cap.restore();
     }
 
     pub fn ssmStateDtype(m: *const Model) mlx.mlx_dtype {

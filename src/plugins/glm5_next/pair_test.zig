@@ -1199,6 +1199,43 @@ test "glm5_next pair: rotation preserves every logit and catches swapped expert 
     try expectPromptParity(.rotate);
 }
 
+test "glm5_next pair: both ranks bind SET without BF16 mHC and restore the pool on unload" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
+    const env = @import("../../env.zig");
+    const Cap = @import("../../mlx/pool.zig").Cap;
+    const limit = env.override(.MLX_SERVE_CACHE_LIMIT, null);
+    defer limit.restore();
+    const set = env.override(.GLM5_TP_SET, "1");
+    defer set.restore();
+    const initial = Cap.lower(0);
+    defer initial.restore();
+    const base = Cap.raise(8 << 30);
+    defer base.restore();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var pair = Pair(Metal){ .ranks = .{ .{}, .{} }, .stack = &.{}, .fault = .none };
+    for (&pair.ranks, 0..) |*rank, i| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.numeric(tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(i), .size = 2 }, &pins);
+        {
+            try rank.open(tmp.dir, &pins, pair.ops(@intCast(i)), s);
+            defer rank.close();
+            const m: *const @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+            try t.expect(m.layers[3].pair_router != null);
+            for (m.layers) |layer| try t.expect(layer.attn_hc.?.pair_fn == null and layer.ffn_hc.?.pair_fn == null);
+            const held = Cap.lower(0);
+            held.restore();
+            try t.expectEqual(11 << 30, held.prev);
+        }
+        const after = Cap.lower(0);
+        after.restore();
+        try t.expectEqual(8 << 30, after.prev);
+    }
+}
+
 test "glm5_next pair: gated prompts and four rotating DSA chunks keep logits, KV, KDA and greedy IDs exact" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
@@ -1373,7 +1410,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
         if (comparison == .rotate and arm == 1) break;
         const rotation = env.override(.GLM5_TP_ROTATE, switch (comparison) {
             .rotate => "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,set+select",
-            .gates => if (arm == 1) "set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,both+select,both+select" else "",
+            .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,both+select,both+select" else "",
             else => "",
         });
         defer rotation.restore();
@@ -1422,11 +1459,20 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             const m: *Model = @ptrCast(@alignCast(rank.model));
             @constCast(m.c).dsa_index_topk = 2048;
         };
-        for ([_]usize{ 35, 4096, 8192 }, [_]u32{ 0, 1, 2 }) |n, calls| {
-            for (&pairs) |*p| try resetPair(p);
+        for ([_]usize{ 35, 4096, 8192, 16384, 16384 }, [_]u32{ 0, 1, 2, 2, 2 }, 0..) |n, calls, i| {
+            if (i != 4) {
+                for (&pairs) |*p| try resetPair(p);
+            } else {
+                for (&tokens) |*id| id.* = prng.random().int(u8);
+            }
             try expectPromptChunk(&pairs, tokens[0..n], n);
             for (&pairs[1].ranks) |*rank| {
                 const m: *const Model = @ptrCast(@alignCast(rank.model));
+                try t.expect(m.pair_options.route_fuse and m.pair_options.wide_groups);
+                try t.expectEqual(6, m.pair_calls.wide_norm);
+                try t.expectEqual(26, m.pair_calls.wide_quant);
+                try t.expectEqual(0, m.pair_calls.mhc_one);
+                try t.expectEqual(0, m.pair_calls.kda_window);
                 try t.expectEqual(calls, m.pair_calls.dsa_select);
             }
         }
@@ -1435,14 +1481,14 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             try expectPromptChunk(&pairs, tokens[0..2080], 2080);
             for (&pairs[1].ranks) |*rank| {
                 const m: *const Model = @ptrCast(@alignCast(rank.model));
-                try t.expectEqual(4 + i, m.pair_rotation.n);
+                try t.expectEqual(6 + i, m.pair_rotation.n);
                 try t.expectEqual(@as(u32, if (i == 0) 1 else 2), m.pair_calls.dsa_select);
             }
         }
         try expectPromptChunk(&pairs, &.{17}, 1);
         for (&pairs[1].ranks) |*rank| {
             const m: *const Model = @ptrCast(@alignCast(rank.model));
-            try t.expectEqual(7, m.pair_rotation.n);
+            try t.expectEqual(9, m.pair_rotation.n);
             try t.expectEqual(0, m.pair_calls.dsa_select);
         }
         endInKda(&pairs);
@@ -1453,7 +1499,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             try expectPromptChunk(&pairs, tokens[i * 4096 ..][0..4096], i);
             for (&pairs[1].ranks) |*rank| {
                 const m: *const Model = @ptrCast(@alignCast(rank.model));
-                try t.expectEqual(8 + i, m.pair_rotation.n);
+                try t.expectEqual(10 + i, m.pair_rotation.n);
                 try t.expectEqual(1 + i, m.pair_calls.dsa_select);
             }
         }

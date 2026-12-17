@@ -1631,7 +1631,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         .tensor => {
             try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
-            if (config.glm_fp8) self.glm_pair = .{};
+            if (config.glm_fp8) self.glm_pair = .{ .pool = .init() };
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else

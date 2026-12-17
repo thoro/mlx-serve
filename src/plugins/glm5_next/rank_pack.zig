@@ -103,7 +103,7 @@ pub fn release(c: anytype, w: Widths, vision: bool) !Options {
         .vision = vision and c.has_vision,
         .mtp = c.mtp_override,
         .route_fuse = set or (if (rotation.len == 0) env.on(.GLM5_TP_ROUTE_FUSE) else rotation.uses(.route)),
-        .mhc_one = set or (if (rotation.len == 0) env.on(.GLM5_TP_MHC_ONE) else rotation.uses(.mhc)),
+        .mhc_one = if (rotation.len == 0) env.on(.GLM5_TP_MHC_ONE) else rotation.uses(.mhc),
     };
 }
 

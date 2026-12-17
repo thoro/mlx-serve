@@ -270,3 +270,25 @@ test {
     _ = @import("pair_test.zig");
     _ = @import("table_forward.zig");
 }
+
+test "glm5_next rank pack: SET needs only the router BF16 copy unless rotation includes mHC" {
+    const env = @import("../../env.zig");
+    var cfg = @import("../../engines/mlx/admission/bills_test.zig").glm5TestConfig();
+    cfg.glm_fp8 = true;
+    cfg.first_k_dense_replace = 3;
+    cfg.dsa_q_lora_rank = 1536;
+    const set = env.override(.GLM5_TP_SET, "1");
+    defer set.restore();
+    for ([_][:0]const u8{ "", "off,set+select", "set,mhc", "all" }, 0..) |arms, i| {
+        const rotate = env.override(.GLM5_TP_ROTATE, arms);
+        defer rotate.restore();
+        const opts = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read();
+        for (0..2) |r| {
+            const w = try rank_pack.Widths.init(&cfg, .{ .rank = @intCast(r), .size = 2 });
+            const layout = try rank_pack.release(&cfg, w, false);
+            try testing.expect(layout.route_fuse and opts.route_fuse);
+            try testing.expectEqual(i >= 2, layout.mhc_one);
+            try testing.expectEqual(layout.mhc_one, opts.mhc_one);
+        }
+    }
+}

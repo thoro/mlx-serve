@@ -17,9 +17,14 @@ pub const State = struct {
     deadline: ?i64 = null,
     limit: u64 = 12 * gib,
 
+    // Metal can add one more buffer after checking its cap.
+    pub fn init() State {
+        return if (env.on(.GLM5_TP_POOL_17G)) .{ .limit = 17 * gib } else .{};
+    }
+
     fn retain(p: *State, at: Boundary, bytes: u64, pressure: u32, now: i64) bool {
         if (system.underMemoryPressure(pressure) or (at == .idle and now >= (p.deadline orelse 0))) {
-            p.* = .{};
+            p.deadline = null;
             return false;
         }
         const keep = bytes <= p.limit;
@@ -143,4 +148,16 @@ test "glm5_next pair: a fresh pool keeps the first long chunk through the fixed 
     try std.testing.expect(p.retain(.chunk, 8_800_000_000, 1, 0));
     try std.testing.expect(p.retain(.finish, 12 * gib, 1, 1));
     try std.testing.expect(!p.retain(.cleanup, 12 * gib + 1, 1, 2));
+}
+
+test "glm5_next pair: 17 GiB clear diagnostic survives pressure and idle" {
+    const diag = env.override(.MLX_SERVE_DIAG, "glm5-tp-pool-17g");
+    defer diag.restore();
+    var p = State.init();
+    try std.testing.expect(p.retain(.chunk, 17 * gib, 1, 0));
+    try std.testing.expect(!p.retain(.idle, gib, 1, 30_000));
+    try std.testing.expect(p.retain(.finish, 17 * gib, 1, 30_001));
+    try std.testing.expect(!p.retain(.cleanup, gib, 2, 30_002));
+    try std.testing.expect(p.retain(.cleanup, 17 * gib, 1, 30_003));
+    try std.testing.expect(!p.retain(.chunk, 17 * gib + 1, 1, 30_004));
 }

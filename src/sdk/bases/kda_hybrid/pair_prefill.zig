@@ -41,10 +41,10 @@ const Gate = struct {
 };
 
 const gates = .{
-    .route_fuse = Gate{ .max_rows = 4096 },
-    .wide_groups = Gate{ .max_rows = 4096 },
+    .route_fuse = Gate{},
+    .wide_groups = Gate{},
     .kda_single = Gate{ .max_rows = 4096 },
-    .mhc_one = Gate{ .min_rows = 8192 },
+    .mhc_one = Gate{ .max_rows = 0 },
     .down_2x2 = Gate{},
     .dsa_select = Gate{},
     .keep_lift = Gate{ .last_pos = 0 },
@@ -586,7 +586,7 @@ test "glm5_next pair: rotation prepares the union and preserves the 2049-row exc
     const rotate = env.override(.GLM5_TP_ROTATE, list ++ "," ++ list ++ "," ++ list ++ "," ++ list);
     defer rotate.restore();
     const union_bits = 8192 | 2048 | 16384 | 512 | 1024 | 256 | 32768;
-    const set_bits = 2048 | 256 | 32768 | 524288;
+    const set_bits = 8192 | 16384 | 256 | 32768 | 524288;
     const last = 65536;
     const order = 131072;
     const split = 3 * order;
@@ -736,14 +736,15 @@ test "glm5_next pair: set gates both spans by the first span and the chunk posit
     for ([_]u32{ 17, 2048, 4096, 4097, 8191, 8192 }) |span| {
         for ([_]u32{ 0, 16384, 131072, 245760 }) |pos| {
             const o = opts.gated(pos, span * 2 + 1);
-            try t.expectEqual(span <= 4096, o.route_fuse);
-            try t.expectEqual(span <= 4096, o.wide_groups);
+            try t.expect(o.route_fuse and o.wide_groups);
             try t.expectEqual(span <= 4096, o.kda_single);
-            try t.expectEqual(span >= 8192, o.mhc_one);
+            try t.expect(!o.mhc_one);
             try t.expectEqual(pos == 0, o.keep_lift);
             try t.expect(o.down_2x2 and o.dsa_select and !o.kda_window);
         }
     }
+    const short = opts.gated(0, 16);
+    try t.expect(!short.route_fuse and !short.wide_groups and !short.kda_single and !short.mhc_one);
     const bounded = Gate{ .first_pos = 16384, .last_pos = 131072 };
     for ([_]u32{ 0, 16384, 131072, 245760 }, [_]bool{ false, true, true, false }) |pos, active|
         try t.expectEqual(active, bounded.allows(8192, pos));
@@ -753,7 +754,7 @@ test "glm5_next pair: fixed switches gate again on the next chunk and explicit a
     const t = std.testing;
     const fixed = Options{ .mhc_one = true, .route_fuse = true, .kda_window = true };
     try t.expect(!fixed.gated(0, 4096).mhc_one and fixed.gated(0, 4096).route_fuse);
-    try t.expect(!fixed.gated(16384, 8192).route_fuse and fixed.gated(16384, 8192).mhc_one);
+    try t.expect(fixed.gated(16384, 8192).route_fuse and !fixed.gated(16384, 8192).mhc_one);
     try t.expect(!fixed.gated(0, 17).kda_window);
     const rotate = env.override(.GLM5_TP_ROTATE, "set,route+select,off+select,mhc+select,window");
     defer rotate.restore();
@@ -761,7 +762,7 @@ test "glm5_next pair: fixed switches gate again on the next chunk and explicit a
     var o = Options.read();
     try t.expect(o.kda_window and o.route_fuse and o.mhc_one and o.dsa_select and o.keep_lift);
     try t.expectEqual(.set, r.start(0, 8192, &o).?);
-    try t.expect(o.mhc_one and !o.dsa_select and !o.route_fuse and !o.kda_window);
+    try t.expect(!o.mhc_one and !o.dsa_select and o.route_fuse and !o.kda_window);
     try t.expectEqual(.route, r.start(8192, 8192, &o).?);
     try t.expect(o.route_fuse and o.dsa_select and !o.mhc_one);
     try t.expectEqual(.off, r.start(16384, 17, &o).?);
@@ -796,13 +797,13 @@ test "glm5_next pair: selected split chunks alternate with gated chunks without 
     var r = try Rotation.read();
     var o = Options{ .overlap = true, .no_drain = true };
     r.prepare(&o);
-    try t.expect(o.last_rows and o.row_split == .split and o.dsa_select and o.mhc_one);
+    try t.expect(o.last_rows and o.row_split == .split and o.dsa_select and !o.mhc_one);
     try t.expectEqual(.both, r.start(0, 16384, &o).?);
     try t.expect(o.dsa_select and !o.mhc_one);
     try t.expectEqual(.none, o.lastRows(16384, .none, true));
     try t.expectEqual(.split, o.rowMode(16384, .none));
     try t.expectEqual(.set, r.start(16384, 16384, &o).?);
-    try t.expect(o.mhc_one and !o.dsa_select and !o.keep_lift and !o.last_rows and o.row_split == .off);
+    try t.expect(o.route_fuse and o.wide_groups and !o.mhc_one and !o.dsa_select and !o.keep_lift and !o.last_rows and o.row_split == .off);
     try t.expectEqual(.exchange, r.start(32768, 4096, &o).?);
     try t.expect(o.dsa_select and o.rowMode(4096, .last_row) == .exchange);
     try t.expectEqual(.off2, r.start(36864, 4096, &o).?);
