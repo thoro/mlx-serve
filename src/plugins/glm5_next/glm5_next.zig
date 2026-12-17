@@ -712,8 +712,8 @@ var dec_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// The top SEL_K of one query's pool scores as token indices in `expandSelection`'s layout,
 /// in one threadgroup: a 4-pass 8-bit radix select finds the SEL_K-th largest score, then an
 /// ordered compaction (ties to the lower index) writes the pools chronologically.
-const TOPK_EXPAND_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand.metal");
-const TOPK_EXPAND_HEADER = kernelSource("plugins/glm5_next/kernels/topk_expand_header.metal");
+pub const TOPK_EXPAND_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand.metal") ++ @import("../../mlx/kernels.zig").tg1024_tail;
+pub const TOPK_EXPAND_HEADER = kernelSource("plugins/glm5_next/kernels/topk_expand_header.metal") ++ "\n" ++ @import("../../mlx/kernels.zig").tg1024_header;
 var topk_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn decodeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, src: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -780,7 +780,7 @@ fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_
 }
 
 /// The chronological top `select_k` of `scores` [p] expanded to token indices.
-fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
+pub fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
     const dims = mlx.mlx_array_new_data(&[_]i32{ q_pos, p }, &[_]c_int{2}, 1, .int32);
     defer _ = mlx.mlx_array_free(dims);
     const tk = try decodeKernel(&topk_expand_kernel, "glm5_dsa_topk_expand", &.{ "scores", "dims" }, TOPK_EXPAND_SOURCE, TOPK_EXPAND_HEADER);
@@ -2119,6 +2119,7 @@ test "glm5 one-query indexer scores match the NAX scorer over the pooled keys" {
 }
 
 test "glm5 one-query top-k expands the chronological top pools, ties to the lower index" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);

@@ -993,7 +993,15 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
     defer Trace.record = null;
     defer pair.options = .{};
     const Opts = @TypeOf(pair.options);
-    for ([_]Opts{ .{}, .{ .submit = 1 }, .{ .submit = 2 }, .{ .submit = 4 }, .{ .submit = 8 }, .{ .prefetch_mb = 24 }, .{ .submit = 4, .prefetch_mb = 24 } }, 0..) |opts, run| {
+    const submits = [_]u8{ 0, 1, 4 };
+    const combinations = 8 * submits.len;
+    const extra = [_]Opts{ .{ .submit = 1 }, .{ .submit = 2 }, .{ .submit = 4 }, .{ .submit = 8 }, .{ .prefetch_mb = 24 } };
+    for (0..combinations + extra.len) |run| {
+        const opts: Opts = if (run >= combinations) extra[run - combinations] else .{
+            .submit = submits[run / 8],
+            .prefetch_mb = if (run >= 8) 24 else 0,
+            .decode = .{ .router1 = run & 1 != 0, .route1 = run & 2 != 0, .combine1 = run & 4 != 0 },
+        };
         pair.options = opts;
         const n = opts.submit;
         try resetPair(pair);
@@ -1006,8 +1014,12 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
             var expected: Trace = .{};
             for (0..4) |li| {
                 expected.add(li, .attention);
+                const expert = i > 0 and li == 1;
+                if (expert and opts.decode.router1) expected.add(li, .router1);
+                if (expert and opts.decode.route1) expected.add(li, .route1);
                 expected.add(li, .ffn);
-                if (i > 0 and li == 1 and opts.prefetch_mb != 0) expected.add(li, .prefetch);
+                if (expert and opts.prefetch_mb != 0) expected.add(li, .prefetch);
+                if (expert and opts.decode.combine1) expected.add(li, .combine1);
                 if (n != 0 and li % n == 0) expected.add(li, .submit);
             }
             for (&traces) |*trace| try t.expect(expected.eql(trace));

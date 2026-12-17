@@ -3,6 +3,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
+const decode = @import("decode_moe.zig");
 const prefetch = @import("prefetch.zig");
 const prefill = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig");
 const Options = prefill.Options;
@@ -17,12 +18,13 @@ const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
 const SumKind = enum { attention, dense, expert };
 var prefetch_engaged = false;
+var decode_engaged: Options.Decode = .{};
 
 pub const Trace = struct {
-    const Kind = enum { attention, ffn, submit, prefetch };
+    const Kind = enum { attention, ffn, submit, prefetch, router1, route1, combine1 };
     pub const Event = struct { layer: usize, kind: Kind };
     pub var record: ?*[2]Trace = null;
-    events: [4 * 45]Event = undefined,
+    events: [7 * 45]Event = undefined,
     len: usize = 0,
 
     pub fn add(trace: *Trace, layer: usize, kind: Kind) void {
@@ -40,6 +42,15 @@ pub const Trace = struct {
         if (@import("builtin").is_test) if (record) |r| r[m.dist.?.rank].add(li, kind);
     }
 };
+
+fn engaged(m: *const trunk.Model, li: usize, comptime kind: Trace.Kind) void {
+    const logged = &@field(decode_engaged, @tagName(kind));
+    if (!logged.*) {
+        logged.* = true;
+        log.info("[glm5-decode] rank={d} " ++ @tagName(kind) ++ " engaged\n", .{m.dist.?.rank});
+    }
+    Trace.note(m, li, kind);
+}
 
 fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
     var out: abi.Array = .{};
@@ -99,6 +110,8 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
         // Queue the CPU result alone. Enqueueing its GPU consumer here would block the next span.
         try @import("../../mlx/ops.zig").asyncMany(&.{full});
     }
+    // A single row rounds the nine F32 expert sums inside the combine.
+    if (kind == .expert and rows == 1) return full;
     // Wide mHC rounds a full F32 sum in the expand load. Deferred hcPre still needs BF16.
     const result = if (dt == .bfloat16 or expandF32(m.pair_options, rows)) full else try g.astype(full, .bfloat16);
     if (m.profile) |p| try p.mark(.sum_cast, &.{result});
@@ -145,16 +158,20 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !
         },
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
-            const logits = try g.matmul(try g.astype(row, .float32), w.router.w);
-            const scores = try g.sigmoid(logits);
-            // Stable descending selection keeps lower ids first at ties. Bias never enters the weights.
-            const order = try g.argsort(try g.neg(try g.add(scores, route.expert_bias)), -1);
             const k: c_int = @intCast(w.top_k);
-            const ids = try g.sliceAxis(order, 1, 0, k);
-            const picked = try g.takeAlong(scores, ids, -1);
-            const denom = try g.addScalar(try g.sum(picked, -1, true), 1e-20);
-            const weights = try g.mulScalar(try g.div(picked, denom), route.scale);
-
+            const opts = m.pair_options.oneRow(rows, m.c.hidden_size, m.c.num_experts, k);
+            const logits = if (opts.router1)
+                try decode.router(&g, row, w.router.w)
+            else
+                try g.matmul(try g.astype(row, .float32), w.router.w);
+            if (opts.router1) engaged(m, li, .router1);
+            const selected = if (opts.route1)
+                try decode.route(&g, logits, route.expert_bias, k, route.scale)
+            else
+                try decode.routeOps(&g, logits, route.expert_bias, k, route.scale);
+            if (opts.route1) engaged(m, li, .route1);
+            const ids = selected.ids;
+            const weights = selected.weights;
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
             const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
@@ -171,10 +188,10 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !
                 break :blk try sum(&g, m, local, rows, li, .expert);
             }
             const down = try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows, li, .expert);
-            const slots = try g.astype(try g.sliceAxis(down, 0, 0, k), .float32);
-            const weighted = try g.mul(slots, try g.reshape(weights, &.{ k, 1 }));
-            const total = try g.astype(try g.sum(weighted, 0, true), .bfloat16);
-            break :blk try g.add(total, try g.sliceAxis(down, 0, k, k + 1));
+            if (!opts.combine1) break :blk try decode.combineOps(&g, down, weights);
+            const out = try decode.combine(&g, down, weights);
+            engaged(m, li, .combine1);
+            break :blk out;
         },
     };
     return g.escape(try g.reshape(y, mlx.getShape(x)));

@@ -6,10 +6,12 @@ trap 'echo "GLM probe failed in $phase at line $LINENO ($BASH_COMMAND)" >&2' ERR
 if [[ -z ${GLM5_PAIR_URL:-} ]]; then echo "SKIP: GLM5_PAIR_URL not set"; exit 0; fi
 tasks=${3:-}
 lossy=0
+lengths=(512 512 1024 2048 4096 4096 8192 16384)
 case $phase in
     dsa_one_p|kda_int8|both) width=16384; lossy=1 ;;
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
+    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2) width=16384; lengths=(512 512 4096 4096) ;;
     wide|overlap|twolink|half|reuse|combine|best|fp8direct|decode-n[014]|decode-exact|decode-p0|decode-p24|decode-p32|decode-p40) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
@@ -120,7 +122,6 @@ else
 fi
 fi
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
-lengths=(512 512 1024 2048 4096 4096 8192 16384)
 if [[ -n $tasks || $lossy == 1 ]]; then lengths=(4096 4096 16384); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
 failed=0

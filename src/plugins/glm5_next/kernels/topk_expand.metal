@@ -19,6 +19,7 @@ for (int pass = 0; pass < 4; ++pass) {
         if ((k & pmask) == prefix) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef GLM_SERIAL_SCAN
     if (tid == 0) {
         const uint need = st[2];
         uint cum = 0u;
@@ -32,6 +33,25 @@ for (int pass = 0; pass < 4; ++pass) {
         st[0] = prefix | (uint(bin) << shift);
         st[1] = pmask | (255u << shift);
     }
+#else
+    // Snapshot the rank before any group can publish the next pass.
+    const uint rank = st[2];
+    const uint bin = 255u - tid;
+    const uint c = tid < 256 ? atomic_load_explicit(&hist[bin], memory_order_relaxed) : 0u;
+    uint pre = simd_prefix_exclusive_sum(c);
+    if (lane == 31 && sg < 8) part_g[sg] = pre + c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256) {
+#ifndef GLM_OMIT_TOTALS
+        for (uint q = 0; q < sg; ++q) pre += part_g[q];
+#endif
+        if (pre < rank && pre + c >= rank) {
+            st[2] = rank - pre;
+            st[0] = prefix | (bin << shift);
+            st[1] = pmask | (255u << shift);
+        }
+    }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 const uint thr = st[0];
@@ -63,6 +83,9 @@ for (int i = s0; i < s1; ++i) {
     bool take = k > thr;
     if (k == thr) { take = er < need; ++er; }
     if (take) {
+#ifdef GLM_OMIT_TOTALS
+        if (pos >= SEL_K) break;
+#endif
         const bool valid = (i + 1) * KPOOL - 1 <= q_pos;
         for (int c = 0; c < KPOOL; ++c) out[int(pos) * KPOOL + c] = valid ? i * KPOOL + c : -1;
         ++pos;

@@ -20,6 +20,7 @@ pub const Options = struct {
     pub const max_submit = 8;
     submit: u8 = 0,
     prefetch_mb: u32 = 0,
+    decode: Decode = .{},
     bf16: bool = false,
     overlap: bool = false,
     profile: bool = false,
@@ -29,9 +30,23 @@ pub const Options = struct {
     reuse: bool = false,
     fuse_combine: bool = false,
 
+    pub const Decode = struct { router1: bool = false, route1: bool = false, combine1: bool = false };
+
+    pub fn oneRow(o: Options, rows: c_int, width: u32, experts: u32, k: c_int) Decode {
+        if (rows != 1) return .{};
+        if (width == 4096 and experts == 288 and k == 8) return o.decode;
+        if (width == 128 and experts == 3 and k == 2) return o.decode;
+        return .{};
+    }
+
     pub fn read() Options {
         return .{
             .submit = submitInterval(),
+            .decode = .{
+                .router1 = env.on(.GLM5_TP_ROUTER1),
+                .route1 = env.on(.GLM5_TP_ROUTE1),
+                .combine1 = env.on(.GLM5_TP_COMBINE1),
+            },
             .prefetch_mb = env.int(.GLM5_TP_PREFETCH_MB, u32, 0),
             .bf16 = env.on(.GLM5_TP_BF16),
             .overlap = env.on(.GLM5_TP_OVERLAP),
@@ -288,6 +303,29 @@ test "glm5_next pair: KDA read length is local to the rank" {
     try std.testing.expectEqual(0, base.prefetch_mb);
     try std.testing.expectEqual(24, opts.prefetch_mb);
     try std.testing.expectEqual(base.wire(), opts.wire());
+}
+
+test "glm5_next pair: one-row MoE switches are independent and leave the wire unchanged" {
+    const t = std.testing;
+    for (0..8) |bits| {
+        const a = env.override(.GLM5_TP_ROUTER1, if (bits & 1 != 0) "1" else "0");
+        defer a.restore();
+        const b = env.override(.GLM5_TP_ROUTE1, if (bits & 2 != 0) "1" else "0");
+        defer b.restore();
+        const c = env.override(.GLM5_TP_COMBINE1, if (bits & 4 != 0) "1" else "0");
+        defer c.restore();
+        const opts = Options.read();
+        try t.expectEqual(bits & 1 != 0, opts.decode.router1);
+        try t.expectEqual(bits & 2 != 0, opts.decode.route1);
+        try t.expectEqual(bits & 4 != 0, opts.decode.combine1);
+        var base = opts;
+        base.decode = .{};
+        try t.expectEqual(base.wire(), opts.wire());
+        try t.expectEqual(opts.decode, opts.oneRow(1, 4096, 288, 8));
+        try t.expectEqual(opts.decode, opts.oneRow(1, 128, 3, 2));
+        try t.expectEqual((Options{}).decode, opts.oneRow(2, 4096, 288, 8));
+        try t.expectEqual((Options{}).decode, opts.oneRow(1, 4096, 288, 9));
+    }
 }
 
 test "glm5_next pair: lossy choices are independent of mesh flags and limited to wide prompt spans" {
