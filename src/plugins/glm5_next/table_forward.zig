@@ -72,7 +72,7 @@ const Checkpoint = struct {
         const v = mlx.mlx_vector_array_new_value(stream);
         errdefer _ = mlx.mlx_vector_array_free(v);
         if (tail.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, tail));
-        // The spans share a slot. Earlier windows already submitted their own state.
+        // The spans share a slot. Each window retains only its own state.
         for (first..end) |li| {
             const layer: u32 = @intCast(li);
             if (m.layers[li].mixer == .kda) {
@@ -89,8 +89,13 @@ const Checkpoint = struct {
         return .{ .arrays = v };
     }
 
-    fn submit(c: Checkpoint) !void {
+    fn submit(c: Checkpoint, first_span: ?Array) !void {
         errdefer _ = mlx.mlx_vector_array_free(c.arrays);
+        // MLX can schedule independent outputs of one eval in reverse order.
+        if (first_span) |first| try @import("../../mlx/ops.zig").asyncMany(&.{first});
+        errdefer if (first_span) |first| {
+            _ = mlx.mlx_array_eval(first);
+        };
         try mlx.check(mlx.mlx_async_eval(c.arrays));
     }
 
@@ -104,9 +109,11 @@ const Checkpoint = struct {
 fn Checkpoints(comptime Batch: type) type {
     return struct {
         pending: ?Batch = null,
+        ordered: bool = false,
 
-        fn push(q: *@This(), next: Batch) !void {
-            try next.submit();
+        fn push(q: *@This(), next: Batch, last: bool, first_span: ?Array) !void {
+            // Waiting for the second sum here would block the first span's next sublayer in the same queue.
+            if (!q.ordered or last) try next.submit(if (q.ordered) first_span else null);
             // The caller must still settle the new batch if waiting for its predecessor fails.
             const previous = q.pending;
             q.pending = next;
@@ -173,7 +180,7 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
     };
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
-    var checkpoints: Checkpoints(Checkpoint) = .{};
+    var checkpoints: Checkpoints(Checkpoint) = .{ .ordered = m.pair_options.checkpoint_order };
     errdefer checkpoints.finish() catch {};
     var window_start: usize = 0;
     for (m.layers[0..n_layers], 0..) |*lw, li| {
@@ -202,8 +209,10 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         };
         const cadence = st.eval_every > 0 and (li + 1) % st.eval_every == 0;
         if (prompt != null) {
-            if (cadence or li + 1 == n_layers) {
-                try checkpoints.push(try Checkpoint.init(m, st.slots, window_start, li + 1, stream, tail, prompt == .none));
+            const last = li + 1 == n_layers;
+            if (cadence or last) {
+                const checkpoint = try Checkpoint.init(m, st.slots, window_start, li + 1, stream, tail, prompt == .none);
+                try checkpoints.push(checkpoint, last, if (split != 0) stream else null);
                 window_start = li + 1;
             }
         } else if (is_prefill and st.eval_every > 0 and (cadence or li + 1 == n_layers)) {
@@ -617,7 +626,8 @@ test "glm5_next pair: no drain waits exactly one checkpoint behind and finishes 
             p: *Self,
             id: u32,
 
-            fn submit(b: @This()) !void {
+            fn submit(b: @This(), first_span: ?Array) !void {
+                try std.testing.expect(first_span == null);
                 b.p.scheduled += 1;
                 try std.testing.expectEqual(b.id, b.p.scheduled);
             }
@@ -633,7 +643,7 @@ test "glm5_next pair: no drain waits exactly one checkpoint behind and finishes 
             var queue: Checkpoints(Batch) = .{};
             errdefer queue.finish() catch {};
             for (1..13) |i| {
-                try queue.push(.{ .p = p, .id = @intCast(i) });
+                try queue.push(.{ .p = p, .id = @intCast(i) }, i == 12, null);
                 if (drain_current) try queue.finish();
                 if (p.waited != p.scheduled - 1) return error.WrongCheckpoint;
             }
@@ -650,6 +660,42 @@ test "glm5_next pair: no drain waits exactly one checkpoint behind and finishes 
         try std.testing.expectError(error.GlmCollectiveFailed, fail.run(false));
         try std.testing.expectEqual(fail.scheduled, fail.waited);
     }
+}
+
+test "glm5_next pair: no drain checkpoint order leaves the first span next in the queue" {
+    const Event = enum { first_sum, second_sum, first_stream, checkpoint, wait };
+    const Batch = struct {
+        events: *std.ArrayList(Event),
+
+        fn submit(b: @This(), first_span: ?Array) !void {
+            if (first_span != null) try b.events.append(std.testing.allocator, .first_stream);
+            try b.events.append(std.testing.allocator, .checkpoint);
+        }
+
+        fn wait(b: @This()) !void {
+            try b.events.append(std.testing.allocator, .wait);
+        }
+
+        fn run(b: @This(), ordered: bool) !void {
+            var queue: Checkpoints(@This()) = .{ .ordered = ordered };
+            for (0..3) |i| {
+                // The next layer's attention sums consume the two streams in span order.
+                try b.events.appendSlice(std.testing.allocator, &.{ .first_sum, .second_sum });
+                try queue.push(b, i == 2, .{ .ctx = b.events });
+            }
+            try queue.finish();
+        }
+    };
+    var events: std.ArrayList(Event) = .empty;
+    defer events.deinit(std.testing.allocator);
+    const batch: Batch = .{ .events = &events };
+    try batch.run(true);
+    const sums = [_]Event{ .first_sum, .second_sum };
+    const expected = sums ++ sums ++ [_]Event{.wait} ++ sums ++ [_]Event{ .first_stream, .checkpoint, .wait, .wait };
+    try std.testing.expectEqualSlices(Event, &expected, events.items);
+    events.clearRetainingCapacity();
+    try batch.run(false);
+    try std.testing.expectEqual(Event.checkpoint, events.items[2]);
 }
 
 test "glm5_next pair: no drain normalizes exactly the last row at release width" {

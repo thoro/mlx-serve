@@ -203,7 +203,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={}\n", .{
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -219,6 +219,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
             opts.tiled,
             pipelined,
+            pipelined and opts.checkpoint_order,
         });
         if (opts.profile) {
             profile = .{};

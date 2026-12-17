@@ -1046,6 +1046,16 @@ fn expectPromptChunk(pairs: *[2]Pair(Metal), tokens: []const u32, count: usize) 
 test "glm5_next pair: no drain keeps every prompt, state and continuation byte across two chunks" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(false);
+}
+
+test "glm5_next pair: no drain checkpoint order matches immediate submission across two chunks" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(true);
+}
+
+fn expectPromptParity(checkpoint_order: bool) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1067,7 +1077,17 @@ test "glm5_next pair: no drain keeps every prompt, state and continuation byte a
             .stack = stack,
             .fault = .none,
             .device = s,
-            .options = .{ .bf16 = true, .overlap = true, .no_drain = arm == 1, .direct = direct, .tiled = direct, .split_banks = true, .fuse_combine = true, .mhc_fuse = true },
+            .options = .{
+                .bf16 = true,
+                .overlap = true,
+                .no_drain = checkpoint_order or arm == 1,
+                .checkpoint_order = checkpoint_order and arm == 1,
+                .direct = direct,
+                .tiled = direct,
+                .split_banks = true,
+                .fuse_combine = true,
+                .mhc_fuse = true,
+            },
         };
         for (&p.ranks, 0..) |*m, r| {
             var tmp = t.tmpDir(.{});

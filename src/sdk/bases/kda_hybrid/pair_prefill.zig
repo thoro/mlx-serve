@@ -11,6 +11,7 @@ pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
     no_drain: bool = false,
+    checkpoint_order: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -39,6 +40,7 @@ pub const Options = struct {
             .bf16 = env.on(.GLM5_TP_BF16),
             .overlap = sched.overlap,
             .no_drain = sched.no_drain,
+            .checkpoint_order = env.on(.GLM5_TP_CKPT_ORDER),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -73,7 +75,8 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
-            8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain));
+            8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
+            64 * @as(i32, @intFromBool(o.checkpoint_order));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -341,4 +344,18 @@ test "glm5_next pair: no drain requires matching ranks, overlap and a wide unpro
     for ([_]u32{ 1, 16, 17, 35, 2048 }) |rows| try std.testing.expectEqual(rows > 16, opts.pipelined(rows));
     try std.testing.expect(!(Options{ .no_drain = true }).pipelined(35));
     try std.testing.expect(!(Options{ .no_drain = true, .overlap = true, .profile = true }).pipelined(35));
+}
+
+test "glm5_next pair: no drain checkpoint order has its own rank handshake bit" {
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const pipeline = env.override(.GLM5_TP_NO_DRAIN, "1");
+    defer pipeline.restore();
+    const off = env.override(.GLM5_TP_CKPT_ORDER, "0");
+    defer off.restore();
+    const base = Options.read();
+    const on = env.override(.GLM5_TP_CKPT_ORDER, "1");
+    defer on.restore();
+    const opts = Options.read();
+    try std.testing.expectEqual(base.wire() | 64, opts.wire());
 }
