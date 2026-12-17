@@ -177,6 +177,8 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   apply_exact mlx-cuda-matmul-row-stride.patch
   echo "== patch mlx: scoped GB10 embedding graph limits"
   apply_exact mlx-cuda-embedding-graphs.patch
+  echo "== patch mlx: CUDA quantized matmul prefetch stays inside a short K"
+  apply_exact mlx-cuda-qmm-short-k-prefetch.patch
 fi
 
 # The omarchy tree carries this merged already; only the pinned upstream source needs it.

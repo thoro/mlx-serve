@@ -245,6 +245,13 @@ Cause: `modelopt_pack.adapt` reinterpreted each e4m3 tensor as u32 words with `m
 Fix: `adapt` runs on `mlx.weightLoadStream()`. Decode +1.5%.
 Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads the device address with a kernel: asking MLX for the pointer migrates the buffer).
 
+### A tiny pack's prefill ended some test runs with CUDA error 700
+
+Defect: on a GB10 a shard of the suite failed about one run in three with `illegal address` at a 700-token prefill of the 128-wide proof pack, then at every test after it.
+Cause: MLX's `qmm_sm80` mainloop prefetches K tiles ahead without checking K, so a K of one or two tiles loads a tile past x and past the packed weights (32 bytes past a 4-bit 128x128 weight). The values are never multiplied; the read faults when the buffer ends a mapped region.
+Fix: `patches/mlx-cuda-qmm-short-k-prefetch.patch` keeps the prefetch on the last tile. Outputs are unchanged. Models with K of 192 and up never took the path.
+Guard: `tests/test_cuda_qmm_short_k.sh` (memcheck on short-K matmuls; a suite replay cannot show it).
+
 ## MLX patches and what could move into mlx-serve
 
 | Patch | What it changes | Could be a kernel we pass in? |
@@ -261,6 +268,7 @@ Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads t
 | `mlx-cuda-graph-limits.patch` | larger decode graphs on sm_121 | No. MLX sets the limits when it creates the command encoder. |
 | `mlx-cuda-embedding-graphs.patch` | smaller graphs during padded GB10 embedding forwards on Linux | No. The CUDA encoder checks its limits when committing a graph. |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
+| `mlx-cuda-qmm-short-k-prefetch.patch` | `qmm_sm80` prefetches no tile past a K of one or two tiles | No: MLX's own kernel; a fix to send upstream |
 | `mlx-cuda-custom-kernel-disk-cache.patch` | `cuda_kernel` modules go to the disk kernel cache like MLX's own | No: MLX's JIT cache |
 | `mlx-cuda-windows-toolkit-dirs.patch` | DLL search folders on Windows | No: not a kernel |
 | `mlx-io-read-batches.patch` | Linux `ParallelFileReader` reads of 2 MiB and up split into parallel pread batches (was 32 MiB) | No: host file I/O, not a kernel |
