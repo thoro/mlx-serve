@@ -12,8 +12,8 @@ Qwen4-MoE. Both bind the registered trunk and use its optional Qwen3-VL tower an
 ## Request contract
 `{"state", "questions": {id: {"type": choice|score|noul, "instructions", "criteria"}}}` (`sdk/decision/job.zig`) plus `truncate` (bool, default true; checked before the rest) and `images` (up to 16
 base64 images or data URLs; remote URLs, `videos` and `media_kwargs` are refused by name).
-`max_length` covers the full input. Its default and ceiling are the joint head's 16,384 tokens, reduced by a lower
-server limit or a shorter `max_position_embeddings`.
+`max_length` covers the full input. Both versions default to 16,384 tokens. Only a Qwen4 MoE joint head with a declared
+position limit accepts an explicit budget up to 32,768. A lower server or backbone limit takes precedence.
 Only the state tail may be dropped. A cut adds `usage.truncated_tokens` and one warning. Refusals name the effective limit.
 
 ## Rules

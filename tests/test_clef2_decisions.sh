@@ -6,6 +6,7 @@ python3 - "${CLEF_HTTP_URL:-http://127.0.0.1:8080}" <<'PY'
 import base64
 import json
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -39,6 +40,20 @@ def compare(actual, expected):
         for option, value in ref.get('probabilities', {}).items():
             assert abs(got['probabilities'][option] - value) <= 0.075, (field, got, ref)
 
+def check_length(body, full):
+    n = full['usage']['input_tokens']
+    assert request('decisions', dict(body, max_length=n, truncate=False)) == full
+    cut = request('decisions', dict(body, max_length=n - 3))
+    assert cut['usage'] == dict(input_tokens=n - 3, output_tokens=0, truncated_tokens=3)
+    for extra, why in [(dict(max_length=n - 3, truncate=False), f'{n - 3}-token'),
+                       (dict(max_length=0), 'max_length')]:
+        try:
+            request('decisions', dict(body, **extra))
+        except urllib.error.HTTPError as error:
+            assert error.code == 400 and why in error.read().decode()
+        else:
+            raise AssertionError(extra)
+
 entry = next(i for i in request('models')['data'] if i['id'] == model)
 assert 'decisions' in entry['capabilities'] and 'chat' not in entry['capabilities']
 expected = json.loads((fixtures / 'expected.json').read_text())['clef-2']
@@ -52,6 +67,8 @@ try:
             body['images'] = [base64.b64encode(Path('fixtures/robot.png').read_bytes()).decode()]
         response = request('decisions', body)
         compare(response, expected[key])
+        if key == "text":
+            check_length(body, response)
         print('PASS', key, response['usage'])
 finally:
     if not loaded:

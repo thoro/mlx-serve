@@ -12,8 +12,9 @@ pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
 
-fn setMaxLength(limits: *decision.Limits, max_positions: u32, value: ?std.json.Value) !void {
-    limits.max_input_tokens = @min(clef.MAX_LENGTH, limits.max_input_tokens);
+fn setMaxLength(limits: *decision.Limits, max_positions: u32, qwen4_moe: bool, value: ?std.json.Value) !void {
+    const ceiling: usize = if (qwen4_moe and max_positions != 0 and value != null) 32768 else clef.MAX_LENGTH;
+    limits.max_input_tokens = @min(ceiling, limits.max_input_tokens);
     if (max_positions != 0) limits.max_input_tokens = @min(max_positions, limits.max_input_tokens);
     const v = value orelse return;
     // Decision JSON preserves numeric literals as text.
@@ -43,7 +44,7 @@ const Backend = struct {
     }
 
     pub fn predict(e: *Engine, a: std.mem.Allocator, model_id: []const u8, body: *const decision.Body, qs: *const clef.Questions, x: Extra, limits: *decision.Limits) ![]u8 {
-        try setMaxLength(limits, e.config.max_position_embeddings, body.get("max_length"));
+        try setMaxLength(limits, e.config.max_position_embeddings, e.config.isQwen4() and e.config.isMoe(), body.get("max_length"));
         return e.predict(a, model_id, body.state, qs, limits.max_input_tokens, x.truncate, x.images);
     }
 
@@ -260,16 +261,16 @@ test "clef plugin: max_length rejects non-integers and values outside the pack's
 test "clef max_length respects the joint head's training window and a lower server limit" {
     for ([_]u32{ 262144, 0 }) |positions| {
         var defaults: decision.Limits = .{};
-        try setMaxLength(&defaults, positions, null);
+        try setMaxLength(&defaults, positions, false, null);
         try testing.expectEqual(16384, defaults.max_input_tokens);
         var exact: decision.Limits = .{};
-        try setMaxLength(&exact, positions, .{ .number_string = "16384" });
+        try setMaxLength(&exact, positions, false, .{ .number_string = "16384" });
         var over: decision.Limits = .{};
-        try testing.expectError(error.BadMaxLength, setMaxLength(&over, positions, .{ .number_string = "16385" }));
+        try testing.expectError(error.BadMaxLength, setMaxLength(&over, positions, false, .{ .number_string = "16385" }));
         try testing.expectEqual(16384, over.max_input_tokens);
     }
     var lower: decision.Limits = .{ .max_input_tokens = 1024 };
-    try testing.expectError(error.BadMaxLength, setMaxLength(&lower, 262144, .{ .number_string = "1025" }));
+    try testing.expectError(error.BadMaxLength, setMaxLength(&lower, 262144, false, .{ .number_string = "1025" }));
     try testing.expectEqual(1024, lower.max_input_tokens);
 }
 
@@ -279,4 +280,28 @@ test "clef refusal names the effective limit without a request body" {
     const req: abi.Request = .{ .body = .{}, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
     _ = Backend.refusal(&req, .{ .max_input_tokens = 523 }, error.TooManyInputTokens);
     try testing.expectEqualStrings("Clef schema and state exceed the 523-token context limit", buf[0..len]);
+}
+
+test "clef max_length can extend a Clef-2 request within both context limits" {
+    var defaults: decision.Limits = .{};
+    try setMaxLength(&defaults, 262144, true, null);
+    try testing.expectEqual(16384, defaults.max_input_tokens);
+    for ([_][]const u8{ "16385", "32768" }) |value| {
+        var wide: decision.Limits = .{};
+        try setMaxLength(&wide, 262144, true, .{ .number_string = value });
+        try testing.expectEqual(try std.fmt.parseInt(usize, value, 10), wide.max_input_tokens);
+        var dense: decision.Limits = .{};
+        try testing.expectError(error.BadMaxLength, setMaxLength(&dense, 262144, false, .{ .number_string = value }));
+    }
+    var lower: decision.Limits = .{ .max_input_tokens = 4096 };
+    try testing.expectError(error.BadMaxLength, setMaxLength(&lower, 262144, true, .{ .number_string = "4097" }));
+    try testing.expectEqual(4096, lower.max_input_tokens);
+    var unknown: decision.Limits = .{};
+    try testing.expectError(error.BadMaxLength, setMaxLength(&unknown, 0, true, .{ .number_string = "16385" }));
+    var short: decision.Limits = .{};
+    try testing.expectError(error.BadMaxLength, setMaxLength(&short, 8192, true, .{ .number_string = "8193" }));
+    try testing.expectEqual(8192, short.max_input_tokens);
+    var high: decision.Limits = .{ .max_input_tokens = 65536 };
+    try testing.expectError(error.BadMaxLength, setMaxLength(&high, 262144, true, .{ .number_string = "32769" }));
+    try testing.expectEqual(32768, high.max_input_tokens);
 }
