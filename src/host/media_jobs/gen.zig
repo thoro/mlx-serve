@@ -564,12 +564,12 @@ pub fn sendJsonMembers(allocator: std.mem.Allocator, conn: *Conn, members: []con
 
 /// SSE sink for a video request. Preview JPEGs are opt-in and require stream.
 pub fn videoStreamCtx(conn: *Conn, allocator: std.mem.Allocator, body: []const u8, want_stream: bool) sse.StreamCtx {
+    if (!want_stream) return .{ .conn = conn, .stream = false, .allocator = allocator };
     const pr = sse.parsePreview(body);
     return .{
         .conn = conn,
-        .stream = want_stream,
         .allocator = allocator,
-        .preview = want_stream and pr.enabled,
+        .preview = pr.enabled,
         .preview_frames = pr.frames,
         .preview_max_side = pr.max_side,
     };
@@ -1894,4 +1894,17 @@ test "jobFailureStatus: a memory failure is a 503, any other failure a 500" {
     mlx.latchErrorForTest("[gather] index out of range");
     try std.testing.expectEqual(@as(u16, 500), jobFailureStatus(error.MlxError));
     _ = mlx.takeError(&buf);
+}
+
+test "clef: the non-streaming context ignores video preview parameters" {
+    var conn: Conn = undefined;
+    const body = "{\"preview\":true,\"preview_frames\":4,\"preview_max_side\":128}";
+    const decision = videoStreamCtx(&conn, testing.allocator, body, false);
+    try testing.expect(!decision.preview);
+    try testing.expectEqual(1, decision.preview_frames);
+    try testing.expectEqual(256, decision.preview_max_side);
+    const video = videoStreamCtx(&conn, testing.allocator, body, true);
+    try testing.expect(video.preview);
+    try testing.expectEqual(4, video.preview_frames);
+    try testing.expectEqual(128, video.preview_max_side);
 }

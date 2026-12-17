@@ -447,13 +447,57 @@ pub fn pleAdvanceSerial(st: *const qwen4_mod.Qwen4State, entry: *SSMCacheEntry, 
     return prev;
 }
 
+/// The scale is shared by every row. Round each possible code once and let
+/// MLX expand the uploaded bytes by indexing the exact BF16 bits.
+fn fp8Embedding(a: std.mem.Allocator, s: mlx.mlx_stream, table: *const qwen4_mod.NgramTable, rows: []const i64, shape: *const [3]c_int) !mlx.mlx_array {
+    const source = table.embedded.?;
+    var lut: [256]u16 = undefined;
+    for (&lut, 0..) |*b, i| b.* = qwen4_mod.bf16Rne(qwen4_mod.NgramTable.fp8Value(@intCast(i), source.scale));
+    const codes = try a.alloc(u8, rows.len * table.dim);
+    defer a.free(codes);
+    for (rows, 0..) |r, i| @memcpy(codes[i * table.dim ..][0..table.dim], source.rowParts(@intCast(r)).weight);
+    const ids = mlx.mlx_array_new_data(codes.ptr, shape, 3, .uint8);
+    defer _ = mlx.mlx_array_free(ids);
+    const values = mlx.mlx_array_new_data(&lut, &.{256}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(values);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_take(&out, values, ids, s));
+    return out;
+}
+
+fn decisionEmbedding(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, tokens: mlx.mlx_array, entry: *SSMCacheEntry, seq_len: c_int) !?mlx.mlx_array {
+    if (!ctx.skip_lm_head or ctx.spec_verify or ctx.batch_slots != null or ctx.ple_defer or self.spec_capture_ssm or !Trunk.gb10() or !mlx.streamOnGpuDevice(self.s)) return null;
+    const st = self.qwen4.?;
+    const table = &st.table.?;
+    if (st.gpu != null or table.embedded == null or table.head_bias != null or (table.fmt != .fp8 and table.fmt != .bf16)) return null;
+    if (mlx.mlx_array_dtype(tokens) != .uint32 or !std.mem.eql(c_int, mlx.getShape(tokens), &.{ 1, seq_len })) return null;
+    const strides = mlx.arrayStridesIfAvailable(tokens) orelse return null;
+    if (strides[1] != 1) return null;
+    const ids = (mlx.mlx_array_data_uint32(tokens) orelse return null)[0..@intCast(seq_len)];
+    // The decision already owns contiguous host-readable ids. Submit the preceding
+    // layers before touching the mapped table, without a cast and eval on their stream.
+    try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(stream, ctx.ssm_entries, true);
+    const rows = try self.allocator.alloc(i64, ids.len * st.hash.n_heads);
+    defer self.allocator.free(rows);
+    const prev = pleAdvanceSerial(st, entry, ids, false);
+    st.hash.rowIds(prev[0 .. st.hash.ngram_size - 1], ids, rows);
+    const shape = [_]c_int{ 1, seq_len, @intCast(table.dim * st.hash.n_heads) };
+    if (table.fmt == .fp8) return try fp8Embedding(self.allocator, self.s, table, rows, &shape);
+    const bits = try self.allocator.alloc(u16, rows.len * table.dim);
+    defer self.allocator.free(bits);
+    if (!table.gatherRawBf16(rows, bits)) unreachable;
+    return mlx.mlx_array_new_data(bits.ptr, &shape, 3, .bfloat16);
+}
+
 /// Qwen4ExpTextPLELayer.forward → the `[B,S,hc*hidden]` addend. Batched
 /// decode hands in the MERGED conv window as `entry.aux_state`.
 pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
     const cfg = &self.config;
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const emb = try self.pleEmbedding(ctx, token_ids, entry, layer, seq_len);
+    const emb = try decisionEmbedding(self, ctx, stream, token_ids, entry, seq_len) orelse
+        try self.pleEmbedding(ctx, token_ids, entry, layer, seq_len);
     defer _ = mlx.mlx_array_free(emb);
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_emb, emb);
 
@@ -1578,4 +1622,33 @@ test "qwen4 decode optimization: batched GPU PLE settles from known ids without 
     try testing.expectEqualSlices(u32, &.{ 7, 11 }, entries[0].ple_prev[0..2]);
     try testing.expectEqualSlices(u32, &.{ 8, 999 }, entries[1].ple_prev[0..2]);
     try testing.expectEqual(std.math.maxInt(u64), x.verify_laps.ple_sync_ns);
+}
+
+test "clef GB10: FP8 row lookup across shards preserves BF16 rounding, signed zero and NaN" {
+    if (!Trunk.gb10()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try @import("ple_table.zig").writeFp8FixtureSized(&td, 64, 128, 0x3e95, &.{31});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try td.dir.realPath(std.Io.Threaded.global_single_threaded.io(), &buf);
+    var table = try qwen4_mod.NgramTable.openEmbedded(buf[0..len], .{ .rows = 64, .dim = 128, .shards = 2 });
+    defer table.close();
+    const rows = try a.alloc(i64, 530 * 16);
+    defer a.free(rows);
+    for (rows, 0..) |*r, i| r.* = @intCast(i * 37 % 64);
+    const shape = [_]c_int{ 1, 530, 2048 };
+    const host = try a.alloc(f32, rows.len * table.dim);
+    defer a.free(host);
+    table.gather(rows, host, 0);
+    const bits = try a.alloc(u16, host.len);
+    defer a.free(bits);
+    for (bits, host) |*b, f| b.* = qwen4_mod.bf16Rne(f);
+    const want = mlx.mlx_array_new_data(bits.ptr, &shape, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(want);
+    const got = try fp8Embedding(a, s, &table, rows, &shape);
+    defer _ = mlx.mlx_array_free(got);
+    try std.testing.expect(try @import("../../sdk/testing/parity.zig").bf16BitEqual(want, got, s));
 }

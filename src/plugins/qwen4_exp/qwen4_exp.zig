@@ -764,17 +764,16 @@ pub const NgramTable = struct {
         self.dequantRow(words, scales, biases, out);
     }
 
+    pub fn fp8Value(code: u8, scale: f32) f32 {
+        const v = embedded_ple.f8e4m3ToBf16(code) orelse return std.math.nan(f32);
+        return bf16ToF32(v) * scale;
+    }
+
     fn dequantRow(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []f32) void {
         if (self.fmt == .fp8) {
             // e4m3 rows times the pack's global weight scale; the NaN code propagates.
             const ws: f32 = self.embedded.?.scale;
-            for (out[0..self.dim], 0..) |*o, i| {
-                const v = embedded_ple.f8e4m3ToBf16(words[i]) orelse {
-                    o.* = std.math.nan(f32);
-                    continue;
-                };
-                o.* = bf16ToF32(v) * ws;
-            }
+            for (out[0..self.dim], 0..) |*o, i| o.* = fp8Value(words[i], ws);
             return;
         }
         if (self.fmt == .bf16) {

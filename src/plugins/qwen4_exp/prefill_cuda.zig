@@ -49,6 +49,26 @@ pub fn denseUpMix(s: mlx.mlx_stream, act: Array, w: Array, normed: Array) !?Arra
     return try launch(&mix_kernel, "qwen4_up_mix", &.{ "act", "w", "normed" }, body, header, s, &.{ act, w, normed }, &.{ 1, a[1], 2048 }, grid);
 }
 
+var mask_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+pub const mask_max_blocks = 4096;
+const mask_ratio = 4;
+const mask_top_k = 512;
+
+/// The sm_121 parity test covers the full Clef prefill geometry. One byte
+/// of shared memory per complete block bounds the supported context.
+pub fn supportsQsaMask(n: c_int, blocks: c_int, ratio: c_int, k: c_int) bool {
+    return ratio == mask_ratio and k == mask_top_k and blocks > k and
+        blocks == @divTrunc(n, mask_ratio) and n <= mask_max_blocks * mask_ratio;
+}
+
+pub fn qsaMask(s: mlx.mlx_stream, picks: Array) !Array {
+    const sh = mlx.getShape(picks);
+    std.debug.assert(sh.len == 3 and sh[0] == 1 and supportsQsaMask(sh[1], sh[2], mask_ratio, mask_top_k));
+    const header = std.fmt.comptimePrint("constexpr int maskRatio = {d}, maskTopK = {d}, maskMaxBlocks = {d};\n", .{ mask_ratio, mask_top_k, mask_max_blocks });
+    const body = source("plugins/qwen4_exp/kernels/clef_qsa_mask.cu");
+    return launch(&mask_kernel, "clef_qsa_mask", &.{"picks"}, body, header, s, &.{picks}, &.{ 1, 1, sh[1], sh[1] }, .{ sh[1], 1 });
+}
+
 /// The route sort supplies one valid token index per assignment, with repetition.
 pub fn gatherDenseRows(s: mlx.mlx_stream, x: Array, rows: Array) !?Array {
     if (!Trunk.gb10() or !mlx.streamOnGpuDevice(s)) return null;
