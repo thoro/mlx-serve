@@ -25,6 +25,15 @@ fn canFuse(m: *const trunk.Model, layer: *const trunk.Layer, row: Array) bool {
 }
 
 pub fn warmPrompt(m: *trunk.Model) !usize {
+    const variants = try warmVariants(m);
+    if (m.pair_rotation.len == 0) return variants;
+    const saved = m.pair_options;
+    defer m.pair_options = saved;
+    prefill.Rotation.off(&m.pair_options);
+    return variants + try warmVariants(m);
+}
+
+fn warmVariants(m: *trunk.Model) !usize {
     const glm = @import("glm5_next.zig");
     const ops = @import("../../mlx/ops.zig");
     const opts = m.pair_options;
@@ -109,21 +118,18 @@ pub fn warmPrompt(m: *trunk.Model) !usize {
     const mhc = [_]Array{ mix, c.x, try g.adopt(try glm.expandPair(m.s, x, stream, &c)) };
     try ops.evalMany(&mhc);
     count += mhc.len;
-    if (opts.oneMhc(fp.max_rows, m.c.hidden_size, false) != .off and mlx.mlx_array_dtype(m.layers[0].input_norm) == .bfloat16) {
-        for ([_]bool{ true, false }) |counter| {
-            var next: ?glm.Collapsed = null;
-            defer if (next) |*v| v.deinit();
-            try ops.eval(try g.adopt(try glm.expandNorm(m.s, x, stream, &c, w.pair_fn orelse return error.GlmDtype, m.c.rms_norm_eps, .{
-                .scale = w.scale,
-                .base = w.base,
-                .nw = m.layers[0].input_norm,
-                .iters = m.c.dsv4_hc_sinkhorn_iters,
-                .hc_eps = m.c.dsv4_hc_eps,
-                .counter = counter,
-                .next = &next,
-            })));
-            count += 1;
-        }
+    if (opts.oneMhc(fp.max_rows, m.c.hidden_size, false) and mlx.mlx_array_dtype(m.layers[0].input_norm) == .bfloat16) {
+        var next: ?glm.Collapsed = null;
+        defer if (next) |*v| v.deinit();
+        try ops.eval(try g.adopt(try glm.expandNorm(m.s, x, stream, &c, w.pair_fn orelse return error.GlmDtype, m.c.rms_norm_eps, .{
+            .scale = w.scale,
+            .base = w.base,
+            .nw = m.layers[0].input_norm,
+            .iters = m.c.dsv4_hc_sinkhorn_iters,
+            .hc_eps = m.c.dsv4_hc_eps,
+            .next = &next,
+        })));
+        count += 1;
     } else if (opts.fuseMhc(fp.max_rows, m.c.hidden_size)) {
         var next: ?Array = null;
         defer if (next) |v| {
@@ -276,6 +282,11 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
+    if (m.pair_rotation.start(st.slots.positions[0], f.rows, &m.pair_options)) |arm| {
+        @import("../../sdk/util/log.zig").info("[glm5-rotate] rank={d} n={d} arm={s} rows={d}\n", .{
+            m.dist.?.rank, m.pair_rotation.n, @tagName(arm), f.rows,
+        });
+    }
     var profile: Profile = undefined;
     const pipelined = m.pair_options.pipelined(f.rows);
     if (f.rows > 1) {
@@ -296,13 +307,13 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.combine(span),
             @tagName(mode.kernel(0)),
             @tagName(mode.dense()),
-            opts.oneMhc(span, m.c.hidden_size, false) == .off and opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
+            !opts.oneMhc(span, m.c.hidden_size, false) and opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
             opts.tiled,
             pipelined,
             pipelined and opts.checkpoint_order,
-            span > 16 and m.kda.pair_plan != null,
+            span > 16 and m.pairPlan() != null,
             opts.pairedDown(mode),
-            span > 16 and m.kda.pair_plan != null and m.kda.pair_plan.?.single,
+            span > 16 and m.pairPlan() != null and m.pairPlan().?.single,
         });
         if (opts.profile) {
             profile = .{};
@@ -325,10 +336,10 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         m.dist.?.rank,          st.slots.positions[0],    f.rows,                  m.pair_options.wide_groups, m.pair_calls.wide_quant,
         m.pair_calls.wide_norm, m.pair_options.keep_lift, m.pair_calls.kept_lifts,
     });
-    if (f.rows > 1 and (m.pair_options.kda_window or m.pair_options.mhc_one)) {
+    if (f.rows > 1 and (m.pair_rotation.len != 0 or m.pair_options.kda_window or m.pair_options.mhc_one)) {
         const calls = m.pair_calls;
-        @import("../../sdk/util/log.zig").info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d} mhc_counter={d}\n", .{
-            m.dist.?.rank, st.slots.positions[0], f.rows, calls.kda_window, calls.mhc_one, calls.mhc_counter,
+        @import("../../sdk/util/log.zig").info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d}\n", .{
+            m.dist.?.rank, st.slots.positions[0], f.rows, calls.kda_window, calls.mhc_one,
         });
     }
     if (f.rows > 1) @import("../../sdk/util/log.zig").info("[glm5-router] rank={d} pos={d} rows={d} enabled={} fused_calls={d}\n", .{
@@ -361,4 +372,17 @@ test "glm5_next pair: only 17+ row spans reuse packed inputs and consume F32 sum
 
 test {
     _ = router;
+}
+
+test "glm5_next pair: a warmed single-head plan only runs on selected prompts" {
+    var m: trunk.Model = undefined;
+    m.pair_options = .{};
+    m.kda.pair_plan = .{ .ntg = 160, .rows = 26, .single = true };
+    const flag = @import("../../env.zig").override(.GLM5_TP_ROTATE, "single,off,all,route");
+    defer flag.restore();
+    m.pair_rotation = try prefill.Rotation.read();
+    for ([_]bool{ true, false, true, false }) |active| {
+        _ = m.pair_rotation.start(0, 4096, &m.pair_options);
+        try std.testing.expectEqual(active, m.pairPlan() != null);
+    }
 }

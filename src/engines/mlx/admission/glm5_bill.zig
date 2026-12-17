@@ -575,3 +575,19 @@ test "GLM bill: reserve the retained BF16 key and value prefix per live pair win
         }
     }
 }
+
+test "GLM bill: rotation reserves the dense lift only when an arm uses it" {
+    const env = @import("../../../env.zig");
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const fixed = env.override(.GLM5_TP_KEEP_LIFT, "0");
+    defer fixed.restore();
+    const base = pairScratch(&cfg, 4096);
+    for ([_][:0]const u8{ "off,route", "off,lift", "all,off" }, 0..) |list, i| {
+        const rotate = env.override(.GLM5_TP_ROTATE, list);
+        defer rotate.restore();
+        try std.testing.expectEqual(base + @as(u64, if (i == 0) 0 else 2048 * 32 * 256 * 4), pairScratch(&cfg, 4096));
+    }
+}

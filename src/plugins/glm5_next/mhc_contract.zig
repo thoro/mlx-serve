@@ -31,7 +31,6 @@ const Case = struct {
     launch: *const metal.Launch = &launch,
     control: bool,
     one: bool = false,
-    counter: bool = false,
     base: [24]f64 = undefined,
     nw: [4096]f64 = undefined,
     z: spec.Shape = undefined,
@@ -47,7 +46,7 @@ const Case = struct {
         if (z.n != 24 or z.k % 64 != 0) return null;
         const rows: c_int = @intCast(z.rows);
         const d: c_int = @intCast(z.k / 4);
-        var g = metal.Geometry{ .grid = .{ @divTrunc(rows + 7, 8) * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ hc.mixesGroups(rows) * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
         if (c.one) {
             if (d > 4096 or @rem(d, 128) != 0) return null;
             g.out(&.{ 1, rows, d }, .bfloat16);
@@ -65,12 +64,6 @@ const Case = struct {
             g.out(&.{ 1, rows, 4, 4 }, .float32);
             g.int("ITERS", 20);
             g.int("EPS_INT", 1000);
-            if (c.counter) {
-                g.grid[0] = 160 * 256;
-                g.out(&.{1}, .uint32);
-                g.unread = 1 << 4;
-                g.poison = 0;
-            }
         }
         return g;
     }
@@ -314,18 +307,16 @@ fn repeatRows(g: *Graph, a: Array, rows: c_int) !Array {
     return g.sliceAxis(try g.reshape(v, dims[0..sh.len]), 1, 0, rows);
 }
 
-fn oneLaunch(comptime counter: bool) metal.Launch {
-    return .{
-        .name = if (counter) "glm5_hc_one_counter" else "glm5_hc_one",
-        .inputs = hc.one_inputs,
-        .outputs = hc.oneOutputs(counter),
-        .source = hc.MIXES_SOURCE,
-        .header = hc.oneHeader(counter),
-        .tg_bytes = 8112,
-        .m1 = 256,
-        .m2 = 256,
-    };
-}
+const one_launch = metal.Launch{
+    .name = "glm5_hc_one",
+    .inputs = hc.one_inputs,
+    .outputs = hc.one_outputs,
+    .source = hc.MIXES_SOURCE,
+    .header = hc.one_header,
+    .tg_bytes = 8112,
+    .m1 = 256,
+    .m2 = 256,
+};
 
 fn normCount(z: spec.Shape) usize {
     return streamCount(z) / 4;
@@ -335,24 +326,19 @@ fn gateCount(z: spec.Shape) usize {
     return z.rows * 20;
 }
 
-const one_launches = [_]metal.Launch{ oneLaunch(false), oneLaunch(true) };
-
 fn registerOne(set: *kc.Set) !void {
-    inline for (.{ false, true }) |counter| {
-        inline for (.{ false, true }) |plant| {
-            const l = &one_launches[@intFromBool(counter)];
-            try set.add(Case, .{ .rig = metal.Rig.init(set.a), .launch = l, .control = plant, .one = true, .counter = counter }, .{
-                .name = "glm5_next pair: one-launch mHC" ++ (if (counter) " counter" else " plain") ++ (if (plant) " unrounded" else ""),
-                .accum = .f32,
-                .depth = depth,
-                .ops = 128,
-                .out = .bf16,
-                .outs = &.{ .{ .elem = .bf16, .count = normCount }, .{ .elem = .bf16, .count = streamCount }, .{ .elem = .f32, .count = gateCount } },
-                .replaces = "expand, mixes, collapse and RMS norm",
-                .tiles = .{ .{ .size = 8, .min = 17 }, .{}, .{} },
-                .served = &.{ .{ .rows = 17, .n = 24, .k = 512 }, .{ .rows = 35, .n = 24, .k = 16384 } },
-            }, if (plant) .shapes else null);
-        }
+    inline for (.{ false, true }) |plant| {
+        try set.add(Case, .{ .rig = metal.Rig.init(set.a), .launch = &one_launch, .control = plant, .one = true }, .{
+            .name = "glm5_next pair: one-launch mHC" ++ (if (plant) " unrounded" else ""),
+            .accum = .f32,
+            .depth = depth,
+            .ops = 128,
+            .out = .bf16,
+            .outs = &.{ .{ .elem = .bf16, .count = normCount }, .{ .elem = .bf16, .count = streamCount }, .{ .elem = .f32, .count = gateCount } },
+            .replaces = "expand, mixes, collapse and RMS norm",
+            .tiles = .{ .{ .size = 8, .min = 17 }, .{}, .{} },
+            .served = &.{ .{ .rows = 17, .n = 24, .k = 512 }, .{ .rows = 35, .n = 24, .k = 16384 } },
+        }, if (plant) .shapes else null);
     }
 }
 
@@ -363,8 +349,8 @@ pub fn checkOne() !void {
     try registerOne(&set);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
-    try t.expectEqual(2, tally.passed);
-    try t.expectEqual(2, tally.caught);
+    try t.expectEqual(1, tally.passed);
+    try t.expectEqual(1, tally.caught);
     for (set.kernels.items) |k| {
         if (k.control != null) continue;
         const c: *Case = @ptrCast(@alignCast(k.ctx));
@@ -379,7 +365,6 @@ pub fn checkOne() !void {
                 .nw = c.args[9],
                 .iters = 20,
                 .hc_eps = 1e-6,
-                .counter = c.counter,
                 .next = &next,
             });
             defer _ = mlx.mlx_array_free(stream);
@@ -387,7 +372,6 @@ pub fn checkOne() !void {
             try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{ next.?.x, stream, next.?.post, next.?.comb }));
         }
         for ([_]c_int{ 17, 35, 1023, 2048, 2049, 4096, 8192 }) |rows| {
-            if (c.counter != (rows < 4096)) continue;
             for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }, 0..) |dt, direction| {
                 try t.expect(try c.prepare(.{ .rows = 35, .n = 24, .k = 16384 }, .random, 151 + direction));
                 var g = Graph.init(t.allocator, s);
@@ -409,7 +393,6 @@ pub fn checkOne() !void {
                     .nw = c.args[9],
                     .iters = 20,
                     .hc_eps = 1e-6,
-                    .counter = c.counter,
                     .next = &next,
                 }));
                 defer next.?.deinit();

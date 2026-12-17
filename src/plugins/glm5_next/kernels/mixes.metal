@@ -15,16 +15,7 @@ threadgroup float rowss[8];
 threadgroup float mx[8][MIX];
 threadgroup float pre[8][HC];
 #endif
-#if COUNTER
-threadgroup uint job;
-for (;;) {
-    if (tid == 0) job = atomic_fetch_add_explicit((device atomic_uint*)counter, 1u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint tg = job;
-    if (int(tg) * 8 >= rows) break;
-#else
 const uint tg = threadgroup_position_in_grid.x;
-#endif
 const int r = int(tg) * 8 + mr;
 const bool rv = r < rows;
 #ifdef GLM5_EXPAND
@@ -146,8 +137,4 @@ if (gr < rows) {
         ((device T4*)(normed + (size_t)gr * D))[i] = out;
     }
 }
-#if COUNTER
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-#endif
 #endif

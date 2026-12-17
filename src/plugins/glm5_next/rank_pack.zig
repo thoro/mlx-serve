@@ -95,13 +95,14 @@ pub fn release(c: anytype, w: Widths, vision: bool) !Options {
     if (c.dist_span != null or c.dist_dsv41 != null or c.stream_experts_override != null or c.expert_bank)
         return error.GlmRankGeometry;
     const env = @import("../../env.zig");
+    const rotation = try @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").read();
     return .{
         .sh = w.sh,
         .experts = c.num_experts,
         .vision = vision and c.has_vision,
         .mtp = c.mtp_override,
-        .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
-        .mhc_one = env.on(.GLM5_TP_MHC_ONE),
+        .route_fuse = if (rotation.len == 0) env.on(.GLM5_TP_ROUTE_FUSE) else rotation.uses(.route),
+        .mhc_one = if (rotation.len == 0) env.on(.GLM5_TP_MHC_ONE) else rotation.uses(.mhc),
     };
 }
 

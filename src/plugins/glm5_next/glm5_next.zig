@@ -85,17 +85,9 @@ pub fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, e
 }
 
 pub const one_inputs: []const [*:0]const u8 = &.{ "res", "fn", "params", "eps", "x", "post", "comb", "scale", "base", "nw" };
-const one_outputs = [_][*:0]const u8{ "normed", "stream", "post_o", "comb_o", "counter" };
-var one_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
-
-pub fn oneOutputs(counter: bool) []const [*:0]const u8 {
-    return one_outputs[0..if (counter) @as(usize, 5) else 4];
-}
-
-pub fn oneHeader(counter: bool) [:0]const u8 {
-    const header = fused_header ++ GATES_HEADER ++ "\n#define GLM5_ONE 1\n";
-    return if (counter) header ++ "#define COUNTER 1\n" else header ++ "#define COUNTER 0\n";
-}
+pub const one_outputs: []const [*:0]const u8 = &.{ "normed", "stream", "post_o", "comb_o" };
+pub const one_header = fused_header ++ GATES_HEADER ++ "\n#define GLM5_ONE 1\n";
+var one_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const NextNorm = struct {
     scale: mlx.mlx_array,
@@ -103,7 +95,6 @@ pub const NextNorm = struct {
     nw: mlx.mlx_array,
     iters: u32,
     hc_eps: f32,
-    counter: bool,
     next: *?Collapsed,
 };
 
@@ -127,22 +118,26 @@ pub fn expandMixes(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c
     return mixesMetal(s, stream, fn_rows, eps, true, .{ .x = x, .gates = c, .next = next });
 }
 
+// MLX applies an initial value to every output, including the full expanded stream.
+pub fn mixesGroups(rows: c_int) c_int {
+    return @divTrunc(rows + 7, 8);
+}
+
 fn mixesMetal(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32, pair: bool, expansion: ?Expansion) !mlx.mlx_array {
     const sh = mlx.getShape(stream);
     const rows = sh[0] * sh[1];
     const fused = expansion != null;
     const norm = if (expansion) |e| e.norm else null;
-    const counter = norm != null and norm.?.counter;
-    const slot = if (norm != null) &one_kernels[@intFromBool(counter)] else if (fused) &fused_kernel else &mixes_kernel;
+    const slot = if (norm != null) &one_kernel else if (fused) &fused_kernel else &mixes_kernel;
     const kern = slot.* orelse blk: {
         const ins: []const [*:0]const u8 = if (norm != null) one_inputs else if (fused) fused_inputs else &.{ "stream", "fn", "params", "eps" };
-        const outs: []const [*:0]const u8 = if (norm != null) oneOutputs(counter) else if (fused) fused_outputs else &.{"mixes"};
+        const outs: []const [*:0]const u8 = if (norm != null) one_outputs else if (fused) fused_outputs else &.{"mixes"};
         const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const name = if (norm != null) (if (counter) "glm5_hc_one_counter" else "glm5_hc_one") else if (fused) "glm5_hc_expand_mixes" else "glm5_hc_mixes";
-        const header = if (norm != null) oneHeader(counter) else if (fused) fused_header else mixes_header;
+        const name = if (norm != null) "glm5_hc_one" else if (fused) "glm5_hc_expand_mixes" else "glm5_hc_mixes";
+        const header = if (norm != null) one_header else if (fused) fused_header else mixes_header;
         const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, MIXES_SOURCE, header.ptr, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         slot.* = k;
@@ -159,7 +154,7 @@ fn mixesMetal(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], sh[3] }, 3, .bfloat16))
     else
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], MIX }, 3, .float32));
-    const groups = if (counter) 160 else @divTrunc(rows + 7, 8);
+    const groups = mixesGroups(rows);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, groups * 32 * MIXES_SG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * MIXES_SG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(stream)));
@@ -181,10 +176,6 @@ fn mixesMetal(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], HC, HC }, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", @intCast(n.iters)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS_INT", @intFromFloat(@round(n.hc_eps / 1e-9))));
-        if (counter) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .uint32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_init_value(cfg, 0));
-        }
     }
     const iv = mlx.mlx_vector_array_new_data(&inputs, if (norm != null) 10 else if (fused) 7 else 4);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -2515,4 +2506,9 @@ test "hcRowsServes: a width the kernel's pairs cannot split stays on the compose
         // Each threadgroup's slice (d/4) must be even: the h stores go in bf16/f16 pairs.
         try testing.expectEqual(c[1], hcRowsServes(s, &.{ 1, 1, HC, d }, .float16, fn_rows, nw));
     }
+}
+
+test "glm5_next pair: one mHC group per eight rows including the tail" {
+    for ([_]c_int{ 17, 35, 1023, 2048, 2049, 3072, 4096, 8192 }, [_]c_int{ 3, 5, 128, 256, 257, 384, 512, 1024 }) |rows, groups|
+        try std.testing.expectEqual(groups, mixesGroups(rows));
 }

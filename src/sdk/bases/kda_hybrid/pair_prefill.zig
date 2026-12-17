@@ -7,6 +7,8 @@ const fp = @import("../../quant/fp8_dynamic.zig");
 const log = @import("../../util/log.zig");
 const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 
+pub const Rotation = @import("pair_rotation.zig");
+
 pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
@@ -32,6 +34,18 @@ pub const Options = struct {
 
     /// Admission reads the schedule before the device probe.
     pub fn schedule() Options {
+        return baseSchedule().forRotation();
+    }
+
+    fn forRotation(o: Options) Options {
+        if (Rotation.raw().len == 0) return o;
+        const rotation = Rotation.read() catch return o; // Invalid settings fail validation before load.
+        var opts = o;
+        rotation.prepare(&opts);
+        return opts;
+    }
+
+    fn baseSchedule() Options {
         return .{
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .no_drain = env.on(.GLM5_TP_NO_DRAIN),
@@ -45,8 +59,8 @@ pub const Options = struct {
     }
 
     pub fn read() Options {
-        const sched = schedule();
-        return .{
+        const sched = baseSchedule();
+        return (Options{
             .bf16 = env.on(.GLM5_TP_BF16),
             .overlap = sched.overlap,
             .no_drain = sched.no_drain,
@@ -68,10 +82,11 @@ pub const Options = struct {
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
-        };
+        }).forRotation();
     }
 
     pub fn validate(o: Options) !void {
+        _ = try Rotation.read();
         if (o.tiled and !(o.direct and o.split_banks)) return error.GlmTiledNeedsDirectSplit;
     }
 
@@ -87,9 +102,8 @@ pub const Options = struct {
         return o.down_2x2 and o.tiled and mode == .split;
     }
 
-    pub fn oneMhc(o: Options, rows: u32, width: u32, last: bool) enum { off, counter, plain } {
-        if (!o.mhc_one or last or rows <= 1024 or width == 0 or width > 4096 or width % 128 != 0) return .off;
-        return if (rows < 4096) .counter else .plain;
+    pub fn oneMhc(o: Options, rows: u32, width: u32, last: bool) bool {
+        return o.mhc_one and !last and rows > 1024 and width > 0 and width <= 4096 and width % 128 == 0;
     }
 
     pub fn fuseMhc(o: Options, rows: u32, width: u32) bool {
@@ -431,14 +445,15 @@ test "glm5_next pair: one-launch mHC chooses each span independently through the
     const t = std.testing;
     const o = Options{ .mhc_one = true, .mhc_fuse = true, .overlap = true };
     const a = o.split(2049);
-    try t.expectEqual(.off, o.oneMhc(a, 4096, false));
-    try t.expectEqual(.counter, o.oneMhc(2049 - a, 4096, false));
-    try t.expectEqual(.counter, o.oneMhc(4095, 4096, false));
-    try t.expectEqual(.plain, o.oneMhc(4096, 4096, false));
-    try t.expectEqual(.off, o.oneMhc(8192, 4096, true));
-    try t.expectEqual(.off, o.oneMhc(8192, 4097, false));
-    try t.expectEqual(.off, (Options{ .mhc_fuse = true }).oneMhc(8192, 4096, false));
-    try t.expectEqual(.plain, (Options{ .mhc_one = true }).oneMhc(8192, 128, false));
+    try t.expect(!o.oneMhc(a, 4096, false));
+    try t.expect(o.oneMhc(2049 - a, 4096, false));
+    for ([_]u32{ 2048, 3072 }) |span| try t.expect(o.oneMhc(span, 4096, false));
+    try t.expect(o.oneMhc(4095, 4096, false));
+    try t.expect(o.oneMhc(4096, 4096, false));
+    try t.expect(!o.oneMhc(8192, 4096, true));
+    try t.expect(!o.oneMhc(8192, 4097, false));
+    try t.expect(!(Options{ .mhc_fuse = true }).oneMhc(8192, 4096, false));
+    try t.expect((Options{ .mhc_one = true }).oneMhc(8192, 128, false));
 }
 
 test "glm5_next pair: each prefill switch owns one distinct hello bit" {
@@ -461,4 +476,75 @@ test "glm5_next pair: lift reuse requires two spans straddling the dense limit" 
         try std.testing.expectEqual(0, (Options{ .overlap = true }).liftPrefix(rows, 2048, 4));
         try std.testing.expectEqual(0, (Options{ .keep_lift = true }).liftPrefix(rows, 2048, 4));
     }
+}
+
+test "glm5_next pair: rotation prepares the union and changes only at prompt boundaries" {
+    const t = std.testing;
+    const base = (Options{}).wire();
+    const list = "off,route,mhc,groups,single,window,down,lift,all,off2";
+    const rotate = env.override(.GLM5_TP_ROTATE, list ++ "," ++ list ++ "," ++ list ++ "," ++ list);
+    defer rotate.restore();
+    const union_bits = 8192 | 2048 | 16384 | 512 | 1024 | 256 | 32768;
+    try t.expectEqual(base | union_bits, Options.read().wire());
+    try t.expect(Options.schedule().keep_lift);
+    var opts = Options{ .overlap = true, .checkpoint_order = true, .keep_pool = true, .mhc_fuse = true };
+    const fixed = opts.wire();
+    var a = try Rotation.read();
+    var b = try Rotation.read();
+    try t.expectEqual(40, a.len);
+    for (0..5) |_| {
+        for ([_]i32{ 0, 8192, 2048, 16384, 512, 1024, 256, 32768, union_bits, 0 }, std.enums.values(Rotation.Arm)) |bits, arm| {
+            for ([_]*Rotation{ &a, &b }) |r| {
+                for ([_]u32{ 1, 16, 2049 }) |n| {
+                    try t.expectEqual(.off, r.start(0, n, &opts).?);
+                    try t.expectEqual(fixed, opts.wire());
+                }
+                try t.expectEqual(arm, r.start(0, 16384, &opts).?);
+                try t.expectEqual(fixed | bits, opts.wire());
+                try t.expect(r.start(16384, 2049, &opts) == null);
+                try t.expect(r.start(18433, 1, &opts) == null);
+                try t.expectEqual(fixed | bits, opts.wire());
+                try t.expect(opts.mhc_fuse);
+            }
+        }
+    }
+}
+
+test "glm5_next pair: rotation rejects unknown arms and profiling, empty preserves fixed options" {
+    const t = std.testing;
+    for ([_][:0]const u8{ "pool", "kda160", "off,", "route,,down", "other" }) |invalid| {
+        const bad = env.override(.GLM5_TP_ROTATE, invalid);
+        defer bad.restore();
+        try t.expectError(error.GlmRotationArm, Options.read().validate());
+    }
+    const route = env.override(.GLM5_TP_ROUTE_FUSE, "1");
+    defer route.restore();
+    const rotate = env.override(.GLM5_TP_ROTATE, "");
+    defer rotate.restore();
+    var opts = Options.read();
+    var r = try Rotation.read();
+    try t.expect(r.start(0, 17, &opts) == null);
+    try t.expect(opts.route_fuse);
+    const active = env.override(.GLM5_TP_ROTATE, "mhc,off,mhc");
+    defer active.restore();
+    const only = Options.read();
+    try t.expect(only.mhc_one and !only.route_fuse and !only.keep_lift);
+    const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
+    defer profile.restore();
+    try t.expectError(error.GlmRotationProfile, Options.read().validate());
+}
+
+test "glm5_next pair: rotation refuses direct profiling and overlong lists" {
+    const t = std.testing;
+    var long: [1027:0]u8 = undefined;
+    for (0..256) |i| long[4 * i ..][0..4].* = "off,".*;
+    long[1024..].* = "off".*;
+    const too_many = env.override(.GLM5_TP_ROTATE, &long);
+    defer too_many.restore();
+    try t.expectError(error.GlmRotationTooLong, Rotation.read());
+    const list = env.override(.GLM5_TP_ROTATE, "off,all");
+    defer list.restore();
+    const profile = env.override(.GLM5_TP_PROFILE, "1");
+    defer profile.restore();
+    try t.expectError(error.GlmRotationProfile, Options.read().validate());
 }

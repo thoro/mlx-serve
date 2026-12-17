@@ -440,7 +440,7 @@ fn Pair(comptime Rank: type) type {
             current = p;
             if (Rank == Metal) for (&p.ranks) |*rank| {
                 const m: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
-                m.pair_options = p.options;
+                if (m.pair_rotation.n == 0) m.pair_options = p.options;
             };
             p.other_logits = try t.allocator.alloc(Scores, scores.len);
             defer t.allocator.free(p.other_logits);
@@ -999,9 +999,9 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load and p
         .{ .tiled = false, .warm = 16 },
         .{ .warm = 13 },
         .{ .paired = true, .warm = 14 },
-        .{ .window_one = true, .warm = 15 },
+        .{ .window_one = true, .warm = 14 },
         .{ .paired = true, .route = true, .warm = 14 },
-        .{ .paired = true, .route = true, .window_one = true, .warm = 16 },
+        .{ .paired = true, .route = true, .window_one = true, .warm = 15 },
     }) |v| {
         const window = env.override(.GLM5_TP_KDA_WINDOW, if (v.window_one) "1" else "0");
         defer window.restore();
@@ -1130,7 +1130,59 @@ test "glm5_next pair: wide groups and DSA lift reuse preserve logits, greedy IDs
     try expectPromptParity(.reuse);
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !void {
+test "glm5_next pair: rotation preserves every logit and catches swapped expert tiles" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
+    const pending = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(pending);
+    try expectPromptParity(.rotate);
+}
+
+fn expectRotation(pair: *Pair(Metal), tokens: []const u32) !void {
+    const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
+    const Arm = @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").Arm;
+    const reference = try t.allocator.alloc(Scores, tokens.len);
+    defer t.allocator.free(reference);
+    const actual = try t.allocator.alloc(Scores, tokens.len);
+    defer t.allocator.free(actual);
+    for (&pair.ranks) |*rank| {
+        const m: *Model = @ptrCast(@alignCast(rank.model));
+        try t.expect(m.layers[3].pair_router != null and m.layers[3].ffn_hc.?.pair_fn != null);
+        @constCast(m.c).dsa_index_topk = 2048;
+    }
+    for (std.enums.values(Arm), 0..) |arm, i| {
+        try resetPair(pair);
+        try pair.run(tokens, if (i == 0) reference else actual);
+        if (i != 0) try t.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(actual));
+        for (&pair.ranks) |*rank| {
+            const m: *const Model = @ptrCast(@alignCast(rank.model));
+            const calls = m.pair_calls;
+            try t.expectEqual(i + 1, m.pair_rotation.n);
+            // The fixture's three-expert router falls back even with the BF16 table.
+            try t.expectEqual(arm == .route or arm == .all, m.pair_options.route_fuse);
+            try t.expectEqual(0, m.pair_fused_routes);
+            try t.expectEqual(@as(u32, if (arm == .mhc or arm == .all) 14 else 0), calls.mhc_one);
+            try t.expectEqual(@as(u32, if (arm == .window or arm == .all) 6 else 0), calls.kda_window);
+            try t.expectEqual(@as(u32, if (arm == .groups or arm == .all) 6 else 0), calls.wide_norm);
+            try t.expectEqual(@as(u32, if (arm == .groups or arm == .all) 26 else 0), calls.wide_quant);
+            try t.expectEqual(@as(u32, @intFromBool(arm == .lift or arm == .all)), calls.kept_lifts);
+        }
+    }
+    const model: *Model = @ptrCast(@alignCast(pair.ranks[0].model));
+    const bank = &model.layers[3].mlp.moe.down.w;
+    const saved = bank.*;
+    try t.expectEqual(5, mlx.getShape(saved).len);
+    var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, model.s);
+    defer g.deinit();
+    bank.* = try g.concat(&.{ try g.sliceAxis(saved, 0, 1, 2), try g.sliceAxis(saved, 0, 0, 1), try g.sliceAxis(saved, 0, 2, 3) }, 0);
+    defer bank.* = saved;
+    try resetPair(pair);
+    try pair.run(tokens, actual);
+    try t.expect(model.pair_options.down_2x2);
+    try t.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(actual)));
+}
+
+fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1147,6 +1199,9 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !voi
     var loaded: usize = 0;
     defer for (0..loaded) |i| pairs[i / 2].ranks[i % 2].close();
     for (&pairs, 0..) |*p, arm| {
+        if (comparison == .rotate and arm == 1) break;
+        const rotation = env.override(.GLM5_TP_ROTATE, if (comparison == .rotate) "off,route,mhc,groups,single,window,down,lift,all,off2,down" else "");
+        defer rotation.restore();
         const one = env.override(.GLM5_TP_MHC_ONE, if (comparison == .kernels and arm == 1) "1" else "0");
         defer one.restore();
         p.* = .{
@@ -1158,7 +1213,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !voi
                 .bf16 = true,
                 .overlap = true,
                 .no_drain = comparison != .pipeline or arm == 1,
-                .checkpoint_order = comparison == .kernels or comparison == .reuse or (comparison == .order and arm == 1),
+                .checkpoint_order = comparison == .kernels or comparison == .reuse or comparison == .rotate or (comparison == .order and arm == 1),
                 .direct = direct,
                 .tiled = direct,
                 .split_banks = true,
@@ -1179,6 +1234,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !voi
     var tokens: [8192 + 35]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
     if (comparison == .reuse) {
         const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
         for (&pairs) |*p| for (&p.ranks) |*rank| {
@@ -1230,7 +1286,6 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse }) !voi
                     try t.expectEqual(@as(u32, if (window and n > 1) 6 else 0), model.pair_calls.kda_window);
                     const calls: u32 = if (!one or n == 1) 0 else if (n == 2049) 7 else 14;
                     try t.expectEqual(calls, model.pair_calls.mhc_one);
-                    try t.expectEqual(calls, model.pair_calls.mhc_counter);
                 }
             }
         }

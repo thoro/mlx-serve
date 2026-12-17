@@ -200,6 +200,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     if (dist) |d| {
         m.dist = d.*;
         m.pair_options = opts;
+        m.pair_rotation = try @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").read();
         if (mlx.streamIsGpu(m.s)) {
             const timer = @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
             const count = try @import("pair.zig").warmPrompt(m);

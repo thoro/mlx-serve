@@ -302,24 +302,22 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
     const last = !attn and li + 1 == cfg.num_hidden_layers;
-    const mode = m.pair_options.oneMhc(@intCast(seq_len), cfg.hidden_size, last);
+    const one_launch = m.pair_options.oneMhc(@intCast(seq_len), cfg.hidden_size, last);
     const res = if (m.dist == null)
         try glm5.expand(m.s, out, stream.*, &c)
-    else if (!last and (mode != .off or m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size)) and mlx.streamIsGpu(m.s)) blk: {
+    else if (!last and (one_launch or m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size)) and mlx.streamIsGpu(m.s)) blk: {
         const next = if (attn) lw.ffn_hc.? else m.layers[li + 1].attn_hc.?;
         const nw = if (attn) lw.post_norm else m.layers[li + 1].input_norm;
-        if (mode != .off and mlx.mlx_array_dtype(nw) == .bfloat16 and mlx.mlx_array_dtype(stream.*) == .bfloat16) {
+        if (one_launch and mlx.mlx_array_dtype(nw) == .bfloat16 and mlx.mlx_array_dtype(stream.*) == .bfloat16) {
             const expanded = try glm5.expandNorm(m.s, out, stream.*, &c, next.pair_fn orelse return error.GlmDtype, cfg.rms_norm_eps, .{
                 .scale = next.scale,
                 .base = next.base,
                 .nw = nw,
                 .iters = cfg.dsv4_hc_sinkhorn_iters,
                 .hc_eps = cfg.dsv4_hc_eps,
-                .counter = mode == .counter,
                 .next = &ready.normed,
             });
             m.pair_calls.mhc_one += 1;
-            m.pair_calls.mhc_counter += @intFromBool(mode == .counter);
             break :blk expanded;
         }
         if (m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size))

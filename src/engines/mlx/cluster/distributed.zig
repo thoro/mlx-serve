@@ -672,14 +672,17 @@ fn mib(b: u64) i32 {
     return @intCast(@min(b >> 20, std.math.maxInt(i32)));
 }
 
-/// What a worker reports on joining: its memory, then its host name (`name_len` bytes).
+const GlmRotation = @import("../../../sdk/bases/kda_hybrid/pair_rotation.zig");
+
+/// The host name and optional prompt sequence follow the fixed header.
 const Hello = struct {
     avail_mib: i32,
     total_mib: i32,
     name_len: i32 = 0,
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
-    const glm_protocol = 3;
+    rotation_len: usize = 0,
+    const glm_protocol = 4;
 
     fn glmOptions() i32 {
         return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
@@ -689,12 +692,21 @@ const Hello = struct {
         return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, glmOptions(), 0 };
+        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, glmOptions(), @intCast(GlmRotation.raw().len) };
     }
     fn parse(m: Msg) !Hello {
         if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
-        if (m[4] < 0 or m[4] > 64) return error.DistBadMessage;
-        return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4], .glm_steps = m[5] == glm_protocol and m[6] == glmOptions() };
+        if (m[4] < 0 or m[4] > 64 or m[7] < 0 or m[7] > GlmRotation.max_bytes) return error.DistBadMessage;
+        return .{
+            .avail_mib = m[2],
+            .total_mib = m[3],
+            .name_len = m[4],
+            .rotation_len = @intCast(m[7]),
+            .glm_steps = m[5] == glm_protocol and m[6] == glmOptions() and m[7] == GlmRotation.raw().len,
+        };
+    }
+    fn matchRotation(h: *Hello, bytes: []const u8) void {
+        h.glm_steps = h.glm_steps and std.mem.eql(u8, GlmRotation.raw(), bytes);
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
@@ -1511,6 +1523,12 @@ fn join() !*Peer {
             r.hello = try Hello.parse(m);
             if (r.hello.name_len > 0) try recvBytes(link, r.name_buf[0..@intCast(r.hello.name_len)], @intCast(k));
             r.name_len = @intCast(r.hello.name_len);
+            if (r.hello.rotation_len > 0) {
+                var buf: [GlmRotation.max_bytes]u8 = undefined;
+                const list = buf[0..r.hello.rotation_len];
+                try recvBytes(link, list, @intCast(k));
+                r.hello.matchRotation(list);
+            }
             log.info("[dist] worker rank {d} {s}: {d} MiB free of {d}\n", .{ k, r.name(), r.hello.avail_mib, r.hello.total_mib });
         }
         cluster().peer_slot = p;
@@ -2167,6 +2185,7 @@ fn defaultJoinTimeout(size: u32) u32 {
 
 /// The host's flags, refused at startup rather than on the link's thread: the size, the mode past a pair, the device list.
 fn checkHost(cfg: Config, mode: Mode) !void {
+    if (mode == .tensor) _ = try GlmRotation.read();
     if (cfg.size < 2 or cfg.size > max_ranks) {
         log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, cfg.size });
         return error.InvalidArgs;
@@ -2346,6 +2365,7 @@ fn sameModel(io: std.Io, allocator: std.mem.Allocator, parts: []const []const u8
 pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
     // JACCL (RDMA over Thunderbolt) exists only on macOS.
     if (comptime builtin.os.tag != .macos) return error.RdmaUnavailable;
+    _ = try GlmRotation.read();
     preferFastSynch();
     var roots: std.ArrayList([]const u8) = .empty;
     defer roots.deinit(allocator);
@@ -2389,6 +2409,8 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
     if (short.len > 0) try sendBytes(&link, short, 0);
+    const list = GlmRotation.raw();
+    if (list.len > 0) try sendBytes(&link, list, 0);
     while (true) {
         const pmsg = try recvMsg(&link, 0);
         if (pmsg[0] == OP_STOP or !try servePlan(io, allocator, &link, roots.items, pmsg)) break;
@@ -4691,4 +4713,29 @@ test "glm5_next pair: pool and router each require matching ranks" {
     try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(off)).checkPair(&cfg));
     try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(pool_only)).checkPair(&cfg));
     try (try Hello.parse(h.msg())).checkPair(&cfg);
+}
+
+test "glm5_next pair: rotation hello checks order, repeats and both off names" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const list = "off,route,mhc,route,off2";
+    const sender = env.override(.GLM5_TP_ROTATE, list);
+    defer sender.restore();
+    const msg = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(@as(i32, list.len), msg[7]);
+    for ([_][:0]const u8{ list, "off,mhc,route,route,off2", "off2,route,mhc,route,off", "off,route,mhc,off2", "" }) |other| {
+        const receiver = env.override(.GLM5_TP_ROTATE, other);
+        defer receiver.restore();
+        var h = try Hello.parse(msg);
+        h.matchRotation(list);
+        if (std.mem.eql(u8, list, other)) try h.checkPair(&cfg) else try t.expectError(error.DistProtocolMismatch, h.checkPair(&cfg));
+    }
+}
+
+test "glm5_next pair: rotation and profiling cannot open a tensor link" {
+    const list = env.override(.GLM5_TP_ROTATE, "off,route");
+    defer list.restore();
+    const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
+    defer profile.restore();
+    try std.testing.expectError(error.GlmRotationProfile, checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .tensor));
 }

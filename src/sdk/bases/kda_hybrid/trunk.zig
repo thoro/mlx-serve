@@ -173,10 +173,10 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
+    pair_rotation: @import("pair_rotation.zig") = .{},
     pair_calls: struct {
         kda_window: u32 = 0,
         mhc_one: u32 = 0,
-        mhc_counter: u32 = 0,
         wide_quant: u32 = 0,
         wide_norm: u32 = 0,
         kept_lifts: u32 = 0,
@@ -214,6 +214,10 @@ pub const Model = struct {
     /// Set for one forward whose rows must each carry a one-row decode step's bytes (bailing_hybrid's exact verify):
     /// `mm` runs rows in calls of their projection's row-exact width, KDA, MLA and the MoE row by row.
     serial_rows: bool = false,
+
+    pub fn pairPlan(m: *const Model) ?@import("../../blocks/kda/recurrence.zig").Plan {
+        return if (m.pair_options.kda_single or m.pair_options.kda160) m.kda.pair_plan else null;
+    }
 
     pub fn deinit(m: *Model) void {
         if (m.experts) |*x| x.close();
