@@ -245,7 +245,7 @@ test "glm5_next pair: only the FP8 release can request tensor parallelism and us
     try t.expect(!dist.supportsTensor(&p, 1) and !dist.supportsTensor(&p, 4));
     try t.expect(!p.caps.images and !p.caps.batches_decode and !p.caps.dflash_capture and p.spec.mtp_layout == .none);
     try t.expectEqual(1, p.spec.native_stages);
-    try t.expectEqual(3, p.spec.native_block);
+    try t.expectEqual(4, p.spec.native_block);
     try t.expect(!table.spec.?.native_drafter.?.every_round);
     const c = @constCast(config.of(&p));
     c.num_attention_heads = 32;

@@ -10407,14 +10407,14 @@ test "glm5_next rank admission: the checkpoint is local, the latent and token ID
     try testing.expectError(error.GlmRankGeometry, glmRankBytes(testing.io, testing.allocator, ".", &cfg, .{ .rank = 0, .size = 2 }));
 }
 
-test "glm5_next pair: live MTP bills one extra latent and indexer cache at either depth" {
+test "glm5_next pair: live MTP bills one extra latent and indexer cache at every depth" {
     const json =
         \\{"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]},
     ++ glm5_next_pack_json[1..];
     var cfg = try parseConfigFromJson(testing.allocator, json);
     defer cfg.deinit(testing.allocator);
     const plain = cfg.kvBytesPerToken();
-    for ([_]u8{ 1, 2, 0 }) |d| {
+    for ([_]u8{ 1, 2, 3, 0 }) |d| {
         cfg.glm_mtp_depth = d;
         try testing.expectEqual(plain + @as(u64, if (d == 0) 0 else 1536), cfg.kvBytesPerToken());
     }

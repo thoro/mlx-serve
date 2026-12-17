@@ -784,7 +784,7 @@ const Plan = struct {
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
         const depth = (idm[7] & depth_mask) >> 8;
-        if (depth > 2 or (depth != 0 and idm[7] & probe_bit != 0)) return error.DistBadMessage;
+        if (depth != 0 and idm[7] & probe_bit != 0) return error.DistBadMessage;
         p.glm_mtp_depth = @intCast(depth);
         const submit = idm[7] & ~@as(i32, queue_bit | sum16_bit | probe_bit | depth_mask);
         if (submit < 0 or submit > GlmOptions.max_submit or (submit == 0 and idm[7] & queue_bit != 0)) return error.DistBadMessage;
@@ -5195,7 +5195,7 @@ test "glm5_next pair: live MTP depth must agree before the worker loads layer 45
     const off = env.override(.GLM5_TP_MTP, null);
     defer off.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    for ([_][*:0]const u8{ "0", "1", "2", "3", "-1" }, [_]u8{ 0, 1, 2, 0, 0 }) |value, depth| {
+    for ([_][*:0]const u8{ "0", "1", "2", "3", "4", "-1" }, [_]u8{ 0, 1, 2, 3, 0, 0 }) |value, depth| {
         const on = env.override(.GLM5_TP_MTP, value);
         defer on.restore();
         if (depth == 0) try (try Hello.parse(hello)).checkPair(&cfg) else try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
@@ -5260,6 +5260,10 @@ test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
     defer on.restore();
     try t.expectEqual(1 << 13, Hello.glmOptions() ^ hello[6]);
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
+    const worker = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    const map = env.override(.GLM5_TP_COPY_MAP, "1");
+    defer map.restore();
+    try (try Hello.parse(worker)).checkPair(&.{ .glm_fp8 = true });
     var opts = GlmOptions.read();
     try opts.applyPlan("{\"glm_submit\":1,\"glm_mtp_depth\":2,\"mtp\":true}");
     try t.expect(opts.copy_enabled);

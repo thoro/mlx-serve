@@ -18,6 +18,7 @@ pub const Lossy = struct {
 
 pub const Options = struct {
     pub const max_submit = 8;
+    pub const max_depth = 3;
     submit: u8 = 0,
     kda_sum16: bool = false,
     kda_tail: bool = false,
@@ -83,7 +84,7 @@ pub const Options = struct {
     pub fn liveDepth(allowed: ?bool) u8 {
         if (allowed == false) return 0;
         const depth = env.int(.GLM5_TP_MTP, u8, 0);
-        return if (depth <= 2) depth else 0;
+        return if (depth <= max_depth) depth else 0;
     }
 
     pub fn probePath() ?[]const u8 {
@@ -100,7 +101,7 @@ pub const Options = struct {
         o.submit = p.value.glm_submit;
         o.kda_sum16 = p.value.glm_sum16;
         o.mtp_depth = p.value.glm_mtp_depth;
-        if (o.mtp_depth > 2 or (o.mtp_depth != 0 and !p.value.mtp)) return error.InvalidMtpDepth;
+        if (o.mtp_depth > max_depth or (o.mtp_depth != 0 and !p.value.mtp)) return error.InvalidMtpDepth;
         o.mtp_probe = p.value.mtp and o.mtp_depth == 0;
     }
 

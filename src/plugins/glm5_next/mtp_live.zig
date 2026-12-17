@@ -130,7 +130,7 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
         @memcpy(tokens[1 .. d + 1], copy);
         break :blk try g.adopt(try host.hostIds(tokens[0 .. d + 1]));
     } else blk: {
-        var inputs: [3]Array = undefined;
+        var inputs: [1 + @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.max_depth]Array = undefined;
         inputs[0] = try g.adopt(try host.hostIds(f.tokens.slice()));
         if (first) |prev| {
             var h = prev;

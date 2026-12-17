@@ -1541,7 +1541,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         p.options.overlap = false;
     }
 
-    for (1..3) |d| for (0..d + 1) |accepted| {
+    for (1..4) |d| for (0..d + 1) |accepted| {
         try resetPair(&p);
         p.live = .{};
         _ = try p.last(&prompt);
@@ -1634,17 +1634,35 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         for (end..end + 16) |i| try expectWords(&serial[i], &try p.step(ids[i]));
     };
 
+    // The last draft is a learned replacement. Only the worker gets the planted wrong ID.
+    var old: u32 = 0;
+    while (std.mem.indexOfScalar(u32, ids[1..16], old) != null) old += 1;
+    var src = [_]u32{ old, 1, 2 } ++ ids[1..16].*;
+    src[src.len - 1] = old;
+    const map = @import("../../env.zig").override(.GLM5_TP_COPY_MAP, "1");
+    defer map.restore();
+    var replacements = @import("../../engines/mlx/spec/dspark.zig").glmCopyMap().?;
+    defer replacements.map.deinit(t.allocator);
+    replacements.at = 0;
+    replacements.afterCopy(&src, 0, ids[15]);
+    _ = try replacements.afterDraft(t.allocator, &src, &.{1}, 2);
+    var buf: [15]u32 = undefined;
+    const mapped = replacements.rewrite(3, src[3..], &buf);
+    try t.expectEqualSlices(u32, ids[1..16], mapped);
     for ([_]bool{ true, false }) |bad_id| {
         try resetPair(&p);
         p.live = .{};
         _ = try p.last(&prompt);
-        p.live = .{ .mode = .round, .copy = ids[1..16], .wrong_id = bad_id };
+        p.live = .{ .mode = .round, .copy = mapped, .wrong_id = bad_id };
         if (bad_id) {
             try t.expectError(error.GlmPairIdMismatch, p.run(&.{ids[0]}, &.{}));
             try t.expectError(error.GlmPairIdMismatch, p.other);
             continue;
         }
         try p.run(&.{ids[0]}, &.{});
+        try t.expectEqual(16, p.live.?.result[0].n);
+        try t.expectEqualSlices(u32, ids[0..16], p.live.?.result[0].tokens[0..16]);
+        try t.expectEqual(ids[16], p.live.?.result[0].next_token);
         try keepRows(&p, 16, s);
         p.live = .{ .mode = .round, .copy = ids[17..32] };
         try p.run(&.{ids[16]}, &.{});
@@ -1663,9 +1681,10 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     p.options.copy_enabled = false;
 
     // The rank's prompt tail is one row. Cancel with an open verify, restart, and interpose a queued plain step.
-    var expected: [10]u32 = undefined;
+    var expected: [12]u32 = undefined;
     p.options.kda_tail = false;
-    for ([_]u32{ 0, 1, 2, 2 }) |depth| {
+    p.options.mtp_depth = 3;
+    for ([_]u32{ 0, 1, 2, 3 }) |depth| {
         try resetPair(&p);
         p.live = .{};
         _ = try p.last(prompt[0..2039]);

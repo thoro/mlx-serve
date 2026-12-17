@@ -56,12 +56,68 @@ pub fn driftStep(ema: f32) f32 {
 pub const Match = struct {
     /// Borrowed from the index.
     draft: []const u32,
+    start: usize = 0,
     /// Tokens the two sites agree on going back, n-gram included, capped.
     suffix: u32,
 };
 
+/// A copied span can continue across a substitution. Two correct tokens after
+/// the break distinguish it from an insertion or deletion.
+pub const Replacements = struct {
+    const Change = struct { old: u32, new: u32, right: usize = 0 };
+    at: ?usize = null,
+    pending: ?Change = null,
+    map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    fn read(self: *const Replacements, id: u32) u32 {
+        return self.map.get(id) orelse id;
+    }
+
+    pub fn rewrite(self: *Replacements, start: usize, draft: []const u32, buf: []u32) []const u32 {
+        self.at = start;
+        const out = buf[0..draft.len];
+        for (out, draft) |*id, raw| id.* = self.read(raw);
+        return out;
+    }
+
+    pub fn afterCopy(self: *Replacements, src: []const u32, accepted: usize, next: u32) void {
+        const pos = self.at.? + accepted;
+        self.pending = null;
+        self.at = if (pos < src.len) pos + 1 else null;
+        if (pos < src.len and self.read(src[pos]) != next) {
+            _ = self.map.remove(src[pos]);
+            self.pending = .{ .old = src[pos], .new = next };
+        }
+    }
+
+    pub fn afterDraft(self: *Replacements, allocator: std.mem.Allocator, src: []const u32, kept: []const u32, next: u32) !?Change {
+        const pos = self.at orelse return null;
+        const end = pos + kept.len;
+        for (pos..end + 1) |i| {
+            const id = if (i == end) next else kept[i - pos];
+            if (i >= src.len or self.read(src[i]) != id) {
+                self.at = null;
+                self.pending = null;
+                return null;
+            }
+        }
+        self.at = end + 1;
+        if (self.pending) |*p| {
+            p.right += kept.len + 1;
+            if (p.right >= 2) {
+                const change = p.*;
+                try self.map.put(allocator, p.old, p.new);
+                self.pending = null;
+                return change;
+            }
+        }
+        return null;
+    }
+};
+
 pub const Index = struct {
     allocator: std.mem.Allocator,
+    replacements: ?Replacements = null,
     toks: std.ArrayList(u32) = .empty,
     /// n-gram -> position of the token after its latest occurrence.
     next: std.AutoHashMapUnmanaged(u128, u32) = .empty,
@@ -73,6 +129,7 @@ pub const Index = struct {
     }
 
     pub fn deinit(self: *Index) void {
+        if (self.replacements) |*m| m.map.deinit(self.allocator);
         self.toks.deinit(self.allocator);
         self.next.deinit(self.allocator);
         self.prev.deinit(self.allocator);
@@ -109,7 +166,16 @@ pub const Index = struct {
             b -= 1;
             if (toks[a] != (if (b == toks.len) t1 else toks[b])) break;
         }
-        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+        return .{ .start = p, .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+    }
+
+    pub fn copyMatch(self: *const Index, t1: u32, max_draft: u32) ?Match {
+        if (self.replacements) |*m| if (m.at) |p| {
+            const toks = self.toks.items;
+            if (m.pending == null and p < toks.len and max_draft > 0)
+                return .{ .start = p, .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = STRONG_SUFFIX };
+        };
+        return self.matchBest(t1, max_draft);
     }
 
     /// `match` over the last `CANDIDATES` occurrences of the n-gram: the one that agrees furthest back wins,
@@ -135,7 +201,7 @@ pub const Index = struct {
         var seen: u32 = 0;
         while (seen < CANDIDATES) : (seen += 1) {
             const suffix = agreement(toks, p, t1);
-            if (best == null or suffix > best.?.suffix) best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
+            if (best == null or suffix > best.?.suffix) best = .{ .start = p, .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
             if (suffix >= SUFFIX_CAP or p >= self.prev.items.len or self.prev.items[p] == none) break;
             p = self.prev.items[p];
         }
@@ -285,4 +351,78 @@ test "lookup: the committed tail's agreement with an earlier occurrence that goe
     try std.testing.expectEqual(@as(u32, 4), idx.tailAgreement());
     try idx.extend(&.{7});
     try std.testing.expectEqual(@as(u32, 5), idx.tailAgreement());
+}
+
+test "glm5_next pair: copy rounds learn two renames, reuse both and revoke a kept original" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 20, 21, 22, 10, 20, 10, 20, 23, 24, 1, 2, 3, 4, 5, 6, 7 });
+    idx.replacements = .{};
+    const m = &idx.replacements.?;
+    var buf: [15]u32 = undefined;
+    const match = idx.copyMatch(8, 15).?;
+    const src = idx.toks.items;
+    try testing.expectEqual(10, m.rewrite(match.start, match.draft, &buf)[0]);
+    m.afterCopy(src, 0, 110);
+    try testing.expect(idx.copyMatch(110, 15) == null);
+    try testing.expectEqual(match.start, idx.copyMatch(8, 15).?.start);
+    _ = try m.afterDraft(idx.allocator, src, &.{}, 11);
+    try testing.expectEqual(0, m.map.count());
+    _ = try m.afterDraft(idx.allocator, src, &.{}, 12);
+    const second = idx.copyMatch(12, 15).?;
+    try testing.expect(second.suffix >= STRONG_SUFFIX);
+    try testing.expectEqual(20, m.rewrite(second.start, second.draft, &buf)[0]);
+    m.afterCopy(src, 0, 120);
+    _ = try m.afterDraft(idx.allocator, src, &.{21}, 22);
+    const both = idx.copyMatch(22, 4).?;
+    try testing.expectEqualSlices(u32, &.{ 110, 120, 110, 120 }, m.rewrite(both.start, both.draft, &buf));
+    try testing.expectEqualSlices(u32, &.{ 10, 20, 10, 20 }, both.draft);
+    m.afterCopy(src, 2, 10);
+    try testing.expect(!m.map.contains(10));
+    try testing.expectEqual(120, m.map.get(20).?);
+    const fresh = idx.copyMatch(8, 4).?;
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 120 }, m.rewrite(fresh.start, fresh.draft, &buf));
+}
+
+test "glm5_next pair: copy rounds reject an insertion and a deletion before learning" {
+    const src = [_]u32{ 10, 11, 12, 13, 14 };
+    for ([_][3]u32{ .{ 99, 10, 11 }, .{ 11, 12, 13 }, .{ 99, 11, 13 } }) |out| {
+        var m: Replacements = .{ .at = 0 };
+        defer m.map.deinit(testing.allocator);
+        m.afterCopy(&src, 0, out[0]);
+        try testing.expectEqual(0, m.map.count());
+        _ = try m.afterDraft(testing.allocator, &src, out[1..2], out[2]);
+        try testing.expect(m.at == null and m.pending == null and m.map.count() == 0);
+    }
+}
+
+test "glm5_next pair: copy rounds stop at the newest committed token even on a full match" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 1, 2, 3, 4 });
+    idx.replacements = .{ .at = 1 };
+    const m = &idx.replacements.?;
+    const last = idx.copyMatch(5, 15).?;
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, last.draft);
+    m.afterCopy(idx.toks.items, 3, 5);
+    try testing.expect(m.at == null and m.pending == null);
+    m.at = 1;
+    m.afterCopy(idx.toks.items, 1, 99);
+    _ = try m.afterDraft(idx.allocator, idx.toks.items, &.{4}, 5);
+    try testing.expect(m.at == null and m.pending == null and m.map.count() == 0);
+}
+
+test "glm5_next pair: copy rounds take the bonus through the map and abandon adjacent changes" {
+    const src = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    var m: Replacements = .{ .at = 0 };
+    defer m.map.deinit(testing.allocator);
+    try m.map.put(testing.allocator, 11, 111);
+    try m.map.put(testing.allocator, 13, 113);
+    m.afterCopy(&src, 1, 111);
+    try testing.expect(m.pending == null and m.at == 2);
+    _ = try m.afterDraft(testing.allocator, &src, &.{12}, 113);
+    try testing.expectEqual(4, m.at.?);
+    m.afterCopy(&src, 0, 114);
+    _ = try m.afterDraft(testing.allocator, &src, &.{ 115, 16 }, 17);
+    try testing.expect(m.at == null and m.pending == null and m.map.count() == 2);
 }

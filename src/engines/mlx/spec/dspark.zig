@@ -238,7 +238,7 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
         .drafts = @splat(std.math.inf(f32)),
         .block = depth,
     };
-    ladder.drafts[0..3].* = .{ 19.2, 24.3, 29.9 };
+    ladder.drafts[0..4].* = .{ 19.2, 24.3, 29.5, 33.7 };
     var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
     // Give eight-token matches the same starting chance as longer copies, then learn separately.
     ctl.copy.hit[0] = ctl.copy.hit[1];
@@ -247,20 +247,37 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
     return .{ .rounds = ctl };
 }
 
+pub fn glmCopyMap() ?mtp_lookup.Replacements {
+    if (!env.one(.GLM5_TP_COPY_MAP)) return null;
+    if (env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 copy map enabled\n", .{});
+    return .{};
+}
+
 /// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
 /// load's timing runs next, or (no policy) the drafter's block.
-fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garbage: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
+fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, scratch: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
     const block = @min(nativeBlock(self), budget);
     const pol = if (self.dspark_pol) |*p| p else return .{ .kind = .draft, .drafts = block };
     if (pol.timing) |*t| {
         const r = t.next().?;
         // A round costs what its rows do, whatever their ids.
-        @memset(garbage[0..r.drafts], self.next_token_id);
-        return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) garbage[0..r.drafts] else &.{} };
+        @memset(scratch[0..r.drafts], self.next_token_id);
+        return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) scratch[0..r.drafts] else &.{} };
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
-    const match = (try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
-    return chooseNative(ctl, block, match, self.xfm.config.glm_fp8);
+    const pair = self.xfm.config.glm_fp8;
+    const first = self.mtp_lookup_idx == null;
+    const idx = try self.mtpLookupIndex(allocator);
+    if (pair and first) idx.replacements = glmCopyMap();
+    const match = idx.copyMatch(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
+    var plan = chooseNative(ctl, block, match, pair);
+    if (plan.kind == .copy) if (idx.replacements) |*m| {
+        const raw = plan.copy;
+        plan.copy = m.rewrite(match.?.start, raw, scratch);
+        if (env.on(.STEP_TRACE) and !std.mem.eql(u32, plan.copy, raw))
+            log.info("[glm5-mtp] rank=0 mapped copy pos={d} rows={d}\n", .{ idx.toks.items.len, plan.drafts + 1 });
+    };
+    return plan;
 }
 
 fn chooseNative(ctl: *const spec_rounds.Controller, block: u32, match: ?mtp_lookup.Match, pair: bool) NativePlan {
@@ -289,6 +306,20 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
         // A block its drafter was not sure enough of to verify a draft is a miss.
         .draft => ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1)),
         .plain => ctl.acc.idle(),
+    }
+}
+
+fn noteGreedy(self: *Generator, plan: NativePlan, r: *const abi.Round) !void {
+    noteNative(self, plan, r.rows -| 1, r.accepted);
+    if (!self.xfm.config.glm_fp8) return;
+    const idx = if (self.mtp_lookup_idx) |*i| i else return;
+    const m = if (idx.replacements) |*v| v else return;
+    const src = idx.toks.items;
+    if (plan.kind == .copy) {
+        m.afterCopy(src, r.accepted, r.next_token);
+    } else if (try m.afterDraft(idx.allocator, src, r.tokens[1..r.n], r.next_token)) |change| {
+        if (env.on(.STEP_TRACE))
+            log.info("[glm5-mtp] rank=0 replacement pos={d} old={d} new={d}\n", .{ src.len, change.old, change.new });
     }
 }
 
@@ -340,14 +371,14 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const m = gens.len;
     std.debug.assert(m >= 2 and m <= max);
     var plans: [max]NativePlan = undefined;
-    var garbage: [max][spec_rounds.MAX_DRAFTS]u32 = undefined;
+    var scratch: [max][spec_rounds.MAX_DRAFTS]u32 = undefined;
     var ctxs: [max]*ForwardCtx = undefined;
     var t1s: [max]u32 = undefined;
     var asks: [max]plugin_driver.RoundAsk = undefined;
     for (gens, allocs, 0..) |gen, alloc, i| {
         try plugin_settle.activate(gen.xfm, &gen.ctx);
         const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
-        plans[i] = try nativePlan(gen, alloc, budget, &garbage[i]);
+        plans[i] = try nativePlan(gen, alloc, budget, &scratch[i]);
         // A slot the controller sends plain rides the group on its one row.
         if (plans[i].kind == .plain) plans[i].drafts = 0;
         const ladder: ?*const spec_rounds.Ladder = if (gen.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -560,8 +591,8 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
     if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
-    var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
-    const plan = try nativePlan(self, allocator, budget, &garbage);
+    var scratch: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+    const plan = try nativePlan(self, allocator, budget, &scratch);
     if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -613,7 +644,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
-    noteNative(self, plan, r.rows -| 1, r.accepted);
+    try noteGreedy(self, plan, &r);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
 }
 
@@ -1879,4 +1910,91 @@ test "glm5_next pair: copy rounds start at eight matches and respect the newest 
     try t.expectEqual(.draft, chooseNative(ctl, 2, null, true).kind);
     try t.expectEqual(1, chooseNative(ctl, 2, null, true).drafts);
     try t.expectEqual(0, chooseNative(ctl, 0, null, true).drafts);
+}
+
+test "glm5_next pair: copy rounds can price three layer 45 drafts" {
+    const ctl = glmCopyPolicy(3).rounds.?;
+    try testing.expectEqual(3, chooseNative(&ctl, 3, null, true).drafts);
+    try testing.expectEqual(@as(f32, 29.5), ctl.ladder.drafts[2]);
+    try testing.expectEqual(@as(f32, 33.7), ctl.ladder.drafts[3]);
+}
+
+// Probe 3 edit_rename: token IDs, layer 45 triples, then engine.py traces (source, hex width and kept).
+test "glm5_next pair: copy rounds with replacements replay every edit_rename decision and greedy ID" {
+    const live = @import("../../../plugins/glm5_next/mtp_live.zig");
+    const prompt = 1281;
+    var ids: [prompt + 997]u32 = undefined;
+    var drafts: [996][3]u32 = undefined;
+    var data = std.mem.tokenizeAny(u8, @embedFile("fixtures/glm_edit_rename.txt"), " \n");
+    for (&ids) |*id| id.* = try std.fmt.parseInt(u32, data.next().?, 10);
+    for (&drafts) |*row| for (row) |*id| {
+        id.* = try std.fmt.parseInt(u32, data.next().?, 10);
+    };
+    const Case = struct { depth: u32, map: bool, head: u32, copies: u32, kept: u32 };
+    for ([_]Case{
+        .{ .depth = 2, .map = true, .head = 56, .copies = 63, .kept = 780 },
+        .{ .depth = 3, .map = true, .head = 52, .copies = 62, .kept = 767 },
+        .{ .depth = 2, .map = false, .head = 160, .copies = 77, .kept = 464 },
+    }) |case| {
+        const flag = env.override(.GLM5_TP_COPY_MAP, if (case.map) "1" else null);
+        defer flag.restore();
+        var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined, .parsed = .{ .spec = .{ .native_block = 4 } } };
+        var xfm: Transformer = undefined;
+        xfm.config = .{ .plugin = &binding, .glm_fp8 = true };
+        var gen: Generator = undefined;
+        gen.xfm = &xfm;
+        gen.sampling = .{ .temperature = 0 };
+        gen.prompt_ids_owned = ids[0..prompt];
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.mtp_lookup_idx = null;
+        defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+        gen.dspark_pol = null;
+        gen.dspark_stats = .{};
+        gen.dspark_copies = 0;
+        gen.dspark_copy_drafted = 0;
+        gen.dspark_copy_accepted = 0;
+        gen.next_token_id = ids[prompt];
+        var buf: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+        try testing.expectEqual(.draft, (try nativePlan(&gen, testing.allocator, buf.len, &buf)).kind);
+        try testing.expect(gen.mtp_lookup_idx == null);
+        gen.dspark_pol = glmCopyPolicy(case.depth);
+        var planted = false;
+        for (0..case.head + case.copies) |_| {
+            const pos = prompt + gen.generated_ids.items.len;
+            const plan = try nativePlan(&gen, testing.allocator, buf.len, &buf);
+            const proposal = if (plan.kind == .copy) plan.copy else drafts[pos - prompt][0..plan.drafts];
+            var picks: [spec_rounds.MAX_ROWS]u32 = @splat(std.math.maxInt(u32));
+            const tail = ids[pos + 1 ..];
+            @memcpy(picks[0..@min(tail.len, picks.len)], tail[0..@min(tail.len, picks.len)]);
+            const votes = picks[0 .. proposal.len + 1];
+            const r = try live.decide(@intCast(pos), gen.next_token_id, proposal, proposal, votes, &.{});
+            const idx = &gen.mtp_lookup_idx.?;
+            if (!planted and plan.kind == .copy and idx.replacements != null) {
+                const start = idx.replacements.?.at.?;
+                for (proposal, start..) |id, i| {
+                    if (idx.toks.items[i] == id) continue;
+                    var worker = buf;
+                    worker[i - start] = idx.toks.items[i];
+                    try testing.expectError(error.GlmPairIdMismatch, live.decide(@intCast(pos), gen.next_token_id, proposal, worker[0..proposal.len], votes, &.{}));
+                    planted = true;
+                    break;
+                }
+            }
+            const trace = data.next().?;
+            try testing.expectEqual(if (trace[0] == 'c') spec_rounds.Timing.Kind.copy else .draft, plan.kind);
+            try testing.expectEqual(try std.fmt.parseInt(u32, trace[1..2], 16), plan.drafts);
+            try testing.expectEqual(try std.fmt.parseInt(u32, trace[2..3], 16), r.accepted);
+            try testing.expectEqualSlices(u32, ids[pos..r.position], r.tokens[0..r.n]);
+            try noteGreedy(&gen, plan, &r);
+            try gen.generated_ids.appendSlice(testing.allocator, r.tokens[0..r.n]);
+            gen.next_token_id = r.next_token;
+        }
+        try testing.expectEqualSlices(u32, ids[prompt..], gen.generated_ids.items);
+        if (case.map) try testing.expectEqual(10, gen.mtp_lookup_idx.?.replacements.?.map.count());
+        try testing.expectEqual(case.map, planted);
+        try testing.expectEqual(case.copies, gen.dspark_copies);
+        try testing.expectEqual(case.kept, gen.dspark_copy_accepted);
+    }
+    try testing.expect(data.next() == null);
 }
