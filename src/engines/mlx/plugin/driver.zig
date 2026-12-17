@@ -1122,6 +1122,8 @@ fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, m
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const owners = weights_load.indexOwners(io, arena.allocator(), dir) orelse return true;
+    // A re-sharded pack with no surviving index entries needs the loader's directory scan.
+    if (owners.count() == 0) return true;
     var it = owners.keyIterator();
     while (it.next()) |k| if (keep(&b.parsed, .of(k.*))) return true;
     return false;
@@ -3857,4 +3859,26 @@ test "recurrent batch: a plugin's SSM layers stay merged without a fixed attenti
     try x.ssmGroupRelease(ctxs[1]);
     try t.expectEqual(1, mlx.getShape(entries[1][1].conv_state)[0]);
     try t.expectEqual(2.0, mlx.mlx_array_data_float32(entries[1][1].ssm_state).?[0]);
+}
+
+test "plugin driver: a stale shard index cannot suppress resident weights" {
+    const t = std.testing;
+    const Filter = struct {
+        fn keep(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+            return std.mem.eql(u8, key.slice(), "w");
+        }
+    };
+    var table = AuxFake.table(&.{});
+    table.weights = &.{ .keep_key = &Filter.keep };
+    const binding: plugin_config.Binding = .{ .table = &table };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors", .data = "" });
+    const index = "model.safetensors.index.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\"}}" });
+    try t.expect(keepsAny(t.io, t.allocator, &binding, dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"unused\":\"model.safetensors\"}}" });
+    try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
 }
