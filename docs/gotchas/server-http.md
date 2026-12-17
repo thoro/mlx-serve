@@ -350,10 +350,10 @@ present tensor of the wrong shape still dies inside MLX. Guard: "a missing weigh
 exit".
 
 ### The disk bill and the shard index (#274)
-Defect: unreferenced shards doubled a pack's bill; later a re-sharded Hub repo with a stale index failed
-`NoWeightFiles`. Fix: `indexShardSet` bills only named shards, and returns null (all shards count) when none it names
-exists. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeights ignores an index that names no
-shard on disk`.
+Unreferenced shards doubled a pack's bill. A re-sharded Hub repo with a stale index failed with `NoWeightFiles`,
+or `NoWeightSource` when a plugin filter mistook an empty owner map for a decision to skip all weights.
+`indexShardSet` bills only named shards. When none exists, the bill and `keepsAny` both allow a directory scan.
+Tests cover the disk bill, loading a re-sharded pack and whether a stale shard index can suppress resident weights.
 
 ## Memory bills and admission
 
