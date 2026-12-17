@@ -12,7 +12,7 @@ case $phase in
     reference) width=1 ;;
     decode-probe) width=16384 ;;
     chunked|profile|bf16) width=2048 ;;
-    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2|decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2) width=16384; lengths=(512 512 4096 4096) ;;
+    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2|decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2|decode-tailoff|decode-tail|decode-tailoff2) width=16384; lengths=(512 512 4096 4096) ;;
     wide|overlap|twolink|half|reuse|combine|best|fp8direct|decode-n[014]|decode-exact|decode-p0|decode-p24|decode-p32|decode-p40) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
@@ -128,7 +128,7 @@ if [[ $phase == decode-probe ]]; then
 fi
 # Each printable token has its own SSE chunk. Asking for logprobs would bypass the queue.
 case $phase in
-decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2)
+decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2|decode-tailoff|decode-tail|decode-tailoff2)
     body=$(jq -nc --argjson ids "$ids" '{model:"pack",prompt:$ids,temperature:0,max_tokens:64,stream:true,stream_options:{include_usage:true}}')
     stream_reply() { request --no-buffer --data "$1" "$GLM5_PAIR_URL/v1/completions"; }
     stream_tokens() {

@@ -1,3 +1,4 @@
+// Keep the one-row BF16 arithmetic in sync with plugins/glm5_next/kernels/kda_tail.metal.
 uint lane = thread_position_in_threadgroup.x;
 // Grid row = b*S + r over the batch: q/k/v/g/beta/b/a are [B,S,..] flat
 // so `row` indexes them directly; the conv taps + next state are per batch.

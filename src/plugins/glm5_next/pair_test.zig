@@ -1095,6 +1095,8 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
     const submits = [_]u8{ 0, 1, 4 };
     const combinations = 8 * submits.len;
     const extra = [_]Opts{
+        .{ .kda_tail = true },
+        .{ .kda_tail = true, .kda_sum16 = true, .submit = 1, .prefetch_mb = 24, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } },
         .{ .kda_sum16 = true },
         .{ .kda_sum16 = true, .submit = 1, .prefetch_mb = 24, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } },
         .{ .submit = 1 },
@@ -1120,6 +1122,7 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
             } else got[i + 3] = try pair.step(try greedy(got[i + 2]));
             var expected: Trace = .{};
             for (0..4) |li| {
+                if (opts.kda_tail and i > 0 and li < 3) expected.add(li, .kda_tail);
                 expected.add(li, .attention);
                 const expert = i > 0 and li == 1;
                 if (expert and opts.decode.router1) expected.add(li, .router1);
@@ -1153,6 +1156,17 @@ fn queuedStep(pair: *Pair(Metal), token: mlx.mlx_array, worker: u32) !Scores {
     }
     const scores = try pair.step(0);
     try t.expect(traces[0].len != 0 and traces[0].eql(&traces[1]));
+    if (pair.options.kda_tail) {
+        var tails: usize = 0;
+        var reads: usize = 0;
+        for (traces[0].events[0..traces[0].len]) |event| switch (event.kind) {
+            .kda_tail => tails += 1,
+            .prefetch => reads += 1,
+            else => {},
+        };
+        try t.expectEqual(3, tails);
+        try t.expectEqual(1, reads);
+    }
     return scores;
 }
 
@@ -1160,14 +1174,32 @@ fn checkQueue(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !void
     const Graph = @import("../../mlx/ops.zig").Graph;
     const prompt = [_]u32{ 17, 139, 236, 227 };
     defer pair.options = .{};
-    for ([_]u8{ 1, 4 }) |n| {
-        pair.options = .{ .submit = n };
+    const Opts = @TypeOf(pair.options);
+    const Arm = enum { sync, queue, tail };
+    for ([_]Opts{
+        .{ .submit = 1 },
+        .{ .submit = 4 },
+        .{ .submit = 1, .prefetch_mb = 24, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } },
+    }) |opts| {
+        pair.options = opts;
+        const stacked = opts.prefetch_mb != 0;
+        if (stacked) {
+            swapExperts(pair);
+            pair.expert_sum = 3;
+        }
+        defer if (stacked) {
+            swapExperts(pair);
+            pair.expert_sum = 7;
+        };
         for ([_]f32{ 0, 0.8 }) |temp| {
             // Prompt, synchronous first token, then 32 lazy samples.
             var logits: [34]Scores = undefined;
             var ids: [33]i32 = undefined;
             var caches: [34][2]Metal.Cache = undefined;
-            for ([_]bool{ false, true }) |queued| {
+            for ([_]Arm{ .sync, .queue, .tail }) |arm| {
+                if (arm == .tail and !stacked) break;
+                const queued = arm != .sync;
+                pair.options.kda_tail = arm == .tail;
                 try resetPair(pair);
                 var got = try pair.last(&prompt);
                 for (0..logits.len) |i| {

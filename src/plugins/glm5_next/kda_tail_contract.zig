@@ -1,0 +1,407 @@
+//! The one-row GLM pair kernel against the two MLX GEMVs and three existing Metal launches.
+const std = @import("std");
+const t = std.testing;
+const mlx = @import("../../mlx/ffi.zig");
+const Graph = @import("../../mlx/ops.zig").Graph;
+const kc = @import("../../sdk/testing/kernel_contract/root.zig");
+const metal = kc.metal;
+const spec = kc.spec;
+const fused = @import("../../sdk/blocks/gdn/decode_fused.zig");
+const recur = @import("../../sdk/blocks/kda/recurrence.zig");
+const tail = @import("kda_tail.zig");
+const Array = mlx.mlx_array;
+const H = 32;
+const D = 128;
+const W = H * D;
+const C = 3 * W;
+const lb = -5;
+const eps = 1e-6;
+
+const Chain = struct { result: [3]Array, a: Array, z: Array };
+
+fn five(g: *Graph, x: tail.Inputs) !Chain {
+    const a = try g.matmul(x.a1, try g.transpose(x.a2, &.{ 1, 0 }));
+    const z = try g.matmul(x.z1, try g.transpose(x.z2, &.{ 1, 0 }));
+    const pre = try fused.gdnPreworkFused(g.s, .{
+        .qkv = x.qkv,
+        .qkv_off = 0,
+        .qkv_stride = C,
+        .a = a,
+        .a_off = 0,
+        .a_stride = H,
+        .b = x.b_in,
+        .b_off = 0,
+        .b_stride = H,
+        .A_log = x.A_log,
+        .dt_bias = x.dt_bias,
+        .conv_state = x.conv_state,
+        .conv_w = x.conv_w,
+        .q_scale = try g.scalar(1.0 / 128.0, .bfloat16),
+        .k_scale = try g.scalar(@sqrt(1.0 / 128.0), .bfloat16),
+        .qk_eps = 1e-6 / 128.0,
+        .hk = H,
+        .hv = H,
+        .dk = D,
+        .dv = D,
+        .seq = 1,
+        .gate = false,
+        .g_dtype = .float32,
+    }) orelse return error.PreworkDeclined;
+    defer inline for (.{ pre.q, pre.k, pre.v, pre.g, pre.beta }) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const window = try g.adopt(pre.conv_state);
+    const cores = @import("../../sdk/util/system.zig").gpuCoreCount();
+    const plan = recur.planFor(H, D, @intCast(cores)) orelse recur.planFor(H, D, 64).?;
+    const r = try recur.recurAt(g.s, pre.q, pre.k, pre.v, a, pre.beta, x.A_log, x.dt_bias, lb, x.state_in, plan);
+    defer _ = mlx.mlx_array_free(r.y);
+    const state = try g.adopt(r.state);
+    const y = try fused.gdnNormGateFused(g.s, r.y, z, 0, W, x.norm_w, x.eps, false, H, D, 1, 1) orelse return error.NormGateDeclined;
+    return .{ .result = .{ try g.adopt(y), window, state }, .a = a, .z = z };
+}
+
+const Fault = enum { none, single_round, reorder, unrounded_a };
+fn pipeline(comptime fault: Fault) metal.Launch {
+    return .{
+        .name = "glm5_kda_tail_" ++ @tagName(fault),
+        .inputs = &tail.inputs,
+        .outputs = &tail.outputs,
+        .source = tail.source,
+        .header = switch (fault) {
+            .none => "",
+            .single_round => "#define SINGLE_ROUND 1\n",
+            .reorder => "#define REORDER 1\n",
+            .unrounded_a => "#define UNROUNDED_A 1\n",
+        },
+        .tg_bytes = 2052 + @as(u32, if (fault == .unrounded_a) 256 else 0),
+        .adapts = true,
+    };
+}
+const projections = blk: {
+    var p = pipeline(.none);
+    p.name = "glm5_kda_tail_gates";
+    p.header = "#define SAVE_GATES 1\n";
+    p.outputs = &.{ "out", "conv_out", "state_out", "a_out", "z_out" };
+    break :blk p;
+};
+
+fn bf(v: f64) f64 {
+    return spec.roundTo(.bf16, v);
+}
+fn random(r: std.Random, values: []f64, scale: f64) void {
+    for (values) |*v| v.* = bf((r.float(f32) * 2 - 1) * scale);
+}
+
+const Data = struct {
+    qkv: [C]f64,
+    conv: [3 * C]f64,
+    weights: [4 * C]f64,
+    a1: [D]f64,
+    z1: [D]f64,
+    b: [H]f64,
+    a2: [W * D]f64,
+    z2: [W * D]f64,
+    alog: [H]f64,
+    dt: [W]f64,
+    state: [W * D]f64,
+    norm: [D]f64,
+
+    fn row(d: *Data, rng: std.Random, step: usize) void {
+        const scale: f64 = switch (step % 8) {
+            2 => 128,
+            3 => 0x1p-30,
+            else => 1,
+        };
+        random(rng, &d.qkv, 1);
+        random(rng, &d.a1, scale);
+        random(rng, &d.z1, scale);
+        random(rng, &d.b, scale);
+        if (step % 8 == 4) {
+            for (0..D) |i| {
+                d.a1[i] = spec.fromBf16(@intCast(i));
+                d.z1[i] = spec.fromBf16(@intCast(i + 0x8000));
+                d.qkv[W + i] = d.z1[i];
+            }
+            @memcpy(&d.b, d.a1[0..H]);
+        }
+    }
+
+    fn fill(d: *Data, mode: spec.Fill, seed: u64) void {
+        if (mode == .stress) {
+            @memset(std.mem.asBytes(d), 0);
+            @memset(&d.a1, 1);
+            @memset(&d.dt, -1);
+            @memset(&d.state, 1);
+            @memset(&d.norm, 1);
+            for (0..W) |j| @memcpy(d.a2[j * D ..][0..3], &[_]f64{ 4096, 1, -4096 });
+            return;
+        }
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        d.row(rng, 0);
+        random(rng, &d.conv, 1);
+        random(rng, &d.weights, 0.75);
+        random(rng, &d.a2, 0.25);
+        random(rng, &d.z2, 0.25);
+        random(rng, &d.norm, 1.5);
+        inline for (.{ &d.alog, &d.dt, &d.state }) |v| {
+            for (v) |*x| x.* = rng.float(f32) * 2 - 1;
+        }
+        if (mode == .nonfinite) {
+            const inf = std.math.inf(f64);
+            d.qkv[0] = std.math.nan(f64);
+            d.qkv[D] = inf;
+            d.qkv[D + 1] = -inf;
+            d.conv[C + 2 * D] = -inf;
+            d.state[D * D * 3] = inf;
+            d.a2[D * D * 4] = std.math.nan(f64);
+        }
+    }
+
+    fn bind(d: *Data, r: *metal.Rig) !tail.Inputs {
+        return .{
+            .qkv = try r.input(.bfloat16, &.{ 1, 1, C }, &d.qkv),
+            .conv_state = try r.input(.bfloat16, &.{ 1, 3, C }, &d.conv),
+            .conv_w = try r.input(.bfloat16, &.{ C, 4, 1 }, &d.weights),
+            .a1 = try r.input(.bfloat16, &.{ 1, 1, D }, &d.a1),
+            .z1 = try r.input(.bfloat16, &.{ 1, 1, D }, &d.z1),
+            .b_in = try r.input(.bfloat16, &.{ 1, 1, H }, &d.b),
+            .a2 = try r.input(.bfloat16, &.{ W, D }, &d.a2),
+            .z2 = try r.input(.bfloat16, &.{ W, D }, &d.z2),
+            .A_log = try r.input(.float32, &.{H}, &d.alog),
+            .dt_bias = try r.input(.float32, &.{W}, &d.dt),
+            .state_in = try r.input(.float32, &.{ 1, H, D, D }, &d.state),
+            .norm_w = try r.input(.bfloat16, &.{D}, &d.norm),
+            .lower_bound = try r.scalar(lb),
+            .eps = try r.scalar(eps),
+        };
+    }
+};
+
+const Case = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    data: ?*Data = null,
+    x: tail.Inputs = undefined,
+
+    pub fn deinit(c: *Case) void {
+        if (c.data) |d| c.rig.a.destroy(d);
+        c.rig.deinit();
+    }
+    pub fn geometry(_: *const Case, z: spec.Shape) ?metal.Geometry {
+        if (z.rows != 1 or z.n != W or z.k != D) return null;
+        var geo = metal.Geometry{ .grid = .{ H * 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
+        geo.out(&.{ 1, 1, W }, .bfloat16);
+        geo.out(&.{ 1, 3, C }, .bfloat16);
+        geo.out(&.{ 1, H, D, D }, .float32);
+        geo.int("HEADS", H);
+        return geo;
+    }
+    pub fn prepare(c: *Case, z: spec.Shape, mode: spec.Fill, seed: u64) !bool {
+        // The nonfinite gate requests five rows. Put its probes in separate heads of one row.
+        if (c.geometry(if (mode == .nonfinite) shape else z) == null) return false;
+        c.rig.reset();
+        if (c.data == null) c.data = try c.rig.a.create(Data);
+        c.data.?.fill(mode, seed);
+        c.x = try c.data.?.bind(&c.rig);
+        return true;
+    }
+    pub fn run(c: *Case) !void {
+        try c.rig.launch(c.launch, c.geometry(shape).?, &c.x.arrays());
+    }
+    pub fn replaced(c: *Case) ![]const u8 {
+        var g = Graph.init(c.rig.a, c.rig.stream());
+        defer g.deinit();
+        const base = try five(&g, c.x);
+        return c.rig.bytesOf(&base.result);
+    }
+    pub fn count(_: *const Case) usize {
+        return W + 3 * C + W * D;
+    }
+    pub fn reference(c: *const Case, want: []f64, mag: []f64) !void {
+        oracle(c.data.?, want);
+        @memset(mag, 0);
+    }
+    pub fn simulate(c: *const Case, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        // Only the forget projection is nonzero on the stress input. All its rows are identical.
+        const a = spec.sumIn(acc, order, c.data.?.a2[0..D]);
+        @memset(out[0 .. W + 3 * C], 0);
+        @memset(out[W + 3 * C ..], @exp(lb * sigmoid(bf(a) - 1)));
+    }
+};
+
+const shape = spec.Shape{ .rows = 1, .n = W, .k = D };
+fn depth(_: spec.Shape) usize {
+    return D;
+}
+fn bf16Count(_: spec.Shape) usize {
+    return W + 3 * C;
+}
+fn stateCount(_: spec.Shape) usize {
+    return W * D;
+}
+
+pub fn register(set: *kc.Set) !void {
+    inline for (std.enums.values(Fault)) |fault| {
+        const launch = comptime &pipeline(fault);
+        try set.add(Case, .{ .rig = metal.Rig.init(set.a), .launch = launch }, .{
+            .name = "glm5_next pair: KDA tail " ++ @tagName(fault),
+            .accum = .f32,
+            .depth = depth,
+            .ops = 5,
+            .out = .bf16,
+            .outs = &.{ .{ .elem = .bf16, .count = bf16Count }, .{ .elem = .f32, .count = stateCount } },
+            .replaces = "a2, z2, prework, per-core recurrence and gated norm",
+            .served = &.{shape},
+        }, if (fault == .none) null else .shapes);
+    }
+}
+
+fn sigmoid(v: f64) f64 {
+    return 1 / (1 + @exp(-v));
+}
+
+fn dot(x: []const f64, w: []const f64) f64 {
+    var sum: f64 = 0;
+    for (x, w) |a, b| sum += a * b;
+    return sum;
+}
+
+fn oracle(d: *const Data, out: []f64) void {
+    @memcpy(out[W..][0 .. 2 * C], d.conv[C..]);
+    @memcpy(out[W + 2 * C ..][0..C], &d.qkv);
+    for (0..H) |h| {
+        var q: [D]f64 = undefined;
+        var k: [D]f64 = undefined;
+        var v: [D]f64 = undefined;
+        for ([_]*[D]f64{ &q, &k, &v }, 0..) |act, part| {
+            for (act, 0..) |*x, j| {
+                const ch = part * W + h * D + j;
+                const c = bf(dot(&.{ d.conv[ch], d.conv[C + ch], d.conv[2 * C + ch], d.qkv[ch] }, d.weights[4 * ch ..][0..4]));
+                x.* = bf(c * bf(sigmoid(c)));
+            }
+            if (part == 2) continue;
+            const inv = 1 / @sqrt(dot(act, act) / D + 1e-6 / 128.0);
+            const scale = bf(if (part == 0) 1.0 / 128.0 else @sqrt(1.0 / 128.0));
+            for (act) |*x| x.* = bf(scale * bf(x.* * inv));
+        }
+        var gate: [D]f64 = undefined;
+        for (&gate, 0..) |*x, j| {
+            const ch = h * D + j;
+            const a = bf(dot(&d.a1, d.a2[ch * D ..][0..D]));
+            x.* = @exp(lb * sigmoid(@exp(d.alog[h]) * (a + d.dt[ch])));
+        }
+        const beta = bf(sigmoid(d.b[h]));
+        const y = out[h * D ..][0..D];
+        for (y, 0..) |*x, j| {
+            const i = (h * D + j) * D;
+            const state = out[W + 3 * C + i ..][0..D];
+            for (state, d.state[i..][0..D], gate) |*u, s, g| u.* = s * g;
+            const delta = (v[j] - dot(state, &k)) * beta;
+            for (state, k) |*u, key| u.* += key * delta;
+            x.* = bf(dot(state, &q));
+        }
+        const inv = 1 / @sqrt(dot(y, y) / D + eps);
+        for (y, 0..) |*x, j| {
+            const z = bf(dot(&d.z1, d.z2[(h * D + j) * D ..][0..D]));
+            x.* = bf(bf(d.norm[j] * bf(x.* * inv)) * bf(sigmoid(z)));
+        }
+    }
+}
+
+test "glm5_next pair: KDA tail stress distinguishes both narrow sums in all orders" {
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &pipeline(.none) };
+    defer c.deinit();
+    c.data = try t.allocator.create(Data);
+    const buf = try t.allocator.alloc(f64, 2 * c.count());
+    defer t.allocator.free(buf);
+    const want = buf[0..c.count()];
+    const got = buf[c.count()..];
+    c.data.?.fill(.stress, 0);
+    oracle(c.data.?, want);
+    for (std.enums.values(spec.Order)) |order| {
+        try c.simulate(.f32, order, got);
+        try t.expectEqualSlices(f64, want, got);
+        for ([_]spec.Accum{ .f16, .bf16 }) |acc| {
+            try c.simulate(acc, order, got);
+            try t.expect(@abs(got[W + 3 * C] - want[W + 3 * C]) > 0.1);
+        }
+    }
+}
+
+test "glm5_next pair: KDA tail kernel contract and three planted faults" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var set = kc.Set.init(t.allocator);
+    defer set.deinit();
+    try register(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
+    if (tally.skipped == 4) return error.SkipZigTest;
+    try t.expectEqual(1, tally.passed);
+    try t.expectEqual(3, tally.caught);
+    const c: *Case = @ptrCast(@alignCast(set.kernels.items[0].ctx));
+    try t.expect(try c.prepare(shape, .random, 11));
+    try c.run();
+    var g = Graph.init(t.allocator, c.rig.stream());
+    defer g.deinit();
+    const actual = try tail.launch(&g, H, c.x) orelse return error.TailDeclined;
+    try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&actual));
+}
+
+fn same(step: usize, name: []const u8, want: Array, got: Array) !void {
+    try t.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
+    try t.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+    const size = mlx.mlx_array_itemsize(want);
+    const n = mlx.mlx_array_size(want) * size;
+    const a = mlx.mlx_array_data_uint8(want) orelse return error.NoData;
+    const b = mlx.mlx_array_data_uint8(got) orelse return error.NoData;
+    if (std.mem.indexOfDiff(u8, a[0..n], b[0..n])) |i| {
+        std.debug.print("KDA tail step {d}, {s} differs at word {d}\n", .{ step, name, i / size });
+        return error.KdaTailMismatch;
+    }
+}
+
+test "glm5_next pair: KDA tail and gate projections match all five launches for 32 steps" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &projections };
+    defer c.deinit();
+    var geo = c.geometry(shape).?;
+    geo.out(&.{ 1, 1, W }, .bfloat16);
+    geo.out(&.{ 1, 1, W }, .bfloat16);
+    var prng = std.Random.DefaultPrng.init(5345);
+    for ([_]bool{ true, false }) |cold| {
+        try t.expect(try c.prepare(shape, .random, prng.random().int(u64)));
+        var g = Graph.init(t.allocator, c.rig.stream());
+        defer g.deinit();
+        if (cold) {
+            c.x.conv_state = try g.zeros(&.{ 1, 3, C }, .bfloat16);
+            c.x.state_in = try g.zeros(&.{ 1, H, D, D }, .float32);
+        }
+        var base = c.x;
+        for (0..32) |i| {
+            const d = c.data.?;
+            d.row(prng.random(), i);
+            c.x.qkv = try c.rig.input(.bfloat16, &.{ 1, 1, C }, &d.qkv);
+            c.x.a1 = try c.rig.input(.bfloat16, &.{ 1, 1, D }, &d.a1);
+            c.x.z1 = try c.rig.input(.bfloat16, &.{ 1, 1, D }, &d.z1);
+            c.x.b_in = try c.rig.input(.bfloat16, &.{ 1, 1, H }, &d.b);
+            base.qkv = c.x.qkv;
+            base.a1 = c.x.a1;
+            base.z1 = c.x.z1;
+            base.b_in = c.x.b_in;
+            const want = try five(&g, base);
+            const got = try tail.launch(&g, H, c.x) orelse return error.SkipZigTest;
+            try @import("../../mlx/ops.zig").evalMany(&(want.result ++ got));
+            for (want.result, got, [_][]const u8{ "output", "conv", "state" }) |a, b, name| try same(i, name, a, b);
+            try c.rig.launch(c.launch, geo, &c.x.arrays());
+            try same(i, "a2", want.a, c.rig.output(3));
+            try same(i, "z2", want.z, c.rig.output(4));
+            base.conv_state = want.result[1];
+            base.state_in = want.result[2];
+            c.x.conv_state = got[1];
+            c.x.state_in = got[2];
+        }
+    }
+}

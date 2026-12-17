@@ -23,10 +23,10 @@ var prefetch_engaged = false;
 var decode_engaged: Options.Decode = .{};
 
 pub const Trace = struct {
-    const Kind = enum { attention, ffn, submit, prefetch, router1, route1, combine1 };
+    const Kind = enum { attention, ffn, submit, prefetch, router1, route1, combine1, kda_tail };
     pub const Event = struct { layer: usize, kind: Kind };
     pub var record: ?*[2]Trace = null;
-    events: [7 * 45]Event = undefined,
+    events: [8 * 45]Event = undefined,
     len: usize = 0,
 
     pub fn add(trace: *Trace, layer: usize, kind: Kind) void {

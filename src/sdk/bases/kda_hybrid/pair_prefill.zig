@@ -20,6 +20,7 @@ pub const Options = struct {
     pub const max_submit = 8;
     submit: u8 = 0,
     kda_sum16: bool = false,
+    kda_tail: bool = false,
     mtp_probe: bool = false,
     prefetch_mb: u32 = 0,
     decode: Decode = .{},
@@ -45,6 +46,7 @@ pub const Options = struct {
         return .{
             .submit = submitInterval(),
             .kda_sum16 = env.one(.GLM5_TP_KDA_SUM16),
+            .kda_tail = env.one(.GLM5_TP_KDA_TAIL),
             .mtp_probe = probePath() != null,
             .decode = .{
                 .router1 = env.on(.GLM5_TP_ROUTER1),
@@ -364,4 +366,21 @@ test "glm5_next pair: lossy choices are independent of mesh flags and limited to
     try t.expectEqual(off.wire() | 256, Options.read().wire());
     device.device_override = .{};
     try t.expectEqual(off.wire(), Options.read().wire());
+}
+
+test "glm5_next pair: KDA tail is local to the rank and off by default" {
+    const t = std.testing;
+    const unset = env.override(.GLM5_TP_KDA_TAIL, null);
+    defer unset.restore();
+    const base = Options.read();
+    try t.expect(!base.kda_tail);
+    const off = env.override(.GLM5_TP_KDA_TAIL, "0");
+    defer off.restore();
+    try t.expect(!Options.read().kda_tail);
+    const on = env.override(.GLM5_TP_KDA_TAIL, "1");
+    defer on.restore();
+    var opts = Options.read();
+    try opts.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
+    try t.expect(opts.kda_tail);
+    try t.expectEqual(base.wire(), opts.wire());
 }

@@ -305,6 +305,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         e.ssm_state = r.state;
         return m.mm(&la.out, r.y);
     }
+    // GLM pair kda_tail.metal must match MLX GEMV (4096 x 128) here, including its shuffle order.
     // Low-rank gates: the projections above are the first stage; the joined buffer's a/z columns are then
     // first-stage values, so readers lose it.
     if (la.a2.w.ctx != null or la.z2.w.ctx != null) {

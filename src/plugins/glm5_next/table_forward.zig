@@ -245,7 +245,12 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
         };
     }
     const part = switch (lw.mixer) {
-        .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
+        .kda => |*la| blk: {
+            if (m.dist != null and m.pair_options.kda_tail and batch == 1 and seq_len == 1 and !is_prefill and !st.capture) {
+                if (try @import("kda_tail.zig").step(m, st.slots, @intCast(li), normed, la)) |y| break :blk y;
+            }
+            break :blk try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture);
+        },
         .dsa => |*d| try dsaAttn(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len),
         .mla => return error.GlmLayerIsMla,
     };
