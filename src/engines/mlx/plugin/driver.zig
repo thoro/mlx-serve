@@ -1555,13 +1555,14 @@ fn forwardDistTensor(
     var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
-    if (f_tp.logits == .none) f_tp.want_hidden = true;
+    if (distributed.tensorNeedsHidden(peer.glm_pair != null, f_tp.rows, f_tp.logits)) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {
         freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
+    errdefer freeOut(out, captured);
     // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
     // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
     {
@@ -1574,6 +1575,7 @@ fn forwardDistTensor(
         };
         if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
     }
+    if (peer.glm_pair != null and f.rows > 16) try distributed.finishGlmPrompt(0, f.rows);
 }
 
 /// One row's built `Forward` plus the bookkeeping its settle needs. `forward` builds one;

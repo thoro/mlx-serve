@@ -5,6 +5,7 @@
 //! `glmKdaSlots`, `glmDsaAttn`, `forwardGlmBatchedDecode`), the ForwardCtx reads replaced by `Slots`.
 
 const std = @import("std");
+const Logits = @import("../../abi/plugin.zig").Logits;
 const mlx = @import("../../mlx/ffi.zig");
 const pair = @import("pair.zig");
 const glm5 = @import("glm5_next.zig");
@@ -64,8 +65,69 @@ pub const Step = struct {
     eval_every: u32 = 0,
 };
 
+const Checkpoint = struct {
+    arrays: mlx.mlx_vector_array,
+
+    fn init(m: *const Model, sl: Slots, first: usize, end: usize, stream: Array, tail: Array, no_output: bool) !Checkpoint {
+        const v = mlx.mlx_vector_array_new_value(stream);
+        errdefer _ = mlx.mlx_vector_array_free(v);
+        if (tail.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, tail));
+        // The spans share a slot. Earlier windows already submitted their own state.
+        for (first..end) |li| {
+            const layer: u32 = @intCast(li);
+            if (m.layers[li].mixer == .kda) {
+                for ([_]Array{ sl.state(0, layer, .conv), sl.state(0, layer, .ssm) }) |state| {
+                    if (state.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, state));
+                }
+            } else if (no_output) {
+                var kv = try sl.view(0, layer, m.s);
+                defer kv.deinit();
+                try mlx.check(mlx.mlx_vector_array_append_value(v, kv.k));
+                try mlx.check(mlx.mlx_vector_array_append_value(v, kv.v));
+            }
+        }
+        return .{ .arrays = v };
+    }
+
+    fn submit(c: Checkpoint) !void {
+        errdefer _ = mlx.mlx_vector_array_free(c.arrays);
+        try mlx.check(mlx.mlx_async_eval(c.arrays));
+    }
+
+    fn wait(c: Checkpoint) !void {
+        defer _ = mlx.mlx_vector_array_free(c.arrays);
+        try mlx.check(mlx.mlx_eval(c.arrays));
+        if (mlx.errorPending()) try mlx.checkError();
+    }
+};
+
+fn Checkpoints(comptime Batch: type) type {
+    return struct {
+        pending: ?Batch = null,
+
+        fn push(q: *@This(), next: Batch) !void {
+            try next.submit();
+            // The caller must still settle the new batch if waiting for its predecessor fails.
+            const previous = q.pending;
+            q.pending = next;
+            if (previous) |batch| try batch.wait();
+        }
+
+        fn finish(q: *@This()) !void {
+            const batch = q.pending orelse return;
+            q.pending = null;
+            try batch.wait();
+        }
+    };
+}
+
 /// The final-normed hidden `[1, S, H]`; the head is the caller's.
 pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
+    return (try hiddenRows(m, st, token_ids, null)).?;
+}
+
+/// Only an overlapped tensor prompt can request the pipelined schedule and trim its output.
+pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits) !?Array {
     const cfg = m.c;
     const s = m.s;
 
@@ -111,6 +173,9 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
     };
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
+    var checkpoints: Checkpoints(Checkpoint) = .{};
+    errdefer checkpoints.finish() catch {};
+    var window_start: usize = 0;
     for (m.layers[0..n_layers], 0..) |*lw, li| {
         for ([_]bool{ true, false }) |attn| {
             try sublayer(m, st, &stream, &deferred, &ready[0], lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
@@ -135,24 +200,41 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
             try mlx.check(mlx.mlx_mean_axis(&mean, stream, 2, false, m.s));
             _ = mlx.mlx_array_set(slot, mean);
         };
-        if (is_prefill and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == n_layers)) {
+        const cadence = st.eval_every > 0 and (li + 1) % st.eval_every == 0;
+        if (prompt != null) {
+            if (cadence or li + 1 == n_layers) {
+                try checkpoints.push(try Checkpoint.init(m, st.slots, window_start, li + 1, stream, tail, prompt == .none));
+                window_start = li + 1;
+            }
+        } else if (is_prefill and st.eval_every > 0 and (cadence or li + 1 == n_layers)) {
             try st.slots.evalWith(stream, @intCast(li + 1));
             if (split != 0) try mlx.check(mlx.mlx_array_eval(tail));
             if (m.profile) |p| try p.mark(.eval, &.{});
         }
     }
-    if (split != 0) {
-        const joined = try concatAxis1(s, &.{ stream, tail });
-        _ = mlx.mlx_array_free(stream);
-        stream = joined;
-    }
+    try checkpoints.finish();
+    if (prompt == .none) return null;
     if (deferred) |*df| {
         _ = mlx.mlx_array_free(stream);
         stream = try df.materialize(m.s);
     }
+    return try finalHidden(m, stream, tail, prompt == .last_row);
+}
+
+fn finalHidden(m: *const Model, stream: Array, tail: Array, last: bool) !Array {
+    const end = if (tail.ctx != null) tail else stream;
+    const rows = if (last)
+        try axisView(m.s, end, 1, @intCast(mlx.getShape(end)[1] - 1))
+    else if (tail.ctx != null)
+        try concatAxis1(m.s, &.{ stream, tail })
+    else
+        stream;
+    defer if (last or tail.ctx != null) {
+        _ = mlx.mlx_array_free(rows);
+    };
     var mean = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mean);
-    try mlx.check(mlx.mlx_mean_axis(&mean, stream, 2, false, m.s));
+    try mlx.check(mlx.mlx_mean_axis(&mean, rows, 2, false, m.s));
     return m.rmsNorm(mean, m.final_norm);
 }
 
@@ -523,4 +605,75 @@ fn rowsFrom(a: Array, axis: usize, from: c_int, s: mlx.mlx_stream) !Array {
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_slice(&out, a, &lo, sh.len, &hi, sh.len, &[_]c_int{ 1, 1, 1, 1 }, sh.len, s));
     return out;
+}
+
+test "glm5_next pair: no drain waits exactly one checkpoint behind and finishes before returning" {
+    const Probe = struct {
+        scheduled: u32 = 0,
+        waited: u32 = 0,
+        fail_at: u32 = 0,
+        const Self = @This();
+        const Batch = struct {
+            p: *Self,
+            id: u32,
+
+            fn submit(b: @This()) !void {
+                b.p.scheduled += 1;
+                try std.testing.expectEqual(b.id, b.p.scheduled);
+            }
+
+            fn wait(b: @This()) !void {
+                b.p.waited += 1;
+                if (b.id != b.p.waited) return error.WrongCheckpoint;
+                if (b.id == b.p.fail_at) return error.GlmCollectiveFailed;
+            }
+        };
+
+        fn run(p: *@This(), drain_current: bool) !void {
+            var queue: Checkpoints(Batch) = .{};
+            errdefer queue.finish() catch {};
+            for (1..13) |i| {
+                try queue.push(.{ .p = p, .id = @intCast(i) });
+                if (drain_current) try queue.finish();
+                if (p.waited != p.scheduled - 1) return error.WrongCheckpoint;
+            }
+            try queue.finish();
+        }
+    };
+    var good: Probe = .{};
+    try good.run(false);
+    try std.testing.expectEqual(12, good.waited);
+    var wrong: Probe = .{};
+    try std.testing.expectError(error.WrongCheckpoint, wrong.run(true));
+    for ([_]u32{ 2, 12 }) |id| {
+        var fail: Probe = .{ .fail_at = id };
+        try std.testing.expectError(error.GlmCollectiveFailed, fail.run(false));
+        try std.testing.expectEqual(fail.scheduled, fail.waited);
+    }
+}
+
+test "glm5_next pair: no drain normalizes exactly the last row at release width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const random = @import("../../sdk/testing/parity.zig").testRandUniformBf16;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(493);
+    var m: Model = undefined;
+    m.s = s;
+    m.c = &.{ .hidden_size = 4096 };
+    m.final_norm = try random(prng.random(), &.{4096}, 0.5, 1.5, s);
+    defer _ = mlx.mlx_array_free(m.final_norm);
+    for ([_]c_int{ 17, 35, 2048, 2049, 4096 }) |n| {
+        var g = ops.Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        const split = if (n >= 34) @divTrunc(n, 2) else n;
+        const first = try g.adopt(try random(prng.random(), &.{ 1, split, 4, 4096 }, -2, 2, s));
+        const tail: Array = if (split == n) .{} else try g.adopt(try random(prng.random(), &.{ 1, n - split, 4, 4096 }, -2, 2, s));
+        const all = try g.adopt(try finalHidden(&m, first, tail, false));
+        const last = try g.adopt(try finalHidden(&m, first, tail, true));
+        try ops.expectBitEqual(last, try g.sliceAxis(all, 1, n - 1, n));
+        const previous = try g.sliceAxis(all, 1, n - 2, n - 1);
+        try std.testing.expect(!try @import("../../sdk/testing/parity.zig").bf16BitsEqual(last, previous));
+    }
 }

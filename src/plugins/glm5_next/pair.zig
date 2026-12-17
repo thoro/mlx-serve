@@ -197,12 +197,13 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .eval_every = f.eval_every,
     };
     var profile: Profile = undefined;
+    const pipelined = m.pair_options.pipelined(f.rows);
     if (f.rows > 1) {
         const opts = m.pair_options;
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={}\n", .{
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -217,6 +218,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             @tagName(mode.dense()),
             opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
             opts.tiled,
+            pipelined,
         });
         if (opts.profile) {
             profile = .{};
@@ -229,10 +231,12 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         m.profile = null;
     };
     const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
-    const h = try g.adopt(try fwd.hidden(m, &st, ids));
+    const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
+    const result = try fwd.hiddenRows(m, &st, ids, prompt);
+    const h = try g.adopt(result orelse return);
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
     if (f.logits != .none) {
-        const rows: c_int = @intCast(f.rows);
+        const rows: c_int = if (prompt == .last_row) 1 else @intCast(f.rows);
         const input = if (f.logits == .last_row and rows > 1) try g.sliceAxis(h, 1, rows - 1, rows) else h;
         out.logits = .{ .ctx = g.escape(try head(&g, m, input)).ctx };
     } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(h));

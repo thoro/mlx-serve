@@ -9,7 +9,7 @@ case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine) width=16384 ;;
-    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled) width=16384; compare=1 ;;
+    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain) width=16384; compare=1 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}

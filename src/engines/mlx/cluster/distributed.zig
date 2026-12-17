@@ -698,7 +698,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, effective FP8 direct and tiled layout settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, effective FP8 direct, tiled layout and no-drain settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -2757,6 +2757,20 @@ pub fn releasePairSlot(self: *Peer, slot: u32) void {
     sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
 }
 
+/// Other logit-free steps need an output to settle their collectives. The pipelined GLM prompt waits internally.
+pub fn tensorNeedsHidden(glm_pair: bool, rows: u32, logits: abi.Logits) bool {
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    return logits == .none and !(glm_pair and rows > 16 and Options.schedule().pipelined(rows));
+}
+
+/// Read the peak after the step's last collective, including the vocab gather when present.
+pub fn finishGlmPrompt(rank: u32, rows: u32) !void {
+    if (mlx.errorPending()) try mlx.checkError();
+    var peak: usize = 0;
+    try mlx.check(mlx.mlx_get_peak_memory(&peak));
+    log.info("[glm5-peak] rank={d} rows={d} peak_bytes={d}\n", .{ rank, rows, peak });
+}
+
 /// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
 pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
     if (!self.ready) try self.awaitReady();
@@ -2901,7 +2915,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 const f: abi.Forward = .{
                     .mode = mode,
                     .logits = logits_mode,
-                    .want_hidden = logits_mode == .none,
+                    .want_hidden = tensorNeedsHidden(config.glm_fp8, rows, logits_mode),
                     .rows = rows,
                     .tokens = .of(tok_buf.items),
                     .slots = .of(&slot_ids),
@@ -2929,6 +2943,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 } else if (out.hidden.ctx != null) {
                     try evalOne(.{ .ctx = out.hidden.ctx });
                 }
+                if (config.glm_fp8 and rows > 16) try finishGlmPrompt(link.rank, rows);
                 off += rows;
                 forwards += 1;
                 if (rows > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens\n", .{ link.rank, forwards, rows, off });
@@ -4582,7 +4597,7 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try (try Hello.parse(hello)).checkPair(&cfg);
-    for ([_]i32{ 1, 2, 4, 8, 16 }) |bit| {
+    for ([_]i32{ 1, 2, 4, 8, 16, 32 }) |bit| {
         hello[6] ^= bit;
         try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
         try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });
@@ -4605,4 +4620,26 @@ test "glm5_next pair: limit one prompt step without reducing the served context 
     try std.testing.expectEqual(8192, cfg.cappedPrefillChunk(8192));
     try std.testing.expectEqual(1, cfg.cappedPrefillChunk(1));
     try std.testing.expectEqual(8192, (model_mod.ModelConfig{ .model_type = "glm5_next" }).cappedPrefillChunk(8192));
+}
+
+test "glm5_next pair: no drain settles a logit-free prompt without a forced hidden result" {
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const on = env.override(.GLM5_TP_NO_DRAIN, "1");
+    defer on.restore();
+    try std.testing.expect(!tensorNeedsHidden(true, 35, .none));
+    try std.testing.expect(tensorNeedsHidden(true, 1, .none));
+    try std.testing.expect(tensorNeedsHidden(false, 35, .none));
+    try std.testing.expect(!tensorNeedsHidden(false, 35, .last_row));
+    const off = env.override(.GLM5_TP_NO_DRAIN, "0");
+    defer off.restore();
+    try std.testing.expect(tensorNeedsHidden(true, 35, .none));
+}
+
+test "glm5_next pair: no drain reports a latched collective error in the same prompt" {
+    const saved = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(saved);
+    mlx.latchErrorForTest("failed GLM prompt collective");
+    try std.testing.expectError(error.MlxFailure, finishGlmPrompt(1, 2048));
+    try std.testing.expect(!mlx.errorPending());
 }

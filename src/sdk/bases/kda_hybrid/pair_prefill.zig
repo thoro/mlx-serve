@@ -10,6 +10,7 @@ const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
+    no_drain: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -19,11 +20,26 @@ pub const Options = struct {
     reuse: bool = false,
     fuse_combine: bool = false,
 
+    /// Admission reads the schedule before the device probe.
+    pub fn schedule() Options {
+        return .{
+            .overlap = env.on(.GLM5_TP_OVERLAP),
+            .no_drain = env.on(.GLM5_TP_NO_DRAIN),
+            .profile = env.on(.GLM5_TP_PROFILE),
+        };
+    }
+
+    pub fn pipelined(o: Options, rows: u64) bool {
+        return rows > 16 and o.no_drain and o.overlap and !o.profile;
+    }
+
     pub fn read() Options {
+        const sched = schedule();
         return .{
             .bf16 = env.on(.GLM5_TP_BF16),
-            .overlap = env.on(.GLM5_TP_OVERLAP),
-            .profile = env.on(.GLM5_TP_PROFILE),
+            .overlap = sched.overlap,
+            .no_drain = sched.no_drain,
+            .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
             .tiled = env.on(.GLM5_TP_TILED),
@@ -57,7 +73,7 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
-            8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled));
+            8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -309,4 +325,20 @@ test "glm5_next pair: tiled banks require direct split kernels and advertise the
     try t.expectError(error.GlmTiledNeedsDirectSplit, (Options{ .tiled = true, .direct = true }).validate());
     device.device_override = .{ .nax = true, .os = .{ 26, 6 } };
     try t.expectError(error.GlmTiledNeedsDirectSplit, Options.read().validate());
+}
+
+test "glm5_next pair: no drain requires matching ranks, overlap and a wide unprofiled prompt" {
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const off = env.override(.GLM5_TP_NO_DRAIN, "0");
+    defer off.restore();
+    const base = Options.read();
+    const on = env.override(.GLM5_TP_NO_DRAIN, "1");
+    defer on.restore();
+    const opts = Options.read();
+    try std.testing.expectEqual(base.wire() | 32, opts.wire());
+    try std.testing.expect(!base.pipelined(2048));
+    for ([_]u32{ 1, 16, 17, 35, 2048 }) |rows| try std.testing.expectEqual(rows > 16, opts.pipelined(rows));
+    try std.testing.expect(!(Options{ .no_drain = true }).pipelined(35));
+    try std.testing.expect(!(Options{ .no_drain = true, .overlap = true, .profile = true }).pipelined(35));
 }

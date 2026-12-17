@@ -1,5 +1,5 @@
-//! GLM-5.3-Flash's prefill bill (`glm5PrefillMemoryNeeded`): prompt KV, the f32 KDA checkpoints and live state, one
-//! DSA layer's scratch and indexer pools, decode growth on the KV reserve's headroom. The engine's admission calls it
+//! GLM-5.3-Flash prefill accounts for prompt KV, KDA checkpoints and live state, scratch and indexer pools,
+//! and decode growth on the KV reserve's headroom. The engine's admission calls glm5PrefillMemoryNeeded
 //! until `Bill.prefill_bytes` carries max_tokens and the warm prefix.
 
 const std = @import("std");
@@ -30,9 +30,12 @@ const BillTerms = @import("../plugin/config.zig").Binding.BillTerms;
 /// f32 scores, their negation and the argpartition result.
 const GLM5_INDEXER_BYTES_PER_POOL: u64 = 12;
 
-/// GLM-5's own bill. Prefill evals every 4 layers and each window holds one DSA layer, so the
-/// prefill scratch is one layer's; decode grows the cache after the prefill is gone, so the
-/// two are a max, not a sum.
+fn pairWindows(config: *const model_mod.ModelConfig, rows: u64) u64 {
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    return if (config.glm_fp8 and Options.schedule().pipelined(rows)) 2 else 1;
+}
+
+/// Each four-layer window holds one DSA layer. Decode grows the cache after prefill releases its scratch.
 pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
     const ctx: u64 = getEffectiveContextLength(config);
     // Generation growth is billed to the KV reserve's headroom, as the drafter term is: an omitted
@@ -50,7 +53,8 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
         4 *| config.ssmCheckpointBytes() +| slotFixedKvBytes(config, kv_bits, chunk);
 
     const mlp: u64 = 8 * fwd * @max(@as(u64, config.hidden_size), prefillFfnWidth(config)) * 2;
-    const envelope = @max(3 * mlp, mlp + fwd * prefillStreamBytesPerToken(config));
+    const windows = pairWindows(config, fwd);
+    const envelope = @max(3 * mlp, mlp + windows * fwd * prefillStreamBytesPerToken(config));
     const dq_weights = if (fwd >= prefill_dq_gemm.prefillDqGemmMinRows(config.quant_bits)) prefillDequantWeightBytes(config) else 0;
     // Generated tokens decode one row at a time and never build the score sheet: prompt pools only.
     const pools = seq / @max(@as(u64, config.dsa_index_kpool), 1);
@@ -63,7 +67,8 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const gather = if (sparse) 0 else fwd *| selected *| @as(u64, config.dsa_kv_lora_rank) *| 2;
     // One DSA layer's dense view and the old buffer its grow copies, both freed at the window's eval.
     const layer_kv = seq *| kv_tok / @max(@as(u64, config.attnCacheLayerCount()), 1);
-    const prefill_scratch = envelope +| pairScratch(config, fwd) +| dq_weights +| indexer +| gather +| seq *| view_tok +| layer_kv;
+    const dsa = indexer +| gather +| seq *| view_tok +| layer_kv;
+    const prefill_scratch = envelope +| pairScratch(config, fwd) +| dq_weights +| windows *| dsa;
 
     // A decode graph spans every layer: at the last grow all old buffers sit beside the new rows.
     const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
@@ -76,7 +81,10 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
 pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     if (!config.glm_fp8 or rows <= 1) return 0;
     const top: u64 = config.num_experts_per_tok;
-    const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2);
+    // One extra cadence of four BF16 mHC streams per layer can coexist with the current one.
+    const cadence = @import("../../../sdk/bases/run.zig").PREFILL_EVAL_CADENCE_DEFAULT;
+    const streams = (pairWindows(config, rows) - 1) *| cadence *| rows *| 4 *| config.hidden_size *| 2;
+    const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2) +| streams;
     // Admission can precede the device probe. Budget both planes whenever direct is requested.
     if (rows <= 16 or !@import("../../../env.zig").on(.GLM5_TP_FP8_DIRECT)) return slots;
     const codes = rows *| top *| config.hidden_size;
@@ -510,4 +518,34 @@ test "glm5_next pair: 16K bills both routed F32 sheets and pair buffers beyond t
     const row_bytes = @as(u64, cfg.hidden_size) * 4 * (2 * cfg.num_experts_per_tok + 2);
     const common = 3 * 8 * @max(@as(u64, cfg.hidden_size), prefillFfnWidth(&cfg)) * 2;
     try std.testing.expect(wide - narrow >= (rows - 2048) * (common + row_bytes) * 5 / 4);
+}
+
+test "glm5_next pair: no drain reserves a second four-layer window only for overlapped prompts" {
+    const env = @import("../../../env.zig");
+    const saved = verify_qmm_nax.vqmm_nax_probe_override;
+    defer verify_qmm_nax.vqmm_nax_probe_override = saved;
+    verify_qmm_nax.vqmm_nax_probe_override = true;
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const off = env.override(.GLM5_TP_NO_DRAIN, "0");
+    defer off.restore();
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    const rows = 4096;
+    const base = glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{});
+    const reserve = pairScratch(&cfg, rows);
+    const small = pairScratch(&cfg, 16);
+    const on = env.override(.GLM5_TP_NO_DRAIN, "1");
+    defer on.restore();
+    const streams = 4 * rows * 4 * @as(u64, cfg.hidden_size) * 2;
+    const dsa = rows * (rows / 4) * GLM5_INDEXER_BYTES_PER_POOL + rows * cfg.kvBytesPerToken() / 11;
+    try std.testing.expectEqual(reserve + streams, pairScratch(&cfg, rows));
+    try std.testing.expectEqual(base + (streams + dsa) * 5 / 4, glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{}));
+    try std.testing.expectEqual(small, pairScratch(&cfg, 16));
+    cfg.glm_fp8 = false;
+    try std.testing.expectEqual(0, pairScratch(&cfg, rows));
+    cfg.glm_fp8 = true;
+    const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
+    defer profile.restore();
+    try std.testing.expectEqual(base, glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{}));
 }
