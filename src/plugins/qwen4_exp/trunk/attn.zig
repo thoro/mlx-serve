@@ -321,7 +321,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
+                } else if (self.cuda_verify_pair or batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });

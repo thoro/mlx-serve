@@ -282,7 +282,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const io = std.Io.Threaded.global_single_threaded.io();
 
     var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |p| allocator.free(p);
+    defer config.deinit(allocator);
     var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
     model_mod.resolveWeightPrefix(&config, &weights);
@@ -310,7 +310,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const Pass = struct { rows_arm: bool, shapes: []const [2]usize };
     const passes = [_]Pass{
         .{ .rows_arm = false, .shapes = &.{ .{ 2, 2 }, .{ 5, 5 }, .{ 2, 3 }, .{ 3, 2 }, .{ 9, 9 }, .{ 2, 9 }, .{ 9, 3 } } },
-        .{ .rows_arm = true, .shapes = &.{ .{ 2, 2 }, .{ 2, 3 }, .{ 3, 2 } } },
+        .{ .rows_arm = true, .shapes = &.{ .{ 2, 2 }, .{ 3, 3 }, .{ 2, 3 }, .{ 3, 2 } } },
     };
     var group_calls: u64 = 0;
     for (passes) |pass| for (pass.shapes) |S_row| {
@@ -362,6 +362,8 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
         }
         std.debug.print("[mtp verify] S={any} rows_arm={}: rows equal (logits, hidden_all, hidden_last)\n", .{ S_row, pass.rows_arm });
     };
+    // The following counters belong to the Metal projection kernels.
+    if (mlx.cudaAvailable()) return;
     try testing.expectEqual(group_calls, mtp.mtp_verify_moe_group_graphs - grouped_before);
     try testing.expect(verify_projection.mtp_verify_indexed_input_calls > indexed_before);
     try testing.expect(verify_projection.mtp_verify_expert_reduce_calls > reduce_before);
@@ -686,28 +688,32 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     const model_dir = env.get(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest;
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
 
     var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |p| allocator.free(p);
+    defer config.deinit(allocator);
     var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
     model_mod.resolveWeightPrefix(&config, &weights);
     var xfm = try Qwen4Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     xfm.prepare();
-    const n_layers = config.num_hidden_layers;
+    try checkFourRollbacks(&xfm, 5, .{ 0, 3, 1, 4 });
+    if (Qwen4Trunk.gb10()) try checkFourRollbacks(&xfm, 3, .{ 0, 1, 2, 0 });
+}
+
+fn checkFourRollbacks(xfm: *Qwen4Trunk, S: usize, accepts: [4]u32) !void {
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const n_layers = xfm.config.num_hidden_layers;
 
     var ids: [640]i32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % 40000);
     const prompts = [4][]const i32{ ids[0..320], ids[64..232], ids[16..128], ids[128..384] };
 
-    const S: usize = 5;
-    const accepts = [4]u32{ 0, 3, 1, 4 };
-    var left = try L10VerifySlots.init(allocator, &xfm, n_layers, prompts[0..2].*);
+    var left = try L10VerifySlots.init(allocator, xfm, n_layers, prompts[0..2].*);
     defer left.deinit(allocator);
-    var right = try L10VerifySlots.init(allocator, &xfm, n_layers, prompts[2..4].*);
+    var right = try L10VerifySlots.init(allocator, xfm, n_layers, prompts[2..4].*);
     defer right.deinit(allocator);
     const slots = .{
         .solo = [_]*Qwen4TestSlot{ left.solo[0], left.solo[1], right.solo[0], right.solo[1] },
@@ -780,9 +786,9 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
 
     for (0..4) |i| {
         const next = [_]i32{ids[500 + i]};
-        const la = try slots.solo[i].forward(&xfm, &next);
+        const la = try slots.solo[i].forward(xfm, &next);
         defer _ = mlx.mlx_array_free(la);
-        const lb = try slots.group[i].forward(&xfm, &next);
+        const lb = try slots.group[i].forward(xfm, &next);
         defer _ = mlx.mlx_array_free(lb);
         try expectRowsByteEqual(allocator, s, la, lb, "next-token logits");
     }

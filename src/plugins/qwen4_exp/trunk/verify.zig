@@ -4,6 +4,7 @@
 //! copied_from: engines/mlx/verify/joined_rows.zig, engines/mlx/batched/row_axis_verify.zig.
 
 const std = @import("std");
+const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const layered = @import("../../../engines/mlx/batched/layered.zig");
@@ -207,18 +208,61 @@ pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []con
 }
 
 fn qwen4MergedVerifyWidth(self: *const Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) ?c_int {
-    if (self.tp != null or self.qwen4 == null or !mlx.streamIsGpu(self.s)) return null;
+    if (self.tp != null or self.qwen4 == null) return null;
+    const cuda = Trunk.gb10() and mlx.streamOnGpuDevice(self.s);
+    if (!cuda and !mlx.streamIsGpu(self.s)) return null;
     if (token_rows.len < 2 or token_rows.len > MAX_BATCH_ROWS or token_rows.len != ctxs.len) return null;
     const w0 = mlx.getShape(token_rows[0]);
     if (w0.len != 2 or w0[0] != 1 or w0[1] < 2) return null;
     const width = w0[1];
+    // Keep both sides on MLX's affine matvec path (at most six rows) and out of sparse QSA.
+    if (cuda) {
+        if (width > 3 or token_rows.len % 2 != 0 or env.get(.MLX_CUDA_QMV_MAX_ROWS) != null) return null;
+        if (self.config.quant_mode != .affine or self.config.quant_bits != 4 or self.config.num_experts == 0 or self.outside != null) return null;
+    }
     for (token_rows, ctxs) |row, ctx| {
         const sh = mlx.getShape(row);
         if (sh.len != 2 or sh[0] != 1 or sh[1] != width) return null;
         if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_layers != null or ctx.capture_stream_all != null) return null;
+        if (cuda and (ctx.cache.config.isQuant() or ctx.moe_seq_offset.* + @as(usize, @intCast(width)) >= self.config.indexer_budget + self.config.indexer_compress_ratio)) return null;
     }
     if (!self.batchedGdnReady(ctxs)) return null;
     return width;
+}
+
+fn mergedVerify(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, width: c_int, out_logits: []mlx.mlx_array, out_last: []mlx.mlx_array, out_all: []mlx.mlx_array) !void {
+    const n = token_rows.len;
+    const rows_vec = mlx.mlx_vector_array_new_data(token_rows.ptr, n);
+    defer _ = mlx.mlx_vector_array_free(rows_vec);
+    var token_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(token_arr);
+    try mlx.check(mlx.mlx_concatenate_axis(&token_arr, rows_vec, 0, self.s));
+    var rope_offsets: [MAX_BATCH_ROWS]u32 = undefined;
+    for (ctxs, 0..) |ctx, i| rope_offsets[i] = @intCast(ctx.moe_seq_offset.*);
+    var hidden_last = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_last);
+    var hidden_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_all);
+    const logits = try self.forwardMoeBatchedVerify(token_arr, ctxs, rope_offsets[0..n], &hidden_last, &hidden_all);
+    defer _ = mlx.mlx_array_free(logits);
+    for (ctxs) |ctx| ctx.moe_seq_offset.* += @intCast(width);
+    const l_rows = try layered.sliceBatchRows(self.allocator, self.s, logits, n);
+    defer self.allocator.free(l_rows);
+    errdefer for (l_rows) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const last_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_last, n);
+    defer self.allocator.free(last_rows);
+    errdefer for (last_rows) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const all_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_all, n);
+    defer self.allocator.free(all_rows);
+    for (0..n) |i| {
+        out_logits[i] = l_rows[i];
+        out_last[i] = last_rows[i];
+        out_all[i] = all_rows[i];
+    }
 }
 
 /// One verify block per slot (`[1, S]` rows): the grouped MoE rows where they fit (`qwen4VerifyRowsEligible`), else
@@ -281,44 +325,18 @@ pub fn forwardRowAxisVerify(
     }
     var ple_already_flushed = false;
     if (qwen4MergedVerifyWidth(self, token_rows, ctxs)) |width| {
-        const n = token_rows.len;
-        const rows_vec = mlx.mlx_vector_array_new_data(token_rows.ptr, n);
-        defer _ = mlx.mlx_vector_array_free(rows_vec);
-        var token_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(token_arr);
-        try mlx.check(mlx.mlx_concatenate_axis(&token_arr, rows_vec, 0, self.s));
-        var rope_offsets: [MAX_BATCH_ROWS]u32 = undefined;
-        for (ctxs, 0..) |ctx, i| rope_offsets[i] = @intCast(ctx.moe_seq_offset.*);
-        var hidden_last = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(hidden_last);
-        var hidden_all = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(hidden_all);
-        const logits = try self.forwardMoeBatchedVerify(token_arr, ctxs, rope_offsets[0..n], &hidden_last, &hidden_all);
-        defer _ = mlx.mlx_array_free(logits);
-        for (ctxs) |ctx| ctx.moe_seq_offset.* += @intCast(width);
-        const l_rows = try layered.sliceBatchRows(self.allocator, self.s, logits, n);
-        defer self.allocator.free(l_rows);
-        errdefer for (l_rows) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        const last_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_last, n);
-        defer self.allocator.free(last_rows);
-        errdefer for (last_rows) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        const all_rows = try layered.sliceBatchRows(self.allocator, self.s, hidden_all, n);
-        defer self.allocator.free(all_rows);
-        for (0..n) |i| {
-            out_logits[i] = l_rows[i];
-            out_last[i] = last_rows[i];
-            out_all[i] = all_rows[i];
+        self.cuda_verify_pair = Trunk.gb10();
+        defer self.cuda_verify_pair = false;
+        const n = if (self.cuda_verify_pair) 2 else token_rows.len;
+        while (built < token_rows.len) : (built += n) {
+            const end = built + n;
+            try mergedVerify(self, token_rows[built..end], ctxs[built..end], width, out_logits[built..end], out_last[built..end], out_all[built..end]);
         }
-        built = n;
         ple_already_flushed = true;
         const group_ns = lap.read();
         self.verify_laps.build_ns += group_ns;
         if (row_ns) |ns| {
-            for (ns[0..n]) |*value| value.* += group_ns;
+            for (ns[0..built]) |*value| value.* += group_ns;
         }
         lap.reset();
     } else if (self.qwen4VerifyRowsEligible(token_rows, ctxs)) {

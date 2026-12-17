@@ -544,6 +544,8 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=2, S=3) matches solo fo
     var out_logits: [N]Array = undefined;
     var out_last: [N]Array = undefined;
     var out_all: [N]Array = undefined;
+    const ple = @import("ple.zig");
+    const before = ple.deferred_ple_group_syncs;
     try trunk.forwardRowAxisVerify(&token_rows, &ctxs, &out_logits, &out_last, &out_all, null, null);
     defer for (0..N) |i| {
         _ = mlx.mlx_array_free(out_logits[i]);
@@ -551,6 +553,9 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=2, S=3) matches solo fo
         _ = mlx.mlx_array_free(out_all[i]);
     };
 
+    // A merged forward settles one batched PLE leaf without the per-slot flush.
+    const gb10 = @import("trunk.zig").Trunk.gb10() and @import("../../env.zig").get(.MLX_CUDA_QMV_MAX_ROWS) == null;
+    if (gb10) try testing.expectEqual(before, ple.deferred_ple_group_syncs);
     for (0..N) |i| {
         var s_last = mlx.mlx_array_new();
         var s_all = mlx.mlx_array_new();
@@ -563,6 +568,10 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=2, S=3) matches solo fo
         const s_logits = try g.adopt(try x.forwardWithCaptureAll(&solo_slots[i].ctx, token_rows[i], &s_last, &s_all));
         _ = try g.adopt(s_last);
         _ = try g.adopt(s_all);
+        if (gb10) {
+            const equal = @import("../../sdk/testing/parity.zig").qsaArraysAllEqual;
+            try testing.expect(try equal(try g.argmax(s_logits, -1, false), try g.argmax(out_logits[i], -1, false), mlx.gpuStream()));
+        }
         try testing.expect((try maxDiff(s_logits, out_logits[i], mlx.gpuStream())) <= 0.125);
         try testing.expect((try maxDiff(s_last, out_last[i], mlx.gpuStream())) <= 0.125);
         try testing.expect((try maxDiff(s_all, out_all[i], mlx.gpuStream())) <= 0.125);
