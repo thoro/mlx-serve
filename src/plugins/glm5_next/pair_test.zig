@@ -462,8 +462,14 @@ fn Pair(comptime Rank: type) type {
             try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
         }
 
+        fn trimmed(p: *Self) bool {
+            return Rank == Metal and p.ranks[0].dsa_layer == 2 and p.options.last_rows and
+                p.options.pipelined(p.tokens.len) and !p.ranks[0].want_hidden and p.other_logits.len < p.tokens.len;
+        }
+
         fn sumCalls(p: *Self) usize {
             const spans: usize = if (p.options.split(@intCast(p.tokens.len)) > 0) 2 else 1;
+            if (p.trimmed()) return 6 * spans + 2 * p.other_logits.len;
             return 8 * spans * (if (p.options.profile and p.tokens.len > 1) @as(usize, 2) else 1);
         }
 
@@ -490,7 +496,7 @@ fn Pair(comptime Rank: type) type {
             const profiled = p.options.profile and p.tokens.len > 1;
             const barrier = profiled and !concat and i % 2 == 0;
             const index = if (profiled) i / 2 else i;
-            const rows = if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
+            const rows = if (p.trimmed() and index >= 12) 17 else if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
             const len = if (barrier) 1 else D * (if (concat) p.other_logits.len else if (p.tokens.len == 1 and i == 7) 3 else rows);
             const narrow = !barrier and !concat and p.options.narrow(@intCast(p.tokens.len));
             if (p.rank == 0) {
@@ -723,6 +729,7 @@ const Metal = struct {
     model: *anyopaque = undefined,
     slot: @import("proof_test.zig").Slot = undefined,
     cadence: u32 = 2,
+    dsa_layer: usize = 3,
     want_hidden: bool = false,
     hidden: mlx.mlx_array = .{},
 
@@ -770,9 +777,10 @@ const Metal = struct {
     const fields = [_][]const u8{ "conv0", "ssm0", "conv1", "ssm1", "conv2", "ssm2", "latent", "indexer" };
     const Cache = [fields.len][]const f32;
     fn stateArrays(m: *Metal) [fields.len]mlx.mlx_array {
-        const kv = &m.slot.kv.entries[3];
+        const kv = &m.slot.kv.entries[m.dsa_layer];
         var arrays: [fields.len]mlx.mlx_array = undefined;
-        for (m.slot.ssm[0..3], 0..) |e, i| {
+        for (0..3) |i| {
+            const e = m.slot.ssm[if (i == m.dsa_layer) 3 else i];
             arrays[2 * i] = e.conv_state;
             arrays[2 * i + 1] = e.ssm_state;
         }
@@ -1079,7 +1087,6 @@ fn expectPoolParity(pair: *Pair(Metal), tokens: []const u32) !void {
 }
 
 fn expectPromptChunk(pairs: *[2]Pair(Metal), tokens: []const u32, count: usize) !void {
-    const ops = @import("../../mlx/ops.zig");
     const reference = try t.allocator.alloc(Scores, count);
     defer t.allocator.free(reference);
     const actual = try t.allocator.alloc(Scores, count);
@@ -1090,11 +1097,16 @@ fn expectPromptChunk(pairs: *[2]Pair(Metal), tokens: []const u32, count: usize) 
         try t.expectEqual(try greedy(want.*), try greedy(got.*));
         try t.expectEqualSlices(u8, std.mem.asBytes(want), std.mem.asBytes(got));
     }
+    try expectCaches(pairs, tokens.len, count);
+}
+
+fn expectCaches(pairs: *[2]Pair(Metal), n: usize, count: usize) !void {
+    const ops = @import("../../mlx/ops.zig");
     for (&pairs[0].ranks, &pairs[1].ranks) |*base, *candidate| {
         try t.expectEqual(base.slot.off, candidate.slot.off);
-        try t.expectEqual(candidate.slot.off, candidate.slot.kv.entries[3].offset);
+        try t.expectEqual(candidate.slot.off, candidate.slot.kv.entries[candidate.dsa_layer].offset);
         if (candidate.want_hidden) {
-            try t.expectEqualSlices(c_int, &.{ 1, @intCast(tokens.len), D }, mlx.getShape(candidate.hidden));
+            try t.expectEqualSlices(c_int, &.{ 1, @intCast(n), D }, mlx.getShape(candidate.hidden));
             try ops.expectBitEqual(candidate.hidden, base.hidden);
         }
         for (base.stateArrays(), candidate.stateArrays()) |want, got| {
@@ -1182,7 +1194,67 @@ fn expectRotation(pair: *Pair(Metal), tokens: []const u32) !void {
     try t.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(actual)));
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate }) !void {
+test "glm5_next pair: last rows preserve logits, caches, offsets and 32 greedy tokens" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(.last);
+}
+
+fn endInKda(pairs: *[2]Pair(Metal)) void {
+    const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
+    for (pairs) |*p| for (&p.ranks) |*rank| {
+        const m: *Model = @ptrCast(@alignCast(rank.model));
+        std.mem.swap(@TypeOf(m.layers[2].mixer), &m.layers[2].mixer, &m.layers[3].mixer);
+        rank.dsa_layer = 2;
+    };
+}
+
+fn expectGreedyContinuation(pairs: *[2]Pair(Metal), tokens: []const u32, first: usize) !void {
+    for (pairs) |*p| try resetPair(p);
+    if (first != 0) try expectPromptChunk(pairs, tokens[0..first], 0);
+    var input = tokens[first..];
+    var next: [1]u32 = undefined;
+    for (0..32) |_| {
+        const a = try pairs[0].last(input);
+        const b = try pairs[1].last(input);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+        next[0] = try greedy(a);
+        try t.expectEqual(next[0], try greedy(b));
+        input = &next;
+        try expectCaches(pairs, 1, 1);
+    }
+}
+
+fn expectLastRows(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
+    const fwd = @import("table_forward.zig");
+    pairs[1].options.last_rows = true;
+    try expectPromptChunk(pairs, tokens[0..35], 1);
+    endInKda(pairs);
+    for ([_]usize{ 35, 2049, 4096, 8192 }) |n| try expectGreedyContinuation(pairs, tokens[0..n], 0);
+    try expectGreedyContinuation(pairs, tokens[0..4141], 2049);
+    for (pairs) |*p| try resetPair(p);
+    try expectPromptChunk(pairs, tokens[0..35], 35);
+    for (pairs) |*p| for (&p.ranks) |*rank| {
+        rank.want_hidden = true;
+    };
+    try expectPromptChunk(pairs, tokens[35..70], 1);
+    for (pairs) |*p| for (&p.ranks) |*rank| {
+        rank.want_hidden = false;
+    };
+
+    for (pairs) |*p| try resetPair(p);
+    const reference = try pairs[0].last(tokens[0..35]);
+    defer fwd.last_fault = .none;
+    fwd.last_fault = .previous;
+    const wrong = try pairs[1].last(tokens[0..35]);
+    try t.expect(!std.mem.eql(u8, std.mem.asBytes(&reference), std.mem.asBytes(&wrong)));
+    try resetPair(&pairs[1]);
+    fwd.last_fault = .omit_state;
+    try pairs[1].run(tokens[0..35], &.{});
+    for (&pairs[1].ranks) |*rank| try t.expect(!mlx.arrayIsAvailable(rank.slot.ssm[3].ssm_state));
+}
+
+fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, last }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1213,7 +1285,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
                 .bf16 = true,
                 .overlap = true,
                 .no_drain = comparison != .pipeline or arm == 1,
-                .checkpoint_order = comparison == .kernels or comparison == .reuse or comparison == .rotate or (comparison == .order and arm == 1),
+                .checkpoint_order = comparison == .last or comparison == .kernels or comparison == .reuse or comparison == .rotate or (comparison == .order and arm == 1),
                 .direct = direct,
                 .tiled = direct,
                 .split_banks = true,
@@ -1234,6 +1306,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
     var tokens: [8192 + 35]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .last) return expectLastRows(&pairs, &tokens);
     if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
     if (comparison == .reuse) {
         const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;

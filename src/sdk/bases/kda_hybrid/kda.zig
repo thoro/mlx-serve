@@ -82,7 +82,7 @@ fn softplusGate(m: *const Model, A_log: Array, a: Array, dt_bias: Array) !Array 
 pub fn forward(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool) !Array {
     if (m.serial_rows and capture and batch == 1 and !la.in.built() and e.initialized and e.conv_state.ctx != null and e.ssm_state.ctx != null)
         return serialRows(m, x, la, e, seq_len);
-    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null);
+    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null, null);
 }
 
 /// A model plugin's own stages of a KDA layer's forward (`trunk.KdaConsts.stages`, set after load). Each runs where its
@@ -179,7 +179,7 @@ fn serialRows(m: *Model, x: Array, la: *const Kda, e: *Entry, seq_len: c_int) !A
         var row: [4]Array = @splat(.{ .ctx = null });
         defer for (row) |t| free(t);
         for (&row, all) |*o, t| o.* = try rowOf(t, r, s);
-        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] });
+        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] }, null);
         defer _ = mlx.mlx_array_free(y);
         _ = mlx.mlx_vector_array_append_value(ys, y);
         _ = mlx.mlx_vector_array_append_value(states, e.ssm_state);
@@ -219,8 +219,25 @@ fn outProj(m: *Model, la: *const Kda, y: Array, given: bool) !Array {
     return m.mm(&la.out, y);
 }
 
+/// A prompt epilogue needs at least 17 rows to keep GEMM and the prefill MoE reduction order.
+pub const copies = 17;
+pub const Keep = union(enum) { none, row: c_int };
+
+pub fn repeatRow(s: mlx.mlx_stream, a: *Array, row: c_int) !void {
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const one = try g.sliceAxis(a.*, 1, row, row + 1);
+    const rows: [copies]Array = @splat(one);
+    const full = try g.concat(&rows, 1);
+    try mlx.check(mlx.mlx_array_set(a, full));
+}
+
+pub fn promptTail(m: *Model, x: Array, la: *const Kda, e: *Entry, keep: Keep) !Array {
+    return forwardWith(m, x, la, e, 1, mlx.getShape(x)[1], true, false, null, keep);
+}
+
 /// `forward`'s body; `given`: a row's projections, its out projection left to the caller.
-fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre) !Array {
+fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, keep: ?Keep) !Array {
     const s = m.s;
     const c = m.c;
     const num_k_heads: c_int = @intCast(c.linear_num_key_heads);
@@ -586,22 +603,30 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
     }
 
     if (m.profile) |p| try p.mark(.kda_recurrence, &.{ y_bthd, e.ssm_state });
+    const out_rows = if (keep) |k| switch (k) {
+        .none => return .{},
+        .row => |row| blk: {
+            try repeatRow(s, &y_bthd, row);
+            try repeatRow(s, &z_proj, row);
+            break :blk copies;
+        },
+    } else seq_len;
     // rms_norm(y) * sigmoid(z) straight to the out projection's input (decode and verify widths).
     if (fused_prework) {
         if (m.kda.eps.ctx == null) m.kda.eps = mlx.mlx_array_new_float(c.rms_norm_eps);
         const wide = if (prefill_fused and m.pair_options.wide_groups) &m.pair_calls.wide_norm else null;
-        if (try decode_fused.gdnNormGateKda(s, y_bthd, z_proj, la.norm_w, m.kda.eps, num_v_heads, dv, batch, seq_len, wide)) |flat|
+        if (try decode_fused.gdnNormGateKda(s, y_bthd, z_proj, la.norm_w, m.kda.eps, num_v_heads, dv, batch, out_rows, wide)) |flat|
             return outProj(m, la, flat, given != null);
     }
     // A model's own epilogue (`!fused_prework` holds on these rows already: kept to say so).
     if (!fused_prework and (prompt_rows or verify_rows)) if (stages.epilogue) |f| {
         if (m.kda.eps.ctx == null) m.kda.eps = mlx.mlx_array_new_float(c.rms_norm_eps);
-        if (try f(s, .{ .y = y_bthd, .z = z_proj, .norm_w = la.norm_w, .eps = m.kda.eps, .hv = num_v_heads, .dv = dv, .batch = batch, .rows = seq_len, .verify = verify_rows })) |flat|
+        if (try f(s, .{ .y = y_bthd, .z = z_proj, .norm_w = la.norm_w, .eps = m.kda.eps, .hv = num_v_heads, .dv = dv, .batch = batch, .rows = out_rows, .verify = verify_rows })) |flat|
             return outProj(m, la, flat, given != null);
     };
     var z_heads = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(z_heads);
-    try mlx.check(mlx.mlx_reshape(&z_heads, z_proj, &y_shape, 4, s));
+    try mlx.check(mlx.mlx_reshape(&z_heads, z_proj, &.{ batch, out_rows, num_v_heads, dv }, 4, s));
     // KDA's gated norm takes a plain sigmoid of the output gate (fla's FusedRMSNormGated, `y * sigmoid(z)`).
     const y_normed = try m.rmsNorm(y_bthd, la.norm_w);
     defer _ = mlx.mlx_array_free(y_normed);
@@ -612,7 +637,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
     defer _ = mlx.mlx_array_free(gated);
     try mlx.check(mlx.mlx_multiply(&gated, y_normed, gate, s));
     var out_flat = mlx.mlx_array_new();
-    mlx.check(mlx.mlx_reshape(&out_flat, gated, &[_]c_int{ batch, seq_len, value_dim }, 3, s)) catch |err| {
+    mlx.check(mlx.mlx_reshape(&out_flat, gated, &[_]c_int{ batch, out_rows, value_dim }, 3, s)) catch |err| {
         _ = mlx.mlx_array_free(out_flat);
         return err;
     };

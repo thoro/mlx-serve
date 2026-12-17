@@ -682,7 +682,7 @@ const Hello = struct {
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
     rotation_len: usize = 0,
-    const glm_protocol = 4;
+    const glm_protocol = wire.op("glm_pair_row_split");
 
     fn glmOptions() i32 {
         return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
@@ -2786,6 +2786,11 @@ pub fn tensorNeedsHidden(glm_pair: bool, rows: u32, logits: abi.Logits) bool {
     return logits == .none and !(glm_pair and rows > 16 and Options.schedule().pipelined(rows));
 }
 
+fn workerNeedsHidden(glm_pair: bool, m: Msg, logits: abi.Logits) bool {
+    // A one-row step carries its token in word 5. Prompts send IDs separately.
+    return (glm_pair and m[1] > 1 and m[5] != 0) or tensorNeedsHidden(glm_pair, @intCast(m[1]), logits);
+}
+
 /// Read the peak after the step's last collective, including the vocab gather when present.
 pub fn finishGlmPrompt(rank: u32, rows: u32) !void {
     if (mlx.errorPending()) try mlx.checkError();
@@ -2795,7 +2800,7 @@ pub fn finishGlmPrompt(rank: u32, rows: u32) !void {
 }
 
 /// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
-pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
+pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi.Logits, want_hidden: bool, pos: usize, tokens: []const u32) !void {
     if (!self.ready) try self.awaitReady();
     if (tokens.len == 0) return error.DistBadMessage;
     const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
@@ -2804,7 +2809,7 @@ pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi
     if (self.glm_pair) |*p| {
         if (pos == 0 and p.position != 0) releasePairSlot(self, p.slot);
         if (pos > std.math.maxInt(i32) or (p.position != 0 and slot != p.slot)) return error.DistPeerDiverged;
-        const msg = p.message(rows_i32, @intCast(pos), mode, logits, tok0);
+        const msg = p.message(rows_i32, @intCast(pos), mode, logits, if (rows_i32 == 1) tok0 else @intFromBool(want_hidden));
         try p.accept(msg);
         p.slot = slot;
         try sendMsg(&self.link, msg, 1);
@@ -2938,7 +2943,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 const f: abi.Forward = .{
                     .mode = mode,
                     .logits = logits_mode,
-                    .want_hidden = tensorNeedsHidden(config.glm_fp8, rows, logits_mode),
+                    .want_hidden = workerNeedsHidden(config.glm_fp8, m, logits_mode),
                     .rows = rows,
                     .tokens = .of(tok_buf.items),
                     .slots = .of(&slot_ids),
@@ -4659,6 +4664,19 @@ test "glm5_next pair: no drain settles a logit-free prompt without a forced hidd
     try std.testing.expect(tensorNeedsHidden(true, 35, .none));
 }
 
+test "glm5_next pair: a prompt requesting hidden rows keeps both ranks on the full schedule" {
+    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
+    defer overlap.restore();
+    const on = env.override(.GLM5_TP_NO_DRAIN, "1");
+    defer on.restore();
+    const state: PairState = .{};
+    for ([_]abi.Logits{ .none, .last_row }) |logits| {
+        try std.testing.expect(workerNeedsHidden(true, state.message(4096, 0, .prefill, logits, 1), logits));
+        try std.testing.expect(!workerNeedsHidden(true, state.message(4096, 0, .prefill, logits, 0), logits));
+    }
+    try std.testing.expect(!workerNeedsHidden(true, state.message(1, 0, .decode, .last_row, 1), .last_row));
+}
+
 test "glm5_next pair: no drain reports a latched collective error in the same prompt" {
     const saved = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(saved);
@@ -4689,7 +4707,7 @@ test "glm5_next pair: independent prompt kernel settings reject a mismatched ran
 test "glm5_next pair: prompt launches and lift reuse reject a mismatched rank" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     const h = Hello{ .avail_mib = 1, .total_mib = 2 };
-    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT }) |flag| {
+    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT, .GLM5_TP_LAST_ROWS }) |flag| {
         const off = env.override(flag, "0");
         defer off.restore();
         const remote_hello = h.msg();

@@ -64,19 +64,23 @@ pub const Step = struct {
     /// Evaluate the stream (and the recurrent states) every this many layers of a wide forward; 0 = never.
     eval_every: u32 = 0,
     lift: ?*LiftCache = null,
+    keep: ?kda.Keep = null,
 };
+
+pub threadlocal var last_fault: enum { none, previous, omit_state } = .none;
 
 const Checkpoint = struct {
     arrays: mlx.mlx_vector_array,
 
     fn init(m: *const Model, sl: Slots, first: usize, end: usize, stream: Array, tail: Array, no_output: bool) !Checkpoint {
-        const v = mlx.mlx_vector_array_new_value(stream);
+        const v = mlx.mlx_vector_array_new();
         errdefer _ = mlx.mlx_vector_array_free(v);
-        if (tail.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, tail));
+        for ([_]Array{ stream, tail }) |x| if (x.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, x));
         // The spans share a slot. Each window retains only its own state.
         for (first..end) |li| {
             const layer: u32 = @intCast(li);
             if (m.layers[li].mixer == .kda) {
+                if (@import("builtin").is_test and last_fault == .omit_state and li + 1 == m.c.num_hidden_layers) continue;
                 for ([_]Array{ sl.state(0, layer, .conv), sl.state(0, layer, .ssm) }) |state| {
                     if (state.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, state));
                 }
@@ -178,6 +182,7 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         m.pair_options.liftPrefix(@intCast(seq_len), cfg.dsa_index_topk, cfg.dsa_index_kpool) != 0 and
         @import("../../mlx/device.zig").naxAvailable();
     const n_layers = cfg.num_hidden_layers;
+    const last_rows = m.pair_options.lastRows(@intCast(seq_len), prompt, m.layers[n_layers - 1].mixer == .kda);
     var ready: [2]Ready = @splat(.{});
     defer for (&ready) |*r| {
         if (r.mix) |a| _ = mlx.mlx_array_free(a);
@@ -189,17 +194,22 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
     errdefer checkpoints.finish() catch {};
     var window_start: usize = 0;
     for (m.layers[0..n_layers], 0..) |*lw, li| {
+        const trim = li + 1 == n_layers and last_rows != .all;
         for ([_]bool{ true, false }) |attn| {
+            if (trim and !attn and last_rows == .none) break;
             var lift: LiftCache = .{};
             defer lift.deinit();
             var first = st.*;
             if (keep_lift and attn and lw.mixer == .dsa) first.lift = &lift;
-            try sublayer(m, &first, &stream, &deferred, &ready[0], lw, attn, li, batch, if (split == 0) seq_len else split, is_prefill);
+            if (trim and attn) first.keep = if (split != 0 or last_rows == .none) .none else keepRow(seq_len);
+            if (!trim or attn or split == 0)
+                try sublayer(m, &first, &stream, &deferred, &ready[0], lw, attn, li, batch, mlx.getShape(stream)[1], is_prefill);
             if (split != 0) {
                 var second = first;
                 const positions = [_]u32{st.slots.positions[0] + @as(u32, @intCast(split))};
                 second.slots.positions = &positions;
-                try sublayer(m, &second, &tail, &deferred, &ready[1], lw, attn, li, batch, seq_len - split, true);
+                if (trim and attn and last_rows == .last) second.keep = keepRow(seq_len - split);
+                try sublayer(m, &second, &tail, &deferred, &ready[1], lw, attn, li, batch, mlx.getShape(tail)[1], true);
                 m.pair_calls.kept_lifts += @intFromBool(lift.reused);
             }
         }
@@ -220,8 +230,10 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         if (prompt != null) {
             const last = li + 1 == n_layers;
             if (cadence or last) {
-                const checkpoint = try Checkpoint.init(m, st.slots, window_start, li + 1, stream, tail, prompt == .none);
-                try checkpoints.push(checkpoint, last, if (split != 0) stream else null);
+                const a: Array = if (trim and (split != 0 or last_rows == .none)) .{} else stream;
+                const b: Array = if (trim and last_rows == .none) .{} else tail;
+                const checkpoint = try Checkpoint.init(m, st.slots, window_start, li + 1, a, b, prompt == .none);
+                try checkpoints.push(checkpoint, last, if (split != 0 and !trim) stream else null);
                 window_start = li + 1;
             }
         } else if (is_prefill and st.eval_every > 0 and (cadence or li + 1 == n_layers)) {
@@ -254,6 +266,10 @@ fn finalHidden(m: *const Model, stream: Array, tail: Array, last: bool) !Array {
     defer _ = mlx.mlx_array_free(mean);
     try mlx.check(mlx.mlx_mean_axis(&mean, rows, 2, false, m.s));
     return m.rmsNorm(mean, m.final_norm);
+}
+
+fn keepRow(rows: c_int) kda.Keep {
+    return .{ .row = rows - if (@import("builtin").is_test and last_fault == .previous) @as(c_int, 2) else 1 };
 }
 
 const Ready = struct { mix: ?Array = null, normed: ?glm5.Collapsed = null };
@@ -299,6 +315,23 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         _ = mlx.mlx_array_free(normed);
     };
     if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
+    if (st.keep) |keep| {
+        var entry = slots_mod.entryOf(st.slots, 0, @intCast(li));
+        errdefer entry.deinit();
+        const part = try kda.promptTail(m, normed, &lw.mixer.kda, &entry, keep);
+        defer if (part.ctx != null) {
+            _ = mlx.mlx_array_free(part);
+        };
+        try slots_mod.putEntry(st.slots, 0, @intCast(li), &entry);
+        if (keep == .none) return;
+        const full = try pair.attention(m, part);
+        defer _ = mlx.mlx_array_free(full);
+        for ([_]*Array{ stream, &c.post, &c.comb }) |a| try kda.repeatRow(m.s, a, keep.row);
+        const res = try glm5.expandPair(m.s, full, stream.*, &c);
+        _ = mlx.mlx_array_free(stream.*);
+        stream.* = res;
+        return;
+    }
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
     const last = !attn and li + 1 == cfg.num_hidden_layers;

@@ -289,12 +289,13 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     }
     var profile: Profile = undefined;
     const pipelined = m.pair_options.pipelined(f.rows);
+    const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
     if (f.rows > 1) {
         const opts = m.pair_options;
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={}\n", .{
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} last_rows={s}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -314,6 +315,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             span > 16 and m.pairPlan() != null,
             opts.pairedDown(mode),
             span > 16 and m.pairPlan() != null and m.pairPlan().?.single,
+            opts.lastRows(f.rows, prompt, m.layers[m.c.num_hidden_layers - 1].mixer == .kda).label(),
         });
         if (opts.profile) {
             profile = .{};
@@ -326,7 +328,6 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         m.profile = null;
     };
     const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
-    const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
     m.pair_fused_routes = 0;
     m.pair_calls = .{};
     if (m.pair_options.wide_groups and f.rows > 16) m.wide_quant = &m.pair_calls.wide_quant;

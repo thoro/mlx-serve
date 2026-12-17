@@ -12,6 +12,11 @@ pub const OP_H3_END: i32 = 6;
 /// The host unloaded the pair's model: the worker frees its part and waits for the next plan.
 pub const OP_RELEASE: i32 = 8;
 
+/// Above every bell byte and status code, below MAGIC and the hello identity range.
+pub fn op(comptime name: []const u8) i32 {
+    return @intCast(256 + @import("std").hash.Fnv1a_32.hash(name) % (0x4000_0000 - 256));
+}
+
 /// The other rank of a two-Mac group.
 pub const Link = struct {
     ctx: *const anyopaque,

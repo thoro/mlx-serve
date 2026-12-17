@@ -1549,7 +1549,7 @@ fn forwardDistTensor(
     if (peer.glm_pair != null and (f.positions.slice()[0] != offset or f.media.ctx != null or
         f.embeds.ctx != null or f.capture_layers.len != 0 or (f.mode != .prefill and f.mode != .decode)))
         return error.PluginForwardUnsupported;
-    try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, offset, toks);
+    try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, f.want_hidden, offset, toks);
     errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
 
     var f_tp = f.*;

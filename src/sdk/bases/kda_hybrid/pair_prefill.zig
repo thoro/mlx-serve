@@ -22,6 +22,7 @@ pub const Options = struct {
     route_fuse: bool = false,
     wide_groups: bool = false,
     keep_lift: bool = false,
+    last_rows: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -73,6 +74,7 @@ pub const Options = struct {
             .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
             .wide_groups = env.on(.GLM5_TP_WIDE_GROUPS),
             .keep_lift = sched.keep_lift,
+            .last_rows = env.on(.GLM5_TP_LAST_ROWS),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -122,7 +124,31 @@ pub const Options = struct {
             256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
             1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
             4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse)) +
-            16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift));
+            16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift)) +
+            65536 * @as(i32, @intFromBool(o.last_rows));
+    }
+
+    pub const LastRows = enum {
+        all,
+        none,
+        last,
+
+        pub fn label(mode: LastRows) []const u8 {
+            return switch (mode) {
+                .all => "off",
+                .none => "none",
+                .last => "1x17",
+            };
+        }
+    };
+
+    pub fn lastRows(o: Options, rows: u32, prompt: ?@import("../../../abi/plugin.zig").Logits, kda: bool) LastRows {
+        if (!o.last_rows or !kda or !o.pipelined(rows)) return .all;
+        return switch (prompt orelse return .all) {
+            .all_rows => .all,
+            .last_row => .last,
+            .none => .none,
+        };
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -547,4 +573,23 @@ test "glm5_next pair: rotation refuses direct profiling and overlong lists" {
     const profile = env.override(.GLM5_TP_PROFILE, "1");
     defer profile.restore();
     try t.expectError(error.GlmRotationProfile, Options.read().validate());
+}
+
+test "glm5_next pair: last rows require a pipelined KDA prompt without hidden rows" {
+    const t = std.testing;
+    const flag = env.override(.GLM5_TP_LAST_ROWS, "1");
+    defer flag.restore();
+    var opts = Options.read();
+    opts.overlap = true;
+    opts.no_drain = true;
+    try t.expectEqual(.last, opts.lastRows(35, .last_row, true));
+    try t.expectEqual(.none, opts.lastRows(35, .none, true));
+    try t.expectEqual(.all, opts.lastRows(35, .all_rows, true));
+    try t.expectEqual(.all, opts.lastRows(35, .last_row, false));
+    try t.expectEqual(.all, opts.lastRows(16, .last_row, true));
+    opts.profile = true;
+    try t.expectEqual(.all, opts.lastRows(35, .last_row, true));
+    opts.profile = false;
+    opts.overlap = false;
+    try t.expectEqual(.all, opts.lastRows(35, .last_row, true));
 }
