@@ -122,6 +122,7 @@ pub const Layer = struct {
     post_norm: Array,
     attn_hc: ?Mhc = null,
     ffn_hc: ?Mhc = null,
+    pair_router: ?Array = null,
     mixer: union(enum) { kda: Kda, dsa: Dsa, mla: Mla },
     mlp: union(enum) { dense: Dense, moe: moe.Moe.Weights },
 };
@@ -170,6 +171,7 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
+    pair_fused_routes: u32 = 0,
     profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
     caps: abi.Caps,
@@ -861,7 +863,7 @@ const Loader = struct {
     /// sigmoid router with its selection bias, the ungated shared expert, ModelOpt's per-expert scales, GLM's
     /// one-kernel decode as the `fused` arm.
     /// `banked`: the layer's experts are the streaming pack's bank's, bound after the load (`bindBank`).
-    fn routed(l: *Loader, base: []const u8, banked: bool, trunk_layer: bool) !moe.Moe.Weights {
+    fn routed(l: *Loader, base: []const u8, banked: bool, layer: ?*Layer) !moe.Moe.Weights {
         const c = l.c;
         const glm = c.isGlm5();
         var nb: [256]u8 = undefined;
@@ -882,7 +884,7 @@ const Loader = struct {
         var router = try l.triple(try std.fmt.bufPrint(&nb, "{s}.{s}", .{ base, rt }));
         // A model's own router reads the weight as stored, before the trunk transposes it and widens GLM's to f32; it
         // keeps its own reference.
-        const router_hook: ?moe.RouterHook = if (glm and trunk_layer and router.s.ctx == null and router.ext == null)
+        const router_hook: ?moe.RouterHook = if (glm and layer != null and router.s.ctx == null and router.ext == null)
             (if (l.hooks.router) |h| try h.fill(h.ctx, router.w) else null)
         else
             null;
@@ -901,6 +903,10 @@ const Loader = struct {
         const per_expert = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.expert_scale", .{base})));
         const gate_scale = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.gate_proj.expert_scale", .{base})));
         const up_scale = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.up_proj.expert_scale", .{base})));
+        if (c.glm_fp8 and layer != null and mlx.mlx_array_dtype(router.w) == .bfloat16) {
+            layer.?.pair_router = try l.keep(router.w);
+            router.w = try l.own(try astypeEval(router.w, .float32, l.s));
+        }
         try l.transposed(&router);
         // GLM routes in f32 (`moe_router_dtype`).
         if (glm and router.s.ctx == null) {
@@ -978,7 +984,7 @@ const Loader = struct {
             .post_norm = try l.tensor(try std.fmt.bufPrint(&nb, "{s}.post_attention_layernorm.weight", .{base})),
             .eh_proj = try l.lin(eh, 2 * c.hidden_size),
             .mla = try l.mla(idx),
-            .moe = try l.routed(base, false, false),
+            .moe = try l.routed(base, false, null),
         };
     }
 
@@ -1000,7 +1006,7 @@ const Loader = struct {
             .post_norm = try l.tensor(try std.fmt.bufPrint(&nb, "{s}.post_attention_layernorm.weight", .{block})),
             .eh_proj = try l.lin(eh, 2 * c.hidden_size),
             .dsa = try l.dsa(block),
-            .moe = try l.routed(block, false, false),
+            .moe = try l.routed(block, false, null),
         };
     }
 
@@ -1029,7 +1035,7 @@ const Loader = struct {
                 L.ffn_hc = try l.mhc(base, "ffn_hc");
             }
             L.mixer = if (c.isLinearLayer(i)) .{ .kda = try l.kda(i) } else if (c.isGlm5()) .{ .dsa = try l.dsa(base) } else .{ .mla = try l.mla(i) };
-            L.mlp = if (c.num_experts > 0 and i >= c.first_k_dense_replace) .{ .moe = try l.routed(base, c.streamed_bank, true) } else .{ .dense = try l.dense(i) };
+            L.mlp = if (c.num_experts > 0 and i >= c.first_k_dense_replace) .{ .moe = try l.routed(base, c.streamed_bank, L) } else .{ .dense = try l.dense(i) };
             if (L.mlp == .moe and i < c.expert_limit_out.len) {
                 // Ling-3.1's clamps after the SiLU: the shared expert's in the block; the routed experts' in the composed
                 // chain (no kernel serves it), or in the bound bank's own arithmetic (`BankGeometry.limits_out`, `bindBank`).

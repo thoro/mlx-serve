@@ -15,6 +15,8 @@ pub const Options = struct {
     kda160: bool = false,
     kda_single: bool = false,
     down_2x2: bool = false,
+    keep_pool: bool = false,
+    route_fuse: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -47,6 +49,8 @@ pub const Options = struct {
             .kda160 = env.on(.GLM5_TP_KDA160),
             .kda_single = env.on(.GLM5_TP_KDA_SINGLE),
             .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
+            .keep_pool = env.on(.GLM5_TP_KEEP_POOL),
+            .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -87,7 +91,8 @@ pub const Options = struct {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
             8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
             64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
-            256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single));
+            256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
+            4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {

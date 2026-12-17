@@ -94,7 +94,7 @@ pub fn release(c: anytype, w: Widths, vision: bool) !Options {
     try releaseGeometry(c, w);
     if (c.dist_span != null or c.dist_dsv41 != null or c.stream_experts_override != null or c.expert_bank)
         return error.GlmRankGeometry;
-    return .{ .sh = w.sh, .experts = c.num_experts, .vision = vision and c.has_vision, .mtp = c.mtp_override };
+    return .{ .sh = w.sh, .experts = c.num_experts, .vision = vision and c.has_vision, .mtp = c.mtp_override, .route_fuse = @import("../../env.zig").on(.GLM5_TP_ROUTE_FUSE) };
 }
 
 pub const Options = struct {
@@ -104,6 +104,7 @@ pub const Options = struct {
     mtp: ?bool = null,
     require_cut: bool = false,
     tiled: bool = false,
+    route_fuse: bool = false,
 };
 
 pub const Family = enum { embedding, head, norms, mhc, kda, dsa, indexer, dense, router, shared, experts, mtp, vision };
@@ -246,7 +247,7 @@ const Read = struct {
     }
 };
 
-fn target(a: Allocator, tensor: anytype, key: Bytes, base: u64, experts: u32) !Read {
+fn target(a: Allocator, tensor: anytype, key: Bytes, base: u64, experts: u32, raw_router: bool) !Read {
     const n = tensor.runs * tensor.take;
     var r: Read = .{
         .pos = base + tensor.start,
@@ -271,7 +272,7 @@ fn target(a: Allocator, tensor: anytype, key: Bytes, base: u64, experts: u32) !R
     }
     for (tensor.shape, d.ndim - tensor.shape.len..) |dim, i| d.dims[i] = std.math.cast(i32, dim.integer) orelse return error.GlmBankGeometry;
     if (r.bank_layer != null) return r;
-    if (widen(key)) {
+    if (!raw_router and widen(key)) {
         r.to_f32 = true;
         d.dtype = .F32;
         d.bytes *= 2;
@@ -360,8 +361,12 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
             if (f == .mtp and !(options.mtp orelse true)) continue;
             if (std.mem.eql(u8, key, mtp_prefix ++ "eh_proj.weight")) head = true;
             bill.add(key, f, tensor.runs * tensor.take);
+            const raw_router = options.route_fuse and f == .router and std.mem.endsWith(u8, key, ".gate.weight") and
+                (try glm.placement(key)).dtype == .BF16;
+            // Decode still reads the widened table. The original rows stay resident for prefill.
+            if (raw_router) bill.expanded += tensor.runs * tensor.take;
             if (!loading) continue;
-            var r = try target(strings.allocator(), tensor, key, base, options.experts);
+            var r = try target(strings.allocator(), tensor, key, base, options.experts, raw_router);
             if (options.tiled and r.bank_layer != null and r.dest.dtype == .F8_E4M3) {
                 const dims = r.dest.dims;
                 r.dest.dims = try ExpertTiles.shape(dims[0], dims[1], dims[2]);
@@ -731,4 +736,25 @@ test "glm5_next rank pack: tile only routed codes on either rank and preserve ev
             try t.expectEqual(6, banks);
         }
     }
+}
+
+test "glm5_next pair: route fuse keeps the BF16 trunk router and bills the F32 decode copy" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.numeric(tmp.dir);
+    var opts: Options = .{ .sh = .{ .rank = 0, .size = 2 }, .experts = 3 };
+    var plain = Buffers.init();
+    defer plain.deinit();
+    const off = try read(t.allocator, t.io, tmp.dir, opts, &pins, &plain);
+    opts.route_fuse = true;
+    var fused = Buffers.init();
+    defer fused.deinit();
+    const on = try read(t.allocator, t.io, tmp.dir, opts, &pins, &fused);
+    const key = "model.language_model.layers.3.mlp.gate.weight";
+    const raw = fused.data.get(key).?;
+    const wide = plain.data.get(key).?;
+    try t.expectEqual(raw.len * 2, wide.len);
+    for (0..raw.len / 2) |i| try t.expectEqualSlices(u8, raw[2 * i ..][0..2], wide[4 * i + 2 ..][0..2]);
+    try t.expectEqual(off.resident() + raw.len, on.resident());
+    try t.expectEqualDeep(on, try read(t.allocator, t.io, tmp.dir, opts, &pins, null));
 }

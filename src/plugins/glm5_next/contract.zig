@@ -122,6 +122,7 @@ fn depth(z: spec.Shape) usize {
 pub fn register(set: *kc.Set) !void {
     try @import("mhc_contract.zig").register(set);
     try registerCombine(set);
+    try @import("router_contract.zig").register(set);
 }
 
 fn registerCombine(set: *kc.Set) !void {
@@ -168,4 +169,16 @@ test "glm5_next pair: fused mHC matches expand and mixes including the stream ro
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try @import("mhc_contract.zig").checkFused();
+}
+
+test "glm5_next pair: route selection, table and place pass the kernel contract and catch reversed ties" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try @import("router_contract.zig").register(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(std.testing.allocator, set.kernels.items, 992, &tally);
+    try std.testing.expectEqual(3, tally.passed);
+    try std.testing.expectEqual(1, tally.caught);
 }

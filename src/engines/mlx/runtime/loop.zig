@@ -195,6 +195,9 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
+    const pool = @import("../cluster/glm_pool.zig");
+    const pair_pool = if (cleanup_n == 1) pool.forModel(cleanup_batch[0].model.transformer) else null;
+    const rows = if (pair_pool != null) cleanup_batch[0].full_prompt.len else 0;
     for (cleanup_batch[0..cleanup_n]) |s| {
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
@@ -224,7 +227,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        pool.boundary(pair_pool, .cleanup, rows);
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

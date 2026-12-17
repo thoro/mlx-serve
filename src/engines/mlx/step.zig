@@ -55,7 +55,7 @@ fn waitForWorkLocked(sch: *Scheduler) void {
     var disk_owed = true;
     while (!hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
         sch.queue_mu.unlock(sch.io);
-        const wake_ms = followMemoryPressure(sch);
+        const wake_ms = @import("cluster/glm_pool.zig").idleWake(followMemoryPressure(sch));
         const flushed: prefix_cache_mod.FlushResult = if (disk_owed) flushOwedDiskSlices(sch) else .done;
         if (flushed == .done) noteIdle(sch);
         sch.queue_mu.lockUncancelable(sch.io);

@@ -14,6 +14,15 @@ const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
 const Array = mlx.mlx_array;
 
+const router = @import("router.zig");
+
+fn canFuse(m: *const trunk.Model, layer: *const trunk.Layer, row: Array) bool {
+    if (!m.pair_options.route_fuse) return false;
+    const raw = layer.pair_router orelse return false;
+    return router.eligible(mlx.getShape(row)[0], m.c.hidden_size, m.c.num_experts, m.c.num_experts_per_tok, mlx.mlx_array_dtype(row), mlx.mlx_array_dtype(raw)) and
+        device.naxAvailable() and mlx.streamIsGpu(m.s);
+}
+
 pub fn warmPrompt(m: *trunk.Model) !usize {
     const glm = @import("glm5_next.zig");
     const ops = @import("../../mlx/ops.zig");
@@ -36,6 +45,16 @@ pub fn warmPrompt(m: *trunk.Model) !usize {
     }
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    const layer = &m.layers[m.c.first_k_dense_replace];
+    if (opts.route_fuse and layer.pair_router != null) {
+        const input = try g.zeros(&.{ rows, @intCast(m.c.hidden_size) }, .bfloat16);
+        if (canFuse(m, layer, input)) {
+            const route = layer.mlp.moe.route.sigmoid_bias;
+            const selected = try router.fused(&g, input, layer.pair_router.?, route.expert_bias, route.scale, short, opts.pairedDown(short), false);
+            try ops.evalMany(&.{ selected.weights, selected.routes.?.order.? });
+            count += 3;
+        }
+    }
     if (opts.combine(rows)) {
         const slots = try g.zeros(&.{ rows * top, 128 }, .float32);
         const weights = try g.zeros(&.{ rows, top }, .float32);
@@ -135,7 +154,7 @@ fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) 
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
-pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
+pub fn ffn(m: *trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
@@ -150,21 +169,19 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
         },
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
-            const logits = try g.matmul(try g.astype(row, .float32), w.router.w);
-            const scores = try g.sigmoid(logits);
-            // Stable descending selection keeps lower ids first at ties. Bias never enters the weights.
-            const order = try g.argsort(try g.neg(try g.add(scores, route.expert_bias)), -1);
             const k: c_int = @intCast(w.top_k);
-            const ids = try g.sliceAxis(order, 1, 0, k);
-            const picked = try g.takeAlong(scores, ids, -1);
-            const denom = try g.addScalar(try g.sum(picked, -1, true), 1e-20);
-            const weights = try g.mulScalar(try g.div(picked, denom), route.scale);
-
+            const selected = if (canFuse(m, lw, row)) pick: {
+                const picked = try router.fused(&g, row, lw.pair_router.?, route.expert_bias, route.scale, mode, m.pair_options.pairedDown(mode), false);
+                m.pair_fused_routes += 1;
+                break :pick picked;
+            } else try router.stock(&g, row, w.router.w, route.expert_bias, k, route.scale);
+            const ids = selected.ids;
+            const weights = selected.weights;
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
             const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
             if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
-            const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode, .paired_down = m.pair_options.pairedDown(mode) });
+            const routed = try partials(&g, row, ids, w, .{ .routes = selected.routes, .profile = m.profile, .quant = q, .mode = mode, .paired_down = m.pair_options.pairedDown(mode) });
             const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
             if (rows > 1) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
@@ -247,7 +264,11 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     };
     const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
     const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
+    m.pair_fused_routes = 0;
     const result = try fwd.hiddenRows(m, &st, ids, prompt);
+    if (f.rows > 1) @import("../../sdk/util/log.zig").info("[glm5-router] rank={d} pos={d} rows={d} enabled={} fused_calls={d}\n", .{
+        m.dist.?.rank, st.slots.positions[0], f.rows, m.pair_options.route_fuse, m.pair_fused_routes,
+    });
     const h = try g.adopt(result orelse return);
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
     if (f.logits != .none) {
@@ -271,4 +292,8 @@ test "glm5_next pair: only 17+ row spans reuse packed inputs and consume F32 sum
         try t.expectEqual(mlx.mlx_dtype.float32, transport(f32_sum, @intCast(rows)));
         try t.expectEqual(if (rows == 1) mlx.mlx_dtype.float32 else mlx.mlx_dtype.bfloat16, transport(bf16_sum, @intCast(rows)));
     }
+}
+
+test {
+    _ = router;
 }

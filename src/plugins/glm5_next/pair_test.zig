@@ -968,7 +968,7 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     }
 }
 
-test "glm5_next pair: both ranks warm the selected prompt variants at load" {
+test "glm5_next pair: both ranks warm the selected prompt variants at load and pool reuse preserves every logit" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
     const env = @import("../../env.zig");
@@ -993,6 +993,8 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
     for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
     var reference: [prompt.len + 1]Scores = undefined;
     for ([_]bool{ false, true, true }, [_]bool{ false, false, true }) |tiled, paired| {
+        const route = env.override(.GLM5_TP_ROUTE_FUSE, if (paired) "1" else "0");
+        defer route.restore();
         const down = env.override(.GLM5_TP_DOWN_2X2, if (paired) "1" else "0");
         defer down.restore();
         const tile = env.override(.GLM5_TP_TILED, if (tiled) "1" else "0");
@@ -1009,6 +1011,8 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
             weights.test_warmed = 0;
             try m.open(tmp.dir, &pins, pair.ops(rank), s);
             loaded += 1;
+            const model: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(m.model));
+            try t.expectEqual(paired, model.layers[3].pair_router != null);
             // Quantize, sort, one or two (run table, gate/up, down), three dense, combine and four mHC.
             try t.expectEqual(@as(usize, if (paired) 14 else if (tiled) 13 else 16), weights.test_warmed);
         }
@@ -1016,6 +1020,41 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
         try pair.run(&prompt, rows[0..prompt.len]);
         rows[prompt.len] = try pair.step(17);
         if (tiled) try t.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&rows)) else reference = rows;
+        if (paired) try expectPoolParity(&pair, &prompt);
+    }
+}
+
+fn expectPoolParity(pair: *Pair(Metal), tokens: []const u32) !void {
+    const pool = @import("../../engines/mlx/cluster/glm_pool.zig");
+    const system = @import("../../sdk/util/system.zig");
+    var state: pool.State = .{};
+    var reference: [66]Scores = undefined;
+    for (0..3) |arm| {
+        const keep = @import("../../env.zig").override(.GLM5_TP_KEEP_POOL, if (arm == 0) "0" else "1");
+        defer keep.restore();
+        try resetPair(pair);
+        pool.boundary(&state, .cleanup, tokens.len);
+        if (arm == 0) try t.expectEqual(0, system.memoryNow().pool);
+        var rows: [66]Scores = undefined;
+        rows[0] = try pair.last(tokens);
+        pool.boundary(&state, .chunk, tokens.len);
+        if (arm != 0) try t.expect(system.memoryNow().pool > 0);
+        // Reverse the two vocabulary halves on the second chunk.
+        pair.fault = if (arm == 2) .swapped else .none;
+        rows[1] = try pair.last(tokens);
+        if (arm == 2) {
+            try t.expect(!std.mem.eql(u8, std.mem.asBytes(&rows[1]), std.mem.asBytes(&reference[1])));
+            break;
+        }
+        for (2..rows.len) |i| rows[i] = try pair.step(try greedy(rows[i - 1]));
+        pool.boundary(&state, .finish, tokens.len * 2);
+        try t.expectEqual(arm != 0, system.memoryNow().pool > 0);
+        if (arm == 0) reference = rows else {
+            for (rows, reference) |got, want| {
+                try t.expectEqual(try greedy(want), try greedy(got));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+            }
+        }
     }
 }
 
