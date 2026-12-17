@@ -584,3 +584,52 @@ test "glm5_next pair: KDA rows keep every slow-gate state and convolution window
         }
     }
 }
+
+test "glm5_next pair: release projections bind the split KDA gates, head rows and router slice" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
+    const joined = @import("joined_rows.zig");
+    const dec = @import("decode_moe.zig");
+    const bf16 = @import("bf16_rows.zig");
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &pipeline(.none) };
+    defer c.deinit();
+    const rows = 9;
+    try t.expect(try c.prepare(.{ .rows = rows, .n = W, .k = D }, .random, 11));
+    var g = Graph.init(t.allocator, c.rig.stream());
+    defer g.deinit();
+    var m: trunk.Model = undefined;
+    m.s = g.s;
+    m.dist = .{ .world_size = 2, .all_sum = undefined, .all_gather = undefined };
+    m.pair_options = .{ .exact_rows = true, .copy_enabled = true, .join_proj = true };
+    const x = try g.full(&.{ 1, rows, W }, try g.scalar(0x1p-12, .bfloat16), .bfloat16);
+    const wt = try g.transpose(try g.ones(&.{ C, W }, .bfloat16), &.{ 1, 0 });
+    const before = bf16.test_launches;
+    c.x.qkv = try g.adopt(try bf16.matmul(&m, x, wt));
+    try t.expectEqual(before + 1, bf16.test_launches);
+    var la: trunk.Kda = undefined;
+    inline for (.{ "z", "a", "b" }, .{ D, D, H }) |field, n| {
+        @field(la, field) = .{ .w = try g.transpose(try g.ones(&.{ n, W }, .bfloat16), &.{ 1, 0 }) };
+    }
+    const gates = try joined.gates(&g, &m, x, &la) orelse return error.KernelDeclined;
+    c.x.z1, c.x.a1, c.x.b_in = gates;
+    c.x.lower_bound = try g.scalar(lb, .float32);
+    c.x.eps = try g.scalar(eps, .float32);
+    const y = try tail.launch(&g, H, c.x) orelse return error.TailDeclined;
+
+    const q = try g.reshape(try g.sliceAxis(c.x.qkv, 2, 0, 32 * 256), &.{ rows, 32, 256 });
+    const latent = try joined.heads(&g, q, try g.ones(&.{ 32, 512, 256 }, .bfloat16));
+    const heads = try joined.heads(&g, latent, try g.ones(&.{ 32, 256, 512 }, .bfloat16));
+    const router = try g.transpose(try g.ones(&.{ 288, W }, .float32), &.{ 1, 0 });
+    const logits = try dec.router(&g, try g.reshape(x, &.{ rows, W }), router);
+    const last = try g.sliceAxis(logits, 0, rows - 1, rows);
+    const route = try dec.route(&g, last, try g.zeros(&.{288}, .float32), 8, 2.5);
+    try @import("../../mlx/ops.zig").evalMany(&(y ++ gates ++ [_]Array{ heads, logits, route.ids, route.weights }));
+    try metal.latched();
+    const conv = mlx.mlx_array_data_bfloat16(y[1]) orelse return error.NoData;
+    try t.expect(std.mem.allEqual(u16, conv[3 * C ..][0 .. rows * C], spec.toBf16(1)));
+    for (gates) |gate| try t.expect(std.mem.allEqual(u16, mlx.mlx_array_data_bfloat16(gate).?[0..mlx.mlx_array_size(gate)], spec.toBf16(1)));
+    try t.expect(std.mem.allEqual(u16, mlx.mlx_array_data_bfloat16(heads).?[0..mlx.mlx_array_size(heads)], spec.toBf16(256 * 512)));
+    try t.expect(std.mem.allEqual(f32, mlx.mlx_array_data_float32(logits).?[0 .. rows * 288], 1));
+    try t.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, mlx.mlx_array_data_uint32(route.ids).?[0..8]);
+}

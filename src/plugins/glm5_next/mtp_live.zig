@@ -112,19 +112,59 @@ fn draftLogits(g: *Graph, m: *const trunk.Model, h: Array) !Array {
     return pair.gatherHead(g, m, rows, local);
 }
 
-fn draftLocal(g: *Graph, m: *const trunk.Model, h: Array) !Array {
+pub const draft_source = @import("../../mlx/kernels.zig").source("plugins/glm5_next/kernels/draft4.metal");
+pub const draft_header = @import("../../mlx/kernels.zig").source("kernels/kda/qmv_header.metal");
+pub const draft_inputs: []const [*:0]const u8 = &.{ "x", "w", "scales", "biases" };
+var draft_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var draft_launchable: [3]?bool = @splat(null);
+var draft_launches: usize = 0;
+
+pub fn draftLocal(g: *Graph, m: *const trunk.Model, h: Array) !Array {
     const w = &m.draft_head;
     if (w.w.ctx == null or w.bits != 4) return error.NoMtpHead;
-    const rows = mlx.getShape(h)[1];
-    // Stay below the NAX matmul crossover so the draft uses the one-row reduction.
-    var parts: [max_rows / 4]Array = undefined;
-    const n: usize = @intCast(@divTrunc(rows + 3, 4));
-    for (parts[0..n], 0..) |*part, i| {
-        const r: c_int = @intCast(i * 4);
-        const x = if (n == 1) h else try g.sliceAxis(h, 1, r, @min(rows, r + 4));
-        part.* = try g.qmm(x, w.w, w.s, w.b, @intCast(w.group_size), 4);
+    const sh = mlx.getShape(h);
+    if (sh.len != 3 or sh[0] != 1 or sh[1] < 1 or sh[1] > max_rows) return error.GlmPairRows;
+    const rows = sh[1];
+    if (rows == 1) return g.qmm(h, w.w, w.s, w.b, @intCast(w.group_size), 4);
+    const k = sh[2];
+    const n = mlx.getShape(w.w)[0];
+    const tile = @min(rows, 4);
+    const ok = &draft_launchable[@intCast(tile - 2)];
+    // At two rows MLX can switch from qmv_fast to qmv_wide, changing the draft winner.
+    if (ok.* != false and mlx.streamIsGpu(g.s) and @rem(k, 512) == 0 and @rem(n, 8) == 0 and
+        w.group_size == 64 and mlx.mlx_array_dtype(h) == .bfloat16)
+    fast: {
+        const metal = @import("../../sdk/quant/fp8_block128.zig");
+        const kernel = try metal.kernel(&draft_kernel, "glm5_draft4", draft_inputs, "out", draft_source, draft_header);
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, @divExact(n, 4), @divTrunc(rows + 3, 4)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 2, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", tile));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, n }, 2, .bfloat16));
+        const x = try g.reshape(h, &.{ rows, k });
+        const y = try g.adopt(try metal.applyKernel(kernel, cfg, &.{ x, w.w, w.s, w.b }, g.s));
+        // M1/M2 cap threadgroups by register use. Check each specialization once.
+        if (ok.* == null) {
+            if (@import("../../mlx/device.zig").deviceGeneration().gen < 15) {
+                mlx.check(mlx.mlx_array_eval(y)) catch |err| {
+                    if (err != error.MlxError or !mlx.takeErrorIf("Thread group size")) return err;
+                    ok.* = false;
+                    break :fast;
+                };
+            }
+            ok.* = true;
+        }
+        if (@import("builtin").is_test) draft_launches += 1;
+        return g.reshape(y, &.{ 1, rows, n });
     }
-    return if (n == 1) parts[0] else g.concat(parts[0..n], 1);
+    var parts: [max_rows]Array = undefined;
+    const span = parts[0..@intCast(rows)];
+    for (span, 0..) |*part, i| {
+        const r: c_int = @intCast(i);
+        part.* = try g.qmm(try g.sliceAxis(h, 1, r, r + 1), w.w, w.s, w.b, @intCast(w.group_size), 4);
+    }
+    return g.concat(span, 1);
 }
 
 fn draftIds(g: *Graph, m: *const trunk.Model, h: Array) !Array {
@@ -371,18 +411,76 @@ test "glm5_next pair: 4-bit draft rows match serial words and fail as a verify h
     var serial: [16]Array = undefined;
     for (&serial, 0..) |*row, i| {
         const r: c_int = @intCast(i);
-        row.* = try draftLocal(&g, &m, try g.sliceAxis(x, 1, r, r + 1));
+        const w = m.draft_head;
+        row.* = try g.qmm(try g.sliceAxis(x, 1, r, r + 1), w.w, w.s, w.b, 64, 4);
     }
     const joined = try g.concat(&serial, 1);
     const dense = try g.adopt(try m.lmHead(x));
     try ops.evalMany(&.{ joined, dense });
-    const ref = mlx.mlx_array_data_uint8(joined) orelse return error.NoData;
-    const wrong = mlx.mlx_array_data_uint8(dense) orelse return error.NoData;
-    try t.expect(!std.mem.eql(u8, ref[0 .. 16 * 1024], wrong[0 .. 16 * 1024]));
-    for (2..17) |rows| {
+    const ref = mlx.mlx_array_data_bfloat16(joined) orelse return error.NoData;
+    const wrong = mlx.mlx_array_data_bfloat16(dense) orelse return error.NoData;
+    try t.expect(!std.mem.eql(u16, ref[0 .. 16 * 512], wrong[0 .. 16 * 512]));
+    for (1..17) |rows| {
         const got = try draftLocal(&g, &m, try g.sliceAxis(x, 1, 0, @intCast(rows)));
         try mlx.check(mlx.mlx_array_eval(got));
-        const raw = mlx.mlx_array_data_uint8(got) orelse return error.NoData;
-        try t.expectEqualSlices(u8, ref[0 .. rows * 1024], raw[0 .. rows * 1024]);
+        try @import("../../sdk/testing/kernel_contract/root.zig").metal.latched();
+        try t.expectEqualSlices(c_int, &.{ 1, @intCast(rows), 512 }, mlx.getShape(got));
+        const raw = mlx.mlx_array_data_bfloat16(got) orelse return error.NoData;
+        try t.expectEqualSlices(u16, ref[0 .. rows * 512], raw[0 .. rows * 512]);
+    }
+    // A declined four-row pipeline must keep the same words through a partial tile.
+    const saved = draft_launchable;
+    defer draft_launchable = saved;
+    draft_launchable[2] = false;
+    const before = draft_launches;
+    const fallback = try draftLocal(&g, &m, try g.sliceAxis(x, 1, 0, 7));
+    try mlx.check(mlx.mlx_array_eval(fallback));
+    try t.expectEqual(before, draft_launches);
+    try t.expectEqualSlices(u16, ref[0 .. 7 * 512], mlx.mlx_array_data_bfloat16(fallback).?[0 .. 7 * 512]);
+}
+
+test "glm5_next pair: 4-bit draft at rank size keeps the serial winner through cancellation" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(t.allocator, s);
+    defer g.deinit();
+    const n = 77440;
+    const k = 4096;
+    // Factoring the bias gives 1. Dequantizing first loses the 2 between +2^26 and -2^26.
+    const x = try g.astype(try g.fromSlice(f32, &.{ 0x1p26, 1, -0x1p26 }, &.{ 1, 1, 3 }), .bfloat16);
+    const input = try g.contiguous(try g.broadcast(try g.padAxis(x, 2, 0, k - 3), &.{ 1, 16, k }));
+    const codes = try g.fromSlice(u32, &.{ 0x10, 0x10 }, &.{ 2, 1 });
+    const scales = try g.astype(try g.fromSlice(f32, &.{ 1, 0.5 }, &.{ 2, 1 }), .bfloat16);
+    const biases = try g.astype(try g.fromSlice(f32, &.{ 1, 0 }, &.{ 2, 1 }), .bfloat16);
+    var m: trunk.Model = undefined;
+    m.s = s;
+    m.draft_head = .{
+        .w = try g.padAxis(try g.padAxis(codes, 1, 0, k / 8 - 1), 0, 0, n - 2),
+        .s = try g.padAxis(try g.padAxis(scales, 1, 0, k / 64 - 1), 0, 0, n - 2),
+        .b = try g.padAxis(try g.padAxis(biases, 1, 0, k / 64 - 1), 0, 0, n - 2),
+        .bits = 4,
+        .group_size = 64,
+        .mode = .affine,
+    };
+    for (1..17) |r| {
+        var scope = g.scope();
+        defer scope.deinit();
+        const rows: c_int = @intCast(r);
+        const before = draft_launches;
+        const y = try draftLocal(&scope, &m, try scope.sliceAxis(input, 1, 0, rows));
+        try t.expectEqual(@as(usize, @intFromBool(r > 1)), draft_launches - before);
+        const ids = try scope.argmax(y, -1, false);
+        try ops.evalMany(&.{ y, ids });
+        try @import("../../sdk/testing/kernel_contract/root.zig").metal.latched();
+        try t.expectEqualSlices(c_int, &.{ 1, rows, n }, mlx.getShape(y));
+        const words = mlx.mlx_array_data_bfloat16(y) orelse return error.NoData;
+        const best = mlx.mlx_array_data_uint32(ids) orelse return error.NoData;
+        for (0..r) |i| {
+            try t.expectEqualSlices(u16, &.{ 0x3f80, 0x3f00 }, words[i * n ..][0..2]);
+            try t.expectEqual(0, best[i]);
+        }
     }
 }

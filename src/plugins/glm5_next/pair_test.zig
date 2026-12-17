@@ -1673,8 +1673,11 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
             try t.expectEqual(keep, p.live.?.result[0].n);
             const state = &live_host.of(p.ranks[0].model).pair_state;
             if (ahead) {
-                try mlx.check(mlx.mlx_array_eval(state.ahead));
+                const worker = live_host.of(p.ranks[1].model).pair_state.ahead;
+                try @import("../../mlx/ops.zig").evalMany(&.{ state.ahead, worker });
                 const predicted = mlx.mlx_array_data_int32(state.ahead) orelse return error.NoData;
+                const other = mlx.mlx_array_data_int32(worker) orelse return error.NoData;
+                try t.expectEqualSlices(i32, predicted[0..3], other[0..3]);
                 try t.expectEqual(want[1], predicted[keep - 1]);
                 if (keep > 1 and want[1] != predicted[keep - 2]) caught_shift = true;
             }

@@ -60,14 +60,14 @@ const msg_launches = blk: {
 const nax_launch = metal.Launch{ .name = "mlxserve_vqmm_nax_m16", .inputs = &.{ "x", "w_q", "scales", "biases", "N_size" }, .outputs = &.{"y"}, .source = vqn.VQMM_NAX_SOURCE, .header = vqn.VQMM_NAX_HEADER, .tg_bytes = 8 * 16 * 32 * 2 + 8 * 24 * 32 * 4, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 16 };
 
 /// One registration: a lane at (bits, group, dtype), M baked where the lane bakes it.
-const Qmm = struct {
+pub const Qmm = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     lane: Lane,
     bits: u32,
     gs: usize,
     dt: mlx.mlx_dtype = .bfloat16,
-    /// The baked input rows (split-K, msg, wide: 12) or the NAX tile's rows.
+    /// The baked input rows or the row tile size (zero for one independent qmv per row).
     m: usize = 0,
     /// The wide tile's rows per threadgroup column.
     nv: usize = 6,
@@ -82,6 +82,10 @@ const Qmm = struct {
 
     fn init(a: std.mem.Allocator, launch: *const metal.Launch, lane: Lane, bits: u32, gs: usize, m: usize) Qmm {
         return .{ .rig = metal.Rig.init(a), .launch = launch, .lane = lane, .bits = bits, .gs = gs, .m = m, .w = .{ .bits = bits, .gs = gs, .n = 0, .k = 0 } };
+    }
+
+    pub fn tiledRows(a: std.mem.Allocator, launch: *const metal.Launch, bits: u32, gs: usize, tile: usize) Qmm {
+        return init(a, launch, .rows, bits, gs, tile);
     }
 
     fn withDtype(q: Qmm, dt: mlx.mlx_dtype) Qmm {
@@ -134,6 +138,12 @@ const Qmm = struct {
                     else => (32 / self.bits) * 2,
                 };
                 if (d.m < 2 or d.m > 16 or d.n % 8 != 0 or d.k % (vpt * 32) != 0) return null;
+                if (self.m != 0) {
+                    g = .{ .grid = .{ 32, @divExact(n, 4), @intCast((d.m + self.m - 1) / self.m) }, .tg = .{ 32, 2, 1 } };
+                    g.out(&.{ m, n }, self.dt);
+                    g.int("R", @min(self.m, d.m));
+                    return g;
+                }
                 g = .{ .grid = .{ 32, @divExact(n, 4), m }, .tg = .{ 32, 2, 1 } };
                 g.out(&.{ m, n }, self.dt);
                 g.dtype("T", self.dt);
@@ -255,6 +265,7 @@ const Qmm = struct {
         self.args[2] = try rig.input(self.dt, &.{ n, g }, self.w.scales);
         self.args[3] = try rig.input(self.dt, &.{ n, g }, self.w.biases);
         self.n_args = 4;
+        if (self.lane == .rows and self.m != 0) return;
         switch (self.lane) {
             .wide => {},
             .nax => {
@@ -444,7 +455,7 @@ fn depthK(shape: Shape) usize {
 }
 
 /// A registration's spec: `tiles` and `served` in the lane's own row units.
-fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?[]const u8) spec.Spec {
+pub fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?[]const u8) spec.Spec {
     const vpt: usize = switch (q.bits) {
         3, 5 => 16,
         6 => 8,

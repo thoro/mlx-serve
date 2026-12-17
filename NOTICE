@@ -447,6 +447,8 @@ The fused expert reduction preserves the bf16 partial-sum order of MLX
 reducing in one dispatch. The batched coarse-head pair kernel
 (`MTP_COARSE_PAIRS_SOURCE`) adapts the 3-bit affine qmv-fast reduction from
 quantized.h, sharing each packed read across two input rows.
+The GLM pair draft kernel (`src/plugins/glm5_next/kernels/draft4.metal`)
+adapts the 4-bit affine qmv-fast reduction to share each read across up to four rows.
 
 Several other kernels of ours deliberately reproduce the exact arithmetic of
 MLX ops (reduction order, accumulator dtype, `fast::exp`, the `precise::rsqrt`

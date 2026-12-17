@@ -189,6 +189,7 @@ fn depth(z: spec.Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try registerDraft(set);
     try @import("decode_contract.zig").register(set);
     try @import("kda_tail_contract.zig").register(set);
     try @import("bf16_rows_contract.zig").register(set);
@@ -196,6 +197,29 @@ pub fn register(set: *kc.Set) !void {
     try @import("topk_contract.zig").register(set);
     try @import("lossy_contract.zig").register(set);
     try registerExact(set);
+}
+
+const mtp = @import("mtp_live.zig");
+const linear = @import("../../sdk/blocks/linear/contract.zig");
+const draft = metal.Launch{
+    .name = "glm5_draft4",
+    .inputs = mtp.draft_inputs,
+    .outputs = &.{"out"},
+    .source = mtp.draft_source,
+    .header = mtp.draft_header,
+    .tg_bytes = 0,
+    .adapts = true,
+};
+
+fn registerDraft(set: *kc.Set) !void {
+    const q = linear.Qmm.tiledRows(set.a, &draft, 4, 64, 4);
+    var reg = linear.qmmSpec("glm5_next pair: 4-bit draft rows", q, &.{
+        .{ .rows = 2, .n = 512, .k = 4096 },
+        .{ .rows = 7, .n = 512, .k = 4096 },
+        .{ .rows = 16, .n = 512, .k = 4096 },
+    }, "one-row MLX affine qmm");
+    reg.tiles[0] = .{ .size = 4, .min = 2 };
+    try set.add(linear.Qmm, q, reg, null);
 }
 
 fn registerExact(set: *kc.Set) !void {
@@ -259,4 +283,26 @@ test "glm5_next pair: FP8 combine and KDA prefetch match contract bytes" {
             try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&.{out}));
         }
     }
+}
+
+test "glm5_next pair: 4-bit draft contract and wrapper bytes" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    var set = kc.Set.init(t.allocator);
+    defer set.deinit();
+    try registerDraft(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(t.allocator, set.kernels.items, 47, &tally);
+    try t.expectEqual(1, tally.passed);
+    const q: *linear.Qmm = @ptrCast(@alignCast(set.kernels.items[0].ctx));
+    try t.expect(try q.prepare(.{ .rows = 7, .n = 512, .k = 4096 }, .random, 11));
+    try q.run();
+    var g = Graph.init(t.allocator, q.rig.stream());
+    defer g.deinit();
+    var m: @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = undefined;
+    m.s = g.s;
+    m.draft_head = .{ .w = q.args[1], .s = q.args[2], .b = q.args[3], .bits = 4, .group_size = 64, .mode = .affine };
+    const y = try mtp.draftLocal(&g, &m, try g.reshape(q.args[0], &.{ 1, 7, 4096 }));
+    try t.expectEqualSlices(u8, q.rig.outputBytes(), try q.rig.bytesOf(&.{y}));
 }
