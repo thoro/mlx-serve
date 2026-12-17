@@ -183,6 +183,12 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
             try m.pair_options.applyPlan(ctx.settings_json.slice());
         } else if (m.pair_options.mtp_probe or !m.mtp_ready) m.pair_options.mtp_depth = 0;
         if ((m.pair_options.mtp_probe or m.pair_options.mtp_depth != 0) and !m.mtp_ready) return error.NoMtpHead;
+        if (m.pair_options.mtp_depth != 0 and m.pair_options.draft4) {
+            const bytes = pack.draftBytes(mlx.mlx_array_size(m.head.w) * 2);
+            try guard.check(bytes);
+            try trunk.quantizeDraftHead(m, m.head.w, 4);
+            info("[glm5-mtp] rank={d} draft4 resident bytes={d}\n", .{ d.rank, bytes });
+        }
         if (m.pair_options.lossy.int8) {
             const int8 = @import("kda_int8.zig");
             for (m.layers) |*layer| if (layer.mixer == .kda) {

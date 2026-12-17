@@ -11,17 +11,31 @@ pub const State = struct {
     history: ?KVCache = null,
     hidden: mlx.mlx_array = .{},
     ids: mlx.mlx_array = .{},
+    ahead: mlx.mlx_array = .{},
+    ahead_hidden: mlx.mlx_array = .{},
+    ahead_through: u32 = 0,
+    picks: [max_rows]u32 = undefined,
     copied: bool = false,
     copy_logged: bool = false,
     base: u32 = 0,
     rows: u32 = 0,
     saved: [][max_rows]Entry = &.{},
 
+    // A masked pick can match a proposed ID even when the raw pick used by the head did not.
+    pub fn rememberPicks(self: *State, ids: []const u32, raw: []const u32) void {
+        @memcpy(self.picks[0..raw.len], raw);
+        self.ahead_through = self.base + 1;
+        for (ids[1..], raw[0 .. raw.len - 1]) |id, pick| {
+            if (id != pick) break;
+            self.ahead_through += 1;
+        }
+    }
+
     pub fn clearInputs(self: *State) void {
-        if (self.hidden.ctx != null) _ = mlx.mlx_array_free(self.hidden);
-        if (self.ids.ctx != null) _ = mlx.mlx_array_free(self.ids);
-        self.hidden = .{};
-        self.ids = .{};
+        inline for (.{ &self.hidden, &self.ids, &self.ahead, &self.ahead_hidden }) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        }
         self.copied = false;
     }
 

@@ -98,6 +98,7 @@ pub fn release(c: anytype, w: Widths, vision: bool) !Options {
         .experts = c.num_experts,
         .vision = vision and c.has_vision,
         .mtp = c.mtp_override,
+        .draft4 = c.glm_mtp_depth != 0 and @import("../../env.zig").one(.GLM5_TP_DRAFT4),
         .kda_int8 = @import("../../env.zig").on(.GLM5_TP_KDA_INT8),
     };
 }
@@ -109,6 +110,7 @@ pub const Options = struct {
     mtp: ?bool = null,
     require_cut: bool = false,
     kda_int8: bool = false,
+    draft4: bool = false,
 };
 
 pub const Family = enum { embedding, head, norms, mhc, kda, dsa, indexer, dense, router, shared, experts, mtp, vision };
@@ -141,11 +143,17 @@ pub fn int8Bytes(codes: u64) u64 {
     return codes + codes / (128 * 128) * @sizeOf(f32);
 }
 
+// Four bits per weight and two BF16 parameters per group of 64.
+pub fn draftBytes(bf16_bytes: u64) u64 {
+    return bf16_bytes / 4 + bf16_bytes / 32;
+}
+
 pub const Bill = struct {
     families: std.EnumArray(Family, u64) = .initFill(0),
     widened: u64 = 0,
     include_int8: bool = false,
     kda_int8: u64 = 0,
+    draft_head: u64 = 0,
     expanded: u64 = 0,
     plan_bytes: u64 = 0,
     split: u64 = 0,
@@ -161,12 +169,12 @@ pub const Bill = struct {
     }
 
     pub fn resident(b: Bill) u64 {
-        return b.payload() + b.widened + b.expanded + b.kda_int8;
+        return b.payload() + b.widened + b.expanded + b.kda_int8 + b.draft_head;
     }
 
     pub fn peak(b: Bill) u64 {
         // The read plan and its page buffer go away before the first KV split. Derived KDA copies are built last.
-        return b.payload() + b.widened + @max(b.plan_bytes + buffer_bytes, b.split, b.expanded + b.kda_int8);
+        return b.payload() + b.widened + @max(b.plan_bytes + buffer_bytes, b.split, b.expanded + b.kda_int8 + b.draft_head);
     }
 
     fn add(b: *Bill, k: Bytes, f: Family, bytes: u64) void {
@@ -366,6 +374,7 @@ pub fn read(gpa: Allocator, io: Io, dir: Io.Dir, options: Options, pins: ?[]cons
             src.reads.appendAssumeCapacity(r);
         }
     }
+    if (options.draft4 and head) bill.draft_head = draftBytes(bill.get(.head));
     if (map.object.count() != 0) return error.InvalidIndex;
     if ((options.mtp == true or bill.get(.mtp) != 0) and !head) return error.NoMtpHead;
     if (loading) {
@@ -705,4 +714,17 @@ test "glm5_next pair: resident KDA int8 copy includes QKV and O scale grids on e
     try t.expectEqual(bytes, b.kda_int8);
     try t.expectEqual(b.payload() + bytes, b.resident());
     try t.expectEqual(b.resident(), b.peak());
+}
+
+test "glm5_next pair: 4-bit draft head bills one half including both affine tables" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pins = try fixture.numericHead(tmp.dir);
+    var opts: Options = .{ .sh = .{ .rank = 0, .size = 2 }, .experts = 3, .mtp = true };
+    const plain = try read(t.allocator, t.io, tmp.dir, opts, &pins, null);
+    opts.draft4 = true;
+    const draft = try read(t.allocator, t.io, tmp.dir, opts, &pins, null);
+    try t.expectEqual(plain.payload(), draft.payload());
+    try t.expectEqual(plain.resident() + 128 * (64 + 2 * 4), draft.resident());
+    try t.expectEqual(178421760, draftBytes(77440 * 4096 * 2));
 }

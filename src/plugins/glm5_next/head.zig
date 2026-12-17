@@ -67,6 +67,10 @@ pub fn project(m: *host.Model, h: *const trunk.Head, ids: Array, hidden: Array) 
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
     }
+    if (m.pair_options.verifying) {
+        if (h.eh_proj.s.ctx == null) return @import("bf16_rows.zig").matmul(m, cat, h.eh_proj.w);
+        return pair.dsaInput(m, &h.eh_proj, cat);
+    }
     return m.mm(&h.eh_proj, cat);
 }
 
@@ -96,7 +100,7 @@ pub fn block(m: *host.Model, h: *const trunk.Head, sl: ?Slots, ids: Array, hidde
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_add(&y, x1, mlp, s));
-    if (sl == null) return m.rmsNorm(y, h.norm);
+    if (sl == null or m.pair_options.verifying) return m.rmsNorm(y, h.norm);
     var last = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(last);
     const sh = mlx.getShape(y);

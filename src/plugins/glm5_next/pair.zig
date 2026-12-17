@@ -143,6 +143,8 @@ fn weight(l: anytype) fp.Weight {
 }
 
 var tiles_logged = false;
+var expert_logged = false;
+var router_logged = false;
 
 fn useTiles(m: *const trunk.Model, rows: c_int) bool {
     if (!m.pair_options.fp8_tiles or rows < 2 or rows > max_rows or m.dist == null) return false;
@@ -206,7 +208,11 @@ fn expertVectors(g: *Graph, routed: Array, shared: Array, rows: c_int, k: c_int)
 }
 
 fn verifyExperts(g: *Graph, m: *const trunk.Model, li: usize, w: anytype, x: Array, ids: Array, rows: c_int, k: c_int) !Array {
-    const cut = if (m.pair_options.overlap and rows >= 8) @divTrunc(rows, 2) else 0;
+    const cut = m.pair_options.verifyCut(rows);
+    if (!expert_logged and rows >= 8 and m.pair_options.expert_rows) {
+        expert_logged = true;
+        log.info("[glm5-decode] rank={d} expert_rows engaged\n", .{m.dist.?.rank});
+    }
     const shared = try densePartials(g, m, x, &w.shared.?, .{});
     if (cut == 0) {
         const routed = try partials(g, x, ids, w, .{});
@@ -241,16 +247,26 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
             const k: c_int = @intCast(w.top_k);
             const exact = m.pair_options.verifying and rows > 1;
             const opts = m.pair_options.oneRow(if (exact) 1 else rows, m.c.hidden_size, m.c.num_experts, k);
+            const all_logits = if (exact and m.pair_options.router_rows)
+                try decode.router(&g, row, w.router.w)
+            else
+                null;
+            if (all_logits != null and !router_logged) {
+                router_logged = true;
+                log.info("[glm5-decode] rank={d} router_rows engaged\n", .{m.dist.?.rank});
+            }
             var choices: [max_rows]Array = undefined;
             var scores: [max_rows]Array = undefined;
             const calls: usize = if (exact) @intCast(rows) else 1;
             for (0..calls) |i| {
                 const r: c_int = @intCast(i);
-                const input = if (exact) try g.sliceAxis(row, 0, r, r + 1) else row;
-                const logits = if (opts.router1)
-                    try decode.router(&g, input, w.router.w)
-                else
-                    try g.matmul(try g.astype(input, .float32), w.router.w);
+                const logits = if (all_logits) |all| try g.sliceAxis(all, 0, r, r + 1) else single: {
+                    const input = if (exact) try g.sliceAxis(row, 0, r, r + 1) else row;
+                    break :single if (opts.router1)
+                        try decode.router(&g, input, w.router.w)
+                    else
+                        try g.matmul(try g.astype(input, .float32), w.router.w);
+                };
                 const selected = if (opts.route1)
                     try decode.route(&g, logits, route.expert_bias, k, route.scale)
                 else
@@ -258,7 +274,7 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
                 choices[i] = selected.ids;
                 scores[i] = selected.weights;
             }
-            if (opts.router1) engaged(m, li, .router1);
+            if (opts.router1 and all_logits == null) engaged(m, li, .router1);
             if (opts.route1) engaged(m, li, .route1);
             const ids = if (exact) try g.concat(choices[0..calls], 0) else choices[0];
             const weights = scores[0];
@@ -300,6 +316,10 @@ pub fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
         try @import("bf16_rows.zig").matmul(m, h, try g.transpose(m.head.w, &.{ 1, 0 }))
     else
         try m.lmHead(h));
+    return gatherHead(g, m, rows, local);
+}
+
+pub fn gatherHead(g: *Graph, m: *const trunk.Model, rows: c_int, local: Array) !Array {
     if (m.profile) |p| try p.mark(.head, &.{local});
     const vocab = try collective(g, &m.dist.?, local, true);
     if (m.profile) |p| try p.mark(.gather, &.{vocab});

@@ -349,6 +349,10 @@ fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, r
     defer g.deinit();
     var all: kda.Pre = undefined;
     inline for (.{ "qkv", "z", "a", "b" }) |key| @field(all, key) = try g.adopt(try project(m, &@field(la, key), x));
+    if (m.pair_options.kda_rows) {
+        if (try @import("kda_tail.zig").projected(m, sl, layer, x, la, all)) |y|
+            return project(m, &la.out, try g.adopt(y));
+    }
     var outputs: [max_rows]Array = undefined;
     for (0..rows) |i| {
         const r: c_int = @intCast(i);

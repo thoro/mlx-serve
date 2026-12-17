@@ -95,9 +95,26 @@ pub const DflashPol = struct {
     plain_watch: ?io_util.Stopwatch = null,
     /// A served drafter's rounds are chosen here, on the ladder its load timed; null = no ladder yet: plain steps.
     rounds: ?spec_rounds.Controller = null,
+    glm_third: ?ThirdDraft = null,
+
     /// Set on the request a load times its ladder with: the rounds it runs, and when the last one ended.
     timing: ?spec_rounds.Timing = null,
     timing_watch: ?io_util.Stopwatch = null,
+
+    pub const ThirdDraft = struct {
+        both: f32 = 0,
+        rounds: f32 = 0,
+
+        pub fn observe(self: *ThirdDraft, verified: u32, accepted: u32) void {
+            if (verified < 2) return;
+            self.both = 0.9 * self.both + @as(f32, @floatFromInt(@intFromBool(accepted >= 2)));
+            self.rounds = 0.9 * self.rounds + 1;
+        }
+
+        pub fn cap(self: ThirdDraft) u32 {
+            return if (self.rounds >= 4 and self.both >= 0.85 * self.rounds) 3 else 2;
+        }
+    };
 };
 
 /// DFlash block-drafter step. ONE assistant forward proposes

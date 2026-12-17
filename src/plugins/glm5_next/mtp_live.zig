@@ -14,6 +14,7 @@ const head = @import("head.zig");
 const pair = @import("pair.zig");
 const fwd = @import("table_forward.zig");
 const alloc = std.heap.c_allocator;
+const State = @import("../../sdk/bases/kda_hybrid/pair_state.zig").State;
 const max_rows = @import("../../sdk/bases/kda_hybrid/pair_state.zig").max_rows;
 
 pub fn decide(pos: u32, token: u32, local: []const u32, remote: []const u32, picks: []const u32, stops: []const u32) !abi.Round {
@@ -82,6 +83,75 @@ fn source(g: *Graph, m: *trunk.Model, pos: u32) !?Array {
     return try g.sliceAxis(state.hidden, 1, count, count + 1);
 }
 
+const Ready = struct { hidden: Array, id: ?Array };
+
+// Both ranks know the raw picks. If rank zero suppressed one, rebuild only that shifted entry.
+fn resumeAhead(g: *Graph, state: *State, pos: u32, token: u32) !Ready {
+    const cache = if (state.history) |*v| v else return error.GlmPairHistory;
+    const keep = pos -| state.base;
+    if (keep == 0 or keep > mlx.getShape(state.ahead)[1] or cache.seqLen(0) < pos) return error.GlmPairHistory;
+    const end: c_int = @intCast(keep);
+    const hit = state.picks[keep - 1] == token;
+    try cache.truncate(pos - @as(u32, @intFromBool(!hit)), g.s);
+    return .{
+        .hidden = try g.sliceAxis(if (hit) state.ahead_hidden else state.hidden, 1, end - 1, end),
+        .id = if (hit) try g.sliceAxis(state.ahead, 1, end - 1, end) else null,
+    };
+}
+
+var draft4_logged = false;
+
+fn draftLogits(g: *Graph, m: *const trunk.Model, h: Array) !Array {
+    if (!m.pair_options.draft4) return pair.head(g, m, h);
+    const rows = mlx.getShape(h)[1];
+    const local = try draftLocal(g, m, h);
+    if (!draft4_logged) {
+        draft4_logged = true;
+        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} draft4 engaged\n", .{m.dist.?.rank});
+    }
+    return pair.gatherHead(g, m, rows, local);
+}
+
+fn draftLocal(g: *Graph, m: *const trunk.Model, h: Array) !Array {
+    const w = &m.draft_head;
+    if (w.w.ctx == null or w.bits != 4) return error.NoMtpHead;
+    const rows = mlx.getShape(h)[1];
+    // Stay below the NAX matmul crossover so the draft uses the one-row reduction.
+    var parts: [max_rows / 4]Array = undefined;
+    const n: usize = @intCast(@divTrunc(rows + 3, 4));
+    for (parts[0..n], 0..) |*part, i| {
+        const r: c_int = @intCast(i * 4);
+        const x = if (n == 1) h else try g.sliceAxis(h, 1, r, @min(rows, r + 4));
+        part.* = try g.qmm(x, w.w, w.s, w.b, @intCast(w.group_size), 4);
+    }
+    return if (n == 1) parts[0] else g.concat(parts[0..n], 1);
+}
+
+fn draftIds(g: *Graph, m: *const trunk.Model, h: Array) !Array {
+    const best = try g.argmax(try draftLogits(g, m, h), -1, true);
+    return g.astype(if (mlx.getShape(h)[1] == 1) best else try g.reshape(best, &.{ 1, -1 }), .int32);
+}
+
+var ahead_logged = false;
+var reuse_logged = false;
+
+fn queueAhead(g: *Graph, m: *trunk.Model, pos: u32, raw: Array, h: Array) !void {
+    const state = &m.pair_state;
+    try state.history.?.truncate(pos, m.s);
+    m.pair_options.verifying = true;
+    defer m.pair_options.verifying = false;
+    const shifted = try g.astype(try g.reshape(raw, &.{ 1, -1 }), .int32);
+    const hidden = try append(g, m, shifted, h, true);
+    const drafts = try draftIds(g, m, hidden);
+    try ops.asyncMany(&.{drafts});
+    state.ahead = g.escape(drafts);
+    state.ahead_hidden = g.escape(hidden);
+    if (!ahead_logged) {
+        ahead_logged = true;
+        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} draft_ahead engaged\n", .{m.dist.?.rank});
+    }
+}
+
 fn active(mp: *anyopaque) callconv(.c) bool {
     const m = host.of(mp);
     return m.dist != null and m.mtp_ready and m.pair_options.mtp_depth > 0;
@@ -121,12 +191,22 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
         return error.GlmPairRows;
     const depth: u8 = if (copied) @intCast(copy.len) else @min(f.accept_cap, m.pair_options.mtp_depth);
     const need_history = depth > 0 or state.copied;
-    const first = if (need_history) try source(&g, m, pos) else null;
+    const ready = if (need_history and state.ahead.ctx != null and pos <= state.ahead_through)
+        try resumeAhead(&g, state, pos, f.tokens.slice()[0])
+    else
+        null;
+    const first = if (ready) |r| r.hidden else if (need_history) try source(&g, m, pos) else null;
+    const predicted = if (ready) |r| r.id else null;
     if (m.pair_options.copy_enabled and need_history and first == null) return error.GlmPairHistory;
     const d = if (first != null) depth else 0;
     if (d != 0 and state.ids.ctx == null)
         @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} engaged depth={d} pos={d} copied={d}\n", .{ m.dist.?.rank, m.pair_options.mtp_depth, pos, copy.len });
+    const ahead = d != 0 and m.pair_options.draft_ahead;
     const ids = if (copied) blk: {
+        if (ahead and predicted == null) {
+            const anchor = try g.adopt(try host.hostIds(f.tokens.slice()));
+            _ = try append(&g, m, anchor, first.?, false);
+        }
         var tokens: [max_rows]u32 = undefined;
         tokens[0] = f.tokens.slice()[0];
         @memcpy(tokens[1 .. d + 1], copy);
@@ -137,19 +217,27 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
         if (first) |prev| {
             var h = prev;
             for (0..d) |i| {
+                if (i == 0 and predicted != null) {
+                    if (!reuse_logged) {
+                        reuse_logged = true;
+                        @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} draft_ahead reused\n", .{m.dist.?.rank});
+                    }
+                    inputs[1] = predicted.?;
+                    continue;
+                }
                 h = try append(&g, m, inputs[i], h, true);
-                inputs[i + 1] = try g.astype(try g.argmax(try pair.head(&g, m, h), -1, true), .int32);
+                inputs[i + 1] = try draftIds(&g, m, h);
             }
         }
         break :blk if (d == 0) inputs[0] else try g.concat(inputs[0 .. d + 1], 1);
     };
     const h, const logits = try verify(&g, m, sl, ids);
-    const saved = if (copied) try g.concat(&.{ first.?, h }, 1) else h;
+    const saved = if (copied and !ahead) try g.concat(&.{ first.?, h }, 1) else h;
     state.clearInputs();
     if (d != 0) {
         state.hidden = g.escape(saved);
         state.ids = g.escape(ids);
-        state.copied = copied;
+        state.copied = copied and !ahead;
     }
     // Both ranks check raw argmaxes. Rank zero alone owns the request's reserved-token mask.
     const raw = try g.argmax(logits, -1, false);
@@ -160,13 +248,15 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     else
         raw;
     // Submit before timing the final wait. Earlier collectives can already be in flight.
-    if (trace) try ops.asyncMany(&.{ both, masked });
+    if (trace or ahead) try ops.asyncMany(&.{ both, masked });
+    if (ahead) try queueAhead(&g, m, pos, raw, h);
     const built = if (trace) clock.read() else 0;
     try ops.evalMany(&.{ both, masked });
     const waited = if (trace) clock.read() - built else 0;
     const data = mlx.mlx_array_data_uint32(both) orelse return error.NoData;
     const picks = mlx.mlx_array_data_uint32(masked) orelse return error.NoData;
     const n: usize = 2 * (d + 1);
+    if (ahead) state.rememberPicks(data[0 .. d + 1], data[d + 1 .. n]);
     if (data[0] != data[n]) return error.GlmPairIdMismatch;
     const result = try decide(pos, f.tokens.slice()[0], data[1..n], data[n + 1 .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
     if (trace) @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited });
@@ -206,4 +296,91 @@ test "glm5_next pair: copy rounds refuse short layer 45 history before any colle
     f.accept_cap = 2;
     m.pair_options.copy_enabled = false;
     try t.expectError(error.GlmPairRows, run(&m, &f));
+}
+
+test "glm5_next pair: ahead selects the last kept row and discards a masked prediction on both ranks" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(t.allocator, s);
+    defer g.deinit();
+    for (1..4) |keep| for ([_]bool{ true, false }) |hit| {
+        var state = State{ .base = 4, .history = try @import("../../sdk/kv/cache.zig").KVCache.init(t.allocator, 1) };
+        defer state.deinit();
+        const keys = try g.zeros(&.{ 1, 1, 7, 4 }, .bfloat16);
+        _ = try state.history.?.update(0, keys, keys, s, 0);
+        state.hidden = try host.hostIds(&.{ 11, 12, 13 });
+        state.ahead_hidden = try host.hostIds(&.{ 21, 22, 23 });
+        state.ahead = try host.hostIds(&.{ 31, 32, 33 });
+        state.picks[0..3].* = .{ 41, 42, 43 };
+        const pos: u32 = @intCast(4 + keep);
+        const row = try resumeAhead(&g, &state, pos, if (hit) state.picks[keep - 1] else 99);
+        try t.expectEqual(pos - @as(u32, @intFromBool(!hit)), state.history.?.seqLen(0));
+        try t.expectEqual(hit, row.id != null);
+        var value: i32 = undefined;
+        try mlx.check(mlx.mlx_array_item_int32(&value, row.hidden));
+        try t.expectEqual(@as(i32, @intCast((if (hit) @as(usize, 20) else 10) + keep)), value);
+        if (row.id) |id| {
+            try mlx.check(mlx.mlx_array_item_int32(&value, id));
+            try t.expectEqual(@as(i32, @intCast(30 + keep)), value);
+            if (keep > 1) {
+                const late = try g.sliceAxis(state.ahead, 1, @intCast(keep - 2), @intCast(keep - 1));
+                var wrong: i32 = undefined;
+                try mlx.check(mlx.mlx_array_item_int32(&wrong, late));
+                try t.expect(value != wrong);
+            }
+        }
+    };
+}
+
+test "glm5_next pair: a masked pick inside a retained prefix invalidates later drafts" {
+    var state = State{ .base = 10 };
+    const ids = [_]u32{ 1, 2, 3 };
+    state.rememberPicks(&ids, &.{ 2, 9, 4 });
+    try std.testing.expectEqual(12, state.ahead_through);
+    state.rememberPicks(&ids, &.{ 2, 3, 4 });
+    try std.testing.expectEqual(13, state.ahead_through);
+}
+
+test "glm5_next pair: 4-bit draft rows match serial words and fail as a verify head" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(t.allocator, s);
+    defer g.deinit();
+    var m: trunk.Model = undefined;
+    m.s = s;
+    m.owned = .empty;
+    defer {
+        for (m.owned.items) |x| _ = mlx.mlx_array_free(x);
+        m.owned.deinit(alloc);
+    }
+    const cfg: @import("../../sdk/bases/kda_hybrid/config.zig").Config = .{ .hidden_size = 4096 };
+    m.c = &cfg;
+    var prng = std.Random.DefaultPrng.init(77);
+    const data = try t.allocator.alloc(f32, 512 * 4096);
+    defer t.allocator.free(data);
+    for (data) |*x| x.* = prng.random().floatNorm(f32);
+    m.head = .{ .w = try g.astype(try g.adopt(mlx.mlx_array_new_data(data.ptr, &.{ 512, 4096 }, 2, .float32)), .bfloat16) };
+    try trunk.quantizeDraftHead(&m, m.head.w, 4);
+    const x = try g.expandDims(try g.sliceAxis(m.head.w, 0, 0, 16), 0);
+    var serial: [16]Array = undefined;
+    for (&serial, 0..) |*row, i| {
+        const r: c_int = @intCast(i);
+        row.* = try draftLocal(&g, &m, try g.sliceAxis(x, 1, r, r + 1));
+    }
+    const joined = try g.concat(&serial, 1);
+    const dense = try g.adopt(try m.lmHead(x));
+    try ops.evalMany(&.{ joined, dense });
+    const ref = mlx.mlx_array_data_uint8(joined) orelse return error.NoData;
+    const wrong = mlx.mlx_array_data_uint8(dense) orelse return error.NoData;
+    try t.expect(!std.mem.eql(u8, ref[0 .. 16 * 1024], wrong[0 .. 16 * 1024]));
+    for (2..17) |rows| {
+        const got = try draftLocal(&g, &m, try g.sliceAxis(x, 1, 0, @intCast(rows)));
+        try mlx.check(mlx.mlx_array_eval(got));
+        const raw = mlx.mlx_array_data_uint8(got) orelse return error.NoData;
+        try t.expectEqualSlices(u8, ref[0 .. rows * 1024], raw[0 .. rows * 1024]);
+    }
 }

@@ -10,6 +10,13 @@ threadgroup float as_[128];
 threadgroup bfloat as_[128];
 #endif
 threadgroup float gs[128], beta_s;
+const uint rg = tid / 8, ln = tid % 8, d0 = ln * 16;
+const uint offset = (base + rg) * 128 + d0;
+float4 st[4];
+const device float4* S = (const device float4*)(state_in + offset);
+for (int i = 0; i < 4; ++i) st[i] = S[i];
+const uint ROWS = WINDOW ? qkv_shape[1] : 1;
+for (uint rw = 0; rw < ROWS; ++rw) {
 
 if (sg < 3) {
     bfloat act[4];
@@ -18,7 +25,8 @@ if (sg < 3) {
         const uint ch = sg * W + base + lane * 4 + i;
         float acc = 0.0f;
         for (uint tap = 0; tap < 4; ++tap) {
-            const bfloat xv = tap < 3 ? conv_state[tap * C + ch] : qkv[ch];
+            const uint at = rw + tap;
+            const bfloat xv = at < 3 ? conv_state[at * C + ch] : qkv[(at - 3) * C + ch];
             acc += float(xv) * float(conv_w[ch * 4 + tap]);
         }
         const bfloat c = bfloat(acc);
@@ -27,9 +35,14 @@ if (sg < 3) {
         act[i] = c * sig;
         const float value = float(act[i]);
         sumsq += value * value;
-        conv_out[ch] = conv_state[C + ch];
-        conv_out[C + ch] = conv_state[2 * C + ch];
-        conv_out[2 * C + ch] = qkv[ch];
+        if (WINDOW) {
+            if (rw == 0) for (uint j = 0; j < 3; ++j) conv_out[j * C + ch] = conv_state[j * C + ch];
+            conv_out[(rw + 3) * C + ch] = qkv[rw * C + ch];
+        } else {
+            conv_out[ch] = conv_state[C + ch];
+            conv_out[C + ch] = conv_state[2 * C + ch];
+            conv_out[2 * C + ch] = qkv[ch];
+        }
     }
     if (sg < 2) {
         sumsq = simd_sum(sumsq);
@@ -53,8 +66,8 @@ if (sg < 3) {
 // MLX GEMV reduces four adjacent products per lane, four rows per SIMD group.
 float xa[4], xz[4];
 for (uint n = 0; n < 4; ++n) {
-    xa[n] = float(a1[lane * 4 + n]);
-    xz[n] = float(z1[lane * 4 + n]);
+    xa[n] = float(a1[rw * 128 + lane * 4 + n]);
+    xz[n] = float(z1[rw * 128 + lane * 4 + n]);
 }
 for (uint w = 0; w < 2; ++w) {
     const bool isA = w == 0;
@@ -78,7 +91,7 @@ for (uint w = 0; w < 2; ++w) {
     }
 }
 if (tid == 0) {
-    const bfloat bv = b_in[h];
+    const bfloat bv = b_in[rw * HEADS + h];
     const bfloat by = bfloat(1) / (bfloat(1) + metal::exp(metal::abs(bv)));
     beta_s = float(bv < bfloat(0) ? by : bfloat(1) - by);
 }
@@ -97,16 +110,13 @@ if (tid < 128) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 // kda_percore's one-step reduction spans eight lanes per value row.
-const uint rg = tid / 8, ln = tid % 8, d0 = ln * 16;
-const uint offset = (base + rg) * 128 + d0;
-const device float4* S = (const device float4*)(state_in + offset);
 const threadgroup float4* g4 = (const threadgroup float4*)&gs[d0];
 const threadgroup bfloat4* k4 = (const threadgroup bfloat4*)&ks[d0];
 const threadgroup bfloat4* q4 = (const threadgroup bfloat4*)&qs[d0];
-float4 st[4], kf[4];
+float4 kf[4];
 float4 p4 = 0.0f;
 for (int i = 0; i < 4; ++i) {
-    st[i] = S[i] * g4[i];
+    st[i] = st[i] * g4[i];
     kf[i] = float4(k4[i]);
     p4 += st[i] * kf[i];
 }
@@ -129,7 +139,7 @@ yv += simd_shuffle_xor(yv, 4);
 yv += simd_shuffle_xor(yv, 2);
 yv += simd_shuffle_xor(yv, 1);
 if (ln == 0) ys[rg] = bfloat(yv);
-device float4* O = (device float4*)(state_out + offset);
+device float4* O = (device float4*)(state_out + size_t(rw) * W * 128 + offset);
 for (int i = 0; i < 4; ++i) O[i] = st[i];
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -148,6 +158,8 @@ if (sg == 0) {
         const bfloat zv = zs[j];
         const bfloat sy = bfloat(1) / (bfloat(1) + metal::exp(metal::abs(zv)));
         const bfloat sig = zv < bfloat(0) ? sy : bfloat(1) - sy;
-        out[base + j] = nd * sig;
+        out[rw * W + base + j] = nd * sig;
     }
+}
+if (WINDOW) threadgroup_barrier(mem_flags::mem_threadgroup);
 }

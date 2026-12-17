@@ -1284,9 +1284,14 @@ fn draftReadout(m: *Model) !void {
     var dense = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dense);
     try mlx.check(mlx.mlx_astype(&dense, w, .bfloat16, s));
+    try quantizeDraftHead(m, dense, readoutBits(m.c));
+}
+
+pub fn quantizeDraftHead(m: *Model, dense: Array, bits: u32) !void {
+    const s = m.s;
+    const vocab = mlx.getShape(dense)[0];
     var triple = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(triple);
-    const bits = readoutBits(m.c);
     try mlx.check(mlx.mlx_quantize(&triple, dense, mlx.mlx_optional_int.some(@intCast(draft_head_group)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
     var parts: [3]Array = @splat(mlx.mlx_array_new());
     for (&parts, 0..) |*a, i| {
@@ -1300,7 +1305,7 @@ fn draftReadout(m: *Model) !void {
     var held: u64 = 0;
     for (parts) |a| held += mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
     const billed = draftReadoutBytes(@intCast(vocab), m.c.hidden_size, bits);
-    log.info("MTP draft readout: the EXL3 head as affine {d}-bit g{d}, {d} MiB resident (billed {d} MiB)\n", .{ bits, draft_head_group, held >> 20, billed >> 20 });
+    log.info("MTP draft readout: affine {d}-bit g{d}, {d} MiB resident (billed {d} MiB)\n", .{ bits, draft_head_group, held >> 20, billed >> 20 });
     if (held != billed) return error.DraftReadoutUnbilled;
 }
 

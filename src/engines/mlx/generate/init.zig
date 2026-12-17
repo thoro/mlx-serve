@@ -1170,7 +1170,8 @@ pub fn initWithOptions(
             .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (xfm.config.glm_fp8) blk: {
                 const peer = xfm.plugin.?.dist_peer orelse break :blk null;
                 const pair = if (peer.glm_pair) |*p| p else break :blk null;
-                break :blk if (pair.copy_enabled) @import("../spec/dspark.zig").glmCopyPolicy(pair.depth) else null;
+                if (pair.copy_enabled) break :blk @import("../spec/dspark.zig").glmCopyPolicy(pair.depth);
+                break :blk if (pair.depth == 3 and env.one(.GLM5_TP_AUTO3)) .{ .glm_third = .{} } else null;
             } else if (plugin_driver.nativeDrafter(xfm) != null and !plugin_driver.nativeEveryRound(xfm)) .{
                 .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,

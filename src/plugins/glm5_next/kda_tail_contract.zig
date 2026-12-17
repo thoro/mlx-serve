@@ -1,4 +1,4 @@
-//! The one-row GLM pair kernel against the two MLX GEMVs and three existing Metal launches.
+//! GLM pair KDA rows against the two MLX GEMVs and three existing Metal launches.
 const std = @import("std");
 const t = std.testing;
 const mlx = @import("../../mlx/ffi.zig");
@@ -221,44 +221,80 @@ const Case = struct {
     launch: *const metal.Launch,
     data: ?*Data = null,
     x: tail.Inputs = undefined,
+    rows: usize = 1,
 
     pub fn deinit(c: *Case) void {
         if (c.data) |d| c.rig.a.destroy(d);
         c.rig.deinit();
     }
     pub fn geometry(_: *const Case, z: spec.Shape) ?metal.Geometry {
-        if (z.rows != 1 or z.n != W or z.k != D) return null;
+        if (z.rows == 0 or z.rows > 16 or z.n != W or z.k != D) return null;
+        const n: c_int = @intCast(z.rows);
         var geo = metal.Geometry{ .grid = .{ H * 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
-        geo.out(&.{ 1, 1, W }, .bfloat16);
-        geo.out(&.{ 1, 3, C }, .bfloat16);
-        geo.out(&.{ 1, H, D, D }, .float32);
+        geo.out(&.{ 1, n, W }, .bfloat16);
+        geo.out(&.{ 1, if (n == 1) 3 else n + 3, C }, .bfloat16);
+        geo.out(&.{ n, H, D, D }, .float32);
         geo.int("HEADS", H);
+        geo.int("WINDOW", @intFromBool(n > 1));
         return geo;
     }
     pub fn prepare(c: *Case, z: spec.Shape, mode: spec.Fill, seed: u64) !bool {
-        // The nonfinite gate requests five rows. Put its probes in separate heads of one row.
-        if (c.geometry(if (mode == .nonfinite) shape else z) == null) return false;
+        if (c.geometry(z) == null) return false;
         c.rig.reset();
         if (c.data == null) c.data = try c.rig.a.create(Data);
         c.data.?.fill(mode, seed);
-        c.x = try c.data.?.bind(&c.rig);
+        const d = c.data.?;
+        c.x = try d.bind(&c.rig);
+        c.rows = z.rows;
+        if (c.rows > 1) {
+            inline for (.{ "qkv", "a1", "z1", "b_in" }, .{ &d.qkv, &d.a1, &d.z1, &d.b }) |key, row| {
+                const v = try c.rig.a.alloc(f64, row.len * c.rows);
+                defer c.rig.a.free(v);
+                for (0..c.rows) |i| @memcpy(v[i * row.len ..][0..row.len], row);
+                @field(c.x, key) = try c.rig.input(.bfloat16, &.{ 1, @intCast(c.rows), row.len }, v);
+            }
+        }
         return true;
     }
     pub fn run(c: *Case) !void {
-        try c.rig.launch(c.launch, c.geometry(shape).?, &c.x.arrays());
+        try c.rig.launch(c.launch, c.geometry(.{ .rows = c.rows, .n = W, .k = D }).?, &c.x.arrays());
     }
     pub fn replaced(c: *Case) ![]const u8 {
         var g = Graph.init(c.rig.a, c.rig.stream());
         defer g.deinit();
-        const base = try five(&g, c.x);
-        return c.rig.bytesOf(&base.result);
+        if (c.rows == 1) return c.rig.bytesOf(&(try five(&g, c.x)).result);
+        var row = c.x;
+        var results: [33]Array = undefined;
+        results[c.rows] = try g.concat(&.{ c.x.conv_state, c.x.qkv }, 1);
+        for (0..c.rows) |i| {
+            const r: c_int = @intCast(i);
+            inline for (.{ "qkv", "a1", "z1", "b_in" }) |key| @field(row, key) = try g.sliceAxis(@field(c.x, key), 1, r, r + 1);
+            const base = try five(&g, row);
+            results[i] = base.result[0];
+            row.conv_state = base.result[1];
+            row.state_in = base.result[2];
+            results[c.rows + 1 + i] = row.state_in;
+        }
+        return c.rig.bytesOf(results[0 .. 2 * c.rows + 1]);
     }
-    pub fn count(_: *const Case) usize {
-        return W + 3 * C + W * D;
+    pub fn count(c: *const Case) usize {
+        const z = spec.Shape{ .rows = c.rows, .n = W, .k = D };
+        return bf16Count(z) + stateCount(z);
     }
     pub fn reference(c: *const Case, want: []f64, mag: []f64) !void {
-        oracle(c.data.?, want);
         @memset(mag, 0);
+        const d = c.data.?;
+        if (c.rows == 1) return oracle(d, want);
+        const conv = want[c.rows * W ..][0 .. (c.rows + 3) * C];
+        @memcpy(conv[0 .. 3 * C], &d.conv);
+        const states = want[c.rows * W + conv.len ..];
+        var prev: []const f64 = &d.state;
+        for (0..c.rows) |i| {
+            @memcpy(conv[(i + 3) * C ..][0..C], &d.qkv);
+            const state = states[i * W * D ..][0 .. W * D];
+            oracleStep(d, conv[i * C ..][0 .. 3 * C], prev, want[i * W ..][0..W], state);
+            prev = state;
+        }
     }
     pub fn simulate(c: *const Case, acc: spec.Accum, order: spec.Order, out: []f64) !void {
         // Only the forget projection is nonzero on the stress input. All its rows are identical.
@@ -272,11 +308,11 @@ const shape = spec.Shape{ .rows = 1, .n = W, .k = D };
 fn depth(_: spec.Shape) usize {
     return D;
 }
-fn bf16Count(_: spec.Shape) usize {
-    return W + 3 * C;
+fn bf16Count(z: spec.Shape) usize {
+    return z.rows * W + (if (z.rows > 1) z.rows + 3 else 3) * C;
 }
-fn stateCount(_: spec.Shape) usize {
-    return W * D;
+fn stateCount(z: spec.Shape) usize {
+    return z.rows * W * D;
 }
 
 pub fn register(set: *kc.Set) !void {
@@ -290,7 +326,7 @@ pub fn register(set: *kc.Set) !void {
             .out = .bf16,
             .outs = &.{ .{ .elem = .bf16, .count = bf16Count }, .{ .elem = .f32, .count = stateCount } },
             .replaces = "a2, z2, prework, per-core recurrence and gated norm",
-            .served = &.{shape},
+            .served = if (fault == .none) &.{ shape, .{ .rows = 2, .n = W, .k = D }, .{ .rows = 16, .n = W, .k = D } } else &.{shape},
         }, if (fault == .none) null else .shapes);
     }
 }
@@ -308,6 +344,10 @@ fn dot(x: []const f64, w: []const f64) f64 {
 fn oracle(d: *const Data, out: []f64) void {
     @memcpy(out[W..][0 .. 2 * C], d.conv[C..]);
     @memcpy(out[W + 2 * C ..][0..C], &d.qkv);
+    oracleStep(d, &d.conv, &d.state, out[0..W], out[W + 3 * C ..]);
+}
+
+fn oracleStep(d: *const Data, conv: []const f64, prev: []const f64, out: []f64, next: []f64) void {
     for (0..H) |h| {
         var q: [D]f64 = undefined;
         var k: [D]f64 = undefined;
@@ -315,7 +355,7 @@ fn oracle(d: *const Data, out: []f64) void {
         for ([_]*[D]f64{ &q, &k, &v }, 0..) |act, part| {
             for (act, 0..) |*x, j| {
                 const ch = part * W + h * D + j;
-                const c = bf(dot(&.{ d.conv[ch], d.conv[C + ch], d.conv[2 * C + ch], d.qkv[ch] }, d.weights[4 * ch ..][0..4]));
+                const c = bf(dot(&.{ conv[ch], conv[C + ch], conv[2 * C + ch], d.qkv[ch] }, d.weights[4 * ch ..][0..4]));
                 x.* = bf(c * bf(sigmoid(c)));
             }
             if (part == 2) continue;
@@ -333,8 +373,8 @@ fn oracle(d: *const Data, out: []f64) void {
         const y = out[h * D ..][0..D];
         for (y, 0..) |*x, j| {
             const i = (h * D + j) * D;
-            const state = out[W + 3 * C + i ..][0..D];
-            for (state, d.state[i..][0..D], gate) |*u, s, g| u.* = s * g;
+            const state = next[i..][0..D];
+            for (state, prev[i..][0..D], gate) |*u, s, g| u.* = s * g;
             const delta = (v[j] - dot(state, &k)) * beta;
             for (state, k) |*u, key| u.* += key * delta;
             x.* = bf(dot(state, &q));
@@ -367,6 +407,29 @@ test "glm5_next pair: KDA tail stress distinguishes both narrow sums in all orde
     }
 }
 
+test "glm5_next pair: KDA nonfinite gate reads the same five states as serial steps" {
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &pipeline(.none), .rows = 5 };
+    defer c.deinit();
+    c.data = try t.allocator.create(Data);
+    const d = c.data.?;
+    d.fill(.nonfinite, 47);
+    const buf = try t.allocator.alloc(f64, 2 * c.count());
+    defer t.allocator.free(buf);
+    const all = buf[0..c.count()];
+    const row = buf[c.count()..][0 .. W + 3 * C + W * D];
+    try c.reference(all, buf[c.count()..]);
+    const conv = all[c.rows * W ..][0 .. (3 + c.rows) * C];
+    try t.expectEqualSlices(f64, &d.conv, conv[0 .. 3 * C]);
+    const states = all[c.rows * W + conv.len ..];
+    for (0..c.rows) |i| {
+        oracle(d, row);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(row[0..W]), std.mem.sliceAsBytes(all[i * W ..][0..W]));
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(row[W + 3 * C ..]), std.mem.sliceAsBytes(states[i * W * D ..][0 .. W * D]));
+        @memcpy(&d.conv, row[W..][0 .. 3 * C]);
+        @memcpy(&d.state, row[W + 3 * C ..]);
+    }
+}
+
 test "glm5_next pair: KDA tail kernel contract and three planted faults" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -387,14 +450,16 @@ test "glm5_next pair: KDA tail kernel contract and three planted faults" {
     try t.expectEqualSlices(u8, c.rig.outputBytes(), try c.rig.bytesOf(&actual));
 }
 
+fn bytes(x: Array) ![]const u8 {
+    const ptr = mlx.mlx_array_data_uint8(x) orelse return error.NoData;
+    return ptr[0 .. mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x)];
+}
+
 fn same(step: usize, name: []const u8, want: Array, got: Array) !void {
     try t.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
     try t.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
     const size = mlx.mlx_array_itemsize(want);
-    const n = mlx.mlx_array_size(want) * size;
-    const a = mlx.mlx_array_data_uint8(want) orelse return error.NoData;
-    const b = mlx.mlx_array_data_uint8(got) orelse return error.NoData;
-    if (std.mem.indexOfDiff(u8, a[0..n], b[0..n])) |i| {
+    if (std.mem.indexOfDiff(u8, try bytes(want), try bytes(got))) |i| {
         std.debug.print("KDA tail step {d}, {s} differs at word {d}\n", .{ step, name, i / size });
         return error.KdaTailMismatch;
     }
@@ -458,6 +523,64 @@ test "glm5_next pair: KDA tail and gate projections match all five launches for 
             base.z1 = c.x.z1;
             base.b_in = c.x.b_in;
             try compareStep(&c, &g, &base, i);
+        }
+    }
+}
+
+test "glm5_next pair: KDA rows keep every slow-gate state and convolution window" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &pipeline(.none) };
+    defer c.deinit();
+    c.data = try t.allocator.create(Data);
+    const d = c.data.?;
+    d.fill(.random, 781);
+    @memset(&d.dt, -6);
+    @memset(&d.alog, 0);
+    var g = Graph.init(t.allocator, c.rig.stream());
+    defer g.deinit();
+    const base = try d.bind(&c.rig);
+    var one = base;
+    var rng = std.Random.DefaultPrng.init(782);
+    var serial: [16][3]Array = undefined;
+    var fields: [4][16]Array = undefined;
+    const keys = .{ "qkv", "a1", "z1", "b_in" };
+    for (&serial, 0..) |*row, i| {
+        d.row(rng.random(), 0);
+        inline for (keys, .{ &d.qkv, &d.a1, &d.z1, &d.b }, &fields) |key, values, *field| {
+            field[i] = try c.rig.input(.bfloat16, &.{ 1, 1, values.len }, values);
+            @field(one, key) = field[i];
+        }
+        row.* = try tail.launch(&g, H, one) orelse return error.SkipZigTest;
+        try @import("../../mlx/ops.zig").evalMany(row);
+        one.conv_state = row[1];
+        one.state_in = row[2];
+    }
+    for (2..17) |n| {
+        var scope = Graph.init(t.allocator, g.s);
+        defer scope.deinit();
+        var x = base;
+        inline for (keys, &fields) |key, *field| @field(x, key) = try scope.concat(field[0..n], 1);
+        const got = try tail.launch(&scope, H, x) orelse return error.TailDeclined;
+        try @import("../../mlx/ops.zig").evalMany(&got);
+        for (serial[0..n], 0..) |want, i| {
+            const j: c_int = @intCast(i);
+            const views = [_]Array{
+                try scope.sliceAxis(got[0], 1, j, j + 1),
+                try scope.sliceAxis(got[1], 1, j + 1, j + 4),
+                try scope.sliceAxis(got[2], 0, j, j + 1),
+            };
+            try @import("../../mlx/ops.zig").evalMany(&views);
+            for (want, views, [_][]const u8{ "output", "conv", "state" }) |a, b, name| try same(i, name, a, b);
+        }
+        // Give the second row the stale convolution window but the correct recurrent state.
+        if (n == 2) {
+            var stale = base;
+            stale.state_in = serial[0][2];
+            inline for (keys, &fields) |key, *field| @field(stale, key) = field[1];
+            const wrong = try tail.launch(&scope, H, stale) orelse return error.TailDeclined;
+            try mlx.check(mlx.mlx_array_eval(wrong[0]));
+            try t.expect(!std.mem.eql(u8, try bytes(serial[1][0]), try bytes(wrong[0])));
         }
     }
 }

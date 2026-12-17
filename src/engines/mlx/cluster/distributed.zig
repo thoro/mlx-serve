@@ -705,7 +705,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, FP8 direct, DSA one P, KDA int8, MTP depth, copied drafts, exact BF16 rows, FP8 tiles, DSA rows and JACCL sum settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, prefill, verify, draft and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -5277,8 +5277,8 @@ test "glm5_next pair: verify switches default off and must agree independently" 
     const b = env.override(.GLM5_TP_DSA_ROWS, null);
     defer b.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    try t.expectEqual(0, hello[6] & (3 << 14));
-    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS }, 14..) |key, bit| {
+    try t.expectEqual(0, hello[6] & (127 << 14));
+    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS, .GLM5_TP_KDA_ROWS, .GLM5_TP_EXPERT_ROWS, .GLM5_TP_ROUTER_ROWS, .GLM5_TP_DRAFT_AHEAD, .GLM5_TP_DRAFT4 }, 14..) |key, bit| {
         const on = env.override(key, "1");
         defer on.restore();
         try t.expectEqual(1 << bit, Hello.glmOptions() ^ hello[6]);

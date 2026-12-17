@@ -42,9 +42,11 @@ const Case = struct {
         var geo = metal.Geometry{ .grid = .{ grid, 1, 1 }, .tg = .{ tg, 1, 1 } };
         switch (c.stage) {
             .router1 => {
-                geo.out(&.{ 1, n }, .float32);
+                geo.out(&.{ @intCast(z.rows), n }, .float32);
                 geo.int("WIDTH", k);
                 geo.dtype("T", .bfloat16);
+                geo.int("ROWS", z.rows);
+                geo.int("EXPERTS", n);
             },
             .route1 => {
                 geo.out(&.{ 1, k }, .uint32);
@@ -65,7 +67,7 @@ const Case = struct {
         const n: c_int = @intCast(z.n);
         const k: c_int = @intCast(z.k);
         const len = switch (c.stage) {
-            .router1 => (z.n + 1) * z.k,
+            .router1 => (z.n + z.rows) * z.k,
             .route1 => 2 * z.n,
             .combine1 => (z.k + 1) * z.n + z.k,
         };
@@ -77,10 +79,10 @@ const Case = struct {
         for (v) |*x| x.* = prng.random().floatNorm(f32);
         switch (c.stage) {
             .router1 => {
-                const w = v[z.k..];
-                for (v[0..z.k]) |*x| x.* = spec.roundTo(.bf16, x.*);
+                const w = v[z.rows * z.k ..];
+                for (v[0 .. z.rows * z.k]) |*x| x.* = spec.roundTo(.bf16, x.*);
                 if (fill == .stress) {
-                    @memset(v[0..z.k], 1);
+                    @memset(v[0 .. z.rows * z.k], 1);
                     @memset(w, 0);
                     w[0] = 4096;
                     w[1] = 1;
@@ -89,7 +91,7 @@ const Case = struct {
                     w[z.k] = std.math.inf(f64);
                     w[2 * z.k] = -std.math.inf(f64);
                 }
-                c.args[0] = try c.rig.input(.bfloat16, &.{ 1, k }, v[0..z.k]);
+                c.args[0] = try c.rig.input(.bfloat16, &.{ @intCast(z.rows), k }, v[0 .. z.rows * z.k]);
                 c.args[1] = try c.rig.input(.float32, &.{ n, k }, w);
             },
             .route1 => {
@@ -132,12 +134,16 @@ const Case = struct {
         try c.rig.launch(c.launch, c.geometry(c.z).?, c.args[0..c.launch.inputs.len]);
     }
     pub fn count(c: *const Case) usize {
-        return if (c.stage == .route1) 2 * c.z.k else c.z.n;
+        return switch (c.stage) {
+            .route1 => 2 * c.z.k,
+            .router1 => c.z.rows * c.z.n,
+            .combine1 => c.z.n,
+        };
     }
     pub fn reference(c: *Case, want: []f64, mag: []f64) !void {
         const z = c.z;
         const v = c.values;
-        const d = v[z.k..];
+        const d = v[if (c.stage == .router1) z.rows * z.k else z.k..];
         @memset(mag, 0);
         if (c.stage == .route1) {
             // Gate 4 selects 0.5, sigmoid(-10) and six zeros. Gate 1 uses MLX's stable NaN order.
@@ -152,9 +158,10 @@ const Case = struct {
         for (want, mag, 0..) |*w, *m, i| {
             w.* = 0;
             for (0..z.k) |j| {
-                const x = if (c.stage == .router1) d[i * z.k + j] else spec.roundTo(.bf16, d[j * z.n + i]);
-                w.* += x * v[j];
-                m.* += @abs(x * v[j]);
+                const x = if (c.stage == .router1) d[(i % z.n) * z.k + j] else spec.roundTo(.bf16, d[j * z.n + i]);
+                const term = x * v[(i / z.n) * z.k + j];
+                w.* += term;
+                m.* += @abs(term);
             }
             if (c.stage == .combine1) w.* = spec.roundTo(.bf16, w.*) + spec.roundTo(.bf16, d[z.k * z.n + i]);
         }
@@ -199,8 +206,13 @@ const Case = struct {
         switch (c.stage) {
             .router1 => {
                 const wt = try g.transpose(w, &.{ 1, 0 });
-                const out = if (wrapper) try dec.router(&g, x, wt) else try g.matmul(try g.astype(x, .float32), wt);
-                return c.rig.bytesOf(&.{out});
+                if (wrapper) return c.rig.bytesOf(&.{try dec.router(&g, x, wt)});
+                var rows: [16]Array = undefined;
+                for (rows[0..c.z.rows], 0..) |*row, i| {
+                    const r: c_int = @intCast(i);
+                    row.* = try g.matmul(try g.astype(try g.sliceAxis(x, 0, r, r + 1), .float32), wt);
+                }
+                return c.rig.bytesOf(rows[0..c.z.rows]);
             },
             .route1 => {
                 const sel = if (wrapper) try dec.route(&g, x, w, k, 2.5) else try dec.routeOps(&g, x, w, k, 2.5);
@@ -250,7 +262,7 @@ pub fn register(set: *kc.Set) !void {
                 .ops = if (stage == .route1) 4 else 0,
                 .nan = if (stage == .route1) .{ .stated = "stable order with NaN keys last" } else .propagate,
                 .replaces = "pair MLX operations",
-                .served = &.{z},
+                .served = if (stage == .router1) &.{ z, .{ .rows = 3, .n = 288, .k = 4096 }, .{ .rows = 16, .n = 288, .k = 4096 } } else &.{z},
             }, if (fault == .none) null else .shapes);
         }
     }
@@ -383,4 +395,28 @@ test "glm5_next pair: combine1 rounds the routed sum before adding the shared ro
     try t.expectEqual(0x1p-23, spec.read(.bf16, want, 1));
     const fused = @mulAdd(f32, data[2 * 4096 + 1], weights[2], data[1]);
     try t.expect(spec.roundTo(.bf16, fused) != spec.read(.bf16, want, 1));
+}
+
+test "glm5_next pair: router rows match serial logits and catch a shifted row" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var c = Case{ .rig = metal.Rig.init(t.allocator), .launch = &launches[0], .stage = .router1, .fault = .none };
+    defer c.deinit();
+    for (2..17) |n| {
+        try t.expect(try c.prepare(.{ .rows = n, .n = 288, .k = 4096 }, .random, n));
+        var g = Graph.init(t.allocator, c.rig.stream());
+        defer g.deinit();
+        const wt = try g.transpose(c.args[1], &.{ 1, 0 });
+        const got = try dec.router(&g, c.args[0], wt);
+        const bytes = try t.allocator.dupe(u8, try c.rig.bytesOf(&.{got}));
+        defer t.allocator.free(bytes);
+        try t.expectEqual(n * 288 * 4, bytes.len);
+        for (0..n) |i| {
+            const r: c_int = @intCast(i);
+            const ref = try dec.router(&g, try g.sliceAxis(c.args[0], 0, r, r + 1), wt);
+            const want = try c.rig.bytesOf(&.{ref});
+            try t.expectEqualSlices(u8, want, bytes[i * want.len ..][0..want.len]);
+            if (i > 0) try t.expect(!std.mem.eql(u8, want, bytes[0..want.len]));
+        }
+    }
 }

@@ -1964,7 +1964,8 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
 pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
     const b = xfm.plugin orelse return error.NotPluginServed;
     const peer = b.dist_peer orelse return error.DistWorkerNotJoined;
-    if (peer.glm_pair == null or !peer.glm_pair.?.copy_enabled or nativeStages(xfm) == 0) return error.NoMtpHead;
+    const pair = if (peer.glm_pair) |*p| p else return error.NoMtpHead;
+    if (pair.depth == 0 or nativeStages(xfm) == 0) return error.NoMtpHead;
     const total = @import("../../../sdk/util/io_util.zig").Stopwatch.init(io);
     try xfm.resetCache();
     var ctx = xfm.defaultCtx();
@@ -1977,9 +1978,11 @@ pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
     _ = mlx.mlx_array_free(try xfm.forwardWith(&ctx, input));
     ctx.prefill = false;
     const drafts: [rounds.MAX_DRAFTS]u32 = @splat(0);
-    for (@import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.warm_rows) |rows| {
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    for (Options.warm_rows) |rows| {
+        if (!Options.warmWidth(rows, pair.depth, pair.copy_enabled)) continue;
         const start = total.read();
-        const r = try nativeRound(xfm, &ctx, 0, .{ .cap = rows - 1, .copy = if (rows > 2) drafts[0 .. rows - 1] else &.{} });
+        const r = try nativeRound(xfm, &ctx, 0, .{ .cap = rows - 1, .copy = if (rows > 2 and pair.copy_enabled) drafts[0 .. rows - 1] else &.{} });
         if (r.rows != rows) return error.GlmPairRows;
         log.info("[glm5-mtp] warm rows={d} elapsed_us={d}\n", .{ rows, (total.read() - start) / std.time.ns_per_us });
     }

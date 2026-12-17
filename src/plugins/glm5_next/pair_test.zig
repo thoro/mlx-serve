@@ -473,6 +473,11 @@ fn Pair(comptime Rank: type) type {
                 const m: *@import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
                 m.pair_options = p.options;
             };
+            const reused = if (Rank == Metal and p.live != null and p.live.?.mode == .round and p.options.draft_ahead) blk: {
+                const state = &live_host.of(p.ranks[0].model).pair_state;
+                const pos = p.ranks[0].slot.off;
+                break :blk state.ahead.ctx != null and pos <= state.ahead_through and state.picks[pos - state.base - 1] == tokens[0];
+            } else false;
             p.n_logits = scores.len;
             p.tokens = tokens;
             p.done = false;
@@ -490,8 +495,12 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             if (p.live) |l| {
-                const expected: usize = if (l.mode != .round) 9 else if (l.copy.len > 0) 10 else 10 + 3 * @as(usize, l.result[0].rows - 1);
-                const split = p.options.overlap and (if (l.mode == .verify) tokens.len >= 8 else l.copy.len >= 7);
+                var expected: usize = if (l.mode != .round) 9 else if (l.copy.len > 0) 10 else 10 + 3 * @as(usize, l.result[0].rows - 1);
+                const split = !p.options.expert_rows and p.options.overlap and (if (l.mode == .verify) tokens.len >= 8 else l.copy.len >= 7);
+                if (l.mode == .round and p.options.draft_ahead and l.result[0].rows > 1) {
+                    if (!reused or l.copy.len > 0) expected += 3;
+                    if (split) expected += 1;
+                }
                 try t.expectEqual(expected + @as(usize, @intFromBool(split)), p.calls);
                 if (l.mode == .round) try t.expectEqualDeep(l.result[0], l.result[1]);
                 for (scores, 0..) |*row, i| try expectWords(row, &p.other_logits[i]);
@@ -567,7 +576,7 @@ fn Pair(comptime Rank: type) type {
                     defer g.deinit();
                     const expert = !concat and l.mode == .verify and p.calls >= 7;
                     if (expert) {
-                        const split_at = if (p.options.overlap and p.tokens.len >= 8) p.tokens.len / 2 else p.tokens.len;
+                        const split_at = if (!p.options.expert_rows and p.options.overlap and p.tokens.len >= 8) p.tokens.len / 2 else p.tokens.len;
                         const rows = if (p.calls == 7) split_at else p.tokens.len - split_at;
                         try t.expectEqual(rows * 3 * D, mlx.mlx_array_size(left));
                         try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(left));
@@ -1501,6 +1510,8 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = try a.alignedAlloc(u8, .@"16", 4 << 20), .fault = .none, .live = .{} };
     const mark = @import("../../env.zig").override(.GLM5_TP_MTP, "2");
     defer mark.restore();
+    const q4 = @import("../../env.zig").override(.GLM5_TP_DRAFT4, "1");
+    defer q4.restore();
     var loaded: usize = 0;
     defer for (p.ranks[0..loaded]) |*m| m.close();
     for (&p.ranks, 0..) |*m, r| {
@@ -1510,7 +1521,11 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
         try m.open(tmp.dir, &pins, p.ops(@intCast(r)), s, true);
         loaded += 1;
-        @constCast(live_host.of(m.model).c).dsa_index_topk = 2048;
+        const model = live_host.of(m.model);
+        try t.expectEqual(4, model.draft_head.bits);
+        try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(model.draft_head.w));
+        try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(model.head.w));
+        @constCast(model.c).dsa_index_topk = 2048;
     }
     var prompt: [2040]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
@@ -1529,6 +1544,11 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     p.options.dsa_rows = true;
     p.options.exact_rows = true;
     p.options.copy_enabled = true;
+    p.options.kda_rows = true;
+    p.options.expert_rows = true;
+    p.options.router_rows = true;
+    p.options.draft4 = true;
+    p.options.draft_ahead = true;
     // A second sweep on fresh state must request only Metal specializations exercised at load.
     const fp8 = @import("../../sdk/quant/fp8_dynamic.zig");
     var variants = fp8.TestVariants.init(t.allocator);
@@ -1564,8 +1584,12 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         for (0..21) |i| {
             const forward = @import("table_forward.zig");
             const before = forward.test_window_appends;
+            const tails = @import("kda_tail.zig").test_windows;
+            const routers = @import("decode_moe.zig").test_windows;
             try p.run(ids[i..][0..width], got[0..width]);
             try t.expectEqual(2, forward.test_window_appends - before);
+            try t.expectEqual(6, @import("kda_tail.zig").test_windows - tails);
+            try t.expectEqual(2, @import("decode_moe.zig").test_windows - routers);
             for (got[0..width], serial[i..][0..width]) |*x, *y| try expectWords(y, x);
             try expectSaved(&p, caches[i..][0..width], s);
             try keepRows(&p, 1, s);
@@ -1588,6 +1612,20 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     p.options.fp8_tiles = true;
     p.options.dsa_rows = true;
     fp8.test_variants = null;
+
+    // At eight rows the old split costs one extra collective, with the same logits.
+    for ([_]bool{ false, true }) |single| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.options.overlap = true;
+        p.options.expert_rows = single;
+        p.live.?.mode = .verify;
+        try p.run(ids[0..8], got[0..8]);
+        try t.expectEqual(@as(usize, if (single) 9 else 10), p.calls);
+        for (got[0..8], serial[0..8]) |*x, *y| try expectWords(y, x);
+        p.options.overlap = false;
+    }
 
     for (1..4) |d| for (0..d + 1) |accepted| {
         try resetPair(&p);
@@ -1636,6 +1674,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         }
     }
 
+    p.options.draft_ahead = false;
     // Force every retained prefix, including draft IDs a random fixture would reject.
     for (1..4) |keep| {
         try resetPair(&p);
@@ -1650,6 +1689,67 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
             try t.expectEqual(prompt.len + keep + 1, live_host.of(rank.model).pair_state.history.?.seqLen(0));
     }
 
+    // Every possible next header selects the same layer-45 IDs as a fresh draft after rollback.
+    var caught_shift = false;
+    for ([_]bool{ false, true }) |quant| for (1..4) |keep| {
+        var want: [3]i32 = undefined;
+        for ([_]bool{ false, true }) |ahead| {
+            try resetPair(&p);
+            p.live = .{};
+            p.options.draft4 = quant;
+            p.options.draft_ahead = ahead;
+            _ = try p.last(&prompt);
+            var proposed = ids[1..3].*;
+            if (keep < 3) proposed[keep - 1] ^= 1;
+            p.live = .{ .mode = .round, .copy = &proposed };
+            try p.run(ids[0..1], &.{});
+            try t.expectEqual(keep, p.live.?.result[0].n);
+            const state = &live_host.of(p.ranks[0].model).pair_state;
+            if (ahead) {
+                try mlx.check(mlx.mlx_array_eval(state.ahead));
+                const predicted = mlx.mlx_array_data_int32(state.ahead) orelse return error.NoData;
+                try t.expectEqual(want[1], predicted[keep - 1]);
+                if (keep > 1 and want[1] != predicted[keep - 2]) caught_shift = true;
+            }
+            try keepRows(&p, keep, s);
+            p.live = .{ .mode = .round, .depth = 2 };
+            try p.run(ids[keep..][0..1], &.{});
+            const round = p.live.?.result[0];
+            try t.expectEqualSlices(u32, ids[keep..][0..round.n], round.tokens[0..round.n]);
+            try t.expectEqual(ids[keep + round.n], round.next_token);
+            const actual = mlx.mlx_array_data_int32(state.ids) orelse return error.NoData;
+            if (ahead) try t.expectEqualSlices(i32, &want, actual[0..3]) else want = actual[0..3].*;
+        }
+    };
+    try t.expect(caught_shift);
+
+    // A reused first draft must seed the same second and third drafts on consecutive rounds.
+    p.options.mtp_depth = 3;
+    for ([_]bool{ false, true }) |quant| {
+        var want: [8][4]i32 = undefined;
+        for ([_]bool{ false, true }) |ahead| {
+            try resetPair(&p);
+            p.options.draft4 = quant;
+            p.options.draft_ahead = ahead;
+            p.live = .{};
+            _ = try p.last(&prompt);
+            p.live = .{ .mode = .round, .depth = 3 };
+            var at: usize = 0;
+            for (&want) |*ref| {
+                try p.run(ids[at..][0..1], &.{});
+                const round = p.live.?.result[0];
+                try t.expectEqual(4, round.rows);
+                try t.expectEqualSlices(u32, ids[at..][0..round.n], round.tokens[0..round.n]);
+                const state = &live_host.of(p.ranks[0].model).pair_state;
+                const actual = mlx.mlx_array_data_int32(state.ids) orelse return error.NoData;
+                if (ahead) try t.expectEqualSlices(i32, ref, actual[0..4]) else ref.* = actual[0..4].*;
+                at += round.n;
+                try t.expectEqual(ids[at], round.next_token);
+                try keepRows(&p, round.n, s);
+            }
+        }
+    }
+    p.options.mtp_depth = 2;
     // A changed continuation forces each rollback. The next layer-45 round and sixteen steps must stay greedy.
     for ([_]usize{ 8, 16 }) |width| for (1..width + 1) |keep| {
         try resetPair(&p);
@@ -1675,7 +1775,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         try t.expectEqualSlices(u32, ids[keep..end], next.tokens[0..next.n]);
         try t.expectEqual(ids[end], next.next_token);
         for (&p.ranks) |*rank|
-            try t.expectEqual(prompt.len + keep + 1, live_host.of(rank.model).pair_state.history.?.seqLen(0));
+            try t.expectEqual(prompt.len + keep + 3, live_host.of(rank.model).pair_state.history.?.seqLen(0));
         try keepRows(&p, next.n, s);
         p.live = .{};
         for (end..end + 16) |i| try expectWords(&serial[i], &try p.step(ids[i]));
@@ -1718,7 +1818,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         try keepRows(&p, 16, s);
         for (&p.ranks) |*rank| {
             const history = &live_host.of(rank.model).pair_state.history.?;
-            try t.expectEqual(prompt.len + 15, history.seqLen(0));
+            try t.expectEqual(prompt.len + 32, history.seqLen(0));
             try history.truncate(prompt.len + 14, s);
         }
         p.live = .{ .mode = .round, .depth = 1 };
@@ -1726,6 +1826,9 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         try t.expectError(error.GlmPairHistory, p.other);
     }
     p.options.copy_enabled = false;
+    p.options.draft_ahead = false;
+    p.options.draft4 = false;
+    p.options.kda_rows = false;
 
     // The rank's prompt tail is one row. Cancel with an open verify, restart, and interpose a queued plain step.
     var expected: [12]u32 = undefined;

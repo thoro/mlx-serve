@@ -239,12 +239,20 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
         .block = depth,
     };
     ladder.drafts[0..4].* = .{ 19.2, 24.3, 30.4, 35.4 };
+    const auto = depth == 3 and env.one(.GLM5_TP_AUTO3);
+    const costs = env.one(.GLM5_TP_ROW_COSTS);
+    if ((auto or costs) and env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 row_costs={} auto3={}\n", .{ costs, auto });
+    if (costs) {
+        ladder.plain = 17.748;
+        ladder.copies = .{ 17.748, 23.0, 30.766, 31.134, 42.3, 44.3, 46.652, 52.5, 58.8, 63.4, 68.1, 72.056, 79.9, 81.8, 85.391, 92.3 };
+        ladder.drafts[0..4].* = .{ 18.294, 24.463, 30.35, 35.27 };
+    }
     var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
     // Give eight-token matches the same starting chance as longer copies, then learn separately.
     ctl.copy.hit[0] = ctl.copy.hit[1];
     // Compare the best copy rate against the head without a tie discount.
     ctl.copy.tie = 0;
-    return .{ .rounds = ctl };
+    return .{ .rounds = ctl, .glm_third = if (auto) .{} else null };
 }
 
 pub fn glmCopyMap() ?mtp_lookup.Replacements {
@@ -256,8 +264,12 @@ pub fn glmCopyMap() ?mtp_lookup.Replacements {
 /// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
 /// load's timing runs next, or (no policy) the drafter's block.
 fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, scratch: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
-    const block = @min(nativeBlock(self), budget);
+    var block = @min(nativeBlock(self), budget);
     const pol = if (self.dspark_pol) |*p| p else return .{ .kind = .draft, .drafts = block };
+    if (pol.glm_third) |gate| {
+        block = @min(block, gate.cap());
+        if (pol.rounds == null) return .{ .kind = .draft, .drafts = block };
+    }
     if (pol.timing) |*t| {
         const r = t.next().?;
         // A round costs what its rows do, whatever their ids.
@@ -300,7 +312,9 @@ fn chooseNative(ctl: *const spec_rounds.Controller, block: u32, match: ?mtp_look
 fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) void {
     self.dspark_stats.record(verified, accepted);
     if (plan.kind == .copy and verified > 0) self.noteCopy(verified, accepted);
-    const ctl = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| c else return) else return;
+    const pol = if (self.dspark_pol) |*p| p else return;
+    if (plan.kind == .draft) if (pol.glm_third) |*gate| gate.observe(verified, accepted);
+    const ctl = if (pol.rounds) |*c| c else return;
     switch (plan.kind) {
         .copy => ctl.copy.observe(plan.suffix, verified, accepted),
         // A block its drafter was not sure enough of to verify a draft is a miss.
@@ -1930,12 +1944,17 @@ test "glm5_next pair: copy rounds with replacements replay every edit_rename dec
     for (&drafts) |*row| for (row) |*id| {
         id.* = try std.fmt.parseInt(u32, data.next().?, 10);
     };
-    const Case = struct { depth: u32, map: bool, head: u32, copies: u32, kept: u32 };
+    const Case = struct { depth: u32, map: bool, head: u32, copies: u32, kept: u32, auto: bool = false };
     for ([_]Case{
         .{ .depth = 2, .map = true, .head = 56, .copies = 69, .kept = 774 },
         .{ .depth = 3, .map = true, .head = 52, .copies = 67, .kept = 763 },
         .{ .depth = 2, .map = false, .head = 160, .copies = 84, .kept = 457 },
+        .{ .depth = 3, .map = true, .head = 56, .copies = 66, .kept = 772, .auto = true },
     }) |case| {
+        const auto = env.override(.GLM5_TP_AUTO3, if (case.auto) "1" else null);
+        defer auto.restore();
+        const costs = env.override(.GLM5_TP_ROW_COSTS, if (case.auto) "1" else null);
+        defer costs.restore();
         const flag = env.override(.GLM5_TP_COPY_MAP, if (case.map) "1" else null);
         defer flag.restore();
         var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined, .parsed = .{ .spec = .{ .native_block = 4 } } };
@@ -1997,4 +2016,56 @@ test "glm5_next pair: copy rounds with replacements replay every edit_rename dec
         try testing.expectEqual(case.kept, gen.dspark_copy_accepted);
     }
     try testing.expect(data.next() == null);
+}
+
+test "glm5_next pair: row costs leave estimates in unmeasured cells and change copy choices" {
+    const off = env.override(.GLM5_TP_ROW_COSTS, null);
+    defer off.restore();
+    const old = glmCopyPolicy(3).rounds.?;
+    const on = env.override(.GLM5_TP_ROW_COSTS, "1");
+    defer on.restore();
+    const ctl = glmCopyPolicy(3).rounds.?;
+    try testing.expectEqual(@as(f32, 17.748), ctl.ladder.plain);
+    try testing.expectEqualSlices(f32, &.{ 17.748, 23.0, 30.766, 31.134, 42.3, 44.3, 46.652, 52.5, 58.8, 63.4, 68.1, 72.056, 79.9, 81.8, 85.391, 92.3 }, &ctl.ladder.copies);
+    try testing.expectEqualSlices(f32, &.{ 18.294, 24.463, 30.35, 35.27 }, ctl.ladder.drafts[0..4]);
+    try testing.expectEqual(@as(f32, 17.9), old.ladder.plain);
+    try testing.expect(old.copied(32, 3).rate() != ctl.copied(32, 3).rate());
+}
+
+test "glm5_next pair: third draft starts closed, opens on two hits and closes on a miss" {
+    const live = @import("../../../plugins/glm5_next/mtp_live.zig");
+    const enabled = env.override(.GLM5_TP_AUTO3, "1");
+    defer enabled.restore();
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined, .parsed = .{ .spec = .{ .native_block = 4 } } };
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .plugin = &binding, .glm_fp8 = true };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dspark_pol = glmCopyPolicy(3);
+    gen.dspark_stats = .{};
+    gen.dspark_copies = 0;
+    gen.dspark_copy_drafted = 0;
+    gen.dspark_copy_accepted = 0;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    gen.mtp_lookup_idx = null;
+    defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+    gen.next_token_id = 42;
+    var buf: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+    const ids = [_]u32{ 1, 2, 3 };
+    for (0..5) |_| {
+        noteNative(&gen, .{ .kind = .copy, .suffix = 22 }, 3, 3);
+        noteNative(&gen, .{ .kind = .draft }, 1, 1);
+    }
+    for ([_]u32{ 2, 2, 2, 2, 2, 3, 3, 2 }, 0..) |depth, i| {
+        const plan = try nativePlan(&gen, testing.allocator, 3, &buf);
+        try testing.expectEqual(depth, plan.drafts);
+        const picks = [_]u32{ 1, if (i == 6) 7 else 2, if (i == 5) 3 else 9, 10 };
+        const r = try live.decide(1, 42, ids[0..depth], ids[0..depth], picks[0 .. depth + 1], &.{});
+        try noteGreedy(&gen, plan, &r);
+    }
+    const disabled = env.override(.GLM5_TP_AUTO3, null);
+    defer disabled.restore();
+    gen.dspark_pol = glmCopyPolicy(3);
+    try testing.expectEqual(3, (try nativePlan(&gen, testing.allocator, 3, &buf)).drafts);
 }

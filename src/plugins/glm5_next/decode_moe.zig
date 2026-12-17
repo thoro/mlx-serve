@@ -15,26 +15,31 @@ pub const router_inputs: Names = &.{ "x", "w" };
 pub const route_inputs: Names = &.{ "logits", "bias", "scale" };
 pub const route_outputs: Names = &.{ "ids", "weights" };
 pub const combine_inputs: Names = &.{ "down", "weights" };
+pub var test_windows: usize = 0;
 var router_kernel: ?Kernel = null;
 var route_kernel: ?Kernel = null;
 var combine_kernel: ?Kernel = null;
 
-fn config(grid: c_int, group: c_int, n: c_int, dt: mlx.mlx_dtype) !Config {
+fn config(grid: c_int, group: c_int, rows: c_int, n: c_int, dt: mlx.mlx_dtype) !Config {
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, group, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ 1, n }, 2, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ rows, n }, 2, dt));
     return c;
 }
 
 pub fn router(g: *Graph, row: Array, wt: Array) !Array {
     const sh = mlx.getShape(wt);
     const k = try block.kernel(&router_kernel, "glm5_router1", router_inputs, "out", router_source, "");
-    const c = try config(sh[1] * 32, 32, sh[1], .float32);
+    const rows = mlx.getShape(row)[0];
+    if (@import("builtin").is_test and rows > 1) test_windows += 1;
+    const c = try config(sh[1] * 32, 32, rows, sh[1], .float32);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIDTH", sh[0]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", mlx.mlx_array_dtype(row)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EXPERTS", sh[1]));
     // Undo the loader's transpose view so MLX sees the contiguous expert rows.
     const w = try g.transpose(wt, &.{ 1, 0 });
     return g.adopt(try block.applyKernel(k, c, &.{ row, w }, g.s));
@@ -70,7 +75,7 @@ pub fn route(g: *Graph, logits: Array, bias: Array, k: c_int, scale: f32) !Selec
         if (kern.ctx == null) return error.MetalKernelCompileFailed;
         route_kernel = kern;
     }
-    const c = try config(32, 32, k, .uint32);
+    const c = try config(32, 32, 1, k, .uint32);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ 1, k }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EXPERTS", mlx.getShape(logits)[1]));
@@ -96,7 +101,7 @@ pub fn combine(g: *Graph, down: Array, weights: Array) !Array {
     const n = mlx.getShape(down)[1];
     const grid = @divExact(n, 4);
     const k = try block.kernel(&combine_kernel, "glm5_combine1", combine_inputs, "out", combine_source, "");
-    const c = try config(grid, @min(grid, 128), n, .bfloat16);
+    const c = try config(grid, @min(grid, 128), 1, n, .bfloat16);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOP", mlx.getShape(weights)[1]));
     return g.adopt(try block.applyKernel(k, c, &.{ down, weights }, g.s));

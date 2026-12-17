@@ -37,6 +37,11 @@ pub const Options = struct {
     exact_rows: bool = false,
     fp8_tiles: bool = false,
     dsa_rows: bool = false,
+    kda_rows: bool = false,
+    expert_rows: bool = false,
+    router_rows: bool = false,
+    draft_ahead: bool = false,
+    draft4: bool = false,
     lossy: Lossy = .{},
     half: bool = false,
     reuse: bool = false,
@@ -72,6 +77,11 @@ pub const Options = struct {
             .exact_rows = env.one(.GLM5_TP_EXACT_ROWS),
             .fp8_tiles = env.one(.GLM5_TP_FP8_TILES),
             .dsa_rows = env.one(.GLM5_TP_DSA_ROWS),
+            .kda_rows = env.one(.GLM5_TP_KDA_ROWS),
+            .expert_rows = env.one(.GLM5_TP_EXPERT_ROWS),
+            .router_rows = env.one(.GLM5_TP_ROUTER_ROWS),
+            .draft_ahead = env.one(.GLM5_TP_DRAFT_AHEAD),
+            .draft4 = env.one(.GLM5_TP_DRAFT4),
             .lossy = .{
                 .one_p = env.on(.GLM5_TP_DSA_ONE_P) and @import("../../../mlx/device.zig").device().nax,
                 .int8 = env.on(.GLM5_TP_KDA_INT8) and @import("../../../mlx/device.zig").device().nax,
@@ -128,7 +138,12 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return (@as(i32, @intFromBool(o.dsa_rows)) << 15) |
+        return (@as(i32, @intFromBool(o.draft4)) << 20) |
+            (@as(i32, @intFromBool(o.draft_ahead)) << 19) |
+            (@as(i32, @intFromBool(o.router_rows)) << 18) |
+            (@as(i32, @intFromBool(o.expert_rows)) << 17) |
+            (@as(i32, @intFromBool(o.kda_rows)) << 16) |
+            (@as(i32, @intFromBool(o.dsa_rows)) << 15) |
             (@as(i32, @intFromBool(o.fp8_tiles)) << 14) |
             (@as(i32, @intFromBool(o.copy_enabled)) << 13) |
             (@as(i32, @intFromBool(o.exact_rows)) << 12) |
@@ -140,6 +155,18 @@ pub const Options = struct {
 
     pub fn narrow(o: Options, rows: u32) bool {
         return o.bf16 and rows > 1 and !o.verifying;
+    }
+
+    pub fn needsWarmup(o: Options) bool {
+        return o.mtp_depth != 0 and (o.copy_enabled or o.router_rows or o.kda_rows or o.expert_rows or o.draft_ahead or o.draft4);
+    }
+
+    pub fn warmWidth(rows: u32, depth: u8, copying: bool) bool {
+        return copying or rows <= 1 + depth;
+    }
+
+    pub fn verifyCut(o: Options, rows: c_int) c_int {
+        return if (!o.expert_rows and o.overlap and rows >= 8) @divTrunc(rows, 2) else 0;
     }
 
     /// Keep both halves on GEMM. The second span takes the odd row.
@@ -436,4 +463,30 @@ test "glm5_next pair: exact BF16 rows need their own hello bit on both ranks" {
     var worker = Options.read();
     try worker.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
     try t.expectEqual(base | 4096, worker.wire());
+}
+
+test "glm5_next pair: one expert sum across all verify rows still splits long prompts" {
+    const split: Options = .{ .overlap = true };
+    const whole: Options = .{ .overlap = true, .expert_rows = true };
+    for (2..17) |width| {
+        try std.testing.expectEqual(0, whole.verifyCut(@intCast(width)));
+        try std.testing.expectEqual(@as(c_int, @intCast(if (width < 8) 0 else width / 2)), split.verifyCut(@intCast(width)));
+    }
+    try std.testing.expectEqual(1024, whole.split(2048));
+}
+
+test "glm5_next pair: warm only reachable widths without copies and keep width one last" {
+    for (1..4) |depth| {
+        const opts = Options{ .mtp_depth = @intCast(depth), .router_rows = true };
+        try std.testing.expect(opts.needsWarmup());
+        var seen: [4]bool = @splat(false);
+        for (Options.warm_rows) |width| {
+            if (!Options.warmWidth(width, opts.mtp_depth, false)) continue;
+            try std.testing.expect(width <= depth + 1 and !seen[0]);
+            seen[width - 1] = true;
+        }
+        try std.testing.expect(std.mem.allEqual(bool, seen[0 .. depth + 1], true));
+    }
+    try std.testing.expect(!(Options{ .mtp_depth = 3 }).needsWarmup());
+    try std.testing.expect(!(Options{ .draft4 = true }).needsWarmup());
 }

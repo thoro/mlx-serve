@@ -1,4 +1,4 @@
-//! Dense BF16 second stages, conv, recurrence and gated norm for one GLM pair row.
+//! Dense BF16 second stages, conv, recurrence and gated norm for GLM pair rows.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const Graph = @import("../../mlx/ops.zig").Graph;
@@ -37,7 +37,8 @@ pub const Inputs = struct {
 };
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
-var launchable: [2]?bool = @splat(null);
+pub var test_windows: usize = 0;
+var launchable: [4]?bool = @splat(null);
 var engaged = false;
 
 fn getKernel() !mlx.mlx_fast_metal_kernel {
@@ -55,17 +56,20 @@ fn getKernel() !mlx.mlx_fast_metal_kernel {
 
 pub fn launch(g: *Graph, heads: c_int, x: Inputs) !?[3]Array {
     if (!mlx.streamIsGpu(g.s)) return null;
-    const ok = &launchable[@intFromBool(heads == 1)];
+    const rows = mlx.getShape(x.qkv)[1];
+    const window = rows > 1;
+    const ok = &launchable[@as(usize, @intFromBool(heads == 1)) + (if (window) @as(usize, 2) else 0)];
     if (ok.* == false) return null;
     const w = heads * 128;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, heads * 1024, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1024, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, 1, w }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, 3, 3 * w }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, heads, 128, 128 }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, rows, w }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, if (window) rows + 3 else 3, 3 * w }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, heads, 128, 128 }, 4, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HEADS", heads));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WINDOW", @intFromBool(window)));
     const iv = mlx.mlx_vector_array_new_data(&x.arrays(), inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -82,7 +86,9 @@ pub fn launch(g: *Graph, heads: c_int, x: Inputs) !?[3]Array {
             return null;
         };
         ok.* = true;
+        if (window) log.info("[glm5-decode] kda_rows engaged heads={d}\n", .{heads});
     }
+    if (@import("builtin").is_test and window) test_windows += 1;
     return out;
 }
 
@@ -123,8 +129,9 @@ pub fn projected(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk
     const z1 = if (given) |p| p.z else try g.adopt(try m.mm(&la.z, x));
     const a1 = if (given) |p| p.a else try g.adopt(try m.mm(&la.a, x));
     const b = if (given) |p| p.b else try g.adopt(try m.mm(&la.b, x));
-    if (!matches(qkv, .bfloat16, &.{ 1, 1, 3 * w }) or !matches(a1, .bfloat16, &.{ 1, 1, 128 }) or
-        !matches(z1, .bfloat16, &.{ 1, 1, 128 }) or !matches(b, .bfloat16, &.{ 1, 1, h })) return null;
+    const rows = mlx.getShape(x)[1];
+    if (!matches(qkv, .bfloat16, &.{ 1, rows, 3 * w }) or !matches(a1, .bfloat16, &.{ 1, rows, 128 }) or
+        !matches(z1, .bfloat16, &.{ 1, rows, 128 }) or !matches(b, .bfloat16, &.{ 1, rows, h })) return null;
     const out = try launch(&g, h, .{
         .qkv = qkv,
         .conv_state = conv,
@@ -144,8 +151,21 @@ pub fn projected(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk
     }) orelse return null;
     const y = if (given != null) g.escape(out[0]) else try m.mm(&la.out, out[0]);
     errdefer _ = mlx.mlx_array_free(y);
-    try sl.setState(0, li, .conv, out[1]);
-    try sl.setState(0, li, .ssm, out[2]);
+    if (rows > 1) {
+        const saved = &m.pair_state.saved[li];
+        for (saved[0..@intCast(rows)], 0..) |*entry, i| {
+            const r: c_int = @intCast(i);
+            const conv_view = try g.sliceAxis(out[1], 1, r + 1, r + 4);
+            const state_view = try g.sliceAxis(out[2], 0, r, r + 1);
+            entry.* = .{ .conv_state = g.escape(conv_view), .ssm_state = g.escape(state_view), .initialized = true };
+        }
+        const last = saved[@intCast(rows - 1)];
+        try sl.setState(0, li, .conv, last.conv_state);
+        try sl.setState(0, li, .ssm, last.ssm_state);
+    } else {
+        try sl.setState(0, li, .conv, out[1]);
+        try sl.setState(0, li, .ssm, out[2]);
+    }
     if (!engaged) {
         engaged = true;
         log.info("[glm5-decode] rank={d} kda_tail engaged\n", .{m.dist.?.rank});
