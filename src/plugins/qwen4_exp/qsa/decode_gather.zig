@@ -357,6 +357,10 @@ pub fn qsaBatchedGatherAttn(
         if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and kv_view.has_split_prefix) {
             gathered = try qsa_decode.attendTwoSeg(s, q_slot, kv_view.prefix_k, kv_view.prefix_v, kv_view.tail_k, kv_view.tail_v, blk, ratio, attn_scale);
         }
+        if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and !kv_view.has_split_prefix and Trunk.gb10() and qsaBatchedGatherOn(seq_len)) {
+            const cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
+            gathered = try cuda.attend(s, q_slot, kv_view.k, kv_view.v, blk, ratio, attn_scale);
+        }
         if (gathered == null and qsa_ok and seq_len >= fused_min_s and seq_len < FUSED256_MIN_Q_LEN) {
             gathered = try qsaSparseAttnFloor(s, q_slot, kv_view[0..1], &.{blk}, ratio, attn_scale, fused_min_s);
         }
@@ -1252,7 +1256,10 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
         hosts[i] = try qsaVerifyBlocksHost(ta, rnd, 1, kvs[i], kb, ratio);
         blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
         qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
-        solos[i] = (try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
+        solos[i] = (if (Trunk.gb10())
+            try @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig").attend(s, qs[i], views[i].k, views[i].v, blks[i], ratio, scale)
+        else
+            try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
     }
     defer for (0..N) |i| {
         views[i].deinit();

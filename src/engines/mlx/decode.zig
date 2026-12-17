@@ -8,6 +8,7 @@ const generate_mod = @import("generate.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
 const Transformer = transformer_mod.Transformer;
+const Qwen4Trunk = @import("../../plugins/qwen4_exp/trunk.zig").Trunk;
 const KVCache = transformer_mod.KVCache;
 const Generator = generate_mod.Generator;
 const testing = std.testing;
@@ -50,6 +51,20 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
         s.markError(@errorName(e));
         return true;
     };
+}
+
+// A solo request can outlive a burst. Its draft history cannot span plain ticks.
+fn yieldCrowdedMtp(slot: *Slot, active: []const *Slot) !void {
+    const gen = if (slot.legacy_gen) |*g| g else return;
+    if (gen.spec_disabled_runtime or gen.mtp == null or !gen.mtp.?.soloOnly()) return;
+    if (@import("spec/wiring.zig").slotSpecMode(slot, gen) != .mtp) return;
+    var n: usize = 0;
+    for (active) |peer| {
+        if (peer.model == slot.model) n += 1;
+    }
+    if (n <= Qwen4Trunk.OQ4E_SOLO_MAX_SLOTS) return;
+    try gen.mtpDetachHead(slot.allocator, true);
+    gen.yieldSpecToCompany("mtp");
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
@@ -116,6 +131,10 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var nat_n: usize = 0;
     for (active) |s| {
+        if (active.len > Qwen4Trunk.OQ4E_SOLO_MAX_SLOTS) yieldCrowdedMtp(s, active) catch |e| {
+            s.markError(@errorName(e));
+            continue;
+        };
         const why = @import("scheduler.zig").batchVerdict(sch, s);
         if (why == .ok and batchable_n < batchable_buf.len) {
             // A row runs the serial step's per-tick guards first: the loop cut, the reasoning budget, a forced tool call.
@@ -423,7 +442,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
 fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     var stale: [512]u8 = undefined;
     _ = mlx.takeError(&stale);
-    var xfm: @import("../../plugins/qwen4_exp/trunk.zig").Trunk = undefined;
+    var xfm: Qwen4Trunk = undefined;
     xfm.outside = null;
     var model: model_registry_mod.LoadedModel = undefined;
     model.transformer = null;
@@ -571,7 +590,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
     var model: model_registry_mod.LoadedModel = undefined;
     model.transformer = &xfm;
     model.config = &cfg;
-    var trunk: @import("../../plugins/qwen4_exp/trunk.zig").Trunk = undefined;
+    var trunk: Qwen4Trunk = undefined;
     var bounds: [MAX_BATCH_GROUP]generate_mod.ThinkBound = undefined;
     var failing: [MAX_BATCH_GROUP]testing.FailingAllocator = undefined;
     var slots: [MAX_BATCH_GROUP]Slot = undefined;

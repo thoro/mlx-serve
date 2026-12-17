@@ -333,6 +333,11 @@ pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
     return &sc.ssm_entries.?[layer];
 }
 
+// A CUDA mask dispatch changes the attention reduction even with the same blocks.
+fn cudaBlockRows(self: *const Trunk) bool {
+    return self.cuda_decode_offsets != null and qsaBatchedGatherOn(1);
+}
+
 /// Whether a decode row (S=1, B=1, dense KV, no MTP head placement) hands sorted
 /// block picks straight to `qsa_decode` at every sparse kv (`kv > budget + ratio - 1`)
 /// instead of waiting for `qsaGatherMinKv` and building a dense bool mask.
@@ -728,7 +733,7 @@ fn qsaMaskBatchedFast(
                         };
                         try mlx.check(mlx.mlx_slice(&pick_i, picks, &[_]c_int{ 0, b_c, 0 }, 3, &[_]c_int{ 1, b_c + 1, block_topk }, 3, &strides3, 3, self.s));
                         if (qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine) or
-                            qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
+                            qsaDecodeRowUsesBlocks(cudaBlockRows(self), self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
                         {
                             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
                             sc.qsa_blocks = pick_i;
@@ -759,7 +764,7 @@ fn qsaMaskBatchedFast(
             qsaPooledRowContiguous(e.qsa_pooled) and mlx.streamIsGpu(self.s);
         const k32 = try self.qsaScoreOperand(e, 1, nbs[s_idx], idx_hd, fused);
         if (qsaWantsBlocks(1, kv_lens[s_idx], 1, sc.cache.config.scheme == .affine) or
-            qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
+            qsaDecodeRowUsesBlocks(cudaBlockRows(self), self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
         {
             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
             sc.qsa_blocks = try self.qsaSelectBlocks(q_i, k32, e.qsa_pooled, offsets[s_idx], 1, nbs[s_idx], block_topk, fused);
@@ -918,7 +923,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // A placed draft row past the block budget takes `qsa_select` + `qsa_decode.attendPlaced`
     // over dense KV (top-k blocks below `floor(live_end / ratio)`), avoiding a full-KV mask and SDPA.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
-    const dec_row = qsaDecodeRowUsesBlocks(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
+    const dec_row = qsaDecodeRowUsesBlocks(solo or cudaBlockRows(self), self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
     const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and
         (ctx.head_place.?.scratch_active or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
     if (want_blocks or dec_row or placed_dec_row) {

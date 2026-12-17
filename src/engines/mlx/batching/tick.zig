@@ -159,9 +159,12 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         for (batch) |s| try runSingleDecodeTick(sch, s);
         return;
     }
+    // MTP fallback captures the pre-mixer stream. Omitting that write changes CUDA rounding
+    // even when a crowded oQ4e request never started its head.
+    const oq4e_plain = if (plain_trunk) |t| t.gb10_oq4e and !t.oq4eSoloRows(live_n) else false;
     var want_hidden = false;
     for (batch) |slot| {
-        want_hidden = want_hidden or slot.mtp_plain_tick;
+        want_hidden = want_hidden or slot.mtp_plain_tick or (oq4e_plain and slot.enable_mtp and slot.mtp != null);
         if (Planner.enabled() and slot.legacy_gen.?.mtp_planner_owned) {
             const gen = &slot.legacy_gen.?;
             if (slot.mtp_plain_tick) gen.mtp_planner_prime_ticks += 1 else {

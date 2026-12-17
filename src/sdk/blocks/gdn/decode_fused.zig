@@ -160,14 +160,20 @@ fn sigTable(seq: c_int, table: bool) bool {
     return table or seq >= 17;
 }
 
+// CUDA maps each decode row to its own block. The caller chooses when to use the wider batch.
+fn cudaDecodeBatch(seq: c_int, batch: c_int) bool {
+    return seq == 1 and batch >= 1 and batch <= MAX_BATCH_ROWS and mlx.cudaAvailable();
+}
+
 /// One fused dispatch for the GDN prework at S 1..9 (1..16 for CUDA exact verification) x B batched slots
-/// (batch*seq <= GDN_FUSED_MAX_ROWS; per-head gate archs only). Null →
+/// (per-head gate archs only). Null →
 /// caller keeps the composed chain. The caller owns all six outputs (and
 /// installs `conv_state` into the SSM cache entry).
 pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     if (!gdnPreworkEnabled() or !mlx.streamOnGpuDevice(s)) return null;
     const max_seq: c_int = if (in.table and mlx.cudaAvailable()) GDN_FUSED_MAX_ROWS else 9;
-    if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > max_seq or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
+    if (!gdnPrefillFusedFor(in.seq, in.batch) and !cudaDecodeBatch(in.seq, in.batch) and
+        (in.seq < 1 or in.seq > max_seq or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
     if (in.seq < 3 and !gdnDecodeFusedEnabled()) return null;
     if (in.dk != 128 or in.dv != 128) return null;
     const dt = mlx.mlx_array_dtype(in.qkv);
@@ -388,7 +394,7 @@ fn normGate(
     if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
-    const batch_decode = seq == 1 and batch >= 1 and batch <= (if (naxAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS);
+    const batch_decode = seq == 1 and batch >= 1 and batch <= (if (naxAvailable() or mlx.cudaAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS);
     if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
     const dt = mlx.mlx_array_dtype(y);
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {

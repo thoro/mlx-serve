@@ -56,7 +56,7 @@ pub fn batchedTickAction(cancelled: bool) BatchedTickAction {
 pub fn slotMtpGroupable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
-    if (gen.mtp.?.moduleOwned()) return false;
+    if (gen.mtp.?.moduleOwned() or gen.mtp.?.soloOnly()) return false;
     if (gen.spec_disabled_runtime or gen.mtp_serial_left > 0 or gen.mtp_serial_exit != .none) return false;
     if (slot.sampling.constraint != null or slot.logprobs_n > 0) return false;
     const t = slot.model.transformer orelse return false;
@@ -480,7 +480,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
 }
-
 
 /// Why this group cannot take the merged `[N, S]` verify forward, or null for a shape that
 /// may: a qwen4 trunk's batched sub-paths are decode-shaped and uncertified past width 1.

@@ -78,7 +78,7 @@ const CUDA_STACK_INPUTS = 32;
 pub const stack_threads = 256;
 var stack_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 
-fn cudaStack(parent: *Graph, views: []const DenseKVView, keys: bool, kv_max: c_int) !?Array {
+pub fn cudaStack(parent: *Graph, views: []const DenseKVView, keys: bool, kv_max: c_int) !?Array {
     if (views.len < GB10_STACK_MIN or views.len > CUDA_STACK_INPUTS or kv_max > 1024 or !mlx.cudaAvailable() or !mlx.streamOnGpuDevice(parent.s)) return null;
     const cc = @import("../../../mlx/device.zig").device().cuda_cc;
     if (cc[0] != 12 or cc[1] != 1) return null;

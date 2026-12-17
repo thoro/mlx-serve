@@ -416,9 +416,12 @@ pub fn gatedDeltaNetProjected(
     var g_fused: ?mlx.mlx_array = null;
     var beta_fused: ?mlx.mlx_array = null;
 
+    // The CUDA kernels can read all four projections at their joined stride.
+    const joined = self.cuda_decode_offsets != null and in_all.ctx != null;
+    const stride = conv_dim + value_dim + 2 * num_v_heads;
     // Wide prework is token-local; a cold chunk supplies the same zero history as conv1dWithCache.
     const prefill_fused = is_prefill and gdnPrefillFusedFor(seq_len, batch);
-    if ((batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
+    if ((self.cuda_decode_offsets != null or batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
         kernel == 4 and (ssm.initialized or prefill_fused))
     blk: {
         var zero_conv = mlx.mlx_array{ .ctx = null };
@@ -432,15 +435,15 @@ pub fn gatedDeltaNetProjected(
         }
         const incoming_conv = if (cold) zero_conv else ssm.conv_state;
         const pre = (gdnPreworkFused(self.s, .{
-            .qkv = qkv,
+            .qkv = if (joined) in_all else qkv,
             .qkv_off = 0,
-            .qkv_stride = conv_dim,
-            .b = b_proj,
-            .b_off = 0,
-            .b_stride = num_v_heads,
-            .a = a_proj,
-            .a_off = 0,
-            .a_stride = num_v_heads,
+            .qkv_stride = if (joined) stride else conv_dim,
+            .b = if (joined) in_all else b_proj,
+            .b_off = if (joined) stride - num_v_heads else 0,
+            .b_stride = if (joined) stride else num_v_heads,
+            .a = if (joined) in_all else a_proj,
+            .a_off = if (joined) conv_dim + value_dim else 0,
+            .a_stride = if (joined) stride else num_v_heads,
             .A_log = la.A_log,
             .dt_bias = la.dt_bias,
             .conv_state = incoming_conv,
@@ -742,7 +745,8 @@ pub fn gatedDeltaNetProjected(
     // out_proj input (decode/verify widths, per-head swish gate archs).
     if (fused_prework) {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
-        if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) |flat| {
+        const z = if (joined) in_all else z_proj;
+        if (try gdnNormGateFused(self.s, y_bthd, z, if (joined) conv_dim else 0, if (joined) stride else value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
             return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
         }

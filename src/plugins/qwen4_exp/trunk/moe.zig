@@ -79,7 +79,7 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    if (mw.router_s.ctx == null and verify_dense.enabled(self))
+    if (mw.router_s.ctx == null and (self.cuda_decode_offsets != null or verify_dense.enabled(self)))
         return self.qmatmul(router_x, mw.router_w, mw.router_s, mw.router_b);
     // cuBLAS rounds the dense router differently at the merged verify width.
     if (self.cuda_verify_pair and mw.router_s.ctx == null) {
@@ -380,7 +380,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
         for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        const max_rows: usize = if (verify_dense.enabled(self)) 16 else 8;
+        const max_rows: usize = if (self.cuda_decode_offsets != null) 64 else if (verify_dense.enabled(self)) 16 else 8;
         if (rows == 0 or rows > max_rows or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };

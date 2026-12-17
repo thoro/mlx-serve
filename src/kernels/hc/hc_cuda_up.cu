@@ -10,7 +10,7 @@ constexpr int RIT = (R_by_p + 31) / 32;
 constexpr int PR = R + HC;
 constexpr unsigned MASK = (1u << BITS) - 1u;
 __shared__ T acts[R];
-// This column's up rows (one per stream) do not wait for the activation, loaded once for all NR rows.
+// This column's up rows (one per stream) do not wait for the activation, loaded once for this block.
 unsigned pw[HC][RIT];
 float ps[HC][RIT];
 float pb[HC][RIT];
@@ -27,7 +27,7 @@ for (int h = 0; h < HC; ++h) {
   }
 }
 const int NR = xn_in_shape[0] / (HC * H);
-for (int row = 0; row < NR; ++row) {
+for (int row = blockIdx.z; row < NR; row += gridDim.z) {
 float xnv[HC];
 for (int h = 0; h < HC; ++h) xnv[h] = static_cast<float>(xn_in[(size_t)row * HC * H + (size_t)h * H + (size_t)j]);
 // act = silu(T(sum of the stream partials)), as the composed down projection ends.

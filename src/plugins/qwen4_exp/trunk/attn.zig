@@ -261,6 +261,13 @@ pub fn gatedFullAttnProjected(
             try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope, q_t, rope_dims, false, rope_base, 1.0, ctx.head_rope_pos, rope_freqs, self.s));
             try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope, k_t, rope_dims, false, rope_base, 1.0, ctx.head_rope_pos, rope_freqs, self.s));
             if (use_yarn) try self.yarnScaleQK(&q_rope, &k_rope);
+        } else if (self.cuda_decode_offsets != null and !use_yarn) {
+            _ = mlx.mlx_array_free(q_rope);
+            q_rope = .{ .ctx = null };
+            q_rope = try decodeRope(self, q_t, rope_dims);
+            _ = mlx.mlx_array_free(k_rope);
+            k_rope = .{ .ctx = null };
+            k_rope = try decodeRope(self, k_t, rope_dims);
         } else if (ctx.batch_rope_offsets) |off_arr| {
             // Batched decode: every slot sits at its own position, so the
             // offset is an [N] array, not a scalar. The driver already
@@ -321,7 +328,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (self.cuda_verify_pair or batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
+                } else if (self.cuda_verify_pair or self.cuda_decode_offsets != null or batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });
@@ -428,6 +435,29 @@ pub fn gatedFullAttnProjected(
     }
 
     return self.gatedAttnTail(attn_out, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
+}
+
+// MLX's multi-position kernel rounds rotations differently. Rows at the
+// same position can share a single-position launch across all their heads.
+fn decodeRope(self: *Trunk, x: mlx.mlx_array, dims: c_int) !mlx.mlx_array {
+    const offsets = self.cuda_decode_offsets.?;
+    const shape = mlx.getShape(x);
+    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    var start: usize = 0;
+    while (start < offsets.len) {
+        var end = start + 1;
+        while (end < offsets.len and offsets[end] == offsets[start]) end += 1;
+        const span = try g.sliceAxis(x, 0, @intCast(start), @intCast(end));
+        const flat = try g.reshape(span, &.{ 1, -1, 1, shape[3] });
+        parts[n] = try g.rope(flat, dims, self.config.rope_theta, offsets[start]);
+        n += 1;
+        start = end;
+    }
+    const joined = if (n == 1) parts[0] else try g.concat(parts[0..n], 1);
+    return g.escape(try g.reshape(joined, shape));
 }
 
 /// Shared tail of `gatedFullAttnWith`: transpose the attention output back
@@ -948,6 +978,25 @@ pub fn perSlotBatchedAttn(
     seq_len: c_int,
     attn_scale: f32,
 ) !mlx.mlx_array {
+    // Before the first 256-token cache page, unmasked CUDA attention uses the same vector
+    // reduction at every batch size. Padding or an array mask changes the kernel.
+    if (self.cuda_decode_offsets != null and views.len > 1 and seq_len == 1 and views[0].k.ctx != null) block: {
+        const len = mlx.getShape(views[0].k)[2];
+        if (len >= 256) break :block;
+        var keys: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        var values: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        for (views, 0..) |view, i| {
+            if (view.has_quant_triple or view.has_split_prefix or mlx.getShape(view.k)[2] != len) break :block;
+            keys[i] = view.k;
+            values[i] = view.v;
+        }
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const cudaStack = @import("../../../sdk/bases/blocks/slot_reads.zig").cudaStack;
+        const k = try cudaStack(&g, views, true, len) orelse try g.concat(keys[0..views.len], 0);
+        const v = try cudaStack(&g, views, false, len) orelse try g.concat(values[0..views.len], 0);
+        return g.escape(try g.sdpa(q, k, v, attn_scale, .none));
+    }
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
     var outs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
