@@ -875,7 +875,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     applyModelSettings(owned.config, owned.chat_config, &settings, self.mtp_enabled);
     if (owned.config.glm_fp8) {
         owned.config.has_vision = false;
-        owned.config.mtp_override = false;
+        owned.config.mtp_override = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.probePath() != null;
         owned.config.kv_quant_override = .dense;
     }
     // The resolved .gguf path (when this is a GGUF entry) is borrowed by

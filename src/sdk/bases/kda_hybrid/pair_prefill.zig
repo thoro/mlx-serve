@@ -19,6 +19,8 @@ pub const Lossy = struct {
 pub const Options = struct {
     pub const max_submit = 8;
     submit: u8 = 0,
+    kda_sum16: bool = false,
+    mtp_probe: bool = false,
     prefetch_mb: u32 = 0,
     decode: Decode = .{},
     bf16: bool = false,
@@ -42,6 +44,8 @@ pub const Options = struct {
     pub fn read() Options {
         return .{
             .submit = submitInterval(),
+            .kda_sum16 = env.one(.GLM5_TP_KDA_SUM16),
+            .mtp_probe = probePath() != null,
             .decode = .{
                 .router1 = env.on(.GLM5_TP_ROUTER1),
                 .route1 = env.on(.GLM5_TP_ROUTE1),
@@ -67,12 +71,20 @@ pub const Options = struct {
         return if (n <= max_submit) n else 0;
     }
 
-    pub fn plannedSubmit(settings: []const u8) !u8 {
-        const Plan = struct { glm_submit: u8 };
+    pub fn probePath() ?[]const u8 {
+        const path = env.span(.GLM5_MTP_PROBE) orelse return null;
+        if (path.len == 0 or std.mem.eql(u8, path, "0")) return null;
+        return if (std.mem.eql(u8, path, "1")) "glm5-mtp-probe.bin" else path;
+    }
+
+    pub fn applyPlan(o: *Options, settings: []const u8) !void {
+        const Plan = struct { glm_submit: u8, glm_sum16: bool = false, mtp: bool = false };
         const p = try std.json.parseFromSlice(Plan, std.heap.c_allocator, settings, .{ .ignore_unknown_fields = true });
         defer p.deinit();
         if (p.value.glm_submit > max_submit) return error.InvalidSubmitInterval;
-        return p.value.glm_submit;
+        o.submit = p.value.glm_submit;
+        o.kda_sum16 = p.value.glm_sum16;
+        o.mtp_probe = p.value.mtp;
     }
 
     pub fn earlySubmit(o: Options, rows: u32) ?u8 {

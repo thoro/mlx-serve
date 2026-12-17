@@ -10,8 +10,9 @@ lengths=(512 512 1024 2048 4096 4096 8192 16384)
 case $phase in
     dsa_one_p|kda_int8|both) width=16384; lossy=1 ;;
     reference) width=1 ;;
+    decode-probe) width=16384 ;;
     chunked|profile|bf16) width=2048 ;;
-    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2|decode-best|decode-queue|decode-best2) width=16384; lengths=(512 512 4096 4096) ;;
+    decode-off|decode-router1|decode-route1|decode-combine1|decode-all|decode-off2|decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2) width=16384; lengths=(512 512 4096 4096) ;;
     wide|overlap|twolink|half|reuse|combine|best|fp8direct|decode-n[014]|decode-exact|decode-p0|decode-p24|decode-p32|decode-p40) width=16384 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
@@ -121,9 +122,13 @@ else
     if [[ $phase == chunked || $phase == profile ]]; then exit 1; fi
 fi
 fi
+if [[ $phase == decode-probe ]]; then
+    [[ $mismatch == none ]]
+    exec python3 "$(dirname "$0")/glm5_mtp_probe.py" replay "$file"
+fi
 # Each printable token has its own SSE chunk. Asking for logprobs would bypass the queue.
 case $phase in
-decode-best|decode-queue|decode-best2)
+decode-best|decode-queue|decode-best2|decode-sumoff|decode-sum16|decode-sumoff2)
     body=$(jq -nc --argjson ids "$ids" '{model:"pack",prompt:$ids,temperature:0,max_tokens:64,stream:true,stream_options:{include_usage:true}}')
     stream_reply() { request --no-buffer --data "$1" "$GLM5_PAIR_URL/v1/completions"; }
     stream_tokens() {
@@ -204,6 +209,10 @@ for n in "${lengths[@]}"; do
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
 if [[ -n $tasks ]]; then python3 "$helper" "$phase" "$file" "$tasks"; fi
+if [[ $phase == decode-sumoff2 ]]; then
+    [[ $mismatch == none ]]
+    python3 "$(dirname "$0")/glm5_mtp_probe.py" generate "$file"
+fi
 echo "Ladder complete"
 if [[ $lossy == 1 ]]; then exit 0; fi
 if [[ $phase == best || $phase == fp8direct || $phase == decode-* ]]; then [[ $mismatch == none ]] && exit 0; exit 1; fi

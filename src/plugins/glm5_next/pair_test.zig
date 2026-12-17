@@ -227,7 +227,7 @@ fn Scalar(comptime T: type) type {
         }
 
         fn mlp(m: Self, x: Row, prefix: []const u8, out: *Row) !void {
-            const width: usize = (if (m.layer == 3) @as(usize, 512) else 256) / (if (m.dist == null) @as(usize, 1) else 2);
+            const width: usize = (if (m.layer >= 3) @as(usize, 512) else 256) / (if (m.dist == null) @as(usize, 1) else 2);
             var gate: [512]f32 = undefined;
             var up: [512]f32 = undefined;
             var buf: [128]u8 = undefined;
@@ -239,7 +239,7 @@ fn Scalar(comptime T: type) type {
 
         fn branch(m: Self, x: Row, attn: bool, chunk: bool) !Row {
             var parts: [3]Row = undefined;
-            const routed = m.layer == 3 and !attn;
+            const routed = m.layer >= 3 and !attn;
             var weights: [2]T = undefined;
             if (attn) {
                 if (m.layer < 3) m.kda(x, &parts[0]) else try m.dsa(x, &parts[0]);
@@ -272,6 +272,25 @@ fn Scalar(comptime T: type) type {
                 o.* = if (routed) round(round(weights[0] * round(parts[0][i]) + weights[1] * round(parts[1][i])) + round(parts[2][i])) else round(parts[0][i]);
             }
             return y;
+        }
+
+        fn draft(m: *Self, token: u32) !Row {
+            m.layer = 45;
+            const emb = std.mem.bytesAsSlice(u16, m.pack.data.get("model.language_model.embed_tokens.weight").?);
+            var cat: [2 * D]f32 = undefined;
+            for ([_]u32{ token, 17 }, 0..) |id, i| {
+                var x: Row = undefined;
+                for (&x, emb[id * D ..][0..D]) |*v, b| v.* = bf.bf16ToF32(b);
+                cat[i * D ..][0..D].* = norm(x, m.raw(if (i == 0) "enorm.weight" else "hnorm.weight"));
+            }
+            var x: Row = undefined;
+            dense(&cat, m.raw("eh_proj.weight"), &x);
+            inline for (.{ true, false }) |attn| {
+                const input = norm(x, m.raw(if (attn) "input_layernorm.weight" else "post_attention_layernorm.weight"));
+                const delta = try m.branch(input, attn, false);
+                for (&x, delta) |*v, d| v.* = round(v.* + d);
+            }
+            return norm(x, m.raw("shared_head.norm.weight"));
         }
 
         const Mix = struct { post: [4]T, comb: [4][4]T };
@@ -379,7 +398,7 @@ fn exchange(d: abi.DistOps, gather: bool, bytes: []align(4) u8) !void {
     @memcpy(values, @as([*]const f32, @ptrCast(@alignCast(out.ctx.?)))[0..values.len]);
 }
 
-const Fault = enum { none, missing, late, swapped };
+const Fault = enum { none, missing, late, swapped, narrow_dsa };
 const fiber = std.Io.fiber;
 
 /// The two forwards yield at DistOps calls on one thread. Only the test host reads back partials.
@@ -391,6 +410,7 @@ fn Pair(comptime Rank: type) type {
         stack: []align(16) u8,
         fault: Fault,
         options: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options = .{},
+        head_only: bool = false,
         reverse_rows: bool = false,
         expert_sum: usize = 7,
         contexts: [2]fiber.Context = undefined,
@@ -419,9 +439,15 @@ fn Pair(comptime Rank: type) type {
             _ = fiber.contextSwitch(&.{ .old = &p.contexts[from], .new = &p.contexts[p.rank] });
         }
 
+        fn runRank(p: *Self, rank: usize, scores: []Scores) !void {
+            if (!p.head_only) return p.ranks[rank].run(p.tokens, scores);
+            scores[0] = @splat(0);
+            scores[0][0..D].* = try p.ranks[rank].draft(p.tokens[0]);
+        }
+
         fn worker() callconv(.c) noreturn {
             const p = current;
-            p.other = p.ranks[1].run(p.tokens, p.other_logits[0..p.n_logits]);
+            p.other = p.runRank(1, p.other_logits[0..p.n_logits]);
             p.done = true;
             p.swap();
             unreachable;
@@ -454,17 +480,19 @@ fn Pair(comptime Rank: type) type {
                 .x86_64 => .{ .rsp = end - 8, .rbp = 0, .rip = @intFromPtr(&worker) },
                 else => return error.SkipZigTest,
             };
-            const first = p.ranks[0].run(tokens, scores);
+            const first = p.runRank(0, scores);
             if (!p.done) p.swap();
             try first;
             try t.expect(p.done);
             try p.other;
             if (Rank == Metal) try t.expectEqual(p.ranks[0].ids.ctx != null, p.token_done);
             for (scores, 0..) |*row, i| try t.expectEqualSlices(f32, row, &p.other_logits[i]);
-            try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
+            const extra: usize = if (p.options.mtp_probe and tokens.len > 1) 10 else 0;
+            try t.expectEqual(p.sumCalls() + extra + @intFromBool(!p.head_only and scores.len > 0), p.calls);
         }
 
         fn sumCalls(p: *Self) usize {
+            if (p.head_only) return 2;
             const spans: usize = if (p.options.split(@intCast(p.tokens.len)) > 0) 2 else 1;
             return 8 * spans * (if (p.options.profile and p.tokens.len > 1) @as(usize, 2) else 1);
         }
@@ -510,14 +538,19 @@ fn Pair(comptime Rank: type) type {
             }
             const i = p.calls;
             const sums = p.sumCalls();
-            if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
+            // Four vocabulary gathers interleaved with two sums per depth, then the ordinary output.
+            const probing = p.options.mtp_probe and p.tokens.len > 1;
+            const final_call = sums + @as(usize, if (probing) 10 else 0);
+            const probe = i >= sums and i < final_call;
+            if (i > final_call or concat != (i == final_call or (probe and (i - sums) % 3 == 0)) or p.done) return error.BadOrder;
             const split = p.options.split(@intCast(p.tokens.len));
             const profiled = p.options.profile and p.tokens.len > 1;
             const barrier = profiled and !concat and i % 2 == 0;
             const index = if (profiled) i / 2 else i;
-            const rows = if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
-            const len = if (barrier) 1 else D * (if (concat) p.n_logits else if (p.tokens.len == 1 and i == p.expert_sum) 3 else rows);
-            const narrow = !barrier and !concat and p.options.narrow(@intCast(p.tokens.len));
+            const rows = if (probe) p.tokens.len - (i - sums + 2) / 3 else if (split == 0) p.tokens.len else if (index % 2 == 0) split else p.tokens.len - split;
+            const len = if (barrier) 1 else D * (if (concat and !probe) p.n_logits else if (p.tokens.len == 1 and i == p.expert_sum) 3 else rows);
+            const narrow = !barrier and !concat and (p.options.narrow(@intCast(p.tokens.len)) or
+                (p.tokens.len == 1 and p.options.kda_sum16 and i < 6 and i % 2 == 0));
             if (p.rank == 0) {
                 p.pending = x;
                 p.pending_gather = concat;
@@ -536,6 +569,7 @@ fn Pair(comptime Rank: type) type {
                 } else for (0..len) |j| {
                     const row = if (i == 0 and p.reverse_rows) p.tokens.len - 1 - j / D else j / D;
                     p.result[j] = left[j] + right[row * D + j % D];
+                    if (i == 6 and p.fault == .narrow_dsa) p.result[j] = fp.bf(left[j]) + fp.bf(right[j]);
                     if (i == 0 and p.fault == .missing) p.result[j] = left[j];
                     if (i < 6 and i % 2 == 0 and p.fault == .late) {
                         p.delayed[j] = right[j];
@@ -622,6 +656,7 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
         std.debug.print("step {d} margin={d:.6}\n", .{ i, expected[i][tokens[i + 1]] - runner_up });
         try t.expectEqual(tokens[i + 1], try greedy(logits[i]));
     }
+    var baseline: [steps]Scores = undefined;
     const stack = try a.alignedAlloc(u8, .@"16", 2 << 20);
     for (std.enums.values(Fault)) |fault| {
         var pair: Pair(Scalar(f32)) = .{ .ranks = undefined, .stack = stack, .fault = fault };
@@ -630,9 +665,13 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
         }
         var max64: f32 = 0;
         var max32: f32 = 0;
+        var changed = false;
         var matched: usize = 0;
         for (0..steps) |i| {
             const got = try pair.step(tokens[i]);
+            if (fault == .none) baseline[i] = got else if (fault == .narrow_dsa) {
+                changed = changed or diff(got, baseline[i]) > 0;
+            }
             max64 = @max(max64, diff(got, expected[i]));
             max32 = @max(max32, diff(got, logits[i]));
             matched += @intFromBool(try greedy(got) == tokens[i + 1]);
@@ -651,6 +690,8 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
             try checkChunks(&pair);
             pair.options.bf16 = true;
             try checkChunks(&pair);
+        } else if (fault == .narrow_dsa) {
+            try t.expect(changed);
         } else try t.expect(max64 > bound and max32 > bound);
     }
 }
@@ -729,7 +770,7 @@ const Metal = struct {
     slot: @import("proof_test.zig").Slot = undefined,
     ids: mlx.mlx_array = .{},
 
-    fn open(m: *Metal, dir: std.Io.Dir, pins: []const @import("rank_pack.zig").Pin, d: abi.DistOps, s: mlx.mlx_stream) !void {
+    fn open(m: *Metal, dir: std.Io.Dir, pins: []const @import("rank_pack.zig").Pin, d: abi.DistOps, s: mlx.mlx_stream, probe: bool) !void {
         const model = @import("../../sdk/config/model.zig");
         const Resident = @import("../../sdk/weights/resident.zig").Resident;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -737,7 +778,7 @@ const Metal = struct {
         var cfg = try model.parseConfigLegacy(t.io, t.allocator, path);
         defer cfg.deinit(t.allocator);
         cfg.dist_shard = .{ .rank = d.rank, .size = 2 };
-        cfg.mtp_override = false;
+        cfg.mtp_override = probe;
         var res = Resident.adopt(try model.loadGlmRank(t.io, t.allocator, path, &cfg, false, pins));
         defer res.deinit();
         const src = res.source();
@@ -748,8 +789,13 @@ const Metal = struct {
         try m.slot.init(4);
         errdefer m.slot.deinit();
         var v: abi.Verdict = .{};
-        var ctx: abi.LoadCtx = .{ .settings_json = .of("{\"glm_submit\":0}"), .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
+        var settings: [256]u8 = undefined;
+        var ctx: abi.LoadCtx = .{ .settings_json = .of(@import("../../engines/mlx/plugin/driver.zig").loadSettings(&settings, &cfg)), .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
         m.model = glm.table.load(&ctx, &v) orelse return error.GlmPairLoad;
+        const bound_model = @import("../../sdk/bases/kda_hybrid/host.zig").of(m.model);
+        try t.expectEqual(probe, bound_model.mtp_ready);
+        try t.expectEqual(probe, bound_model.mtp != null);
+        try t.expectEqual(probe, bound_model.pair_options.mtp_probe);
         ctx.tp_rank ^= 1;
         try t.expect(glm.table.load(&ctx, &v) == null);
         try t.expectEqualStrings("DistTensorPartMismatch", v.why.slice());
@@ -802,6 +848,19 @@ const Metal = struct {
         return .{ .ctx = mlx.mlx_array_new_data(data.ptr, sh.ptr, @intCast(sh.len), .float32).ctx };
     }
 
+    fn draft(m: *Metal, token: u32) !Row {
+        const host = @import("../../sdk/bases/kda_hybrid/host.zig");
+        const model = host.of(m.model);
+        var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, model.s);
+        defer g.deinit();
+        const hidden = try g.adopt(try model.embedding(try g.adopt(try host.hostIds(&.{17}))));
+        const ids = try g.adopt(try host.hostIds(&.{token}));
+        const y = try g.adopt(try @import("head.zig").block(model, &model.mtp.?, null, ids, hidden));
+        var row: Row = undefined;
+        try read(.{ .ctx = y.ctx }, true, &row);
+        return row;
+    }
+
     fn run(m: *Metal, tokens: []const u32, scores: []Scores) !void {
         const h = [_]abi.Handle{m.slot.adapter.handle()};
         const pos = [_]u32{@intCast(m.slot.off)};
@@ -847,7 +906,7 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
         const pins = try fixture.numeric(tmp.dir);
         if (r == 0) whole = try Pack.read(a, tmp.dir);
         try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
-        try m.open(tmp.dir, &pins, pair.ops(@intCast(r)), s);
+        try m.open(tmp.dir, &pins, pair.ops(@intCast(r)), s, false);
         loaded += 1;
     }
     var oracle: Scalar(f64) = .{ .pack = whole, .state = try newState(a) };
@@ -873,6 +932,15 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     try checkChunks(&pair);
 
     try checkDecode(&pair, a, s);
+    try resetPair(&pair);
+    pair.fault = .narrow_dsa;
+    var changed = false;
+    for (decode, tokens[0..steps]) |ref, token| {
+        const got = try pair.step(token);
+        changed = changed or diff(ref, got) > 0;
+    }
+    try t.expect(changed);
+    pair.fault = .none;
     try checkQueue(&pair, a, s);
 
     // Cross the fixture's pool budget, a full GEMM tile, and a chunk boundary.
@@ -1026,7 +1094,15 @@ fn checkDecode(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !voi
     const Opts = @TypeOf(pair.options);
     const submits = [_]u8{ 0, 1, 4 };
     const combinations = 8 * submits.len;
-    const extra = [_]Opts{ .{ .submit = 1 }, .{ .submit = 2 }, .{ .submit = 4 }, .{ .submit = 8 }, .{ .prefetch_mb = 24 } };
+    const extra = [_]Opts{
+        .{ .kda_sum16 = true },
+        .{ .kda_sum16 = true, .submit = 1, .prefetch_mb = 24, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } },
+        .{ .submit = 1 },
+        .{ .submit = 2 },
+        .{ .submit = 4 },
+        .{ .submit = 8 },
+        .{ .prefetch_mb = 24 },
+    };
     for (0..combinations + extra.len) |run| {
         const opts: Opts = if (run >= combinations) extra[run - combinations] else .{
             .submit = submits[run / 8],
@@ -1146,6 +1222,99 @@ fn checkQueue(pair: *Pair(Metal), a: std.mem.Allocator, s: mlx.mlx_stream) !void
             _ = try pair.step(@intCast(ids[0]));
             const clean = try pair.step(17);
             try t.expect(diff(clean, corrupt) > 0);
+        }
+    }
+}
+
+fn checkDraft(pair: anytype, whole: Pack, a: std.mem.Allocator) !void {
+    var oracle: Scalar(f64) = .{ .pack = whole, .state = try newState(a) };
+    const want = try oracle.draft(139);
+    pair.head_only = true;
+    defer pair.head_only = false;
+    pair.expert_sum = 1;
+    defer pair.expert_sum = 7;
+    const got = try pair.step(139);
+    var worst: f32 = 0;
+    for (want, got[0..D]) |v, w| worst = @max(worst, @abs(v - w));
+    std.debug.print("pair head max64={d:.6}\n", .{worst});
+    try t.expect(worst <= bound);
+}
+
+test "glm5_next pair: both halves of layer 45 against the uncut F64 head" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var whole: Pack = undefined;
+    var pair: Pair(Scalar(f32)) = .{ .ranks = undefined, .stack = try a.alignedAlloc(u8, .@"16", 2 << 20), .fault = .none };
+    for (&pair.ranks, 0..) |*m, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.numericHead(tmp.dir);
+        if (r == 0) whole = try Pack.read(a, tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        m.* = .{ .pack = try Pack.read(a, tmp.dir), .state = try newState(a), .dist = pair.ops(@intCast(r)) };
+    }
+    try checkDraft(&pair, whole, a);
+}
+
+test "glm5_next pair: Metal probe leaves trunk logits and both caches intact and writes one frame" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const diag = try std.fmt.allocPrintSentinel(a, "glm5-mtp-probe={s}/ids.bin", .{path[0..try tmp.dir.realPath(t.io, &path)]}, 0);
+    var tokens: [35]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast(i + 1);
+    var baseline: [tokens.len]Scores = undefined;
+    var caches: [2]Metal.Cache = undefined;
+    for ([_]bool{ false, true }) |probe| {
+        const mark = @import("../../env.zig").override(.MLX_SERVE_DIAG, if (probe) diag else null);
+        defer mark.restore();
+        var pair: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = try a.alignedAlloc(u8, .@"16", 4 << 20), .fault = .none };
+        var whole: Pack = undefined;
+        var loaded: usize = 0;
+        defer for (pair.ranks[0..loaded]) |*m| m.close();
+        for (&pair.ranks, 0..) |*m, r| {
+            var dir = t.tmpDir(.{});
+            defer dir.cleanup();
+            const pins = try fixture.numericHead(dir.dir);
+            if (r == 0) whole = try Pack.read(a, dir.dir);
+            try fixture.split(dir.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+            try m.open(dir.dir, &pins, pair.ops(@intCast(r)), s, probe);
+            loaded += 1;
+        }
+        if (probe) try checkDraft(&pair, whole, a);
+        pair.options = .{ .bf16 = true, .overlap = true, .mtp_probe = probe };
+        var scores: [tokens.len]Scores = undefined;
+        try pair.run(&tokens, &scores);
+        for (&pair.ranks, &caches) |*m, *ref| {
+            const state = try m.cache(a, s);
+            if (!probe) ref.* = state else for (state, ref.*) |x, y| try t.expectEqualSlices(u8, std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(x));
+        }
+        if (!probe) {
+            baseline = scores;
+            try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ids.bin", .{}));
+            continue;
+        }
+        try t.expectEqualSlices(u8, std.mem.asBytes(&baseline), std.mem.asBytes(&scores));
+        const raw = try tmp.dir.readFileAlloc(t.io, "ids.bin", a, .limited(4096));
+        const words = std.mem.bytesAsSlice(u32, raw);
+        try t.expectEqual(4 + tokens.len * 6, words.len);
+        try t.expectEqual([_]u32{ tokens.len, 0, 1, 2 }, words[0..4].*);
+        for (scores, 0..) |row, i| {
+            try t.expectEqual(try greedy(row), words[4 + i * 4]);
+            for (1..4) |d| {
+                const id = words[4 + i * 4 + d];
+                try t.expect(if (i + d < tokens.len) id < 256 else id == std.math.maxInt(u32));
+            }
+            const picks = words[4 + tokens.len * 4 + i * 2 ..][0..2];
+            try t.expect(picks[0] < 3 and picks[1] < 3 and picks[0] != picks[1]);
         }
     }
 }

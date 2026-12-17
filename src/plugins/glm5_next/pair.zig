@@ -15,8 +15,10 @@ const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const fwd = @import("table_forward.zig");
+const probe = @import("mtp_probe.zig");
 const Array = mlx.mlx_array;
-const SumKind = enum { attention, dense, expert };
+const SumKind = enum { kda, attention, dense, expert };
+var sum16_engaged = false;
 var prefetch_engaged = false;
 var decode_engaged: Options.Decode = .{};
 
@@ -64,6 +66,11 @@ fn transport(opts: Options, rows: c_int) mlx.mlx_dtype {
     return if (opts.narrow(@intCast(rows))) .bfloat16 else .float32;
 }
 
+fn sumDtype(opts: Options, rows: c_int, comptime kind: SumKind, dtype: mlx.mlx_dtype) mlx.mlx_dtype {
+    if (kind == .kda and opts.kda_sum16 and rows == 1 and dtype == .bfloat16) return .bfloat16;
+    return transport(opts, rows);
+}
+
 fn expandF32(opts: Options, rows: c_int) bool {
     return rows > 16 and transport(opts, rows) == .float32;
 }
@@ -91,8 +98,13 @@ fn withRead(g: *Graph, m: *const trunk.Model, li: usize, input: Array, full: Arr
 
 fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, comptime kind: SumKind) !Array {
     const dist = &m.dist.?;
-    const dt = transport(m.pair_options, rows);
-    const input = if (mlx.mlx_array_dtype(part) == dt) part else try g.astype(part, dt);
+    const dtype = mlx.mlx_array_dtype(part);
+    const dt = sumDtype(m.pair_options, rows, kind, dtype);
+    if (kind == .kda and rows == 1 and dt == .bfloat16 and !sum16_engaged) {
+        sum16_engaged = true;
+        log.info("[glm5-decode] rank={d} kda_sum16 engaged\n", .{dist.rank});
+    }
+    const input = if (dtype == dt) part else try g.astype(part, dt);
     if (m.profile) |p| {
         try p.mark(.sum_cast, &.{input});
         // Rendezvous on a scalar after both GPU inputs are ready. The payload timing then excludes peer skew.
@@ -100,7 +112,7 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
         try p.mark(.sum_wait, &.{try collective(g, dist, zero, false)});
         p.bytes += mlx.mlx_array_size(input) * mlx.mlx_array_itemsize(input);
     }
-    Trace.note(m, li, if (kind == .attention) .attention else .ffn);
+    Trace.note(m, li, if (kind == .attention or kind == .kda) .attention else .ffn);
     var full = try collective(g, dist, input, false);
     if (kind == .expert and rows == 1 and m.pair_options.prefetch_mb != 0)
         full = try withRead(g, m, li, input, full);
@@ -136,21 +148,24 @@ pub fn dsaOut(m: *const trunk.Model, o: *const trunk.Linear, x: Array) !Array {
 pub fn attention(m: *const trunk.Model, part: Array, li: usize) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
-    return g.escape(try sum(&g, m, part, mlx.getShape(part)[1], li, .attention));
+    const rows = mlx.getShape(part)[1];
+    if (li < m.layers.len and m.layers[li].mixer == .kda)
+        return g.escape(try sum(&g, m, part, rows, li, .kda));
+    return g.escape(try sum(&g, m, part, rows, li, .attention));
 }
 
 fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) !Array {
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
 }
 
-pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !Array {
+pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x: Array, li: usize, routes: ?*probe.Routes) !Array {
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
     const mode = if (sharedQuant(rows)) m.pair_options.gemm(@intCast(rows), device.naxAvailable()) else .baseline;
     const dense: fp.Gemm = if (mode == .direct) .direct else .baseline;
-    const y = switch (lw.mlp) {
+    const y = switch (mlp.*) {
         .dense => |*w| blk: {
             const local = try partials(&g, row, null, w, .{ .mode = dense, .dtype = transport(m.pair_options, rows) });
             if (m.profile) |p| try p.mark(.dense_mlp, &.{local});
@@ -172,6 +187,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !
             if (opts.route1) engaged(m, li, .route1);
             const ids = selected.ids;
             const weights = selected.weights;
+            if (routes) |r| try r.record(ids);
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
             const q = if (sharedQuant(rows)) try g.adopt(try fp.quantizeFor(row, true, mode, m.s)) else null;
@@ -197,7 +213,7 @@ pub fn ffn(m: *const trunk.Model, lw: *const trunk.Layer, x: Array, li: usize) !
     return g.escape(try g.reshape(y, mlx.getShape(x)));
 }
 
-fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
+pub fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
     const rows = mlx.getShape(h)[1];
     const local = try g.adopt(try m.lmHead(h));
     if (m.profile) |p| try p.mark(.head, &.{local});
@@ -221,7 +237,11 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     const ops = f.cache_ops orelse return error.GlmPairCache;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    const probing = m.pair_options.mtp_probe and f.mode == .prefill;
+    var routes = probe.Routes{ .g = &g };
+    defer routes.deinit();
     const st: fwd.Step = .{
+        .routes = if (probing and m.dist.?.rank == 0) &routes else null,
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
@@ -249,6 +269,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     const ids = if (queued) try collective(&g, &m.dist.?, local, false) else local;
     const h = try g.adopt(try fwd.hidden(m, &st, ids));
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
+    if (probing) try probe.run(m, ids, h, st.slots.positions[0], &routes);
     if (f.logits != .none) {
         const rows: c_int = @intCast(f.rows);
         const input = if (f.logits == .last_row and rows > 1) try g.sliceAxis(h, 1, rows - 1, rows) else h;
@@ -285,4 +306,22 @@ test "glm5_next pair: KDA prefetch uses only complete 64 KiB groups" {
     try t.expectEqual(1, prefetch.groups(40, 98304));
     try t.expectEqual(0, prefetch.groups(40, 65535));
     try t.expectEqual(1536, prefetch.groups(std.math.maxInt(u32), bytes));
+}
+
+test "glm5_next pair: sum16 sends only a one-row BF16 KDA partial unchanged" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |enabled| {
+        const o: Options = .{ .kda_sum16 = enabled };
+        inline for (std.enums.values(SumKind)) |kind| {
+            for ([_]c_int{ 1, 2, 17 }) |n| {
+                try t.expectEqual(mlx.mlx_dtype.float32, sumDtype(o, n, kind, .float32));
+                const narrow = enabled and kind == .kda and n == 1;
+                try t.expectEqual(if (narrow) mlx.mlx_dtype.bfloat16 else .float32, sumDtype(o, n, kind, .bfloat16));
+            }
+        }
+    }
+}
+
+test {
+    _ = probe;
 }

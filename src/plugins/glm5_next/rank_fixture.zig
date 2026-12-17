@@ -109,6 +109,10 @@ pub fn numeric(dir: std.Io.Dir) ![2]pack.Pin {
     return writePack(dir, false, true);
 }
 
+pub fn numericHead(dir: std.Io.Dir) ![2]pack.Pin {
+    return writePack(dir, true, true);
+}
+
 fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool) ![2]pack.Pin {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -685,7 +685,7 @@ const Hello = struct {
     name_len: i32 = 0,
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
-    const glm_protocol = 5;
+    const glm_protocol = 6;
 
     fn glmOptions() i32 {
         return GlmOptions.read().wire() | (meshSumFlags() << 4);
@@ -732,11 +732,23 @@ const Plan = struct {
     moe_rows: u8 = 0,
     glm_submit: u8 = 0,
     glm_queue: bool = false,
+    glm_sum16: bool = false,
+    glm_probe: bool = false,
     const queue_bit = 1 << 4;
+    const sum16_bit = 1 << 5;
+    const probe_bit = 1 << 6;
 
     fn setGlm(p: *Plan, submit: u8) void {
         p.glm_submit = submit;
         p.glm_queue = submit != 0 and env.on(.GLM5_TP_QUEUE);
+        p.glm_sum16 = env.one(.GLM5_TP_KDA_SUM16);
+        p.glm_probe = GlmOptions.probePath() != null;
+    }
+
+    fn applyGlm(p: Plan, cfg: *model_mod.ModelConfig) void {
+        cfg.glm_submit = p.glm_submit;
+        cfg.glm_sum16 = p.glm_sum16;
+        cfg.mtp_override = p.glm_probe;
     }
 
     fn msg(p: Plan, name_len: usize) Msg {
@@ -757,7 +769,8 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        const glm = p.glm_submit | @as(u8, if (p.glm_queue) queue_bit else 0);
+        const glm = p.glm_submit | @as(u8, if (p.glm_queue) queue_bit else 0) |
+            @as(u8, if (p.glm_sum16) sum16_bit else 0) | @as(u8, if (p.glm_probe) probe_bit else 0);
         return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, glm };
     }
 
@@ -766,10 +779,12 @@ const Plan = struct {
         if (idm[0] != MAGIC) return error.DistProtocolMismatch;
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
-        const submit = idm[7] & ~@as(i32, queue_bit);
-        if (submit < 0 or submit > GlmOptions.max_submit or idm[7] == queue_bit) return error.DistBadMessage;
+        const submit = idm[7] & ~@as(i32, queue_bit | sum16_bit | probe_bit);
+        if (submit < 0 or submit > GlmOptions.max_submit or (submit == 0 and idm[7] & queue_bit != 0)) return error.DistBadMessage;
         p.glm_submit = @intCast(submit);
         p.glm_queue = idm[7] & queue_bit != 0;
+        p.glm_sum16 = idm[7] & sum16_bit != 0;
+        p.glm_probe = idm[7] & probe_bit != 0;
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
@@ -2496,7 +2511,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    config.glm_submit = pl.glm_submit;
+    if (config.glm_fp8) pl.applyGlm(&config);
     if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl.glm_queue) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
@@ -2904,7 +2919,6 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         }
     };
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
-    if (config.glm_fp8) config.mtp_override = false;
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
@@ -3409,11 +3423,72 @@ fn pairIntSum(link: *const Link, value: i32) !i32 {
     return result;
 }
 
+// The Mac unit test substitutes CPU adds. The two-rank sweep exercises both actual JACCL paths.
+fn checkKdaBits(link: ?*const Link, s: mlx.mlx_stream) !void {
+    const Graph = @import("../../../mlx/ops.zig").Graph;
+    const a = std.heap.c_allocator;
+    const cs = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cs);
+    const count = 512 * 512 + 6;
+    const width = 4096;
+    var rng = std.Random.DefaultPrng.init(45);
+    var nan: usize = 0;
+    var tiny: usize = 0;
+    var other: usize = 0;
+    // Keep both collectives at their actual one-row sizes, including the final padded row.
+    var start: usize = 0;
+    while (start < count) : (start += width) {
+        var cpu = Graph.init(a, cs);
+        defer cpu.deinit();
+        var gpu = Graph.init(a, s);
+        defer gpu.deinit();
+        var x: [width]u16 = @splat(0);
+        var y: [width]u16 = @splat(0);
+        if (start < 512 * 512) {
+            for (&x, &y, start..) |*l, *r, i| {
+                l.* = @intCast(((i / 512) << 7) | rng.random().int(u7));
+                r.* = @intCast(((i % 512) << 7) | rng.random().int(u7));
+            }
+        } else {
+            // Normal cancellation to a subnormal, signed zero, a tie and distinct NaN payloads.
+            x[0..6].* = .{ 0x0081, 0x8000, 0x3f81, 0xff81, 0x7fc1, 0x7f80 };
+            y[0..6].* = .{ 0x8080, 0x8000, 0x3b80, 0x3f80, 0xffc7, 0xff80 };
+        }
+
+        const left = try gpu.adopt(mlx.mlx_array_new_data(&x, &.{width}, 1, .bfloat16));
+        const right = try gpu.adopt(mlx.mlx_array_new_data(&y, &.{width}, 1, .bfloat16));
+        const wide = if (link) |l|
+            try cpu.adopt(try l.allSum(try gpu.astype(if (l.rank == 0) left else right, .float32)))
+        else
+            try cpu.add(try gpu.astype(left, .float32), try gpu.astype(right, .float32));
+        const old = try gpu.astype(wide, .bfloat16);
+        try evalOne(old);
+        const direct = if (link) |l| try cpu.adopt(try l.allSum(if (l.rank == 0) left else right)) else try cpu.add(left, right);
+        try evalOne(direct);
+        const before = mlx.mlx_array_data_bfloat16(old) orelse return error.NoData;
+        const after = mlx.mlx_array_data_bfloat16(direct) orelse return error.NoData;
+        const n = @min(width, count - start);
+        for (before[0..n], after[0..n], x[0..n], y[0..n]) |u, v, l, r| {
+            if (u == v) continue;
+            const sum = bf.bf16ToF32(l) + bf.bf16ToF32(r);
+            if (std.math.isNan(sum)) nan += 1 else if (@abs(sum) < std.math.floatMin(f32)) tiny += 1 else other += 1;
+        }
+    }
+    std.debug.print("[dist-probe] KDA sum16 pairs={d} bit mismatches other={d} below_min_normal={d} nan={d}\n", .{ count, other, tiny, nan });
+    const ok = other + tiny + nan == 0;
+    if (link) |l| {
+        if (try pairIntSum(l, @intFromBool(ok)) != 2) return error.DistSumMismatch;
+    } else if (!ok) return error.DistSumMismatch;
+}
+
 fn sumSweep(io: std.Io, link: *const Link) !void {
     const flags = meshSumFlags();
     if (try pairIntSum(link, flags) != flags * 2) return error.DistProtocolMismatch;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkKdaBits(link, s);
     inline for (.{ f32, u16 }) |T| {
-        const sizes = if (T == f32) sweep_f32 else [_]usize{ 65536, 262144, 491520, 524288, 593920, 655360 };
+        const sizes = if (T == f32) sweep_f32 else [_]usize{ 8192, 65536, 262144, 491520, 524288, 593920, 655360 };
         const dtype: mlx.mlx_dtype = if (T == f32) .float32 else .bfloat16;
         for (sizes) |bytes| {
             const words = try std.heap.c_allocator.alloc(T, bytes / @sizeOf(T));
@@ -4809,10 +4884,12 @@ test "glm5_next pair: rank zero sets the submission interval for both ranks" {
         try t.expectEqual(123, try worker.takeIdMsg(plan0.idMsg(123)));
         const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true, .glm_submit = worker.glm_submit };
         var buf: [256]u8 = undefined;
-        try t.expectEqual(n, try GlmOptions.plannedSubmit(plugin_driver.loadSettings(&buf, &cfg)));
+        var opts: GlmOptions = .{};
+        try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+        try t.expectEqual(n, opts.submit);
     }
     var bad = plan0.idMsg(123);
-    for ([_]i32{ -1, 9, 16, 25, 33 }) |n| {
+    for ([_]i32{ -1, 9, 16, 25, 48, 80, 128 }) |n| {
         bad[7] = n;
         try t.expectError(error.DistBadMessage, plan0.takeIdMsg(bad));
     }
@@ -4941,4 +5018,38 @@ test "dist-probe sum sweep checks every GLM F32 word, including the last expert"
     try t.expect(checkSweep(f32, words));
     words[words.len - 1] += 1;
     try t.expect(!checkSweep(f32, words));
+}
+
+test "glm5_next pair: sum16 and the MTP probe follow rank zero even with opposite worker settings" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |sum16| for ([_]bool{ false, true }) |probe| {
+        const a = env.override(.GLM5_TP_KDA_SUM16, if (sum16) "1" else "0");
+        defer a.restore();
+        const b = env.override(.MLX_SERVE_DIAG, if (probe) "step-trace,glm5-mtp-probe=out.bin" else "glm5-mtp-probe=0");
+        defer b.restore();
+        var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+        pl.setGlm(0);
+        const x = env.override(.GLM5_TP_KDA_SUM16, if (sum16) "0" else "1");
+        defer x.restore();
+        const y = env.override(.MLX_SERVE_DIAG, if (probe) "step-trace" else "glm5-mtp-probe=worker.bin");
+        defer y.restore();
+        var worker = try Plan.parse(pl.msg(1));
+        _ = try worker.takeIdMsg(pl.idMsg(123));
+        var cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+        worker.applyGlm(&cfg);
+        try t.expectEqual(probe, cfg.mtp_override.?);
+        var opts = GlmOptions.read();
+        var buf: [256]u8 = undefined;
+        try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+        try t.expectEqual(sum16, opts.kda_sum16);
+        try t.expectEqual(probe, opts.mtp_probe);
+    };
+}
+
+test "glm5_next pair: sum16 against Metal widen and cast for every exponent pair" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkKdaBits(null, s);
 }

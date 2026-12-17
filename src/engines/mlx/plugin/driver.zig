@@ -161,6 +161,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.glm_fp8) w.print("{s}\"glm_submit\":{d}", .{ if (w.end > 1) "," else "", config.glm_submit }) catch unreachable;
+    if (config.glm_fp8 and config.glm_sum16) w.writeAll(",\"glm_sum16\":true") catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
@@ -1608,6 +1609,11 @@ const RowBuild = struct {
     ablated: Ablated = .{},
 };
 
+fn singleRowMode(config: *const ModelConfig, prefill: bool) abi.Mode {
+    // The pair broadcasts the mode, so a one-row prompt tail needs the same probe call on both ranks.
+    return if (prefill and config.glm_fp8 and config.mtp_override == true) .prefill else .decode;
+}
+
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
 /// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
 /// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
@@ -1640,7 +1646,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     if (ids.len > row.captured.len) return error.PluginForwardUnsupported;
     @memset(row.captured[0..ids.len], .{});
     row.n_captured = ids.len;
-    const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
+    const mode: abi.Mode = if (capture) .verify else if (rows == 1) singleRowMode(&xfm.config, ctx.prefill) else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
@@ -3747,4 +3753,15 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "glm5_next pair: only the probe marks a single prompt row as prefill on both ranks" {
+    const t = std.testing;
+    var config: ModelConfig = .{ .glm_fp8 = true, .mtp_override = true };
+    try t.expectEqual(abi.Mode.prefill, singleRowMode(&config, true));
+    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, false));
+    config.mtp_override = false;
+    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
+    config = .{ .mtp_override = true };
+    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
 }

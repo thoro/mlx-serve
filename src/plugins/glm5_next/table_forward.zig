@@ -50,6 +50,7 @@ pub const MOE_DECODE_BATCH_MAX = 8;
 /// One forward's inputs beyond the token ids.
 pub const Step = struct {
     slots: Slots,
+    routes: ?*@import("mtp_probe.zig").Routes = null,
     /// A batched tick: `ids` holds one next token per slot as rows of one window.
     batched: bool = false,
     /// Per-row KDA state capture (a speculative verify).
@@ -237,7 +238,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
 fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !Array {
     if (st.batched) return branchSlots(m, st.slots, normed, lw, attn, li);
     if (!attn) {
-        if (m.dist != null) return pair.ffn(m, lw, normed, li);
+        if (m.dist != null) return pair.ffn(m, &lw.mlp, normed, li, st.routes);
         return switch (lw.mlp) {
             .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
             .dense => |*dw| try m.denseMlp(dw, normed),
@@ -330,10 +331,10 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
-pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
     const cfg = m.c;
     const s = m.s;
-    const offset: usize = sl.positions[slot];
+    const offset: usize = if (sl) |cache| cache.positions[slot] else 0;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.dsa_head_dim);
     const r: c_int = @intCast(cfg.dsa_kv_lora_rank);
@@ -399,7 +400,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
         var prev = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(prev);
         if (n_prev > 0) {
-            var cached = try sl.view(slot, layer, s);
+            var cached = try sl.?.view(slot, layer, s);
             defer cached.deinit();
             const vsh = mlx.getShape(cached.v);
             var tail = mlx.mlx_array_new();
@@ -414,8 +415,10 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
         break :blk r4;
     };
     defer _ = mlx.mlx_array_free(idx_rows);
-    var view = try sl.append(slot, layer, lat4, idx_rows, s);
-    defer view.deinit();
+    // A teacher-forced head starts with empty history at each depth and leaves the trunk cache alone.
+    var stored = if (sl) |cache| try cache.append(slot, layer, lat4, idx_rows, s) else null;
+    defer if (stored) |*v| v.deinit();
+    const view: struct { k: Array, v: Array } = if (stored) |v| .{ .k = v.k, .v = v.v } else .{ .k = lat4, .v = idx_rows };
     if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));
     const ix = glm5.Indexer{ .topk = @intCast(cfg.dsa_index_topk), .kpool = @intCast(cfg.dsa_index_kpool), .heads = ih, .head_dim = ihd };

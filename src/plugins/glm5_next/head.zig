@@ -12,6 +12,7 @@ const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const table_forward = @import("table_forward.zig");
 const glm_moe = @import("../../sdk/bases/kda_hybrid/moe.zig");
+const pair = @import("pair.zig");
 const Slots = @import("../../sdk/bases/kda_hybrid/slots.zig").Slots;
 
 const Array = mlx.mlx_array;
@@ -39,21 +40,26 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 
 /// The block over the forward's rows, appended to the head's cache; the last row's normed output.
 fn step(m: *host.Model, h: *const trunk.Head, ops: *const abi.CacheOps, f: *const abi.Forward) !Array {
-    const s = m.s;
     const ids = try host.tokenIds(f);
     defer _ = mlx.mlx_array_free(ids);
-    const n: c_int = mlx.getShape(ids)[1];
     // The legacy head attends at its cache's own length, never the trunk's position.
     const pos = [_]u32{@intCast(ops.len(f.caches.slice()[0], 0))};
     const sl: Slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos };
 
+    return block(m, h, sl, ids, .{ .ctx = f.hidden_in.ctx });
+}
+
+/// A null cache evaluates every row of one independent teacher-forced depth.
+pub fn block(m: *host.Model, h: *const trunk.Head, sl: ?Slots, ids: Array, hidden: Array) !Array {
+    const s = m.s;
+    const n = mlx.getShape(ids)[1];
     const emb = try m.embedding(ids);
     defer _ = mlx.mlx_array_free(emb);
     const en = try m.rmsNorm(emb, h.enorm);
     defer _ = mlx.mlx_array_free(en);
     var hid = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hid);
-    try mlx.check(mlx.mlx_astype(&hid, .{ .ctx = f.hidden_in.ctx }, mlx.mlx_array_dtype(emb), s));
+    try mlx.check(mlx.mlx_astype(&hid, hidden, mlx.mlx_array_dtype(emb), s));
     const hn = try m.rmsNorm(hid, h.hnorm);
     defer _ = mlx.mlx_array_free(hn);
     var cat = mlx.mlx_array_new();
@@ -67,23 +73,36 @@ fn step(m: *host.Model, h: *const trunk.Head, ops: *const abi.CacheOps, f: *cons
     defer _ = mlx.mlx_array_free(x);
     const a_in = try m.rmsNorm(x, h.input_norm);
     defer _ = mlx.mlx_array_free(a_in);
-    const attn = try table_forward.dsaAttn(m, sl, 0, a_in, &h.dsa, 0, 1, n);
-    defer _ = mlx.mlx_array_free(attn);
+    const part = try table_forward.dsaAttn(m, sl, 0, a_in, &h.dsa, 0, 1, n);
+    defer _ = mlx.mlx_array_free(part);
+    var g = @import("../../mlx/ops.zig").Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const li = m.layers.len;
+    const attn = if (m.dist != null) try residual(&g, try pair.attention(m, part, li)) else part;
     var x1 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x1);
     try mlx.check(mlx.mlx_add(&x1, x, attn, s));
     const m_in = try m.rmsNorm(x1, h.post_norm);
     defer _ = mlx.mlx_array_free(m_in);
-    const mlp = try glm_moe.forward(&h.moe, s, m_in);
-    defer _ = mlx.mlx_array_free(mlp);
+    const mlp = if (m.dist != null)
+        try residual(&g, try pair.ffn(m, &.{ .moe = h.moe }, m_in, li, null))
+    else
+        try g.adopt(try glm_moe.forward(&h.moe, s, m_in));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_add(&y, x1, mlp, s));
+    if (sl == null) return m.rmsNorm(y, h.norm);
     var last = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(last);
     const sh = mlx.getShape(y);
     try mlx.check(mlx.mlx_slice(&last, y, &[_]c_int{ 0, sh[1] - 1, 0 }, 3, &[_]c_int{ 1, sh[1], sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
     return m.rmsNorm(last, h.norm);
+}
+
+// Wide F32 sums normally round in mHC. The plain head has only a residual add.
+fn residual(g: *@import("../../mlx/ops.zig").Graph, sum: Array) !Array {
+    const value = try g.adopt(sum);
+    return if (mlx.mlx_array_dtype(value) == .bfloat16) value else g.astype(value, .bfloat16);
 }
 
 fn noop(_: *anyopaque, _: u32) callconv(.c) Verdict {

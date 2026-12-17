@@ -343,6 +343,7 @@ pub const vars = struct {
     pub const GLM5_TP_COMBINE1: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Fuse one-row GLM pair weighting and shared addition after the expert sum" };
     pub const GLM5_TP_PREFETCH_MB: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "MiB of next KDA projection to read during a one-row GLM expert sum" };
     pub const GLM5_TP_SUBMIT: Var = .{ .kind = .tuning, .type = .int, .default = "0", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "GLM pair rank 0 submits layer 0 then every N layers at 1-16 rows (1-8, 0 off)" };
+    pub const GLM5_TP_KDA_SUM16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Sum one-row GLM pair BF16 KDA outputs directly in BF16 (rank 0)" };
     pub const GLM5_TP_QUEUE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "engines/mlx/cluster", .since = "unreleased", .doc = "Queue the next GLM pair decode on a lazy token (rank 0, requires GLM5_TP_SUBMIT)" };
     pub const GLM5_TP_BF16: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Send BF16 partials in multi-row GLM FP8 pair sums" };
     pub const GLM5_TP_FP8_DIRECT: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Use E4M3 matrix operands for GLM pair prompts on NAX with Metal 4.1" };
@@ -396,6 +397,7 @@ pub const vars = struct {
     pub const DSV41_TAP_MODE: Var = .{ .kind = .diag, .type = .text, .default = "prompt", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "which forwards the DeepSeek-V4.1 stream tap captures: prompt, decode, or all" };
     pub const DSV4_SKIP_MOE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "set: DeepSeek-V4 decode skips the MoE (timing only, garbage output)" };
     pub const DSV4_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "DeepSeek-V4 decode trace (exactly 1)" };
+    pub const GLM5_MTP_PROBE: Var = .{ .kind = .diag, .type = .text, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "GLM pair teacher-forced trunk, draft and expert IDs (rank 0 output path)" };
     pub const GLM5_TP_PROFILE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/glm5_next", .since = "unreleased", .doc = "Time GLM FP8 pair prompt stages with device fences and a rendezvous before each sum on both ranks" };
     pub const DUMP_RESTORE: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "engines/mlx/cache", .since = "26.9.3", .doc = "dir: dump restored prefix-cache state" };
     pub const FORCE_GPU_FAMILY_FALLBACK: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "mlx", .since = "26.7.10", .doc = "=1: report no NAX (the pre-NAX GPU-family fallback)" };
