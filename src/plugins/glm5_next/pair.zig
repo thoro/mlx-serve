@@ -305,7 +305,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         m.pair_options = fixed;
     };
     const rotated = m.pair_rotation.start(pos, f.rows, &m.pair_options);
-    const suffix: []const u8 = if (m.pair_rotation.selected) "+select" else "";
+    const suffix = m.pair_rotation.suffix;
     if (rotated) |arm| {
         log.info("[glm5-rotate] rank={d} n={d} arm={s}{s} rows={d}\n", .{
             m.dist.?.rank, m.pair_rotation.n, @tagName(arm), suffix, f.rows,
@@ -341,7 +341,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const mode = opts.gemm(span, device.naxAvailable());
         const row_mode = opts.rowMode(f.rows, prompt);
         const local = if (row_mode == .split) (span + 1) / 2 else span;
-        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s} row_split={s}\n", .{
+        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s} row_split={s} hold={s}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -368,6 +368,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             m.pair_calls.dsa_select != 0,
             opts.lastRows(f.rows, prompt, m.layers[m.c.num_hidden_layers - 1].mixer == .kda).label(),
             row_mode.label(),
+            if (m.pair_calls.holds == 0) "off" else @tagName(opts.hold),
         });
     }
     if (f.rows > 1) log.info("[glm5-prefill-reuse] rank={d} pos={d} rows={d} wide_groups={} wide_quant={d} wide_norm={d} keep_lift={} kept_lifts={d}\n", .{

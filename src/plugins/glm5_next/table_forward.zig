@@ -345,22 +345,24 @@ const Pipeline = struct {
     }
 
     // Build the whole lazy branch. Only the projections or gate/up are submitted here.
-    pub fn first(p: *Pipeline, j: usize, i: usize) !void {
+    pub fn first(p: *Pipeline, j: usize, i: usize, previous: Array) !void {
         const m = p.m;
         const a = &p.spans[j];
         const lw = &m.layers[i / 2];
+        const input = try a.input.ready(&a.g, a.slice, p.mode, previous);
+        if (previous.ctx != null) m.pair_calls.holds += 1;
         if (i % 2 != 0) {
             var g = a.g.scope();
             defer g.deinit();
-            a.part = try a.g.adopt(g.escape(try rs.experts(&g, m, lw, a.input)));
+            a.part = try a.g.adopt(g.escape(try rs.experts(&g, m, lw, input)));
             return;
         }
         var sl = p.st.slots;
         const position = [_]u32{sl.positions[0] + if (j == 1) @as(u32, @intCast(p.spans[0].slice.n)) else 0};
         sl.positions = &position;
         const part = switch (lw.mixer) {
-            .kda => try promptKda(m, sl, a.input.x, lw, i / 2, p.keep(j, i), true),
-            .dsa => |*d| try dsaSpan(m, sl, 0, a.input.x, d, @intCast(i / 2), 1, a.slice.n, if (p.keep_lift) &p.lift else null, true, selectCalls(m)),
+            .kda => try promptKda(m, sl, input.x, lw, i / 2, p.keep(j, i), true),
+            .dsa => |*d| try dsaSpan(m, sl, 0, input.x, d, @intCast(i / 2), 1, a.slice.n, if (p.keep_lift) &p.lift else null, true, selectCalls(m)),
             .mla => return error.GlmLayerIsMla,
         };
         a.part = if (part.ctx != null) try a.g.adopt(part) else .{};
@@ -371,15 +373,15 @@ const Pipeline = struct {
         }
     }
 
-    pub fn second(p: *Pipeline, j: usize, i: usize) !void {
+    pub fn second(p: *Pipeline, j: usize, i: usize) !Array {
         const a = &p.spans[j];
         const asyncMany = @import("../../mlx/ops.zig").asyncMany;
         if (a.part.ctx == null) {
             const sl = p.st.slots;
             const li: u32 = @intCast(i / 2);
-            return asyncMany(&.{ sl.state(0, li, .conv), sl.state(0, li, .ssm) });
-        }
-        try asyncMany(&.{a.part});
+            try asyncMany(&.{ sl.state(0, li, .conv), sl.state(0, li, .ssm) });
+        } else try asyncMany(&.{a.part});
+        return a.part;
     }
 
     pub fn reduce(p: *Pipeline, j: usize, i: usize) !void {
@@ -415,7 +417,7 @@ fn splitPrompt(m: *Model, st: *const Step, stream: *Array, tail: *Array, mode: p
         }
     }
     errdefer p.checkpoints.finish() catch {};
-    try rs.drive(&p, p.count);
+    try rs.drive(&p, p.count, m.pair_options.hold);
     try p.checkpoints.finish();
     if (prompt == .none) return null;
     const end = if (mode == .split and last_rows == .all) try rs.last(&p.spans[1].g, &m.dist.?, tail.*, null) else tail.*;

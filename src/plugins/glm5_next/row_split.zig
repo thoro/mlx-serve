@@ -6,23 +6,28 @@ const Graph = ops.Graph;
 const Array = mlx.mlx_array;
 const pair = @import("pair.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
-const Mode = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").RowSplit;
+const prefill = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig");
+const Mode = prefill.RowSplit;
+const Hold = prefill.Hold;
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 
 const abi = @import("../../abi/plugin.zig");
 const glm = @import("glm5_next.zig");
 const moe = @import("moe_fused.zig");
 
-pub fn drive(p: anytype, count: usize) !void {
+pub fn drive(p: anytype, count: usize, hold: Hold) !void {
+    var previous: Array = .{};
     try p.rows(0, 0);
     for (0..count) |i| {
-        try p.first(0, i);
+        // Only complete layers after layer zero. A trimmed tail ends with attention alone.
+        const wait = i >= 2 and i / 2 < count / 2 and (hold == .all or (hold == .attention and i % 2 == 0));
+        try p.first(0, i, if (wait) previous else .{});
         try p.rows(1, i);
-        try p.second(0, i);
+        previous = try p.second(0, i);
         try p.reduce(0, i);
-        try p.first(1, i);
+        try p.first(1, i, if (wait) previous else .{});
         try p.rows(0, i + 1);
-        try p.second(1, i);
+        previous = try p.second(1, i);
         try p.reduce(1, i);
     }
     try p.rows(1, count);
@@ -49,7 +54,10 @@ pub const Slice = struct {
 
     fn gather(r: Slice, g: *Graph, d: *const abi.DistOps, x: Array) !Array {
         const local = if (mlx.getShape(x)[0] == r.h) x else try r.own(g, x, 0);
-        const all = try transfer(g, d, try g.contiguous(local), false);
+        return transfer(g, d, try g.contiguous(local), false);
+    }
+
+    fn unpad(r: Slice, g: *Graph, all: Array) !Array {
         if (r.h * 2 == r.n) return all;
         return g.concat(&.{ try g.sliceAxis(all, 0, 0, r.h), try g.sliceAxis(all, 0, r.h + 1, 2 * r.h) }, 0);
     }
@@ -106,7 +114,35 @@ pub const Input = struct {
     ids: ?Array = null,
     weights: Array = .{},
     gemm: fp.Gemm = .baseline,
+    blocks: c_int = 0,
+    top_k: c_int = 0,
+
+    pub fn ready(in: Input, g: *Graph, r: Slice, mode: Mode, previous: Array) !Input {
+        var input = in;
+        if (previous.ctx != null) {
+            const dep = try readOne(g, previous);
+            input.x = try g.adopt(try glm.withDependency(in.x, dep));
+            if (in.ids) |ids| input.ids = try g.adopt(try glm.withDependency(ids, dep));
+        }
+        if (mode == .order) return input;
+        const all = try r.unpad(g, input.x);
+        if (in.blocks == 0) return .{ .x = try g.reshape(all, &.{ 1, r.n, -1 }) };
+        input.x = try planes(g, all, r.n, in.blocks, in.gemm.planes());
+        if (in.top_k != 0) {
+            const off = in.blocks * 33;
+            input.ids = try columns(g, all, off, off + in.top_k);
+            input.weights = try view(g, try columns(g, all, off + in.top_k, off + 2 * in.top_k), .float32);
+        }
+        return input;
+    }
 };
+
+// A slice or mlx_copy can alias the source. Take dispatches a gather, and depends puts
+// it before the projections in the same async eval even when MLX reverses its tape.
+pub fn readOne(g: *Graph, previous: Array) !Array {
+    const zero = try g.adopt(mlx.mlx_array_new_int(0));
+    return g.call(mlx.mlx_take, .{ previous, zero });
+}
 
 pub fn prepare(g: *Graph, m: *trunk.Model, r: Slice, lw: *const trunk.Layer, attn: bool, x: Array, mode: Mode) !Input {
     const n = mlx.getShape(x)[1];
@@ -117,8 +153,7 @@ pub fn prepare(g: *Graph, m: *trunk.Model, r: Slice, lw: *const trunk.Layer, att
             try ops.asyncMany(&.{x});
             return .{ .x = x };
         }
-        const all = try r.gather(g, dist, row);
-        return .{ .x = try g.reshape(all, &.{ 1, r.n, -1 }) };
+        return .{ .x = try r.gather(g, dist, row) };
     }
     const gemm = m.pair_options.gemm(@intCast(r.n), @import("../../mlx/device.zig").naxAvailable());
     const routed = lw.mlp == .moe;
@@ -135,15 +170,12 @@ pub fn prepare(g: *Graph, m: *trunk.Model, r: Slice, lw: *const trunk.Layer, att
     const blocks = @divExact(mlx.getShape(row)[1], 128);
     const record = try records(g, q, n, blocks);
     const data = if (picked) |sel| try g.concat(&.{ record, sel.ids, try view(g, sel.weights, .uint32) }, 1) else record;
-    const all = try r.gather(g, dist, data);
-    var input = Input{ .x = try planes(g, all, r.n, blocks, gemm.planes()), .gemm = gemm };
-    if (picked) |sel| {
-        const off = blocks * 33;
-        const k = mlx.getShape(sel.ids)[1];
-        input.ids = try columns(g, all, off, off + k);
-        input.weights = try view(g, try columns(g, all, off + k, off + 2 * k), .float32);
-    }
-    return input;
+    return .{
+        .x = try r.gather(g, dist, data),
+        .gemm = gemm,
+        .blocks = blocks,
+        .top_k = if (picked) |sel| mlx.getShape(sel.ids)[1] else 0,
+    };
 }
 
 pub fn experts(g: *Graph, m: *trunk.Model, lw: *const trunk.Layer, input: Input) !Array {
@@ -207,18 +239,19 @@ test "glm5_next pair: three sublayers interleave row work and exchanges between 
             p.event(span, i, 'r');
             if (i < 3) p.event(span, i, 'g');
         }
-        pub fn first(p: *@This(), span: usize, i: usize) !void {
+        pub fn first(p: *@This(), span: usize, i: usize, _: Array) !void {
             p.event(span, i, 'f');
         }
-        pub fn second(p: *@This(), span: usize, i: usize) !void {
+        pub fn second(p: *@This(), span: usize, i: usize) !Array {
             p.event(span, i, 's');
+            return .{};
         }
         pub fn reduce(p: *@This(), span: usize, i: usize) !void {
             p.event(span, i, 'x');
         }
     };
     var p: Probe = .{};
-    try drive(&p, 3);
+    try drive(&p, 3, .off);
     const expected = "A0rA0g" ++
         "A0fB0rB0gA0sA0xB0fA1rA1gB0sB0x" ++
         "A1fB1rB1gA1sA1xB1fA2rA2gB1sB1x" ++
@@ -258,4 +291,67 @@ test "glm5_next pair: release expert records keep 1024 code words and 32 scales 
     const data = try g.concat(&.{ try records(&g, q, n, 32), try g.zeros(&.{ n, 16 }, .uint32) }, 1);
     try ops.expectBitEqual(data, want);
     try ops.expectBitEqual(try planes(&g, data, n, 32, true), q);
+}
+
+test "glm5_next pair: hold reads the preceding second half across spans, except layer zero and the trimmed tail" {
+    const Probe = struct {
+        outputs: [14]u8 = undefined,
+        inputs: [14]Array = @splat(.{}),
+        pub fn rows(_: *@This(), _: usize, _: usize) !void {}
+        pub fn first(p: *@This(), j: usize, i: usize, previous: Array) !void {
+            p.inputs[2 * i + j] = previous;
+        }
+        pub fn second(p: *@This(), j: usize, i: usize) !Array {
+            return .{ .ctx = &p.outputs[2 * i + j] };
+        }
+        pub fn reduce(_: *@This(), _: usize, _: usize) !void {}
+
+        fn matches(p: *@This(), hold: Hold) bool {
+            for (p.inputs, 0..) |input, k| {
+                const expected: ?*anyopaque = switch (k) {
+                    4, 5, 8, 9 => if (hold != .off) &p.outputs[k - 1] else null,
+                    6, 7, 10, 11 => if (hold == .all) &p.outputs[k - 1] else null,
+                    else => null,
+                };
+                if (input.ctx != expected) return false;
+            }
+            return true;
+        }
+    };
+    var p: Probe = .{};
+    for (std.enums.values(Hold)) |hold| {
+        try drive(&p, 7, hold);
+        try std.testing.expect(p.matches(hold));
+        p.inputs[4].ctx = &p.outputs[2];
+        try std.testing.expect(!p.matches(hold));
+    }
+}
+
+test "glm5_next pair: evaluating either first half input reads the held part and leaves an unrelated part lazy" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    for ([_]bool{ false, true }) |route| {
+        var g = Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        const x = try g.zeros(&.{ 17, 33 }, .uint32);
+        const ids = try g.zeros(&.{ 17, 8 }, .uint32);
+        const input = Input{ .x = x, .ids = ids };
+        const other = try g.zeros(&.{ 1, 17, 128 }, .bfloat16);
+        const unrelated = try g.zeros(&.{ 1, 17, 128 }, .bfloat16);
+        const held = try input.ready(&g, Slice.init(17, 0), .order, other);
+        const result = if (route) held.ids.? else held.x;
+        try std.testing.expect(!mlx.arrayIsAvailable(other));
+        try ops.asyncMany(&.{result});
+        try ops.eval(result);
+        try std.testing.expect(mlx.arrayIsAvailable(other));
+        try std.testing.expect(!mlx.arrayIsAvailable(unrelated));
+        try ops.expectBitEqual(result, if (route) ids else x);
+        const copy = try readOne(&g, other);
+        try ops.eval(copy);
+        try std.testing.expectEqual(1, mlx.mlx_array_size(copy));
+        const value = mlx.mlx_array_data_bfloat16(copy) orelse return error.NoData;
+        try std.testing.expect(value != mlx.mlx_array_data_bfloat16(other).?);
+    }
 }

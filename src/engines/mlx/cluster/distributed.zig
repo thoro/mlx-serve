@@ -4865,6 +4865,23 @@ test "glm5_next pair: prompt launches and lift reuse reject a mismatched rank" {
     }
 }
 
+test "glm5_next pair: both ranks must agree on attention and all holds" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    const off = env.override(.GLM5_TP_HOLD, "0");
+    defer off.restore();
+    const disabled = h.msg();
+    const attention = env.override(.GLM5_TP_HOLD, "1");
+    defer attention.restore();
+    const held = h.msg();
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(disabled)).checkPair(&cfg));
+    const all = env.override(.GLM5_TP_HOLD, "all");
+    defer all.restore();
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(disabled)).checkPair(&cfg));
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(held)).checkPair(&cfg));
+    try (try Hello.parse(h.msg())).checkPair(&cfg);
+}
+
 test "glm5_next pair: pool and router each require matching ranks" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     const h = Hello{ .avail_mib = 1, .total_mib = 2 };

@@ -473,6 +473,11 @@ fn Pair(comptime Rank: type) type {
             try t.expectEqual(if (mode == .split) @as(usize, if (p.trimmed()) 12 else 16) else 0, p.scatters);
             try t.expectEqual(extra + tail + @intFromBool(scores.len > 0), p.gathers);
             try t.expectEqual(p.sumCalls() + p.gathers, p.calls);
+            if (Rank == Metal and p.options.hold != .off) for (&p.ranks) |*rank| {
+                const m: *const @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+                const expected: u32 = if (mode == .off) 0 else if (p.trimmed()) 4 else 6;
+                try t.expectEqual(if (p.options.hold == .all) expected * 2 else expected, m.pair_calls.holds);
+            };
         }
 
         fn rowMode(p: *Self) RowSplit {
@@ -1355,6 +1360,12 @@ test "glm5_next pair: row split matches all prompt and continuation bytes across
     try expectPromptParity(.split);
 }
 
+test "glm5_next pair: hold preserves every row split prompt and continuation byte on both ranks" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(.hold);
+}
+
 fn expectSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     const p = &pairs[1];
     endInKda(pairs);
@@ -1363,6 +1374,13 @@ fn expectSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
         p.options.row_split = mode;
         for ([_]usize{ 70, 4096, 4097, 8192, 16384 }) |n| try expectGreedyContinuation(pairs, tokens[0..n], 0);
         try expectGreedyContinuation(pairs, tokens[0..8193], 4096);
+    }
+    if (p.options.hold == .attention) {
+        p.options.hold = .all;
+        p.options.row_split = .order;
+        try expectGreedyContinuation(pairs, tokens[0..4096], 0);
+        p.options.hold = .attention;
+        p.options.row_split = .split;
     }
     p.options.last_rows = true;
     try expectGreedyContinuation(pairs, tokens[0..8193], 4096);
@@ -1390,7 +1408,7 @@ fn expectSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     }
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, gates, last, split }) !void {
+fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, gates, last, split, hold }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1410,7 +1428,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
         if (comparison == .rotate and arm == 1) break;
         const rotation = env.override(.GLM5_TP_ROTATE, switch (comparison) {
             .rotate => "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,set+select",
-            .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,both+select,both+select" else "",
+            .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,both+select,both+select,set+select+last" else "",
             else => "",
         });
         defer rotation.restore();
@@ -1424,6 +1442,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             .options = .{
                 .bf16 = true,
                 .overlap = true,
+                .hold = if (comparison == .hold and arm == 1) .attention else .off,
                 .no_drain = comparison != .pipeline or arm == 1,
                 .checkpoint_order = switch (comparison) {
                     .pipeline => false,
@@ -1450,7 +1469,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
     var tokens: [16384]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
-    if (comparison == .split) return expectSplit(&pairs, &tokens);
+    if (comparison == .split or comparison == .hold) return expectSplit(&pairs, &tokens);
     if (comparison == .last) return expectLastRows(&pairs, &tokens);
     if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
     if (comparison == .gates) {
@@ -1502,6 +1521,15 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
                 try t.expectEqual(10 + i, m.pair_rotation.n);
                 try t.expectEqual(1 + i, m.pair_calls.dsa_select);
             }
+        }
+        for (&pairs) |*p| try resetPair(p);
+        pairs[1].options.row_split = .off;
+        try expectPromptChunk(&pairs, tokens[0..4096], 1);
+        for (&pairs[1].ranks) |*rank| {
+            const m: *const Model = @ptrCast(@alignCast(rank.model));
+            try t.expect(m.pair_options.last_rows and m.pair_options.wide_groups);
+            try t.expectEqual(1, m.pair_calls.dsa_select);
+            try t.expectEqual(5, m.pair_calls.wide_norm);
         }
         return;
     }
