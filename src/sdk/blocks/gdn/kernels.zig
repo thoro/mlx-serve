@@ -262,10 +262,12 @@ fn getGdnCudaKernel(comptime vectorized: bool, comptime capture_seq: bool) !mlx.
     return k;
 }
 
-/// Dv rows per warp: a prefill-length recurrence shares each step's loads over 16 rows (fastest of
-/// 1-16 on GB10); a decode step keeps one row per warp for the parallelism.
-fn gdnCudaRowsPerWarp(t_len: c_int, dv: c_int) c_int {
-    return if (t_len >= 64 and @rem(dv, 64) == 0) 16 else 1;
+/// A short recurrence needs the parallelism of one row per warp. On GB10 a
+/// half warp covers four 128-wide rows while preserving the full warp's XOR tree.
+fn gdnCudaRowsPerWarp(t_len: c_int, dk: c_int, dv: c_int) c_int {
+    if (t_len < 64 or @rem(dv, 64) != 0) return 1;
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    return if (cc[0] == 12 and cc[1] == 1 and dk == 128 and dv == 128) 8 else 16;
 }
 
 /// Test seam: rows per warp for `gdnRecurCuda` (null = `gdnCudaRowsPerWarp`).
@@ -296,7 +298,7 @@ pub fn gdnRecurCuda(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: ml
     }
     const state_shape = [_]c_int{ b, hv, dv, dk };
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &state_shape, 4, state_dtype));
-    const rpw = gdn_cuda_rows_per_warp orelse gdnCudaRowsPerWarp(t_len, dv);
+    const rpw = gdn_cuda_rows_per_warp orelse gdnCudaRowsPerWarp(t_len, dk, dv);
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, 32, @divExact(dv, rpw), b * hv));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, 32, 4, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "RPW", rpw));
@@ -688,14 +690,15 @@ test "gdnRecurCuda matches the op-chain recurrence and is no worse against f64 t
     try std.testing.expect(sse[0] <= sse[1] and sse[2] <= sse[3]);
 }
 
-test "gdnRecurCuda: four and sixteen Dv rows per warp are bit-identical to one (scalar and per-channel gates, with capture)" {
+test "gdnRecurCuda: prefill rows per warp are bit-identical to one (scalar and per-channel gates, with capture)" {
     if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    try expectGdnCudaRows(77, 2, 4, true);
+}
+
+fn expectGdnCudaRows(T: c_int, Hk: c_int, Hv: c_int, with_capture: bool) !void {
     const s = mlx.gpuStream();
     defer gdn_cuda_rows_per_warp = null;
     const B: c_int = 1;
-    const T: c_int = 77;
-    const Hk: c_int = 2;
-    const Hv: c_int = 4;
     const Dk: c_int = 128;
     const Dv: c_int = 128;
     var key = mlx.mlx_array_new();
@@ -714,13 +717,14 @@ test "gdnRecurCuda: four and sixteen Dv rows per warp are bit-identical to one (
         _ = mlx.mlx_array_free(a);
     };
     for ([_]bool{ false, true }) |vec| for ([_]bool{ false, true }) |cap| {
+        if (cap and !with_capture) continue;
         const g = if (vec) arrs[5] else arrs[3];
-        var runs: [3]GdnOpsResult = undefined;
+        var runs: [4]GdnOpsResult = undefined;
         var n_runs: usize = 0;
         defer for (runs[0..n_runs]) |r| for ([_]mlx.mlx_array{ r.y, r.state, r.state_seq }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
-        for ([_]c_int{ 1, 4, 16 }) |rpw| {
+        for ([_]c_int{ 1, 4, 8, 16 }) |rpw| {
             gdn_cuda_rows_per_warp = rpw;
             runs[n_runs] = (try gdnRecurCuda(s, arrs[0], arrs[1], arrs[2], g, arrs[3], arrs[4], vec, cap, .bfloat16)) orelse return error.Declined;
             n_runs += 1;
@@ -728,16 +732,21 @@ test "gdnRecurCuda: four and sixteen Dv rows per warp are bit-identical to one (
         for (runs[1..]) |r| {
             for ([_][2]mlx.mlx_array{ .{ runs[0].y, r.y }, .{ runs[0].state, r.state }, .{ runs[0].state_seq, r.state_seq } }) |pair| {
                 if (pair[0].ctx == null) continue;
-                var eq = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(eq);
-                try mlx.check(mlx.mlx_array_equal(&eq, pair[0], pair[1], false, s));
-                try mlx.check(mlx.mlx_array_eval(eq));
-                var same = false;
-                try mlx.check(mlx.mlx_array_item_bool(&same, eq));
-                try std.testing.expect(same);
+                try @import("../../../mlx/ops.zig").expectBitEqual(pair[1], pair[0]);
             }
         }
     };
+}
+
+test "gdnRecurCuda: GB10 uses eight rows per warp for prefill, one for decode" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    try testing.expectEqual(1, gdnCudaRowsPerWarp(1, 128, 128));
+    try testing.expectEqual(1, gdnCudaRowsPerWarp(63, 128, 128));
+    try testing.expectEqual(16, gdnCudaRowsPerWarp(512, 64, 128));
+    for ([_]c_int{ 64, 475, 2048 }) |t| {
+        try testing.expectEqual(8, gdnCudaRowsPerWarp(t, 128, 128));
+        try expectGdnCudaRows(t, 16, 32, false);
+    }
 }
 
 test "gdnGateChain matches g = exp(-exp(A_log) * softplus(a + dt_bias))" {

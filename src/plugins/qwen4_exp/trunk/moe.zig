@@ -65,6 +65,7 @@ const verifyExpertReuse = verify_kernels.verifyExpertReuse;
 const verifyIndexedExpertInput = verify_kernels.verifyIndexedExpertInput;
 const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const moe = @import("../../../sdk/bases/blocks/moe.zig");
 const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 const applyClosure = @import("../../../engines/mlx/compiled.zig").applyClosure;
 
@@ -508,6 +509,25 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
         moe_reduced = true;
         cost_arm = 1;
+    } else if (B * S > 1 and mlx.cudaAvailable() and affine4Eligible(cfg, gate_qp, up_qp, down_qp) and
+        !has_gate_scale and mw.up_expert_scale.ctx == null and cudaAffineBanks(self.s, mw))
+    {
+        // Keep Qwen4's routes and shared gate, but share the SDK's direct and mapped gathers.
+        const banks: moe.Moe.Weights = .{
+            .router = .{},
+            .route = .softmax,
+            .top_k = K,
+            .experts = @intCast(cfg.num_experts),
+            .gate = .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b, .qp = gate_qp },
+            .up = .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b, .qp = up_qp },
+            .down = .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b, .qp = down_qp },
+        };
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const sum = try moe.routedSum(&banks, &g, expert_x, inds, norm_scores);
+        try mlx.check(mlx.mlx_array_set(&down_out, sum));
+        moe_reduced = true;
+        cost_arm = 2;
     } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         cost_arm = 2;
@@ -1083,6 +1103,13 @@ fn affine4Eligible(cfg: anytype, gate_qp: anytype, up_qp: anytype, down_qp: anyt
         if (down_qp.mode != .affine or down_qp.bits != gate_qp.bits or down_qp.group_size != gate_qp.group_size) return false;
     }
     return true;
+}
+
+fn cudaAffineBanks(s: mlx.mlx_stream, mw: *const MoeMlpWeights) bool {
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    return cc[0] == 12 and cc[1] == 1 and mlx.streamOnGpuDevice(s) and
+        mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
+        mw.switch_gate_b.ctx != null and mw.switch_up_b.ctx != null and mw.switch_down_b.ctx != null;
 }
 
 /// The fused-rows MoE arm at decode (B >= 2). It runs ahead of the sorted
