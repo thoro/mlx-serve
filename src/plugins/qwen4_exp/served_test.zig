@@ -1043,3 +1043,111 @@ test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to 
     try testing.expect(out.logits.ctx != null);
     try mlx.check(mlx.mlx_array_eval(out.logits));
 }
+
+test "qwen4_exp CUDA: GB10 DFlash dense verify projections match single-row gemv bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const p = try Pair.open(.bf16, 43);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    trunk.config.modelopt = true;
+    trunk.config.dflash_bound = true;
+    trunk.spec_capture_ssm = true;
+    const none = Array{ .ctx = null };
+    // [out, in] for the router, shared expert, attention, recurrence, PLE and head.
+    for ([_][2]c_int{ .{ 256, 2048 }, .{ 512, 2048 }, .{ 2048, 512 }, .{ 640, 2048 }, .{ 1, 2048 }, .{ 4, 8192 }, .{ 256, 8192 }, .{ 8192, 256 }, .{ 8192, 2048 }, .{ 32, 2048 }, .{ 4096, 2048 }, .{ 2048, 4096 }, .{ 2048, 2048 }, .{ 248320, 2048 } }) |shape| {
+        var g = ops.Graph.init(testing.allocator, trunk.s);
+        defer g.deinit();
+        const key = try g.call(mlx.mlx_random_key, .{@as(u64, 42)});
+        const w = try g.call(mlx.mlx_random_normal, .{ &shape, 2, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+        const wt = try g.transpose(w, &.{ 1, 0 });
+        const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 16, shape[1] }, 3, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+        var rows: [16]Array = undefined;
+        for (&rows, 0..) |*row, i| row.* = try g.matmul(try g.sliceAxis(x, 1, @intCast(i), @intCast(i + 1)), wt);
+        const serial = try g.concat(&rows, 1);
+        for (2..17) |m| {
+            const block = try g.sliceAxis(x, 1, 0, @intCast(m));
+            const got = try g.adopt(try trunk.qmatmul(block, wt, none, none));
+            try ops.expectBitEqual(got, try g.sliceAxis(serial, 1, 0, @intCast(m)));
+        }
+    }
+}
+
+test "qwen4_exp CUDA: GB10 DFlash target rows match serial logits (QWEN4_TEST_MODEL)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    const dir = @import("../../env.zig").span(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    var cfg = try model.parseConfig(testing.io, a, dir);
+    defer cfg.deinit(a);
+    if (!cfg.modelopt or !cfg.isQwen4()) return error.SkipZigTest;
+    const dq = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
+    const old = dq.decode_attn_quant_override;
+    defer dq.decode_attn_quant_override = old;
+    for ([_]bool{ false, true }) |quant| {
+        cfg.lm_head_mxfp8_override = quant;
+        dq.decode_attn_quant_override = quant;
+        var x = try driver.load(testing.io, a, &cfg, dir, mlx.gpuStream());
+        defer x.deinit();
+        x.config.dflash_bound = true;
+        try expectVerifyRows(&x, &.{ 17, 7, 42, 75, 12, 9, 23, 36, 44, 99, 123 });
+        try expectVerifyRows(&x, &@as([252]i32, @splat(177)));
+        try expectVerifyRows(&x, &@as([2047]i32, @splat(122)));
+    }
+}
+
+fn expectVerifyRows(x: *Transformer, prefix: []const i32) !void {
+    const entry = @import("../../engines/mlx/ssm/entry.zig");
+    const a = testing.allocator;
+    var serial: Slot = undefined;
+    try serial.init(x.config.num_hidden_layers);
+    defer serial.deinit(x);
+    var verify: Slot = undefined;
+    try verify.init(x.config.num_hidden_layers);
+    defer verify.deinit(x);
+    for ([_]*Slot{ &serial, &verify }) |slot| {
+        var g = ops.Graph.init(a, x.s);
+        defer g.deinit();
+        try ops.eval(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, prefix))));
+    }
+    const ids = [_]i32{ 25, 641, 281, 198, 332, 11, 72, 9482, 739, 4, 8736, 948, 755, 11, 12, 14 };
+    for (2..17) |requested| {
+        const m = 1 + @import("../../engines/mlx/spec/dflash.zig").limitDrafts(x, &verify.ctx, @intCast(requested - 1));
+        verify.ctx.capture_ssm_seq = m > 1;
+        var g = ops.Graph.init(a, x.s);
+        defer g.deinit();
+        const kept = if (requested == 3 or requested == 15) @max(1, m / 2) else m;
+        var rows: [ids.len]Array = undefined;
+        for (rows[0..kept], 0..) |*row, i| row.* = try g.adopt(try x.forwardWith(&serial.ctx, try tokens(&g, ids[i..][0..1])));
+        const want = try g.concat(rows[0..kept], 1);
+        const step = verify.kv.step;
+        const got = try g.adopt(try x.forwardWith(&verify.ctx, try tokens(&g, ids[0..m])));
+        defer for (verify.ssm) |*e| entry.ssmFreeSpecCapture(e);
+        try ops.expectBitEqual(try g.sliceAxis(got, 1, 0, @intCast(kept)), want);
+        if (kept < m) {
+            try verify.kv.truncate(serial.off, x.s);
+            verify.kv.step = step;
+            for (verify.ssm) |*e| try entry.ssmRollbackFromCapture(e, @intCast(kept - 1), @intCast(m), x.s);
+            verify.off = serial.off;
+        }
+    }
+}
+
+test "qwen4_exp CUDA: GB10 DFlash attention matches decode with a spare page after the KV buffer" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 82)});
+    const q = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 16, 1, 256 }, 4, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const cap = 512;
+    const n = 2 * cap * 256;
+    try mlx.check(mlx.mlx_clear_cache());
+    const kv = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{n}, 1, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 1), key });
+    const padded = try g.concat(&.{ kv, try g.zeros(&.{8192}, .bfloat16) }, 0);
+    const shape = [_]c_int{ 1, 2, cap, 256 };
+    const exact = try g.reshape(kv, &shape);
+    const spare = try g.reshape(try g.sliceAxis(padded, 0, 0, n), &shape);
+    for ([_]c_int{ 255, 256, 257, 512 }) |length| {
+        const a = try g.sliceAxis(exact, 2, 0, length);
+        const b = try g.sliceAxis(spare, 2, 0, length);
+        try ops.expectBitEqual(try g.sdpa(q, a, a, 0.0625, .none), try g.sdpa(q, b, b, 0.0625, .none));
+    }
+}
