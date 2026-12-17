@@ -379,7 +379,9 @@ fn exchange(d: abi.DistOps, gather: bool, bytes: []align(4) u8) !void {
     @memcpy(values, @as([*]const f32, @ptrCast(@alignCast(out.ctx.?)))[0..values.len]);
 }
 
-const Fault = enum { none, missing, late, swapped };
+const Fault = enum { none, missing, late, swapped, shifted, codes };
+const Collective = enum { sum, gather, scatter };
+const RowSplit = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").RowSplit;
 const fiber = std.Io.fiber;
 
 /// The two forwards yield at DistOps calls on one thread. Only the test host reads back partials.
@@ -394,7 +396,10 @@ fn Pair(comptime Rank: type) type {
         reverse_rows: bool = false,
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
-        pending_gather: bool = false,
+        pending_kind: Collective = .sum,
+        scatters: usize = 0,
+        gathers: usize = 0,
+        planted: bool = false,
         rank: usize = 0,
         done: bool = false,
         tokens: []const u32 = &.{},
@@ -408,7 +413,7 @@ fn Pair(comptime Rank: type) type {
         other: anyerror!void = undefined,
 
         fn ops(p: *Self, rank: u32) abi.DistOps {
-            return .{ .ctx = p, .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
+            return .{ .ctx = p, .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather, .sum_scatter = &scatter };
         }
 
         // Keep caller-saved registers (including x18 on Linux arm64) out of the fiber switch.
@@ -447,6 +452,9 @@ fn Pair(comptime Rank: type) type {
             p.tokens = tokens;
             p.done = false;
             p.calls = 0;
+            p.scatters = 0;
+            p.gathers = 0;
+            p.planted = false;
             const end = @intFromPtr(p.stack.ptr) + p.stack.len;
             p.contexts[1] = switch (@import("builtin").cpu.arch) {
                 .aarch64 => .{ .sp = end, .fp = 0, .pc = @intFromPtr(&worker) },
@@ -459,7 +467,17 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(scores), std.mem.sliceAsBytes(p.other_logits));
-            try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
+            const mode = p.rowMode();
+            const extra: usize = if (mode == .exchange or mode == .split) (if (p.trimmed()) @as(usize, 14) else 16) else 0;
+            const tail: usize = @intFromBool(mode == .split and scores.len > 0);
+            try t.expectEqual(if (mode == .split) @as(usize, if (p.trimmed()) 12 else 16) else 0, p.scatters);
+            try t.expectEqual(extra + tail + @intFromBool(scores.len > 0), p.gathers);
+            try t.expectEqual(p.sumCalls() + p.gathers, p.calls);
+        }
+
+        fn rowMode(p: *Self) RowSplit {
+            if (Rank != Metal or p.ranks[0].want_hidden or p.other_logits.len == p.tokens.len) return .off;
+            return p.options.rowMode(@intCast(p.tokens.len), .last_row);
         }
 
         fn trimmed(p: *Self) bool {
@@ -474,24 +492,30 @@ fn Pair(comptime Rank: type) type {
         }
 
         fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
-            return call(ctx, x, out, false);
+            return call(ctx, x, out, .sum);
         }
 
         fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
-            return call(ctx, x, out, true);
+            return call(ctx, x, out, .gather);
         }
 
-        fn call(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array, concat: bool) abi.Verdict {
+        fn scatter(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            return call(ctx, x, out, .scatter);
+        }
+
+        fn call(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array, kind: Collective) abi.Verdict {
             const p: *Self = @ptrCast(@alignCast(ctx.?));
-            p.arrive(x, out, concat) catch |err| return .named(.failed, @errorName(err));
+            p.arrive(x, out, kind) catch |err| return .named(.failed, @errorName(err));
             return .ok;
         }
 
-        fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
+        fn arrive(p: *Self, x: abi.Array, out: *abi.Array, kind: Collective) !void {
+            const concat = kind == .gather;
+            const scheduled = p.rowMode() != .off;
             const i = p.calls;
             const sums = p.sumCalls();
             if (p.fail_at == i) return error.PlantedCollective;
-            if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
+            if (p.done or (!scheduled and (i > sums or concat != (i == sums)))) return error.BadOrder;
             const split = p.options.split(@intCast(p.tokens.len));
             const profiled = p.options.profile and p.tokens.len > 1;
             const barrier = profiled and !concat and i % 2 == 0;
@@ -502,25 +526,50 @@ fn Pair(comptime Rank: type) type {
             if (p.rank == 0) {
                 p.pending_out = out;
                 p.pending = x;
-                p.pending_gather = concat;
+                p.pending_kind = kind;
                 p.swap();
                 if (p.done or p.pending != null) return error.BadOrder;
                 if (p.device != null) return;
             } else {
-                if (p.pending_gather != concat) return error.BadOrder;
+                if (p.pending_kind != kind) return error.BadOrder;
+                p.gathers += @intFromBool(concat);
+                p.scatters += @intFromBool(kind == .scatter);
                 // Wide prompts keep both ranks lazy. A host read of every sum would fence the checkpoints.
-                if (p.device) |s| {
+                if (p.device != null) {
                     const a: mlx.mlx_array = .{ .ctx = (p.pending orelse return error.BadOrder).ctx };
-                    const b: mlx.mlx_array = .{ .ctx = x.ctx };
-                    for ([_]mlx.mlx_array{ a, b }) |v| {
-                        try t.expectEqual(len, mlx.mlx_array_size(v));
-                        try t.expectEqual(if (concat or narrow) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(v));
+                    var b: mlx.mlx_array = .{ .ctx = x.ctx };
+                    const sh = mlx.getShape(a);
+                    try t.expectEqualSlices(c_int, sh, mlx.getShape(b));
+                    try t.expectEqual(mlx.mlx_array_dtype(a), mlx.mlx_array_dtype(b));
+                    if (!scheduled) {
+                        try t.expectEqual(len, mlx.mlx_array_size(a));
+                        try t.expectEqual(if (concat or narrow) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(a));
                     }
-                    var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, s);
+                    const cpu = mlx.mlx_default_cpu_stream_new();
+                    defer _ = mlx.mlx_stream_free(cpu);
+                    var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, cpu);
                     defer g.deinit();
+                    if (p.fault == .codes and p.gathers == 16 and concat and sh.len == 2 and sh[1] == 37) {
+                        const row = try g.sliceAxis(b, 0, sh[0] - 1, sh[0]);
+                        const corrupt = try g.concat(&.{ try g.sliceAxis(row, 1, 32, 33), try g.sliceAxis(row, 1, 1, 32), try g.sliceAxis(row, 1, 0, 1), try g.sliceAxis(row, 1, 33, 37) }, 1);
+                        b = try g.concat(&.{ try g.sliceAxis(b, 0, 0, sh[0] - 1), corrupt }, 0);
+                        p.planted = true;
+                    }
                     const y = if (concat) try g.concat(&.{ a, b }, 0) else try g.add(a, b);
-                    p.pending_out.* = .{ .ctx = g.escape(y).ctx };
-                    out.* = .{ .ctx = g.escape(y).ctx };
+                    var left_out = y;
+                    var right_out = y;
+                    if (kind == .scatter) {
+                        try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(a));
+                        const h = @divExact(sh[0], 2);
+                        left_out = try g.sliceAxis(y, 0, 0, h);
+                        right_out = try g.sliceAxis(y, 0, h, 2 * h);
+                        if (p.fault == .shifted and p.scatters == 16) {
+                            right_out = try g.concat(&.{ try g.sliceAxis(right_out, 0, 1, h), try g.sliceAxis(right_out, 0, 0, 1) }, 0);
+                            p.planted = true;
+                        }
+                    }
+                    p.pending_out.* = .{ .ctx = g.escape(left_out).ctx };
+                    out.* = .{ .ctx = g.escape(right_out).ctx };
                     p.calls += 1;
                     p.pending = null;
                     p.swap();
@@ -624,7 +673,7 @@ test "glm5_next pair: host sums and gather match uncut logits, F64 and greedy ov
         try t.expectEqual(tokens[i + 1], try greedy(logits[i]));
     }
     const stack = try a.alignedAlloc(u8, .@"16", 2 << 20);
-    for (std.enums.values(Fault)) |fault| {
+    for ([_]Fault{ .none, .missing, .late, .swapped }) |fault| {
         var pair: Pair(Scalar(f32)) = .{ .ranks = undefined, .stack = stack, .fault = fault };
         for (&pair.ranks, parts, 0..) |*m, pack, r| {
             m.* = .{ .pack = pack, .state = try newState(a), .dist = pair.ops(@intCast(r)) };
@@ -1162,7 +1211,7 @@ fn expectRotation(pair: *Pair(Metal), tokens: []const u32) !void {
         try t.expect(m.layers[3].pair_router != null and m.layers[3].ffn_hc.?.pair_fn != null);
         @constCast(m.c).dsa_index_topk = 2048;
     }
-    for (std.enums.values(Arm), 0..) |arm, i| {
+    for (std.enums.values(Arm)[0..10], 0..) |arm, i| {
         try resetPair(pair);
         try pair.run(tokens, if (i == 0) reference else actual);
         if (i != 0) try t.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(actual));
@@ -1254,7 +1303,48 @@ fn expectLastRows(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     for (&pairs[1].ranks) |*rank| try t.expect(!mlx.arrayIsAvailable(rank.slot.ssm[3].ssm_state));
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, last }) !void {
+test "glm5_next pair: row split matches all prompt and continuation bytes across both ranks" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(.split);
+}
+
+fn expectSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
+    const p = &pairs[1];
+    endInKda(pairs);
+    p.options.min_span = 34;
+    for ([_]RowSplit{ .order, .exchange, .split }) |mode| {
+        p.options.row_split = mode;
+        for ([_]usize{ 70, 4096, 4097, 8192, 16384 }) |n| try expectGreedyContinuation(pairs, tokens[0..n], 0);
+        try expectGreedyContinuation(pairs, tokens[0..8193], 4096);
+    }
+    p.options.last_rows = true;
+    try expectGreedyContinuation(pairs, tokens[0..8193], 4096);
+    try expectGreedyContinuation(pairs, tokens[0..70], 0);
+    for (pairs) |*q| try resetPair(q);
+    try expectPromptChunk(pairs, tokens[0..70], 70);
+    p.options.last_rows = false;
+    for (pairs) |*q| try resetPair(q);
+    const baseline = try pairs[0].last(tokens[0..70]);
+    for ([_]Fault{ .shifted, .codes }) |fault| {
+        try resetPair(p);
+        p.fault = fault;
+        const wrong = try p.last(tokens[0..70]);
+        try t.expect(p.planted);
+        try t.expect(!std.mem.eql(u8, std.mem.asBytes(&baseline), std.mem.asBytes(&wrong)));
+    }
+    p.fault = .none;
+    // The first two gathers, then A's scatter, the next gather and B's scatter.
+    for ([_]usize{ 0, 1, 2, 4 }) |i| {
+        try resetPair(p);
+        p.fail_at = i;
+        try t.expectError(error.GlmCollectiveFailed, p.last(tokens[0..70]));
+        try t.expectError(error.GlmCollectiveFailed, p.other);
+        try t.expectEqual(i, p.calls);
+    }
+}
+
+fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, last, split }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1285,7 +1375,7 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
                 .bf16 = true,
                 .overlap = true,
                 .no_drain = comparison != .pipeline or arm == 1,
-                .checkpoint_order = comparison == .last or comparison == .kernels or comparison == .reuse or comparison == .rotate or (comparison == .order and arm == 1),
+                .checkpoint_order = comparison == .split or comparison == .last or comparison == .kernels or comparison == .reuse or comparison == .rotate or (comparison == .order and arm == 1),
                 .direct = direct,
                 .tiled = direct,
                 .split_banks = true,
@@ -1303,9 +1393,10 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             loaded += 1;
         }
     }
-    var tokens: [8192 + 35]u32 = undefined;
+    var tokens: [16384]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .split) return expectSplit(&pairs, &tokens);
     if (comparison == .last) return expectLastRows(&pairs, &tokens);
     if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
     if (comparison == .reuse) {

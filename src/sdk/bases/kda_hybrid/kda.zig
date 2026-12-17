@@ -82,7 +82,7 @@ fn softplusGate(m: *const Model, A_log: Array, a: Array, dt_bias: Array) !Array 
 pub fn forward(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool) !Array {
     if (m.serial_rows and capture and batch == 1 and !la.in.built() and e.initialized and e.conv_state.ctx != null and e.ssm_state.ctx != null)
         return serialRows(m, x, la, e, seq_len);
-    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null, null);
+    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null, null, false);
 }
 
 /// A model plugin's own stages of a KDA layer's forward (`trunk.KdaConsts.stages`, set after load). Each runs where its
@@ -179,7 +179,7 @@ fn serialRows(m: *Model, x: Array, la: *const Kda, e: *Entry, seq_len: c_int) !A
         var row: [4]Array = @splat(.{ .ctx = null });
         defer for (row) |t| free(t);
         for (&row, all) |*o, t| o.* = try rowOf(t, r, s);
-        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] }, null);
+        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] }, null, false);
         defer _ = mlx.mlx_array_free(y);
         _ = mlx.mlx_vector_array_append_value(ys, y);
         _ = mlx.mlx_vector_array_append_value(states, e.ssm_state);
@@ -232,12 +232,12 @@ pub fn repeatRow(s: mlx.mlx_stream, a: *Array, row: c_int) !void {
     try mlx.check(mlx.mlx_array_set(a, full));
 }
 
-pub fn promptTail(m: *Model, x: Array, la: *const Kda, e: *Entry, keep: Keep) !Array {
-    return forwardWith(m, x, la, e, 1, mlx.getShape(x)[1], true, false, null, keep);
+pub fn prompt(m: *Model, x: Array, la: *const Kda, e: *Entry, keep: ?Keep, ordered: bool) !Array {
+    return forwardWith(m, x, la, e, 1, mlx.getShape(x)[1], true, false, null, keep, ordered);
 }
 
 /// `forward`'s body; `given`: a row's projections, its out projection left to the caller.
-fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, keep: ?Keep) !Array {
+fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, keep: ?Keep, ordered: bool) !Array {
     const s = m.s;
     const c = m.c;
     const num_k_heads: c_int = @intCast(c.linear_num_key_heads);
@@ -331,6 +331,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         free(in_all);
         in_all = .{ .ctx = null };
     }
+    if (ordered) try ops.asyncMany(&.{ qkv, z_proj, a_proj, b_proj });
     if (m.profile) |p| try p.mark(.kda_projection, &.{ qkv, z_proj, a_proj, b_proj });
     if (m.kda.q_scale.ctx == null) {
         const inv: f32 = 1.0 / @as(f32, @floatFromInt(c.linear_key_head_dim));

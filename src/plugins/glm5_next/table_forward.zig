@@ -8,6 +8,8 @@ const std = @import("std");
 const Logits = @import("../../abi/plugin.zig").Logits;
 const mlx = @import("../../mlx/ffi.zig");
 const pair = @import("pair.zig");
+const rs = @import("row_split.zig");
+const prefill = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig");
 const glm5 = @import("glm5_next.zig");
 const slots_mod = @import("../../sdk/bases/kda_hybrid/slots.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
@@ -183,6 +185,8 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         @import("../../mlx/device.zig").naxAvailable();
     const n_layers = cfg.num_hidden_layers;
     const last_rows = m.pair_options.lastRows(@intCast(seq_len), prompt, m.layers[n_layers - 1].mixer == .kda);
+    const row_mode = m.pair_options.rowMode(@intCast(seq_len), prompt);
+    if (row_mode != .off) return splitPrompt(m, st, &stream, &tail, row_mode, last_rows, prompt.?, keep_lift);
     var ready: [2]Ready = @splat(.{});
     defer for (&ready) |*r| {
         if (r.mix) |a| _ = mlx.mlx_array_free(a);
@@ -251,6 +255,173 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
     return try finalHidden(m, stream, tail, prompt == .last_row);
 }
 
+const Span = struct {
+    stream: *Array,
+    slice: rs.Slice,
+    g: @import("../../mlx/ops.zig").Graph,
+    ready: Ready = .{},
+    gates: ?glm5.Collapsed = null,
+    input: rs.Input = undefined,
+    part: Array = .{},
+    sum: Array = .{},
+
+    fn deinit(a: *Span) void {
+        if (a.ready.mix) |mix| _ = mlx.mlx_array_free(mix);
+        if (a.ready.normed) |*c| c.deinit();
+        if (a.gates) |*c| c.deinit();
+        a.g.deinit();
+    }
+};
+
+const Pipeline = struct {
+    m: *Model,
+    st: *const Step,
+    mode: prefill.RowSplit,
+    last_rows: prefill.Options.LastRows,
+    no_output: bool,
+    keep_lift: bool,
+    lift: LiftCache = .{},
+    spans: [2]Span,
+    count: usize,
+    checkpoints: Checkpoints(Checkpoint) = .{ .ordered = true },
+    window: usize = 0,
+
+    fn trimmed(p: *Pipeline, i: usize) bool {
+        return p.last_rows != .all and i + 1 == p.count;
+    }
+
+    fn keep(p: *Pipeline, j: usize, i: usize) ?kda.Keep {
+        if (!p.trimmed(i)) return null;
+        return if (j == 0 or p.no_output) .none else keepRow(p.spans[j].slice.n);
+    }
+
+    fn checkpoint(p: *Pipeline, i: usize) !void {
+        const last = i == p.count;
+        const end = if (last) p.m.layers.len else i / 2;
+        if (!last and (i == 0 or i % 2 != 0 or p.st.eval_every == 0 or end % p.st.eval_every != 0)) return;
+        const trim = last and p.last_rows != .all;
+        const a: Array = if (trim) .{} else p.spans[0].stream.*;
+        const b: Array = if (trim and p.no_output) .{} else p.spans[1].stream.*;
+        const batch = try Checkpoint.init(p.m, p.st.slots, p.window, end, a, b, p.no_output);
+        try p.checkpoints.push(batch, last, if (trim) null else a);
+        p.window = end;
+    }
+
+    fn finishTail(p: *Pipeline, a: *Span, li: usize) !void {
+        const m = p.m;
+        const c = &a.gates.?;
+        var row = a.slice.n - 1;
+        if (p.mode == .split) {
+            const last = try rs.last(&a.g, &m.dist.?, a.stream.*, c);
+            try mlx.check(mlx.mlx_array_set(a.stream, last));
+            row = 0;
+        }
+        try expandTail(m, a.stream, c, a.sum, row);
+        var deferred: ?glm5.Deferred = null;
+        try sublayer(m, p.st, a.stream, &deferred, &a.ready, &m.layers[li], false, li, 1, kda.copies, true);
+    }
+
+    // Consume this span's preceding sum only after the other span has submitted independent work.
+    pub fn rows(p: *Pipeline, j: usize, i: usize) !void {
+        const a = &p.spans[j];
+        const m = p.m;
+        if (i != 0) {
+            const li = (i - 1) / 2;
+            if (p.trimmed(i - 1)) {
+                if (j == 1 and !p.no_output) try p.finishTail(a, li);
+            } else {
+                try expandRows(m, a.stream, &a.ready, &m.layers[li], i % 2 == 1, li, a.sum, &a.gates.?);
+            }
+            a.gates.?.deinit();
+            a.gates = null;
+            a.g.deinit();
+            a.g = .init(std.heap.c_allocator, m.s);
+        }
+        if (j == 1) try p.checkpoint(i);
+        if (i == p.count) return;
+        const lw = &m.layers[i / 2];
+        a.gates = try prepareRows(m, a.stream.*, &a.ready, lw, i % 2 == 0);
+        a.input = try rs.prepare(&a.g, m, a.slice, lw, i % 2 == 0, a.gates.?.x, p.mode);
+    }
+
+    // Build the whole lazy branch. Only the projections or gate/up are submitted here.
+    pub fn first(p: *Pipeline, j: usize, i: usize) !void {
+        const m = p.m;
+        const a = &p.spans[j];
+        const lw = &m.layers[i / 2];
+        if (i % 2 != 0) {
+            var g = a.g.scope();
+            defer g.deinit();
+            a.part = try a.g.adopt(g.escape(try rs.experts(&g, m, lw, a.input)));
+            return;
+        }
+        var sl = p.st.slots;
+        const position = [_]u32{sl.positions[0] + if (j == 1) @as(u32, @intCast(p.spans[0].slice.n)) else 0};
+        sl.positions = &position;
+        const part = switch (lw.mixer) {
+            .kda => try promptKda(m, sl, a.input.x, lw, i / 2, p.keep(j, i), true),
+            .dsa => |*d| try dsaSpan(m, sl, 0, a.input.x, d, @intCast(i / 2), 1, a.slice.n, if (p.keep_lift) &p.lift else null, true),
+            .mla => return error.GlmLayerIsMla,
+        };
+        a.part = if (part.ctx != null) try a.g.adopt(part) else .{};
+        if (j == 1 and lw.mixer == .dsa) {
+            m.pair_calls.kept_lifts += @intFromBool(p.lift.reused);
+            p.lift.deinit();
+            p.lift = .{};
+        }
+    }
+
+    pub fn second(p: *Pipeline, j: usize, i: usize) !void {
+        const a = &p.spans[j];
+        const asyncMany = @import("../../mlx/ops.zig").asyncMany;
+        if (a.part.ctx == null) {
+            const sl = p.st.slots;
+            const li: u32 = @intCast(i / 2);
+            return asyncMany(&.{ sl.state(0, li, .conv), sl.state(0, li, .ssm) });
+        }
+        try asyncMany(&.{a.part});
+    }
+
+    pub fn reduce(p: *Pipeline, j: usize, i: usize) !void {
+        const a = &p.spans[j];
+        if (a.part.ctx == null) return;
+        a.sum = if (p.trimmed(i))
+            try pair.sum(&a.g, p.m, a.part, kda.copies)
+        else
+            try a.slice.sum(&a.g, p.m, a.part, p.mode);
+    }
+};
+
+fn splitPrompt(m: *Model, st: *const Step, stream: *Array, tail: *Array, mode: prefill.RowSplit, last_rows: prefill.Options.LastRows, prompt: Logits, keep_lift: bool) !?Array {
+    var p = Pipeline{
+        .m = m,
+        .st = st,
+        .mode = mode,
+        .last_rows = last_rows,
+        .no_output = prompt == .none,
+        .keep_lift = keep_lift,
+        .count = 2 * m.layers.len - @as(usize, @intFromBool(last_rows != .all)),
+        .spans = undefined,
+    };
+    defer p.lift.deinit();
+    var initialized: usize = 0;
+    defer for (p.spans[0..initialized]) |*a| a.deinit();
+    for (&p.spans, [_]*Array{ stream, tail }) |*a, src| {
+        a.* = .{ .stream = src, .slice = rs.Slice.init(mlx.getShape(src.*)[1], m.dist.?.rank), .g = .init(std.heap.c_allocator, m.s) };
+        initialized += 1;
+        if (mode == .split) {
+            const local = try a.slice.own(&a.g, src.*, 1);
+            try mlx.check(mlx.mlx_array_set(src, local));
+        }
+    }
+    errdefer p.checkpoints.finish() catch {};
+    try rs.drive(&p, p.count);
+    try p.checkpoints.finish();
+    if (prompt == .none) return null;
+    const end = if (mode == .split and last_rows == .all) try rs.last(&p.spans[1].g, &m.dist.?, tail.*, null) else tail.*;
+    return try finalHidden(m, stream.*, end, true);
+}
+
 fn finalHidden(m: *const Model, stream: Array, tail: Array, last: bool) !Array {
     const end = if (tail.ctx != null) tail else stream;
     const rows = if (last)
@@ -273,6 +444,39 @@ fn keepRow(rows: c_int) kda.Keep {
 }
 
 const Ready = struct { mix: ?Array = null, normed: ?glm5.Collapsed = null };
+
+fn promptKda(m: *Model, slots: Slots, x: Array, lw: *const Layer, li: usize, keep: ?kda.Keep, ordered: bool) !Array {
+    var entry = slots_mod.entryOf(slots, 0, @intCast(li));
+    errdefer entry.deinit();
+    const part = try kda.prompt(m, x, &lw.mixer.kda, &entry, keep, ordered);
+    errdefer if (part.ctx != null) {
+        _ = mlx.mlx_array_free(part);
+    };
+    try slots_mod.putEntry(slots, 0, @intCast(li), &entry);
+    return part;
+}
+
+fn prepareRows(m: *Model, stream: Array, ready: *Ready, lw: *const Layer, attn: bool) !glm5.Collapsed {
+    const cfg = m.c;
+    const w = if (attn) lw.attn_hc.? else lw.ffn_hc.?;
+    const norm_w = if (attn) lw.input_norm else lw.post_norm;
+    const prepared = ready.normed != null;
+    var c = if (ready.normed) |v| blk: {
+        ready.normed = null;
+        break :blk v;
+    } else if (ready.mix) |mix| blk: {
+        defer _ = mlx.mlx_array_free(mix);
+        ready.mix = null;
+        break :blk try glm5.collapseMixed(m.s, stream, mix, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps);
+    } else try glm5.collapse(m.s, stream, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
+    errdefer c.deinit();
+    if (!prepared) {
+        const normed = try m.rmsNorm(c.x, norm_w);
+        _ = mlx.mlx_array_free(c.x);
+        c.x = normed;
+    }
+    return c;
+}
 
 /// One sublayer (attention when `attn`, else the MLP) inside its hyper-connection. For one token the expand stays
 /// in `deferred` (then `stream` is stale until the forward materializes it).
@@ -300,49 +504,44 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         deferred.* = pre.defer_(out, stream.*);
         return;
     }
-    const prepared = ready.normed != null;
-    var c = if (ready.normed) |v| blk: {
-        ready.normed = null;
-        break :blk v;
-    } else if (ready.mix) |mix| blk: {
-        defer _ = mlx.mlx_array_free(mix);
-        ready.mix = null;
-        break :blk try glm5.collapseMixed(m.s, stream.*, mix, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps);
-    } else try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
+    var c = try prepareRows(m, stream.*, ready, lw, attn);
     defer c.deinit();
-    const normed = if (prepared) c.x else try m.rmsNorm(c.x, norm_w);
-    defer if (!prepared) {
-        _ = mlx.mlx_array_free(normed);
-    };
+    const normed = c.x;
     if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
     if (st.keep) |keep| {
-        var entry = slots_mod.entryOf(st.slots, 0, @intCast(li));
-        errdefer entry.deinit();
-        const part = try kda.promptTail(m, normed, &lw.mixer.kda, &entry, keep);
+        const part = try promptKda(m, st.slots, normed, lw, li, keep, false);
         defer if (part.ctx != null) {
             _ = mlx.mlx_array_free(part);
         };
-        try slots_mod.putEntry(st.slots, 0, @intCast(li), &entry);
         if (keep == .none) return;
         const full = try pair.attention(m, part);
         defer _ = mlx.mlx_array_free(full);
-        for ([_]*Array{ stream, &c.post, &c.comb }) |a| try kda.repeatRow(m.s, a, keep.row);
-        const res = try glm5.expandPair(m.s, full, stream.*, &c);
-        _ = mlx.mlx_array_free(stream.*);
-        stream.* = res;
-        return;
+        return expandTail(m, stream, &c, full, keep.row);
     }
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
+    try expandRows(m, stream, ready, lw, attn, li, out, &c);
+}
+
+fn expandTail(m: *Model, stream: *Array, c: *glm5.Collapsed, full: Array, row: c_int) !void {
+    for ([_]*Array{ stream, &c.post, &c.comb }) |a| try kda.repeatRow(m.s, a, row);
+    const res = try glm5.expandPair(m.s, full, stream.*, c);
+    _ = mlx.mlx_array_free(stream.*);
+    stream.* = res;
+}
+
+fn expandRows(m: *Model, stream: *Array, ready: *Ready, lw: *const Layer, attn: bool, li: usize, out: Array, c: *const glm5.Collapsed) !void {
+    const cfg = m.c;
+    const seq_len = mlx.getShape(stream.*)[1];
     const last = !attn and li + 1 == cfg.num_hidden_layers;
     const one_launch = m.pair_options.oneMhc(@intCast(seq_len), cfg.hidden_size, last);
     const res = if (m.dist == null)
-        try glm5.expand(m.s, out, stream.*, &c)
+        try glm5.expand(m.s, out, stream.*, c)
     else if (!last and (one_launch or m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size)) and mlx.streamIsGpu(m.s)) blk: {
         const next = if (attn) lw.ffn_hc.? else m.layers[li + 1].attn_hc.?;
         const nw = if (attn) lw.post_norm else m.layers[li + 1].input_norm;
         if (one_launch and mlx.mlx_array_dtype(nw) == .bfloat16 and mlx.mlx_array_dtype(stream.*) == .bfloat16) {
-            const expanded = try glm5.expandNorm(m.s, out, stream.*, &c, next.pair_fn orelse return error.GlmDtype, cfg.rms_norm_eps, .{
+            const expanded = try glm5.expandNorm(m.s, out, stream.*, c, next.pair_fn orelse return error.GlmDtype, cfg.rms_norm_eps, .{
                 .scale = next.scale,
                 .base = next.base,
                 .nw = nw,
@@ -354,9 +553,9 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
             break :blk expanded;
         }
         if (m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size))
-            break :blk try glm5.expandMixes(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, &ready.mix);
-        break :blk try glm5.expandPair(m.s, out, stream.*, &c);
-    } else try glm5.expandPair(m.s, out, stream.*, &c);
+            break :blk try glm5.expandMixes(m.s, out, stream.*, c, next.fn_rows, cfg.rms_norm_eps, &ready.mix);
+        break :blk try glm5.expandPair(m.s, out, stream.*, c);
+    } else try glm5.expandPair(m.s, out, stream.*, c);
     _ = mlx.mlx_array_free(stream.*);
     stream.* = res;
     if (m.profile) |p| try p.mark(.mhc, &.{res});
@@ -373,7 +572,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     }
     const part = switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
-        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift),
+        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift, false),
         .mla => return error.GlmLayerIsMla,
     };
     if (m.dist == null) return part;
@@ -459,7 +658,7 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
-    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null);
+    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null, false);
 }
 
 const Lift = struct { keys: Array, values: Array };
@@ -501,7 +700,7 @@ fn denseAttention(g: *@import("../../mlx/ops.zig").Graph, m: *const Model, d: *c
     return .{ .keys = keys, .values = values, .out = try g.sdpa(q_rows, keys, values, scale, .causal) };
 }
 
-fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache) !Array {
+fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache, ordered: bool) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = sl.positions[slot];
@@ -608,6 +807,7 @@ fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Ds
         const reuse = lift != null and view.raw.bits == 0 and d.embed_q.s.ctx == null and d.unembed.s.ctx == null and
             mlx.mlx_array_dtype(view.k) == .bfloat16 and mlx.mlx_array_dtype(d.embed_q.w) == .bfloat16 and mlx.mlx_array_dtype(d.unembed.w) == .bfloat16;
         const dense = try denseAttention(&g, m, d, view.k, qh, @intCast(offset), dense_rows, scale, if (reuse) lift else null);
+        if (ordered) try @import("../../mlx/ops.zig").asyncMany(&.{ qh, view.k, view.v, dense.keys, dense.values });
         parts[0] = g.escape(dense.out);
         if (m.profile) |p| try p.mark(.dsa_attention, &.{parts[0]});
     }
@@ -678,6 +878,7 @@ fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Ds
             try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ batch, t, 2 * ihd }, 3, s));
             const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile);
             defer _ = mlx.mlx_array_free(sel);
+            if (ordered) try @import("../../mlx/ops.zig").asyncMany(&.{ q_abs, view.k, view.v, sel });
             if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});
             const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0) else null;
             const lat_out = nax orelse try glm5.sparseLatentAttention(s, q_abs, view.k, sel, q_scale, 64);

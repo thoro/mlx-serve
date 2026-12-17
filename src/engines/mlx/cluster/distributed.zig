@@ -296,6 +296,15 @@ pub const Link = struct {
         return r;
     }
 
+    pub fn sumScatter(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
+        const cs = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cs);
+        var r = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(r);
+        try mlx.check(mlx.mlx_distributed_sum_scatter(&r, x, self.group, cs));
+        return r;
+    }
+
     /// Every rank's `x` stacked on axis 0 in rank order; the shapes must match.
     pub fn allGather(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
         const cs = mlx.mlx_default_cpu_stream_new();
@@ -2185,7 +2194,10 @@ fn defaultJoinTimeout(size: u32) u32 {
 
 /// The host's flags, refused at startup rather than on the link's thread: the size, the mode past a pair, the device list.
 fn checkHost(cfg: Config, mode: Mode) !void {
-    if (mode == .tensor) _ = try GlmRotation.read();
+    if (mode == .tensor) {
+        _ = try GlmRotation.read();
+        _ = try @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").RowSplit.read();
+    }
     if (cfg.size < 2 or cfg.size > max_ranks) {
         log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, cfg.size });
         return error.InvalidArgs;
@@ -2366,6 +2378,7 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     // JACCL (RDMA over Thunderbolt) exists only on macOS.
     if (comptime builtin.os.tag != .macos) return error.RdmaUnavailable;
     _ = try GlmRotation.read();
+    _ = try @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").RowSplit.read();
     preferFastSynch();
     var roots: std.ArrayList([]const u8) = .empty;
     defer roots.deinit(allocator);
@@ -2721,6 +2734,12 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
             out.* = .{ .ctx = r.ctx };
             return .ok;
         }
+        fn scatter(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const l: *const Link = @ptrCast(@alignCast(ctx.?));
+            const r = l.sumScatter(.{ .ctx = x.ctx }) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+            out.* = .{ .ctx = r.ctx };
+            return .ok;
+        }
         fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
             const l: *const Link = @ptrCast(@alignCast(ctx.?));
             const r = l.allGather(.{ .ctx = x.ctx }) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
@@ -2734,6 +2753,7 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
         .world_size = link.size,
         .all_sum = &Call.sum,
         .all_gather = &Call.gather,
+        .sum_scatter = &Call.scatter,
     };
 }
 
@@ -4756,4 +4776,68 @@ test "glm5_next pair: rotation and profiling cannot open a tensor link" {
     const profile = env.override(.MLX_SERVE_DIAG, "glm5-tp-profile");
     defer profile.restore();
     try std.testing.expectError(error.GlmRotationProfile, checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .tensor));
+}
+
+test "glm5_next pair: every row split mode distinguishes its rank at handshake" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    const modes = [_][:0]const u8{ "off", "order", "exchange", "1" };
+    for (modes) |sender| {
+        const a = env.override(.GLM5_TP_ROW_SPLIT, sender);
+        defer a.restore();
+        const msg = h.msg();
+        for (modes) |receiver| {
+            const b = env.override(.GLM5_TP_ROW_SPLIT, receiver);
+            defer b.restore();
+            const remote = try Hello.parse(msg);
+            if (std.mem.eql(u8, sender, receiver)) try remote.checkPair(&cfg) else try std.testing.expectError(error.DistProtocolMismatch, remote.checkPair(&cfg));
+        }
+    }
+}
+
+test "glm5_next pair: JACCL sum scatter equals each rank's all sum bytes on two processes" {
+    const raw = env.span(.GLM5_TP_TEST_LINK) orelse return error.SkipZigTest;
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    var parts = std.mem.splitScalar(u8, raw, ',');
+    const rank = try std.fmt.parseUnsigned(u32, parts.next().?, 10);
+    const coordinator = parts.next() orelse return error.InvalidArgs;
+    const device = parts.next() orelse return error.InvalidArgs;
+    if (rank > 1 or parts.next() != null) return error.InvalidArgs;
+    var link = try Link.open(t.io, .{ .rank = rank, .coordinator = coordinator, .device = device });
+    defer link.deinit();
+    const d = makeDistOps(&link);
+    const bits = [_]u16{ 0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080, 0x7f80, 0xff80, 0x7fc1, 0x3f80 };
+    const width = 4096;
+    for ([_]usize{ 17, 18, 35, 1024, 2048, 2049, 4096, 4097, 8192 }) |n| {
+        const h = (n + 1) / 2;
+        const data = try t.allocator.alloc(u16, 2 * h * width);
+        defer t.allocator.free(data);
+        for (0..2 * h) |i| {
+            const row = i - @as(usize, @intFromBool(n % 2 == 1 and i >= h));
+            const dst = data[i * width ..][0..width];
+            for (dst, 0..) |*x, j| x.* = bits[(j + if (rank == 0) 0 else j / bits.len) % bits.len];
+            dst[0] = @intCast(0x3000 + row);
+        }
+        const x = mlx.mlx_array_new_data(data.ptr, &.{ @intCast(2 * h), width }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const all = try link.allSum(x);
+        defer _ = mlx.mlx_array_free(all);
+        try evalOne(all);
+        var out: abi.Array = .{};
+        try t.expect(d.sum_scatter.?(d.ctx, .{ .ctx = x.ctx }, &out).isOk());
+        const half: mlx.mlx_array = .{ .ctx = out.ctx };
+        defer _ = mlx.mlx_array_free(half);
+        try evalOne(half);
+        try t.expectEqual(h * width, mlx.mlx_array_size(half));
+        const values = mlx.mlx_array_data_bfloat16(all) orelse return error.NoData;
+        const got = (mlx.mlx_array_data_bfloat16(half) orelse return error.NoData)[0 .. h * width];
+        try t.expectEqualSlices(u16, values[rank * h * width ..][0 .. h * width], got);
+        try t.expect(!std.mem.eql(u16, values[(rank ^ 1) * h * width ..][0 .. h * width], got));
+        const restored = try link.allGather(half);
+        defer _ = mlx.mlx_array_free(restored);
+        try evalOne(restored);
+        try t.expectEqualSlices(u16, values[0 .. 2 * h * width], (mlx.mlx_array_data_bfloat16(restored) orelse return error.NoData)[0 .. 2 * h * width]);
+    }
 }

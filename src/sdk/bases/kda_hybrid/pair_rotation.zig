@@ -3,9 +3,9 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const Rotation = @This();
 
-pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2 };
+pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, last, order, exchange, split, both };
 const capacity = 256;
-pub const max_bytes = capacity * 7;
+pub const max_bytes = capacity * 9;
 arms: [capacity]Arm = undefined,
 len: usize = 0,
 cursor: usize = 0,
@@ -55,6 +55,23 @@ fn apply(arms: []const Arm, o: anytype) void {
     o.kda_window = has(arms, .window);
     o.down_2x2 = has(arms, .down);
     o.keep_lift = has(arms, .lift);
+    o.last_rows = false;
+    o.row_split = .off;
+    for (arms) |arm| switch (arm) {
+        .last => o.last_rows = true,
+        .both => {
+            o.last_rows = true;
+            o.row_split = .split;
+        },
+        .split => o.row_split = .split,
+        .exchange => if (o.row_split != .split) {
+            o.row_split = .exchange;
+        },
+        .order => if (o.row_split == .off) {
+            o.row_split = .order;
+        },
+        else => {},
+    };
 }
 
 pub fn start(r: *Rotation, pos: u32, rows: u32, o: anytype) ?Arm {

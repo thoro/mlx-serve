@@ -151,7 +151,7 @@ fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bo
     return g.adopt(.{ .ctx = out.ctx });
 }
 
-fn transport(opts: Options, rows: c_int) mlx.mlx_dtype {
+pub fn transport(opts: Options, rows: c_int) mlx.mlx_dtype {
     return if (opts.narrow(@intCast(rows))) .bfloat16 else .float32;
 }
 
@@ -163,7 +163,7 @@ fn sharedQuant(rows: c_int) bool {
     return rows > 16;
 }
 
-fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
+pub fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int) !Array {
     const dist = &m.dist.?;
     const dt = transport(m.pair_options, rows);
     const input = if (mlx.mlx_array_dtype(part) == dt) part else try g.astype(part, dt);
@@ -208,8 +208,19 @@ pub fn attention(m: *const trunk.Model, part: Array) !Array {
     return g.escape(try sum(&g, m, part, mlx.getShape(part)[1]));
 }
 
-fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) !Array {
+pub fn partials(g: *Graph, row: Array, ids: ?Array, w: anytype, prompt: moe.Prompt) !Array {
     return g.adopt(try moe.fp8PartialsTimed(g.s, row, ids, weight(w.gate), weight(w.up), weight(w.down), prompt));
+}
+
+pub fn select(g: *Graph, m: *trunk.Model, lw: *const trunk.Layer, row: Array, mode: fp.Gemm) !router.Result {
+    const w = &lw.mlp.moe;
+    const route = w.route.sigmoid_bias;
+    if (canFuse(m, lw, row)) {
+        const picked = try router.fused(g, row, lw.pair_router.?, route.expert_bias, route.scale, mode, m.pair_options.pairedDown(mode), false);
+        m.pair_fused_routes += 1;
+        return picked;
+    }
+    return router.stock(g, row, w.router.w, route.expert_bias, @intCast(w.top_k), route.scale);
 }
 
 pub fn ffn(m: *trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
@@ -226,13 +237,8 @@ pub fn ffn(m: *trunk.Model, lw: *const trunk.Layer, x: Array) !Array {
             break :blk try sum(&g, m, local, rows);
         },
         .moe => |*w| blk: {
-            const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
-            const selected = if (canFuse(m, lw, row)) pick: {
-                const picked = try router.fused(&g, row, lw.pair_router.?, route.expert_bias, route.scale, mode, m.pair_options.pairedDown(mode), false);
-                m.pair_fused_routes += 1;
-                break :pick picked;
-            } else try router.stock(&g, row, w.router.w, route.expert_bias, k, route.scale);
+            const selected = try select(&g, m, lw, row, mode);
             const ids = selected.ids;
             const weights = selected.weights;
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
@@ -295,7 +301,9 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} last_rows={s}\n", .{
+        const row_mode = opts.rowMode(f.rows, prompt);
+        const local = if (row_mode == .split) (span + 1) / 2 else span;
+        @import("../../sdk/util/log.zig").info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} last_rows={s} row_split={s}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -308,7 +316,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.combine(span),
             @tagName(mode.kernel(0)),
             @tagName(mode.dense()),
-            !opts.oneMhc(span, m.c.hidden_size, false) and opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
+            !opts.oneMhc(local, m.c.hidden_size, false) and opts.fuseMhc(local, m.c.hidden_size) and mlx.streamIsGpu(m.s),
             opts.tiled,
             pipelined,
             pipelined and opts.checkpoint_order,
@@ -316,6 +324,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.pairedDown(mode),
             span > 16 and m.pairPlan() != null and m.pairPlan().?.single,
             opts.lastRows(f.rows, prompt, m.layers[m.c.num_hidden_layers - 1].mixer == .kda).label(),
+            row_mode.label(),
         });
         if (opts.profile) {
             profile = .{};
@@ -373,6 +382,8 @@ test "glm5_next pair: only 17+ row spans reuse packed inputs and consume F32 sum
 
 test {
     _ = router;
+    _ = @import("row_split.zig");
+    _ = @import("rank_weights.zig");
 }
 
 test "glm5_next pair: a warmed single-head plan only runs on selected prompts" {

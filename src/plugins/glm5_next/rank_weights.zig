@@ -151,15 +151,22 @@ pub fn load(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, options: pack.Opt
 
 pub var test_warmed: usize = 0;
 
+fn rankOps(d: *const abi.DistOps, opts: Options) !abi.DistOps {
+    if (d.size < @offsetOf(abi.DistOps, "sum_scatter")) return error.DistTensorPartMismatch;
+    const scatter = if (d.size >= @sizeOf(abi.DistOps)) d.sum_scatter else null;
+    if (opts.row_split == .split and scatter == null) return error.DistTensorPartMismatch;
+    return .{ .ctx = d.ctx, .rank = d.rank, .world_size = d.world_size, .all_sum = d.all_sum, .all_gather = d.all_gather, .sum_scatter = scatter };
+}
+
 pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     if (ctx.span != null) return error.DistTensorPartMismatch;
     const c = config.of(ctx.parsed);
     const widths = try pack.Widths.init(c, .{ .rank = ctx.tp_rank, .size = ctx.tp_size });
-    const dist = ctx.distOps();
     const opts = Options.read();
     try opts.validate();
+    const dist = if (ctx.distOps()) |d| try rankOps(d, opts) else null;
     if (dist) |d| {
-        if (d.size < @sizeOf(abi.DistOps) or d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
+        if (d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
             return error.DistTensorPartMismatch;
     }
     const local = try std.heap.c_allocator.create(config.Config);
@@ -198,7 +205,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
     try guard.require(stats.available, 0);
     if (dist) |d| {
-        m.dist = d.*;
+        m.dist = d;
         m.pair_options = opts;
         m.pair_rotation = try @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").read();
         if (mlx.streamIsGpu(m.s)) {
@@ -242,4 +249,20 @@ test "glm5_next rank guard: preserve the floor before a new buffer and catch a l
     const high = env.override(.GLM5_RANK_GUARD_GIB, "4294967295");
     defer high.restore();
     try t.expectError(error.GlmRankMemoryGuard, (try Guard.init()).check(0));
+}
+
+test "glm5_next pair: only the split requires a sum scatter entry" {
+    const t = std.testing;
+    const call = struct {
+        fn op(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+    }.op;
+    var d = abi.DistOps{ .all_sum = call, .all_gather = call, .sum_scatter = call };
+    try t.expect((try rankOps(&d, .{ .row_split = .split })).sum_scatter != null);
+    d.size = @offsetOf(abi.DistOps, "sum_scatter");
+    try t.expect((try rankOps(&d, .{ .row_split = .exchange })).sum_scatter == null);
+    try t.expectError(error.DistTensorPartMismatch, rankOps(&d, .{ .row_split = .split }));
+    d.size -= 1;
+    try t.expectError(error.DistTensorPartMismatch, rankOps(&d, .{}));
 }

@@ -9,6 +9,26 @@ const Stopwatch = @import("../../util/io_util.zig").Stopwatch;
 
 pub const Rotation = @import("pair_rotation.zig");
 
+pub const RowSplit = enum(u2) {
+    off,
+    order,
+    exchange,
+    split,
+
+    pub fn read() !RowSplit {
+        const raw = env.span(.GLM5_TP_ROW_SPLIT) orelse return .off;
+        if (raw.len == 0 or std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off")) return .off;
+        if (std.mem.eql(u8, raw, "1")) return .split;
+        if (std.mem.eql(u8, raw, "order")) return .order;
+        if (std.mem.eql(u8, raw, "exchange")) return .exchange;
+        return error.GlmRowSplit;
+    }
+
+    pub fn label(mode: RowSplit) []const u8 {
+        return if (mode == .split) "1" else @tagName(mode);
+    }
+};
+
 pub const Options = struct {
     bf16: bool = false,
     overlap: bool = false,
@@ -23,6 +43,8 @@ pub const Options = struct {
     wide_groups: bool = false,
     keep_lift: bool = false,
     last_rows: bool = false,
+    row_split: RowSplit = .off,
+    min_span: u32 = 2048,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -75,6 +97,7 @@ pub const Options = struct {
             .wide_groups = env.on(.GLM5_TP_WIDE_GROUPS),
             .keep_lift = sched.keep_lift,
             .last_rows = env.on(.GLM5_TP_LAST_ROWS),
+            .row_split = RowSplit.read() catch .off,
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -89,6 +112,7 @@ pub const Options = struct {
 
     pub fn validate(o: Options) !void {
         _ = try Rotation.read();
+        _ = try RowSplit.read();
         if (o.tiled and !(o.direct and o.split_banks)) return error.GlmTiledNeedsDirectSplit;
     }
 
@@ -125,7 +149,7 @@ pub const Options = struct {
             1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
             4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse)) +
             16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift)) +
-            65536 * @as(i32, @intFromBool(o.last_rows));
+            65536 * @as(i32, @intFromBool(o.last_rows)) + 131072 * @as(i32, @backingInt(o.row_split));
     }
 
     pub const LastRows = enum {
@@ -149,6 +173,11 @@ pub const Options = struct {
             .last_row => .last,
             .none => .none,
         };
+    }
+
+    pub fn rowMode(o: Options, rows: u32, prompt: ?@import("../../../abi/plugin.zig").Logits) RowSplit {
+        if (prompt == null or prompt == .all_rows or !o.pipelined(rows) or o.split(rows) < @max(34, o.min_span)) return .off;
+        return o.row_split;
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -519,7 +548,7 @@ test "glm5_next pair: rotation prepares the union and changes only at prompt bou
     var b = try Rotation.read();
     try t.expectEqual(40, a.len);
     for (0..5) |_| {
-        for ([_]i32{ 0, 8192, 2048, 16384, 512, 1024, 256, 32768, union_bits, 0 }, std.enums.values(Rotation.Arm)) |bits, arm| {
+        for ([_]i32{ 0, 8192, 2048, 16384, 512, 1024, 256, 32768, union_bits, 0 }, a.arms[0..10]) |bits, arm| {
             for ([_]*Rotation{ &a, &b }) |r| {
                 for ([_]u32{ 1, 16, 2049 }) |n| {
                     try t.expectEqual(.off, r.start(0, n, &opts).?);
@@ -592,4 +621,27 @@ test "glm5_next pair: last rows require a pipelined KDA prompt without hidden ro
     opts.profile = false;
     opts.overlap = false;
     try t.expectEqual(.all, opts.lastRows(35, .last_row, true));
+}
+
+test "glm5_next pair: split arms wrap without leaking switches into all or controls" {
+    const t = std.testing;
+    const list = env.override(.GLM5_TP_ROTATE, "off,last,order,exchange,split,both,off2,all");
+    defer list.restore();
+    var r = try Rotation.read();
+    var o = Options{ .overlap = true, .no_drain = true };
+    for ([_]RowSplit{ .off, .off, .order, .exchange, .split, .split, .off, .off, .off }, 0..) |mode, i| {
+        _ = r.start(0, 4096, &o);
+        try t.expectEqual(i == 1 or i == 5, o.last_rows);
+        try t.expectEqual(mode, o.rowMode(4096, .last_row));
+        try t.expectEqual(mode, o.rowMode(4097, .none));
+        try t.expectEqual(.off, o.rowMode(4095, .last_row));
+        try t.expectEqual(.off, o.rowMode(4096, .all_rows));
+        try t.expectEqual(.off, o.rowMode(4096, null));
+        o.profile = true;
+        try t.expectEqual(.off, o.rowMode(4096, .last_row));
+        o.profile = false;
+    }
+    const invalid = env.override(.GLM5_TP_ROW_SPLIT, "typo");
+    defer invalid.restore();
+    try t.expectError(error.GlmRowSplit, o.validate());
 }

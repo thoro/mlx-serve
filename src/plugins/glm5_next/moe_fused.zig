@@ -51,6 +51,8 @@ pub const Prompt = struct {
     routes: ?fp.Routes = null,
     profile: ?*@import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Profile = null,
     quant: ?Array = null,
+    submit_gate: bool = false,
+    shared: ?Array = null,
     paired_down: bool = false,
     wide_quant: ?*u32 = null,
     mode: fp.Gemm = .baseline,
@@ -74,6 +76,10 @@ pub fn fp8PartialsTimed(s: mlx.mlx_stream, x: Array, ids: ?Array, gate: fp.Weigh
     if (prompt.quant == null) if (profile) |p| try p.mark(.moe_quant, &.{q});
     const mid = try fp.projectFor(q, gate, up, routes, 10, .bfloat16, mode, s);
     defer _ = mlx.mlx_array_free(mid);
+    if (prompt.submit_gate) {
+        const asyncMany = @import("../../mlx/ops.zig").asyncMany;
+        if (prompt.shared) |shared| try asyncMany(&.{ mid, shared }) else try asyncMany(&.{mid});
+    }
     if (profile) |p| try p.mark(.moe_gate_up, &.{mid});
     const hidden = try fp.quantizeGrouped(mid, ids != null, mode, prompt.wide_quant, s);
     defer _ = mlx.mlx_array_free(hidden);
