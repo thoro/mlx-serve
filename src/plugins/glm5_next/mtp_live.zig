@@ -202,6 +202,7 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     if (d != 0 and state.ids.ctx == null)
         @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} engaged depth={d} pos={d} copied={d}\n", .{ m.dist.?.rank, m.pair_options.mtp_depth, pos, copy.len });
     const ahead = d != 0 and m.pair_options.draft_ahead;
+    var draft_steps: u32 = 0;
     const ids = if (copied) blk: {
         if (ahead and predicted == null) {
             const anchor = try g.adopt(try host.hostIds(f.tokens.slice()));
@@ -227,6 +228,7 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
                 }
                 h = try append(&g, m, inputs[i], h, true);
                 inputs[i + 1] = try draftIds(&g, m, h);
+                draft_steps += 1;
             }
         }
         break :blk if (d == 0) inputs[0] else try g.concat(inputs[0 .. d + 1], 1);
@@ -259,7 +261,7 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     if (ahead) state.rememberPicks(data[0 .. d + 1], data[d + 1 .. n]);
     if (data[0] != data[n]) return error.GlmPairIdMismatch;
     const result = try decide(pos, f.tokens.slice()[0], data[1..n], data[n + 1 .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
-    if (trace) @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited });
+    if (trace) @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d} draft_steps={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited, draft_steps });
     if (copied and (!state.copy_logged or trace)) {
         @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} copy engaged pos={d} rows={d} copied={d}\n", .{ m.dist.?.rank, pos, result.rows, d });
         state.copy_logged = true;

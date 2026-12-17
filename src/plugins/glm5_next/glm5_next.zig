@@ -976,7 +976,7 @@ pub fn latentCausalMask(s: mlx.mlx_stream, heads: c_int, rows: c_int, t: c_int) 
     return out;
 }
 
-pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
+pub fn latentWeights(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
     const qsh = mlx.getShape(q);
     const n = qsh[0];
     const h = qsh[1];
@@ -1012,8 +1012,18 @@ pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_arr
         try mlx.check(mlx.mlx_where(&masked, v, scores, ninf, s));
     } else _ = mlx.mlx_array_set(&masked, scores);
     var p = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p);
+    errdefer _ = mlx.mlx_array_free(p);
     try mlx.check(mlx.mlx_softmax_axis(&p, masked, -1, true, s));
+    return p;
+}
+
+pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
+    const qsh = mlx.getShape(q);
+    const n = qsh[0];
+    const h = qsh[1];
+    const r = qsh[3];
+    const p = try latentWeights(s, q, keys, valid, scale);
+    defer _ = mlx.mlx_array_free(p);
     var o = mlx.mlx_array_new(); // [N, H, R]
     defer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_matmul(&o, p, keys, s));

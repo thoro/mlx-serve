@@ -241,11 +241,19 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
     ladder.drafts[0..4].* = .{ 19.2, 24.3, 30.4, 35.4 };
     const auto = depth == 3 and env.one(.GLM5_TP_AUTO3);
     const costs = env.one(.GLM5_TP_ROW_COSTS);
-    if ((auto or costs) and env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 row_costs={} auto3={}\n", .{ costs, auto });
+    const joined = costs and env.one(.GLM5_TP_JOIN_ATTN) and env.one(.GLM5_TP_JOIN_PROJ);
+    if ((auto or costs) and env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 row_costs={} auto3={} joined={}\n", .{ costs, auto, joined });
     if (costs) {
         ladder.plain = 17.748;
         ladder.copies = .{ 17.748, 23.0, 30.766, 31.134, 42.3, 44.3, 46.652, 52.5, 58.8, 63.4, 68.1, 72.056, 79.9, 81.8, 85.391, 92.3 };
         ladder.drafts[0..4].* = .{ 18.294, 24.463, 30.35, 35.27 };
+    }
+    if (joined) {
+        ladder.drafts[1..4].* = .{ 23.963, 29.35, 33.87 };
+        ladder.copies[1..4].* = .{ 22.5, 29.766, 29.734 };
+        ladder.copies[6] = 43.752;
+        ladder.copies[11] = 66.856;
+        ladder.copies[14] = 78.691;
     }
     var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
     // Give eight-token matches the same starting chance as longer copies, then learn separately.
@@ -2068,4 +2076,22 @@ test "glm5_next pair: third draft starts closed, opens on two hits and closes on
     defer disabled.restore();
     gen.dspark_pol = glmCopyPolicy(3);
     try testing.expectEqual(3, (try nativePlan(&gen, testing.allocator, 3, &buf)).drafts);
+}
+
+test "glm5_next pair: joined savings require both switches and row costs" {
+    for (0..8) |flags| {
+        const a = env.override(.GLM5_TP_JOIN_ATTN, if (flags & 1 != 0) "1" else null);
+        defer a.restore();
+        const b = env.override(.GLM5_TP_JOIN_PROJ, if (flags & 2 != 0) "1" else null);
+        defer b.restore();
+        const c = env.override(.GLM5_TP_ROW_COSTS, if (flags & 4 != 0) "1" else null);
+        defer c.restore();
+        const prices = glmCopyPolicy(3).rounds.?.ladder;
+        if (flags == 7) {
+            try testing.expectEqualSlices(f32, &.{ 17.748, 22.5, 29.766, 29.734, 42.3, 44.3, 43.752, 52.5, 58.8, 63.4, 68.1, 66.856, 79.9, 81.8, 78.691, 92.3 }, &prices.copies);
+            try testing.expectEqualSlices(f32, &.{ 18.294, 23.963, 29.35, 33.87 }, prices.drafts[0..4]);
+        } else {
+            try testing.expectEqual(@as(f32, if (flags & 4 != 0) 23.0 else 23.1), prices.copies[1]);
+        }
+    }
 }

@@ -338,6 +338,7 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 
 const Graph = @import("../../mlx/ops.zig").Graph;
 const exact = @import("bf16_rows.zig");
+const joint = @import("joined_rows.zig");
 
 fn project(m: *const Model, l: *const trunk.Linear, x: Array) !Array {
     if (m.pair_options.verifying and l.s.ctx == null) return exact.matmul(m, x, l.w);
@@ -348,7 +349,12 @@ fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, r
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     var all: kda.Pre = undefined;
-    inline for (.{ "qkv", "z", "a", "b" }) |key| @field(all, key) = try g.adopt(try project(m, &@field(la, key), x));
+    all.qkv = try g.adopt(try project(m, &la.qkv, x));
+    if (try joint.gates(&g, m, x, la)) |zab| {
+        all.z, all.a, all.b = zab;
+    } else {
+        inline for (.{ "z", "a", "b" }) |key| @field(all, key) = try g.adopt(try project(m, &@field(la, key), x));
+    }
     if (m.pair_options.kda_rows) {
         if (try @import("kda_tail.zig").projected(m, sl, layer, x, la, all)) |y|
             return project(m, &la.out, try g.adopt(y));
@@ -381,6 +387,24 @@ pub fn history(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa) !Array
     return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history, null);
 }
 
+fn projectHeads(g: *Graph, m: *const Model, x: Array, l: *const trunk.Linear, rows: c_int) !Array {
+    const k = mlx.getShape(l.w)[2];
+    const input = try g.reshape(x, &.{ rows, 32, k });
+    if (m.pair_options.join_proj) {
+        const y = try joint.heads(g, input, l.w);
+        joint.note(m, .join_heads);
+        return y;
+    }
+    var parts: [max_rows]Array = undefined;
+    const span = parts[0..@intCast(rows)];
+    for (span, 0..) |*part, i| {
+        const r: c_int = @intCast(i);
+        const row = try g.reshape(try g.sliceAxis(input, 0, r, r + 1), &.{ 1, 32, 1, k });
+        part.* = try g.adopt(try headMm(m, row, l, true));
+    }
+    return g.concat(span, 0);
+}
+
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
@@ -400,7 +424,27 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     defer g.deinit();
     const cache = sl.?;
     const pos = cache.positions[slot];
-    const window = if (m.pair_options.dsa_rows) try appendDsa(&g, m, cache, slot, x, d, layer, kv_a, null, true) else null;
+    const opts = m.pair_options;
+    const supported = (opts.join_attn or opts.join_proj) and mlx.streamIsGpu(m.s) and
+        batch == 1 and m.c.num_attention_heads == 32 and m.c.dsa_head_dim == 256 and m.c.dsa_kv_lora_rank == 512 and
+        mlx.mlx_array_dtype(q_flat) == .bfloat16 and mlx.mlx_array_dtype(kv_a) == .bfloat16 and
+        joint.dense(&d.embed_q, &.{ 32, 512, 256 }) and joint.dense(&d.unembed, &.{ 32, 256, 512 });
+    const project_all = supported and opts.join_proj;
+    const attend_all = supported and opts.join_attn and joint.samePath(pos, seq_len) and
+        m.c.dsa_index_topk >= pos + @as(u32, @intCast(seq_len)) and @import("../../mlx/device.zig").naxAvailable();
+    const window = if (opts.dsa_rows or attend_all) try appendDsa(&g, m, cache, slot, x, d, layer, kv_a, null, true) else null;
+    const queries = if (project_all or attend_all)
+        try g.reshape(try projectHeads(&g, m, q_flat, &d.embed_q, seq_len), &.{ seq_len, 32, 1, 512 })
+    else
+        null;
+    if (attend_all) {
+        const keys = try g.reshape(window.?.k, &.{ 1, -1, 512 });
+        const lat = try joint.attend(&g, queries.?, keys);
+        joint.note(m, .join_attn);
+        const out = try projectHeads(&g, m, lat, &d.unembed, seq_len);
+        const flat = try g.reshape(out, &.{ 1, seq_len, -1 });
+        return pair.dsaOut(m, &d.o, try g.adopt(try glm5.withDependency(flat, window.?.v)));
+    }
     var parts: [max_rows]Array = undefined;
     for (parts[0..@intCast(seq_len)], 0..) |*part, i| {
         const r: c_int = @intCast(i);
@@ -423,12 +467,15 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
             1,
             if (window == null) try g.sliceAxis(kv_a, 1, r, r + 1) else .{},
             try g.sliceAxis(q_resid, 1, r, r + 1),
-            try g.sliceAxis(q_flat, 1, r, r + 1),
-            .partial,
+            if (project_all) .{} else try g.sliceAxis(q_flat, 1, r, r + 1),
+            if (queries) |q| .{ .latent = try g.sliceAxis(q, 0, r, r + 1) } else .partial,
             prefix,
         ));
     }
-    return pair.dsaOut(m, &d.o, try g.concat(parts[0..@intCast(seq_len)], 1));
+    const out = try g.concat(parts[0..@intCast(seq_len)], if (project_all) 0 else 1);
+    if (!project_all) return pair.dsaOut(m, &d.o, out);
+    const y = try projectHeads(&g, m, out, &d.unembed, seq_len);
+    return pair.dsaOut(m, &d.o, try g.reshape(y, &.{ 1, seq_len, -1 }));
 }
 
 const DsaView = struct { k: Array, v: Array };
@@ -490,7 +537,9 @@ fn appendDsa(g: *Graph, m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *
     return .{ .k = try g.keep(stored.k), .v = try g.keep(stored.v) };
 }
 
-fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: enum { full, history, partial }, prepared: ?DsaView) !Array {
+const DsaOutput = union(enum) { full, history, partial, latent: Array };
+
+fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: DsaOutput, prepared: ?DsaView) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = if (sl) |cache| cache.positions[slot] else 0;
@@ -502,7 +551,7 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
 
     var qh = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(qh);
-    if (output != .history) {
+    if (output != .history and output != .latent) {
         var q4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q4);
         try mlx.check(mlx.mlx_reshape(&q4, q_flat, &[_]c_int{ batch, seq_len, heads, hd }, 4, s));
@@ -511,7 +560,7 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
 
     var g = Graph.init(std.heap.c_allocator, s);
     defer g.deinit();
-    const view = prepared orelse try appendDsa(&g, m, sl, slot, x, d, layer, kv_a, if (output == .history) null else qh, false);
+    const view = prepared orelse try appendDsa(&g, m, sl, slot, x, d, layer, kv_a, if (output == .history) null else if (output == .latent) output.latent else qh, false);
     if (output == .history) return glm5.withDependency(view.k, view.v);
     if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));
@@ -546,11 +595,12 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
     const sparse_from: c_int = if (seq_len > glm5.HC_PRE_MAX_ROWS) dense_rows else 0;
     if (sparse_from < seq_len) {
         const rows = seq_len - sparse_from;
-        const qh_s = try rowsFrom(qh, 2, sparse_from, s);
-        defer _ = mlx.mlx_array_free(qh_s);
         // One query: the per-head kernel applies the attention scale as it rounds.
         var q_scale: ?f32 = scale;
         const q_abs = blk: {
+            if (output == .latent) break :blk g.escape(output.latent);
+            const qh_s = try rowsFrom(qh, 2, sparse_from, s);
+            defer _ = mlx.mlx_array_free(qh_s);
             if (rows == 1 and d.embed_q.s.ctx != null) {
                 if (d.embed_q.mode == .affine) if (try glm5.headQmv(s, qh_s, d.embed_q.w, d.embed_q.s, d.embed_q.b, d.embed_q.bits, d.embed_q.group_size, scale)) |y| {
                     q_scale = null;
@@ -618,6 +668,7 @@ fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tr
             o_lat = lat_out;
         }
         if (m.profile) |p| try p.mark(.dsa_attention, &.{o_lat});
+        if (output == .latent) return glm5.withDependency(o_lat, view.v);
         parts[1] = try headMm(m, o_lat, &d.unembed, true);
     }
     var o = mlx.mlx_array_new(); // [B, H, S, hd]

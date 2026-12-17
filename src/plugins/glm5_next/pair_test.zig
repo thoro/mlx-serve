@@ -845,9 +845,11 @@ const Metal = struct {
         var res = Resident.adopt(try model.loadGlmRank(t.io, t.allocator, path, &cfg, false, pins));
         defer res.deinit();
         const src = res.source();
-        const mem: @import("../../sdk/root.zig").fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = fixture.json }} };
+        const json = try dir.readFileAlloc(t.io, "config.json", t.allocator, .limited(4096));
+        defer t.allocator.free(json);
+        const mem: @import("../../sdk/root.zig").fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
         const pd = mem.packDir();
-        try t.expect(glm.config.parseJson(fixture.json, true, &m.parsed).isOk());
+        try t.expect(glm.config.parseJson(json, true, &m.parsed).isOk());
         errdefer glm.table.free_parsed(&m.parsed);
         try m.slot.init(4);
         errdefer m.slot.deinit();
@@ -1532,21 +1534,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     var ids: [36]u32 = undefined;
     var serial: [ids.len]Scores = undefined;
     var caches: [ids.len][2]Metal.Cache = undefined;
-    p.options = .{ .mtp_depth = 2, .bf16 = true, .submit = 1, .kda_tail = true, .kda_sum16 = true, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } };
-    ids[0] = try greedy(try p.last(&prompt));
-    for (0..ids.len) |i| {
-        if (i > 0) ids[i] = try greedy(serial[i - 1]);
-        serial[i] = try p.step(ids[i]);
-        for (&p.ranks, &caches[i]) |*rank, *cache| cache.* = try rank.cache(a, s);
-    }
-
-    p.options.fp8_tiles = true;
-    p.options.dsa_rows = true;
-    p.options.exact_rows = true;
-    p.options.copy_enabled = true;
-    p.options.kda_rows = true;
-    p.options.expert_rows = true;
-    p.options.router_rows = true;
+    try serialReference(&p, &prompt, &ids, &serial, &caches, a, s);
     p.options.draft4 = true;
     p.options.draft_ahead = true;
     // A second sweep on fresh state must request only Metal specializations exercised at load.
@@ -1575,28 +1563,7 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
     }
 
     var got: [16]Scores = undefined;
-    for (2..17) |width| {
-        try resetPair(&p);
-        p.live = .{};
-        _ = try p.last(&prompt);
-        p.options.overlap = true;
-        p.live.?.mode = .verify;
-        for (0..21) |i| {
-            const forward = @import("table_forward.zig");
-            const before = forward.test_window_appends;
-            const tails = @import("kda_tail.zig").test_windows;
-            const routers = @import("decode_moe.zig").test_windows;
-            try p.run(ids[i..][0..width], got[0..width]);
-            try t.expectEqual(2, forward.test_window_appends - before);
-            try t.expectEqual(6, @import("kda_tail.zig").test_windows - tails);
-            try t.expectEqual(2, @import("decode_moe.zig").test_windows - routers);
-            for (got[0..width], serial[i..][0..width]) |*x, *y| try expectWords(y, x);
-            try expectSaved(&p, caches[i..][0..width], s);
-            try keepRows(&p, 1, s);
-        }
-        p.options.overlap = false;
-    }
-
+    try verifyWindows(&p, &prompt, &ids, &serial, &caches, s);
     try t.expectEqual(warmed, variants.count());
     // The untiled chain must give the same words and request a new specialization.
     try resetPair(&p);
@@ -1876,5 +1843,108 @@ test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart
         try p.run(&.{pending}, &.{});
         try t.expectEqual(1, p.live.?.result[0].rows);
         try t.expectEqual(expected[end + 3], p.live.?.result[0].next_token);
+    }
+}
+
+fn serialReference(p: *Pair(Metal), prompt: []const u32, ids: []u32, serial: []Scores, caches: [][2]Metal.Cache, a: std.mem.Allocator, s: mlx.mlx_stream) !void {
+    p.options = .{ .mtp_depth = 2, .bf16 = true, .submit = 1, .kda_tail = true, .kda_sum16 = true, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } };
+    ids[0] = try greedy(try p.last(prompt));
+    for (0..ids.len) |i| {
+        if (i > 0) ids[i] = try greedy(serial[i - 1]);
+        serial[i] = try p.step(ids[i]);
+        for (&p.ranks, &caches[i]) |*rank, *cache| cache.* = try rank.cache(a, s);
+    }
+
+    p.options.fp8_tiles = true;
+    p.options.dsa_rows = true;
+    p.options.exact_rows = true;
+    p.options.copy_enabled = true;
+    p.options.kda_rows = true;
+    p.options.expert_rows = true;
+    p.options.router_rows = true;
+}
+
+fn verifyWindows(p: *Pair(Metal), prompt: []const u32, ids: []const u32, serial: []const Scores, caches: []const [2]Metal.Cache, s: mlx.mlx_stream) !void {
+    var got: [16]Scores = undefined;
+    for (2..17) |width| {
+        try resetPair(p);
+        p.live = .{};
+        _ = try p.last(prompt);
+        p.options.overlap = true;
+        p.live.?.mode = .verify;
+        for (0..21) |i| {
+            const forward = @import("table_forward.zig");
+            const before = forward.test_window_appends;
+            const tails = @import("kda_tail.zig").test_windows;
+            const routers = @import("decode_moe.zig").test_windows;
+            const joined = @import("joined_rows.zig");
+            const attention = joined.test_attention;
+            const heads = joined.test_heads;
+            const gates = joined.test_narrow;
+            try p.run(ids[i..][0..width], got[0..width]);
+            const pos = prompt.len + i;
+            const dense = pos + width <= 1024 or (pos >= 1024 and pos + width <= 2048);
+            try t.expectEqual(@as(usize, if (p.options.join_attn and dense and width <= 15) 2 else 0), joined.test_attention - attention);
+            try t.expectEqual(@as(usize, if (p.options.join_proj) 4 else 0), joined.test_heads - heads);
+            try t.expectEqual(@as(usize, if (!p.options.join_proj) 0 else if (width <= 8) 6 else 12), joined.test_narrow - gates);
+            try t.expectEqual(2, forward.test_window_appends - before);
+            try t.expectEqual(6, @import("kda_tail.zig").test_windows - tails);
+            try t.expectEqual(2, @import("decode_moe.zig").test_windows - routers);
+            for (got[0..width], serial[i..][0..width]) |*x, *y| try expectWords(y, x);
+            try expectSaved(p, caches[i..][0..width], s);
+            try keepRows(p, 1, s);
+        }
+        p.options.overlap = false;
+    }
+}
+
+test "glm5_next pair: joined live MTP Metal windows at both matmul boundaries" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
+    defer t.allocator.free(stack);
+    var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .live = .{} };
+    const mark = @import("../../env.zig").override(.GLM5_TP_MTP, "2");
+    defer mark.restore();
+    var loaded: usize = 0;
+    defer for (p.ranks[0..loaded]) |*m| m.close();
+    for (&p.ranks, 0..) |*m, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.joinedHead(tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        try m.open(tmp.dir, &pins, p.ops(@intCast(r)), s, true);
+        loaded += 1;
+        @constCast(live_host.of(m.model).c).dsa_index_topk = 2048;
+    }
+    var prompt: [2035]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
+    for ([_]usize{ 1010, 2035 }) |start| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        try resetPair(&p);
+        p.live = .{};
+        var ids: [36]u32 = undefined;
+        var serial: [ids.len]Scores = undefined;
+        var caches: [ids.len][2]Metal.Cache = undefined;
+        try serialReference(&p, prompt[0..start], &ids, &serial, &caches, arena.allocator(), s);
+        p.options.join_attn = true;
+        p.options.join_proj = true;
+        try verifyWindows(&p, prompt[0..start], &ids, &serial, &caches, s);
+        p.options.dsa_rows = false;
+        for ([_]bool{ false, true }) |attn| {
+            p.options.join_attn = attn;
+            p.options.join_proj = !attn;
+            try resetPair(&p);
+            p.live = .{};
+            _ = try p.last(prompt[0..start]);
+            p.live.?.mode = .verify;
+            var got: [7]Scores = undefined;
+            try p.run(ids[0..got.len], &got);
+            for (&got, serial[0..got.len]) |*x, *y| try expectWords(y, x);
+            try expectSaved(&p, caches[0..got.len], s);
+        }
     }
 }

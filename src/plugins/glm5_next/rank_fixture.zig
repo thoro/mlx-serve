@@ -9,14 +9,23 @@ const pack = @import("rank_pack.zig");
 const Bytes = []const u8;
 const Writer = std.Io.Writer.Allocating;
 
-pub const json =
+pub const json = configJson(false);
+
+fn configJson(comptime joined: bool) Bytes {
+    const heads = if (joined)
+        \\"num_attention_heads":64,"qk_nope_head_dim":256,"v_head_dim":256,"q_lora_rank":128,"kv_lora_rank":512,
+    else
+        \\"num_attention_heads":2,"qk_nope_head_dim":128,"v_head_dim":128,"q_lora_rank":128,"kv_lora_rank":128,
+    ;
+    return
     \\{"model_type":"glm5_next","text_config":{"vocab_size":256,"hidden_size":128,"num_hidden_layers":4,
-    \\"num_attention_heads":2,"qk_nope_head_dim":128,"v_head_dim":128,"q_lora_rank":128,"kv_lora_rank":128,
-    \\"index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":8,"intermediate_size":256,
-    \\"n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":512,
-    \\"routed_scaling_factor":2.5,"swiglu_limit":10,"n_shared_experts":1,"linear_attn_config":{"num_heads":2,"head_dim":128,"short_conv_kernel_size":4}},
-    \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
-;
+    ++ "\n" ++ heads ++ "\n" ++
+        \\"index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":8,"intermediate_size":256,
+        \\"n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":512,
+        \\"routed_scaling_factor":2.5,"swiglu_limit":10,"n_shared_experts":1,"linear_attn_config":{"num_heads":2,"head_dim":128,"short_conv_kernel_size":4}},
+        \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
+    ;
+}
 
 const File = struct {
     header: Writer,
@@ -102,18 +111,22 @@ const File = struct {
 pub const names = [_]Bytes{ "first.safetensors", "second.safetensors" };
 
 pub fn write(dir: std.Io.Dir, mtp: bool) ![2]pack.Pin {
-    return writePack(dir, mtp, false);
+    return writePack(dir, mtp, false, false);
 }
 
 pub fn numeric(dir: std.Io.Dir) ![2]pack.Pin {
-    return writePack(dir, false, true);
+    return writePack(dir, false, true, false);
 }
 
 pub fn numericHead(dir: std.Io.Dir) ![2]pack.Pin {
-    return writePack(dir, true, true);
+    return writePack(dir, true, true, false);
 }
 
-fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool) ![2]pack.Pin {
+pub fn joinedHead(dir: std.Io.Dir) ![2]pack.Pin {
+    return writePack(dir, true, true, true);
+}
+
+fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool, joined: bool) ![2]pack.Pin {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -151,16 +164,28 @@ fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool) ![2]pack.Pin {
             try f.tensor(attn, "dt_bias", &.{256});
             try f.tensor(attn, "o_norm.weight", &.{128});
             try f.tensor(attn, "o_proj.weight", &.{ 128, 256 });
+            const offset = f.data.written().len;
             try f.tensor(attn, "b_proj.weight", &.{ 2, 128 });
+            // A one-head rank uses a scalar dot for b. Keep one product per head when comparing to a padded GEMV.
+            if (joined) for (0..2) |h| {
+                const b = std.mem.bytesAsSlice(u16, f.data.written()[offset..]);
+                @memset(b[h * 128 + 1 ..][0..127], 0);
+            };
             try f.mlp(try std.mem.concat(a, u8, &.{ base, ".mlp" }), 256);
         } else {
-            for ([_]Bytes{ "q_a_proj.weight", "kv_a_proj_with_mqa.weight", "indexer.wk.weight", "indexer.index_kpool_compress_gate" }) |leaf|
+            const latent: usize = if (joined) 512 else 128;
+            const width: usize = if (joined) 64 * 256 else 256;
+            try f.tensor(attn, "q_a_proj.weight", &.{ 128, 128 });
+            try f.tensor(attn, "kv_a_proj_with_mqa.weight", &.{ latent, 128 });
+            for ([_]Bytes{ "indexer.wk.weight", "indexer.index_kpool_compress_gate" }) |leaf|
                 try f.tensor(attn, leaf, &.{ 128, 128 });
-            for ([_]Bytes{ "q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight", "indexer.k_norm.bias" }) |leaf|
+            try f.tensor(attn, "q_a_layernorm.weight", &.{128});
+            try f.tensor(attn, "kv_a_layernorm.weight", &.{latent});
+            for ([_]Bytes{ "indexer.k_norm.weight", "indexer.k_norm.bias" }) |leaf|
                 try f.tensor(attn, leaf, &.{128});
-            try f.tensor(attn, "q_b_proj.weight", &.{ 256, 128 });
-            try f.tensor(attn, "kv_b_proj.weight", &.{ 512, 128 });
-            try f.tensor(attn, "o_proj.weight", &.{ 128, 256 });
+            try f.tensor(attn, "q_b_proj.weight", &.{ width, 128 });
+            try f.tensor(attn, "kv_b_proj.weight", &.{ 2 * width, latent });
+            try f.tensor(attn, "o_proj.weight", &.{ 128, width });
             try f.tensor(attn, "indexer.index_kpool_compress_ape", &.{ 4, 128 });
             try f.tensor(attn, "indexer.wq_b.weight", &.{ 256, 128 });
             try f.tensor(attn, "indexer.weights_proj.weight", &.{ 2, 128 });
@@ -171,7 +196,7 @@ fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool) ![2]pack.Pin {
                 try files[e % 2].mlp(try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}", .{ base, e }), 512);
         }
     }
-    try dir.writeFile(t.io, .{ .sub_path = "config.json", .data = json });
+    try dir.writeFile(t.io, .{ .sub_path = "config.json", .data = if (joined) configJson(true) else json });
     var pins: [2]pack.Pin = undefined;
     var index = Writer.init(a);
     try index.writer.writeAll("{\"weight_map\":{");

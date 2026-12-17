@@ -1972,13 +1972,13 @@ pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
     defer settle.release(xfm, &ctx);
     ctx.prefill = true;
     ctx.last_row_logits = true;
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
     const ids: [2048]i32 = @splat(0);
-    const input = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len }, 2, .int32);
+    const input = mlx.mlx_array_new_data(&ids, &.{ 1, @intCast(Options.read().warmPrefix()) }, 2, .int32);
     defer _ = mlx.mlx_array_free(input);
     _ = mlx.mlx_array_free(try xfm.forwardWith(&ctx, input));
     ctx.prefill = false;
     const drafts: [rounds.MAX_DRAFTS]u32 = @splat(0);
-    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
     for (Options.warm_rows) |rows| {
         if (!Options.warmWidth(rows, pair.depth, pair.copy_enabled)) continue;
         const start = total.read();

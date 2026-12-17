@@ -5277,8 +5277,8 @@ test "glm5_next pair: verify switches default off and must agree independently" 
     const b = env.override(.GLM5_TP_DSA_ROWS, null);
     defer b.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    try t.expectEqual(0, hello[6] & (127 << 14));
-    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS, .GLM5_TP_KDA_ROWS, .GLM5_TP_EXPERT_ROWS, .GLM5_TP_ROUTER_ROWS, .GLM5_TP_DRAFT_AHEAD, .GLM5_TP_DRAFT4 }, 14..) |key, bit| {
+    try t.expectEqual(0, hello[6] & (511 << 14));
+    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS, .GLM5_TP_KDA_ROWS, .GLM5_TP_EXPERT_ROWS, .GLM5_TP_ROUTER_ROWS, .GLM5_TP_DRAFT_AHEAD, .GLM5_TP_DRAFT4, .GLM5_TP_JOIN_ATTN, .GLM5_TP_JOIN_PROJ }, 14..) |key, bit| {
         const on = env.override(key, "1");
         defer on.restore();
         try t.expectEqual(1 << bit, Hello.glmOptions() ^ hello[6]);
