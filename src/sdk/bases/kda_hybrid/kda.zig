@@ -151,7 +151,7 @@ pub const CaptureIn = struct { q: Array, k: Array, v: Array, g: Array, beta: Arr
 pub const CaptureOut = struct { y: Array, state: Array, state_seq: Array };
 
 /// A row's projections, given in place of the layer's own.
-const Pre = struct { qkv: Array, z: Array, a: Array, b: Array };
+pub const Pre = struct { qkv: Array, z: Array, a: Array, b: Array };
 
 /// A serial-rows verify (`Model.serial_rows`): the projections over every row (row-exact through `Model.mm`), then each
 /// row's conv, gates, recurrence and gated norm on the one-row decode path from the row before's state, each row's
@@ -224,7 +224,7 @@ fn outProj(m: *Model, la: *const Kda, y: Array, given: bool) !Array {
 }
 
 /// `forward`'s body; `given`: a row's projections, its out projection left to the caller.
-fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre) !Array {
+pub fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre) !Array {
     const s = m.s;
     const c = m.c;
     const num_k_heads: c_int = @intCast(c.linear_num_key_heads);

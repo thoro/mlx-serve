@@ -54,7 +54,7 @@ fn engaged(m: *const trunk.Model, li: usize, comptime kind: Trace.Kind) void {
     Trace.note(m, li, kind);
 }
 
-fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
+pub fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
     var out: abi.Array = .{};
     const op = if (gather) dist.all_gather else dist.all_sum;
     const v = op(dist.ctx, .{ .ctx = x.ctx }, &out);
@@ -67,7 +67,7 @@ fn transport(opts: Options, rows: c_int) mlx.mlx_dtype {
 }
 
 fn sumDtype(opts: Options, rows: c_int, comptime kind: SumKind, dtype: mlx.mlx_dtype) mlx.mlx_dtype {
-    if (kind == .kda and opts.kda_sum16 and rows == 1 and dtype == .bfloat16) return .bfloat16;
+    if (kind == .kda and opts.kda_sum16 and (rows == 1 or opts.verifying) and dtype == .bfloat16) return .bfloat16;
     return transport(opts, rows);
 }
 
@@ -100,7 +100,7 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
     const dist = &m.dist.?;
     const dtype = mlx.mlx_array_dtype(part);
     const dt = sumDtype(m.pair_options, rows, kind, dtype);
-    const kda_sum16 = kind == .kda and rows == 1 and dt == .bfloat16;
+    const kda_sum16 = kind == .kda and (rows == 1 or m.pair_options.verifying) and dt == .bfloat16;
     if (kda_sum16 and !sum16_engaged) {
         sum16_engaged = true;
         log.info("[glm5-decode] rank={d} kda_sum16 engaged\n", .{dist.rank});
@@ -115,7 +115,7 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
     }
     Trace.note(m, li, if (kind == .attention or kind == .kda) .attention else .ffn);
     var full = try collective(g, dist, input, false);
-    if (kind == .expert and rows == 1 and m.pair_options.prefetch_mb != 0)
+    if (kind == .expert and (rows == 1 or m.pair_options.verifying) and m.pair_options.prefetch_mb != 0)
         full = try withRead(g, m, li, input, full);
     if (m.profile) |p| {
         try p.mark(.sum_transfer, &.{full});
@@ -124,7 +124,7 @@ fn sum(g: *Graph, m: *const trunk.Model, part: Array, rows: c_int, li: usize, co
         try @import("../../mlx/ops.zig").asyncMany(&.{full});
     }
     // A single row rounds the nine F32 expert sums inside the combine.
-    if (kind == .expert and rows == 1) return full;
+    if (kind == .expert and (rows == 1 or m.pair_options.verifying)) return full;
     // Wide mHC rounds a full F32 sum in the expand load. Deferred hcPre still needs BF16.
     const result = if (kda_sum16)
         try prefill.finishKdaSum16(g, full)
@@ -180,19 +180,29 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
-            const opts = m.pair_options.oneRow(rows, m.c.hidden_size, m.c.num_experts, k);
-            const logits = if (opts.router1)
-                try decode.router(&g, row, w.router.w)
-            else
-                try g.matmul(try g.astype(row, .float32), w.router.w);
+            const exact = m.pair_options.verifying and rows > 1;
+            const opts = m.pair_options.oneRow(if (exact) 1 else rows, m.c.hidden_size, m.c.num_experts, k);
+            var choices: [4]Array = undefined;
+            var scores: [4]Array = undefined;
+            const calls: usize = if (exact) @intCast(rows) else 1;
+            for (0..calls) |i| {
+                const r: c_int = @intCast(i);
+                const input = if (exact) try g.sliceAxis(row, 0, r, r + 1) else row;
+                const logits = if (opts.router1)
+                    try decode.router(&g, input, w.router.w)
+                else
+                    try g.matmul(try g.astype(input, .float32), w.router.w);
+                const selected = if (opts.route1)
+                    try decode.route(&g, logits, route.expert_bias, k, route.scale)
+                else
+                    try decode.routeOps(&g, logits, route.expert_bias, k, route.scale);
+                choices[i] = selected.ids;
+                scores[i] = selected.weights;
+            }
             if (opts.router1) engaged(m, li, .router1);
-            const selected = if (opts.route1)
-                try decode.route(&g, logits, route.expert_bias, k, route.scale)
-            else
-                try decode.routeOps(&g, logits, route.expert_bias, k, route.scale);
             if (opts.route1) engaged(m, li, .route1);
-            const ids = selected.ids;
-            const weights = selected.weights;
+            const ids = if (exact) try g.concat(choices[0..calls], 0) else choices[0];
+            const weights = scores[0];
             if (routes) |r| try r.record(ids);
             if (m.profile) |p| try p.mark(.moe_router, &.{ ids, weights });
             // The shared and routed gate inputs have identical packed blocks above GEMV width.
@@ -200,7 +210,7 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
             if (q) |input| if (m.profile) |p| try p.mark(.moe_quant, &.{input});
             const routed = try partials(&g, row, ids, w, .{ .profile = m.profile, .quant = q, .mode = mode });
             const shared = try partials(&g, row, null, &w.shared.?, .{ .profile = m.profile, .quant = q, .mode = dense });
-            if (rows > 1) {
+            if (rows > 1 and !exact) {
                 // Weight the F32 slots locally before narrowing the combined vector for transport.
                 const local = if (m.pair_options.combine(@intCast(rows)))
                     try g.adopt(try moe.combine(m.s, routed, weights, shared, transport(m.pair_options, rows)))
@@ -209,11 +219,20 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
                 if (m.profile) |p| try p.mark(.moe_combine, &.{local});
                 break :blk try sum(&g, m, local, rows, li, .expert);
             }
-            const down = try sum(&g, m, try g.concat(&.{ routed, shared }, 0), rows, li, .expert);
-            if (!opts.combine1) break :blk try decode.combineOps(&g, down, weights);
-            const out = try decode.combine(&g, down, weights);
-            engaged(m, li, .combine1);
-            break :blk out;
+            // The wire carries k routed vectors and the shared vector per row, all before rounding.
+            const local = if (exact) try g.reshape(try g.concat(&.{
+                try g.reshape(routed, &.{ rows, k, -1 }),
+                try g.reshape(shared, &.{ rows, 1, -1 }),
+            }, 1), &.{ rows * (k + 1), -1 }) else try g.concat(&.{ routed, shared }, 0);
+            const down = try sum(&g, m, local, rows, li, .expert);
+            var outputs: [4]Array = undefined;
+            for (0..calls) |i| {
+                const start = @as(c_int, @intCast(i)) * (k + 1);
+                const vectors = if (exact) try g.sliceAxis(down, 0, start, start + k + 1) else down;
+                outputs[i] = if (opts.combine1) try decode.combine(&g, vectors, scores[i]) else try decode.combineOps(&g, vectors, scores[i]);
+            }
+            if (opts.combine1) engaged(m, li, .combine1);
+            break :blk if (exact) try g.concat(outputs[0..calls], 0) else outputs[0];
         },
     };
     return g.escape(try g.reshape(y, mlx.getShape(x)));
@@ -221,7 +240,10 @@ pub fn ffn(m: *const trunk.Model, mlp: *const @FieldType(trunk.Layer, "mlp"), x:
 
 pub fn head(g: *Graph, m: *const trunk.Model, h: Array) !Array {
     const rows = mlx.getShape(h)[1];
-    const local = try g.adopt(try m.lmHead(h));
+    const local = try g.adopt(if (m.pair_options.verifying and rows > 1)
+        try @import("bf16_rows.zig").matmul(m, h, try g.transpose(m.head.w, &.{ 1, 0 }))
+    else
+        try m.lmHead(h));
     if (m.profile) |p| try p.mark(.head, &.{local});
     const vocab = try collective(g, &m.dist.?, local, true);
     if (m.profile) |p| try p.mark(.gather, &.{vocab});
@@ -251,6 +273,10 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .eval_every = f.eval_every,
     };
+    if (m.pair_options.mtp_depth != 0) {
+        if (st.slots.positions[0] == 0) m.pair_state.deinit() else try m.pair_state.settle(st.slots);
+        if (f.mode != .prefill) m.pair_state.clearInputs();
+    }
     m.pair_lossy = m.pair_options.lossy.span(f.mode == .prefill, f.rows);
     defer m.pair_lossy = .{};
     var profile: Profile = undefined;
@@ -275,6 +301,8 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     const ids = if (queued) try collective(&g, &m.dist.?, local, false) else local;
     const h = try g.adopt(try fwd.hidden(m, &st, ids));
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
+    if (m.pair_options.mtp_depth != 0 and f.mode == .prefill)
+        try @import("mtp_live.zig").prefill(&g, m, st.slots.positions[0], ids, h);
     if (probing) try probe.run(m, ids, h, st.slots.positions[0], &routes);
     if (f.logits != .none) {
         const rows: c_int = @intCast(f.rows);
@@ -381,4 +409,80 @@ test "glm5_next pair: sum16 matches the wide KDA path at every signed subnormal"
 
 test {
     _ = probe;
+    _ = @import("../../sdk/bases/kda_hybrid/pair_state.zig");
+}
+
+test "glm5_next pair: live MTP commits exactly the greedy prefix, leaves stops pending and rejects split votes" {
+    const t = std.testing;
+    const live = @import("mtp_live.zig");
+    for (0..3) |d| for (0..d + 1) |a| {
+        var votes = [_]u32{ 2, 3, 4, 5, 6 };
+        for (0..a) |i| votes[d + i] = votes[i];
+        const ids = votes[0 .. 2 * d + 1];
+        const r = try live.decide(10, 1, ids, ids, ids[d..], &.{});
+        try t.expectEqual(a + 1, r.n);
+        try t.expectEqual(11 + a, r.position);
+        try t.expectEqual(a, r.accepted);
+        try t.expectEqualSlices(u32, votes[0..a], r.tokens[1..r.n]);
+        try t.expectEqual(votes[d + a], r.next_token);
+        if (a > 0) {
+            const stop = try live.decide(10, 1, ids, ids, ids[d..], &.{2});
+            try t.expectEqual(1, stop.n);
+            try t.expectEqual(2, stop.next_token);
+        }
+        var changed = votes;
+        for (0..ids.len) |i| {
+            changed[i] ^= 1;
+            try t.expectError(error.GlmPairIdMismatch, live.decide(10, 1, ids, changed[0..ids.len], ids[d..], &.{}));
+            changed[i] ^= 1;
+        }
+    };
+}
+
+test "glm5_next pair: live MTP transports each row before rounding even with BF16 prefill" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(t.allocator, s);
+    defer g.deinit();
+    const x = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ 1.003, -1.003, 1, -1 }, &.{ 4, 1 }, 2, .float32));
+    const y = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ -1, 1, 0, 0 }, &.{ 4, 1 }, 2, .float32));
+    var opts: Options = .{ .bf16 = true, .kda_sum16 = true, .verifying = true };
+    for (2..5) |n| {
+        const rows: c_int = @intCast(n);
+        inline for (.{ SumKind.expert, SumKind.attention, SumKind.dense }) |kind|
+            try t.expectEqual(mlx.mlx_dtype.float32, sumDtype(opts, rows, kind, .float32));
+        try t.expectEqual(mlx.mlx_dtype.bfloat16, sumDtype(opts, rows, .kda, .bfloat16));
+    }
+    const wide = try g.add(x, y);
+    opts.verifying = false;
+    const dt = sumDtype(opts, 4, .expert, .float32);
+    const wrong = try g.astype(try g.add(try g.astype(x, dt), try g.astype(y, dt)), .float32);
+    try @import("../../mlx/ops.zig").evalMany(&.{ wide, wrong });
+    try t.expect(mlx.mlx_array_data_float32(wide).?[0] != mlx.mlx_array_data_float32(wrong).?[0]);
+}
+
+test "glm5_next pair: live MTP dense projections preserve one-row matrix products" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(t.allocator, s);
+    defer g.deinit();
+    var m: trunk.Model = undefined;
+    m.s = s;
+    m.pair_options = .{};
+    const x = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ 1, 3, 5, 7, 9, 11, 13, 15 }, &.{ 1, 4, 2 }, 3, .float32));
+    const w = try g.adopt(mlx.mlx_array_new_data(&[_]f32{ 2, -1, 1, 2 }, &.{ 2, 2 }, 2, .float32));
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
+        const wt = try g.transpose(try g.astype(w, dtype), &.{ 1, 0 });
+        const input = try g.astype(x, dtype);
+        for (2..5) |n| {
+            const rows = try g.sliceAxis(input, 1, 0, @intCast(n));
+            const out = try g.adopt(try @import("bf16_rows.zig").matmul(&m, rows, wt));
+            const read = try g.astype(out, .float32);
+            try mlx.check(mlx.mlx_array_eval(read));
+            const want = [_]f32{ -1, 7, 3, 19, 7, 31, 11, 43 };
+            try t.expectEqualSlices(f32, want[0 .. n * 2], mlx.mlx_array_data_float32(read).?[0 .. n * 2]);
+        }
+    }
 }

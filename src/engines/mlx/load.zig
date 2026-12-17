@@ -294,7 +294,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // single-slot fallbacks, prompt-cache reuse).
     // Per-model settings (stamped on the config at BOTH construction sites) outrank the flags.
     const kv_quant_config = params.config.kv_quant_override orelse params.kv_quant_config;
-    // A GLM tensor head belongs to the prompt diagnostic only.
+    // A GLM tensor rank loads its own split head with the trunk and serves it through NativeDrafter.
     const mtp_enabled = !params.config.glm_fp8 and (params.config.mtp_override orelse params.mtp_enabled);
     const tail_override = params.config.mtp_greedy_tail_override;
     if (mtp_enabled and (tail_override != null or generate_mod.mtp_greedy_tail_default)) log.info("[mtp] greedy tail {s} ({s})\n", .{

@@ -96,6 +96,10 @@ fn dense(l: *const trunk.Linear, w: c_int) bool {
 }
 
 pub fn step(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk.Kda) !?Array {
+    return projected(m, sl, li, x, la, null);
+}
+
+pub fn projected(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk.Kda, given: ?@import("../../sdk/bases/kda_hybrid/kda.zig").Pre) !?Array {
     const c = m.c;
     const heads = c.linear_num_value_heads;
     if (heads != 32 and !(@import("builtin").is_test and heads == 1)) return null;
@@ -115,10 +119,10 @@ pub fn step(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk.Kda)
 
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
-    const qkv = try g.adopt(try m.mm(&la.qkv, x));
-    const z1 = try g.adopt(try m.mm(&la.z, x));
-    const a1 = try g.adopt(try m.mm(&la.a, x));
-    const b = try g.adopt(try m.mm(&la.b, x));
+    const qkv = if (given) |p| p.qkv else try g.adopt(try m.mm(&la.qkv, x));
+    const z1 = if (given) |p| p.z else try g.adopt(try m.mm(&la.z, x));
+    const a1 = if (given) |p| p.a else try g.adopt(try m.mm(&la.a, x));
+    const b = if (given) |p| p.b else try g.adopt(try m.mm(&la.b, x));
     if (!matches(qkv, .bfloat16, &.{ 1, 1, 3 * w }) or !matches(a1, .bfloat16, &.{ 1, 1, 128 }) or
         !matches(z1, .bfloat16, &.{ 1, 1, 128 }) or !matches(b, .bfloat16, &.{ 1, 1, h })) return null;
     const out = try launch(&g, h, .{
@@ -138,7 +142,7 @@ pub fn step(m: *trunk.Model, sl: Slots, li: u32, x: Array, la: *const trunk.Kda)
         .lower_bound = try g.scalar(c.kda_gate_lower_bound, .float32),
         .eps = try g.scalar(c.rms_norm_eps, .float32),
     }) orelse return null;
-    const y = try m.mm(&la.out, out[0]);
+    const y = if (given != null) g.escape(out[0]) else try m.mm(&la.out, out[0]);
     errdefer _ = mlx.mlx_array_free(y);
     try sl.setState(0, li, .conv, out[1]);
     try sl.setState(0, li, .ssm, out[2]);

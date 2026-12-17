@@ -162,6 +162,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.glm_fp8) w.print("{s}\"glm_submit\":{d}", .{ if (w.end > 1) "," else "", config.glm_submit }) catch unreachable;
     if (config.glm_fp8 and config.glm_sum16) w.writeAll(",\"glm_sum16\":true") catch unreachable;
+    if (config.glm_fp8 and config.glm_mtp_depth != 0) w.print(",\"glm_mtp_depth\":{d}", .{config.glm_mtp_depth}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
@@ -1610,7 +1611,7 @@ const RowBuild = struct {
 };
 
 fn singleRowMode(config: *const ModelConfig, prefill: bool) abi.Mode {
-    // The pair broadcasts the mode, so a one-row prompt tail needs the same probe call on both ranks.
+    // The pair broadcasts the mode, so a one-row prompt tail must extend the head history on both ranks.
     return if (prefill and config.glm_fp8 and config.mtp_override == true) .prefill else .decode;
 }
 
@@ -1860,6 +1861,11 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
+    // A table can also serve a regular in-checkpoint head on its other layouts.
+    if (spec.head != null) if (spec.native_drafter) |nd| {
+        if (nd.size >= @offsetOf(abi.NativeDrafter, "active") + @sizeOf(@TypeOf(nd.active)))
+            if (nd.active) |enabled| if (!enabled(b.model)) return null;
+    };
     return spec.native_drafter;
 }
 
@@ -1906,7 +1912,8 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    // A GLM rank starts with a recurrent layer, so layer zero never advances KVCache.step.
+    const pos = [_]u32{@intCast(if (b.positions == .gdn) ctx.moe_seq_offset.* else ctx.cache.step)};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches (not module-owned state) verifies and commits through them.
@@ -1930,8 +1937,18 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    const pair = if (b.dist_peer != null and b.dist_peer.?.glm_pair != null) b.dist_peer else null;
+    var clock: @import("../../../sdk/util/io_util.zig").Stopwatch = undefined;
+    var round = f;
+    if (pair) |peer| {
+        clock = .init(std.Io.Threaded.global_single_threaded.io());
+        round.mode = .verify;
+        round.accept_cap = try distributed.startPairRound(peer, slot_ids[0], pos[0], t1, ask.cap);
+        round.rows = 1 + round.accept_cap;
+    }
+    errdefer if (pair != null) distributed.abortPair(error.PluginForwardFailed);
     intree.enter(ctx);
-    const v = nd.step(b.model, &f, &out);
+    const v = nd.step(b.model, &round, &out);
     intree.leave();
     if (!v.isOk()) {
         log.err("[plugin] {s}: draft round failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -1939,6 +1956,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
     try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
+    if (pair) |peer| try peer.glm_pair.?.noteRound(out.round, clock.read());
     return out.round;
 }
 
@@ -1951,7 +1969,17 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
 /// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
 /// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
 pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
-    if (slot == 0 or nativeDrafter(xfm) == null) return;
+    if (slot == 0) return;
+    if (xfm.plugin) |bound| if (bound.dist_peer) |peer| if (peer.glm_pair != null) {
+        // Hash committed IDs before UTF-8 streaming joins split tokens. Logprobs disable native rounds.
+        if (@import("../../../env.zig").on(.STEP_TRACE)) {
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(generated), &hash, .{});
+            log.info("[glm5-decode] prompt={d} generated={d} sha256={s}\n", .{ prompt.len, generated.len, std.fmt.bytesToHex(hash, .lower) });
+        }
+        return;
+    };
+    if (nativeDrafter(xfm) == null) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
     for (b.seqs, 0..) |q, i| {
@@ -3265,14 +3293,14 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     };
     var m: u8 = 0;
     // A recurrent model: its forward is positioned from `moe_seq_offset`.
-    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .gdn };
     var x: Transformer = undefined;
     x.plugin = &bound;
     x.suppress_mask = null;
     // A model whose layers the engine's cache does not hold (no entries): the settle checks positions only.
     var kv: KVCache = undefined;
     kv.entries = &.{};
-    kv.step = 12;
+    kv.step = 0;
     var off: usize = 12;
     var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     const r = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
@@ -3755,11 +3783,15 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
 }
 
-test "glm5_next pair: only the probe marks a single prompt row as prefill on both ranks" {
+test "glm5_next pair: the probe and live MTP mark a single prompt row as prefill on both ranks" {
     const t = std.testing;
     var config: ModelConfig = .{ .glm_fp8 = true, .mtp_override = true };
-    try t.expectEqual(abi.Mode.prefill, singleRowMode(&config, true));
-    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, false));
+    for ([_]u8{ 0, 1, 2 }) |depth| {
+        config.glm_mtp_depth = depth;
+        try t.expectEqual(abi.Mode.prefill, singleRowMode(&config, true));
+        try t.expectEqual(abi.Mode.decode, singleRowMode(&config, false));
+    }
+    config.glm_mtp_depth = 0;
     config.mtp_override = false;
     try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
     config = .{ .mtp_override = true };

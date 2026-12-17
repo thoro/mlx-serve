@@ -174,6 +174,7 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
+    pair_state: @import("pair_state.zig").State = .{},
     pair_lossy: @import("pair_prefill.zig").Lossy = .{},
     profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
@@ -208,6 +209,7 @@ pub const Model = struct {
     serial_rows: bool = false,
 
     pub fn deinit(m: *Model) void {
+        m.pair_state.deinit();
         if (m.experts) |*x| x.close();
         if (m.bank) |b| b.close();
         m.quant.deinit();

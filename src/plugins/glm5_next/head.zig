@@ -49,10 +49,8 @@ fn step(m: *host.Model, h: *const trunk.Head, ops: *const abi.CacheOps, f: *cons
     return block(m, h, sl, ids, .{ .ctx = f.hidden_in.ctx });
 }
 
-/// A null cache evaluates every row of one independent teacher-forced depth.
-pub fn block(m: *host.Model, h: *const trunk.Head, sl: ?Slots, ids: Array, hidden: Array) !Array {
+pub fn project(m: *host.Model, h: *const trunk.Head, ids: Array, hidden: Array) !Array {
     const s = m.s;
-    const n = mlx.getShape(ids)[1];
     const emb = try m.embedding(ids);
     defer _ = mlx.mlx_array_free(emb);
     const en = try m.rmsNorm(emb, h.enorm);
@@ -69,7 +67,14 @@ pub fn block(m: *host.Model, h: *const trunk.Head, sl: ?Slots, ids: Array, hidde
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
     }
-    const x = try m.mm(&h.eh_proj, cat);
+    return m.mm(&h.eh_proj, cat);
+}
+
+/// A null cache evaluates every row of one independent teacher-forced depth.
+pub fn block(m: *host.Model, h: *const trunk.Head, sl: ?Slots, ids: Array, hidden: Array) !Array {
+    const s = m.s;
+    const n = mlx.getShape(ids)[1];
+    const x = try project(m, h, ids, hidden);
     defer _ = mlx.mlx_array_free(x);
     const a_in = try m.rmsNorm(x, h.input_norm);
     defer _ = mlx.mlx_array_free(a_in);

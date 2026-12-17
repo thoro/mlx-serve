@@ -22,6 +22,8 @@ pub const Options = struct {
     kda_sum16: bool = false,
     kda_tail: bool = false,
     mtp_probe: bool = false,
+    mtp_depth: u8 = 0,
+    verifying: bool = false,
     prefetch_mb: u32 = 0,
     decode: Decode = .{},
     bf16: bool = false,
@@ -48,6 +50,7 @@ pub const Options = struct {
             .kda_sum16 = env.one(.GLM5_TP_KDA_SUM16),
             .kda_tail = env.one(.GLM5_TP_KDA_TAIL),
             .mtp_probe = probePath() != null,
+            .mtp_depth = liveDepth(null),
             .decode = .{
                 .router1 = env.on(.GLM5_TP_ROUTER1),
                 .route1 = env.on(.GLM5_TP_ROUTE1),
@@ -73,6 +76,12 @@ pub const Options = struct {
         return if (n <= max_submit) n else 0;
     }
 
+    pub fn liveDepth(allowed: ?bool) u8 {
+        if (allowed == false) return 0;
+        const depth = env.int(.GLM5_TP_MTP, u8, 0);
+        return if (depth <= 2) depth else 0;
+    }
+
     pub fn probePath() ?[]const u8 {
         const path = env.span(.GLM5_MTP_PROBE) orelse return null;
         if (path.len == 0 or std.mem.eql(u8, path, "0")) return null;
@@ -80,13 +89,15 @@ pub const Options = struct {
     }
 
     pub fn applyPlan(o: *Options, settings: []const u8) !void {
-        const Plan = struct { glm_submit: u8, glm_sum16: bool = false, mtp: bool = false };
+        const Plan = struct { glm_submit: u8, glm_sum16: bool = false, glm_mtp_depth: u8 = 0, mtp: bool = false };
         const p = try std.json.parseFromSlice(Plan, std.heap.c_allocator, settings, .{ .ignore_unknown_fields = true });
         defer p.deinit();
         if (p.value.glm_submit > max_submit) return error.InvalidSubmitInterval;
         o.submit = p.value.glm_submit;
         o.kda_sum16 = p.value.glm_sum16;
-        o.mtp_probe = p.value.mtp;
+        o.mtp_depth = p.value.glm_mtp_depth;
+        if (o.mtp_depth > 2 or (o.mtp_depth != 0 and !p.value.mtp)) return error.InvalidMtpDepth;
+        o.mtp_probe = p.value.mtp and o.mtp_depth == 0;
     }
 
     pub fn earlySubmit(o: Options, rows: u32) ?u8 {
@@ -108,11 +119,12 @@ pub const Options = struct {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
         return @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
             (@as(i32, @intFromBool(o.profile)) << 2) | (@as(i32, @intFromBool(o.direct)) << 3) |
-            (@as(i32, @intFromBool(o.lossy.one_p)) << 7) | (@as(i32, @intFromBool(o.lossy.int8)) << 8);
+            (@as(i32, @intFromBool(o.lossy.one_p)) << 7) | (@as(i32, @intFromBool(o.lossy.int8)) << 8) |
+            (@as(i32, o.mtp_depth) << 9);
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
-        return o.bf16 and rows > 1;
+        return o.bf16 and rows > 1 and !o.verifying;
     }
 
     /// Keep both halves on GEMM. The second span takes the odd row.

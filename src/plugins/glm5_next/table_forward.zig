@@ -246,6 +246,8 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     }
     const part = switch (lw.mixer) {
         .kda => |*la| blk: {
+            if (m.pair_options.verifying and seq_len > 1)
+                break :blk try verifyKda(m, st.slots, normed, la, @intCast(li), @intCast(seq_len));
             if (m.dist != null and m.pair_options.kda_tail and batch == 1 and seq_len == 1 and !is_prefill and !st.capture) {
                 if (try @import("kda_tail.zig").step(m, st.slots, @intCast(li), normed, la)) |y| break :blk y;
             }
@@ -333,10 +335,89 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
     return concatAxis1(m.s, rows[0..sl.len()]);
 }
 
+const Graph = @import("../../mlx/ops.zig").Graph;
+const exact = @import("bf16_rows.zig");
+
+fn project(m: *const Model, l: *const trunk.Linear, x: Array) !Array {
+    if (m.pair_options.verifying and l.s.ctx == null) return exact.matmul(m, x, l.w);
+    return m.mm(l, x);
+}
+
+fn verifyKda(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32, rows: usize) !Array {
+    var g = Graph.init(std.heap.c_allocator, m.s);
+    defer g.deinit();
+    var all: kda.Pre = undefined;
+    inline for (.{ "qkv", "z", "a", "b" }) |key| @field(all, key) = try g.adopt(try project(m, &@field(la, key), x));
+    var outputs: [4]Array = undefined;
+    for (0..rows) |i| {
+        const r: c_int = @intCast(i);
+        var row: kda.Pre = undefined;
+        inline for (.{ "qkv", "z", "a", "b" }) |key| @field(row, key) = try g.sliceAxis(@field(all, key), 1, r, r + 1);
+        const input = try g.sliceAxis(x, 1, r, r + 1);
+        const fused = if (m.pair_options.kda_tail) try @import("kda_tail.zig").projected(m, sl, layer, input, la, row) else null;
+        outputs[i] = try g.adopt(fused orelse blk: {
+            var e = slots_mod.entryOf(sl, 0, layer);
+            defer e.deinit();
+            const y = try kda.forwardWith(m, input, la, &e, 1, 1, false, false, row);
+            errdefer _ = mlx.mlx_array_free(y);
+            try sl.setState(0, layer, .conv, e.conv_state);
+            try sl.setState(0, layer, .ssm, e.ssm_state);
+            break :blk y;
+        });
+        m.pair_state.saved[layer][i] = slots_mod.entryOf(sl, 0, layer);
+    }
+    return project(m, &la.out, try g.concat(outputs[0..rows], 1));
+}
+
+/// Layer 45 history needs the latent, indexer key and pool gate only.
+pub fn history(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa) !Array {
+    const kv_a = try m.mm(&d.kv_a, x);
+    defer _ = mlx.mlx_array_free(kv_a);
+    return dsaProjected(m, sl, 0, x, d, 0, 1, mlx.getShape(x)[1], kv_a, .{}, .{}, .history);
+}
+
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+    const q_a = try project(m, &d.q_a, x);
+    defer _ = mlx.mlx_array_free(q_a);
+    const kv_a = try project(m, &d.kv_a, x);
+    defer _ = mlx.mlx_array_free(kv_a);
+    const q_resid = try m.rmsNorm(q_a, d.q_a_norm);
+    defer _ = mlx.mlx_array_free(q_resid);
+    const q_flat = try project(m, &d.q_b, q_resid);
+    defer _ = mlx.mlx_array_free(q_flat);
+    if (!m.pair_options.verifying or seq_len == 1)
+        return dsaProjected(m, sl, slot, x, d, layer, batch, seq_len, kv_a, q_resid, q_flat, .full);
+
+    // Advance the pools and select against each row's own prefix, including across the dense/sparse boundary.
+    var g = Graph.init(std.heap.c_allocator, m.s);
+    defer g.deinit();
+    var parts: [4]Array = undefined;
+    for (0..@intCast(seq_len)) |i| {
+        const r: c_int = @intCast(i);
+        var cache = sl.?;
+        cache.positions = &.{sl.?.positions[0] + @as(u32, @intCast(i))};
+        parts[i] = try g.adopt(try dsaProjected(
+            m,
+            cache,
+            0,
+            try g.sliceAxis(x, 1, r, r + 1),
+            d,
+            layer,
+            1,
+            1,
+            try g.sliceAxis(kv_a, 1, r, r + 1),
+            try g.sliceAxis(q_resid, 1, r, r + 1),
+            try g.sliceAxis(q_flat, 1, r, r + 1),
+            .partial,
+        ));
+    }
+    return pair.dsaOut(m, &d.o, try g.concat(parts[0..@intCast(seq_len)], 1));
+}
+
+fn dsaProjected(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, kv_a: Array, q_resid: Array, q_flat: Array, output: enum { full, history, partial }) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = if (sl) |cache| cache.positions[slot] else 0;
@@ -346,20 +427,14 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
     const ih: c_int = @intCast(cfg.dsa_index_heads);
 
-    const q_a = try m.mm(&d.q_a, x);
-    defer _ = mlx.mlx_array_free(q_a);
-    const kv_a = try m.mm(&d.kv_a, x);
-    defer _ = mlx.mlx_array_free(kv_a);
-    const q_resid = try m.rmsNorm(q_a, d.q_a_norm);
-    defer _ = mlx.mlx_array_free(q_resid);
-    const q_flat = try m.mm(&d.q_b, q_resid);
-    defer _ = mlx.mlx_array_free(q_flat);
-    var q4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q4);
-    try mlx.check(mlx.mlx_reshape(&q4, q_flat, &[_]c_int{ batch, seq_len, heads, hd }, 4, s));
-    var qh = mlx.mlx_array_new(); // [B, H, S, hd]
+    var qh = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(qh);
-    try mlx.check(mlx.mlx_transpose_axes(&qh, q4, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    if (output != .history) {
+        var q4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q4);
+        try mlx.check(mlx.mlx_reshape(&q4, q_flat, &[_]c_int{ batch, seq_len, heads, hd }, 4, s));
+        try mlx.check(mlx.mlx_transpose_axes(&qh, q4, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    }
 
     const lat = try m.rmsNorm(kv_a, d.kv_a_norm);
     defer _ = mlx.mlx_array_free(lat);
@@ -367,7 +442,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     defer _ = mlx.mlx_array_free(lat4);
     try mlx.check(mlx.mlx_reshape(&lat4, lat, &[_]c_int{ batch, 1, seq_len, r }, 4, s));
 
-    if (m.profile) |p| try p.mark(.dsa_projection, &.{ qh, lat4 });
+    if (output != .history) if (m.profile) |p| try p.mark(.dsa_projection, &.{ qh, lat4 });
     // Indexer key (LayerNorm) and pool gate (f32 projection, stored in the key's dtype).
     const ik = try m.mm(&d.idx_wk, x);
     defer _ = mlx.mlx_array_free(ik);
@@ -424,6 +499,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     var stored = if (sl) |cache| try cache.append(slot, layer, lat4, idx_rows, s) else null;
     defer if (stored) |*v| v.deinit();
     const view: struct { k: Array, v: Array } = if (stored) |v| .{ .k = v.k, .v = v.v } else .{ .k = lat4, .v = idx_rows };
+    if (output == .history) return glm5.withDependency(view.k, view.v);
     if (m.profile) |p| try p.mark(.dsa_indexer, &.{ view.k, view.v });
     const t: c_int = @intCast(offset + @as(usize, @intCast(seq_len)));
     const ix = glm5.Indexer{ .topk = @intCast(cfg.dsa_index_topk), .kpool = @intCast(cfg.dsa_index_kpool), .heads = ih, .head_dim = ihd };
@@ -490,6 +566,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
                 const valid = try glm5.latentCausalMask(s, heads, rows, t);
                 defer _ = mlx.mlx_array_free(valid);
                 const of = try glm5.latentAttendFolded(s, qf, keys, valid, q_scale);
+                if (output == .partial) return of;
                 defer _ = mlx.mlx_array_free(of);
                 o_lat = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_reshape(&o_lat, of, &[_]c_int{ 1, heads, rows, r }, 4, s));
@@ -546,6 +623,7 @@ pub fn dsaAttn(m: *const Model, sl: ?Slots, slot: usize, x: Array, d: *const tru
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, ot, &[_]c_int{ batch, seq_len, heads * hd }, 3, s));
     const of = try glm5.withDependency(flat, view.v);
+    if (output == .partial) return of;
     defer _ = mlx.mlx_array_free(of);
     if (m.dist != null) return pair.dsaOut(m, &d.o, of);
     return m.mm(&d.o, of);

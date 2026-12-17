@@ -410,6 +410,7 @@ fn Pair(comptime Rank: type) type {
         stack: []align(16) u8,
         fault: Fault,
         options: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options = .{},
+        live: ?Live = null,
         head_only: bool = false,
         reverse_rows: bool = false,
         expert_sum: usize = 7,
@@ -440,6 +441,9 @@ fn Pair(comptime Rank: type) type {
         }
 
         fn runRank(p: *Self, rank: usize, scores: []Scores) !void {
+            if (Rank == Metal) if (p.live) |*l| {
+                if (l.mode != .plain) return l.forward(&p.ranks[rank], rank, p.tokens, scores);
+            };
             if (!p.head_only) return p.ranks[rank].run(p.tokens, scores);
             scores[0] = @splat(0);
             scores[0][0..D].* = try p.ranks[rank].draft(p.tokens[0]);
@@ -485,6 +489,13 @@ fn Pair(comptime Rank: type) type {
             try first;
             try t.expect(p.done);
             try p.other;
+            if (p.live) |l| {
+                const expected: usize = if (l.mode == .round) 10 + 3 * @as(usize, l.result[0].rows - 1) else 9;
+                try t.expectEqual(expected, p.calls);
+                if (l.mode == .round) try t.expectEqualDeep(l.result[0], l.result[1]);
+                for (scores, 0..) |*row, i| try expectWords(row, &p.other_logits[i]);
+                return;
+            }
             if (Rank == Metal) try t.expectEqual(p.ranks[0].ids.ctx != null, p.token_done);
             for (scores, 0..) |*row, i| try t.expectEqualSlices(f32, row, &p.other_logits[i]);
             const extra: usize = if (p.options.mtp_probe and tokens.len > 1) 10 else 0;
@@ -536,6 +547,40 @@ fn Pair(comptime Rank: type) type {
                 }
                 return;
             }
+            if (Rank == Metal) if (p.live) |*l| {
+                if (p.rank == 0) {
+                    p.pending = x;
+                    p.pending_gather = concat;
+                    p.swap();
+                    if (p.done or p.pending != null) return error.BadOrder;
+                    out.ctx = l.joined.ctx;
+                } else {
+                    if (p.pending_gather != concat) return error.BadOrder;
+                    const left: mlx.mlx_array = .{ .ctx = (p.pending orelse return error.BadOrder).ctx };
+                    const right: mlx.mlx_array = .{ .ctx = x.ctx };
+                    try t.expectEqualSlices(c_int, mlx.getShape(left), mlx.getShape(right));
+                    try t.expectEqual(mlx.mlx_array_dtype(left), mlx.mlx_array_dtype(right));
+                    const stream = mlx.mlx_default_cpu_stream_new();
+                    defer _ = mlx.mlx_stream_free(stream);
+                    var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, stream);
+                    defer g.deinit();
+                    const expert = !concat and l.mode == .verify and p.calls == 7;
+                    if (expert) {
+                        try t.expectEqual(p.tokens.len * 3 * D, mlx.mlx_array_size(left));
+                        try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(left));
+                    }
+                    const y = if (concat) try g.concat(&.{ left, right }, 0) else if (expert and l.narrow)
+                        try g.astype(try g.add(try g.astype(left, .bfloat16), try g.astype(right, .bfloat16)), .float32)
+                    else
+                        try g.add(left, right);
+                    l.joined = g.escape(y);
+                    out.ctx = g.escape(y).ctx;
+                    p.pending = null;
+                    p.calls += 1;
+                    p.swap();
+                }
+                return;
+            };
             const i = p.calls;
             const sums = p.sumCalls();
             // Four vocabulary gathers interleaved with two sums per depth, then the ordinary output.
@@ -713,6 +758,7 @@ fn resetPair(pair: anytype) !void {
             @memset(std.mem.asBytes(m.state), 0);
             m.pos = 0;
         } else {
+            glm.table.release_slot.?(m.model, 0);
             m.slot.deinit();
             try m.slot.init(4);
         }
@@ -769,6 +815,7 @@ const Metal = struct {
     model: *anyopaque = undefined,
     slot: @import("proof_test.zig").Slot = undefined,
     ids: mlx.mlx_array = .{},
+    prompt_tail: bool = false,
 
     fn open(m: *Metal, dir: std.Io.Dir, pins: []const @import("rank_pack.zig").Pin, d: abi.DistOps, s: mlx.mlx_stream, probe: bool) !void {
         const model = @import("../../sdk/config/model.zig");
@@ -779,6 +826,10 @@ const Metal = struct {
         defer cfg.deinit(t.allocator);
         cfg.dist_shard = .{ .rank = d.rank, .size = 2 };
         cfg.mtp_override = probe;
+        cfg.glm_mtp_depth = if (probe and @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.probePath() == null)
+            @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.liveDepth(true)
+        else
+            0;
         var res = Resident.adopt(try model.loadGlmRank(t.io, t.allocator, path, &cfg, false, pins));
         defer res.deinit();
         const src = res.source();
@@ -795,7 +846,8 @@ const Metal = struct {
         const bound_model = @import("../../sdk/bases/kda_hybrid/host.zig").of(m.model);
         try t.expectEqual(probe, bound_model.mtp_ready);
         try t.expectEqual(probe, bound_model.mtp != null);
-        try t.expectEqual(probe, bound_model.pair_options.mtp_probe);
+        try t.expectEqual(probe and cfg.glm_mtp_depth == 0, bound_model.pair_options.mtp_probe);
+        try t.expectEqual(cfg.glm_mtp_depth, bound_model.pair_options.mtp_depth);
         ctx.tp_rank ^= 1;
         try t.expect(glm.table.load(&ctx, &v) == null);
         try t.expectEqualStrings("DistTensorPartMismatch", v.why.slice());
@@ -866,7 +918,7 @@ const Metal = struct {
         const pos = [_]u32{@intCast(m.slot.off)};
         var out: abi.ForwardOut = .{};
         const v = glm.table.forward(m.model, &.{
-            .mode = if (tokens.len == 1) .decode else .prefill,
+            .mode = if (tokens.len == 1 and !m.prompt_tail) .decode else .prefill,
             .rows = @intCast(tokens.len),
             .tokens = if (m.ids.ctx == null) .of(tokens) else .{},
             .ids = .{ .ctx = m.ids.ctx },
@@ -1348,5 +1400,235 @@ test "glm5_next pair: Metal probe leaves trunk logits and both caches intact and
             const picks = words[4 + tokens.len * 4 + i * 2 ..][0..2];
             try t.expect(picks[0] < 3 and picks[1] < 3 and picks[0] != picks[1]);
         }
+    }
+}
+
+const live_host = @import("../../sdk/bases/kda_hybrid/host.zig");
+const live_ops = @import("../../engines/mlx/kv/cache_ops.zig");
+const Live = struct {
+    mode: enum { plain, verify, round } = .plain,
+    depth: u32 = 0,
+    narrow: bool = false,
+    result: [2]abi.Round = @splat(.{}),
+    joined: mlx.mlx_array = .{},
+
+    fn forward(l: *Live, rank: *Metal, index: usize, tokens: []const u32, scores: []Scores) !void {
+        const model = live_host.of(rank.model);
+        const h = [_]abi.Handle{rank.slot.adapter.handle()};
+        const pos = [_]u32{@intCast(rank.slot.off)};
+        if (l.mode == .round) {
+            var out: abi.ForwardOut = .{};
+            const nd = glm.table.spec.?.native_drafter.?;
+            try t.expect(nd.active.?(rank.model));
+            const v = nd.step(rank.model, &.{
+                .mode = .verify,
+                .tokens = .of(tokens),
+                .rows = l.depth + 1,
+                .accept_cap = l.depth,
+                .positions = .of(&pos),
+                .caches = .of(&h),
+                .cache_ops = &live_ops.ops,
+            }, &out);
+            if (!v.isOk()) {
+                std.debug.print("live round failed: {s}\n", .{v.why.slice()});
+                return error.GlmPairRound;
+            }
+            l.result[index] = out.round;
+            return;
+        }
+        var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, model.s);
+        defer g.deinit();
+        const sl = @import("../../sdk/bases/kda_hybrid/slots.zig").Slots{ .ops = &live_ops.ops, .caches = &h, .positions = &pos };
+        try model.pair_state.settle(sl);
+        _, const logits = try @import("mtp_live.zig").verify(&g, model, sl, try g.adopt(try live_host.hostIds(tokens)));
+        try Metal.read(.{ .ctx = logits.ctx }, true, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(scores)));
+    }
+};
+
+fn expectWords(expected: []const f32, actual: []const f32) !void {
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual))) return error.GlmVerifyMismatch;
+}
+
+fn keepRows(p: *Pair(Metal), n: usize, stream: mlx.mlx_stream) !void {
+    for (&p.ranks) |*rank| {
+        rank.slot.off += n;
+        try rank.slot.kv.truncate(rank.slot.off, stream);
+    }
+}
+
+fn expectSaved(p: *Pair(Metal), ref: []const [2]Metal.Cache, stream: mlx.mlx_stream) !void {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (&p.ranks, 0..) |*rank, r| {
+        const state = &live_host.of(rank.model).pair_state;
+        for (ref, 0..) |caches, i| {
+            for (state.saved[0..3], 0..) |layer, li| {
+                for ([_]mlx.mlx_array{ layer[i].conv_state, layer[i].ssm_state }, 0..) |x, field| {
+                    const values = try @import("../../sdk/testing/parity.zig").evalToF32(a, x, mlx.mlx_array_size(x), stream);
+                    try expectWords(caches[r][li * 2 + field], values);
+                }
+            }
+        }
+        const cache = try rank.cache(a, stream);
+        for (cache, ref[ref.len - 1][r]) |got, want| try expectWords(want, got);
+    }
+}
+
+test "glm5_next pair: live MTP Metal verify rows, rollback, controls and restart" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = try a.alignedAlloc(u8, .@"16", 4 << 20), .fault = .none, .live = .{} };
+    const mark = @import("../../env.zig").override(.GLM5_TP_MTP, "2");
+    defer mark.restore();
+    var loaded: usize = 0;
+    defer for (p.ranks[0..loaded]) |*m| m.close();
+    for (&p.ranks, 0..) |*m, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.numericHead(tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        try m.open(tmp.dir, &pins, p.ops(@intCast(r)), s, true);
+        loaded += 1;
+        @constCast(live_host.of(m.model).c).dsa_index_topk = 2048;
+    }
+    var prompt: [2040]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
+    var ids: [25]u32 = undefined;
+    var serial: [ids.len]Scores = undefined;
+    var caches: [ids.len][2]Metal.Cache = undefined;
+    p.options = .{ .mtp_depth = 2, .bf16 = true, .submit = 1, .kda_tail = true, .kda_sum16 = true, .decode = .{ .router1 = true, .route1 = true, .combine1 = true } };
+    ids[0] = try greedy(try p.last(&prompt));
+    for (0..ids.len) |i| {
+        if (i > 0) ids[i] = try greedy(serial[i - 1]);
+        serial[i] = try p.step(ids[i]);
+        for (&p.ranks, &caches[i]) |*rank, *cache| cache.* = try rank.cache(a, s);
+    }
+
+    var got: [4]Scores = undefined;
+    for (2..5) |width| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.live.?.mode = .verify;
+        for (0..21) |i| {
+            try p.run(ids[i..][0..width], got[0..width]);
+            for (got[0..width], serial[i..][0..width]) |*x, *y| try expectWords(y, x);
+            try expectSaved(&p, caches[i..][0..width], s);
+            try keepRows(&p, 1, s);
+        }
+    }
+
+    for (1..3) |d| for (0..d + 1) |accepted| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.live.?.mode = .verify;
+        try p.run(ids[0 .. d + 1], got[0 .. d + 1]);
+        try keepRows(&p, 1 + accepted, s);
+        p.live.?.mode = .plain;
+        for (1 + accepted..17 + accepted) |i| try expectWords(&serial[i], &try p.step(ids[i]));
+    };
+
+    // Narrowing the expert sum, keeping a later state and exposing future keys must each break parity.
+    for (0..3) |fault| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        // At 2049 tokens, two extra keys make the first query enter sparse selection early.
+        const first: usize = if (fault == 2) 9 else 0;
+        if (fault == 2) {
+            for (ids[0..first]) |id| _ = try p.step(id);
+            for (&p.ranks) |*rank| {
+                const kv = &rank.slot.kv;
+                const e = &kv.entries[3];
+                var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, s);
+                defer g.deinit();
+                _ = try kv.update(3, try g.sliceAxis(e.key_view, 2, 0, 2), try g.sliceAxis(e.value_view, 2, 0, 2), s, 0);
+                rank.slot.off += 2;
+            }
+        }
+        p.live = .{ .mode = .verify, .narrow = fault == 0 };
+        try p.run(ids[first..][0..3], got[0..3]);
+        if (fault == 1) {
+            for (&p.ranks) |*rank| for (live_host.of(rank.model).pair_state.saved) |*layer| {
+                std.mem.swap(@TypeOf(layer[0]), &layer[0], &layer[2]);
+            };
+            try keepRows(&p, 1, s);
+            p.live = .{};
+            try t.expectError(error.GlmVerifyMismatch, expectWords(&serial[1], &try p.step(ids[1])));
+        } else if (fault == 2) {
+            try t.expectError(error.GlmVerifyMismatch, expectWords(&serial[first], &got[0]));
+        } else {
+            const expected = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(serial[0..3]));
+            const narrowed = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(got[0..3]));
+            try t.expectError(error.GlmVerifyMismatch, expectWords(expected, narrowed));
+        }
+    }
+
+    // Force every retained prefix, including draft IDs a random fixture would reject.
+    for (1..4) |keep| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(&prompt);
+        p.live = .{ .mode = .round, .depth = 2 };
+        try p.run(&.{ids[0]}, &.{});
+        try keepRows(&p, keep, s);
+        try p.run(&.{ids[keep]}, &.{});
+        try t.expectEqual(3, p.live.?.result[0].rows);
+        for (&p.ranks) |*rank|
+            try t.expectEqual(prompt.len + keep + 1, live_host.of(rank.model).pair_state.history.?.seqLen(0));
+    }
+
+    // The rank's prompt tail is one row. Cancel with an open verify, restart, and interpose a queued plain step.
+    var expected: [10]u32 = undefined;
+    p.options.kda_tail = false;
+    for ([_]u32{ 0, 1, 2, 2 }) |depth| {
+        try resetPair(&p);
+        p.live = .{};
+        _ = try p.last(prompt[0..2039]);
+        for (&p.ranks) |*rank| rank.prompt_tail = true;
+        const start = try greedy(try p.step(prompt[2039]));
+        for (&p.ranks) |*rank| {
+            rank.prompt_tail = false;
+            try t.expectEqual(2039, live_host.of(rank.model).pair_state.history.?.seqLen(0));
+        }
+        if (depth == 0) {
+            expected[0] = start;
+            for (1..expected.len) |i| expected[i] = try greedy(try p.step(expected[i - 1]));
+            continue;
+        }
+        try t.expectEqual(expected[0], start);
+        p.live = .{ .mode = .round, .depth = depth };
+        try p.run(&.{start}, &.{});
+        const r = p.live.?.result[0];
+        try t.expectEqual(depth + 1, r.rows);
+        try t.expectEqualSlices(u32, expected[0..r.n], r.tokens[0..r.n]);
+        try t.expectEqual(expected[r.n], r.next_token);
+        try keepRows(&p, r.n, s);
+        if (depth == 1) continue;
+        try p.run(&.{r.next_token}, &.{});
+        const second = p.live.?.result[0];
+        const end = r.n + second.n;
+        try t.expectEqualSlices(u32, expected[r.n..end], second.tokens[0..second.n]);
+        try t.expectEqual(expected[end], second.next_token);
+        try keepRows(&p, second.n, s);
+        p.live = .{};
+        const next = try greedy(try p.step(second.next_token));
+        var g = @import("../../mlx/ops.zig").Graph.init(t.allocator, s);
+        defer g.deinit();
+        const lazy = try g.add(try g.adopt(try live_host.hostIds(&.{next})), try g.adopt(try live_host.hostIds(&.{0})));
+        try t.expectEqual(expected[end + 1], next);
+        const pending = try greedy(try queuedStep(&p, lazy, 0));
+        try t.expectEqual(expected[end + 2], pending);
+        p.live = .{ .mode = .round, .depth = 2 };
+        try p.run(&.{pending}, &.{});
+        try t.expectEqual(1, p.live.?.result[0].rows);
+        try t.expectEqual(expected[end + 3], p.live.?.result[0].next_token);
     }
 }
