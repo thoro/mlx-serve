@@ -14,12 +14,14 @@ pub const Options = struct {
     checkpoint_order: bool = false,
     kda160: bool = false,
     kda_single: bool = false,
+    kda_window: bool = false,
     down_2x2: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
     tiled: bool = false,
     mhc_fuse: bool = false,
+    mhc_one: bool = false,
     half: bool = false,
     reuse: bool = false,
     fuse_combine: bool = false,
@@ -46,12 +48,14 @@ pub const Options = struct {
             .checkpoint_order = env.on(.GLM5_TP_CKPT_ORDER),
             .kda160 = env.on(.GLM5_TP_KDA160),
             .kda_single = env.on(.GLM5_TP_KDA_SINGLE),
+            .kda_window = env.on(.GLM5_TP_KDA_WINDOW),
             .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
             .tiled = env.on(.GLM5_TP_TILED),
             .mhc_fuse = env.on(.GLM5_TP_MHC_FUSE),
+            .mhc_one = env.on(.GLM5_TP_MHC_ONE),
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
             .fuse_combine = env.on(.GLM5_TP_COMBINE),
@@ -74,6 +78,11 @@ pub const Options = struct {
         return o.down_2x2 and o.tiled and mode == .split;
     }
 
+    pub fn oneMhc(o: Options, rows: u32, width: u32, last: bool) enum { off, counter, plain } {
+        if (!o.mhc_one or last or rows <= 1024 or width == 0 or width > 4096 or width % 128 != 0) return .off;
+        return if (rows < 4096) .counter else .plain;
+    }
+
     pub fn fuseMhc(o: Options, rows: u32, width: u32) bool {
         // Eight SIMD groups each read half of one stream in steps of eight.
         return o.mhc_fuse and rows >= 4096 and width % 16 == 0;
@@ -87,7 +96,8 @@ pub const Options = struct {
         return @as(i32, @intFromBool(o.bf16)) + 2 * @as(i32, @intFromBool(o.overlap)) + 4 * @as(i32, @intFromBool(o.profile)) +
             8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
             64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
-            256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single));
+            256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
+            1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -385,4 +395,29 @@ test "glm5_next pair: prompt kernel choices are independent and down needs tiled
     try t.expectEqual(base.wire() | 384, opts.wire());
     opts.tiled = false;
     try t.expect(!opts.pairedDown(opts.gemm(4096, true)));
+}
+
+test "glm5_next pair: KDA window and one-launch mHC are opt-in and independent" {
+    const t = std.testing;
+    const base = (Options{}).wire();
+    const kda = env.override(.GLM5_TP_KDA_WINDOW, "1");
+    defer kda.restore();
+    try t.expectEqual(base | 1024, Options.read().wire());
+    const mhc = env.override(.GLM5_TP_MHC_ONE, "1");
+    defer mhc.restore();
+    try t.expectEqual(base | 1024 | 2048, Options.read().wire());
+}
+
+test "glm5_next pair: one-launch mHC chooses each span independently through the penultimate sum" {
+    const t = std.testing;
+    const o = Options{ .mhc_one = true, .mhc_fuse = true, .overlap = true };
+    const a = o.split(2049);
+    try t.expectEqual(.off, o.oneMhc(a, 4096, false));
+    try t.expectEqual(.counter, o.oneMhc(2049 - a, 4096, false));
+    try t.expectEqual(.counter, o.oneMhc(4095, 4096, false));
+    try t.expectEqual(.plain, o.oneMhc(4096, 4096, false));
+    try t.expectEqual(.off, o.oneMhc(8192, 4096, true));
+    try t.expectEqual(.off, o.oneMhc(8192, 4097, false));
+    try t.expectEqual(.off, (Options{ .mhc_fuse = true }).oneMhc(8192, 4096, false));
+    try t.expectEqual(.plain, (Options{ .mhc_one = true }).oneMhc(8192, 128, false));
 }

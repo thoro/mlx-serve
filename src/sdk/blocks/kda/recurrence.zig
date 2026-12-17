@@ -36,15 +36,19 @@ pub fn pairPlan(h: u32, cores: u32, single: bool) ?Plan {
 
 fn getKernel() !mlx.mlx_fast_metal_kernel {
     if (kernel) |k| return k;
+    kernel = try makeKernel("msv_kda_percore", kernelSource("kernels/kda/kda_percore.metal"));
+    return kernel.?;
+}
+
+fn makeKernel(name: [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "q", "k", "v", "a", "beta", "A_log", "dt_bias", "lower_bound", "state_in", "T" };
     const outs = [_][*:0]const u8{ "y", "state_out" };
     const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("msv_kda_percore", iv, ov, kernelSource("kernels/kda/kda_percore.metal"), "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, source, "", true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
-    kernel = k;
     return k;
 }
 
@@ -73,7 +77,7 @@ pub fn probe(s: mlx.mlx_stream, h: c_int, act: mlx.mlx_dtype, plan: Plan) !bool 
     defer for (arrs) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    const r = try launch(s, arrs[0], arrs[0], arrs[0], arrs[0], arrs[1], arrs[2], arrs[3], arrs[5], arrs[4], plan);
+    const r = try launch(try getKernel(), s, arrs[0], arrs[0], arrs[0], arrs[0], arrs[1], arrs[2], arrs[3], arrs[5], arrs[4], plan);
     defer {
         _ = mlx.mlx_array_free(r.y);
         _ = mlx.mlx_array_free(r.state);
@@ -85,7 +89,7 @@ pub fn probe(s: mlx.mlx_stream, h: c_int, act: mlx.mlx_dtype, plan: Plan) !bool 
     return true;
 }
 
-fn launch(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, a: mlx.mlx_array, beta: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, lower_bound: mlx.mlx_array, state: mlx.mlx_array, plan: Plan) !Out {
+fn launch(kern: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, a: mlx.mlx_array, beta: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, lower_bound: mlx.mlx_array, state: mlx.mlx_array, plan: Plan) !Out {
     const qs = mlx.getShape(q);
     const b = qs[0];
     const t = qs[1];
@@ -108,7 +112,7 @@ fn launch(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_arra
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getKernel(), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
     var out: Out = .{ .y = mlx.mlx_array_new(), .state = mlx.mlx_array_new() };
     errdefer {
         _ = mlx.mlx_array_free(out.y);
@@ -148,7 +152,7 @@ pub fn recurAt(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx
     const lbv = [1]f32{lower_bound};
     const lb = mlx.mlx_array_new_data(&lbv, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(lb);
-    const out = try launch(s, q, k, v, a_c, beta_c, alog, dtb, lb, state, plan);
+    const out = try launch(try getKernel(), s, q, k, v, a_c, beta_c, alog, dtb, lb, state, plan);
     if (!engaged) {
         engaged = true;
         @import("../../util/log.zig").info("[kda] per-core prefill recurrence engaged ({d} threadgroups x {d} rows)\n", .{ plan.ntg, plan.rows });
@@ -644,4 +648,97 @@ test "glm5_next pair: KDA160 keeps the 80-group KDA output and state bytes" {
     const want = mlx.mlx_array_data_float32(out[0].state) orelse return error.NoData;
     const got = mlx.mlx_array_data_float32(bad.state) orelse return error.NoData;
     try testing.expect(!std.mem.eql(f32, want[0..data.len], got[0..data.len]));
+}
+
+test "glm5_next pair: KDA window preserves cold and carried prework, output and state bytes" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    const df = @import("../gdn/decode_fused.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const h = 32;
+    const ch = 3 * h * 128;
+    const stock = planFor(h, 128, 80).?;
+    const single = pairPlan(h, 80, true).?;
+    if (!try probe(s, h, .bfloat16, stock) or !try probe(s, h, .bfloat16, single)) return error.SkipZigTest;
+    const noise = struct {
+        fn make(g: *ops.Graph, seed: u64, shape: []const c_int, dt: mlx.mlx_dtype, center: f32, scale: f32) !mlx.mlx_array {
+            const key = try g.call(mlx.mlx_random_key, .{seed});
+            return g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, dt, center, scale, key });
+        }
+    }.make;
+    for ([_]c_int{ 17, 35, 1023, 2047, 2048, 4096, 8192 }) |n| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const a = try noise(&g, 13, &.{ 1, n, h * 128 }, .bfloat16, 0, 0.3);
+        const alog = try noise(&g, 14, &.{h}, .float32, 0, 0.1);
+        const bias = try noise(&g, 15, &.{h * 128}, .float32, -6, 0.8);
+        var state = try g.zeros(&.{ 1, h, 128, 128 }, .float32);
+        var in = df.GdnPreworkArgs{
+            .qkv = try noise(&g, 16, &.{ 1, n, ch }, .bfloat16, 0, 1),
+            .qkv_off = 0,
+            .qkv_stride = ch,
+            .b = try noise(&g, 17, &.{ 1, n, h }, .bfloat16, 0, 1),
+            .b_off = 0,
+            .b_stride = h,
+            .a = a,
+            .a_off = 0,
+            .a_stride = h,
+            .A_log = alog,
+            .dt_bias = bias,
+            .conv_state = try g.zeros(&.{ 1, 3, ch }, .bfloat16),
+            .conv_w = try noise(&g, 18, &.{ ch, 4, 1 }, .bfloat16, 0, 0.4),
+            .q_scale = try g.scalar(1.0 / 128.0, .bfloat16),
+            .k_scale = try g.scalar(1.0 / @sqrt(128.0), .bfloat16),
+            .qk_eps = 1e-6 / 128.0,
+            .hk = h,
+            .hv = h,
+            .dk = 128,
+            .dv = 128,
+            .seq = n,
+            .gate = false,
+            .g_dtype = .float32,
+        };
+        for (0..2) |chunk| {
+            var step = g.scope();
+            defer step.deinit();
+            var results: [2]Out = undefined;
+            var pre: [2]df.GdnPrework = undefined;
+            for (&pre, &results, 0..) |*p, *r, arm| {
+                in.window = arm == 1;
+                p.* = (try df.gdnPreworkFused(s, in)) orelse return error.WrapperDeclined;
+                inline for (.{ p.q, p.k, p.v, p.beta, p.conv_state, p.g }) |v| _ = try step.adopt(v);
+                try testing.expectEqual(in.window, p.windowed);
+                r.* = try recurAt(s, p.q, p.k, p.v, a, p.beta, alog, bias, -8, state, if (arm == 0) stock else single);
+                _ = try step.adopt(r.y);
+                _ = try step.adopt(r.state);
+            }
+            inline for (.{ "q", "k", "v", "beta", "conv_state" }) |field|
+                try ops.expectBitEqual(@field(pre[0], field), @field(pre[1], field));
+            try ops.expectBitEqual(results[0].y, results[1].y);
+            try ops.expectBitEqual(results[0].state, results[1].state);
+            if (n == 2048 and chunk == 1) {
+                const modified = try std.mem.replaceOwned(u8, testing.allocator, kernelSource("kernels/kda/kda_percore.metal"), "(vt - p) * bt;", "as_type<float>(as_type<uint>((vt - p) * bt) ^ 1u);");
+                defer testing.allocator.free(modified);
+                const src = try testing.allocator.dupeSentinel(u8, modified, 0);
+                defer testing.allocator.free(src);
+                const flipped = try makeKernel("msv_kda_flipped_delta", src);
+                defer _ = mlx.mlx_fast_metal_kernel_free(flipped);
+                const p = pre[1];
+                const lb = try g.fromSlice(f32, &.{-8}, &.{1});
+                const bad = try launch(flipped, s, p.q, p.k, p.v, a, p.beta, alog, bias, lb, state, single);
+                defer _ = mlx.mlx_array_free(bad.y);
+                defer _ = mlx.mlx_array_free(bad.state);
+                try testing.expect(!try @import("../../testing/parity.zig").bf16BitEqual(results[1].y, bad.y, s));
+                try ops.eval(bad.state);
+                const len = mlx.mlx_array_size(state);
+                try testing.expect(!std.mem.eql(f32, mlx.mlx_array_data_float32(results[1].state).?[0..len], mlx.mlx_array_data_float32(bad.state).?[0..len]));
+            }
+            if (chunk == 0) {
+                in.conv_state = try g.keep(pre[0].conv_state);
+                state = try g.keep(results[0].state);
+            }
+        }
+    }
 }

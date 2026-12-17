@@ -174,9 +174,10 @@ pub fn hiddenRows(m: *Model, st: *const Step, token_ids: Array, prompt: ?Logits)
         stream = g.escape(first);
     }
     const n_layers = cfg.num_hidden_layers;
-    var ready: [2]?Array = .{ null, null };
-    defer for (ready) |mix| {
-        if (mix) |a| _ = mlx.mlx_array_free(a);
+    var ready: [2]Ready = @splat(.{});
+    defer for (&ready) |*r| {
+        if (r.mix) |a| _ = mlx.mlx_array_free(a);
+        if (r.normed) |*v| v.deinit();
     };
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
@@ -247,9 +248,11 @@ fn finalHidden(m: *const Model, stream: Array, tail: Array, last: bool) !Array {
     return m.rmsNorm(mean, m.final_norm);
 }
 
+const Ready = struct { mix: ?Array = null, normed: ?glm5.Collapsed = null };
+
 /// One sublayer (attention when `attn`, else the MLP) inside its hyper-connection. For one token the expand stays
 /// in `deferred` (then `stream` is stale until the forward materializes it).
-fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferred, ready: *?Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !void {
+fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferred, ready: *Ready, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !void {
     const cfg = m.c;
     const w = if (attn) lw.attn_hc.? else lw.ffn_hc.?;
     const norm_w = if (attn) lw.input_norm else lw.post_norm;
@@ -273,22 +276,47 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         deferred.* = pre.defer_(out, stream.*);
         return;
     }
-    var c = if (ready.*) |mix| blk: {
+    const prepared = ready.normed != null;
+    var c = if (ready.normed) |v| blk: {
+        ready.normed = null;
+        break :blk v;
+    } else if (ready.mix) |mix| blk: {
         defer _ = mlx.mlx_array_free(mix);
-        ready.* = null;
+        ready.mix = null;
         break :blk try glm5.collapseMixed(m.s, stream.*, mix, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps);
     } else try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, m.dist != null);
     defer c.deinit();
-    const normed = try m.rmsNorm(c.x, norm_w);
-    defer _ = mlx.mlx_array_free(normed);
+    const normed = if (prepared) c.x else try m.rmsNorm(c.x, norm_w);
+    defer if (!prepared) {
+        _ = mlx.mlx_array_free(normed);
+    };
     if (m.profile) |p| try p.mark(.mhc, &.{ normed, c.post, c.comb });
     const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
+    const last = !attn and li + 1 == cfg.num_hidden_layers;
+    const mode = m.pair_options.oneMhc(@intCast(seq_len), cfg.hidden_size, last);
     const res = if (m.dist == null)
         try glm5.expand(m.s, out, stream.*, &c)
-    else if (m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size) and (attn or li + 1 < cfg.num_hidden_layers) and mlx.streamIsGpu(m.s)) blk: {
+    else if (!last and (mode != .off or m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size)) and mlx.streamIsGpu(m.s)) blk: {
         const next = if (attn) lw.ffn_hc.? else m.layers[li + 1].attn_hc.?;
-        break :blk try glm5.expandMixes(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, ready);
+        const nw = if (attn) lw.post_norm else m.layers[li + 1].input_norm;
+        if (mode != .off and mlx.mlx_array_dtype(nw) == .bfloat16 and mlx.mlx_array_dtype(stream.*) == .bfloat16) {
+            const expanded = try glm5.expandNorm(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, .{
+                .scale = next.scale,
+                .base = next.base,
+                .nw = nw,
+                .iters = cfg.dsv4_hc_sinkhorn_iters,
+                .hc_eps = cfg.dsv4_hc_eps,
+                .counter = mode == .counter,
+                .next = &ready.normed,
+            });
+            m.pair_calls.mhc_one += 1;
+            m.pair_calls.mhc_counter += @intFromBool(mode == .counter);
+            break :blk expanded;
+        }
+        if (m.pair_options.fuseMhc(@intCast(seq_len), cfg.hidden_size))
+            break :blk try glm5.expandMixes(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, &ready.mix);
+        break :blk try glm5.expandPair(m.s, out, stream.*, &c);
     } else try glm5.expandPair(m.s, out, stream.*, &c);
     _ = mlx.mlx_array_free(stream.*);
     stream.* = res;

@@ -169,3 +169,9 @@ test "glm5_next pair: fused mHC matches expand and mixes including the stream ro
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try @import("mhc_contract.zig").checkFused();
 }
+
+test "glm5_next pair: one-launch mHC matches both directions through the norm and catches unrounded mixes" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try @import("mhc_contract.zig").checkOne();
+}

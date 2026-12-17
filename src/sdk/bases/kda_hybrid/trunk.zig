@@ -170,6 +170,7 @@ pub const Model = struct {
     owns_config: bool = false,
     dist: ?abi.DistOps = null,
     pair_options: @import("pair_prefill.zig").Options = .{},
+    pair_calls: struct { kda_window: u32 = 0, mhc_one: u32 = 0, mhc_counter: u32 = 0 } = .{},
     profile: ?*@import("pair_prefill.zig").Profile = null,
     s: mlx.mlx_stream,
     caps: abi.Caps,

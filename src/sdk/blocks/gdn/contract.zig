@@ -338,6 +338,7 @@ const Cfg = struct {
     st: mlx.mlx_dtype = .bfloat16,
     reads: Reads = .all,
     tab: bool = false,
+    window: bool = false,
     gate: bool = true,
     swish: bool = true,
     block: c_int = 512,
@@ -386,14 +387,14 @@ const log1p_header = kernelSource("kernels/gdn/log1p.metal");
 fn decLaunch(comptime c: Cfg) metal.Launch {
     return switch (c.kind) {
         .prework => .{
-            .name = "mlxserve_gdn_prework2",
+            .name = if (c.window) "mlxserve_gdn_window" else "mlxserve_gdn_prework2",
             .inputs = &.{ "qkv", "conv_state", "conv_w", "q_scale", "k_scale", "b_in", "a_in", "A_log", "dt_bias", "sigtab", "seq", "qk_eps" },
             .outputs = &.{ "q_out", "k_out", "v_out", "conv_out", "g_out", "beta_out" },
-            .source = kernelSource("kernels/gdn/gdn_prework.metal"),
+            .source = kernelSource(if (c.window) "kernels/gdn/gdn_prework_window.metal" else "kernels/gdn/gdn_prework.metal"),
             .header = log1p_header,
             .tg_bytes = 0,
-            .m1 = 1024,
-            .m2 = 1024,
+            .m1 = if (c.window) 128 else 1024,
+            .m2 = if (c.window) 128 else 1024,
         },
         .normgate => .{
             .name = "mlxserve_gdn_normgate",
@@ -514,6 +515,7 @@ fn treeParents(rng: std.Random, out: []i32) void {
 
 /// One registration's fixture; a shape's rows are the tokens (window rows for the tree kernels).
 const Dec = struct {
+    late_tap: bool = false,
     rig: metal.Rig,
     launch: *const metal.Launch,
     cfg: Cfg,
@@ -567,7 +569,7 @@ const Dec = struct {
             .k1, .k1_fold, .k2 => s >= 1,
             .k1s, .k1p, .k1tr, .k1r => s >= 1 and s <= dec.MAX_SEQ,
             .fold => s >= 1 and s <= dec.FOLD_MAX_SEQ,
-            .prework, .normgate => s >= 1 and s <= 64,
+            .prework, .normgate => s >= (if (self.cfg.window) @as(usize, 3) else 1) and s <= 64,
         };
     }
 
@@ -579,7 +581,8 @@ const Dec = struct {
         var g: metal.Geometry = undefined;
         switch (c.kind) {
             .prework => {
-                g = .{ .grid = .{ 32, @intCast(S), 2 * NK + NV }, .tg = .{ 32, 1, 1 } };
+                const groups = if (c.window) @divTrunc(S + 15, 16) else S;
+                g = .{ .grid = .{ 32, groups, 2 * NK + NV }, .tg = .{ 32, if (c.window) 4 else 1, 1 } };
                 g.out(&.{ 1, S, NK, DK }, d);
                 g.out(&.{ 1, S, NK, DK }, d);
                 g.out(&.{ 1, S, NV, DV }, d);
@@ -592,6 +595,7 @@ const Dec = struct {
                 g.int("TAB", @intFromBool(c.tab));
                 inline for (.{ .{ "QSTRIDE", CH }, .{ "QOFF", 0 }, .{ "BSTRIDE", NV }, .{ "BOFF", 0 }, .{ "ASTRIDE", NV }, .{ "AOFF", 0 } }) |kv| g.int(kv[0], kv[1]);
                 g.int("GATE", @intFromBool(c.gate));
+                if (c.window) g.int("PLANT", @intFromBool(self.late_tap));
             },
             .normgate => {
                 g = .{ .grid = .{ 32, @intCast(S), NV }, .tg = .{ 32, if (S >= 17) 2 else 1, 1 } };
@@ -1212,6 +1216,16 @@ fn addDec(set: *kc.Set, comptime name: []const u8, comptime c: Cfg, comptime ser
     try set.add(Dec, .init(set.a, launchOf(c), c), decSpec(name, c, tokens(served)), null);
 }
 
+fn registerWindow(set: *kc.Set) !void {
+    const cfg = Cfg{ .kind = .prework, .st = .float32, .tab = true, .gate = false, .window = true };
+    inline for (.{ false, true }) |late| {
+        var fixture = Dec.init(set.a, launchOf(cfg), cfg);
+        fixture.late_tap = late;
+        const name = "gdn_window bf16 (KDA)" ++ if (late) " late tap" else "";
+        try set.add(Dec, fixture, decSpec(name, cfg, tokens(&.{ 17, 35, 64 })), if (late) .shapes else null);
+    }
+}
+
 fn registerDecode(set: *kc.Set) !void {
     const f32s = mlx.mlx_dtype.float32;
     const f16s = mlx.mlx_dtype.float16;
@@ -1219,6 +1233,7 @@ fn registerDecode(set: *kc.Set) !void {
     try addDec(set, "gdn_prework2 bf16, f32 gate (bf16 outputs)", .{ .kind = .prework, .st = f32s, .reads = .act }, &.{ 1, 4, 9 });
     try addDec(set, "gdn_prework2 bf16, f32 gate (g)", .{ .kind = .prework, .st = f32s, .reads = .wide }, &.{ 1, 4, 9 });
     try addDec(set, "gdn_prework2 bf16, sigmoid table (prefill)", .{ .kind = .prework, .tab = true }, &.{ 17, 64 });
+    try registerWindow(set);
     try addDec(set, "gdn_prework2 bf16, no gate (KDA)", .{ .kind = .prework, .gate = false }, &.{ 1, 4 });
     try addDec(set, "gdn_prework2 f16, f16 gate", .{ .kind = .prework, .dt = f16s, .st = f32s }, &.{ 1, 4 });
     try addDec(set, "gdn_normgate bf16 swish", .{ .kind = .normgate }, &.{ 1, 4, 16 });
@@ -1337,10 +1352,11 @@ fn decDrift(t: *Dec, name: []const u8, shape: Shape) !void {
         .prework => {
             try runAll(t, shape);
             const g = t.args;
-            const r = (try df.gdnPreworkFused(s, .{ .qkv = g[0], .qkv_off = 0, .qkv_stride = CH, .b = g[5], .b_off = 0, .b_stride = NV, .a = g[6], .a_off = 0, .a_stride = NV, .A_log = g[7], .dt_bias = g[8], .conv_state = g[1], .conv_w = g[2], .q_scale = g[3], .k_scale = g[4], .hk = NK, .hv = NV, .dk = DK, .dv = DV, .seq = S, .gate = c.gate, .g_dtype = c.gt() })) orelse return error.WrapperDeclined;
+            const r = (try df.gdnPreworkFused(s, .{ .qkv = g[0], .qkv_off = 0, .qkv_stride = CH, .b = g[5], .b_off = 0, .b_stride = NV, .a = g[6], .a_off = 0, .a_stride = NV, .A_log = g[7], .dt_bias = g[8], .conv_state = g[1], .conv_w = g[2], .q_scale = g[3], .k_scale = g[4], .hk = NK, .hv = NV, .dk = DK, .dv = DV, .seq = S, .gate = c.gate, .g_dtype = c.gt(), .window = c.window })) orelse return error.WrapperDeclined;
             const theirs = [_]mlx.mlx_array{ r.q, r.k, r.v, r.conv_state, r.g, r.beta };
             defer freeAll(&theirs);
             for (theirs, 0..) |x, i| if (i != 4 or c.gate) try expectSame(name, i, t.rig.output(i), x, 0, s);
+            try std.testing.expectEqual(c.window, r.windowed);
         },
         .normgate => {
             try runAll(t, shape);
@@ -1486,6 +1502,18 @@ fn runAllRecur(t: *Recur, shape: Shape) !void {
     try t.rig.launch(t.launch, g, t.args[0..if (t.capture) 8 else 7]);
 }
 
+test "kernel contract gdn: KDA window passes gates 1-4 and catches a late tap" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerWindow(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 47, &tally);
+    try std.testing.expectEqual(1, tally.passed);
+    try std.testing.expectEqual(1, tally.caught);
+}
+
 test "kernel contract gdn: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1493,6 +1521,7 @@ test "kernel contract gdn: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     for (set.kernels.items) |k| {
+        if (k.control != null) continue;
         const shape = k.spec.served[k.spec.served.len - 1];
         if (std.mem.startsWith(u8, k.spec.name, "gated_delta")) {
             try recurDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);

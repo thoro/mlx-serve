@@ -4662,3 +4662,17 @@ test "glm5_next pair: independent prompt kernel settings reject a mismatched ran
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(both)).checkPair(&cfg));
     try (try Hello.parse(h.msg())).checkPair(&cfg);
 }
+
+test "glm5_next pair: KDA window and one-launch mHC reject a mismatched rank" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    inline for (.{ .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE }) |flag| {
+        const off = env.override(flag, "0");
+        defer off.restore();
+        const remote_hello = h.msg();
+        const on = env.override(flag, "1");
+        defer on.restore();
+        try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote_hello)).checkPair(&cfg));
+        try (try Hello.parse(h.msg())).checkPair(&cfg);
+    }
+}

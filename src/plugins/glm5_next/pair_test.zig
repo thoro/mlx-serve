@@ -992,7 +992,13 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
     var prompt: [35]u32 = undefined;
     for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
     var reference: [prompt.len + 1]Scores = undefined;
-    for ([_]bool{ false, true, true }, [_]bool{ false, false, true }) |tiled, paired| {
+    for (0..4) |variant| {
+        const tiled = variant != 0;
+        const paired = variant == 2;
+        const window = env.override(.GLM5_TP_KDA_WINDOW, if (variant == 3) "1" else "0");
+        defer window.restore();
+        const one = env.override(.GLM5_TP_MHC_ONE, if (variant == 3) "1" else "0");
+        defer one.restore();
         const down = env.override(.GLM5_TP_DOWN_2X2, if (paired) "1" else "0");
         defer down.restore();
         const tile = env.override(.GLM5_TP_TILED, if (tiled) "1" else "0");
@@ -1009,8 +1015,8 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
             weights.test_warmed = 0;
             try m.open(tmp.dir, &pins, pair.ops(rank), s);
             loaded += 1;
-            // Quantize, sort, one or two (run table, gate/up, down), three dense, combine and four mHC.
-            try t.expectEqual(@as(usize, if (paired) 14 else if (tiled) 13 else 16), weights.test_warmed);
+            // Untiled, tiled, tiled with paired down, tiled with the KDA window and both mHC schedules.
+            try t.expectEqual(([_]usize{ 16, 13, 14, 15 })[variant], weights.test_warmed);
         }
         var rows: [prompt.len + 1]Scores = undefined;
         try pair.run(&prompt, rows[0..prompt.len]);
@@ -1048,16 +1054,22 @@ fn expectPromptChunk(pairs: *[2]Pair(Metal), tokens: []const u32, count: usize) 
 test "glm5_next pair: no drain keeps every prompt, state and continuation byte across two chunks" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try expectPromptParity(false);
+    try expectPromptParity(.pipeline);
 }
 
 test "glm5_next pair: no drain checkpoint order matches immediate submission across two chunks" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try expectPromptParity(true);
+    try expectPromptParity(.order);
 }
 
-fn expectPromptParity(checkpoint_order: bool) !void {
+test "glm5_next pair: KDA window and one-launch mHC keep both chunks and greedy continuation exact" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(.kernels);
+}
+
+fn expectPromptParity(comparison: enum { pipeline, order, kernels }) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -1082,8 +1094,8 @@ fn expectPromptParity(checkpoint_order: bool) !void {
             .options = .{
                 .bf16 = true,
                 .overlap = true,
-                .no_drain = checkpoint_order or arm == 1,
-                .checkpoint_order = checkpoint_order and arm == 1,
+                .no_drain = comparison != .pipeline or arm == 1,
+                .checkpoint_order = comparison == .kernels or (comparison == .order and arm == 1),
                 .direct = direct,
                 .tiled = direct,
                 .split_banks = true,
@@ -1104,6 +1116,26 @@ fn expectPromptParity(checkpoint_order: bool) !void {
     var tokens: [8192 + 35]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .kernels) {
+        for ([_]bool{ true, false, true }, [_]bool{ false, true, true }) |window, one| {
+            pairs[1].options.kda_window = window;
+            pairs[1].options.mhc_one = one;
+            for (&pairs) |*p| try resetPair(p);
+            var offset: usize = 0;
+            for ([_]usize{ 2049, 4097, 1 }) |n| {
+                try expectPromptChunk(&pairs, tokens[offset..][0..n], if (n == 2049) n else 1);
+                offset += n;
+                for (&pairs[1].ranks) |*rank| {
+                    const model: *const @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(rank.model));
+                    try t.expectEqual(@as(u32, if (window and n > 1) 6 else 0), model.pair_calls.kda_window);
+                    const calls: u32 = if (!one or n == 1) 0 else if (n == 2049) 7 else 14;
+                    try t.expectEqual(calls, model.pair_calls.mhc_one);
+                    try t.expectEqual(calls, model.pair_calls.mhc_counter);
+                }
+            }
+        }
+        return;
+    }
     for ([_]usize{ 17, 35, 2048, 2049, 4096, 8192 }) |n| {
         for ([_]usize{ n, 1, 0 }) |count| {
             for (&pairs) |*p| {

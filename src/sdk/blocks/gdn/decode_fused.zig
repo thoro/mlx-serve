@@ -34,7 +34,7 @@ const GDN_KERNEL_HEADER = kernelSource("kernels/gdn/log1p.metal");
 
 const GDN_PREWORK_SOURCE = kernelSource("kernels/gdn/gdn_prework.metal");
 
-var gdn_prework_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_prework_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_prework_engaged: bool = false;
 pub var gdn_prework_override: ?bool = null; // test seam
 
@@ -70,8 +70,9 @@ pub fn gdnDecodeRecurEnabled() bool {
     return gdnDecodeFusedEnabled();
 }
 
-fn getGdnPreworkKernel() !mlx.mlx_fast_metal_kernel {
-    if (gdn_prework_kernel) |k| return k;
+fn getGdnPreworkKernel(window: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &gdn_prework_kernels[@intFromBool(window)];
+    if (slot.*) |k| return k;
     const input_names = [_][*:0]const u8{ "qkv", "conv_state", "conv_w", "q_scale", "k_scale", "b_in", "a_in", "A_log", "dt_bias", "sigtab", "seq", "qk_eps" };
     const output_names = [_][*:0]const u8{ "q_out", "k_out", "v_out", "conv_out", "g_out", "beta_out" };
     const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
@@ -79,24 +80,25 @@ fn getGdnPreworkKernel() !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_gdn_prework2",
+        if (window) "mlxserve_gdn_window" else "mlxserve_gdn_prework2",
         in_vec,
         out_vec,
-        GDN_PREWORK_SOURCE,
+        if (window) kernelSource("kernels/gdn/gdn_prework_window.metal") else GDN_PREWORK_SOURCE,
         GDN_KERNEL_HEADER,
         true,
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    gdn_prework_kernel = kernel;
+    slot.* = kernel;
     return kernel;
 }
 
-const GdnPreworkCfgKey = struct { hk: c_int, hv: c_int, seq: c_int, batch: c_int, c: c_int, qs: c_int, qo: c_int, bs: c_int, bo: c_int, as: c_int, ao: c_int, dt: mlx.mlx_dtype, gt: mlx.mlx_dtype, gate: bool, tab: bool };
+const GdnPreworkCfgKey = struct { hk: c_int, hv: c_int, seq: c_int, batch: c_int, c: c_int, qs: c_int, qo: c_int, bs: c_int, bo: c_int, as: c_int, ao: c_int, dt: mlx.mlx_dtype, gt: mlx.mlx_dtype, gate: bool, tab: bool, window: bool = false };
 var gdn_prework_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var gdn_prework_cfg_key: GdnPreworkCfgKey = std.mem.zeroes(GdnPreworkCfgKey);
 
 pub const GdnPrework = struct {
+    windowed: bool = false,
     q: mlx.mlx_array, // [B, S, Hk, 128] normed + scaled
     k: mlx.mlx_array, // [B, S, Hk, 128] normed + scaled
     v: mlx.mlx_array, // [B, S, Hv, 128] silu-activated
@@ -153,6 +155,12 @@ pub const GdnPreworkArgs = struct {
     /// MLX's sigmoid op itself (its table) at any width, for a caller held to the composed chain's bytes (a verify).
     /// The formula arm's bare `metal::exp` is the fast exp in a runtime-compiled kernel, the metallib's op the precise.
     table: bool = false,
+    window: bool = false,
+
+    fn useWindow(in: GdnPreworkArgs, dt: mlx.mlx_dtype) bool {
+        return in.window and !in.gate and promptRows(true, in.seq, in.batch) and dt == .bfloat16 and
+            in.qkv_off == 0 and in.qkv_stride == (2 * in.hk + in.hv) * 128 and in.b_off == 0 and in.b_stride == in.hv;
+    }
 };
 
 /// Whether a launch of `seq` rows reads MLX's sigmoid table (`sigmoidTableFor`): a prompt's widths, or a caller
@@ -192,7 +200,8 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     const gt = in.g_dtype orelse dt;
     if (mlx.cudaAvailable()) return preworkCuda(s, in, dt, gt, c_dim, nkeep);
     const tab = sigTable(in.seq, in.table);
-    const key = GdnPreworkCfgKey{ .hk = in.hk, .hv = in.hv, .seq = in.seq, .batch = in.batch, .c = c_dim, .qs = in.qkv_stride, .qo = in.qkv_off, .bs = in.b_stride, .bo = in.b_off, .as = in.a_stride, .ao = in.a_off, .dt = dt, .gt = gt, .gate = in.gate, .tab = tab };
+    const window = in.useWindow(dt);
+    const key = GdnPreworkCfgKey{ .hk = in.hk, .hv = in.hv, .seq = in.seq, .batch = in.batch, .c = c_dim, .qs = in.qkv_stride, .qo = in.qkv_off, .bs = in.b_stride, .bo = in.b_off, .as = in.a_stride, .ao = in.a_off, .dt = dt, .gt = gt, .gate = in.gate, .tab = tab, .window = window };
     if (gdn_prework_cfg == null or !std.meta.eql(gdn_prework_cfg_key, key)) {
         if (gdn_prework_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -206,17 +215,19 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &st_shape, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &g_shape, 3, gt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &g_shape, 3, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, in.batch * in.seq, 2 * in.hk + in.hv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 1, 1));
+        const groups = if (window) @divTrunc(in.seq + 15, 16) else in.batch * in.seq;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, groups, 2 * in.hk + in.hv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, if (window) 4 else 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "GT", gt));
         const ints = .{ .{ "HK", in.hk }, .{ "HV", in.hv }, .{ "DK", in.dk }, .{ "DV", in.dv }, .{ "NKEEP", nkeep }, .{ "C", c_dim }, .{ "TAB", @as(c_int, @intFromBool(tab)) }, .{ "QSTRIDE", in.qkv_stride }, .{ "QOFF", in.qkv_off }, .{ "BSTRIDE", in.b_stride }, .{ "BOFF", in.b_off }, .{ "ASTRIDE", in.a_stride }, .{ "AOFF", in.a_off }, .{ "GATE", @as(c_int, @intFromBool(in.gate)) } };
         inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
+        if (window) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PLANT", 0));
         gdn_prework_cfg = config;
         gdn_prework_cfg_key = key;
     }
 
-    const kernel = try getGdnPreworkKernel();
+    const kernel = try getGdnPreworkKernel(window);
     const seq_arr = mlx.mlx_array_new_int(in.seq);
     defer _ = mlx.mlx_array_free(seq_arr);
     const eps_arr = mlx.mlx_array_new_float(in.qk_eps);
@@ -229,6 +240,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, gdn_prework_cfg.?, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 6) return error.MetalKernelBadOutputCount;
     var out = GdnPrework{
+        .windowed = window,
         .q = mlx.mlx_array_new(),
         .k = mlx.mlx_array_new(),
         .v = mlx.mlx_array_new(),
@@ -501,4 +513,49 @@ pub fn gdnParityRand(rnd: std.Random, shape: []const c_int, scale: f32, dt: mlx.
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_astype(&out, b, dt, s));
     return out;
+}
+
+test "glm5_next pair: KDA window only serves one prompt with separate packed QKV and beta" {
+    var in = GdnPreworkArgs{
+        .qkv = .{},
+        .qkv_off = 0,
+        .qkv_stride = 12288,
+        .b = .{},
+        .b_off = 0,
+        .b_stride = 32,
+        .a = .{},
+        .a_off = 0,
+        .a_stride = 32,
+        .A_log = .{},
+        .dt_bias = .{},
+        .conv_state = .{},
+        .conv_w = .{},
+        .q_scale = .{},
+        .k_scale = .{},
+        .hk = 32,
+        .hv = 32,
+        .dk = 128,
+        .dv = 128,
+        .seq = 17,
+        .gate = false,
+    };
+    try std.testing.expect(!in.useWindow(.bfloat16));
+    in.window = true;
+    try std.testing.expect(in.useWindow(.bfloat16));
+    try std.testing.expect(!in.useWindow(.float16));
+    for ([_]c_int{ 1, 2, 3, 16, 17, 8192 }) |n| {
+        in.seq = n;
+        try std.testing.expectEqual(n >= 17, in.useWindow(.bfloat16));
+    }
+    in.batch = 2;
+    try std.testing.expect(!in.useWindow(.bfloat16));
+    in.batch = 1;
+    in.gate = true;
+    try std.testing.expect(!in.useWindow(.bfloat16));
+    in.gate = false;
+    in.b_stride += 1;
+    try std.testing.expect(!in.useWindow(.bfloat16));
+    in.b_stride -= 1;
+    in.qkv_off = 4;
+    try std.testing.expect(!in.useWindow(.bfloat16));
 }

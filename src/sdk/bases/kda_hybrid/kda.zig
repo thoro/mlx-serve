@@ -409,10 +409,12 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
             .seq = seq_len,
             .batch = batch,
             .gate = false,
+            .window = prefill_fused and m.pair_options.kda_window,
             .g_dtype = gdn_decode.gateDtype(mlx.mlx_array_dtype(qkv), m.ssmStateDtype()),
         }) catch null) orelse break :blk;
         free(e.conv_state);
         e.conv_state = pre.conv_state;
+        if (pre.windowed) m.pair_calls.kda_window += 1;
         e.initialized = true;
         if (prefill_fused and seq_len >= 512 and !decode_fused.gdn_prefill_engaged) {
             decode_fused.gdn_prefill_engaged = true;

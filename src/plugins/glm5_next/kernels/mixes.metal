@@ -1,4 +1,3 @@
-const uint tg = threadgroup_position_in_grid.x;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sg * 32 + lane;
@@ -9,6 +8,23 @@ const int rows = params;
 const short qid = short(lane / 4);
 const short mr = (qid & 4) + short((lane / 2) % 4);
 const short mc = (qid & 2) * 2 + short(lane % 2) * 2;
+threadgroup float part[SG][8][MIX];
+threadgroup float ssp[SG][32];
+threadgroup float rowss[8];
+#ifdef GLM5_ONE
+threadgroup float mx[8][MIX];
+threadgroup float pre[8][HC];
+#endif
+#if COUNTER
+threadgroup uint job;
+for (;;) {
+    if (tid == 0) job = atomic_fetch_add_explicit((device atomic_uint*)counter, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tg = job;
+    if (int(tg) * 8 >= rows) break;
+#else
+const uint tg = threadgroup_position_in_grid.x;
+#endif
 const int r = int(tg) * 8 + mr;
 const bool rv = r < rows;
 #ifdef GLM5_EXPAND
@@ -49,9 +65,6 @@ for (int k0 = int(sg) * KS; k0 < int(sg + 1) * KS; k0 += 8) {
         simdgroup_multiply_accumulate(c[t], a, b, c[t]);
     }
 }
-threadgroup float part[SG][8][MIX];
-threadgroup float ssp[SG][32];
-threadgroup float rowss[8];
 for (int t = 0; t < MIX / 8; ++t) {
     const float2 cv = reinterpret_cast<thread float2&>(c[t].thread_elements());
     part[sg][mr][t * 8 + mc] = cv.x;
@@ -88,6 +101,53 @@ if (tid < 8 * MIX) {
     if (gr < rows) {
         float acc = 0.0f;
         for (uint g = 0; g < SG; ++g) acc += part[g][row][col];
+#ifdef GLM5_ONE
+        mx[row][col] = acc * rowss[row];
+#else
         mixes[(size_t)gr * MIX + col] = acc * (PAIR ? rowss[row] : metal::precise::rsqrt(rowss[row] / float(K) + eps[0]));
+#endif
     }
 }
+#ifdef GLM5_ONE
+// Each SIMD group now reads a whole row, including stream words written by other groups.
+threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+const int gr = int(tg) * 8 + int(sg);
+if (gr < rows) {
+    msv_hc_gates<HC, ITERS>((const threadgroup float*)mx[sg], base, scale[0], scale[1], scale[2],
+                           float(EPS_INT * 1e-9), lane, pre[sg], post_o + gr * HC, comb_o + gr * HC * HC);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 p = float4(pre[sg][0], pre[sg][1], pre[sg][2], pre[sg][3]);
+    using T4 = vec<T, 4>;
+    const device T4* xs = (const device T4*)(stream + (size_t)gr * K);
+    constexpr int N = D / 128;
+    T4 v[N];
+    float sums[32] = {};
+    // MLX rms_single_row: one partial per 32 four-element loads, then 32 partials.
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = j * 32 + int(lane);
+        const float4 x0 = float4(xs[i]), x1 = float4(xs[D / 4 + i]);
+        const float4 x2 = float4(xs[2 * (D / 4) + i]), x3 = float4(xs[3 * (D / 4) + i]);
+        v[j] = T4(fma(float4(p.x), x0, fma(float4(p.y), x1, fma(float4(p.z), x2, float4(p.w) * x3))));
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float a = float(v[j][k]);
+            sum += a * a;
+        }
+        sums[j] = simd_sum(sum);
+    }
+    const float inv = metal::precise::rsqrt(simd_sum(sums[lane]) / uint(D) + eps[0]);
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = j * 32 + int(lane);
+        const T4 w = ((const device T4*)nw)[i];
+        T4 out;
+        for (int k = 0; k < 4; ++k) out[k] = w[k] * T(float(v[j][k]) * inv);
+        ((device T4*)(normed + (size_t)gr * D))[i] = out;
+    }
+}
+#if COUNTER
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+#endif
+#endif

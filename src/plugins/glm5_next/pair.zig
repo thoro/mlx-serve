@@ -36,6 +36,42 @@ pub fn warmPrompt(m: *trunk.Model) !usize {
     }
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    if (opts.kda_window) {
+        const h: c_int = @intCast(m.c.linear_num_value_heads);
+        const ch = 3 * h * 128;
+        const zero = try g.zeros(&.{ 1, rows, h }, .bfloat16);
+        const scalar = try g.scalar(1, .bfloat16);
+        const pre = (try @import("../../sdk/blocks/gdn/decode_fused.zig").gdnPreworkFused(m.s, .{
+            .qkv = try g.zeros(&.{ 1, rows, ch }, .bfloat16),
+            .qkv_off = 0,
+            .qkv_stride = ch,
+            .b = zero,
+            .b_off = 0,
+            .b_stride = h,
+            .a = zero,
+            .a_off = 0,
+            .a_stride = h,
+            .A_log = try g.zeros(&.{h}, .float32),
+            .dt_bias = try g.zeros(&.{h * 128}, .float32),
+            .conv_state = try g.zeros(&.{ 1, 3, ch }, .bfloat16),
+            .conv_w = try g.zeros(&.{ ch, 4, 1 }, .bfloat16),
+            .q_scale = scalar,
+            .k_scale = scalar,
+            .hk = h,
+            .hv = h,
+            .dk = 128,
+            .dv = 128,
+            .seq = rows,
+            .gate = false,
+            .g_dtype = .float32,
+            .window = true,
+        })) orelse return error.GlmWindowDeclined;
+        defer for ([_]Array{ pre.q, pre.k, pre.v, pre.conv_state, pre.g, pre.beta }) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try ops.eval(pre.q);
+        count += @intFromBool(pre.windowed);
+    }
     if (opts.combine(rows)) {
         const slots = try g.zeros(&.{ rows * top, 128 }, .float32);
         const weights = try g.zeros(&.{ rows, top }, .float32);
@@ -53,7 +89,22 @@ pub fn warmPrompt(m: *trunk.Model) !usize {
     const mhc = [_]Array{ mix, c.x, try g.adopt(try glm.expandPair(m.s, x, stream, &c)) };
     try ops.evalMany(&mhc);
     count += mhc.len;
-    if (opts.fuseMhc(fp.max_rows, m.c.hidden_size)) {
+    if (opts.oneMhc(fp.max_rows, m.c.hidden_size, false) != .off and mlx.mlx_array_dtype(m.layers[0].input_norm) == .bfloat16) {
+        for ([_]bool{ true, false }) |counter| {
+            var next: ?glm.Collapsed = null;
+            defer if (next) |*v| v.deinit();
+            try ops.eval(try g.adopt(try glm.expandNorm(m.s, x, stream, &c, w.fn_rows, m.c.rms_norm_eps, .{
+                .scale = w.scale,
+                .base = w.base,
+                .nw = m.layers[0].input_norm,
+                .iters = m.c.dsv4_hc_sinkhorn_iters,
+                .hc_eps = m.c.dsv4_hc_eps,
+                .counter = counter,
+                .next = &next,
+            })));
+            count += 1;
+        }
+    } else if (opts.fuseMhc(fp.max_rows, m.c.hidden_size)) {
         var next: ?Array = null;
         defer if (next) |v| {
             _ = mlx.mlx_array_free(v);
@@ -227,7 +278,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             opts.combine(span),
             @tagName(mode.kernel(0)),
             @tagName(mode.dense()),
-            opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
+            opts.oneMhc(span, m.c.hidden_size, false) == .off and opts.fuseMhc(span, m.c.hidden_size) and mlx.streamIsGpu(m.s),
             opts.tiled,
             pipelined,
             pipelined and opts.checkpoint_order,
@@ -247,7 +298,14 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     };
     const ids = try g.adopt(try host.hostIds(f.tokens.slice()));
     const prompt: ?abi.Logits = if (pipelined) (if (f.want_hidden) .all_rows else f.logits) else null;
+    m.pair_calls = .{};
     const result = try fwd.hiddenRows(m, &st, ids, prompt);
+    if (f.rows > 1 and (m.pair_options.kda_window or m.pair_options.mhc_one)) {
+        const calls = m.pair_calls;
+        @import("../../sdk/util/log.zig").info("[glm5-prefill-calls] rank={d} pos={d} rows={d} kda_window={d} mhc_one={d} mhc_counter={d}\n", .{
+            m.dist.?.rank, st.slots.positions[0], f.rows, calls.kda_window, calls.mhc_one, calls.mhc_counter,
+        });
+    }
     const h = try g.adopt(result orelse return);
     if (m.profile) |p| try p.mark(.final_norm, &.{h});
     if (f.logits != .none) {

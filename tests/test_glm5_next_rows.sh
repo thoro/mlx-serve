@@ -9,7 +9,7 @@ case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine) width=16384 ;;
-    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-recheck) width=16384; compare=1 ;;
+    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-window|split+mhc-one|split+mhc-window-one|split+mhc-recheck) width=16384; compare=1 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}
@@ -64,22 +64,25 @@ echo
 request "$GLM5_PAIR_URL/v1/models" | jq -ce '
     first(.data[] | select(.id == "pack" and .loaded and .context_length == 786432 and (.meta.mtp_loaded | not))
     | {id,context_length,context_source:.meta.context_source}) // error("Expected loaded pack, context 786432 and MTP off")'
-prompt 2048
-before=$(steps)
-# The raw completions API returns each token separately. Invert byte-level BPE on printable ASCII.
-reply=$(post v1/completions "$(jq -nc --argjson ids "$ids" '
-    {model:"pack",prompt:$ids,temperature:0,logprobs:1,max_tokens:64,stream:false}')" |
-    jq -ce --argjson ids "$ids" --slurpfile tok "$HOME/glm53/pack/tokenizer.json" '
-    select(.usage.prompt_tokens == 2048 and .usage.completion_tokens == 64 and
-           (.usage.prompt_tokens_details.cached_tokens // 0) == 0) |
-    .choices[0] | select(.finish_reason == "length" and (.logprobs.tokens|length) == 64 and
-        (.logprobs.tokens|join("")) == .text) |
-    {prompt:$ids,generated:[.logprobs.tokens[] | select(test("^[ -~]+$")) |
-        gsub(" ";"Ġ") | $tok[0].model.vocab[.] | numbers]} | select((.generated|length) == 64)') || {
-    echo 'Could not verify 64 greedy BPE tokens on a cold 2048-token prompt' >&2
-    exit 1
+greedy_ids() {
+    prompt "$1"
+    before=$(steps)
+    # The raw completions API returns each token separately. Invert byte-level BPE on printable ASCII.
+    reply=$(post v1/completions "$(jq -nc --argjson ids "$ids" '
+        {model:"pack",prompt:$ids,temperature:0,logprobs:1,max_tokens:64,stream:false}')" |
+        jq -ce --argjson ids "$ids" --slurpfile tok "$HOME/glm53/pack/tokenizer.json" '
+        select(.usage.prompt_tokens == ($ids|length) and .usage.completion_tokens == 64 and
+               (.usage.prompt_tokens_details.cached_tokens // 0) == 0) |
+        .choices[0] | select(.finish_reason == "length" and (.logprobs.tokens|length) == 64 and
+            (.logprobs.tokens|join("")) == .text) |
+        {prompt:$ids,generated:[.logprobs.tokens[] | select(test("^[ -~]+$")) |
+            gsub(" ";"Ġ") | $tok[0].model.vocab[.] | numbers]} | select((.generated|length) == 64)') || {
+        echo "Could not verify 64 greedy BPE tokens on a cold $1-token prompt" >&2
+        exit 1
+    }
+    check_steps "$before" "$1"
 }
-check_steps "$before" 2048
+greedy_ids 2048
 if [[ $phase == reference ]]; then
     printf '%s\n' "$reply" >"$file"
     echo "Saved 2048 prompt IDs and 64 greedy IDs"
@@ -131,6 +134,23 @@ for n in "${lengths[@]}"; do
     prev=$n
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
+# The 2048-token parity prompt splits below the one-launch threshold. Check both plans against the same build.
+if [[ -n ${3:-} ]]; then
+    for n in 4096 8192; do
+        greedy_ids "$n"
+        if [[ $phase == split+mhc-ckptorder ]]; then
+            printf '%s\n' "$reply" >"$3.$n"
+            echo "Saved $n prompt IDs and 64 greedy IDs"
+        else
+            jq -en --argjson actual "$reply" --slurpfile ref "$3.$n" '$ref == [$actual]' >/dev/null || {
+                printf '%s\n' "$reply" >"$3.$n.$phase"
+                echo "$phase: $n prompt or greedy IDs differ from checkpoint order" >&2
+                exit 1
+            }
+            echo "$n rows: 64/64 greedy IDs matched checkpoint order"
+        fi
+    done
+fi
 echo "Ladder complete"
 if [[ $compare == 1 ]]; then [[ $mismatch == none ]] && exit 0; exit 1; fi
 if [[ $mismatch != none || $failed != 0 ]]; then exit 1; fi
