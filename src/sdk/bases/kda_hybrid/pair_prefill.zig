@@ -30,6 +30,7 @@ pub const Options = struct {
     overlap: bool = false,
     profile: bool = false,
     direct: bool = false,
+    exact_rows: bool = false,
     lossy: Lossy = .{},
     half: bool = false,
     reuse: bool = false,
@@ -61,6 +62,7 @@ pub const Options = struct {
             .overlap = env.on(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
+            .exact_rows = env.one(.GLM5_TP_EXACT_ROWS),
             .lossy = .{
                 .one_p = env.on(.GLM5_TP_DSA_ONE_P) and @import("../../../mlx/device.zig").device().nax,
                 .int8 = env.on(.GLM5_TP_KDA_INT8) and @import("../../../mlx/device.zig").device().nax,
@@ -117,7 +119,8 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
+        return (@as(i32, @intFromBool(o.exact_rows)) << 12) |
+            @as(i32, @intFromBool(o.bf16)) | (@as(i32, @intFromBool(o.overlap)) << 1) |
             (@as(i32, @intFromBool(o.profile)) << 2) | (@as(i32, @intFromBool(o.direct)) << 3) |
             (@as(i32, @intFromBool(o.lossy.one_p)) << 7) | (@as(i32, @intFromBool(o.lossy.int8)) << 8) |
             (@as(i32, o.mtp_depth) << 9);
@@ -405,4 +408,20 @@ test "glm5_next pair: KDA tail is local to the rank and off by default" {
     try opts.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
     try t.expect(opts.kda_tail);
     try t.expectEqual(base.wire(), opts.wire());
+}
+
+test "glm5_next pair: exact BF16 rows need their own hello bit on both ranks" {
+    const t = std.testing;
+    const unset = env.override(.GLM5_TP_EXACT_ROWS, null);
+    defer unset.restore();
+    const base = Options.read().wire();
+    try t.expectEqual(0, base & 4096);
+    const off = env.override(.GLM5_TP_EXACT_ROWS, "0");
+    defer off.restore();
+    try t.expectEqual(base, Options.read().wire());
+    const on = env.override(.GLM5_TP_EXACT_ROWS, "1");
+    defer on.restore();
+    var worker = Options.read();
+    try worker.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
+    try t.expectEqual(base | 4096, worker.wire());
 }

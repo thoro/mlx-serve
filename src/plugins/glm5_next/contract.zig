@@ -191,6 +191,7 @@ fn depth(z: spec.Shape) usize {
 pub fn register(set: *kc.Set) !void {
     try @import("decode_contract.zig").register(set);
     try @import("kda_tail_contract.zig").register(set);
+    try @import("bf16_rows_contract.zig").register(set);
     try @import("topk_contract.zig").register(set);
     try @import("lossy_contract.zig").register(set);
     try registerExact(set);

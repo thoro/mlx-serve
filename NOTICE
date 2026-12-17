@@ -477,6 +477,8 @@ same way.
 
 `src/plugins/glm5_next/kernels/kda_tail.metal` uses the reduction from MLX's
 `GEMVKernel` in `gemv.h` (Copyright (c) 2023-2024 Apple Inc., MIT License).
+`src/plugins/glm5_next/kernels/bf16_rows.metal` applies that reduction to up to
+four activation rows with a single weight read.
 
 `src/plugins/deepseek_v41/kernels/gemv_twin.metal` ports MLX's `GEMVKernel`
 (`gemv.h`), and `src/plugins/deepseek_v41/kernels/gate_gemm_nt.metal` and

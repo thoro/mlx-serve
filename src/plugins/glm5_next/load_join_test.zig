@@ -267,6 +267,7 @@ test {
     _ = @import("pair_test.zig");
     _ = @import("decode_contract.zig");
     _ = @import("kda_tail_contract.zig");
+    _ = @import("bf16_rows_contract.zig");
     _ = @import("topk_contract.zig");
     _ = @import("lossy_contract.zig");
 }
