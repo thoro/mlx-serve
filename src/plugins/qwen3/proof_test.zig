@@ -18,6 +18,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const twin = @import("twin_test.zig");
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
 const pooling = @import("../../engines/mlx/embed/pooling.zig");
+const scheduler = @import("../../engines/mlx/scheduler.zig");
 const qwen3 = @import("plugin.zig");
 const served_test = @import("../qwen3_5/served_test.zig");
 
@@ -421,6 +422,162 @@ test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" 
     try testing.expectEqual(@as(usize, 0), pooled);
 }
 
+test "qwen3 plugin: a padded, length-sorted batch (its last layer trimmed on CUDA) returns each text's row where that text was" {
+    const a = testing.allocator;
+    var b: Both = undefined;
+    try b.open(.{ .quantized = true, .last_token_pooling = true }, 0x3e01);
+    defer b.close();
+    const seqs = embed_batches[1];
+    const batch = try pooling.computeEmbeddingsBatch(a, &b.xfm, seqs);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    for (seqs, batch) |q, got| {
+        const alone = try pooling.computeEmbeddingsBatch(a, &b.xfm, &.{q});
+        defer {
+            for (alone) |r| a.free(r);
+            a.free(alone);
+        }
+        var dot: f32 = 0;
+        for (got, alone[0]) |x, y| dot += x * y;
+        try testing.expect(dot > 0.999);
+    }
+}
+
+/// A tiny pack served by its plugin without a proof tape (`Both` opens one, which skips off Metal): for GB10 checks.
+const Loose = struct {
+    tmp: testing.TmpDir,
+    path_buf: [512]u8,
+    cfg: model.ModelConfig,
+    xfm: Transformer,
+
+    fn open(l: *Loose, g: Geo, comptime seed: u64) !void {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var p = fixture.Pack.init(seed);
+        defer p.deinit();
+        try writePack(&p, g);
+        const json = try configJson(a, g);
+        defer a.free(json);
+        l.tmp = testing.tmpDir(.{});
+        errdefer l.tmp.cleanup();
+        try l.tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        if (g.pooling_sidecar) {
+            try l.tmp.dir.createDirPath(io, "1_Pooling");
+            try l.tmp.dir.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const dir = l.path_buf[0..try l.tmp.dir.realPath(io, &l.path_buf)];
+        try p.save(dir);
+        l.cfg = try model.parseConfig(io, a, dir);
+        errdefer l.cfg.deinit(a);
+        l.xfm = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    }
+
+    fn close(l: *Loose) void {
+        l.xfm.deinit();
+        l.cfg.deinit(testing.allocator);
+        l.tmp.cleanup();
+    }
+};
+
+test "qwen3 plugin: a headless embedding pack's load warms its batch path, not main's decode step" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true, .omit_head = true }, 0x3e04);
+    defer l.close();
+    // Main's decode warm-up fails on this pack (no LM head) and warms no embedding rows; no marker storage here.
+    const w = @import("../../engines/mlx/load.zig").warmLoaded(&l.xfm, &l.cfg, false, .unavailable, 9);
+    try testing.expect(w.embed_rows > 0);
+}
+
+test "qwen3 plugin: an embedding pack's load keeps the decode warm-up and chat marker for a tied or separate head" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |tied| {
+        var l: Loose = undefined;
+        try l.open(.{ .pooling_sidecar = true, .tied = tied }, 0x3e04);
+        defer l.close();
+        try expectChatWarmup(&l, &l.xfm);
+    }
+}
+
+fn expectChatWarmup(l: *Loose, x: *Transformer) !void {
+    try testing.expect(l.cfg.hasEmbeddingCapability());
+    var buf: [640]u8 = undefined;
+    const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/warm", .{dir}, 0);
+    const w = @import("../../engines/mlx/load.zig").warmLoaded(x, &l.cfg, false, .{ .owed = path }, 9);
+    try testing.expectEqual(0, w.embed_rows);
+    try testing.expectEqualStrings(path, w.marker orelse return error.MissingChatMarker);
+    try testing.expectError(error.FileNotFound, l.tmp.dir.access(testing.io, "warm", .{}));
+}
+
+test "qwen3 plugin: an embedding pack's load keeps chat warm-up when trunk_weight refuses or is absent" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const abi = @import("../../abi/plugin.zig");
+    const T = struct {
+        fn refuse(m: *anyopaque, which: abi.TrunkWeight, out: *@import("../../abi/quant.zig").Weight) callconv(.c) abi.Verdict {
+            if (which == .head) return abi.Verdict.refuse(.unsupported, "private chat head");
+            return qwen3.table.spec.?.trunk_weight.?(m, which, out);
+        }
+    };
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true }, 0x3e04);
+    defer l.close();
+    const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+    var table = qwen3.table;
+    const original = l.cfg.plugin.?.table;
+    l.cfg.plugin.?.table = &table;
+    defer l.cfg.plugin.?.table = original;
+    for ([_]?*const abi.SpecHooks{ &.{ .trunk_weight = &T.refuse }, null }) |spec| {
+        table.spec = spec;
+        var x = try driver.load(testing.io, testing.allocator, &l.cfg, dir, fixture.stream());
+        defer x.deinit();
+        try testing.expect(!x.plugin.?.drafters);
+        try expectChatWarmup(&l, &x);
+    }
+}
+
+test "qwen3_cuda: sorted sub-batches put each text's row back where that text was (unequal lengths, each against itself alone)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var l: Loose = undefined;
+    try l.open(.{ .last_token_pooling = true }, 0x3e05);
+    defer l.close();
+    // Texts are sorted, and their rows scattered back to input order, on the measured GPU only.
+    if (!@import("../../sdk/blocks/embed_device.zig").measured(l.xfm.s)) return error.SkipZigTest;
+    const a = testing.allocator;
+    const seqs = [_][]const u32{ &.{ 7, 9 }, &.{ 5, 9, 33, 40, 2, 8, 11 }, &.{3}, &.{ 12, 13, 14, 15 } };
+    const batch = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &seqs, null);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    var alone: [seqs.len][]f32 = undefined;
+    var n_alone: usize = 0;
+    defer for (alone[0..n_alone]) |r| a.free(r);
+    for (seqs, 0..) |q, i| {
+        const r = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &.{q}, null);
+        defer a.free(r);
+        alone[i] = r[0];
+        n_alone += 1;
+    }
+    // Rows are unit-normalized: each batch row matches its own text alone, and no other text's as well.
+    for (batch, 0..) |row, i| {
+        var best: usize = 0;
+        var best_dot: f32 = -2;
+        for (alone, 0..) |r, j| {
+            var dot: f32 = 0;
+            for (row, r) |x, y| dot += x * y;
+            if (dot > best_dot) {
+                best_dot = dot;
+                best = j;
+            }
+        }
+        try testing.expectEqual(i, best);
+        try testing.expect(best_dot > 0.999);
+    }
+}
+
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {
     var b: Both = undefined;
     try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true }, 0x3e02));
@@ -429,6 +586,167 @@ test "qwen3 plugin: missing untied chat head fails without double cleanup" {
 test "qwen3 plugin: a misleading embedding folder does not permit a missing chat head" {
     var b: Both = undefined;
     try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true, .named_embedding_dir = true }, 0x3e02));
+}
+
+test "qwen3 plugin: the host's config and the plugin's parse read one pooling decision (an unsupported mode, a sidecar past 4 KiB, the host's fallback to the plugin's facts, the folder name)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const explicit = try configJson(a, .{ .last_token_pooling = true });
+    defer a.free(explicit);
+    const max = try std.mem.replaceOwned(u8, a, explicit, "\"last_token\"", "\"max\"");
+    defer a.free(max);
+    const plain = try configJson(a, .{});
+    defer a.free(plain);
+    // A window the legacy parse cannot read (-1 into a u32): the host's config is then the plugin's facts.
+    const fallback = try std.mem.replaceOwned(u8, a, plain, "\"sliding_window\":null", "\"sliding_window\":-1");
+    defer a.free(fallback);
+    try testing.expect(std.meta.isError(model.parseConfigFromJson(a, fallback)));
+    const last = "{\"pooling_mode_lasttoken\":true}";
+    const big = "{\"pooling_mode_lasttoken\": true, \"note\": \"" ++ @as([5000]u8, @splat('x')) ++ "\"}";
+    const saved_launch = model.getConfigOverrides();
+    defer model.setConfigOverrides(saved_launch);
+    // A decline for another reason (the MoE layout) is not `UnsupportedPoolingMode`, whatever mode the pack names.
+    const moe_explicit = try configJson(a, .{ .experts = 4, .last_token_pooling = true });
+    defer a.free(moe_explicit);
+    const moe_max = try std.mem.replaceOwned(u8, a, moe_explicit, "\"last_token\"", "\"max\"");
+    defer a.free(moe_max);
+    const Case = struct { cfg: []const u8, side: ?[]const u8, launch: ?[]const u8 = null, folder: []const u8 = "pack", refused: bool = false, named: bool = false, declined: bool = false, unread: bool = false };
+    for ([_]Case{
+        .{ .cfg = max, .side = last, .refused = true },
+        .{ .cfg = moe_max, .side = null, .declined = true },
+        .{ .cfg = plain, .side = "{\"pooling_mode_max_tokens\":true}", .refused = true },
+        // The file names a supported mode; the launch's `--config-overrides` names one the plugin refuses.
+        .{ .cfg = explicit, .side = null, .launch = "{\"pooling_mode\":\"max\"}", .refused = true },
+        .{ .cfg = plain, .side = big },
+        .{ .cfg = fallback, .side = big },
+        // No metadata: the folder name decides, on the legacy parse and on the plugin's facts alike.
+        .{ .cfg = plain, .side = null, .folder = "qwen3-embedding-tiny", .named = true },
+        .{ .cfg = fallback, .side = null, .folder = "qwen3-embedding-tiny", .named = true },
+        // A sidecar the plugin cannot read (zero bytes): the host reads it, finds none, and the folder name decides,
+        // on the legacy parse and on the plugin's facts alike; nothing is billed, as nothing is joined.
+        .{ .cfg = plain, .side = "", .folder = "qwen3-embedding-tiny", .named = true, .unread = true },
+        .{ .cfg = fallback, .side = "", .folder = "qwen3-embedding-tiny", .named = true, .unread = true },
+    }) |case| {
+        model.setConfigOverrides(case.launch);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, case.folder);
+        var sub = try tmp.dir.openDir(io, case.folder, .{});
+        defer sub.close(io);
+        try sub.writeFile(io, .{ .sub_path = "config.json", .data = case.cfg });
+        if (case.side) |side| {
+            try sub.createDirPath(io, "1_Pooling");
+            try sub.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = side });
+        }
+        var path_buf: [512]u8 = undefined;
+        const dir = path_buf[0..try sub.realPath(io, &path_buf)];
+        if (case.declined) {
+            try testing.expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, a, dir));
+            continue;
+        }
+        if (case.refused) {
+            try testing.expectError(error.UnsupportedPoolingMode, model.parseConfig(io, a, dir));
+            continue;
+        }
+        var c = try model.parseConfig(io, a, dir);
+        defer c.deinit(a);
+        try testing.expectEqual(model.PoolingMode.last_token, c.pooling_mode.?);
+        try testing.expectEqual(case.named, c.pooling_named);
+        const parsed = &c.plugin.?.parsed;
+        try testing.expectEqual(!case.named, qwen3.config.of(parsed).pooling_declared);
+        try testing.expectEqual(!case.unread, parsed.caps.pooling_resolved);
+        try testing.expectEqual(case.unread, parsed.caps.pooling_unread);
+        if (!case.named) try testing.expect(parsed.embed.pooling == .last_token);
+        // No weight headers here: the plugin's join pads nothing (`Caps.embed_pads`), so admission bills nothing.
+        try testing.expect(!parsed.caps.embed_pads and scheduler.embedPadBillOn(&c, true) == 0);
+    }
+}
+
+test "qwen3 config: the host reads the pooling sidecar after a failed lookup before trusting the folder name" {
+    const FailLookup = struct {
+        fn stat(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, opts: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            if (std.mem.eql(u8, path, "1_Pooling/config.json")) return error.AccessDenied;
+            return testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+    };
+    var vt = testing.io.vtable.*;
+    vt.dirStatFile = FailLookup.stat;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vt };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = "Qwen3-Embedding";
+    try tmp.dir.createDirPath(io, folder ++ "/1_Pooling");
+    const json = try configJson(testing.allocator, .{ .tied = true });
+    defer testing.allocator.free(json);
+    try tmp.dir.writeFile(io, .{ .sub_path = folder ++ "/config.json", .data = json });
+    const sidecar = folder ++ "/1_Pooling/config.json";
+    try tmp.dir.writeFile(io, .{ .sub_path = sidecar, .data = "{\"pooling_mode\":\"cls\"}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(io, folder, &buf)];
+    var cfg = try model.parseConfig(io, testing.allocator, path);
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqual(model.PoolingMode.cls, cfg.pooling_mode.?);
+    const caps = cfg.plugin.?.parsed.caps;
+    try testing.expect(!cfg.pooling_named and !caps.pooling_resolved and caps.pooling_unread);
+    try tmp.dir.writeFile(io, .{ .sub_path = sidecar, .data = "{\"pooling_mode\":\"max\"}" });
+    try testing.expectError(error.UnsupportedPoolingMode, model.parseConfig(io, testing.allocator, path));
+}
+
+test "qwen3_cuda: a headless embedding pack's load pads K + 64 where it joins; one that keeps a chat head keeps main's projections" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gemm_mode = @import("../../sdk/blocks/linear/embed_gemm_cuda.zig");
+    const joins = @import("padded.zig").joinEnabled(fixture.stream());
+    for ([_]bool{ true, false }) |headless| {
+        const g: Geo = .{ .pooling_sidecar = true, .omit_head = headless };
+        var l: Loose = undefined;
+        try l.open(g, 0x3e04);
+        defer l.close();
+        // The parse's decision from the weight headers (bf16, no lm_head), on every device; the join on GB10 only.
+        try testing.expectEqual(headless, l.cfg.plugin.?.parsed.caps.embed_pads);
+        const m: *const qwen3.Loaded = @ptrCast(@alignCast(l.xfm.plugin.?.model));
+        try testing.expectEqual(headless and joins, m.body.dense.base.shared.embed_fused);
+        for (m.body.dense.base.weights.layers) |*layer| {
+            const a = &layer.mixer;
+            const f = &layer.mlp;
+            inline for (.{ &a.q, &a.k, &a.v, &a.o, &a.qkv.lin, &f.gate, &f.up, &f.down, &f.gu.lin }) |proj|
+                try testing.expectEqual(headless and joins, proj.cuda_gemm);
+        }
+        const pads = headless and joins and gemm_mode.known();
+        try testing.expectEqual(if (pads) gemm_mode.padBytes(g.layers, g.hidden, g.heads * g.head_dim, g.kv_heads * g.head_dim, g.inter) else 0, driver.paddedBytes(&l.xfm));
+        if (headless and joins) {
+            l.cfg.plugin.?.parsed.caps.embed_pads = false;
+            const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+            var tight = try driver.load(testing.io, testing.allocator, &l.cfg, dir, fixture.stream());
+            defer tight.deinit();
+            try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&tight));
+        }
+    }
+}
+
+test "qwen3_cuda: a load whose weights differ from the pack admission read joins and pads nothing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("padded.zig").joinEnabled(fixture.stream())) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // The pack admission read: its parse joins and bills the padding.
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true, .omit_head = true }, 0x3e04);
+    defer l.close();
+    try testing.expect(l.cfg.plugin.?.parsed.caps.embed_pads);
+    // The weights the load finds instead: k and v half as wide, under the same parsed config.
+    var p = fixture.Pack.init(0x3e06);
+    defer p.deinit();
+    try writePack(&p, .{ .pooling_sidecar = true, .omit_head = true, .kv_heads = 1 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try p.save(dir);
+    var x = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    defer x.deinit();
+    const m: *const qwen3.Loaded = @ptrCast(@alignCast(x.plugin.?.model));
+    try testing.expect(!m.body.dense.base.shared.embed_fused);
+    try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&x));
 }
 
 test "qwen3 plugin: a pooling sidecar permits a headless embedding pack" {

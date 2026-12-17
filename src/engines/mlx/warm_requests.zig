@@ -139,12 +139,30 @@ pub fn markerPath(buf: []u8, dir: []const u8, build: []const u8, os: []const u8,
     return std.fmt.bufPrintSentinel(buf, "{s}mlx-serve-warm/{x:0>16}.{s}", .{ dir, h.final(), @tagName(kind) }, 0) catch null;
 }
 
+/// What the warm markers say for a load: the marker to write once it has served the plan, a marker already there
+/// (this build served it for this subject on this machine), or no marker storage (another platform, or a path that
+/// cannot be built), which says nothing about a served plan.
+pub const State = union(enum) { owed: [:0]const u8, served, unavailable };
+
+/// Whether `--warmup-full` (`full`) still owes the sweep: anything but a marker already there.
+pub fn sweepOwed(full: bool, state: State) bool {
+    return full and state != .served;
+}
+
 /// The marker to write once this load has served the warm requests of `kind`, or null when it owes none: this build
 /// already served them for this subject on this machine, or nothing here compiles Metal kernels.
 pub fn owed(buf: []u8, kind: Kind, s: Subject) ?[:0]const u8 {
-    if (comptime builtin.os.tag != .macos) return null;
+    return switch (owedState(buf, kind, s)) {
+        .owed => |p| p,
+        else => null,
+    };
+}
+
+/// `owed`, telling a marker already there from no marker storage.
+pub fn owedState(buf: []u8, kind: Kind, s: Subject) State {
+    if (comptime builtin.os.tag != .macos) return .unavailable;
     var dir_buf: [1024]u8 = undefined;
-    const dir = cacheDir(&dir_buf) orelse return null;
+    const dir = cacheDir(&dir_buf) orelse return .unavailable;
     var os_buf: [64]u8 = undefined;
     var os_len: usize = os_buf.len;
     const os = if (std.c.sysctlbyname("kern.osversion", &os_buf, &os_len, null, 0) == 0) os_buf[0..os_len] else "";
@@ -153,17 +171,17 @@ pub fn owed(buf: []u8, kind: Kind, s: Subject) ?[:0]const u8 {
     const exe = if (std.c._NSGetExecutablePath(&exe_buf, &exe_len) == 0) std.mem.sliceTo(&exe_buf, 0) else "";
     // A build is its id and where it runs from: a copy under another bundle id has another shader cache.
     var build_buf: [4096 + 64]u8 = undefined;
-    const build = std.fmt.bufPrint(&build_buf, "{s}\x00{s}", .{ round_cost.engineBuildId(), exe }) catch return null;
+    const build = std.fmt.bufPrint(&build_buf, "{s}\x00{s}", .{ round_cost.engineBuildId(), exe }) catch return .unavailable;
     return owedIn(buf, dir, build, os, kind, s);
 }
 
 /// The full plan holds the minimal one, so its marker answers for both.
-fn owedIn(buf: []u8, dir: []const u8, build: []const u8, os: []const u8, kind: Kind, s: Subject) ?[:0]const u8 {
-    const full = markerPath(buf, dir, build, os, s, .full) orelse return null;
-    if (served(full)) return null;
-    if (kind == .full) return full;
-    const path = markerPath(buf, dir, build, os, s, .minimal) orelse return null;
-    return if (served(path)) null else path;
+fn owedIn(buf: []u8, dir: []const u8, build: []const u8, os: []const u8, kind: Kind, s: Subject) State {
+    const full = markerPath(buf, dir, build, os, s, .full) orelse return .unavailable;
+    if (served(full)) return .served;
+    if (kind == .full) return .{ .owed = full };
+    const path = markerPath(buf, dir, build, os, s, .minimal) orelse return .unavailable;
+    return if (served(path)) .served else .{ .owed = path };
 }
 
 fn served(path: [:0]const u8) bool {
@@ -527,6 +545,13 @@ pub fn stop(sch: *Scheduler) void {
 const testing = std.testing;
 const getEffectiveContextLength = @import("admission/context.zig").getEffectiveContextLength;
 
+test "sweepOwed: --warmup-full sweeps unless its marker is already there, also without marker storage" {
+    try std.testing.expect(!sweepOwed(false, .{ .owed = "m" }));
+    try std.testing.expect(sweepOwed(true, .{ .owed = "m" }));
+    try std.testing.expect(sweepOwed(true, .unavailable));
+    try std.testing.expect(!sweepOwed(true, .served));
+}
+
 test "promptIds: ordinary ids inside the vocabulary, the same sequence for the same salt" {
     var a: [LONG]u32 = undefined;
     var b: [LONG]u32 = undefined;
@@ -640,10 +665,10 @@ test "owed: the full plan's marker answers for the minimal one, the minimal one'
         const n = try tmp.dir.realPathFile(testing.io, ".", &dir_buf);
         dir_buf[n] = '/';
         const dir = dir_buf[0 .. n + 1];
-        try testing.expect(owedIn(&buf, dir, "build", "os", .full, s) != null);
-        remember(owedIn(&buf, dir, "build", "os", first, s).?);
-        try testing.expect(owedIn(&buf, dir, "build", "os", .minimal, s) == null);
-        try testing.expectEqual(first == .minimal, owedIn(&buf, dir, "build", "os", .full, s) != null);
+        try testing.expect(owedIn(&buf, dir, "build", "os", .full, s) == .owed);
+        remember(owedIn(&buf, dir, "build", "os", first, s).owed);
+        try testing.expect(owedIn(&buf, dir, "build", "os", .minimal, s) == .served);
+        try testing.expectEqual(first == .minimal, owedIn(&buf, dir, "build", "os", .full, s) == .owed);
     }
 }
 
