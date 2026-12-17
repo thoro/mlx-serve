@@ -16,6 +16,8 @@ pub const Options = struct {
     kda_single: bool = false,
     kda_window: bool = false,
     down_2x2: bool = false,
+    keep_pool: bool = false,
+    route_fuse: bool = false,
     profile: bool = false,
     direct: bool = false,
     split_banks: bool = false,
@@ -50,6 +52,8 @@ pub const Options = struct {
             .kda_single = env.on(.GLM5_TP_KDA_SINGLE),
             .kda_window = env.on(.GLM5_TP_KDA_WINDOW),
             .down_2x2 = env.on(.GLM5_TP_DOWN_2X2),
+            .keep_pool = env.on(.GLM5_TP_KEEP_POOL),
+            .route_fuse = env.on(.GLM5_TP_ROUTE_FUSE),
             .profile = sched.profile,
             .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
             .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
@@ -97,7 +101,8 @@ pub const Options = struct {
             8 * @as(i32, @intFromBool(o.direct)) + 16 * @as(i32, @intFromBool(o.tiled)) + 32 * @as(i32, @intFromBool(o.no_drain)) +
             64 * @as(i32, @intFromBool(o.checkpoint_order)) + 128 * @as(i32, @intFromBool(o.kda160)) +
             256 * @as(i32, @intFromBool(o.down_2x2)) + 512 * @as(i32, @intFromBool(o.kda_single)) +
-            1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one));
+            1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
+            4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse));
     }
 
     pub fn narrow(o: Options, rows: u32) bool {
@@ -420,4 +425,16 @@ test "glm5_next pair: one-launch mHC chooses each span independently through the
     try t.expectEqual(.off, o.oneMhc(8192, 4097, false));
     try t.expectEqual(.off, (Options{ .mhc_fuse = true }).oneMhc(8192, 4096, false));
     try t.expectEqual(.plain, (Options{ .mhc_one = true }).oneMhc(8192, 128, false));
+}
+
+test "glm5_next pair: each prefill switch owns one distinct hello bit" {
+    const flags = .{ .GLM5_TP_KDA160, .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE };
+    inline for (flags, 0..) |flag, i| {
+        const off = env.override(flag, "0");
+        defer off.restore();
+        const base = Options.read().wire();
+        const on = env.override(flag, "1");
+        defer on.restore();
+        try std.testing.expectEqual(@as(i32, 128) << i, base ^ Options.read().wire());
+    }
 }

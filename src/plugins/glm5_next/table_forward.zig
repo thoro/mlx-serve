@@ -301,7 +301,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         const next = if (attn) lw.ffn_hc.? else m.layers[li + 1].attn_hc.?;
         const nw = if (attn) lw.post_norm else m.layers[li + 1].input_norm;
         if (mode != .off and mlx.mlx_array_dtype(nw) == .bfloat16 and mlx.mlx_array_dtype(stream.*) == .bfloat16) {
-            const expanded = try glm5.expandNorm(m.s, out, stream.*, &c, next.fn_rows, cfg.rms_norm_eps, .{
+            const expanded = try glm5.expandNorm(m.s, out, stream.*, &c, next.pair_fn orelse return error.GlmDtype, cfg.rms_norm_eps, .{
                 .scale = next.scale,
                 .base = next.base,
                 .nw = nw,

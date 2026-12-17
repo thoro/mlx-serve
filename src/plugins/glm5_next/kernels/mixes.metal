@@ -59,9 +59,9 @@ for (int k0 = int(sg) * KS; k0 < int(sg + 1) * KS; k0 += 8) {
 #endif
     ss = fma(av.x, av.x, fma(av.y, av.y, ss));
     reinterpret_cast<thread float2&>(a.thread_elements()) = av;
-    const device float* wcol = fn + (size_t)mc * K + k0 + mr;
+    const auto wcol = fn + (size_t)mc * K + k0 + mr;
     for (int t = 0; t < MIX / 8; ++t) {
-        reinterpret_cast<thread float2&>(b.thread_elements()) = float2(wcol[t * 8 * K], wcol[(t * 8 + 1) * K]);
+        reinterpret_cast<thread float2&>(b.thread_elements()) = float2(float(wcol[t * 8 * K]), float(wcol[(t * 8 + 1) * K]));
         simdgroup_multiply_accumulate(c[t], a, b, c[t]);
     }
 }

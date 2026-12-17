@@ -9,7 +9,7 @@ case $phase in
     reference) width=1 ;;
     chunked|profile|bf16) width=2048 ;;
     wide|overlap|twolink|half|reuse|combine) width=16384 ;;
-    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-window|split+mhc-one|split+mhc-window-one|split+mhc-recheck) width=16384; compare=1 ;;
+    best|fp8direct|split|split+mhc|split+mhc-base|split+mhc-choice|split+mhc-tiled|split+mhc-nodrain|split+mhc-ckptorder|split+mhc-kda160|split+mhc-single|split+mhc-down2x2|split+mhc-both|split+mhc-window|split+mhc-one|split+mhc-window-one|split+mhc-pool|split+mhc-router|split+mhc-pool-router|split+mhc-all|split+mhc-recheck) width=16384; compare=1 ;;
     *) echo "Unknown GLM pair phase '$phase'" >&2; exit 2 ;;
 esac
 file=${2:?reference file required}
@@ -107,6 +107,7 @@ fi
 # The first 4K run may compile sparse kernels. Score the repeat. The profile keeps the first sparse chunk visible.
 lengths=(512 512 1024 2048 4096 4096 8192 16384)
 if [[ $phase == split+mhc-* ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 6142 6144); fi
+if [[ ${3:-} == repeat16k ]]; then lengths=(512 512 1024 2048 4096 4096 8192 8192 16384 16384 6142 6144); fi
 if [[ $phase == profile ]]; then lengths=(2048 16384); fi
 failed=0
 prev=0
@@ -115,12 +116,13 @@ for n in "${lengths[@]}"; do
     before=$(steps)
     timing=$(post api/generate "$(jq -nc --arg p "$text" '
         {model:"pack",raw:true,stream:false,prompt:$p,options:{temperature:0,num_predict:64}}')" |
-        jq -ce --argjson n "$n" --arg phase "$phase" --argjson prev "$prev" '
+        jq -ce --argjson n "$n" --arg phase "$phase" --argjson prev "$prev" --arg compare "${3:-}" '
         if .done and .prompt_eval_count == $n and .eval_count == 64 and
            (.prompt_eval_duration | type == "number" and . > 0) and (.eval_duration | type == "number" and . > 0)
            and (.response | length) > 0 then
           {phase:$phase,prompt:$n,repeat:($n == $prev),generated:.eval_count,prefill_tps:($n*1e9/.prompt_eval_duration),
-           decode_tps:(63e9/.eval_duration),prefill_ns:.prompt_eval_duration,decode_ns:.eval_duration}
+           decode_tps:(63e9/.eval_duration),prefill_ns:.prompt_eval_duration,decode_ns:.eval_duration} +
+          (if $compare == "repeat16k" then {reply:[.response, (.thinking // "")]} else {} end)
         else error("Bad timing response for \($n) rows: \({done,prompt_eval_count,eval_count,prompt_eval_duration,eval_duration,error})")
         end')
     check_steps "$before" "$n"
@@ -135,15 +137,17 @@ for n in "${lengths[@]}"; do
 done
 if [[ $phase == profile ]]; then echo "Profile complete"; exit 0; fi
 # The 2048-token parity prompt splits below the one-launch threshold. Check both plans against the same build.
-if [[ -n ${3:-} ]]; then
+parity=${3:-}
+if [[ $parity == repeat16k ]]; then parity=${4:-}; fi
+if [[ -n $parity ]]; then
     for n in 4096 8192; do
         greedy_ids "$n"
         if [[ $phase == split+mhc-ckptorder ]]; then
-            printf '%s\n' "$reply" >"$3.$n"
+            printf '%s\n' "$reply" >"$parity.$n"
             echo "Saved $n prompt IDs and 64 greedy IDs"
         else
-            jq -en --argjson actual "$reply" --slurpfile ref "$3.$n" '$ref == [$actual]' >/dev/null || {
-                printf '%s\n' "$reply" >"$3.$n.$phase"
+            jq -en --argjson actual "$reply" --slurpfile ref "$parity.$n" '$ref == [$actual]' >/dev/null || {
+                printf '%s\n' "$reply" >"$parity.$n.$phase"
                 echo "$phase: $n prompt or greedy IDs differ from checkpoint order" >&2
                 exit 1
             }

@@ -92,6 +92,9 @@ const Case = struct {
         var rng = std.Random.DefaultPrng.init(seed);
         for (c.values) |*v| v.* = rng.random().floatNorm(f32);
         for (res) |*v| v.* = spec.roundTo(.bf16, v.*);
+        if (c.one) {
+            for (weights) |*w| w.* = spec.roundTo(.bf16, w.*);
+        }
         c.eps = 1e-5;
         if (fill == .stress) {
             @memset(res, 0);
@@ -113,7 +116,7 @@ const Case = struct {
         const d: c_int = @intCast(z.k / 4);
         c.args[0..7].* = .{
             try c.rig.input(.bfloat16, &.{ 1, rows, 4, d }, res),
-            try c.rig.input(.float32, &.{ 24, 4 * d }, weights),
+            try c.rig.input(if (c.one) .bfloat16 else .float32, &.{ 24, 4 * d }, weights),
             try c.rig.inputRaw(.int32, &.{}, std.mem.asBytes(&rows)),
             try c.rig.input(.float32, &.{1}, &.{c.eps}),
             try c.rig.input(.float32, &.{ 1, rows, d }, x),
@@ -223,13 +226,14 @@ const Case = struct {
         const s = c.rig.stream();
         const stream = try hc.expandPair(s, c.args[4], c.args[0], &c.collapsed());
         defer _ = mlx.mlx_array_free(stream);
-        const m = try hc.mixes(s, stream, c.args[1], c.eps, true);
+        var graph = Graph.init(c.rig.a, s);
+        defer graph.deinit();
+        const rows = if (c.one) try graph.astype(c.args[1], .float32) else c.args[1];
+        const m = try hc.mixes(s, stream, rows, c.eps, true);
         defer _ = mlx.mlx_array_free(m);
         if (!c.one) return c.rig.bytesOf(&.{ m, stream });
         var result = try hc.collapseMixed(s, stream, m, c.args[7], c.args[8], 20, 1e-6);
         defer result.deinit();
-        var graph = Graph.init(c.rig.a, s);
-        defer graph.deinit();
         const norm = try graph.rmsNorm(result.x, c.args[9], c.eps);
         return c.rig.bytesOf(&.{ norm, stream, result.post, result.comb });
     }
@@ -392,7 +396,9 @@ pub fn checkOne() !void {
                 const x = try g.astype(try repeatRows(&g, c.args[4], rows), dt);
                 const gates = hc.Collapsed{ .x = x, .post = try repeatRows(&g, c.args[5], rows), .comb = try repeatRows(&g, c.args[6], rows) };
                 const old = try g.adopt(try hc.expandPair(s, x, res, &gates));
-                const mix = try g.adopt(try hc.mixes(s, old, c.args[1], c.eps, true));
+                try t.expectEqual(.bfloat16, mlx.mlx_array_dtype(c.args[1]));
+                const wide = try g.astype(c.args[1], .float32);
+                const mix = try g.adopt(try hc.mixes(s, old, wide, c.eps, true));
                 var want = try hc.collapseMixed(s, old, mix, c.args[7], c.args[8], 20, 1e-6);
                 defer want.deinit();
                 const norm = try g.rmsNorm(want.x, c.args[9], c.eps);

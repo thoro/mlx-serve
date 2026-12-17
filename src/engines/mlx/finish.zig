@@ -236,6 +236,9 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // e2e = first_token_ns + decode_ns.
     if (sch.decode_tick) |tick| slot.decode_ns +|= tick.read();
     recordSlotFinish(sch.metrics, &sch.inflight_generated_tokens, slot, finishOutcome(reason, latched));
+    const pool = @import("cluster/glm_pool.zig");
+    const pair_pool = pool.forModel(slot.model.transformer);
+    const rows = if (pair_pool != null) slot.full_prompt.len else 0;
     publishSlotTerminator(slot, reason, latched);
     if (hc_opt) |hc| {
         if (stream_opt) |s| {
@@ -251,7 +254,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch)) pool.boundary(pair_pool, .finish, rows);
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.

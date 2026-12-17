@@ -111,7 +111,8 @@ pub const NextNorm = struct {
 pub fn expandNorm(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed, fn_rows: mlx.mlx_array, eps: f32, norm: NextNorm) !mlx.mlx_array {
     const sh = mlx.getShape(stream);
     if (sh.len != 4 or sh[0] != 1 or sh[2] != HC or sh[3] < 128 or sh[3] > 4096 or @rem(sh[3], 128) != 0 or
-        mlx.mlx_array_dtype(stream) != .bfloat16 or mlx.mlx_array_dtype(norm.nw) != .bfloat16) return error.Glm5HcShape;
+        mlx.mlx_array_dtype(stream) != .bfloat16 or mlx.mlx_array_dtype(norm.nw) != .bfloat16 or
+        mlx.mlx_array_dtype(fn_rows) != .bfloat16) return error.Glm5HcShape;
     return mixesMetal(s, stream, fn_rows, eps, true, .{ .x = x, .gates = c, .norm = norm });
 }
 

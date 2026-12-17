@@ -23,6 +23,10 @@ const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
 
+fn clearUnloadedPool() void {
+    _ = mlx.mlx_clear_cache();
+}
+
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     const deadline_ms = cache_budget.unloadPersistDeadline(sch.io);
@@ -45,7 +49,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     // unloadResident freed the victims into MLX's allocator cache — clear it
     // BEFORE the load: its preflight reads OS-level availability, and the
     // parked pool would make it refuse a load that fits.
-    _ = mlx.mlx_clear_cache();
+    clearUnloadedPool();
 }
 
 /// Unloads idle models, oldest first, when that lets a load of `weights` fit in RAM: as few as fit
@@ -210,7 +214,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     // unloadResident freed the arrays into MLX's allocator cache — clear it
     // so the unload actually returns the memory to the OS (the whole point
     // of the load→generate→unload flow).
-    _ = mlx.mlx_clear_cache();
+    clearUnloadedPool();
     // Drop any borrowed views that pointed at this entry so post-unload reads
     // don't dangle (gen entries leave xfm null already, but an LLM unload
     // must clear them).
@@ -264,4 +268,35 @@ test "a load the GPU timed out or ran out of memory on fails for that reason, no
     try std.testing.expect(!failureRetries(loadErrorName(loadFailureCause(error.PluginLoadFailed, false))));
     _ = mlx.takeError(&buf);
     try std.testing.expectEqual(error.PluginLoadFailed, loadFailureCause(error.PluginLoadFailed, false));
+}
+
+test "glm5_next pair: a breached limit and unload return retained Metal buffers" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const pool = @import("../cluster/glm_pool.zig");
+    const enabled = @import("../../../env.zig").override(.GLM5_TP_KEEP_POOL, "1");
+    defer enabled.restore();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    clearUnloadedPool();
+    const system = @import("../../../sdk/util/system.zig");
+    for ([_]bool{ false, true }) |unload| {
+        {
+            const ops = @import("../../../mlx/ops.zig");
+            var g = ops.Graph.init(std.testing.allocator, s);
+            defer g.deinit();
+            try ops.eval(try g.zeros(&.{1024 * 1024}, .float32));
+        }
+        var state: pool.State = .{};
+        pool.boundary(&state, .cleanup, 35);
+        const bytes = system.memoryNow().pool;
+        try std.testing.expect(bytes > 0);
+        if (unload) {
+            clearUnloadedPool();
+        } else {
+            state.limit = bytes - 1;
+            pool.boundary(&state, .finish, 35);
+        }
+        try std.testing.expectEqual(0, system.memoryNow().pool);
+    }
 }

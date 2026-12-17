@@ -698,7 +698,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol, BF16, overlap, profile, effective FP8 direct, tiled layout, no-drain and checkpoint order settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol and prompt settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -2718,6 +2718,7 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
 /// GLM uses word 3 for the step number (positions fit in 31 bits) and word 7 for the generation.
 /// A zero-row command releases both caches. A new generation must start at position zero.
 const PairState = struct {
+    pool: @import("glm_pool.zig").State = .{},
     serial: u32 = 0,
     generation: u32 = 0,
     position: u32 = 0,
@@ -4675,4 +4676,19 @@ test "glm5_next pair: KDA window and one-launch mHC reject a mismatched rank" {
         try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote_hello)).checkPair(&cfg));
         try (try Hello.parse(h.msg())).checkPair(&cfg);
     }
+}
+
+test "glm5_next pair: pool and router each require matching ranks" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    const off = h.msg();
+    const pool = env.override(.GLM5_TP_KEEP_POOL, "1");
+    const pool_only = h.msg();
+    pool.restore();
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(pool_only)).checkPair(&cfg));
+    const router = env.override(.GLM5_TP_ROUTE_FUSE, "1");
+    defer router.restore();
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(off)).checkPair(&cfg));
+    try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(pool_only)).checkPair(&cfg));
+    try (try Hello.parse(h.msg())).checkPair(&cfg);
 }

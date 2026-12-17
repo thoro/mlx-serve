@@ -142,6 +142,8 @@ pub fn load(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, options: pack.Opt
     try opts.validate();
     var layout = options;
     layout.tiled = opts.tiled;
+    layout.route_fuse = opts.route_fuse;
+    layout.mhc_one = opts.mhc_one;
     const bill = try pack.read(a, io, dir, layout, pins, sink);
     try guard.check(bill.split);
     return weights;

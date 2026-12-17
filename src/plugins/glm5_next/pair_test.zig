@@ -968,11 +968,12 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     }
 }
 
-test "glm5_next pair: both ranks warm the selected prompt variants at load" {
+test "glm5_next pair: both ranks warm the selected prompt variants at load and pool reuse preserves every logit" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../sdk/quant/fp8_dynamic.zig").directAvailable()) return error.SkipZigTest;
     const env = @import("../../env.zig");
     const weights = @import("rank_weights.zig");
+    const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
@@ -992,16 +993,25 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
     var prompt: [35]u32 = undefined;
     for (&prompt, 0..) |*token, i| token.* = ([_]u32{ 17, 139, 236, 227, 56 })[i % 5];
     var reference: [prompt.len + 1]Scores = undefined;
-    for (0..4) |variant| {
-        const tiled = variant != 0;
-        const paired = variant == 2;
-        const window = env.override(.GLM5_TP_KDA_WINDOW, if (variant == 3) "1" else "0");
+    // The tiny router is below the release geometry and adds no launches.
+    const Variant = struct { tiled: bool = true, paired: bool = false, route: bool = false, window_one: bool = false, warm: usize };
+    for ([_]Variant{
+        .{ .tiled = false, .warm = 16 },
+        .{ .warm = 13 },
+        .{ .paired = true, .warm = 14 },
+        .{ .window_one = true, .warm = 15 },
+        .{ .paired = true, .route = true, .warm = 14 },
+        .{ .paired = true, .route = true, .window_one = true, .warm = 16 },
+    }) |v| {
+        const window = env.override(.GLM5_TP_KDA_WINDOW, if (v.window_one) "1" else "0");
         defer window.restore();
-        const one = env.override(.GLM5_TP_MHC_ONE, if (variant == 3) "1" else "0");
+        const one = env.override(.GLM5_TP_MHC_ONE, if (v.window_one) "1" else "0");
         defer one.restore();
-        const down = env.override(.GLM5_TP_DOWN_2X2, if (paired) "1" else "0");
+        const route = env.override(.GLM5_TP_ROUTE_FUSE, if (v.route) "1" else "0");
+        defer route.restore();
+        const down = env.override(.GLM5_TP_DOWN_2X2, if (v.paired) "1" else "0");
         defer down.restore();
-        const tile = env.override(.GLM5_TP_TILED, if (tiled) "1" else "0");
+        const tile = env.override(.GLM5_TP_TILED, if (v.tiled) "1" else "0");
         defer tile.restore();
         var pair: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .options = .read() };
         var loaded: usize = 0;
@@ -1015,13 +1025,56 @@ test "glm5_next pair: both ranks warm the selected prompt variants at load" {
             weights.test_warmed = 0;
             try m.open(tmp.dir, &pins, pair.ops(rank), s);
             loaded += 1;
-            // Untiled, tiled, tiled with paired down, tiled with the KDA window and both mHC schedules.
-            try t.expectEqual(([_]usize{ 16, 13, 14, 15 })[variant], weights.test_warmed);
+            const model: *trunk.Model = @ptrCast(@alignCast(m.model));
+            try t.expectEqual(v.route, model.layers[3].pair_router != null);
+            for (model.layers) |layer| {
+                for ([_]trunk.Mhc{ layer.attn_hc.?, layer.ffn_hc.? }) |hc| {
+                    try t.expectEqual(.float32, mlx.mlx_array_dtype(hc.fn_rows));
+                    try t.expectEqual(v.window_one, hc.pair_fn != null);
+                    if (hc.pair_fn) |raw| try t.expectEqual(.bfloat16, mlx.mlx_array_dtype(raw));
+                }
+            }
+            try t.expectEqual(v.warm, weights.test_warmed);
         }
         var rows: [prompt.len + 1]Scores = undefined;
         try pair.run(&prompt, rows[0..prompt.len]);
         rows[prompt.len] = try pair.step(17);
-        if (tiled) try t.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&rows)) else reference = rows;
+        if (v.tiled) try t.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&rows)) else reference = rows;
+        if (v.route) try expectPoolParity(&pair, &prompt);
+    }
+}
+
+fn expectPoolParity(pair: *Pair(Metal), tokens: []const u32) !void {
+    const pool = @import("../../engines/mlx/cluster/glm_pool.zig");
+    const system = @import("../../sdk/util/system.zig");
+    var state: pool.State = .{};
+    var reference: [66]Scores = undefined;
+    for (0..3) |arm| {
+        const keep = @import("../../env.zig").override(.GLM5_TP_KEEP_POOL, if (arm == 0) "0" else "1");
+        defer keep.restore();
+        try resetPair(pair);
+        pool.boundary(&state, .cleanup, tokens.len);
+        if (arm == 0) try t.expectEqual(0, system.memoryNow().pool);
+        var rows: [66]Scores = undefined;
+        rows[0] = try pair.last(tokens);
+        pool.boundary(&state, .chunk, tokens.len);
+        if (arm != 0) try t.expect(system.memoryNow().pool > 0);
+        // Reverse the two vocabulary halves on the second chunk.
+        pair.fault = if (arm == 2) .swapped else .none;
+        rows[1] = try pair.last(tokens);
+        if (arm == 2) {
+            try t.expect(!std.mem.eql(u8, std.mem.asBytes(&rows[1]), std.mem.asBytes(&reference[1])));
+            break;
+        }
+        for (2..rows.len) |i| rows[i] = try pair.step(try greedy(rows[i - 1]));
+        pool.boundary(&state, .finish, tokens.len * 2);
+        try t.expectEqual(arm != 0, system.memoryNow().pool > 0);
+        if (arm == 0) reference = rows else {
+            for (rows, reference) |got, want| {
+                try t.expectEqual(try greedy(want), try greedy(got));
+                try t.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+            }
+        }
     }
 }
 
@@ -1086,6 +1139,8 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels }) !void {
     var loaded: usize = 0;
     defer for (0..loaded) |i| pairs[i / 2].ranks[i % 2].close();
     for (&pairs, 0..) |*p, arm| {
+        const one = env.override(.GLM5_TP_MHC_ONE, if (comparison == .kernels and arm == 1) "1" else "0");
+        defer one.restore();
         p.* = .{
             .ranks = .{ .{}, .{} },
             .stack = stack,
