@@ -558,6 +558,7 @@ pub fn hasCompany(self: *Scheduler) bool {
 /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When
 /// the scheduler is shutting down this returns `error.Shutdown`.
 pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
+    if (params.nonblocking) return submitNow(self, params);
     return submitWaiting(self, params, true);
 }
 
@@ -594,7 +595,10 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     if (params.prompt_ids.len == 0) return error.EmptyPrompt;
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
-    errdefer slot.deinit();
+    errdefer {
+        if (params.nonblocking) slot.vision_embeddings = null;
+        slot.deinit();
+    }
 
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
@@ -1576,4 +1580,16 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "transcription pieces: a follow-up submission cannot wait for the caller's own slots" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cap = 2;
+    sch.in_flight = 2;
+    var lm: LoadedModel = undefined;
+    lm.config = null;
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{1}, .sampling = .{}, .max_tokens = 1, .eos_token_ids = &.{}, .nonblocking = true };
+    try testing.expectError(error.QueueFull, submit(&sch, params));
 }

@@ -55,12 +55,13 @@ pub fn scan(g: *ops.Graph, geo: Geo, conv: Array, dt: Array, decay: Array, initi
         kernel = k;
         @import("../../util/log.zig").info("[ssm] CUDA Mamba2 scan engaged: {d} heads, {d} states\n", .{ geo.heads, geo.state });
     }
+    const batch = ops.shape(dt)[0];
     const rows = ops.shape(dt)[1];
     const cfg = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rows, geo.heads, geo.head_dim }, 4, .float32));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ if (save) rows else 1, 1, geo.heads, geo.head_dim, geo.state }, 5, .float32));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, geo.inner() * warp_size, 1, 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, rows, geo.heads, geo.head_dim }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ if (save) rows else 1, batch, geo.heads, geo.head_dim, geo.state }, 5, .float32));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, geo.inner() * warp_size, batch, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HEADS", geo.heads));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HEAD_DIM", geo.head_dim));

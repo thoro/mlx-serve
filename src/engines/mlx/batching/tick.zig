@@ -22,6 +22,12 @@ const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
+fn batchEntry(completed: u32, limit: u32, pending: bool) enum { drain, forward, finish } {
+    // The last solo tick can emit the final token without leaving a lookahead to drain.
+    if (completed >= limit) return .finish;
+    return if (pending) .drain else .forward;
+}
+
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
     runBatchedDecodeTickInner(sch, active) catch |e| {
@@ -89,11 +95,12 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             slot.markError("no_generator");
             continue;
         };
-        if (gen.done or gen.step >= gen.max_tokens) {
+        const entry = batchEntry(gen.step, gen.max_tokens, gen.has_pending_logits or gen.has_pending_token);
+        if (gen.done or entry == .finish) {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if (gen.has_pending_logits or gen.has_pending_token) {
+        if (entry == .drain) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
                 continue;
@@ -346,4 +353,8 @@ test "selectSameTickCommits: sizes each slot individually so a large final finis
     var out_inel: [3]bool = undefined;
     selectSameTickCommits(2, 500, &.{ 200, 900, 100 }, &.{ true, true, false }, &out_inel);
     try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &out_inel);
+}
+
+test "format corpus: batch entry cannot extend a completed response by one token" {
+    try @import("../../../host/chat/format_corpus_test.zig").expectBatchEntry(batchEntry);
 }

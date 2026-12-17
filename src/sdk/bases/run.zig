@@ -27,6 +27,8 @@ pub const Run = struct {
     /// Tokens per slot.
     rows: c_int,
     slots: c_int = 1,
+    /// Independent prompts. Equal lengths stack on axis 0, unequal lengths concatenate on axis 1.
+    prefill_group: []const abi.Forward = &.{},
     /// Each slot's first position.
     positions: []const u32,
     caches: []const abi.Handle = &.{},
@@ -79,7 +81,7 @@ pub const Run = struct {
     pool_rows: Array = .{},
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .packed_spans = if (r.slots == 1) r.prefill_group else &.{}, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -93,6 +95,25 @@ pub const Run = struct {
 
     /// The forward's input rows: `Forward.embeds` when given, else `embedded` (the ids' embedding) with the media.
     pub fn input(r: *const Run, g: *Graph, embedded: Array, ids: Array) !Array {
+        if (r.prefill_group.len != 0 and r.rows > 1) {
+            var parts: [MAX_BATCH_ROWS]Array = undefined;
+            const axis: usize = if (r.slots == 1) 1 else 0;
+            var start: c_int = 0;
+            for (r.prefill_group, 0..) |*f, i| {
+                const end = start + if (axis == 1) @as(c_int, @intCast(f.rows)) else 1;
+                const span: Run = .{
+                    .mode = f.mode,
+                    .rows = @intCast(f.rows),
+                    .positions = f.positions.slice(),
+                    .media = .{ .ctx = f.media.ctx },
+                    .media_offset = f.media_offset,
+                    .placeholders = r.placeholders,
+                };
+                parts[i] = try span.splice(g, try g.sliceAxis(embedded, axis, start, end), try g.sliceAxis(ids, axis, start, end));
+                start = end;
+            }
+            return g.concat(parts[0..r.prefill_group.len], @intCast(axis));
+        }
         if (r.embeds.ctx == null) return r.splice(g, embedded, ids);
         // The caller keeps its rows: the forward drops the graph's own reference as the residual moves on.
         var own = mlx.mlx_array_new();
@@ -238,7 +259,7 @@ fn idCount(ids: abi.Array) usize {
 
 /// `[slots, rows]` ids owned by `g`: the engine's device array as it is (a lazy sampled token stays lazy), else the
 /// host tokens.
-fn tokenIds(g: *Graph, a: std.mem.Allocator, f: *const abi.Forward, slots: usize) !Array {
+pub fn tokenIds(g: *Graph, a: std.mem.Allocator, f: *const abi.Forward, slots: usize) !Array {
     const sh = [_]c_int{ @intCast(slots), @intCast(f.rows) };
     if (f.ids.ctx != null) return g.reshape(.{ .ctx = f.ids.ctx }, &sh);
     const tokens = f.tokens.slice();

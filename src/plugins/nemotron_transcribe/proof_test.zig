@@ -289,3 +289,139 @@ test "nemotron_transcribe: MTP history gathers the stand-in for audio on the dev
     const k = cache.layers[0].k;
     try ops.expectBitEqual(try g.sliceAxis(k, 2, 0, 1), try g.sliceAxis(k, 2, 1, 2));
 }
+
+fn decodeRows(pack: *conformance.Loaded, caches: []const abi.Handle, ids: []const u32, pos: []const u32) ![]f32 {
+    const slots = [_]u32{ 0, 1 };
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{
+        .mode = if (caches.len > 1) .batched_rows else .decode,
+        .rows = 1,
+        .tokens = .of(ids),
+        .slots = .of(slots[0..caches.len]),
+        .positions = .of(pos),
+        .caches = .of(caches),
+        .cache_ops = &test_cache.ops,
+    }, &out);
+    try testing.expect(v.isOk());
+    return conformance.consumeF32(testing.allocator, out.logits);
+}
+
+test "nemotron_transcribe recurrent batch: distinct histories survive a row swap and a return to solo decode" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var pack = try open(arena.allocator());
+    defer pack.close();
+    if (!pack.parsed.caps.batches_decode) {
+        var out: abi.ForwardOut = .{};
+        const v = pack.table.forward(pack.model, &.{ .mode = .batched_rows, .rows = 1, .tokens = .{} }, &out);
+        try testing.expect(v.code == .unsupported and out.logits.ctx == null);
+        return;
+    }
+    var caches: [4]test_cache.TestCache = undefined;
+    for (&caches) |*c| c.* = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+    defer for (&caches) |*c| c.deinit();
+    for (&caches, 0..) |*c, i| {
+        for (0..1 + i % 2) |p| a.free(try decodeRows(&pack, &.{c.handle()}, &.{@intCast(1 + i % 2 + p)}, &.{@intCast(p)}));
+    }
+    const vocab = pack.parsed.shell.vocab_size;
+    for (0..3) |tick| {
+        const first = tick % 2;
+        const ids = [_]u32{ @intCast(13 + tick), @intCast(9 + tick) };
+        const pos = [_]u32{ @intCast(tick + 1 + first), @intCast(tick + 2 - first) };
+        const handles = [_]abi.Handle{ caches[first].handle(), caches[1 - first].handle() };
+        const n: usize = if (tick == 2) 1 else 2;
+        const got = try decodeRows(&pack, handles[0..n], ids[0..n], pos[0..n]);
+        defer a.free(got);
+        try testing.expectEqual(n * vocab, got.len);
+        for (0..n) |i| {
+            const want = try decodeRows(&pack, &.{caches[2 + (first + i) % 2].handle()}, &.{ids[i]}, &.{pos[i]});
+            defer a.free(want);
+            for (want, got[i * vocab ..][0..vocab]) |w, v| try testing.expectApproxEqAbs(w, v, 0.001);
+        }
+    }
+}
+
+test "recurrent prefill: separate audio runs, hidden rows and next logits survive equal and unequal spans" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var pack = try open(arena.allocator());
+    defer pack.close();
+    const group = pack.table.forwardGroupOf() orelse return error.NoPrefillGroup;
+    if (!pack.parsed.caps.batches_prefill) {
+        var empty: [2]abi.ForwardOut = @splat(.{});
+        const spans: [2]abi.Forward = @splat(.{ .mode = .prefill, .rows = 1, .tokens = .{} });
+        try testing.expectEqual(abi.Verdict.Code.unsupported, group(pack.model, &spans, &empty, 2).code);
+        return;
+    }
+    const ops = @import("../../mlx/ops.zig");
+    var g = ops.Graph.init(a, pack.stream);
+    defer g.deinit();
+    const audio: i32 = @intCast(pack.parsed.placeholder_ids.audio);
+    const media = try g.reshape(try g.arange(1, 257, 1, .float32), &.{ 1, 4, 64 });
+    const prompts = [_][5]i32{ .{ 5, audio, audio, 8, 11 }, .{ 9, 3, audio, audio, 7 } };
+    for ([_]u32{ 5, 4 }) |len| {
+        var caches: [4]test_cache.TestCache = undefined;
+        var handles: [4]abi.Handle = undefined;
+        for (&caches, &handles) |*c, *h| {
+            c.* = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+            h.* = c.handle();
+        }
+        defer for (&caches) |*c| c.deinit();
+        var fs: [2]abi.Forward = undefined;
+        const slots = [_]u32{ 0, 1 };
+        for (&fs, 0..) |*f, i| {
+            const n = if (i == 0) 5 else len;
+            const ids = try g.fromSlice(i32, prompts[i][0..n], &.{ 1, @intCast(n) });
+            f.* = .{
+                .mode = .prefill,
+                .logits = .none,
+                .want_hidden = true,
+                .rows = n,
+                .tokens = .{},
+                .ids = .{ .ctx = ids.ctx },
+                .slots = .of(slots[i..][0..1]),
+                .positions = .of(&.{0}),
+                .caches = .of(handles[i..][0..1]),
+                .cache_ops = &test_cache.ops,
+                .media = .{ .ctx = media.ctx },
+                .media_offset = @intCast(i * 2),
+            };
+        }
+        var outs: [2]abi.ForwardOut = @splat(.{});
+        try testing.expect(group(pack.model, &fs, &outs, 2).isOk());
+        for (&fs, outs, 0..) |*f, out, i| {
+            f.caches = .of(handles[2 + i ..][0..1]);
+            var solo: abi.ForwardOut = .{};
+            try testing.expect(pack.table.forward(pack.model, f, &solo).isOk());
+            const want = try conformance.consumeF32(a, solo.hidden);
+            defer a.free(want);
+            const got = try conformance.consumeF32(a, out.hidden);
+            defer a.free(got);
+            try testing.expectEqual(f.rows * 64, got.len);
+            for (want, got) |w, v| try testing.expectApproxEqAbs(w, v, 0.001);
+            const next = try decodeRows(&pack, handles[i..][0..1], &.{17}, &.{f.rows});
+            defer a.free(next);
+            const reference = try decodeRows(&pack, f.caches.slice(), &.{17}, &.{f.rows});
+            defer a.free(reference);
+            for (reference, next) |w, v| try testing.expectApproxEqAbs(w, v, 0.001);
+        }
+    }
+}
+
+test "recurrent prefill: the slot bill covers scan, convolution and draft history" {
+    const mem: @import("../../sdk/root.zig").fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = config.sample_json }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&dir, .of(config.sample_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    p.caps.batches_prefill = true;
+    var bill: abi.Bill = .{};
+    plugin.table.bill(&p, &.{}, &bill);
+    const scan = 64 * 64 * 128 * 4;
+    const window = (4096 + 2 * 8 * 128) * 3 * 2;
+    try testing.expect(bill.fixed_slot_bytes >= scan + window);
+    try testing.expect(bill.state_per_token >= 2 * 128 * 2 * 2);
+}

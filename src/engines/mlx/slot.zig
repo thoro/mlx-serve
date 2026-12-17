@@ -242,6 +242,7 @@ pub const Slot = struct {
     /// Prompt-token logprobs for an echo request (`SubmitParams.prompt_logprobs`),
     /// filled by prefill; taken by the conn thread like `logprobs_buf`.
     prompt_logprobs: bool,
+    preserve_prefill_width: bool,
     prompt_logprobs_buf: std.ArrayList(generate_mod.LogprobResult),
 
     /// Initialize but do NOT take ownership of caches — those are allocated
@@ -392,6 +393,7 @@ pub const Slot = struct {
             .was_pad_only = true,
             .logprobs_buf = .empty,
             .prompt_logprobs = params.prompt_logprobs,
+            .preserve_prefill_width = params.preserve_prefill_width,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
             .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,

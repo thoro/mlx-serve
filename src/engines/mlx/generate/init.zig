@@ -460,6 +460,7 @@ pub fn initWithOptions(
         );
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
+        if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
         if (options.prefill_rows) |group| if (options.write_through_hook == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);

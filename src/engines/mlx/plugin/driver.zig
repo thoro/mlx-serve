@@ -1843,7 +1843,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
         if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
         // What a group row cannot carry (the solo path serves these itself): refuse before any work.
         if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
-        if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
+        if (ctx.step_embeds != null or ctx.tree != null) return error.PluginForwardUnsupported;
         if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
         const row_ablation = try builds[k].ablated.init(&.{ctx});
         try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
@@ -2640,9 +2640,8 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
     return shaped;
 }
 
-/// A batched tick on a GDN-cadence trunk keeps its slots' recurrent state merged across ticks (`PersistentSsmGroup`,
-/// as the legacy batched rows did): concatenating and splitting every layer's state each tick cost Qwen3.5-0.8B a
-/// quarter of its 4-way throughput. qwen4_exp keeps its own group; one slot reads its own entries.
+/// A stable batch keeps paired convolution and recurrent state across ticks to avoid per-layer copies.
+/// A slot leaving the group gets its own state back before its next forward.
 const Merged = struct {
     merged: []SSMCacheEntry,
     kinds: []group.SsmMergeKind,
@@ -2674,7 +2673,7 @@ const Merged = struct {
 fn bindMerged(xfm: *Transformer, ctxs: []const *ForwardCtx) !?Merged {
     const cfg = &xfm.config;
     const merges = if (xfm.config.plugin) |pb| pb.parsed.caps.merged_state else false;
-    if (!merges or cfg.full_attention_interval == 0) return null;
+    if (!merges) return null;
     // One slot reads its own entries: a row the group still holds goes back first.
     if (ctxs.len < 2) {
         for (ctxs) |c| try xfm.ssmGroupRelease(c);
@@ -2689,7 +2688,15 @@ fn bindMerged(xfm: *Transformer, ctxs: []const *ForwardCtx) !?Merged {
     const stable = persist and xfm.ssm_group.live and xfm.ssm_group.matches(ctxs);
     const kinds = try xfm.allocator.alloc(group.SsmMergeKind, cfg.num_hidden_layers);
     errdefer xfm.allocator.free(kinds);
-    for (kinds, 0..) |*k, l| k.* = .{ .linear = cfg.isLinearLayer(@intCast(l)) };
+    for (kinds, 0..) |*k, l| {
+        // A plugin can describe irregular mixer placement directly in its cache layout.
+        k.* = .{ .linear = if (cfg.full_attention_interval != 0)
+            cfg.isLinearLayer(@intCast(l))
+        else if (xfm.plugin) |p|
+            l < p.kinds.len and (p.kinds[l] == .ssm or p.kinds[l] == .linear)
+        else
+            false };
+    }
     const bound = try group.ssmBindTickState(xfm.allocator, xfm.s, &xfm.ssm_group, ctxs, kinds, persist);
     return .{ .merged = bound.merged, .kinds = kinds, .owned = bound.owned, .stable = stable, .persist = persist };
 }
@@ -3808,4 +3815,50 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "recurrent batch: a plugin's SSM layers stay merged without a fixed attention interval" {
+    const t = std.testing;
+    var binding: plugin_config.Binding = .{ .table = undefined };
+    binding.parsed.caps = .{ .batches_decode = true, .merged_state = true };
+    binding.parsed.cache.ssm_state.entries = 2;
+    var bound: Bound = .{ .table = undefined, .model = undefined, .positions = .hybrid };
+    bound.kinds[1] = .ssm;
+    var x: Transformer = undefined;
+    x.allocator = t.allocator;
+    x.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(x.s);
+    x.config.plugin = &binding;
+    x.config.full_attention_interval = 0;
+    x.config.num_hidden_layers = 2;
+    x.plugin = &bound;
+    x.persistent_group_state_override = null;
+    x.ssm_group = .{};
+    var entries: [2][2]SSMCacheEntry = @splat(@splat(.{ .conv_state = .{}, .ssm_state = .{}, .initialized = false }));
+    defer for (&entries) |*e| group.ssmFreeMergedLayer(&e[1]);
+    defer x.ssm_group.deinit();
+    var contexts: [2]ForwardCtx = undefined;
+    for (&contexts, &entries, 0..) |*c, *e, i| {
+        const value = [_]f32{@floatFromInt(i + 1)};
+        e[1].conv_state = mlx.mlx_array_new_data(&value, &[_]c_int{ 1, 1, 1 }, 3, .float32);
+        e[1].ssm_state = mlx.mlx_array_new_data(&value, &[_]c_int{ 1, 1, 1, 1 }, 4, .float32);
+        e[1].initialized = true;
+        c.* = .{ .ssm_entries = e, .cache = undefined, .moe_seq_offset = undefined, .capture_hidden = null, .vision_embeddings = null };
+    }
+    const ctxs = [_]*ForwardCtx{ &contexts[0], &contexts[1] };
+    entries[1][1].initialized = false;
+    try t.expect(!x.batchedGdnReady(&ctxs));
+    entries[1][1].initialized = true;
+    try t.expect(x.supportsBatchedGdnDecode() and x.batchedGdnReady(&ctxs));
+    for (0..2) |i| {
+        const m = (try bindMerged(&x, &ctxs)) orelse return error.MissingMergedState;
+        defer m.deinit(&x);
+        try t.expectEqual(i == 1, m.stable);
+        try t.expect(!m.merged[0].initialized and m.merged[1].initialized);
+        try t.expectEqual(2, mlx.getShape(m.merged[1].ssm_state)[0]);
+        try m.finish(&x, &ctxs, false);
+    }
+    try x.ssmGroupRelease(ctxs[1]);
+    try t.expectEqual(1, mlx.getShape(entries[1][1].conv_state)[0]);
+    try t.expectEqual(2.0, mlx.mlx_array_data_float32(entries[1][1].ssm_state).?[0]);
 }

@@ -19,9 +19,6 @@ pub const model_types = [_][]const u8{ "nemotron_h", "nemotron_h_puzzle", "nemot
 
 pub const claims = sdk.claimsByType(&model_types);
 
-/// No block of the hybrid stack serves batched rows (the legacy decodes Nemotron-H serially).
-pub const batches_decode = false;
-
 pub const max_layers = 128;
 
 /// One layer's operation: `M` Mamba2, `*` attention (NoPE), `E` the routed MoE, `-` the ReLU² MLP.
@@ -113,7 +110,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     // The RADIO tower is the engine's; its image and video rows splice at `<image>`, a tokenizer id the engine reads.
     const radio = hasRadioVision(root);
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode, .moe = c.moe.experts > 0, .exact_resumed = true, .dflash_capture = true, .exact_drafted = true, .images = radio, .video = radio } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = c.moe.experts > 0, .exact_resumed = true, .dflash_capture = true, .exact_drafted = true, .images = radio, .video = radio } };
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,

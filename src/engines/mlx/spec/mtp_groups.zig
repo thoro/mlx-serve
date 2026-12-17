@@ -509,7 +509,11 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     // Solo MTP rounds interleave one slot at a time, so any company decodes
     // faster as plain batched ticks.
     if (slot.model.transformer) |t| if (!t.hasRecurrentLayers()) return 2;
-    return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
+    if (!mtpRoundsStaySolo(slot)) return mtpPlanFor(slot, std.math.maxInt(usize)).size + 1;
+    if (slot.model.transformer) |t| if (t.config.plugin) |b| {
+        if (b.parsed.caps.merged_state) return 2;
+    };
+    return 3;
 }
 
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
@@ -696,7 +700,7 @@ pub fn runMtpGroups(sch: *Scheduler, slots: []*Slot) !void {
         var g0: usize = 0;
         while (g0 < group.len) {
             const rem = group.len - g0;
-            const plan = mtpSubGroupPlan(rem, transformer_mod.verifyQmmTile());
+            const plan = mtpPlanFor(group[g0], rem);
             const size = plan.size;
             const sub = group[g0 .. g0 + size];
             if (size >= 2) {
@@ -716,10 +720,15 @@ pub fn runMtpGroups(sch: *Scheduler, slots: []*Slot) !void {
     }
 }
 
-/// MTP slots on one model at or past this count decode on the plain batched tick instead:
-/// sub-grouped verify rounds lose to one plain tick there.
-fn mtpCrowdThreshold() usize {
-    return mtpCrowdThresholdForTile(transformer_mod.verifyQmmTile());
+fn mtpPlanFor(slot: *const Slot, remaining: usize) SubGroup {
+    if (slot.model.transformer) |t| if (t.config.plugin) |b| {
+        // With private attention reads, bound the merged verify scratch by the number of recurrent rows.
+        if (b.parsed.caps.merged_state and !b.parsed.caps.batch_pads_kv) {
+            const size: usize = @min(remaining, @import("../../../sdk/util/state_rows.zig").MAX_ROWS);
+            return .{ .size = size, .row_cap = @intCast(3 * size), .fill = true };
+        }
+    };
+    return mtpSubGroupPlan(remaining, transformer_mod.verifyQmmTile());
 }
 
 pub fn mtpCrowdThresholdForTile(tile: transformer_mod.VqmmTile) usize {
@@ -1338,4 +1347,32 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
+}
+
+test "recurrent batch: merged verify shares up to 32 lanes only with per-slot KV" {
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined };
+    binding.parsed.caps = .{ .batches_decode = true, .merged_state = true };
+    binding.parsed.spec.policy.mtp_group_solo = true;
+    var bound: @import("../plugin/driver.zig").Bound = .{ .table = undefined, .model = undefined, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.config.plugin = &binding;
+    var model: LoadedModel = undefined;
+    model.transformer = &x;
+    var slot: Slot = undefined;
+    slot.model = &model;
+    try testing.expectEqual(2, mtpCrowdThresholdFor(&slot));
+    binding.parsed.caps.merged_state = false;
+    try testing.expectEqual(3, mtpCrowdThresholdFor(&slot));
+    binding.parsed.caps.merged_state = true;
+    binding.parsed.spec.policy.mtp_group_solo = false;
+    try testing.expectEqual(mtpCrowdThresholdForTile(transformer_mod.verifyQmmTile()), mtpCrowdThresholdFor(&slot));
+    binding.parsed.caps.batch_pads_kv = false;
+    try testing.expectEqual(33, mtpCrowdThresholdFor(&slot));
+    for (2..34) |n| {
+        const plan = mtpPlanFor(&slot, n);
+        try testing.expectEqual(@min(n, 32), plan.size);
+        try testing.expectEqual(2, plan.depthCap());
+        try testing.expect(plan.fill);
+    }
 }

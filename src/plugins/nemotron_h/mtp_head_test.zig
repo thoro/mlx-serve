@@ -69,7 +69,7 @@ fn open(p: *fixture.Pack, hp: *fixture.Pack, comptime tf: bool, comptime seed: u
     var cbuf: [2048]u8 = undefined;
     const json = try trunk.trunkConfig(&cbuf);
     const name = std.fmt.comptimePrint("fixtures/head-{x}.tape", .{seed});
-    var b = try both.Both.replay(&nemotron.table, p, json, true, @embedFile(name));
+    var b = try both.Both.openAs(&nemotron.table, p, json, true, if (seed == 0) .none else .{ .tape = @embedFile(name) });
     errdefer b.close();
     const file = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ b.dir, if (tf) "mtp-4bit.safetensors" else "mtp_head.safetensors" }, 0);
     defer a.free(file);
@@ -269,5 +269,75 @@ test "nemotron_h served: MTP rounds through the plugin's head emit the serial st
             }
         }
         try testing.expectEqualSlices(u32, &out[0], &out[1]);
+    }
+}
+
+test "nemotron_transcribe recurrent draft lanes keep separate head histories" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const speech = @import("../nemotron_transcribe/plugin.zig");
+    const consume = @import("../../sdk/testing/conformance.zig").consumeF32;
+    const hooks = speech.table.spec.?.head.?;
+    const lanes = hooks.forward_lanes orelse return error.MissingDraftLanes;
+    const a = testing.allocator;
+    var p = fixture.Pack.init(0x6e02);
+    defer p.deinit();
+    var hp = fixture.Pack.init(0x6e03);
+    defer hp.deinit();
+    var b = try open(&p, &hp, true, 0);
+    defer b.close();
+    var fs = try FsPackDir.open(testing.io, b.dir);
+    defer fs.close();
+    const pd = fs.packDir();
+    const s = b.xfm.s;
+    var m: speech.Loaded = .{ .trunk = @ptrCast(@alignCast(b.xfm.plugin.?.model)), .tower = undefined, .audio_id = 256, .splice_id = 0 };
+    m.trunk.batches_decode = true;
+    try testing.expect(hooks.load(&m, &.{ .model_dir = .of(b.dir), .dir = &pd, .parsed = &b.cfg.plugin.?.parsed, .stream = .{ .ctx = s.ctx } }).isOk());
+    var caches: [4]KVCache = undefined;
+    var slots: [4]cache_ops.Slot = undefined;
+    var handles: [4]abi.Handle = undefined;
+    var count: usize = 0;
+    defer for (caches[0..count]) |*cache| cache.deinit();
+    for (&caches, &slots, &handles) |*cache, *slot, *handle| {
+        cache.* = try KVCache.init(a, 1);
+        count += 1;
+        slot.* = .{ .kv = cache };
+        handle.* = slot.handle();
+    }
+    for (0..2) |step| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const ids = try g.fromSlice(i32, &.{ 12, 73 }, &.{ 2, 1 });
+        const hid = try rows(&g, 2, step + 45);
+        const pos: [2]u32 = @splat(@intCast(step));
+        var f: abi.Forward = .{
+            .mode = .batched_rows,
+            .logits = .none,
+            .want_hidden = true,
+            .rows = 1,
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .positions = .of(&pos),
+            .caches = .of(handles[0..2]),
+            .cache_ops = &cache_ops.ops,
+            .hidden_in = .{ .ctx = hid.ctx },
+        };
+        var out: abi.ForwardOut = .{};
+        try testing.expect(lanes(&m, &f, &out).isOk());
+        const got = try consume(a, out.hidden);
+        defer a.free(got);
+        try testing.expectEqual(2 * H, got.len);
+        for (0..2) |i| {
+            const k: c_int = @intCast(i);
+            f.mode = .decode;
+            f.ids.ctx = (try g.sliceAxis(ids, 0, k, k + 1)).ctx;
+            f.hidden_in.ctx = (try g.sliceAxis(hid, 1, k, k + 1)).ctx;
+            f.positions = .of(pos[0..1]);
+            f.caches = .of(handles[2 + i ..][0..1]);
+            var solo: abi.ForwardOut = .{};
+            try testing.expect(hooks.forward(&m, &f, &solo).isOk());
+            const want = try consume(a, solo.hidden);
+            defer a.free(want);
+            for (want, got[i * H ..][0..H]) |x, y| try testing.expectApproxEqAbs(x, y, 0.04);
+        }
     }
 }

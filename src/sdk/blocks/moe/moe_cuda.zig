@@ -58,6 +58,25 @@ fn launch(kernel: mlx.mlx_fast_cuda_kernel, out_size: c_int, dt: mlx.mlx_dtype, 
     return y;
 }
 
+var dense_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+
+/// A shared [N, K] projection over independent rows. The caller restores the output rank.
+pub fn denseRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.mlx_array {
+    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return null;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    if (ws.len != 2 or (xs.len != 2 and !(xs.len == 3 and xs[1] == 1))) return null;
+    const rows = xs[0];
+    const n = ws[0];
+    const k = ws[1];
+    // MLX assigns exactly one warp per output for a full grid on GB10 (48 SMs, four blocks per SM).
+    if (rows < 2 or rows > 32 or k != xs[xs.len - 1] or k < 512 or @rem(k, 8) != 0 or n < 48 * 4 * 8 or @rem(n, 8) != 0) return null;
+    if (dense_kernel == null) dense_kernel = try makeKernel("msv_bf16_rows", &.{ "x", "w" }, kernelSource("kernels/linear/bf16_rows.cu"), "y");
+    const tile: c_int = if (rows <= 2) 2 else if (rows <= 4) 4 else 8;
+    return try launch(dense_kernel.?, rows * n, .bfloat16, .{ n * 32, @divTrunc(rows + tile - 1, tile), 1 }, &.{ .{ "K", k }, .{ "N", n }, .{ "ROWS", tile } }, &.{ x, w }, s);
+}
+
 /// sum_k scores[b,k] * down_e(silu(gate_e(x_b) * gscale_e) * up_e(x_b)), e = inds[b,k]: [B, D] in x's
 /// dtype, or null outside the kernels' envelope. x [B, D]; inds uint32 and scores [B, TOPK].
 pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, gate_scale: ?mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array, fmt: Format) !?mlx.mlx_array {

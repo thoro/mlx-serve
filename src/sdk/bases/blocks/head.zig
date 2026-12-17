@@ -33,6 +33,7 @@ pub const LmHead = struct {
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         if (w.w.ctx == null) return error.LmHeadAbsent;
         if (w.s.ctx != null) return row_exact.linear(c.row_exact, c.g, w, x);
+        if (c.row_exact == .batch) return row_exact.linear(.batch, c.g, &.{ .w = try c.g.transpose(w.w, &.{ 1, 0 }) }, x);
         return project(c.g, w, x);
     }
 };

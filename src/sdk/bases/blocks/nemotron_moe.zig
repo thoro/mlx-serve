@@ -27,7 +27,7 @@ pub const GATHER_MAX_ROWS: c_int = 8;
 
 pub const NemotronMoe = struct {
     pub const kind: block.Kind = .mlp;
-    pub const supports_batched_rows = false;
+    pub const supports_batched_rows = true;
 
     pub const Routing = struct {
         k: c_int,
@@ -58,15 +58,14 @@ pub const NemotronMoe = struct {
     const Parts = struct { y: Array, scores: Array };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (c.mode == .batched_rows) return error.BatchedRowsUnsupported;
         const g = c.g;
         const lane = c.row_exact;
-        if (w.latent_in.w.ctx == null) return combine(w, lane, g, x, try experts(w, lane, g, x, x), x);
+        if (w.latent_in.w.ctx == null) return combine(w, lane, g, x, try experts(w, c, x, x), x);
         const sh = ops.shape(x);
         const t = sh[0] * sh[1];
         const lat = try row_exact.linear(lane, g, &w.latent_in, try g.reshape(x, &.{ t, sh[2] }));
         const x_lat = try g.reshape(lat, &.{ sh[0], sh[1], ops.shape(lat)[1] });
-        return combine(w, lane, g, x_lat, try experts(w, lane, g, x_lat, x), x);
+        return combine(w, lane, g, x_lat, try experts(w, c, x_lat, x), x);
     }
 
     /// The layer's closing seam at `AddNorm` width: combine + shared + residual add + the next norm in one dispatch
@@ -75,7 +74,7 @@ pub const NemotronMoe = struct {
     pub fn fold(w: *const Weights, c: *Ctx, normed: Array, h: Array, next_norm: Array) !?block.End {
         if (w.latent_in.w.ctx != null or !seam.AddNorm.fuses(c, h)) return null;
         const g = c.g;
-        const parts = try experts(w, c.row_exact, g, normed, normed);
+        const parts = try experts(w, c, normed, normed);
         const sx = try sharedExpert(w, c.row_exact, g, normed);
         if (try add_norm.moeCombineAddNorm(h, parts.y, parts.scores, sx, next_norm, c.shared.eps_arr, g.s)) |fo| {
             const nh = g.adopt(fo.h) catch |e| {
@@ -89,7 +88,9 @@ pub const NemotronMoe = struct {
 
     /// The routed experts' outputs before the K-sum (`y` `[T, K, D]`) and the f32 routing weights `[T, K]`. The
     /// experts read `x`; the router reads `route_x`.
-    fn experts(w: *const Weights, lane: row_exact.Lane, g: *Graph, x: Array, route_x: Array) !Parts {
+    fn experts(w: *const Weights, c: *Ctx, x: Array, route_x: Array) !Parts {
+        const g = c.g;
+        const lane = c.row_exact;
         const sh = ops.shape(x);
         const t = sh[0] * sh[1];
         const d = sh[2];
@@ -104,10 +105,11 @@ pub const NemotronMoe = struct {
             return e;
         };
         const inds = try g.adopt(rt.inds);
+        const grouped = c.caches.len > 1 and (c.mode == .prefill or (c.mode == .batched_rows and c.rows > 1));
         const y = if (t <= GATHER_MAX_ROWS or (lane != .off and t <= row_exact.MAX_ROWS))
             try inPlace(w, lane, g, x_flat, inds, t, k, d)
         else
-            try sorted(w, g, x_flat, inds, t, k, d);
+            try sorted(w, g, x_flat, inds, t, k, d, grouped);
         return .{ .y = y, .scores = scores };
     }
 
@@ -135,14 +137,14 @@ pub const NemotronMoe = struct {
         }
         const x_rep = try g.reshape(x_flat, &.{ t, 1, 1, d });
         const inds_tk = try g.reshape(inds, &.{ t, k });
-        const h = try gatherMm(g, x_rep, &w.fc1, .{}, inds_tk, false);
-        const y = try gatherMm(g, try reluSq(g, h), &w.fc2, .{}, inds_tk, false);
+        const h = try gatherMm(g, x_rep, &w.fc1, inds_tk, .direct);
+        const y = try gatherMm(g, try reluSq(g, h), &w.fc2, inds_tk, .direct);
         return parent.keep(try g.reshape(y, &.{ t, k, d }));
     }
 
     /// One global sort so gather_qmm streams each expert's rows once; a short sorted window is padded up to the
     /// expert-streaming kernel where that pays (`streamPadRows`).
-    fn sorted(w: *const Weights, parent: *Graph, x_flat: Array, inds: Array, t: c_int, k: c_int, d: c_int) !Array {
+    fn sorted(w: *const Weights, parent: *Graph, x_flat: Array, inds: Array, t: c_int, k: c_int, d: c_int, grouped: bool) !Array {
         var sc = parent.scope();
         defer sc.deinit();
         const g = &sc;
@@ -161,8 +163,8 @@ pub const NemotronMoe = struct {
         var lhs = try g.call(mlx.mlx_floor_divide, .{ order, try int(g, k) });
         if (pad > 0) lhs = try g.minimum(lhs, try int(g, t - 1));
         const x_rep = try g.reshape(try g.take(x_flat, lhs, 0), &.{ total + pad, 1, d });
-        const h = try gatherMm(g, x_rep, &w.fc1, .{}, sorted_inds, true);
-        const y = try gatherMm(g, try reluSq(g, h), &w.fc2, .{}, sorted_inds, true);
+        const h = try gatherMm(g, x_rep, &w.fc1, sorted_inds, if (grouped) .grouped else .sorted);
+        const y = try gatherMm(g, try reluSq(g, h), &w.fc2, sorted_inds, if (grouped) .grouped else .sorted);
         if (pad > 0) inv_order = try g.sliceAxis(inv_order, 0, 0, total);
         return parent.keep(try g.reshape(try g.take(y, inv_order, 0), &.{ t, k, d }));
     }
@@ -208,9 +210,13 @@ fn reluSq(parent: *Graph, x: Array) !Array {
     return parent.keep(try g.square(try g.maximum(x, try g.scalar(0, .bfloat16))));
 }
 
-fn gatherMm(g: *Graph, x: Array, bank: *const Linear, lhs: Array, rhs: Array, is_sorted: bool) !Array {
+fn gatherMm(g: *Graph, x: Array, bank: *const Linear, rhs: Array, order: enum { direct, sorted, grouped }) !Array {
+    if (order == .grouped and bank.mode == .affine and bank.s.ctx != null and bank.b.ctx != null and bank.ext == null) {
+        const cuda = @import("../../blocks/moe/moe_prefill_cuda.zig");
+        if (try cuda.affineProjection(g.s, x, bank.w, bank.s, bank.b, rhs, bank.bits, bank.group_size, true)) |y| return g.adopt(y);
+    }
     var r = mlx.mlx_array_new();
-    gatherExpertMm(&r, x, bank.w, bank.s, bank.b, lhs, rhs, bank.bits, bank.group_size, bank.mode, is_sorted, g.s) catch |e| {
+    gatherExpertMm(&r, x, bank.w, bank.s, bank.b, .{}, rhs, bank.bits, bank.group_size, bank.mode, order != .direct, g.s) catch |e| {
         _ = mlx.mlx_array_free(r);
         return e;
     };

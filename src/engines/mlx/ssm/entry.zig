@@ -378,6 +378,16 @@ pub fn ssmCommitTreePath(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3
     }
 }
 
+// A retained view would pin all lanes and verify steps until this particular lane rolls back again.
+fn takeRollback(s: mlx.mlx_stream, dest: *mlx.mlx_array, view: mlx.mlx_array, grouped: bool) !void {
+    const next = if (grouped) blk: {
+        defer _ = mlx.mlx_array_free(view);
+        break :blk try materializedOwnedCopy(s, view);
+    } else view;
+    _ = mlx.mlx_array_free(dest.*);
+    dest.* = next;
+}
+
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
     // qwen4_exp per-request state beside the GDN pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
@@ -451,8 +461,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
             const new_shape = [_]c_int{ seq_shape[1], seq_shape[2], seq_shape[3], seq_shape[4] };
             var reshaped = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_reshape(&reshaped, sliced, &new_shape, 4, s));
-            _ = mlx.mlx_array_free(entry.ssm_state);
-            entry.ssm_state = reshaped;
+            try takeRollback(s, &entry.ssm_state, reshaped, entry.group != null);
             patch_ssm = true;
         }
     }
@@ -468,8 +477,7 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         const strides = [_]c_int{ 1, 1, 1 };
         var new_conv = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_slice(&new_conv, entry.spec_conv_input, &start, 3, &stop, 3, &strides, 3, s));
-        _ = mlx.mlx_array_free(entry.conv_state);
-        entry.conv_state = new_conv;
+        try takeRollback(s, &entry.conv_state, new_conv, entry.group != null);
         patch_conv = true;
     }
     if (entry.group) |g| {

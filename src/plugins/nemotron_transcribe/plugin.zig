@@ -7,6 +7,7 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
+const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const json = @import("../../sdk/config/json.zig");
@@ -25,13 +26,31 @@ pub const table = blk: {
     t.claims = config.claims;
     t.parse = &config.parse;
     t.free_parsed = &config.freeParsed;
+    t.bill = &bill;
     t.load = &load;
     t.unload = &unload;
     t.forward = &forward;
+    t.forward_group = &forwardGroup;
     t.spec = &spec_hooks;
     t.media = &.{ .tower = &tower, .prepare = &prepare, .word_times = &wordTimes, .diarize = &diarize };
     break :blk t;
 };
+
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    nh.table.bill(p, shape, out);
+    if (!p.caps.batches_prefill) return;
+    const c = nh.config.of(p);
+    const m = c.mamba;
+    const inner = @as(u64, m.heads) * m.head_dim;
+    const scan = inner * m.state * @sizeOf(f32);
+    const window = (inner + 2 * @as(u64, m.groups) * m.state) * (m.kernel - 1) * 2;
+    // Private and merged state, plus the old and new three-step histories while verifying.
+    for (c.layers[0..c.num_hidden_layers]) |kind| {
+        if (kind == .mamba2) out.fixed_slot_bytes += 8 * (scan + window);
+    }
+    // The draft head keeps its own bf16 K and V beside the trunk's attention cache.
+    out.state_per_token = 2 * @as(u64, c.num_key_value_heads) * c.head_dim * 2;
+}
 
 // The trunk's MTP head (`nemotron_h`'s, read from `llm.mtp.*` in this pack) and its table for drafters, on the trunk
 // the wrapper holds: each hook gets the wrapper's pointer, never nemotron_h's.
@@ -44,6 +63,7 @@ const head_hooks: abi.HeadHooks = blk: {
     h.activate = &headActivate;
     h.release = &headRelease;
     h.forward = &headForward;
+    h.forward_lanes = &headForwardLanes;
     h.truncate = &headTruncate;
     h.adopt = &headAdopt;
     h.mark = &headMark;
@@ -74,6 +94,15 @@ fn headForward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // A one-row history append also arrives as decode.
     if (f.logits == .none and !f.want_hidden) return withAudioIds(trunk_head.forward, mp, f, out);
     return trunk_head.forward(trunkOf(mp), f, out);
+}
+fn headForwardLanes(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (!m.trunk.batches_decode) return Verdict.refuse(.unsupported, "draft lanes not declared");
+    const h = m.trunk.head orelse return Verdict.refuse(.failed, "MTP head not loaded");
+    const base = &m.trunk.base;
+    @import("../nemotron_h/mtp_head.zig").forwardLanes(h, &base.weights.embed.table, base.s, f, out) catch |e|
+        return Verdict.named(.failed, @errorName(e));
+    return .ok;
 }
 fn headTruncate(mp: *anyopaque, slot: u32, len: u64) callconv(.c) void {
     trunk_head.truncate(trunkOf(mp), slot, len);
@@ -159,8 +188,7 @@ fn withAudioIds(comptime run: @TypeOf(nh.table.forward), mp: *anyopaque, f: *con
         var g = ops.Graph.init(gpa, m.tower.s);
         defer g.deinit();
         const ids: ops.Array = .{ .ctx = f.ids.ctx };
-        const hit = g.equal(ids, g.scalarLike(ids, @floatFromInt(m.audio_id)) catch return oom()) catch return oom();
-        const swapped = g.where(hit, g.scalarLike(ids, @floatFromInt(m.splice_id)) catch return oom(), ids) catch return oom();
+        const swapped = spliceIds(m, &g, ids) catch return oom();
         swapped_forward.ids = .{ .ctx = swapped.ctx };
         return run(m.trunk, &swapped_forward, out);
     }
@@ -171,6 +199,76 @@ fn withAudioIds(comptime run: @TypeOf(nh.table.forward), mp: *anyopaque, f: *con
     for (swapped, ids) |*s, id| s.* = if (id == m.audio_id) m.splice_id else id;
     swapped_forward.tokens = .of(swapped);
     return run(m.trunk, &swapped_forward, out);
+}
+
+fn spliceIds(m: *Loaded, g: *ops.Graph, ids: ops.Array) !ops.Array {
+    const hit = try g.equal(ids, try g.scalarLike(ids, @floatFromInt(m.audio_id)));
+    return g.where(hit, try g.scalarLike(ids, @floatFromInt(m.splice_id)), ids);
+}
+
+fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (!m.trunk.batches_decode) return Verdict.refuse(.unsupported, "grouped prefill not declared");
+    if (n == 1) return forward(mp, &fs[0], &outs[0]);
+    prefillGroup(m, fs[0..n], outs[0..n]) catch |e| return .{ .code = .failed, .why = .of(@errorName(e)) };
+    return .ok;
+}
+
+fn prefillGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    const limit = @import("../../sdk/util/state_rows.zig").MAX_ROWS;
+    const n = fs.len;
+    if (n == 0 or n > limit) return error.InvalidPrefillGroup;
+    const base = &m.trunk.base;
+    var g = ops.Graph.init(gpa, base.s);
+    defer g.deinit();
+    var tokens: [limit]ops.Array = undefined;
+    var positions: [limit]u32 = undefined;
+    var caches: [limit]abi.Handle = undefined;
+    var uniform = true;
+    var total: c_int = 0;
+    var logits = false;
+    var hidden = false;
+    for (fs, 0..) |*f, i| {
+        if (f.rows == 0 or f.positions.len != 1 or f.caches.len != 1 or f.cache_ops != fs[0].cache_ops or
+            (f.ids.ctx == null and f.tokens.len != f.rows)) return error.InvalidPrefillGroup;
+        tokens[i] = try run_mod.tokenIds(&g, gpa, f, 1);
+        positions[i] = f.positions.slice()[0];
+        caches[i] = f.caches.slice()[0];
+        // A cold slot has no initial scan state to stack beside a restored one.
+        uniform = uniform and f.rows == fs[0].rows and (positions[i] == 0) == (positions[0] == 0);
+        total += @intCast(f.rows);
+        logits = logits or f.logits != .none;
+        hidden = hidden or f.want_hidden;
+    }
+    const ids = try spliceIds(m, &g, try g.concat(tokens[0..n], if (uniform) 0 else 1));
+    const tail = uniform and fs[0].rows == 1;
+    const result = try nh.Model.forward(&base.weights, &base.shared, &g, ids, .{
+        .mode = if (tail) .batched_rows else .prefill,
+        .slots = if (uniform) @intCast(n) else 1,
+        .rows = if (uniform) @intCast(fs[0].rows) else total,
+        .prefill_group = fs,
+        .positions = positions[0..n],
+        .caches = caches[0..n],
+        .cache_ops = fs[0].cache_ops,
+        .row_exact = if (tail) .batch else .off,
+        .placeholders = base.placeholders,
+        .logits = if (logits) .all_rows else .none,
+        .want_hidden = hidden,
+        .eval_every = if (total >= 4096) 2 else fs[0].eval_every,
+    });
+    const h = if (hidden) try g.reshape(result.hidden, &.{ 1, total, -1 }) else ops.Array{};
+    var start: c_int = 0;
+    var slices: [limit]run_mod.Out = @splat(.{});
+    for (fs, slices[0..n]) |*f, *s| {
+        const end = start + @as(c_int, @intCast(f.rows));
+        if (f.want_hidden) s.hidden = try g.sliceAxis(h, 1, start, end);
+        if (f.logits != .none) s.logits = try g.sliceAxis(result.logits, 0, if (f.logits == .last_row) end - 1 else start, end);
+        start = end;
+    }
+    for (outs, slices[0..n]) |*out, s| {
+        if (s.hidden.ctx != null) out.hidden = .{ .ctx = g.escape(s.hidden).ctx };
+        if (s.logits.ctx != null) out.logits = .{ .ctx = g.escape(s.logits).ctx };
+    }
 }
 
 fn oom() Verdict {

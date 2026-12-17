@@ -486,6 +486,7 @@ pub fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
 
 /// Context for `Generator.InitOptions.chunk_width_hook`. `cfg` is optional (embedded engines).
 pub const ChunkWidthCtx = struct {
+    preserve_width: bool = false,
     sch: *Scheduler,
     cfg: ?*const model_mod.ModelConfig,
     kv_bits: u64,
@@ -515,7 +516,7 @@ pub fn chunkWidthCb(
     const pick = scheduler_mod.prefill_chunk_adapt orelse return cur;
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
-    if (!adaptiveChunkWidthFor(cfg)) return next;
+    if (wc.preserve_width or !adaptiveChunkWidthFor(cfg)) return next;
     return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch), prefillDecodeShare());
 }
 
