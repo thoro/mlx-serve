@@ -247,6 +247,19 @@ pub fn handleResponsesWebSocket(
             continue;
         }
 
+        @import("../request_model.zig").g_model_aliases.refreshNow(stream.io);
+        const permit = switch (try @import("../../http/model_queue.zig").admit(allocator, stream, lm.id, true)) {
+            .admitted => |slot| slot,
+            .cancelled => return,
+            .refused => |e| {
+                defer allocator.free(e.message);
+                try wsSendErrorTurn(allocator, &ws_conn, e.code, e.reason, e.message);
+                if (e.code == 503) return;
+                continue;
+            },
+        };
+        defer permit.finish(stream);
+
         // ── Resolve previous_response_id against per-conn cache first.
         //    For store:false continuations on this connection, the chain
         //    root is in `local_cache` only. For store:true responses we

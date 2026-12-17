@@ -48,6 +48,8 @@ pub var active_conn_threads = std.atomic.Value(u32).init(0);
 /// otherwise. Gates the gauge-sampler thread and the /metrics + /metrics.json
 /// routes. When null, `/metrics*` return 503, which the console reads as "metrics off".
 pub var g_metrics: ?*instr.Metrics = null;
+/// Guarded by the registry mutex. Permits outlive map growth, settings edits and unloads.
+pub var model_queues: std.StringHashMapUnmanaged(*@import("model_queue.zig").Queue) = .empty;
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
 /// CORS preflight requires the key — the OpenAI/Anthropic/Ollama APIs AND the
@@ -500,6 +502,7 @@ pub fn serve(
 
     global_registry = scheduler.registry;
     defer global_registry = null;
+    defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
     request_model.g_model_aliases.alloc = scheduler.registry.allocator;
     request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
@@ -746,15 +749,10 @@ pub fn serve(
         sch.cancelAllInFlight();
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
-    {
-        var waited_ms: u64 = 0;
-        while (active_conn_threads.load(.acquire) > 0 and waited_ms < 30_000) {
-            crt.sleepMs(20);
-            waited_ms += 20;
-        }
-        const remaining = active_conn_threads.load(.acquire);
-        if (remaining > 0)
-            log.warn("shutdown: {d} connection thread(s) still active after {d}ms — proceeding\n", .{ remaining, waited_ms });
+    if (!drainConnections(30_000)) {
+        // Detached handlers may still borrow the scheduler and model queues.
+        log.warn("Connection drain timed out. Exiting without freeing live request state.\n", .{});
+        std.process.exit(0);
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
 
@@ -768,6 +766,15 @@ pub fn serve(
 pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32) void {
     if (secs == 0) return;
     _ = slot.cmpxchgStrong(0, now_ms + @as(i64, secs) * 1000, .acq_rel, .acquire);
+}
+
+fn drainConnections(timeout_ms: u64) bool {
+    var waited_ms: u64 = 0;
+    while (active_conn_threads.load(.acquire) > 0 and waited_ms < timeout_ms) {
+        crt.sleepMs(20);
+        waited_ms += 20;
+    }
+    return active_conn_threads.load(.acquire) == 0;
 }
 
 /// Poll interval for the idle-eviction sweep, given the configured window.
@@ -972,4 +979,12 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+}
+
+test "model queue: drain timeout does not permit teardown while a handler is alive" {
+    active_conn_threads.store(1, .release);
+    defer active_conn_threads.store(0, .release);
+    try std.testing.expect(!drainConnections(0));
+    active_conn_threads.store(0, .release);
+    try std.testing.expect(drainConnections(0));
 }

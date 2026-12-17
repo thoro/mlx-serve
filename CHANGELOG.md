@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
 - **EmbeddingGemma 2 processes bf16 batches faster on GB10 and the RTX 5060 Ti** — compiling four NVRTC modules increases first-load time to `/health` from about 0.8 s to 3.9 s, and restarts read them from the disk cache.
 - **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
 - Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
