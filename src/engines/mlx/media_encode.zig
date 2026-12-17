@@ -421,6 +421,8 @@ pub fn drainTake(items: []const PassItem, budget: usize) usize {
     if (mode == .shared) return passTake(items[0..n], budget);
 
     // Price each encoder request in input order, using the same cuts as the forward.
+    // `budget` is both the forward's cut and the pass total: the caller passes
+    // `EMBED_PASS_ROWS`, which is `EMBED_TOKEN_BUDGET`, the forward's own limit.
     var rows: usize = 0;
     const take = mainPassTake(n);
     for (items[0..take], 0..) |it, i| {
