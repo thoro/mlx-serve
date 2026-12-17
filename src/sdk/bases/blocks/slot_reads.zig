@@ -35,8 +35,8 @@ pub fn stacked(parent: *Graph, q: Array, views: []const DenseKVView, seq: c_int,
         lens[i] = ops.shape(dv.k)[2];
         kv_max = @max(kv_max, lens[i]);
     }
-    const k = try padStack(g, views, true, kv_max);
-    const v = try padStack(g, views, false, kv_max);
+    const k = try cudaStack(g, views, true, kv_max) orelse try padStack(g, views, true, kv_max);
+    const v = try cudaStack(g, views, false, kv_max) orelse try padStack(g, views, false, kv_max);
     const mask = try decodeMask(g, lens[0..views.len], kv_max, seq, ops.dtype(q));
     return parent.keep(try sdpaRaw(g, q, k, v, scale, "array", mask, false));
 }
@@ -71,4 +71,79 @@ fn decodeMask(parent: *Graph, lens: []const i32, kv_max: c_int, seq: c_int, dt: 
     const limits = try g.fromSlice(i32, lim[0 .. lens.len * rows], &.{ n, 1, seq, 1 });
     const valid = try g.less(pos, limits);
     return parent.keep(try g.where(valid, try g.scalar(0, dt), try g.scalar(-std.math.inf(f32), dt)));
+}
+
+const GB10_STACK_MIN = 16;
+const CUDA_STACK_INPUTS = 32;
+pub const stack_threads = 256;
+var stack_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+
+fn cudaStack(parent: *Graph, views: []const DenseKVView, keys: bool, kv_max: c_int) !?Array {
+    if (views.len < GB10_STACK_MIN or views.len > CUDA_STACK_INPUTS or kv_max > 1024 or !mlx.cudaAvailable() or !mlx.streamOnGpuDevice(parent.s)) return null;
+    const cc = @import("../../../mlx/device.zig").device().cuda_cc;
+    if (cc[0] != 12 or cc[1] != 1) return null;
+    var inputs: [CUDA_STACK_INPUTS]Array = undefined;
+    for (views, 0..) |dv, i| {
+        const x = if (keys) dv.k else dv.v;
+        const s = ops.shape(x);
+        if (ops.dtype(x) != .bfloat16 or s.len != 4 or s[0] != 1 or s[1] != 2 or s[3] != stack_threads) return null;
+        inputs[i] = x;
+    }
+    // One kernel signature for every batch. The grid only addresses live slots.
+    @memset(inputs[views.len..], inputs[0]);
+    const c = mlx.mlx_fast_cuda_kernel_config_new();
+    defer mlx.mlx_fast_cuda_kernel_config_free(c);
+    const n: c_int = @intCast(views.len);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &[_]c_int{ n, 2, kv_max, stack_threads }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, 2 * stack_threads, kv_max, n));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, stack_threads, 1, 1));
+    const args = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(args);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs, try stackKernel(), args, c, parent.s));
+    return try parent.call(mlx.mlx_vector_array_get, .{ outputs, 0 });
+}
+
+fn stackKernel() !mlx.mlx_fast_cuda_kernel {
+    if (stack_kernel) |k| return k;
+    const source = @import("../../../mlx/kernels.zig").source("kernels/attention/stack_slots.cu");
+    @setEvalBranchQuota(20000);
+    var names: [CUDA_STACK_INPUTS][*:0]const u8 = undefined;
+    inline for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("x{d}", .{i});
+    const ins = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(ins);
+    const outs = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{"out"}, 1);
+    defer _ = mlx.mlx_vector_string_free(outs);
+    const k = mlx.mlx_fast_cuda_kernel_new("msv_stack_slots", ins, outs, source, "", false, 0);
+    if (k.ctx == null) return error.CudaKernelCreateFailed;
+    stack_kernel = k;
+    @import("../../util/log.zig").info("[batched] CUDA KV stack engaged\n", .{});
+    return k;
+}
+
+test "slots_cuda: stack strided keys and values with exact right padding" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    var g = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const key = try g.call(mlx.mlx_random_key, .{@as(u64, 59)});
+    const all = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 2 * MAX_SLOTS, 2, 128, 256 }, 4, .bfloat16, 0, 1, key });
+    var views: [MAX_SLOTS]DenseKVView = undefined;
+    for (&views, 0..) |*dv, i| {
+        const j: c_int = @intCast(i * 2);
+        const len = 109 - @mod(j, 13);
+        dv.* = .{
+            .k = try g.slice(all, &.{ j, 0, 0, 0 }, &.{ j + 1, 2, len, 256 }),
+            .v = try g.slice(all, &.{ j + 1, 0, 0, 0 }, &.{ j + 2, 2, len, 256 }),
+            .owned = false,
+        };
+    }
+    try std.testing.expect(try cudaStack(&g, views[0..15], true, 109) == null);
+    for (16..MAX_SLOTS + 1) |n| {
+        for ([_]bool{ true, false }) |keys| {
+            const got = (try cudaStack(&g, views[0..n], keys, 109)) orelse return error.Declined;
+            try std.testing.expect(stack_kernel != null);
+            try ops.expectBitEqual(got, try padStack(&g, views[0..n], keys, 109));
+        }
+    }
 }
