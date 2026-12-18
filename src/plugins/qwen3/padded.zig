@@ -216,25 +216,33 @@ test "qwen3 padded: a join leaves the source one copy of the joined weights, pla
         }
         var held: [2]Array = undefined;
         sourceOf(&src, &.{ "a", "b" }, &held);
-        var before: usize = 0;
-        _ = mlx.mlx_get_active_memory(&before);
+        const weight_bytes = (mlx.mlx_array_size(a) + mlx.mlx_array_size(b)) * @sizeOf(u16);
         var widths: [4]c_int = @splat(0);
         const whole = try join(&.{ &parts[0], &parts[1] }, 64, &widths, il, &src, &held, s);
         defer free(whole.w);
         defer free(whole.cuda_rows);
         defer for (parts) |p| free(p.w);
         try testing.expectEqualSlices(c_int, &.{ 512, 576 }, mlx.getShape(whole.cuda_rows));
-        var after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&after);
-        // 512 KiB of originals moved into the padded buffer (576 KiB): active memory grows by the pad only.
+        // MLX can reuse a larger cached allocation. Check the buffer and every view that must share it.
+        const bytes = mlx.mlx_array_size(whole.cuda_rows) * mlx.mlx_array_itemsize(whole.cuda_rows);
         try testing.expectEqual(@as(u64, 64 << 10), padBytes(&widths, 64));
-        try testing.expect(after <= before + padBytes(&widths, 64));
-        // The handed-out views are evaluated: real strides, the padded row stride inside.
+        try testing.expectEqual(weight_bytes + padBytes(&widths, 64), bytes);
+        const base = mlx.mlx_array_data_bfloat16(whole.cuda_rows) orelse return error.NoData;
         const st = mlx.arrayStridesIfAvailable(whole.w) orelse return error.TestLazyView;
         try testing.expectEqual(@as(usize, 512 + 64), st[1]);
-        for ([_][]const u8{ "a.weight", "b.weight" }) |n| {
-            const t = src.tensor(n);
-            if (il) try testing.expectEqual(@as(?*anyopaque, null), t.ctx) else try testing.expectEqualSlices(c_int, &.{ 256, 512 }, mlx.getShape(.{ .ctx = t.ctx }));
+        try testing.expectEqual(base, mlx.mlx_array_data_bfloat16(whole.w));
+        for ([_][]const u8{ "a.weight", "b.weight" }, parts, 0..) |name, part, i| {
+            const rows: Array = .{ .ctx = src.tensor(name).ctx };
+            if (il) {
+                try testing.expect(rows.ctx == null and part.w.ctx == null);
+                continue;
+            }
+            try testing.expect(rows.ctx != null and part.w.ctx != null);
+            try testing.expectEqualSlices(c_int, &.{ 256, 512 }, mlx.getShape(rows));
+            try mlx.check(mlx.mlx_array_eval(rows));
+            const start = base + i * 256 * st[1];
+            try testing.expectEqual(start, mlx.mlx_array_data_bfloat16(rows));
+            try testing.expectEqual(start, mlx.mlx_array_data_bfloat16(part.w));
         }
     }
 }

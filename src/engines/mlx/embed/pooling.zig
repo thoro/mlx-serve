@@ -24,9 +24,7 @@ pub fn computeEmbedding(
     return rows[0];
 }
 
-/// GPU batch-size cap for encoder embedding forwards on the measured GPU (`planFor`; elsewhere 64): bounds
-/// padded-batch memory while keeping the GPU saturated. The token budget binds first for all but short texts (128
-/// texts of ~230 tokens ride one forward).
+/// Maximum texts per shared decoder forward. The padded-token budget can cut a batch earlier.
 pub const EMBED_MAX_BATCH: usize = 512;
 
 /// Padded-token budget per embedding sub-batch (issue #117): the item cap
@@ -40,13 +38,23 @@ pub const EMBED_TOKEN_BUDGET: usize = 64 * 512;
 var trim_logged = false;
 var graphs_logged = false;
 
-/// Shared forwards sort by length. Encoder-only packs keep their original request boundaries
-/// and 64-text batches because changing the matmul height can change BF16 rounding.
-pub const Plan = struct { shared: bool, max_items: usize, budget: usize };
+/// Changing the matmul height can change BF16 rounding. Encoders keep request boundaries,
+/// input order and the 64-text limit even where decoders share length-sorted forwards.
+pub const Plan = struct {
+    pub const Mode = enum { local, encoder, shared };
+    mode: Mode = .local,
+    max_items: usize = 64,
+    budget: usize = EMBED_TOKEN_BUDGET,
+};
 
-pub fn planFor(measured: bool, encoder_only: bool) Plan {
-    if (measured and !encoder_only) return .{ .shared = true, .max_items = EMBED_MAX_BATCH, .budget = EMBED_TOKEN_BUDGET };
-    return .{ .shared = false, .max_items = 64, .budget = EMBED_TOKEN_BUDGET };
+pub fn planFor(measured: bool, config: *const model_mod.ModelConfig) Plan {
+    var plan: Plan = .{};
+    if (measured) plan = if (config.is_encoder_only)
+        .{ .mode = .encoder }
+    else
+        .{ .mode = .shared, .max_items = EMBED_MAX_BATCH };
+    if (!plugin_driver.batchesEmbeddings(config)) plan.max_items = 1;
+    return plan;
 }
 
 /// On the measured GPU (`embed_device`, where shared forwards and their retries run) an attempt's MLX errors are its
@@ -130,6 +138,10 @@ pub fn lengthOrder(allocator: std.mem.Allocator, seqs: []const []const u32) ![]u
 /// longer than the whole budget is processed rather than looping forever.
 /// Input order is preserved — sub-batches are contiguous slices.
 pub fn embedSubBatchEnd(seqs: []const []const u32, start: usize, max_items: usize, budget: usize) usize {
+    return subBatch(seqs, start, max_items, budget).end;
+}
+
+pub fn subBatch(seqs: []const []const u32, start: usize, max_items: usize, budget: usize) struct { end: usize, rows: usize } {
     var end = start;
     var max_len: usize = 0;
     while (end < seqs.len and end - start < max_items) {
@@ -138,7 +150,7 @@ pub fn embedSubBatchEnd(seqs: []const []const u32, start: usize, max_items: usiz
         max_len = grown_max;
         end += 1;
     }
-    return end;
+    return .{ .end = end, .rows = (end - start) * max_len };
 }
 
 /// The padded rows `lengths` cost as the forwards cut them (longest first, `embedSubBatchEnd`'s rule): each
@@ -447,11 +459,9 @@ pub fn computeEmbeddingsBatchWith(
         xfm.resetCache() catch {};
         _ = mlx.mlx_clear_cache();
     }
-    const plan = planFor(fast, xfm.config.is_encoder_only);
-    const max_items: usize = if (plugin_driver.batchesEmbeddings(&xfm.config)) plan.max_items else 1;
-    // Longest first, so each sub-batch pads to texts of about its own length; results go back to input order. Main's
-    // plan reads `seqs` as they are.
-    const order: ?[]usize = if (plan.shared) try lengthOrder(allocator, seqs) else null;
+    const plan = planFor(fast, &xfm.config);
+    const max_items = plan.max_items;
+    const order: ?[]usize = if (plan.mode == .shared) try lengthOrder(allocator, seqs) else null;
     defer if (order) |o| allocator.free(o);
     const sorted: []const []const u32 = if (order) |o| blk: {
         const buf = try allocator.alloc([]const u32, seqs.len);
@@ -734,12 +744,12 @@ test "batchMode: trimming keeps the last projections in the same GB10 reduction"
     try testing.expectEqual(BatchMode.pooled, batchMode(97, 232, 512, true));
 }
 
-test "planFor: off the measured GPU an embedding batch takes main's plan (input order, 64 texts, 32,768 padded rows)" {
-    try testing.expectEqual(Plan{ .shared = false, .max_items = 64, .budget = 32_768 }, planFor(false, false));
-    try testing.expectEqual(planFor(false, true), planFor(true, true));
-    const p = planFor(true, false);
-    try testing.expect(p.shared);
-    try testing.expectEqual(EMBED_MAX_BATCH, p.max_items);
+test "planFor: only decoders on the measured GPU share length-sorted embedding forwards" {
+    const local: Plan = .{ .mode = .local, .max_items = 64, .budget = 32_768 };
+    try testing.expectEqual(local, planFor(false, &.{}));
+    try testing.expectEqual(local, planFor(false, &.{ .is_encoder_only = true }));
+    try testing.expectEqual(Plan{ .mode = .encoder, .max_items = 64 }, planFor(true, &.{ .is_encoder_only = true }));
+    try testing.expectEqual(Plan{ .mode = .shared, .max_items = EMBED_MAX_BATCH }, planFor(true, &.{}));
 }
 
 test "paddedRows: one long text pads the short ones of its sub-batch" {
