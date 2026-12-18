@@ -849,3 +849,15 @@ test "qwen4_cuda: kernel contract for clef W4A4 on sm_121" {
         try std.testing.expectEqual(0, try kc.limits.cuda(launch, .{ .regs = gb10.regs_thread, .static = shared }, gb10, &notes, std.testing.allocator));
     }
 }
+
+test "qwen4_exp qsa_slots_cuda: kernel launch contracts on sm_121" {
+    const slots = @import("qsa/decode_slots_cuda.zig");
+    const gb10 = kc.limits.target(121).?;
+    var notes: std.ArrayList(u8) = .empty;
+    defer notes.deinit(std.testing.allocator);
+    for ([_][]const u8{ "msv_qsa_slots_split", "msv_qsa_slots_gather", "msv_qsa_dec_merge", "msv_qsa_ring_slots_cuda", "msv_qsa_score_slots" }, 0..) |name, i| {
+        const launch: kc.limits.CudaLaunch = .{ .name = name, .threads = slots.threads };
+        const shared: u32 = if (i == 2) (65 + 1) * @sizeOf(f32) else 0;
+        try std.testing.expectEqual(0, try kc.limits.cuda(launch, .{ .regs = gb10.regs_thread, .static = shared }, gb10, &notes, std.testing.allocator));
+    }
+}

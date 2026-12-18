@@ -26,7 +26,7 @@ const MERGE_SOURCE = kernelSource("kernels/attention/qsa_decode_merge.cu");
 var parts_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 var merge_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 
-fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_cuda_kernel {
+pub fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_cuda_kernel {
     const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
@@ -55,7 +55,6 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     const hq = qs[1];
     const hk = ks[1];
     if (hk <= 0 or ratio <= 0 or bs[2] < 1 or @rem(hq, hk) != 0 or @divTrunc(hq, hk) > 32 or @rem(CH, ratio) != 0) return null;
-    const gqa = @divExact(hq, hk);
     const kb = bs[2];
 
     var q_c = mlx.mlx_array_new();
@@ -65,10 +64,20 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     defer _ = mlx.mlx_array_free(b_c);
     try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
-    if (parts_kernel == null) {
-        parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
-        merge_kernel = try newKernel("msv_qsa_dec_merge", &.{ "pacc", "pml" }, &.{"out"}, MERGE_SOURCE);
-    }
+    if (parts_kernel == null) parts_kernel = try newKernel("msv_qsa_dec_parts", &.{ "q", "scl", "blocks", "k", "v" }, &.{ "pacc", "pml" }, PARTS_SOURCE);
+    const scl_data = [_]f32{attn_scale};
+    const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v };
+    return try splitMerge(s, parts_kernel.?, &ins, 1, hq, rows, hk, kb, ratio);
+}
+
+/// A split addresses either consecutive rows of one sequence or single rows of independent slots.
+/// Flatten the latter into the merge's head axis so the output is already in slot order.
+pub fn splitMerge(s: mlx.mlx_stream, kernel: mlx.mlx_fast_cuda_kernel, ins: []const mlx.mlx_array, batch: c_int, hq: c_int, seq: c_int, hk: c_int, kb: c_int, ratio: c_int) !mlx.mlx_array {
+    if (merge_kernel == null) merge_kernel = try newKernel("msv_qsa_dec_merge", &.{ "pacc", "pml" }, &.{"out"}, MERGE_SOURCE);
+    const rows = batch * seq;
+    const gqa = @divExact(hq, hk);
     const ns = @divTrunc(kb * ratio + ratio - 1 + CH - 1, CH);
     const pc = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(pc);
@@ -80,15 +89,11 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     inline for (.{ .{ "GQA", gqa }, .{ "KB", kb }, .{ "RATIO", ratio }, .{ "CH", CH }, .{ "NS", ns } }) |a|
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(pc, a[0], a[1]));
 
-    const scl_data = [_]f32{attn_scale};
-    const scl = mlx.mlx_array_new_data(&scl_data, &[_]c_int{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(scl);
-    const ins = [_]mlx.mlx_array{ q_c, scl, b_c, k, v };
-    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const in_vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var parts = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(parts);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&parts, parts_kernel.?, in_vec, pc, s));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&parts, kernel, in_vec, pc, s));
     var pacc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pacc);
     var pml = mlx.mlx_array_new();
@@ -98,8 +103,8 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
 
     const mc = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(mc);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(mc, &[_]c_int{ 1, hq, rows, BD }, 4, .bfloat16));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(mc, BD * hq, rows, 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(mc, &[_]c_int{ batch, hq, seq, BD }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(mc, BD * hq * batch, seq, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(mc, BD, 1, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(mc, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(mc, "NS", ns));
