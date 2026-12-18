@@ -13,14 +13,14 @@ pub const json = configJson(false);
 
 fn configJson(comptime joined: bool) Bytes {
     const heads = if (joined)
-        \\"num_attention_heads":64,"qk_nope_head_dim":256,"v_head_dim":256,"q_lora_rank":128,"kv_lora_rank":512,
+        \\"index_n_heads":32,"num_attention_heads":64,"qk_nope_head_dim":256,"v_head_dim":256,"q_lora_rank":128,"kv_lora_rank":512,
     else
-        \\"num_attention_heads":2,"qk_nope_head_dim":128,"v_head_dim":128,"q_lora_rank":128,"kv_lora_rank":128,
+        \\"index_n_heads":2,"num_attention_heads":2,"qk_nope_head_dim":128,"v_head_dim":128,"q_lora_rank":128,"kv_lora_rank":128,
     ;
     return
     \\{"model_type":"glm5_next","text_config":{"vocab_size":256,"hidden_size":128,"num_hidden_layers":4,
     ++ "\n" ++ heads ++ "\n" ++
-        \\"index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":8,"intermediate_size":256,
+        \\"index_head_dim":128,"index_kpool":4,"index_topk":8,"intermediate_size":256,
         \\"n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":512,
         \\"routed_scaling_factor":2.5,"swiglu_limit":10,"n_shared_experts":1,"linear_attn_config":{"num_heads":2,"head_dim":128,"short_conv_kernel_size":4}},
         \\"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]}}
@@ -187,8 +187,9 @@ fn writePack(dir: std.Io.Dir, mtp: bool, finite: bool, joined: bool) ![2]pack.Pi
             try f.tensor(attn, "kv_b_proj.weight", &.{ 2 * width, latent });
             try f.tensor(attn, "o_proj.weight", &.{ 128, width });
             try f.tensor(attn, "indexer.index_kpool_compress_ape", &.{ 4, 128 });
-            try f.tensor(attn, "indexer.wq_b.weight", &.{ 256, 128 });
-            try f.tensor(attn, "indexer.weights_proj.weight", &.{ 2, 128 });
+            const index_heads: usize = if (joined) 32 else 2;
+            try f.tensor(attn, "indexer.wq_b.weight", &.{ 128 * index_heads, 128 });
+            try f.tensor(attn, "indexer.weights_proj.weight", &.{ index_heads, 128 });
             try f.tensor(base, "mlp.gate.weight", &.{ 3, 128 });
             try f.tensor(base, "mlp.gate.e_score_correction_bias", &.{3});
             try f.mlp(try std.mem.concat(a, u8, &.{ base, ".mlp.shared_experts" }), 512);

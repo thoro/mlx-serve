@@ -11,9 +11,9 @@ const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 pub var test_attention: usize = 0;
 pub var test_heads: usize = 0;
 pub var test_narrow: usize = 0;
-var logged: [3]bool = @splat(false);
+var logged: [4]bool = @splat(false);
 
-pub fn note(m: *const trunk.Model, path: enum { join_attn, join_heads, join_narrow }) void {
+pub fn note(m: *const trunk.Model, path: enum { join_attn, join_heads, join_narrow, sparse_rows }) void {
     const seen = &logged[@backingInt(path)];
     if (seen.*) return;
     seen.* = true;

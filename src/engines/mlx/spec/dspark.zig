@@ -263,6 +263,28 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
     return .{ .rounds = ctl, .glm_third = if (auto) .{} else null };
 }
 
+fn sparsePrices(base: spec_rounds.Ladder, pos: usize, ahead: bool) spec_rounds.Ladder {
+    if (pos <= 2048) return base;
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    // Microseconds saved per DSA layer. Interpolate between measured widths and extend the last slope to 16.
+    const layers: f32 = if (ahead) 12 else 11;
+    var prices = base;
+    for (1..spec_rounds.MAX_ROWS) |i| {
+        const n = Options.sparseCount(pos, i + 1);
+        const us: f32 = switch (n) {
+            0, 1 => continue,
+            2 => 38.8,
+            3 => 74.9,
+            4...7 => 114.3 + @as(f32, @floatFromInt(n - 4)) * ((232.3 - 114.3) / 3.0),
+            else => 232.3 + @as(f32, @floatFromInt(n - 7)) * ((543.0 - 232.3) / 8.0),
+        };
+        const ms = us * layers / 1000;
+        prices.copies[i] -= ms;
+        prices.drafts[i] -= ms;
+    }
+    return prices;
+}
+
 pub fn glmCopyMap() ?mtp_lookup.Replacements {
     if (!env.one(.GLM5_TP_COPY_MAP)) return null;
     if (env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 copy map enabled\n", .{});
@@ -290,7 +312,11 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, scrat
     const idx = try self.mtpLookupIndex(allocator);
     if (pair and first) idx.replacements = glmCopyMap();
     const match = idx.copyMatch(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
-    var plan = chooseNative(ctl, block, match, pair);
+    var plan = if (pair and env.one(.GLM5_TP_SPARSE_ROWS) and @import("../../../mlx/device.zig").naxAvailable()) blk: {
+        var priced = ctl.*;
+        priced.ladder = sparsePrices(ctl.ladder, self.prompt_ids_owned.len + self.generated_ids.items.len, env.one(.GLM5_TP_DRAFT_AHEAD));
+        break :blk chooseNative(&priced, block, match, true);
+    } else chooseNative(ctl, block, match, pair);
     if (plan.kind == .copy) if (idx.replacements) |*m| {
         const raw = plan.copy;
         plan.copy = m.rewrite(match.?.start, raw, scratch);
@@ -2093,5 +2119,24 @@ test "glm5_next pair: joined savings require both switches and row costs" {
         } else {
             try testing.expectEqual(@as(f32, if (flags & 4 != 0) 23.0 else 23.1), prices.copies[1]);
         }
+    }
+}
+
+test "glm5_next pair: sparse row prices use only the sparse suffix and include queued layer 45" {
+    const base = glmCopyPolicy(3).rounds.?.ladder;
+    try testing.expectEqualDeep(base, sparsePrices(base, 2048, true));
+    for ([_]bool{ false, true }) |ahead| {
+        const long = sparsePrices(base, 4100, ahead);
+        const layers: f32 = if (ahead) 12 else 11;
+        for ([_]usize{ 1, 2, 3, 4, 7, 15 }, [_]f32{ 0, 38.8, 74.9, 114.3, 232.3, 543 }) |n, us| {
+            const delta = us * layers / 1000;
+            try testing.expectApproxEqAbs(base.copies[n - 1] - delta, long.copies[n - 1], 0.00001);
+            if (n <= 4) try testing.expectApproxEqAbs(base.drafts[n - 1] - delta, long.drafts[n - 1], 0.00001);
+        }
+        try testing.expectEqual(base.plain, long.plain);
+        const mixed = sparsePrices(base, 2049, ahead);
+        try testing.expectEqualSlices(f32, base.copies[0..3], mixed.copies[0..3]);
+        try testing.expectApproxEqAbs(base.copies[3] - 0.0388 * layers, mixed.copies[3], 0.00001);
+        try testing.expect(long.copies[15] < base.copies[15]);
     }
 }

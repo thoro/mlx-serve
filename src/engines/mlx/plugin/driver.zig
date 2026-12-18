@@ -1973,7 +1973,7 @@ pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
     ctx.prefill = true;
     ctx.last_row_logits = true;
     const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
-    const ids: [2048]i32 = @splat(0);
+    const ids: [Options.sparse_start]i32 = @splat(0);
     const input = mlx.mlx_array_new_data(&ids, &.{ 1, @intCast(Options.read().warmPrefix()) }, 2, .int32);
     defer _ = mlx.mlx_array_free(input);
     _ = mlx.mlx_array_free(try xfm.forwardWith(&ctx, input));

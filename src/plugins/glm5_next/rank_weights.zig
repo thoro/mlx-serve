@@ -190,6 +190,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
             info("[glm5-mtp] rank={d} draft4 resident bytes={d}\n", .{ d.rank, bytes });
         }
         if (m.pair_options.dsa_top2) try @import("glm5_next.zig").warmSelection(m.s);
+        if (m.pair_options.sparse_rows) try @import("sparse_rows.zig").warm(m.s);
         if (m.pair_options.lossy.int8) {
             const int8 = @import("kda_int8.zig");
             for (m.layers) |*layer| if (layer.mixer == .kda) {
@@ -216,7 +217,7 @@ pub fn report(m: *const trunk.Model, rank: u32) void {
         const b = @field(moe, key);
         info("[glm5-rank] rank={d} {s} u8={any} f32={any}\n", .{ rank, key, mlx.getShape(b.w), mlx.getShape(b.s) });
     }
-    if (m.dist != null) info("[glm5-decode] rank={d} submit={d} prefetch_mb={d} dsa_tail={} dsa_top2={}\n", .{ rank, m.pair_options.submit, m.pair_options.prefetch_mb, m.pair_options.dsa_tail, m.pair_options.dsa_top2 });
+    if (m.dist != null) info("[glm5-decode] rank={d} submit={d} prefetch_mb={d} dsa_tail={} dsa_top2={} sparse_rows={}\n", .{ rank, m.pair_options.submit, m.pair_options.prefetch_mb, m.pair_options.dsa_tail, m.pair_options.dsa_top2, m.pair_options.sparse_rows });
     info("[glm5-rank] rank={d} mtp={}\n", .{ rank, m.mtp != null });
 }
 

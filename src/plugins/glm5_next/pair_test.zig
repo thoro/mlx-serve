@@ -1902,6 +1902,20 @@ fn verifyWindows(p: *Pair(Metal), prompt: []const u32, ids: []const u32, serial:
     }
 }
 
+fn openJoined(p: *Pair(Metal), s: mlx.mlx_stream) !void {
+    var loaded: usize = 0;
+    errdefer for (p.ranks[0..loaded]) |*m| m.close();
+    for (&p.ranks, 0..) |*m, r| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const pins = try fixture.joinedHead(tmp.dir);
+        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
+        try m.open(tmp.dir, &pins, p.ops(@intCast(r)), s, true);
+        loaded += 1;
+        @constCast(live_host.of(m.model).c).dsa_index_topk = 2048;
+    }
+}
+
 test "glm5_next pair: joined live MTP Metal windows at both matmul boundaries" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
@@ -1912,17 +1926,8 @@ test "glm5_next pair: joined live MTP Metal windows at both matmul boundaries" {
     var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .live = .{} };
     const mark = @import("../../env.zig").override(.GLM5_TP_MTP, "2");
     defer mark.restore();
-    var loaded: usize = 0;
-    defer for (p.ranks[0..loaded]) |*m| m.close();
-    for (&p.ranks, 0..) |*m, r| {
-        var tmp = t.tmpDir(.{});
-        defer tmp.cleanup();
-        const pins = try fixture.joinedHead(tmp.dir);
-        try fixture.split(tmp.dir, .{ .rank = @intCast(r), .size = 2 }, &pins);
-        try m.open(tmp.dir, &pins, p.ops(@intCast(r)), s, true);
-        loaded += 1;
-        @constCast(live_host.of(m.model).c).dsa_index_topk = 2048;
-    }
+    try openJoined(&p, s);
+    defer for (&p.ranks) |*m| m.close();
     var prompt: [2035]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
     for ([_]usize{ 1010, 2035 }) |start| {
@@ -1949,6 +1954,86 @@ test "glm5_next pair: joined live MTP Metal windows at both matmul boundaries" {
             try p.run(ids[0..got.len], &got);
             for (&got, serial[0..got.len]) |*x, *y| try expectWords(y, x);
             try expectSaved(&p, caches[0..got.len], s);
+        }
+    }
+}
+
+test "glm5_next pair: sparse rows live MTP Metal windows match per-row verification" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const sparse = @import("sparse_rows.zig");
+    const flag = @import("../../env.zig").override(.GLM5_TP_SPARSE_ROWS, "1");
+    defer flag.restore();
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
+    defer t.allocator.free(stack);
+    var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none, .live = .{} };
+    const mark = @import("../../env.zig").override(.GLM5_TP_MTP, "2");
+    defer mark.restore();
+    try openJoined(&p, s);
+    defer for (&p.ranks) |*m| m.close();
+
+    var tokens: [4100 + 16]u32 = undefined;
+    for (&tokens, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
+    var expected: [12][16]Scores = undefined;
+    var got: [16]Scores = undefined;
+    const Window = struct { start: usize, positions: usize = 1, joined: bool = true };
+    for ([_]Window{ .{ .start = 2049, .positions = 12 }, .{ .start = 4100 }, .{ .start = 2050, .joined = false } }) |w| {
+        for (2..17) |width| {
+            for ([_]bool{ false, true }) |on| {
+                try resetPair(&p);
+                p.options = .{
+                    .mtp_depth = 2,
+                    .bf16 = true,
+                    .dsa_tail = true,
+                    .dsa_rows = w.joined,
+                    .dsa_top2 = w.joined,
+                    .join_attn = w.joined,
+                    .join_proj = w.joined,
+                    .exact_rows = true,
+                    .kda_rows = true,
+                    .expert_rows = true,
+                    .router_rows = true,
+                    .fp8_tiles = true,
+                    .sparse_rows = on,
+                };
+                p.live = .{};
+                const before = sparse.test_rows;
+                _ = try p.last(tokens[0..w.start]);
+                try t.expectEqual(before, sparse.test_rows);
+                p.live.?.mode = .verify;
+                for (0..w.positions) |i| {
+                    const pos = w.start + i;
+                    const count = sparse.test_rows;
+                    const scores = if (on) got[0..width] else expected[i][0..width];
+                    try p.run(tokens[pos..][0..width], scores);
+                    const n = (pos + width) -| @max(pos, 2051);
+                    try t.expectEqual(if (on) 2 * n else 0, sparse.test_rows - count);
+                    if (on) for (expected[i][0..width], scores) |*want, *actual| try expectWords(want, actual);
+                    try keepRows(&p, 1, s);
+                }
+            }
+        }
+    }
+
+    // Warm without either joined switch or TOP2. The queued head also verifies the whole window.
+    const Options = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    var rounds: [16]abi.Round = undefined;
+    for ([_]bool{ false, true }) |on| {
+        try resetPair(&p);
+        p.options = .{ .mtp_depth = 2, .copy_enabled = true, .draft_ahead = true, .sparse_rows = on };
+        p.live = .{};
+        _ = try p.last(tokens[0..Options.sparse_start]);
+        for (Options.warm_rows) |width| {
+            const count = sparse.test_rows;
+            p.live = .{ .mode = .round, .depth = width - 1, .copy = if (width > 2) tokens[1..width] else &.{} };
+            try p.run(tokens[0..1], &.{});
+            const round = p.live.?.result[0];
+            try t.expectEqual(width, round.rows);
+            try t.expectEqual(if (on and width > 1) 4 * width else 0, sparse.test_rows - count);
+            if (on) try t.expectEqualDeep(rounds[width - 1], round) else rounds[width - 1] = round;
+            try keepRows(&p, round.n, s);
         }
     }
 }

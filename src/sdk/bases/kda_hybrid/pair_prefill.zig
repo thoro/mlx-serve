@@ -41,6 +41,7 @@ pub const Options = struct {
     dsa_rows: bool = false,
     dsa_tail: bool = false,
     dsa_top2: bool = false,
+    sparse_rows: bool = false,
     kda_rows: bool = false,
     expert_rows: bool = false,
     router_rows: bool = false,
@@ -85,6 +86,7 @@ pub const Options = struct {
             .dsa_rows = env.one(.GLM5_TP_DSA_ROWS),
             .dsa_tail = env.one(.GLM5_TP_DSA_TAIL),
             .dsa_top2 = env.one(.GLM5_TP_DSA_TOP2),
+            .sparse_rows = env.one(.GLM5_TP_SPARSE_ROWS),
             .kda_rows = env.one(.GLM5_TP_KDA_ROWS),
             .expert_rows = env.one(.GLM5_TP_EXPERT_ROWS),
             .router_rows = env.one(.GLM5_TP_ROUTER_ROWS),
@@ -146,7 +148,8 @@ pub const Options = struct {
 
     pub fn wire(o: Options) i32 {
         // Bits 4..6 carry the mesh sum flags in the pair hello.
-        return (@as(i32, @intFromBool(o.dsa_top2)) << 24) |
+        return (@as(i32, @intFromBool(o.sparse_rows)) << 25) |
+            (@as(i32, @intFromBool(o.dsa_top2)) << 24) |
             (@as(i32, @intFromBool(o.dsa_tail)) << 23) |
             (@as(i32, @intFromBool(o.join_proj)) << 22) |
             (@as(i32, @intFromBool(o.join_attn)) << 21) |
@@ -170,10 +173,18 @@ pub const Options = struct {
     }
 
     pub fn needsWarmup(o: Options) bool {
-        return o.mtp_depth != 0 and (o.copy_enabled or o.router_rows or o.kda_rows or o.expert_rows or o.draft_ahead or o.draft4 or o.join_attn or o.join_proj);
+        return o.mtp_depth != 0 and (o.copy_enabled or o.router_rows or o.kda_rows or o.expert_rows or o.draft_ahead or o.draft4 or o.join_attn or o.join_proj or o.sparse_rows);
+    }
+
+    // The 513th complete pool ends at this zero-based position.
+    pub const sparse_start = 2051;
+
+    pub fn sparseCount(pos: usize, rows: usize) usize {
+        return rows -| (sparse_start -| pos);
     }
 
     pub fn warmPrefix(o: Options) usize {
+        if (o.sparse_rows) return sparse_start;
         // The first pair fits the joined split-K path. Width four already reaches sparse selection.
         return if (o.join_attn) 2046 else 2048;
     }
@@ -525,4 +536,18 @@ test "glm5_next pair: warm joined values before crossing into sparse selection" 
     try std.testing.expect(prefix > 1024 and prefix + Options.warm_rows[0] <= 2048);
     try std.testing.expect(prefix + 2 + Options.warm_rows[2] >= 2052);
     try std.testing.expectEqual(2048, (Options{}).warmPrefix());
+}
+
+test "glm5_next pair: sparse rows warm every reachable width wholly past the last dense query" {
+    const depth = env.override(.GLM5_TP_MTP, "1");
+    defer depth.restore();
+    const sparse = env.override(.GLM5_TP_SPARSE_ROWS, "1");
+    defer sparse.restore();
+    for ([_]bool{ false, true }) |join| {
+        const joined = env.override(.GLM5_TP_JOIN_ATTN, if (join) "1" else null);
+        defer joined.restore();
+        const opts = Options.read();
+        try std.testing.expect(opts.needsWarmup());
+        try std.testing.expect(opts.warmPrefix() >= 2051);
+    }
 }
