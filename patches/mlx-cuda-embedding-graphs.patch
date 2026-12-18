@@ -1,5 +1,5 @@
-Use smaller CUDA graphs while the calling thread evaluates GB10 embeddings.
-Retire when MLX exposes scoped graph thresholds.
+Use smaller CUDA graphs during GB10 embedding forwards and leave room for
+batch plans beside the 241 single-text plans. Retire when MLX supports both.
 
 diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
 --- a/mlx/backend/cuda/device.h
@@ -9,13 +9,21 @@ diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
 +  void set_embedding_graph_limits(bool enabled);
    bool needs_commit();
    void commit();
+@@ -128,3 +129,4 @@
+  private:
++  static void reserve_embedding_sdpa_plans();
+   cudaGraphNode_t add_kernel_node_raw(const cudaKernelNodeParams& params);
+   CUgraphNode add_kernel_node_raw(const CUDA_KERNEL_NODE_PARAMS& params);
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
-@@ -487,3 +487,21 @@
+@@ -487,3 +487,24 @@
 +void CommandEncoder::set_embedding_graph_limits(bool enabled) {
 +  if (!force_single_root_) {
 +    return;
++  }
++  if (enabled && !std::getenv("MLX_CUDA_SDPA_CACHE_SIZE")) {
++    reserve_embedding_sdpa_plans();
 +  }
 +  // config::get caches its first default. Keep each explicit override.
 +  auto [ops, mb] = get_graph_limits(device_);
@@ -34,3 +42,17 @@ diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
  bool CommandEncoder::needs_commit() {
    return (node_count_ > max_ops_per_graph_) ||
        ((bytes_in_graph_ >> 20) > max_mb_per_graph_);
+diff --git a/mlx/backend/cuda/scaled_dot_product_attention.cpp b/mlx/backend/cuda/scaled_dot_product_attention.cpp
+--- a/mlx/backend/cuda/scaled_dot_product_attention.cpp
++++ b/mlx/backend/cuda/scaled_dot_product_attention.cpp
+@@ -358,3 +358,10 @@
++void cu::CommandEncoder::reserve_embedding_sdpa_plans() {
++  auto& cache = sdpa_cache();
++  if (cache.capacity() < 512) {
++    cache.resize(512);
++  }
++}
++
+ void init_cudnn_sdpa_cache() {
+   sdpa_cache();
+   sdpa_backward_cache();
