@@ -315,6 +315,14 @@ MIT License
 ================================================================================
 
 --------------------------------------------------------------------------------
+pico-dgx-ds4 (climb1214, norm_router.cu)
+Copyright (c) 2026 Andy Shu
+Licensed under the MIT License (the permission and warranty terms in LICENSE).
+
+The optional DeepSeek-V4.1 hotset kernels in src/plugins/deepseek_v41/kernels/
+implement the expert voting and reselection algorithm in Metal.
+
+--------------------------------------------------------------------------------
 Svelte 5.57.2
 https://github.com/sveltejs/svelte/tree/svelte@5.57.2
 Copyright (c) 2016-2025 Svelte Contributors

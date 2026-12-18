@@ -326,7 +326,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(ctx.tp_size == 2), .group_limit = try dsv41.groupLimit(), .pair_line = ctx.tp_size == 2, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(ctx.tp_size == 2), .group_limit = try dsv41.groupLimit(), .lossy_hotset = if (ctx.tp_size > 1) try dsv41.hotset.wanted() else 0, .pair_line = ctx.tp_size == 2, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
@@ -371,6 +371,9 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         ctx.reportGrant(m.bank_context, "deepseek_v41: the context its streamed bank was billed for");
     }
     errdefer closeBank(m);
+    if (env.span(.DSV41_KL_DIR)) |setting| if (tapDir(setting)) |path| {
+        try @import("hotset_kl.zig").run(m.mdl, io, path, ctx.model_dir.slice());
+    };
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
     errdefer if (m.vision_dir) |d| gpa.free(d);
     m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.init(gpa, m.cfg, &m.weights) else null;
@@ -784,7 +787,7 @@ const aux_hooks = abi.AuxHooks{
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
-    return numerics.key(.{ .flash = m.flash_mode, .tp_sum = numerics.tpSumFor(tp_size, m.mdl.tp_sum), .tail_ride = m.mdl.tail_ride });
+    return numerics.key(.{ .flash = m.flash_mode, .tp_sum = numerics.tpSumFor(tp_size, m.mdl.tp_sum), .tail_ride = m.mdl.tail_ride, .lossy_hotset = m.mdl.lossy_hotset });
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {

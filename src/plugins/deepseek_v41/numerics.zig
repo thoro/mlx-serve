@@ -32,13 +32,13 @@ pub fn resolved(flash: flash_attn.Mode, tp_sum: TpSum) Resolved {
 
 /// The modes a model was loaded with; the process-wide settings belong to whichever load ran last. `tail_ride` is rank
 /// 0's plan (`Dsv41Model`), hashed only where it differs from a single Mac's.
-pub const Load = struct { flash: flash_attn.Mode, tp_sum: TpSum, tail_ride: bool = false };
+pub const Load = struct { flash: flash_attn.Mode, tp_sum: TpSum, tail_ride: bool = false, lossy_hotset: u16 = 0 };
 
 pub fn key(load: Load) u64 {
     var h = std.hash.Wyhash.init(0x6473_7634_315f_6e75);
     std.hash.autoHash(&h, resolved(load.flash, load.tp_sum));
     if (load.tail_ride) std.hash.autoHash(&h, load.tail_ride);
-    return h.final();
+    return dsv41.hotset.identity(h.final(), load.lossy_hotset);
 }
 
 /// What a `kill` lever does to the KV that DeepSeek-V4.1 computes for given token ids.
@@ -53,7 +53,7 @@ pub const KvEffect = enum {
 
 /// Every `kill` lever, classified; a new one fails the test below until it is. A `diag` lever never changes what is
 /// served (`env.Kind`), except the three the engine hashes itself (`LAYER_CAP`, `DSV4_SKIP_MOE`,
-/// `FORCE_GPU_FAMILY_FALLBACK`); of the `public` ones only `MLX_SERVE_KERNEL_DIR` does, and it refuses transfers.
+/// `FORCE_GPU_FAMILY_FALLBACK`); the public lossy hot set enters through `Load`, and `MLX_SERVE_KERNEL_DIR` refuses transfers.
 pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "DSV41_TP_SUM", .key },
     .{ "DSV41_COPY_SIZE", .same },
@@ -145,4 +145,11 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
         defer saved.restore();
         try testing.expect(base != key(.{ .flash = .off, .tp_sum = .none }));
     }
+}
+
+test "dsv41 lossy hotset keys each U and preserves the exact key" {
+    const exact = key(.{ .flash = .off, .tp_sum = .bf16 });
+    const key80 = key(.{ .flash = .off, .tp_sum = .bf16, .lossy_hotset = 80 });
+    try testing.expectEqual(exact, key(.{ .flash = .off, .tp_sum = .bf16, .lossy_hotset = 0 }));
+    try testing.expect(key80 != exact and key80 != key(.{ .flash = .off, .tp_sum = .bf16, .lossy_hotset = 61 }));
 }

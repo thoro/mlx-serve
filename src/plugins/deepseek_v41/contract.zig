@@ -6115,6 +6115,7 @@ fn registerActRows(set: *kc.Set) !void {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try @import("hotset_contract.zig").register(set);
     try @import("prompt/moe_csort_contract.zig").register(set);
     try @import("prompt/idx_int8_contract.zig").register(set);
     try @import("decode/decode.zig").register(set);

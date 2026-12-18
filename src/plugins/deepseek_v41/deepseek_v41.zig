@@ -34,6 +34,7 @@ const glm5 = @import("../glm5_next/glm5_next.zig");
 const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const dsv4 = @import("../deepseek_v4/deepseek_v4.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
+pub const hotset = @import("hotset.zig");
 pub const sum_split = @import("decode/sum_split.zig");
 const dkern = @import("decode/decode.zig");
 const device = @import("../../mlx/device.zig");
@@ -921,8 +922,12 @@ pub const Dsv41Model = struct {
     draft_shard: bool = false,
     /// `moeFused`'s unit expand at rows 1..`tp_moe_cap` (`.pre` the zero stream): views of one, made once at load.
     tp_units: [tp_moe_cap]Split = undefined,
+    hotset_kernels: ?hotset.Kernels = null,
+    /// Only during the uncapped sorted control in a KL replay, sent with the verify.
+    kl_sorted: bool = false,
     /// The most rows `moeFused` takes (`InitOpts.tp_moe_rows`): rank 0's cap, the same on every rank.
     tp_moe_rows: usize = tp_moe_cap,
+    lossy_hotset: u16 = 0,
     /// How `moeFused`'s twin deals its work (`dsv41-twin-tune`): the same words whatever this rank picks.
     twin_tune: dkern.moe_fp4.Tune = dkern.moe_fp4.twin_tune,
     /// `dsv41-attn-fresh`: a lone call's attention reads its own window rows from wq_b's output and the older keys
@@ -1041,6 +1046,7 @@ pub const Dsv41Model = struct {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
         if (self.dec_state) |*st| st.deinit();
+        if (self.hotset_kernels) |k| k.deinit();
         if (self.route_dump) |*rd| rd.drop();
         var armed = self.armed.valueIterator();
         while (armed.next()) |a| a.deinit(self.gpa);
@@ -2722,7 +2728,7 @@ const ClusterHooksState = struct {
     /// Tensor parallel, rank 0, a group round's verify kept up to `p0s[k]` on the states `gens` (`finishVerifyGroup`).
     tp_commit: ?*const fn (gens: []const u64, p0s: []const usize) anyerror!void = null,
     /// Tensor parallel, rank 0: one batched step over the states `gens`, each from `p0s[k]` with `chunks[k]`.
-    tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) anyerror!void = null,
+    tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks, kl_sorted: bool) anyerror!void = null,
     /// Tensor parallel, rank 0: the state `gen` is gone.
     tp_free: ?*const fn (gen: u64) void = null,
     /// Tensor parallel, rank 0: the state `gen` now runs under `wire`'s ablation (null: none), before its next step.
@@ -2840,6 +2846,7 @@ pub const InitOpts = struct {
     group_limit: usize = default_group_slots,
     /// The most rows a tensor rank's fused mxfp4 MoE takes: rank 0's `tp_moe_cap`, which its plan carries to the rest.
     tp_moe_rows: usize = tp_moe_cap,
+    lossy_hotset: u16 = 0,
     /// Tensor parallel: the weights hold this rank's slice of the DSpark stages too (`Shard.stages`), so every rank
     /// loads them and drafts with rank 0, summing each stage's attention and MoE; the Markov head splits by vocabulary
     /// rows as the LM head does, and each Markov step gathers every rank's best row (`vocabArgmax`).
@@ -2865,6 +2872,9 @@ pub const InitOpts = struct {
 
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
     if (opts.group_limit == 0 or opts.group_limit > group_slots) return error.InvalidGroupSlots;
+    if (opts.lossy_hotset != 0 and (opts.tp == null or !hotset.valid(opts.lossy_hotset) or
+        opts.lossy_hotset > whole.num_experts or whole.num_experts < 16 or whole.num_experts > 384 or
+        whole.num_experts_per_tok != 6 or !whole.moe_route_norm)) return error.Dsv41LossyHotsetUnsupported;
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
@@ -2945,6 +2955,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp_moe_rows = opts.tp_moe_rows;
     m.group_limit = opts.group_limit;
     if (m.group_limit != default_group_slots) log.info("[dspark-group] slot limit={d}, groups past 16 verify up to {d} rows\n", .{ m.group_limit, dec_rows });
+    m.lossy_hotset = opts.lossy_hotset;
+    if (m.lossy_hotset != 0) log.warn("[lossy] expert hot set U={d}: answers differ from the exact model and depend on batch company\n", .{m.lossy_hotset});
     const line = opts.pair_line;
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
     m.tp_sum = opts.tensor.sum;
@@ -5365,7 +5377,7 @@ fn runKernel(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []c
 }
 
 /// `runKernel` at a launch of its own.
-fn runKernelAt(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, ln: acore.Launch, ints: []const Tmpl, types: []const KType, got: []A) !void {
+pub fn runKernelAt(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, outs: []const KOut, ln: acore.Launch, ints: []const Tmpl, types: []const KType, got: []A) !void {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
@@ -8667,19 +8679,29 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 /// summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A) !A {
-    return tpFfnTied(sc, m, li, x, ao, sa, pre, ahead, none);
+    return tpFfnTied(sc, m, li, x, ao, sa, pre, ahead, none, null);
 }
 
 /// `tpFfn` whose MoE sum carries `tie` (`tpDecodeSumTied`).
-fn tpFfnTied(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A, tie: A) !A {
+fn tpFfnTied(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A, ahead: ?*[4]A, tie: A, votes: ?*A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) if (!try ffnPreEager(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    if (votes) |v| {
+        // The fused and eager paths have discarded the logits by the time they return.
+        const pf = try verifyFfnHc(sc, m, x, ao, sa, &ly.hc_ffn, ly.ffn_norm);
+        const logits = try gateRows(sc, m, ly, pf.h);
+        const r = try m.hotset_kernels.?.route(sc, logits, ly.gate_bias, ci(dim(x, 0)), ci(dim(logits, 1)), m.lossy_hotset, m.cfg.router_scaling_factor);
+        v.* = sc.out(r.votes);
+        p = .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
+    } else if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) {
+        if (!try ffnPreEager(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    }
     pre.* = p[1];
     if (m.route_dump) |*rd| rd.keep(li, p[5]);
     const lapped = if (m.dprof) |*d| d.in_ffn else false;
     if (lapped) try dlap(m, .ffn_pre, &p);
-    const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
+    const fused = if (m.kl_sorted) null else try moeFused(sc, m, ly, p[4], p[5], p[6]);
+    const part = fused orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
     if (lapped) try dlap(m, .experts, &.{part});
     // Under an ablation the summed output loses the pass's direction before its expand (`abl.ablate`).
     const sum = try abl.ablate(sc, m, .ffn(li), try tpDecodeSumTied(sc, m, part, tie));
@@ -13902,7 +13924,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
         for (states, gens) |st, g| try tpArm(m, st, g);
-        try batch(gens, p0s[0..N], chunks, verify, picks);
+        try batch(gens, p0s[0..N], chunks, verify, picks, m.kl_sorted);
     };
     hostStep(m, 1);
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
@@ -13985,13 +14007,24 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     try dlap(m, .setup, held);
     hostMark(m);
     var next_attn: [4]A = @splat(none);
+    const capped = hotset.eligible(m.lossy_hotset, verify, N, R);
+    const votes: []A = if (capped) try gpa.alloc(A, m.n_layers) else &.{};
+    defer if (capped) freeHeld(gpa, votes);
+    if (capped) {
+        @memset(votes, none);
+        if (!stretchAt(m, R)) return error.Dsv41LossyHotsetUnsupported;
+        if (m.hotset_kernels == null) {
+            m.hotset_kernels = try hotset.Kernels.init();
+            log.warn("[lossy] expert hot set engaged U={d} slots={d} rows={d} rank={d}\n", .{ m.lossy_hotset, N, R, m.tp.?.rank });
+        }
+    }
     const ahead = if (verify and verifyHcEnabled(m, R)) &next_attn else null;
     defer for (&next_attn) |*v| hold(v, none);
     for (0..m.n_layers) |li| {
         m.early.verify_li0 = li == 0 and verify and m.early.verify;
         defer m.early.verify_li0 = false;
         try sp.sendEngram(li);
-        try batchedLayer(m, gpa, states, &sp, li, ahead);
+        try batchedLayer(m, gpa, states, &sp, li, ahead, if (capped) &votes[li] else null);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built. A layer that held the batch's stream and mix
         // whole hands those, not each state's views of them: a view is evaluated only where a later stage reads it.
@@ -14042,12 +14075,19 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         try p.lap(.head, ev.items);
         p.end();
     };
+    if (capped) {
+        // Submit after the head's collective on both ranks. A single gather checks every layer's counts and membership.
+        const all = try tpGather(&sc, try sc.concat(votes, 0));
+        try mlx.check(mlx.mlx_array_eval(all));
+        const data = mlx.mlx_array_data_uint32(all) orelse return error.NoData;
+        try hotset.checkVotes(data[0..mlx.mlx_array_size(all)], m.tp.?.size);
+    }
     if (!verify) for (states, gens) |st, g| try snapshotStateIfDue(st, g);
     return sc.out(logits);
 }
 
 /// Layer `li` of `extendBatched`: one stretch over every state's rows (`stretchAt`), attention per state.
-fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, ahead: ?*[4]A) !void {
+fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, ahead: ?*[4]A, votes: ?*A) !void {
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -14132,7 +14172,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         defer if (m.dprof) |*p| {
             p.in_ffn = false;
         };
-        o[0] = try tpFfnTied(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead, try engramWirePiece(&sc, m, gpa, sp, li));
+        o[0] = try tpFfnTied(&sc, m, li, x, s, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1], ahead, try engramWirePiece(&sc, m, gpa, sp, li), votes);
         try dlap(m, .hc_expand, &o);
     } else {
         o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, .attn(li), ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);

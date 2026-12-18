@@ -764,11 +764,16 @@ const Plan = struct {
     stages: bool = false,
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
+    lossy_hotset: u16 = 0,
     group_limit: usize = dsv41_mod.default_group_slots,
 
     // The reserved word was zero on peers that only serve 16 slots.
     fn slotWord(p: Plan) i32 {
         return if (p.group_limit == dsv41_mod.default_group_slots) 0 else @intCast(p.group_limit);
+    }
+
+    fn checkHotset(p: Plan) !void {
+        if (p.mode == .tensor and p.lossy_hotset != try dsv41_mod.hotset.wanted()) return error.DistModelMismatch;
     }
 
     fn msg(p: Plan, name_len: usize) Msg {
@@ -783,7 +788,7 @@ const Plan = struct {
     }
     /// The plan's last message: the copy's `modelIdentity` and DeepSeek-V4.1's tensor settings.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), @intFromBool(p.head8), p.moe_rows, p.slotWord() };
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), (@as(i32, p.lossy_hotset) << 1) | @as(i32, @intFromBool(p.head8)), p.moe_rows, p.slotWord() };
     }
     /// `idMsg` as a worker reads it: the settings into `p`, the identity back. A cap past this build's fused MoE is
     /// refused.
@@ -792,7 +797,10 @@ const Plan = struct {
         if (m[6] < 0 or m[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
         p.stages = m[3] != 0;
         p.tensor = try dsv41_mod.TpPlan.parse(m[4]);
-        p.head8 = m[5] != 0;
+        const u = std.math.cast(u16, m[5] >> 1) orelse return error.DistBadMessage;
+        if (!dsv41_mod.hotset.valid(u)) return error.DistBadMessage;
+        p.lossy_hotset = u;
+        p.head8 = m[5] & 1 != 0;
         p.moe_rows = @intCast(m[6]);
         if (m[7] < 0 or m[7] > dsv41_mod.group_slots) return error.DistBadMessage;
         p.group_limit = if (m[7] == 0) dsv41_mod.default_group_slots else @intCast(m[7]);
@@ -835,6 +843,8 @@ fn modelIdentity(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8
     const cfg = try dir.readFileAlloc(io, "config.json", allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(cfg);
     var id = std.hash.Wyhash.hash(0, cfg);
+    if (std.mem.indexOf(u8, cfg, "\"deepseek_v41\"") != null)
+        id = dsv41_mod.hotset.identity(id, try dsv41_mod.hotset.wanted());
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     while (try walker.next(io)) |e| {
@@ -1779,7 +1789,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool, size: usize) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap, .group_limit = try dsv41_mod.groupLimit() };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap, .group_limit = try dsv41_mod.groupLimit(), .lossy_hotset = try dsv41_mod.hotset.wanted() };
 }
 
 const EngramStatus = enum(i32) {
@@ -2064,7 +2074,7 @@ fn tpBatchPicks(msg: Msg) !?dsv41_mod.HeadPicks {
 }
 
 /// Host: one batched step over the states `gens`, each at its position `p0s[k]` with its ids `chunks[k]`.
-fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41_mod.HeadPicks) anyerror!void {
+fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41_mod.HeadPicks, kl_sorted: bool) anyerror!void {
     const self = try tpPeer();
     var rows: usize = 0;
     for (chunks) |ch| rows += ch.len;
@@ -2075,7 +2085,8 @@ fn dsv41TpBatch(gens: []const u64, p0s: []const usize, chunks: []const []const u
     const a = mlx.mlx_array_new_data(body.ptr, &[_]c_int{@intCast(body.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     self.exchanges += 1;
-    const msg = tpBatchHeader(gens.len, rows, verify, picks);
+    var msg = tpBatchHeader(gens.len, rows, verify, picks);
+    if (kl_sorted) msg[3] |= 2;
     var parts: [3]mlx.mlx_array = undefined;
     parts[0] = a;
     var n: usize = 1;
@@ -2443,7 +2454,7 @@ fn noteRoundTrip(us: i64) void {
 /// What a worker of a group of `size` loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group
 /// from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8, size: usize) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .group_limit = pl.group_limit, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .group_limit = pl.group_limit, .lossy_hotset = pl.lossy_hotset, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -2578,6 +2589,9 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 if (picks) |*p| for (p.slots, &p.masks) |bits, *mask| {
                     if (bits != 0) mask.* = try recvBatchMask(link, msg, m.vocab);
                 };
+                m.kl_sorted = msg[3] & 2 != 0;
+                defer m.kl_sorted = false;
+                if (m.kl_sorted and (msg[3] != 3 or picks != null or m.lossy_hotset != 0)) return error.DistBadMessage;
                 try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0, picks);
                 if (trace) {
                     if (n < dsv41_mod.default_group_slots or msg[3] == 0) {
@@ -2838,7 +2852,7 @@ fn answerModel(io: std.Io, allocator: std.mem.Allocator, link: *const Link, root
     std.mem.writeInt(u32, reply[1..5], @intCast(@min(status.getAvailableMemBytes() >> 20, std.math.maxInt(u32))), .little);
     const found = findModel(io, allocator, roots, name, std.mem.readInt(u64, head[2..10], .little)) catch |err| switch (err) {
         error.DistModelMismatch => {
-            log.err("[dist] worker: {s} here is not the host's copy (quantization or revision)\n", .{name});
+            log.err("[dist] worker: {s} here differs from the host (quantization, revision or MLX_SERVE_DSV41_LOSSY_HOTSET)\n", .{name});
             reply[0] = @intCast(MISMATCH);
             try link.bells[0].writeAll(&reply);
             return false;
@@ -2977,7 +2991,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         }
     };
     const found = findModel(io, allocator, roots, name, id) catch |err| {
-        if (err == error.DistModelMismatch) log.err("[dist] worker: {s} here is not the host's copy (quantization or revision)\n", .{name});
+        if (err == error.DistModelMismatch) log.err("[dist] worker: {s} here differs from the host (quantization, revision or MLX_SERVE_DSV41_LOSSY_HOTSET)\n", .{name});
         fail.send(link, if (err == error.DistModelMismatch) MISMATCH else LOAD_FAILED);
         return err;
     };
@@ -3008,6 +3022,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         return error.DistModelMismatch;
     }
     if (config.isDsv41()) {
+        pl.checkHotset() catch |err| {
+            fail.send(link, MISMATCH);
+            return err;
+        };
         const verdict = engramStatus(&config, dir, pl, link.rank, link.size);
         try sendMsg(link, verdict.message(link.rank, pl.slotWord()), 0);
         EngramStatus.check(try recvMsg(link, 0), pl.slotWord()) catch return true;
@@ -5520,4 +5538,35 @@ test "dsv41 group slots: commit, draft, plain and verify payloads round-trip thr
             try t.expectEqualSlices(u32, chunks[k], got.ids);
         }
     };
+}
+
+test "dsv41 lossy hotset binds the pack identity and the tensor plan to the same U" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const cfg =
+        \\{"model_type":"deepseek_v41"}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+    const was = env.override(.MLX_SERVE_DSV41_LOSSY_HOTSET, null);
+    defer was.restore();
+    const exact = std.hash.Wyhash.hash(0, cfg);
+    try std.testing.expectEqual(exact, try modelIdentity(io, a, dir));
+    env.set(.MLX_SERVE_DSV41_LOSSY_HOTSET, "0");
+    try std.testing.expectEqual(exact, try modelIdentity(io, a, dir));
+    env.set(.MLX_SERVE_DSV41_LOSSY_HOTSET, "80");
+    const id = try modelIdentity(io, a, dir);
+    try std.testing.expect(id != exact);
+    var sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 40, .total = 40 }, .hidden = 5120, .experts = 384, .head8 = true, .lossy_hotset = 80 };
+    var got = try Plan.parse(sent.msg(5));
+    try std.testing.expectEqual(id, try got.takeId(sent.idMsg(id)));
+    try std.testing.expect(got.head8 and got.lossy_hotset == 80);
+    env.set(.MLX_SERVE_DSV41_LOSSY_HOTSET, "61");
+    try std.testing.expect(id != try modelIdentity(io, a, dir));
+    try std.testing.expectError(error.DistModelMismatch, got.checkHotset());
+    sent.lossy_hotset = 5;
+    try std.testing.expectError(error.DistBadMessage, got.takeId(sent.idMsg(id)));
 }

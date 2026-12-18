@@ -4334,3 +4334,66 @@ test "dist N-rank: an ablated state decodes on every rank as one, rank 0 arming 
     try std.testing.expectEqualSlices(u32, ablated.tokens, piped.tokens);
     try expectSameF32s(ablated.caches, piped.caches);
 }
+
+fn hotsetRows(m: *dsv41.Dsv41Model, width: usize) ![]f32 {
+    const a = std.testing.allocator;
+    var states: [16]dsv41.State = undefined;
+    var ptrs: [16]*dsv41.State = undefined;
+    var blocks: [16][4]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    var made: usize = 0;
+    defer for (states[0..made]) |*st| st.deinit();
+    for (&states, &ptrs, &blocks, &chunks, 0..) |*st, *ptr, *b, *ch, k| {
+        st.* = try dsv41.initState(m, a);
+        made += 1;
+        ptr.* = st;
+        for (b, 0..) |*id, j| id.* = @intCast(k * 17 + j * 7 + 3);
+        ch.* = b[0..width];
+        _ = mlx.mlx_array_free(try dsv41.extend(m, a, st, &.{ 12, 14, b[0] }, .last));
+    }
+    const gens: [16]u64 = @splat(0);
+    const logits = try dsv41.extendBatchedOutput(m, a, &ptrs, &gens, &chunks, true, null);
+    defer _ = mlx.mlx_array_free(logits);
+    return dsv41.hostF32(logits);
+}
+
+test "dsv41 lossy hotset only changes the wide verify on the tensor fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const fx = try Fixture.initPairRank(t.allocator, .{ .rank = 1, .size = 2 }, 16, 1024);
+    defer fx.deinit();
+    Loop.join();
+    defer Loop.leave();
+    const m = fx.m;
+    const small = try hotsetRows(m, 2);
+    defer t.allocator.free(small);
+    const wide = try hotsetRows(m, 4);
+    defer t.allocator.free(wide);
+    try t.expect(m.hotset_kernels == null);
+    m.lossy_hotset = 8;
+    const unchanged = try hotsetRows(m, 2);
+    defer t.allocator.free(unchanged);
+    try t.expect(m.hotset_kernels == null);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(small), std.mem.sliceAsBytes(unchanged));
+    const capped = try hotsetRows(m, 4);
+    defer t.allocator.free(capped);
+    try t.expect(m.hotset_kernels != null);
+    try t.expect(!std.mem.eql(f32, wide, capped));
+    dsv41.clusterHooks().tp_gather = &swappedVotes;
+    try t.expectError(error.DistPeerDiverged, hotsetRows(m, 4));
+}
+
+fn swappedVotes(x: A) anyerror!A {
+    if (mlx.mlx_array_dtype(x) != .uint32 or mlx.mlx_array_ndim(x) != 1) return Loop.gather(x);
+    const pair = try Loop.gather(x);
+    defer _ = mlx.mlx_array_free(pair);
+    try mlx.check(mlx.mlx_array_eval(pair));
+    const n = mlx.mlx_array_size(x);
+    const data = try std.testing.allocator.dupe(u32, mlx.mlx_array_data_uint32(pair).?[0 .. 2 * n]);
+    defer std.testing.allocator.free(data);
+    for (1..16) |i| if (data[n] != data[n + i]) {
+        std.mem.swap(u32, &data[n], &data[n + i]);
+        return mlx.mlx_array_new_data(data.ptr, &.{@intCast(data.len)}, 1, .uint32);
+    };
+    return error.NoDistinctVotes;
+}
