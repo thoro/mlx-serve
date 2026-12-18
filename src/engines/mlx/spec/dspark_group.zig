@@ -32,10 +32,20 @@ const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
 /// Slots one group round carries: the states one batched call takes.
-pub const MAX_SLOTS: usize = dsv41_mod.region_rows;
+pub const MAX_SLOTS: usize = dsv41_mod.group_slots;
+pub const default_slots = dsv41_mod.default_group_slots;
+
+pub fn slotLimit(slot: *const Slot) ?usize {
+    const mdl = intree.dsv41(slot.model.transformer orelse return null) orelse return null;
+    return mdl.group_limit;
+}
+
+pub const groupSize = dsv41_mod.groupSize;
 
 comptime {
     std.debug.assert(dflash_policy.MAX_GROUP_ROWS == dsv41_mod.batch_rows);
+    std.debug.assert(dflash_policy.WIDE_GROUP_ROWS == dsv41_mod.dec_rows);
+    std.debug.assert(dflash_policy.GROUP_SLOTS == MAX_SLOTS);
 }
 
 /// Whether `xfm` runs DSpark group rounds: a DeepSeek-V4.1 module with its stages that batches its states (resident,
@@ -74,9 +84,10 @@ pub fn runDsparkGroups(sch: *Scheduler, slots: []*Slot) !void {
     while (start < slots.len) {
         var end = start + 1;
         while (end < slots.len and slots[end].model == slots[start].model) end += 1;
+        const limit = slotLimit(slots[start]).?;
         var g0 = start;
         while (g0 < end) {
-            const sub = slots[g0..@min(end, g0 + MAX_SLOTS)];
+            const sub = slots[g0..][0..groupSize(end - g0, limit)];
             if (sub.len == 1) try runSingleDecodeTick(sch, sub[0]) else try runGroupTick(sch, sub);
             g0 += sub.len;
         }
@@ -157,7 +168,7 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     if (n == 0) return;
     if (n == 1) return runSingleDecodeTick(sch, live[0]);
     var results: [MAX_SLOTS]DrafterStepResult = undefined;
-    const timed = trace and n == 16;
+    const timed = trace and n >= default_slots;
     const guards = if (timed) tick.lap() else 0;
     try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results[0..n], if (timed) &tick else null });
     const cleanup = if (timed) tick.lap() else 0;
@@ -167,12 +178,12 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     }
     if (timed) {
         const publish = tick.lap();
-        var ids: [16]u64 = undefined;
-        for (live[0..n], &ids) |slot, *id| id.* = slot.request_id;
+        var ids: [MAX_SLOTS]u64 = @splat(0);
+        for (live[0..n], ids[0..n]) |slot, *id| id.* = slot.request_id;
         log.info("[dspark-group] tick_us sched={d} guards={d} stage={d} draft={d} taken={d} pick={d} build={d} wait={d} accept={d} commit={d} slots={d} policy={d} launch={d} cleanup={d} publish={d} alone={d} widest={d}\n", .{
-            prev.interval(ids, start), guards, tick.stage, tick.draft, @intFromBool(tick.taken), tick.pick, tick.build, tick.wait, tick.accept, tick.commit, tick.slots, tick.policy, tick.launch, cleanup, publish, tick.alone, tick.widest,
+            prev.interval(ids[0..n], start), guards, tick.stage, tick.draft, @intFromBool(tick.taken), tick.pick, tick.build, tick.wait, tick.accept, tick.commit, tick.slots, tick.policy, tick.launch, cleanup, publish, tick.alone, tick.widest,
         });
-        Trace.previous = .{ .ids = ids, .end = io_util.nowUsMonotonic(sch.io) };
+        Trace.previous = .{ .ids = ids, .n = n, .end = io_util.nowUsMonotonic(sch.io) };
     }
 }
 
@@ -219,10 +230,12 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
 /// The timer crosses the engine/module boundary with the call, including in a split build.
 pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult, tick: ?*Tick) !void {
+    if (gens.len == 0) return error.Dsv41BatchUnsupported;
     const round_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const n = gens.len;
     const xfm = gens[0].xfm;
     const mdl = intree.dsv41(xfm).?;
+    if (n > mdl.group_limit) return error.Dsv41BatchUnsupported;
     const gpa = allocs[0];
     var ctxs: [MAX_SLOTS]*ForwardCtx = undefined;
     for (gens, ctxs[0..n]) |g, *c| c.* = &g.ctx;

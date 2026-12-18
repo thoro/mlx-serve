@@ -146,8 +146,14 @@ pub const Drafting = struct {
     }
 };
 
-/// Rows one DSpark group round verifies in all: every slot's whole block (the module's `batch_rows`).
+/// The original 16 slots can each verify a full block. Wider groups stay inside the fused decode grid.
 pub const MAX_GROUP_ROWS: u32 = 256;
+pub const WIDE_GROUP_ROWS = 64;
+const BASE_SLOTS = 16;
+
+fn groupRowLimit(slots: usize) usize {
+    return if (slots > BASE_SLOTS) WIDE_GROUP_ROWS else MAX_GROUP_ROWS;
+}
 
 pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 
@@ -202,10 +208,10 @@ pub fn expectedTokens(p: []const f32) f32 {
 /// rows on a near tie. Writes slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
 pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts: []u32) f32 {
     const n = p.len;
-    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS);
+    std.debug.assert(n >= 1 and n <= GROUP_SLOTS);
     var picks: [MAX_GROUP_ROWS]u8 = undefined;
     var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
-    const m = groupPicks(p, picks[0 .. MAX_GROUP_ROWS - n], &tokens);
+    const m = groupPicks(p, picks[0 .. groupRowLimit(n) - n], &tokens);
     var best: f32 = 0;
     for (0..m + 1) |x| best = @max(best, tokens[x] / costs[n + x]);
     var chosen: usize = 0;
@@ -224,10 +230,10 @@ pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts:
 /// slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
 pub fn chooseGroupRowsAt(p: []const []const f32, extra: []const f32, rate: f32, drafts: []u32) f32 {
     const n = p.len;
-    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS and extra.len >= 1);
+    std.debug.assert(n >= 1 and n <= GROUP_SLOTS and extra.len >= 1);
     var picks: [MAX_GROUP_ROWS]u8 = undefined;
     var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
-    const m = groupPicks(p, picks[0..@min(MAX_GROUP_ROWS - n, extra.len - 1)], &tokens);
+    const m = groupPicks(p, picks[0..@min(groupRowLimit(n) - n, extra.len - 1)], &tokens);
     var chosen: usize = 0;
     for (1..m + 1) |x| {
         if (tokens[x] - rate * extra[x] > tokens[chosen] - rate * extra[chosen]) chosen = x;
@@ -240,6 +246,21 @@ pub fn chooseGroupRowsAt(p: []const []const f32, extra: []const f32, rate: f32, 
 /// A forced draft depth's verify plan (the `dspark-force-depth` diag, in place of `chooseGroupRows`): slot k verifies
 /// min(`depth`, its `p[k].len` drafts) drafts. Returns the rows in all, the slots' `t1` rows included.
 pub fn forcedGroupRows(p: []const []const f32, depth: u32, drafts: []u32) usize {
+    std.debug.assert(p.len <= GROUP_SLOTS);
+    if (p.len > BASE_SLOTS) {
+        // Give every slot its first draft before buying a second, skipping exhausted slots.
+        @memset(drafts, 0);
+        var rows = p.len;
+        for (0..@min(depth, MAX_DRAFTS)) |j| {
+            for (p, drafts) |pk, *d| {
+                if (rows == WIDE_GROUP_ROWS) return rows;
+                if (j >= pk.len) continue;
+                d.* += 1;
+                rows += 1;
+            }
+        }
+        return rows;
+    }
     var rows: usize = 0;
     for (p, drafts) |pk, *d| {
         d.* = @min(depth, @as(u32, @intCast(pk.len)));
@@ -356,7 +377,7 @@ pub const BucketCost = struct {
         return ROWS.len - 1;
     }
 
-    /// The verify's ms over `slots` slots (at most 16) and `rows` rows in all.
+    /// The verify's ms over `slots` slots and `rows` rows in all.
     pub fn verifyMs(self: *const BucketCost, slots: usize, rows: usize) f32 {
         const r: f32 = @floatFromInt(rows);
         const at16 = if (rows <= ROWS[0]) self.knot(0) - PER_ROW * (@as(f32, @floatFromInt(ROWS[0])) - r) else blk: {
@@ -366,7 +387,7 @@ pub const BucketCost = struct {
             const slope = (self.knot(hi) - self.knot(lo)) / @as(f32, @floatFromInt(ROWS[hi] - ROWS[lo]));
             break :blk self.knot(hi) + slope * (r - @as(f32, @floatFromInt(ROWS[hi])));
         };
-        return at16 - (PER_STATE - PER_ROW) * @as(f32, @floatFromInt(16 -| slots));
+        return at16 - (PER_STATE - PER_ROW) * (16 - @as(f32, @floatFromInt(slots)));
     }
 
     /// The draft's ms for `staged` slots (none: no draft).
@@ -575,7 +596,7 @@ pub const RoundRate = struct {
 };
 
 /// Slots one measured group table prices (a DeepSeek-V4.1 group round's states).
-pub const GROUP_SLOTS = 16;
+pub const GROUP_SLOTS = 32;
 
 /// What a DeepSeek-V4.1 DSpark group round costs on a tensor pair (`dsv41-group-costs`), in ms: its plain step by the
 /// slots it holds, what the draft rows it verifies past one a slot add, and the draft by the slots it stages and its
@@ -583,7 +604,7 @@ pub const GROUP_SLOTS = 16;
 /// the group's rate (its rows are priced at it) and the group's own backoff: whether the group drafts at all.
 pub const GroupMeasured = struct {
     /// Draft rows a round can add past one a slot.
-    pub const EXTRA = MAX_GROUP_ROWS - GROUP_SLOTS;
+    pub const EXTRA = MAX_GROUP_ROWS - BASE_SLOTS;
     /// Rounds between two info lines.
     pub const LOG_ROUNDS: u32 = 64;
 
@@ -766,7 +787,7 @@ pub fn chooseRowsAt(p: []const f32, costs: *const Costs, rate: f32) Choice {
 pub const WIDE_BUCKETS = [_]u32{ 24, 32, 48, 64 };
 
 /// Slots one bucket plan takes.
-pub const PLAN_SLOTS = 32;
+pub const PLAN_SLOTS = GROUP_SLOTS;
 
 /// A group round's verify (`planBuckets`): its rows in all and the bucket that holds them, the slots it stages, its
 /// expected tokens and ms (draft included).
@@ -2062,4 +2083,44 @@ test "GroupMeasured: by text kind at 16 users: code at forced depth 2's rate, pr
     for (mixed[8..]) |*m| m.* = PROSE3;
     const m = groupMean(.{ .means = mixed }, null);
     try testing.expect(m > forced2(mixed) and m > 1.05 * GROUP_PLAIN);
+}
+
+test "dsv41 group slots: prices extrapolate past 16 and each new width learns" {
+    var gm: GroupMeasured = .{};
+    for (16..33) |n| {
+        const slots: f32 = @floatFromInt(n);
+        try testing.expectApproxEqAbs(12 + 2.35 * slots, gm.plainMs(n), 0.001);
+        try testing.expectApproxEqAbs(3.3 + 0.5 * slots, gm.draftMs(n, 5), 0.001);
+    }
+    for (17..33) |n| {
+        const plain = gm.plainMs(n);
+        const draft = gm.draftMs(n, 5);
+        for (0..2) |_| {
+            gm.sample(n, n, plain * 1.2);
+            gm.sampleDraft(n, 5, draft * 1.2);
+        }
+        try testing.expect(gm.plainMs(n) > plain);
+        try testing.expect(gm.draftMs(n, 5) > draft);
+    }
+}
+
+test "dsv41 group slots: price only the available verify rows, preserving the 16-slot path" {
+    const p: [32][]const f32 = @splat(&.{ 0.99, 0.99, 0.99, 0.99, 0.99 });
+    const extra: [GroupMeasured.EXTRA + 1]f32 = @splat(0);
+    const costs: GroupCosts = @splat(1);
+    var out: [32]u32 = undefined;
+    for ([_]usize{ 16, 17, 31, 32 }) |n| {
+        const limit: usize = if (n == 16) 96 else 64;
+        const drafts = out[0..n];
+        try testing.expectEqual(limit, forcedGroupRows(p[0..n], 5, drafts));
+        if (n == 32) for (drafts) |count| try testing.expectEqual(1, count);
+        _ = chooseGroupRowsAt(p[0..n], &extra, 0.1, drafts);
+        var total = n;
+        for (drafts) |count| total += count;
+        try testing.expectEqual(limit, total);
+        _ = chooseGroupRows(p[0..n], &costs, drafts);
+        total = n;
+        for (drafts) |count| total += count;
+        try testing.expect(total <= limit and total >= limit - 2);
+    }
 }

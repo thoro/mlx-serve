@@ -326,7 +326,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(ctx.tp_size == 2), .pair_line = ctx.tp_size == 2, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(ctx.tp_size == 2), .group_limit = try dsv41.groupLimit(), .pair_line = ctx.tp_size == 2, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
@@ -562,7 +562,7 @@ fn variantRefused() Verdict {
 /// where the module runs no batch (a Thunderbolt pair, a streamed bank, an open verify, a slot starting at 0).
 fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const n = f.slots.len;
-    if (n == 0 or n > max_batch or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
+    if (n == 0 or n > m.mdl.group_limit or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
         return Verdict.refuse(.unsupported, "deepseek_v41: a batch is one host token per slot");
     var specs: [max_batch]?ablation.Spec = undefined;
     for (&specs) |*sp| sp.* = null;
@@ -591,7 +591,7 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     return .ok;
 }
 
-const max_batch = 16;
+const max_batch = dsv41.group_slots;
 
 /// `slot`'s live state and its identity: the module's own when the slot owns it, else the one parked for it.
 fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {

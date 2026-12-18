@@ -60,7 +60,7 @@ pub fn dsv41States(xfm: *const Transformer, ctxs: []const *ForwardCtx, states: [
     return v41plugin.slotStates(b.model, slots[0..ctxs.len], states, gens);
 }
 
-const max_dsv41_group = 16;
+const max_dsv41_group = @import("../../../plugins/deepseek_v41/deepseek_v41.zig").group_slots;
 
 /// Whether `table` is the plugin named `name`. By name: under `-Dunits` the served table is the plugin unit's export,
 /// and this unit's copy of it sits at another address.

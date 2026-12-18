@@ -195,6 +195,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     while (start < batchable_n) {
         var end = start + 1;
         while (end < batchable_n and batchable_buf[end].model == batchable_buf[start].model) end += 1;
+        if (dspark_group.slotLimit(batchable_buf[start])) |limit| end = start + dspark_group.groupSize(end - start, limit);
         var group = batchable_buf[start..end];
         // Cap the group by padding waste: the batched kernel pads every slot's
         // KV to the longest in the group, so one long-context stream would make

@@ -2,11 +2,12 @@
 const std = @import("std");
 
 pub const Previous = struct {
-    ids: [16]u64 = @splat(0),
+    ids: [@import("dspark_group.zig").MAX_SLOTS]u64 = @splat(0),
+    n: usize = 0,
     end: i64 = 0,
 
-    pub fn interval(p: Previous, ids: [16]u64, now: i64) i64 {
-        return if (p.end != 0 and std.mem.eql(u64, &p.ids, &ids)) now - p.end else -1;
+    pub fn interval(p: *const Previous, ids: []const u64, now: i64) i64 {
+        return if (p.end != 0 and std.mem.eql(u64, p.ids[0..p.n], ids)) now - p.end else -1;
     }
 };
 
@@ -60,12 +61,13 @@ pub const Worker = struct {
 
 test "dsv41 tick times count only consecutive groups with the same requests" {
     var prev: Previous = .{};
-    var ids: [16]u64 = @splat(1);
-    try std.testing.expectEqual(-1, prev.interval(ids, 10));
-    prev = .{ .ids = ids, .end = 30 };
-    try std.testing.expectEqual(17, prev.interval(ids, 47));
-    ids[12] += 1;
-    try std.testing.expectEqual(-1, prev.interval(ids, 47));
+    var ids: [32]u64 = @splat(1);
+    try std.testing.expectEqual(-1, prev.interval(&ids, 10));
+    prev = .{ .ids = ids, .n = ids.len, .end = 30 };
+    try std.testing.expectEqual(-1, prev.interval(ids[0..16], 47));
+    try std.testing.expectEqual(17, prev.interval(&ids, 47));
+    ids[31] += 1;
+    try std.testing.expectEqual(-1, prev.interval(&ids, 47));
 }
 
 test "dsv41 tick times separate the worker's message waits from the two calls" {

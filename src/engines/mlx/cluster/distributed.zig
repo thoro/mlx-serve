@@ -764,6 +764,12 @@ const Plan = struct {
     stages: bool = false,
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
+    group_limit: usize = dsv41_mod.default_group_slots,
+
+    // The reserved word was zero on peers that only serve 16 slots.
+    fn slotWord(p: Plan) i32 {
+        return if (p.group_limit == dsv41_mod.default_group_slots) 0 else @intCast(p.group_limit);
+    }
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -777,7 +783,7 @@ const Plan = struct {
     }
     /// The plan's last message: the copy's `modelIdentity` and DeepSeek-V4.1's tensor settings.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), @intFromBool(p.head8), p.moe_rows, 0 };
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.tensor.word(), @intFromBool(p.head8), p.moe_rows, p.slotWord() };
     }
     /// `idMsg` as a worker reads it: the settings into `p`, the identity back. A cap past this build's fused MoE is
     /// refused.
@@ -788,6 +794,8 @@ const Plan = struct {
         p.tensor = try dsv41_mod.TpPlan.parse(m[4]);
         p.head8 = m[5] != 0;
         p.moe_rows = @intCast(m[6]);
+        if (m[7] < 0 or m[7] > dsv41_mod.group_slots) return error.DistBadMessage;
+        p.group_limit = if (m[7] == 0) dsv41_mod.default_group_slots else @intCast(m[7]);
         return @as(u64, @as(u32, @bitCast(m[1]))) | @as(u64, @as(u32, @bitCast(m[2]))) << 32;
     }
     fn sendOne(p: Plan, link: *const Link, dst: u32, name: []const u8, id: u64) !void {
@@ -1771,7 +1779,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool, size: usize) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .tensor = try dsv41_mod.TpPlan.forLeader(size == 2), .head8 = dsv41_mod.head8Wanted(), .moe_rows = dsv41_mod.tp_moe_cap, .group_limit = try dsv41_mod.groupLimit() };
 }
 
 const EngramStatus = enum(i32) {
@@ -1779,12 +1787,13 @@ const EngramStatus = enum(i32) {
     split_off,
     wrong_part,
     invalid,
+    slot_mismatch,
 
-    fn message(self: EngramStatus, rank: u32) Msg {
-        return .{ OP_DSV41_ENGRAM, @backingInt(self), @intCast(rank), 0, 0, 0, 0, 0 };
+    fn message(self: EngramStatus, rank: u32, slots: i32) Msg {
+        return .{ OP_DSV41_ENGRAM, @backingInt(self), @intCast(rank), slots, 0, 0, 0, 0 };
     }
 
-    fn check(message_in: Msg) !void {
+    fn check(message_in: Msg, slots: i32) !void {
         if (message_in[0] == MAGIC) {
             const reason: []const u8 = switch (message_in[1]) {
                 NOT_FOUND => "model missing",
@@ -1795,6 +1804,10 @@ const EngramStatus = enum(i32) {
             return error.DistWorkerLoadFailed;
         }
         if (message_in[0] != OP_DSV41_ENGRAM) return error.DistBadMessage;
+        if (message_in[1] == @backingInt(EngramStatus.slot_mismatch) or message_in[3] != slots) {
+            log.err("[dist] rank {d}: DeepSeek-V4.1 group slot limit differs from the load plan\n", .{message_in[2]});
+            return error.DistProtocolMismatch;
+        }
         const err = switch (message_in[1]) {
             @backingInt(EngramStatus.ok) => return,
             @backingInt(EngramStatus.split_off) => error.EngramCutRequiresSplit,
@@ -1834,25 +1847,25 @@ fn checkEngramTables(config: anytype, dir: []const u8, rank: u32, split: ?Shard)
 
 fn sendDsv41Plan(link: *const Link, config: *const model_mod.ModelConfig, dir: []const u8, pl: Plan) !u64 {
     const id = try pl.send(link, dir);
-    try agreeEngram(link, engramStatus(config, dir, pl, 0, link.size), recvMsg, sendMsg);
+    try agreeEngram(link, engramStatus(config, dir, pl, 0, link.size), pl.slotWord(), recvMsg, sendMsg);
     return id;
 }
 
 /// Drain every header verdict and return the first refusal to all waiting workers before loading weights.
-fn agreeEngram(link: anytype, local: EngramStatus, comptime receive: anytype, comptime send: anytype) !void {
-    var result = local.message(0);
+fn agreeEngram(link: anytype, local: EngramStatus, slots: i32, comptime receive: anytype, comptime send: anytype) !void {
+    var result = local.message(0, slots);
     var waiting: [max_ranks]bool = @splat(false);
     for (1..link.size) |k| {
         const reply = try receive(link, @intCast(k));
         // A worker that failed to find or parse its copy sent a load failure and has no receive posted.
         waiting[k] = reply[0] == OP_DSV41_ENGRAM;
         if (result[0] == OP_DSV41_ENGRAM and result[1] == 0) {
-            result = reply;
+            result = if (waiting[k] and reply[3] != slots) EngramStatus.slot_mismatch.message(@intCast(k), slots) else reply;
             result[2] = @intCast(k);
         }
     }
     for (1..link.size) |k| if (waiting[k]) try send(link, result, @intCast(k));
-    try EngramStatus.check(result);
+    try EngramStatus.check(result, slots);
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2031,15 +2044,23 @@ fn tpPipeWanted(link: *const Link) bool {
     return bellMask(&link.bells, link.size) == allBells(link.size);
 }
 
+fn tpGroupCount(msg: Msg, limit: usize) !usize {
+    const n = std.math.cast(usize, msg[1]) orelse return error.DistBadMessage;
+    if (n == 0 or n > limit) return error.DistBadMessage;
+    return n;
+}
+
 fn tpBatchHeader(states: usize, rows: usize, verify: bool, picks: ?dsv41_mod.HeadPicks) Msg {
-    const slots = if (picks) |p| p.slots else [2]u16{ 0, 0 };
-    return .{ OP_DSV41_TP_BATCH, @intCast(states), @intCast(rows), @intFromBool(verify), @intFromBool(picks != null), slots[0], slots[1], 0 };
+    const slots = if (picks) |p| p.slots else [2]u32{ 0, 0 };
+    return .{ OP_DSV41_TP_BATCH, @intCast(states), @intCast(rows), @intFromBool(verify), @intFromBool(picks != null), @bitCast(slots[0]), @bitCast(slots[1]), 0 };
 }
 
 /// A set of slot bits has one vocabulary mask in the batch payload, in header order.
 fn tpBatchPicks(msg: Msg) !?dsv41_mod.HeadPicks {
     if (msg[4] == 0) return null;
-    return .{ .slots = .{ std.math.cast(u16, msg[5]) orelse return error.DistBadMessage, std.math.cast(u16, msg[6]) orelse return error.DistBadMessage } };
+    const slots = [2]u32{ @bitCast(msg[5]), @bitCast(msg[6]) };
+    if (msg[1] < 1 or msg[1] > dsv41_mod.group_slots or @clz(slots[0] | slots[1]) < 32 - msg[1]) return error.DistBadMessage;
+    return .{ .slots = slots };
 }
 
 /// Host: one batched step over the states `gens`, each at its position `p0s[k]` with its ids `chunks[k]`.
@@ -2079,9 +2100,9 @@ fn dsv41DraftShard(io: std.Io, config: *const model_mod.ModelConfig, model_dir: 
 fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void {
     const self = try tpPeer();
     noteTpStep(p0s[0], 0);
-    var chunks: [dsv41_mod.region_rows][]const u32 = undefined;
+    var chunks: [dsv41_mod.group_slots][]const u32 = undefined;
     for (chunks[0..t1s.len], t1s) |*ch, *t| ch.* = t[0..1];
-    var body: [tpBatchLen(dsv41_mod.region_rows, dsv41_mod.region_rows)]i32 = undefined;
+    var body: [tpBatchLen(dsv41_mod.group_slots, dsv41_mod.group_slots)]i32 = undefined;
     const len = tpBatchLen(gens.len, gens.len);
     tpBatchPack(body[0..len], gens, p0s, chunks[0..gens.len]);
     const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
@@ -2092,8 +2113,8 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
 /// Host: a group round kept its states `gens` up to `p0s[k]`; the workers follow their verifies there now.
 fn dsv41TpCommit(gens: []const u64, p0s: []const usize) anyerror!void {
     const self = try tpPeer();
-    var chunks: [dsv41_mod.region_rows][]const u32 = @splat(&.{});
-    var body: [tpBatchLen(dsv41_mod.region_rows, 0)]i32 = undefined;
+    var chunks: [dsv41_mod.group_slots][]const u32 = @splat(&.{});
+    var body: [tpBatchLen(dsv41_mod.group_slots, 0)]i32 = undefined;
     const len = tpBatchLen(gens.len, 0);
     tpBatchPack(body[0..len], gens, p0s, chunks[0..gens.len]);
     const a = mlx.mlx_array_new_data(&body, &[_]c_int{@intCast(len)}, 1, .int32);
@@ -2276,7 +2297,7 @@ test "dsv41 head argmax gather batch header carries the result and plain-slot ma
     const stock: Msg = .{ OP_DSV41_TP_BATCH, 16, 48, 1, 0, 0, 0, 0 };
     try std.testing.expectEqual(stock, tpBatchHeader(16, 48, true, null));
     try std.testing.expect(try tpBatchPicks(stock) == null);
-    for ([_][2]u16{ .{ 0, 0 }, .{ 0x8001, 0 }, .{ 0x8021, 0x108 } }) |slots| {
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0x8001, 0 }, .{ 0x8021, 0x108 } }) |slots| {
         const msg = tpBatchHeader(16, 48, true, .{ .slots = slots });
         try std.testing.expectEqual(slots, (try tpBatchPicks(msg)).?.slots);
     }
@@ -2422,7 +2443,7 @@ fn noteRoundTrip(us: i64) void {
 /// What a worker of a group of `size` loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group
 /// from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8, size: usize) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tensor = pl.tensor, .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .group_limit = pl.group_limit, .pack_dir = if (pl.mode == .tensor) dir else null, .pair_line = pl.mode == .tensor and size == 2 };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -2534,15 +2555,15 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 steps += 1;
             },
             OP_DSV41_TP_BATCH => {
-                const n: usize = @intCast(msg[1]);
-                const rows: usize = @intCast(msg[2]);
+                const n = try tpGroupCount(msg, m.group_limit);
+                const rows = std.math.cast(usize, msg[2]) orelse return error.DistBadMessage;
+                if (rows < n or rows > dsv41_mod.batchRowLimit(n)) return error.DistBadMessage;
                 const sent = try queuedRecv(link, &.{@intCast(tpBatchLen(n, rows))}, .int32, 0);
                 defer _ = mlx.mlx_array_free(sent);
                 const body = (mlx.mlx_array_data_int32(sent) orelse return error.NoData)[0..tpBatchLen(n, rows)];
-                var gens: [dsv41_mod.region_rows]u64 = undefined;
-                var p0s: [dsv41_mod.region_rows]usize = undefined;
-                var chunks: [dsv41_mod.region_rows][]const u32 = undefined;
-                if (n == 0 or n > gens.len) return error.DistBadMessage;
+                var gens: [dsv41_mod.group_slots]u64 = undefined;
+                var p0s: [dsv41_mod.group_slots]usize = undefined;
+                var chunks: [dsv41_mod.group_slots][]const u32 = undefined;
                 for (0..n) |k| {
                     const e = tpBatchState(body, n, k);
                     gens[k] = e.gen;
@@ -2559,7 +2580,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 };
                 try dsv41_mod.tpWorkerBatch(m, allocator, &parked, gens[0..n], p0s[0..n], chunks[0..n], msg[3] != 0, picks);
                 if (trace) {
-                    if (n != 16 or msg[3] == 0) {
+                    if (n < dsv41_mod.default_group_slots or msg[3] == 0) {
                         tick = .{};
                     } else if (tick.batch(received, io_util.nowUsMonotonic(io), rows)) |t| {
                         log.info("[dspark-group] worker_us rows={d} staged={d} tail={d} commit={d} bell={d} draft={d} next={d} build={d}\n", .{ t.rows, t.staged, t.tail, t.commit, t.bell, t.draft, t.next, t.build });
@@ -2568,14 +2589,13 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 steps += 1;
             },
             OP_DSV41_TP_DRAFT => {
-                const n: usize = @intCast(msg[1]);
-                if (n == 0 or n > dsv41_mod.region_rows) return error.DistBadMessage;
+                const n = try tpGroupCount(msg, m.group_limit);
                 const sent = try queuedRecv(link, &.{@intCast(tpBatchLen(n, n))}, .int32, 0);
                 defer _ = mlx.mlx_array_free(sent);
                 const body = (mlx.mlx_array_data_int32(sent) orelse return error.NoData)[0..tpBatchLen(n, n)];
-                var gens: [dsv41_mod.region_rows]u64 = undefined;
-                var p0s: [dsv41_mod.region_rows]usize = undefined;
-                var t1s: [dsv41_mod.region_rows]u32 = undefined;
+                var gens: [dsv41_mod.group_slots]u64 = undefined;
+                var p0s: [dsv41_mod.group_slots]usize = undefined;
+                var t1s: [dsv41_mod.group_slots]u32 = undefined;
                 for (0..n) |k| {
                     const e = tpBatchState(body, n, k);
                     if (e.ids.len != 1) return error.DistBadMessage;
@@ -2588,13 +2608,12 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 if (trace) tick.draft(received, io_util.nowUsMonotonic(io), n);
             },
             OP_DSV41_TP_COMMIT => {
-                const n: usize = @intCast(msg[1]);
-                if (n == 0 or n > dsv41_mod.region_rows) return error.DistBadMessage;
+                const n = try tpGroupCount(msg, m.group_limit);
                 const sent = try queuedRecv(link, &.{@intCast(tpBatchLen(n, 0))}, .int32, 0);
                 defer _ = mlx.mlx_array_free(sent);
                 const body = (mlx.mlx_array_data_int32(sent) orelse return error.NoData)[0..tpBatchLen(n, 0)];
-                var gens: [dsv41_mod.region_rows]u64 = undefined;
-                var p0s: [dsv41_mod.region_rows]usize = undefined;
+                var gens: [dsv41_mod.group_slots]u64 = undefined;
+                var p0s: [dsv41_mod.group_slots]usize = undefined;
                 for (0..n) |k| {
                     const e = tpBatchState(body, n, k);
                     if (e.ids.len != 0) return error.DistBadMessage;
@@ -2990,8 +3009,8 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     }
     if (config.isDsv41()) {
         const verdict = engramStatus(&config, dir, pl, link.rank, link.size);
-        try sendMsg(link, verdict.message(link.rank), 0);
-        EngramStatus.check(try recvMsg(link, 0)) catch return true;
+        try sendMsg(link, verdict.message(link.rank, pl.slotWord()), 0);
+        EngramStatus.check(try recvMsg(link, 0), pl.slotWord()) catch return true;
         return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
             log.err("[dist] worker: {s}\n", .{@errorName(err)});
             return err;
@@ -5323,7 +5342,7 @@ test "tensor inline masks: the batch and both plain-slot masks arrive over the b
     chunks[0] = &.{11};
     chunks[1] = &.{12};
     const reps = if (env.get(.DSV41_DEC_UBENCH) != null) @as(usize, 129) else 3;
-    for ([_][2]u16{ .{ 1, 0 }, .{ 1, 2 } }) |bits| {
+    for ([_][2]u32{ .{ 1, 0 }, .{ 1, 2 } }) |bits| {
         var send_ns: [129]u64 = undefined;
         var recv_ns: [129]u64 = undefined;
         for (0..reps) |i| {
@@ -5396,9 +5415,9 @@ test "dist: Engram cut load checks the plan on each copy before the group procee
     pl.tensor.engram_split = false;
     try std.testing.expectEqual(.ok, engramStatus(&cfg, dir, pl, 1, 2));
     try dist_cut.cutTestEngram(td.dir, 1);
-    try std.testing.expectError(error.EngramCutRequiresSplit, EngramStatus.check(engramStatus(&cfg, dir, pl, 1, 2).message(1)));
+    try std.testing.expectError(error.EngramCutRequiresSplit, EngramStatus.check(engramStatus(&cfg, dir, pl, 1, 2).message(1, 0), 0));
     pl.tensor.engram_split = true;
-    try std.testing.expectError(error.EngramCutPartMismatch, EngramStatus.check(engramStatus(&cfg, dir, pl, 0, 2).message(0)));
+    try std.testing.expectError(error.EngramCutPartMismatch, EngramStatus.check(engramStatus(&cfg, dir, pl, 0, 2).message(0, 0), 0));
     try std.testing.expectEqual(.wrong_part, engramStatus(&cfg, dir, pl, 1, 4));
     try std.testing.expectEqual(.ok, engramStatus(&cfg, dir, pl, 1, 2));
 }
@@ -5420,13 +5439,85 @@ test "dist: Engram cut load drains all ranks and broadcasts a refusal from eithe
         }
     };
     for ([_]EngramStatus{ .split_off, .ok }) |local| {
-        var link = Mock{ .replies = .{ EngramStatus.wrong_part.message(1), EngramStatus.ok.message(2) } };
+        var link = Mock{ .replies = .{ EngramStatus.wrong_part.message(1, 0), EngramStatus.ok.message(2, 0) } };
         const want = if (local == .ok) error.EngramCutPartMismatch else error.EngramCutRequiresSplit;
-        try std.testing.expectError(want, agreeEngram(&link, local, Mock.recv, Mock.send));
-        for (link.sent) |msg| try std.testing.expectError(want, EngramStatus.check(msg.?));
+        try std.testing.expectError(want, agreeEngram(&link, local, 0, Mock.recv, Mock.send));
+        for (link.sent) |msg| try std.testing.expectError(want, EngramStatus.check(msg.?, 0));
     }
-    var absent = Mock{ .replies = .{ .{ MAGIC, NOT_FOUND, 0, 0, 0, 0, 0, 0 }, EngramStatus.ok.message(2) } };
-    try std.testing.expectError(error.DistWorkerLoadFailed, agreeEngram(&absent, .ok, Mock.recv, Mock.send));
+    var mixed = Mock{ .replies = .{ EngramStatus.ok.message(1, 32), EngramStatus.ok.message(2, 0) } };
+    try std.testing.expectError(error.DistProtocolMismatch, agreeEngram(&mixed, .ok, 32, Mock.recv, Mock.send));
+    for (mixed.sent, [_]i32{ 32, 0 }) |msg, slots| try std.testing.expectError(error.DistProtocolMismatch, EngramStatus.check(msg.?, slots));
+    var absent = Mock{ .replies = .{ .{ MAGIC, NOT_FOUND, 0, 0, 0, 0, 0, 0 }, EngramStatus.ok.message(2, 0) } };
+    try std.testing.expectError(error.DistWorkerLoadFailed, agreeEngram(&absent, .ok, 0, Mock.recv, Mock.send));
     try std.testing.expect(absent.sent[0] == null);
-    try std.testing.expectError(error.DistWorkerLoadFailed, EngramStatus.check(absent.sent[1].?));
+    try std.testing.expectError(error.DistWorkerLoadFailed, EngramStatus.check(absent.sent[1].?, 0));
+}
+
+test "dsv41 group slots: the worker reads the high mask bit and rejects a mask past the group" {
+    var msg = tpBatchHeader(32, 64, true, .{});
+    msg[5] = std.math.minInt(i32);
+    msg[6] = 1 << 16;
+    const picks = (try tpBatchPicks(msg)).?;
+    try std.testing.expectEqual(msg, tpBatchHeader(32, 64, true, picks));
+    msg[1] = 31;
+    try std.testing.expectError(error.DistBadMessage, tpBatchPicks(msg));
+}
+
+test "dsv41 group slots: a load plan past the worker's capacity is refused" {
+    var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 43, .total = 43 }, .hidden = 4096, .experts = 256 };
+    var msg = pl.idMsg(42);
+    msg[7] = 33;
+    try std.testing.expectError(error.DistBadMessage, pl.takeId(msg));
+}
+
+test "dsv41 group slots: rank zero's load setting reaches the worker regardless of its environment" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 43, .hidden_size = 4096, .num_experts = 256 };
+    const t = std.testing;
+    const stock = env.override(.MLX_SERVE_DIAG, null);
+    defer stock.restore();
+    const base = try dsv41TensorPlan(&cfg, true, 2);
+    try t.expectEqual(0, base.idMsg(42)[7]);
+    for ([_][:0]const u8{ "dsv41-group-slots=0", "dsv41-group-slots=33", "dsv41-group-slots=invalid" }) |diag| {
+        const bad = env.override(.MLX_SERVE_DIAG, diag);
+        defer bad.restore();
+        try t.expectError(error.InvalidGroupSlots, dsv41TensorPlan(&cfg, true, 2));
+    }
+    for ([_][:0]const u8{ "dsv41-group-slots=17", "dsv41-group-slots=31", "dsv41-group-slots=32" }, [_]usize{ 17, 31, 32 }) |diag, n| {
+        const sent = blk: {
+            const on = env.override(.MLX_SERVE_DIAG, diag);
+            defer on.restore();
+            break :blk try dsv41TensorPlan(&cfg, true, 2);
+        };
+        var got = try Plan.parse(sent.msg(3));
+        try t.expectEqual(42, try got.takeId(sent.idMsg(42)));
+        try t.expectEqual(n, dsv41WorkerOpts(&cfg, got, "/m/V41", 2).group_limit);
+    }
+}
+
+test "dsv41 group slots: commit, draft, plain and verify payloads round-trip through slot 32" {
+    const t = std.testing;
+    var gens: [32]u64 = undefined;
+    var pos: [32]usize = undefined;
+    var ids: [32][2]u32 = undefined;
+    var chunks: [32][]const u32 = undefined;
+    var body: [tpBatchLen(32, 64)]i32 = undefined;
+    for ([_]usize{ 17, 31, 32 }) |n| for (0..3) |width| {
+        const msg = tpBatchHeader(n, n * width, width == 2, null);
+        try t.expectEqual(n, try tpGroupCount(msg, 32));
+        try t.expectError(error.DistBadMessage, tpGroupCount(msg, n - 1));
+        for (0..n) |k| {
+            gens[k] = (1 << 35) + k;
+            pos[k] = 100 + k * k;
+            ids[k] = .{ @intCast(k), @intCast(42 + k) };
+            chunks[k] = ids[k][0..width];
+        }
+        const packed_body = body[0..tpBatchLen(n, n * width)];
+        tpBatchPack(packed_body, gens[0..n], pos[0..n], chunks[0..n]);
+        for (0..n) |k| {
+            const got = tpBatchState(packed_body, n, k);
+            try t.expectEqual(gens[k], got.gen);
+            try t.expectEqual(pos[k], got.p0);
+            try t.expectEqualSlices(u32, chunks[k], got.ids);
+        }
+    };
 }

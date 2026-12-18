@@ -704,7 +704,7 @@ test "deepseek_v41 CED encode interior: all_rows, pair and disabled CED never en
 
 /// Rank 0 and a worker of a tensor pair in one process, each holding the whole model (a sum is its own part): rank 0's
 /// step runs on the worker as it arrives, and every sum each rank builds is logged by its size.
-const TpLink = struct {
+pub const TpLink = struct {
     var w: *dsv41.Dsv41Model = undefined;
     var park: *dsv41.Parked = undefined;
     var on_worker = false;
@@ -719,8 +719,45 @@ const TpLink = struct {
         hooks.tp_step = &step;
     }
 
-    fn leave() void {
+    pub var slots: usize = 0;
+    pub var rows: usize = 0;
+
+    pub fn joinGroup(worker: *dsv41.Dsv41Model, parked: *dsv41.Parked) void {
+        join(worker, parked);
         const hooks = dsv41.clusterHooks();
+        hooks.tp_gather = &sum;
+        hooks.tp_draft = &draft;
+        hooks.tp_batch = &batch;
+        hooks.tp_commit = &commit;
+        hooks.tp_free = &free;
+    }
+
+    fn draft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerror!void {
+        try dsv41.tpWorkerDraft(w, testing.allocator, park, gens, p0s, t1s);
+    }
+
+    fn batch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41.HeadPicks) anyerror!void {
+        slots = gens.len;
+        rows = 0;
+        for (chunks) |ch| rows += ch.len;
+        try dsv41.tpWorkerBatch(w, testing.allocator, park, gens, p0s, chunks, verify, picks);
+    }
+
+    fn commit(gens: []const u64, p0s: []const usize) anyerror!void {
+        try dsv41.tpWorkerCommit(w, testing.allocator, park, gens, p0s);
+    }
+
+    fn free(gen: u64) void {
+        dsv41.tpWorkerFree(w, park, gen);
+    }
+
+    pub fn leave() void {
+        const hooks = dsv41.clusterHooks();
+        hooks.tp_gather = null;
+        hooks.tp_draft = null;
+        hooks.tp_batch = null;
+        hooks.tp_commit = null;
+        hooks.tp_free = null;
         hooks.tp_sum = null;
         hooks.tp_prompt = null;
         hooks.tp_step = null;

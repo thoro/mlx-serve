@@ -1900,3 +1900,183 @@ test "deepseek_v41 served: an ablated slot's admission promise carries its write
     try testing.expectEqual(@as(u64, (1 << 30) + 2 * 2 * rows.len * @sizeOf(f32)), s.memory_promised);
     pending.releasePromise(&h.sch, s);
 }
+
+test "deepseek_v41 served: group slots keep every verify row's bits through 32 slots" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
+    const sameWords = @import("../deepseek_v41/decode/fixture.zig").sameWords;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const table = &@import("../deepseek_v41/plugin.zig").table;
+    const stock = env.override(.MLX_SERVE_DIAG, null);
+    defer stock.restore();
+    const base = try Served.open(table, files, "");
+    defer base.close();
+    const enabled = env.override(.MLX_SERVE_DIAG, "dsv41-group-slots=32");
+    defer enabled.restore();
+    const wide = try Served.open(table, files, "");
+    defer wide.close();
+    const models = [_]*dsv41.Dsv41Model{ intree.dsv41(&base.xfm).?, intree.dsv41(&wide.xfm).? };
+    const N = 32;
+    var states: [2][N]dsv41.State = undefined;
+    var ptrs: [2][N]*dsv41.State = undefined;
+    var made: usize = 0;
+    defer for (0..made) |i| states[i / N][i % N].deinit();
+    for (models, &states, &ptrs) |m, *set, *ps| for (set, ps, 0..) |*st, *p, k| {
+        st.* = try dsv41.initState(m, a);
+        made += 1;
+        p.* = st;
+        var prompt: [40]u32 = undefined;
+        for (&prompt, 0..) |*id, j| id.* = @intCast((k * 7 + j * 13) % 90 + 2);
+        _ = mlx.mlx_array_free(try dsv41.extend(m, a, st, prompt[0 .. 5 + k], .last));
+    };
+    const gens: [N]u64 = @splat(0);
+    const keeps: [N]usize = @splat(0);
+    var ids: [N][6]u32 = undefined;
+    var chunks: [N][]const u32 = undefined;
+    for (&ids, &chunks, 0..) |*row, *ch, k| {
+        for (row, 0..) |*id, j| id.* = @intCast(1 + (13 * k + j) % 92);
+        ch.* = row[0..2];
+    }
+    try testing.expectError(error.Dsv41BatchUnsupported, dsv41.extendBatched(models[0], a, &ptrs[0], &gens, &chunks, true));
+    chunks[0] = ids[0][0..3];
+    try testing.expectError(error.Dsv41BatchUnsupported, dsv41.extendBatched(models[1], a, &ptrs[1], &gens, &chunks, true));
+    chunks[0] = ids[0][0..2];
+    for (1..N + 1) |n| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const got = try g.adopt(try dsv41.extendBatched(models[1], a, ptrs[1][0..n], gens[0..n], chunks[0..n], true));
+        // Keep both the selected states' chunks and the total row count identical, filling with unrelated states.
+        const count = @min(n, 16);
+        var start: usize = 0;
+        while (start < n) {
+            const take = if (n <= 16) n else @min(8, n - start);
+            var ref: [16]*dsv41.State = undefined;
+            var parts: [16][]const u32 = undefined;
+            var extra = 2 * (n - count);
+            for (0..count) |j| {
+                const k = (start + j) % n;
+                ref[j] = ptrs[0][k];
+                const add = if (j < take) 0 else @min(extra, 4);
+                parts[j] = ids[k][0 .. 2 + add];
+                extra -= add;
+            }
+            try testing.expectEqual(0, extra);
+            const want = try g.adopt(try dsv41.extendBatched(models[0], a, ref[0..count], gens[0..count], parts[0..count], true));
+            const mine = try g.sliceAxis(got, 0, @intCast(2 * start), @intCast(2 * (start + take)));
+            try testing.expect(try sameWords(mine, try g.sliceAxis(want, 0, 0, @intCast(2 * take))));
+            try dsv41.finishVerifyBatch(models[0], a, ref[0..count], keeps[0..count]);
+            start += take;
+        }
+        try dsv41.finishVerifyBatch(models[1], a, ptrs[1][0..n], keeps[0..n]);
+    }
+}
+
+test "deepseek_v41 served: group slots on two ranks follow mixed rounds, a copy, a departure and a join" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
+    const link = @import("../deepseek_v41/proof_test.zig").TpLink;
+    const group = @import("../../engines/mlx/spec/dspark_group.zig");
+    const Result = @import("../../engines/mlx/spec/drafter.zig").DrafterStepResult;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    const enabled = env.override(.MLX_SERVE_DIAG, "dsv41-group-slots=32,dspark-force-depth=3");
+    defer enabled.restore();
+    const table = &@import("../deepseek_v41/plugin.zig").table;
+    const p = try Served.open(table, files, "");
+    defer p.close();
+    const w = try Served.open(table, files, "");
+    defer w.close();
+    const host = intree.dsv41(&p.xfm).?;
+    const worker = intree.dsv41(&w.xfm).?;
+    var parked: dsv41.Parked = .init(a);
+    defer dsv41.dropParked(&parked);
+    link.joinGroup(worker, &parked);
+    defer link.leave();
+    // TpLink mirrors full weights, so the gather sees one complete vocabulary on each rank.
+    const ranks = [_]*dsv41.Dsv41Model{ host, worker };
+    for (ranks, 0..) |m, rank| {
+        m.tp = .{ .rank = @intCast(rank), .size = 2 };
+        m.head_part = .{ .lin = m.head, .lo = 0, .hi = m.vocab, .rows = m.vocab, .size = 1 };
+        m.draft_shard = true;
+        m.commit_early = true;
+    }
+    defer for (ranks) |m| {
+        m.tp = null;
+        m.head_part = null;
+        m.draft_shard = false;
+    };
+    var tok: Tokenizer = undefined;
+    const gens = try arena.allocator().alloc(Generator, 33);
+    var slots: [33]Slot = undefined;
+    var ptrs: [33]*Generator = undefined;
+    var prompts: [33][39]u32 = undefined;
+    var ctxs: [33]*ForwardCtx = undefined;
+    var first: usize = 0;
+    var made: usize = 0;
+    defer for (slots[first..made], gens[first..made]) |*s, *gen| {
+        gen.deinit(a);
+        s.kv.deinit();
+    };
+    var ids: [32]u64 = undefined;
+    var states: [32]*dsv41.State = undefined;
+    const allocs: [32]std.mem.Allocator = @splat(a);
+    for ([_]usize{ 17, 31, 32, 33 }) |end| {
+        if (end == 33) {
+            gens[0].deinit(a);
+            slots[0].kv.deinit();
+            first = 1;
+            try testing.expect(!parked.contains(ids[0]));
+        }
+        while (made < end) : (made += 1) {
+            const k = made;
+            const prompt = prompts[k][0..if (k == 0) 39 else 5 + k];
+            for (prompt, 0..) |*t, j| t.* = @intCast(if (k == 0) 2 + j % 24 else (k * 7 + j * 13) % 90 + 2);
+            const s = &slots[k];
+            try s.init();
+            const sampling: SamplingParams = .{ .temperature = if (k % 2 == 0) 0 else 0.6, .seed = k + 1 };
+            gens[k] = Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, 64, sampling, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
+                s.kv.deinit();
+                return e;
+            };
+            if (k == 0) gens[k].next_token_id = prompt[15];
+            ptrs[k] = &gens[k];
+            ctxs[k] = &gens[k].ctx;
+        }
+        const n = end - first;
+        var out: [32]Result = undefined;
+        link.slots = 0;
+        try group.moduleGroupRound(ptrs[first..end], allocs[0..n], out[0..n]);
+        defer for (out[0..n]) |r| a.free(r.tokens);
+        try testing.expectEqual(n, link.slots);
+        try testing.expectEqual(64, link.rows);
+        if (end == 17) try testing.expectEqual(1, gens[0].dspark_copies);
+        try testing.expect(intree.dsv41States(&p.xfm, ctxs[first..end], states[0..n], ids[0..n]));
+        for (states[0..n], ids[0..n], first..end) |st, id, k| {
+            const remote = if (worker.state_gen == id) &worker.dec_state.? else parked.getPtr(id).?;
+            try testing.expectEqual(k % 2 == 1, gens[k].dspark_stochastic);
+            try testing.expectEqual(gens[k].ctx.cache.step, st.n);
+            try testing.expectEqual(st.n, remote.n);
+            try testing.expect(try @import("../deepseek_v41/decode/fixture.zig").sameWords(st.mh, remote.mh));
+        }
+    }
+    var offsets: [32]u32 = undefined;
+    for (&offsets, ctxs[1..]) |*off, c| off.* = @intCast(c.cache.step);
+    const tokens: [32]u32 = @splat(7);
+    const rows = try driver.forwardBatched(&p.xfm, p.xfm.plugin.?, &tokens, ctxs[1..], &offsets, null);
+    defer p.xfm.allocator.free(rows);
+    defer for (rows) |row| {
+        _ = mlx.mlx_array_free(row);
+    };
+    try testing.expectEqual(32, link.slots);
+    try testing.expectEqual(32, link.rows);
+}

@@ -22,6 +22,7 @@ const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
+const dspark_group = @import("spec/dspark_group.zig");
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
 const runPrefill = @import("prefill.zig").runPrefill;
@@ -201,6 +202,14 @@ fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn 
     return run.ran;
 }
 
+/// Keep the usual drain and recruitment width unless a wider V4.1 group is waiting.
+fn pendingWidth(pending: []const *Slot) usize {
+    if (pending.len > dspark_group.default_slots) for (pending) |s| {
+        if ((dspark_group.slotLimit(s) orelse 0) > dspark_group.default_slots) return dspark_group.MAX_SLOTS;
+    };
+    return dspark_group.default_slots;
+}
+
 /// Whether a pending `slot` joins the batched prefill `lead` opened.
 fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot) bool {
     if (slot.cancelled.load(.acquire) or slotSingleFlight(sch.no_batched_decode, slot) or warm_requests.liveSlot(sch) != null) return false;
@@ -317,7 +326,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
     var ran = mode == .yield and drainSideQueues(sch);
-    var to_prefill: [16]*Slot = undefined;
+    var to_prefill: [sch.prefilling.len]*Slot = undefined;
+    var capacity: usize = undefined;
     var n_prefill: usize = 0;
     {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -351,11 +361,12 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
             n_live += 1;
         }
-        var cand_buf: [32]AdmitCand = undefined;
+        var cand_buf: [to_prefill.len]AdmitCand = undefined;
         const n_cands = @min(sch.pending.items.len, cand_buf.len);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
         }
+        capacity = pendingWidth(sch.pending.items[0..n_cands]);
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
         if (warm_requests.liveSlot(sch)) |warm| {
@@ -366,7 +377,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
                 n_admit = admitPendingTick(&alone, live_buf[0..n_live], &admit_idx);
                 admit_idx[0] = i;
             }
-        } else n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
+        } else n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], admit_idx[0..capacity]);
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
             _ = to_prefill[n_prefill].in_pass.fetchAdd(1, .acq_rel);
@@ -427,7 +438,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 2. Prefill each pending slot (heavy; mlx ops on this thread).
     //    The inference thread is the sole mlx caller post-cleanup, so
     //    no per-tick stream rebind / mutex coexistence is needed.
-    if (n_prefill > 0 and prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group)) ran = true;
+    if (n_prefill > 0 and prefillBatch(sch, to_prefill[0..capacity], n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group)) ran = true;
 
     // 3. Build active-list snapshot (skip cancelled / finished / errored).
     var active: std.ArrayList(*Slot) = .empty;
@@ -978,4 +989,28 @@ test "a slot held past the bound runs although small requests keep arriving" {
     }
     try testing.expect(Stub.w_ran);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
+}
+
+test "dsv41 group slots: a tick has room to admit 32 waiting requests in order" {
+    const v41 = @import("../../plugins/deepseek_v41/plugin.zig");
+    var mdl: v41.Module = undefined;
+    var plugin: v41.Model = undefined;
+    plugin.mdl = &mdl;
+    var bound: @import("plugin/driver.zig").Bound = .{ .table = &v41.table, .model = &plugin };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = &bound;
+    var entry: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    entry.transformer = &xfm;
+    var slot: Slot = undefined;
+    slot.model = &entry;
+    const pending: [32]*Slot = @splat(&slot);
+    const sch: Scheduler = undefined;
+    const cands: [32]AdmitCand = @splat(.{ .model = 42, .exclusive = false });
+    var out: [sch.prefilling.len]usize = undefined;
+    for ([_]usize{ 16, 32 }) |limit| {
+        mdl.group_limit = limit;
+        const n = admitPendingTick(&cands, &.{}, out[0..pendingWidth(&pending)]);
+        try testing.expectEqual(limit, n);
+        for (out[0..n], 0..) |idx, k| try testing.expectEqual(k, idx);
+    }
 }

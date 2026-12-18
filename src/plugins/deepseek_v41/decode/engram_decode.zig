@@ -53,9 +53,9 @@ pub const max_mb: u32 = 16384;
 /// may ask for.
 pub const pool_threads = 64;
 pub const max_readers = 256;
-/// The most ids one early read takes (a group round's first rows, 16 states at 24 columns; a lone verify's 6 rows),
+/// The most ids one early read takes (a group round's first rows, 32 states at 24 columns; a lone verify's 6 rows),
 /// and the tables it may serve.
-pub const max_early = 16 * 24;
+pub const max_early = @import("../deepseek_v41.zig").group_slots * 24;
 pub const max_tables = 4;
 pub const early_per_table = 2;
 /// The longest row part (codes, scales or biases) an early read holds.
@@ -786,4 +786,20 @@ test "engram decode early read: a claim skips held and live rows, a decode read 
     try testing.expectEqual(@as(u64, 4), c.early_rows);
     try testing.expectEqual(@as(u64, 1), c.early_waits);
     try testing.expectEqual(@as(usize, 2), FakeRead.calls.load(.monotonic));
+}
+
+test "dsv41 group slots: the early Engram read takes every state's first row" {
+    const saved = ps().lru_mb;
+    defer {
+        ps().lru_mb = saved;
+        resetForTest();
+    }
+    ps().lru_mb = 1;
+    resetForTest();
+    const tag: u8 = 0;
+    var ids: [32 * 24]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    const job = claim(0, &tag, FakeRead.read, 4447, 2, 1, 0, &ids).?;
+    defer job.run();
+    try testing.expectEqual(ids.len, job.n);
 }

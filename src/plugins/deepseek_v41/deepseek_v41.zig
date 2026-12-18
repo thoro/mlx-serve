@@ -602,6 +602,7 @@ pub const Dsv41Model = struct {
     /// A group draft's block (`dspark-group-block`, rank 0's plan `TpPlan.group_block`; 0: `ds_block`): a measurement of
     /// shorter group drafts. Draft-only: the verified words never read a draft's length.
     ds_group_block: usize = 0,
+    group_limit: usize = default_group_slots,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -1424,17 +1425,17 @@ fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize, copy: bool) !A {
 /// Masks applied by the plain sampler to one-row slots. The model supplies at most its reserved-ID and CJK masks.
 pub const HeadPicks = struct {
     comptime {
-        std.debug.assert(region_rows == @bitSizeOf(u16));
+        std.debug.assert(group_slots == @bitSizeOf(u32));
     }
 
     masks: [2]A = .{ none, none },
-    slots: [2]u16 = .{ 0, 0 },
+    slots: [2]u32 = .{ 0, 0 },
 
     pub fn maskSlot(p: *HeadPicks, slot: usize, mask: A) bool {
         for (&p.masks, &p.slots) |*m, *bits| {
             if (m.ctx != null and m.ctx != mask.ctx) continue;
             m.* = mask;
-            bits.* |= @as(u16, 1) << @intCast(slot);
+            bits.* |= @as(u32, 1) << @intCast(slot);
             return true;
         }
         return false;
@@ -1454,7 +1455,7 @@ pub const HeadPicks = struct {
             var rows: [batch_rows]bool = undefined;
             var n: usize = 0;
             for (chunks, 0..) |ch, slot| {
-                @memset(rows[n..][0..ch.len], bits & (@as(u16, 1) << @intCast(slot)) != 0);
+                @memset(rows[n..][0..ch.len], bits & (@as(u32, 1) << @intCast(slot)) != 0);
                 n += ch.len;
             }
             const apply = try sc.keep(mlx.mlx_array_new_data(&rows, &.{ ci(n), 1 }, 2, .bool_));
@@ -2836,6 +2837,7 @@ pub const InitOpts = struct {
     /// Tensor parallel: rank 0's plan (`TpPlan.forLeader`), the same on every rank. A worker takes it from the load
     /// plan rank 0 sent, never from its own environment.
     tensor: TpPlan = .{},
+    group_limit: usize = default_group_slots,
     /// The most rows a tensor rank's fused mxfp4 MoE takes: rank 0's `tp_moe_cap`, which its plan carries to the rest.
     tp_moe_rows: usize = tp_moe_cap,
     /// Tensor parallel: the weights hold this rank's slice of the DSpark stages too (`Shard.stages`), so every rank
@@ -2862,6 +2864,7 @@ pub const InitOpts = struct {
 };
 
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
+    if (opts.group_limit == 0 or opts.group_limit > group_slots) return error.InvalidGroupSlots;
     // Every rank's load, a tensor worker's included, sizes the Engram LRU here.
     edec.ps().lru_mb = try edec.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     // The prompt's Engram reads take the pair's defaults too (engram.zig).
@@ -2940,6 +2943,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.pair = opts.pair;
     m.tp = opts.tp;
     m.tp_moe_rows = opts.tp_moe_rows;
+    m.group_limit = opts.group_limit;
+    if (m.group_limit != default_group_slots) log.info("[dspark-group] slot limit={d}, groups past 16 verify up to {d} rows\n", .{ m.group_limit, dec_rows });
     const line = opts.pair_line;
     m.eg_early = (opts.tp == null or opts.tp.?.rank == 0) and line;
     m.tp_sum = opts.tensor.sum;
@@ -6487,7 +6492,7 @@ fn compressBatchAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []con
     if (ly.ratio != 2 or proj.ctx == null or m.trace != null or dim(proj, 0) != sp.L or dim(proj, 1) != 2 * hd) return false;
     const N = states.len;
     // A group's two rows in a source of the states' open rows, then the projection's rows; a group's position.
-    var opens: [region_rows]usize = undefined;
+    var opens: [group_slots]usize = undefined;
     var n_open: usize = 0;
     for (states, opens[0..N]) |st, *o| {
         const open = st.layers[li].pend_kv.ctx != null;
@@ -6495,9 +6500,9 @@ fn compressBatchAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []con
         o.* = n_open;
         n_open += @intFromBool(open);
     }
-    var take_v: [2 * (dec_rows + region_rows)]i32 = undefined;
-    var pos_v: [dec_rows + region_rows]i32 = undefined;
-    var first: [region_rows + 1]usize = undefined;
+    var take_v: [2 * (dec_rows + group_slots)]i32 = undefined;
+    var pos_v: [dec_rows + group_slots]i32 = undefined;
+    var first: [group_slots + 1]usize = undefined;
     var G: usize = 0;
     for (states, 0..) |st, k| {
         const lo, const hi = sp.bounds(k);
@@ -6514,7 +6519,7 @@ fn compressBatchAt(sc: *Scope, m: *Dsv41Model, b: *const DecBatch, states: []con
     var latent = none;
     var keys = none;
     if (G > 0) {
-        var src: [2][region_rows + 1]A = undefined;
+        var src: [2][group_slots + 1]A = undefined;
         for (states, opens[0..N]) |st, at| {
             const ls = &st.layers[li];
             if (ls.pend_kv.ctx == null) continue;
@@ -10596,8 +10601,8 @@ fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
 
 /// `followVerifyOf` of several states, each brought to `p0s[k]`, their kept rows committed at once (`finishVerifyBatch`).
 fn followVerifyBatch(m: *Dsv41Model, states: []const *State, p0s: []const usize) !void {
-    var open: [region_rows]*State = undefined;
-    var keeps: [region_rows]usize = undefined;
+    var open: [group_slots]*State = undefined;
+    var keeps: [group_slots]usize = undefined;
     var n: usize = 0;
     for (states, p0s) |st, p0| {
         const v = st.verify orelse continue;
@@ -10619,7 +10624,7 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
     if (!m.commit_early) return finishVerifyBatch(m, gpa, states, keeps);
     if (m.tp) |t| if (t.rank == 0) {
         const send = clusterHooks().tp_commit orelse return error.DsvTpNotJoined;
-        var p0s: [region_rows]usize = undefined;
+        var p0s: [group_slots]usize = undefined;
         for (states, keeps, p0s[0..states.len]) |st, keep_n, *p| p.* = (st.verify orelse return error.Dsv41BatchUnsupported).n0 + keep_n;
         try send(gens, p0s[0..states.len]);
     };
@@ -10630,12 +10635,18 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
 /// Tensor-parallel rank past 0: rank 0's group round kept up to `p0s[k]` on its states `gens` (`finishVerifyGroup`):
 /// each state follows its open verify there and its windows go to the GPU now. The draft that follows finds them done.
 pub fn tpWorkerCommit(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize) !void {
-    if (gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
-    var states: [region_rows]*State = undefined;
-    for (gens, states[0..gens.len]) |g, *o| o.* = try tpStateOf(m, parked, g);
-    try followVerifyBatch(m, states[0..gens.len], p0s);
-    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
-    try evalWindows(gpa, states[0..gens.len]);
+    var buf: [group_slots]*State = undefined;
+    try evalWindows(gpa, try workerGroup(m, parked, gens, p0s, &buf));
+}
+
+/// A commit, draft or batch must start where rank 0 kept each of the same states.
+fn workerGroup(m: *Dsv41Model, parked: *Parked, gens: []const u64, p0s: []const usize, buf: *[group_slots]*State) ![]*State {
+    if (gens.len == 0 or gens.len > m.group_limit or gens.len != p0s.len) return error.DistPeerDiverged;
+    const states = buf[0..gens.len];
+    for (gens, states) |g, *o| o.* = try tpStateOf(m, parked, g);
+    try followVerifyBatch(m, states, p0s);
+    for (states, p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
+    return states;
 }
 
 /// Every state's DSpark windows and last main row handed to the GPU, not waited for.
@@ -10849,14 +10860,10 @@ pub fn tpWorkerFree(m: *Dsv41Model, parked: *Parked, gen: u64) void {
 /// Tensor-parallel rank past 0: one batched step rank 0 handed over (`ClusterHooksState.tp_batch`) over its states
 /// `gens`, each first rolled back to where an open verify kept it.
 pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) !void {
-    var states: [region_rows]*State = undefined;
-    for (gens, states[0..gens.len]) |g, *o| {
-        o.* = if (m.dec_state != null and m.state_gen == g) &m.dec_state.? else parked.getPtr(g) orelse return error.DistPeerDiverged;
-    }
-    try followVerifyBatch(m, states[0..gens.len], p0s);
-    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
-    for (states[0..gens.len], gens) |st, g| tpWorkerWear(m, st, g);
-    _ = mlx.mlx_array_free(try extendBatchedOutput(m, gpa, states[0..gens.len], gens, chunks, verify, picks));
+    var buf: [group_slots]*State = undefined;
+    const states = try workerGroup(m, parked, gens, p0s, &buf);
+    for (states, gens) |st, g| tpWorkerWear(m, st, g);
+    _ = mlx.mlx_array_free(try extendBatchedOutput(m, gpa, states, gens, chunks, verify, picks));
 }
 
 /// Tensor-parallel rank past 0: the step rank 0 handed over (`ClusterHooksState.tp_step`) on its state `gen`, on this
@@ -12270,8 +12277,8 @@ fn batchedEngram(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const 
 fn engramBatchRows(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, pf: *engram.Prefetch, ek: usize) !A {
     const e = &m.engrams[ek];
     const n = sp.xs.len;
-    var raws: [region_rows]engram.Table.Raw = undefined;
-    var counts: [region_rows]usize = undefined;
+    var raws: [group_slots]engram.Table.Raw = undefined;
+    var counts: [group_slots]usize = undefined;
     var taken: usize = 0;
     defer for (raws[0..taken]) |r| r.deinit(pf.gpa);
     for (0..n) |k| {
@@ -12506,6 +12513,26 @@ fn engramBatch(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *co
 /// rows, and run the stretches around attention's state as compiled graphs, one per layer: what precedes attention, its
 /// projections, and the FFN half of the block.
 pub const region_rows = 16;
+pub const default_group_slots = 16;
+pub const group_slots = 32;
+
+pub fn groupLimit() !usize {
+    const raw = env.span(.DSV41_GROUP_SLOTS) orelse return default_group_slots;
+    const n = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidGroupSlots;
+    if (n == 0 or n > group_slots) return error.InvalidGroupSlots;
+    return n;
+}
+
+/// Preserve the original partition at 16. Wider groups share the tail instead of leaving a solo round.
+pub fn groupSize(remaining: usize, limit: usize) usize {
+    if (limit <= default_group_slots or remaining <= limit) return @min(remaining, limit);
+    const groups = (remaining + limit - 1) / limit;
+    return (remaining + groups - 1) / groups;
+}
+
+pub fn batchRowLimit(slots: usize) usize {
+    return if (slots > default_group_slots) dec_rows else batch_rows;
+}
 
 /// With a streamed bank the FFN stretch runs as three (`ffn_pre`, `ffn_act`, `ffn_post`) around the source's host
 /// barrier, cut where `ffn` has no fusable op across the cut.
@@ -12532,8 +12559,8 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
     return rows <= region_rows and m.regions.len > 0 and m.trace == null;
 }
 
-/// The widest batched call: every state's DSpark verify block, `region_rows` states.
-pub const batch_rows = region_rows * (VERIFY_MAX_DRAFTS + 1);
+/// The widest batched call: 16 full verify blocks.
+pub const batch_rows = default_group_slots * (VERIFY_MAX_DRAFTS + 1);
 
 /// The most `rowSlices` a batched call runs as.
 const max_row_slices = batch_rows / region_rows;
@@ -13799,9 +13826,14 @@ pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
 /// Rank zero requests compact IDs only when every consumer can take a greedy pick.
 pub fn extendBatchedOutput(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, picks: ?HeadPicks) !A {
     const N = chunks.len;
-    if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
+    if (N == 0 or N > m.group_limit or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
     if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, picks, states[0].ablation);
+    if (N > default_group_slots) {
+        var rows: usize = 0;
+        for (chunks) |ch| rows += ch.len;
+        if (rows > batchRowLimit(N)) return error.Dsv41BatchUnsupported;
+    }
     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
@@ -13834,7 +13866,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer m.ablation = ablation_was;
     const c = &m.cfg;
     const N = chunks.len;
-    if (N == 0 or N > region_rows or states.len != N or gens.len != N or m.pair != null or m.streamed != null) return error.Dsv41BatchUnsupported;
+    if (N == 0 or N > m.group_limit or states.len != N or gens.len != N or m.pair != null or m.streamed != null) return error.Dsv41BatchUnsupported;
     const offs = try gpa.alloc(usize, N + 1);
     defer gpa.free(offs);
     offs[0] = 0;
@@ -13844,6 +13876,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    if (R > batchRowLimit(N)) return error.Dsv41BatchUnsupported;
     hostEntry(m);
     if (m.dprof) |*p| p.begin(N, R);
     defer if (m.dprof) |*p| {
@@ -13865,7 +13898,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     errdefer if (m.route_dump) |*rd| rd.drop();
     hostStep(m, 0);
     if (m.tp) |t| if (t.rank == 0) {
-        var p0s: [region_rows]usize = undefined;
+        var p0s: [group_slots]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
         for (states, gens) |st, g| try tpArm(m, st, g);
@@ -13893,7 +13926,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer if (N > 1) if (prefetch) |pf| m.group_wait.note(pf);
     if (m.engrams.len > 0 and m.hash != null) {
         const per_row = m.engrams.len * ncols;
-        var specs: [region_rows]engram.Prefetch.Spec = undefined;
+        var specs: [group_slots]engram.Prefetch.Spec = undefined;
         var widest: usize = 0;
         for (chunks, 0..) |ch, k| {
             specs[k] = .{ .at = k, .len = ch.len, .ids = eng_ids[offs[k] * per_row ..][0 .. ch.len * per_row] };
@@ -13983,7 +14016,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         if (verify) {
             for (states, mhs) |st, mh| st.verify.?.mh = sc.out(mh);
         } else {
-            var p0s: [region_rows]usize = undefined;
+            var p0s: [group_slots]usize = undefined;
             for (states, p0s[0..N]) |st, *p| p.* = st.n;
             if (!try commitMainBatch(&sc, m, states, mhs, p0s[0..N])) for (states, mhs) |st, mh| try commitMain(&sc, m, st, mh, st.n);
         }
@@ -14226,7 +14259,7 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
     const kv_all = try kvRows(sc, m, b, ly, fwd, q[1], pos);
     const proj = try batchProj(sc, m, b, sp, li, h, q[2], pos);
     const pooled = m.verify_comp_batch and proj.rows_comp and try compressBatch(sc, m, b, states, sp, li, proj.comp);
-    var users: [region_rows]dkern.attn.User = undefined;
+    var users: [group_slots]dkern.attn.User = undefined;
     for (states, users[0..N], 0..) |st, *u, k| {
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
@@ -14243,7 +14276,7 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     const all = (try attnUsers(sc, m, b, ly, q_all, users[0..N], scale, inv)) orelse blk: {
-        var heads: [region_rows]A = undefined;
+        var heads: [group_slots]A = undefined;
         for (users[0..N], heads[0..N], 0..) |u, *o, k| {
             const lo, const hi = sp.bounds(k);
             o.* = try attnDecode(sc, m, ly, try sc.slice(q_all, 0, lo, hi), u.win, u.comp, u.topk, u.p0, scale, inv);
@@ -14263,7 +14296,7 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
 pub fn attnUsers(sc: *Scope, m: *const Dsv41Model, b: *const DecBatch, ly: *const Layer, q: A, users: []const dkern.attn.User, scale: f32, inv: A) !?A {
     const kern = b.attn orelse return null;
     if (m.dec.attn == null) return null;
-    var runs: [region_rows]A = undefined;
+    var runs: [group_slots]A = undefined;
     var n: usize = 0;
     var first: usize = 0;
     var row0: usize = 0;
@@ -14359,7 +14392,7 @@ fn commitMainBatch(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []co
     const mh = try sc.concat(mhs, 0);
     const main_x = try sc.rms((try oneRowWords(sc, m, &ds.main_proj, mh)) orelse return false, ds.main_norm, m.cfg.rms_norm_eps);
     var pos_v: [dec_rows]i32 = undefined;
-    var offs: [region_rows + 1]usize = undefined;
+    var offs: [group_slots + 1]usize = undefined;
     offs[0] = 0;
     for (mhs, p0s, 0..) |rows, p0, k| {
         const n = dim(rows, 0);
@@ -14400,7 +14433,7 @@ fn commitMainExact(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []co
     const N = states.len;
     if (!m.dec_proj or N < 2) return false;
     // The batch's states: the one-row keeps first, then the others (`at[i]` the i-th one's index in `states`).
-    var at: [region_rows]usize = undefined;
+    var at: [group_slots]usize = undefined;
     var ones: usize = 0;
     var R: usize = 0;
     for (mhs, 0..) |mh, k| {
@@ -14418,8 +14451,8 @@ fn commitMainExact(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []co
         at[w] = k;
         w += 1;
     };
-    var xs: [region_rows]A = undefined;
-    var offs: [region_rows + 1]usize = undefined;
+    var xs: [group_slots]A = undefined;
+    var offs: [group_slots + 1]usize = undefined;
     var pos_v: [dec_rows]i32 = undefined;
     offs[0] = 0;
     for (at[0..N], xs[0..N], 0..) |k, *x, i| {
@@ -14641,10 +14674,10 @@ fn dropDraftAhead(m: *Dsv41Model) void {
 /// block, and its ids and confidences (held handles).
 pub const GroupAhead = struct {
     n: usize = 0,
-    states: [region_rows]*State = undefined,
-    gens: [region_rows]u64 = undefined,
-    p0s: [region_rows]usize = undefined,
-    t1s: [region_rows]u32 = undefined,
+    states: [group_slots]*State = undefined,
+    gens: [group_slots]u64 = undefined,
+    p0s: [group_slots]usize = undefined,
+    t1s: [group_slots]u32 = undefined,
     block: usize = 0,
     ev: [2]A = .{ none, none },
 
@@ -14666,7 +14699,7 @@ pub const GroupAhead = struct {
 /// `t1s`, handed to the GPU and the other ranks now, as `draftBatchedUnder` does for a group up to its read-back.
 pub fn launchGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32) !void {
     dropGroupAhead(m);
-    if (!m.draft_shard or states.len < 2 or states.len > region_rows or !agreed(states)) return;
+    if (!m.draft_shard or states.len < 2 or states.len > m.group_limit or !agreed(states)) return;
     for (states) |st| if (st.decoder_stale) return;
     const ablation_was = m.ablation;
     m.ablation = states[0].ablation;
@@ -14704,8 +14737,8 @@ pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     m.group_ahead = null;
     defer a.deinit();
     const want_block = if (m.ds_group_block != 0) m.ds_group_block else m.ds_block;
-    var at: [region_rows]usize = undefined;
-    const fits = states.len >= 2 and a.block == want_block and for (states, gens, t1s, 0..) |st, gen, t1, k| {
+    var at: [group_slots]usize = undefined;
+    const fits = states.len >= 2 and states.len <= a.n and a.block == want_block and for (states, gens, t1s, 0..) |st, gen, t1, k| {
         at[k] = a.find(st, gen, t1) orelse break false;
     } else true;
     if (!fits) {
@@ -14718,9 +14751,9 @@ pub fn takeGroupAhead(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     try evalAll(&a.ev);
     hostRead(m, .group_draft);
     engramAheadGroupDrafted(m, a.states[0..a.n], a.t1s[0..a.n], a.ev[0]);
-    var all: [region_rows]DsparkDraft = undefined;
+    var all: [group_slots]DsparkDraft = undefined;
     try readDrafts(m, gpa, .{ .ids = a.ev[0], .conf = a.ev[1], .logits = a.ev[0] }, a.t1s[0..a.n], false, all[0..a.n]);
-    var used: [region_rows]bool = @splat(false);
+    var used: [group_slots]bool = @splat(false);
     for (out, at[0..states.len]) |*o, j| {
         o.* = all[j];
         used[j] = true;
@@ -14777,9 +14810,9 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
     const ds = &m.dspark.?;
-    var ids: [16]i32 = undefined;
+    var ids: [VERIFY_MAX_DRAFTS + 1]i32 = undefined;
     for (0..B) |k| ids[k] = @intCast(if (k == 0) t1 else c.dsv4_dspark_noise_token_id);
-    var uids: [16]u32 = undefined;
+    var uids: [VERIFY_MAX_DRAFTS + 1]u32 = undefined;
     for (uids[0..B], ids[0..B]) |*u, v| u.* = @intCast(v);
     const emb = try abl.ablate(sc, m, .embed, try embedIds(m, sc, uids[0..B], m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
@@ -14798,9 +14831,9 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
         if (f.rows) |fr| _ = try sc.keep(fr);
     }
     const ops = fused == null;
-    var toks: [16]A = undefined;
-    var confs: [16]A = undefined;
-    var rows_k: [16]A = undefined;
+    var toks: [VERIFY_MAX_DRAFTS + 1]A = undefined;
+    var confs: [VERIFY_MAX_DRAFTS + 1]A = undefined;
+    var rows_k: [VERIFY_MAX_DRAFTS + 1]A = undefined;
     if (ops) for (0..B) |k| {
         const e = try sc.take(ds.markov_embed, cur, 0); // [1, rank]
         const me = try sc.astype(e, .float32);
@@ -14857,7 +14890,7 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
 /// copies the Markov-biased rows to the host (a sharded draft has no whole row to copy).
 pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
     if (states.len == 0 or gens.len != states.len or t1s.len != states.len) return error.Dsv41BatchUnsupported;
-    if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
+    if (states.len > m.group_limit) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
     if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
@@ -14915,7 +14948,7 @@ fn tpDraft(m: *Dsv41Model, states: []const *State, gens: []const u64, t1s: []con
     if (m.tp.?.rank != 0) return;
     const send = clusterHooks().tp_draft orelse return error.DsvTpNotJoined;
     for (states, gens) |st, g| try tpArm(m, st, g);
-    var p0s: [region_rows]usize = undefined;
+    var p0s: [group_slots]usize = undefined;
     for (states, p0s[0..states.len]) |st, *p| p.* = st.n;
     try send(gens, p0s[0..states.len], t1s);
 }
@@ -14923,12 +14956,10 @@ fn tpDraft(m: *Dsv41Model, states: []const *State, gens: []const u64, t1s: []con
 /// Tensor-parallel rank past 0: rank 0's sharded draft over its states `gens`, each first brought to `p0s[k]` as rank
 /// 0 kept its open verify; the draft's sums and gathers meet rank 0's and its drafts are dropped.
 pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gens: []const u64, p0s: []const usize, t1s: []const u32) !void {
-    if (!m.draft_shard or gens.len == 0 or gens.len > region_rows) return error.DistPeerDiverged;
-    var states: [region_rows]*State = undefined;
-    for (gens, states[0..gens.len]) |g, *o| o.* = try tpStateOf(m, parked, g);
-    try followVerifyBatch(m, states[0..gens.len], p0s);
-    for (states[0..gens.len], p0s) |st, p0| if (st.n != p0) return error.DistPeerDiverged;
-    for (states[0..gens.len], gens) |st, g| tpWorkerWear(m, st, g);
+    if (!m.draft_shard) return error.DistPeerDiverged;
+    var buf: [group_slots]*State = undefined;
+    const states = try workerGroup(m, parked, gens, p0s, &buf);
+    for (states, gens) |st, g| tpWorkerWear(m, st, g);
     // Rank 0 hands over one draft per ablation (`draftBatchedUnder`): its states agree.
     const ablation_was = m.ablation;
     m.ablation = states[0].ablation;
@@ -14942,15 +14973,15 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
     if (lone) engramAhead(m, states[0], t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
+    const g = try batchGraph(&sc, m, gpa, states, t1s, false);
     try asyncEvalAll(&.{g.ids});
     hostCommit(m);
-    if (!lone) engramAheadGroup(m, states[0..gens.len], t1s);
+    if (!lone) engramAheadGroup(m, states, t1s);
     m.solo.lateFree();
     if (!lone and m.round_cuts.free) g.releaseTemps(m, &sc);
     try evalAll(&.{g.ids});
     hostRead(m, if (lone) .draft else .group_draft);
-    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states[0..gens.len], t1s, g.ids);
+    if (lone) engramAheadDrafted(m, states[0], t1s[0], g.ids, 0) else engramAheadGroupDrafted(m, states, t1s, g.ids);
     if (lone) m.solo.keepLate(m.gpa, &sc);
 }
 
@@ -15063,9 +15094,9 @@ pub fn draftTail(sc: *Scope, m: *Dsv41Model, x: A, pre: A, firsts: A, want_conf:
         const ids = try sc.reshape(try sc.keep(f.toks), &.{ 1, ci(B) });
         return .{ .ids = ids, .conf = if (f.conf) |c| try sc.reshape(try sc.keep(c), &.{ 1, ci(B) }) else ids, .logits = ids };
     };
-    var toks: [16]A = undefined;
-    var confs: [16]A = undefined;
-    var rows_k: [16]A = undefined;
+    var toks: [VERIFY_MAX_DRAFTS + 1]A = undefined;
+    var confs: [VERIFY_MAX_DRAFTS + 1]A = undefined;
+    var rows_k: [VERIFY_MAX_DRAFTS + 1]A = undefined;
     var cur = firsts;
     for (0..B) |k| {
         const step = try markovStep(sc, m, logits, hout, cur, k, want_conf);
@@ -15202,7 +15233,7 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
 pub const DsparkPending = struct {
     vl_g: A,
     b: usize,
-    verify: [16]u32,
+    verify: [VERIFY_MAX_DRAFTS + 1]u32,
     phases: DsparkPhases = .{},
     /// When the verify was handed to the GPU (`DsparkProfile`).
     verify_at: i64 = 0,
@@ -15272,7 +15303,7 @@ fn dsparkBeginOutput(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
     hostEntry(m);
-    var ids: [16]u32 = undefined;
+    var ids: [VERIFY_MAX_DRAFTS + 1]u32 = undefined;
     ids[0] = t1;
     @memcpy(ids[1 .. b + 1], d.ids[1 .. b + 1]);
     // A copy round's rows (no draft asked for them) start reading before the verify's own setup.
@@ -15373,9 +15404,9 @@ pub fn finishVerifyBatch(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     defer for (states) |st| if (st.verify != null) st.dropVerifyLate(&m.solo, m.gpa);
-    var joined: [region_rows]*State = undefined;
-    var rows: [region_rows]A = undefined;
-    var p0s: [region_rows]usize = undefined;
+    var joined: [group_slots]*State = undefined;
+    var rows: [group_slots]A = undefined;
+    var p0s: [group_slots]usize = undefined;
     const split = m.commit_exact and !m.commit_rows and m.commit_split;
     var count: usize = 0;
     var n: usize = 0;
@@ -23748,8 +23779,9 @@ test "dsv41 tensor plan: the chunk plan uses bit six, with or without the split"
 }
 
 test "dsv41 head argmax gather keeps the plain mask of a slot split out of a batch" {
-    const p: HeadPicks = .{ .slots = .{ 0x8002, 0x0004 } };
-    for ([_]usize{ 0, 1, 2, 15 }, [_][2]u16{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 } }) |slot, want| {
+    var p: HeadPicks = .{ .slots = .{ 0x8002, 0x0004 } };
+    try testing.expect(p.maskSlot(31, none));
+    for ([_]usize{ 0, 1, 2, 15, 16, 31 }, [_][2]u32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 }, .{ 0, 0 }, .{ 1, 0 } }) |slot, want| {
         try testing.expectEqual(want, p.oneSlot(slot).slots);
     }
 }
@@ -28480,4 +28512,55 @@ test "dsv41 Engram cut warm sample counts only the leader's owned ids in either 
         try testing.expectEqual([2]usize{ n, n }, sample);
     }
     try testing.expect(t.whole());
+}
+
+test "dsv41 group slots: the default packs 16, a larger limit balances overflow" {
+    try testing.expectEqual(16, groupSize(17, 16));
+    try testing.expectEqual(16, groupSize(33, 16));
+    for (1..33) |n| try testing.expectEqual(n, groupSize(n, 32));
+    try testing.expectEqual(17, groupSize(33, 32));
+    for (17..33) |limit| for (1..513) |total| {
+        var left = total;
+        const first = groupSize(left, limit);
+        while (left > 0) {
+            const take = groupSize(left, limit);
+            try testing.expect(take >= 1 and take <= limit and take <= left);
+            try testing.expect(take == first or take + 1 == first);
+            left -= take;
+        }
+    };
+}
+
+test "dsv41 group slots: swapping the worker's kept counts fails the next draft" {
+    const a = testing.allocator;
+    var m: Dsv41Model = undefined;
+    m.gpa = a;
+    m.s = .{ .ctx = null };
+    m.dec_state = null;
+    m.group_limit = group_slots;
+    m.draft_shard = true;
+    m.commit_exact = false;
+    m.solo = .{};
+    var parked: Parked = .init(a);
+    defer dropParked(&parked);
+    var ids: [32]u64 = undefined;
+    var next: [32]usize = undefined;
+    var swapped: [32]usize = undefined;
+    var keeps: [32]usize = @splat(1);
+    keeps[31] = 2;
+    for (&ids, &next, keeps, 0..) |*id, *pos, keep_n, i| {
+        id.* = 17 + 3 * i;
+        const start = 10 + i * 7;
+        try parked.put(id.*, .{ .gpa = a, .n = start, .layers = &.{} });
+        const st = parked.getPtr(id.*).?;
+        try armVerify(st, 0);
+        st.n += 2;
+        pos.* = start + keep_n;
+    }
+    std.mem.swap(usize, &keeps[16], &keeps[31]);
+    for (&swapped, ids, keeps) |*pos, id, keep_n| pos.* = parked.getPtr(id).?.verify.?.n0 + keep_n;
+    try tpWorkerCommit(&m, a, &parked, &ids, &swapped);
+    for (ids, swapped) |id, pos| try std.testing.expectEqual(pos, parked.getPtr(id).?.n);
+    const t1s: [32]u32 = @splat(3);
+    try std.testing.expectError(error.DistPeerDiverged, tpWorkerDraft(&m, a, &parked, &ids, &next, &t1s));
 }
