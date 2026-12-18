@@ -1341,6 +1341,7 @@ const pipeline_cases = .{
     .{ .GLM5_TP_TILED, "tiled", 16 },
     .{ .GLM5_TP_NO_DRAIN, "no_drain", 32 },
     .{ .GLM5_TP_CKPT_ORDER, "checkpoint_order", 64 },
+    .{ .GLM5_TP_INDEX_SPLIT, "index_split", 1 << 17 },
 };
 
 test "glm5_next pair: pipeline zeroes preserve the hello layout and dependent defaults" {
@@ -1382,11 +1383,8 @@ test "glm5_next pair: each pipeline zero preserves logits and state against its 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     inline for (pipeline_cases) |case| {
         const flag, const field, _ = case;
-        var control = measuredPipeline();
-        control.set = true;
-        control.keep_pool = true;
-        control.last_rows = true;
-        control.includeSet(true);
+        var control = measuredSet();
+        control.index_split = true;
         @field(control, field) = false;
         if (!control.direct or !control.split_banks) control.tiled = false;
         // Reload both ranks because the override can change the bank layout.
@@ -1439,6 +1437,38 @@ fn measuredPipeline() Options {
     };
 }
 
+fn measuredSet() Options {
+    var opts = measuredPipeline();
+    opts.set = true;
+    opts.keep_pool = true;
+    opts.last_rows = true;
+    opts.includeSet(true);
+    return opts;
+}
+
+test "glm5_next pair: default index split starts at 65536 on both ranks" {
+    const Rotation = @import("../../sdk/bases/kda_hybrid/pair_rotation.zig");
+    const Slice = @import("index_split.zig").Slice;
+    const cfg = glm.config.Config{ .glm_fp8 = true, .num_hidden_layers = 45, .full_attention_interval = 4, .dsa_index_kpool = 4 };
+    const chunk = 16384;
+    for ([_]u32{ 0, 1 }) |rank| {
+        const fixed = Options.read();
+        var rotation = try Rotation.read();
+        for (0..16) |i| {
+            const pos: u32 = @intCast(i * chunk);
+            var opts = fixed;
+            try t.expect(rotation.start(pos, chunk, &opts) == null);
+            const span = opts.split(chunk);
+            var calls: u32 = 0;
+            for ([_]u32{ pos, pos + span }) |offset| {
+                if (opts.index_split and Slice.index(@intCast(span), @intCast(offset / cfg.dsa_index_kpool), rank) != null)
+                    calls += cfg.attnLayerCount();
+            }
+            try t.expectEqual(@as(u32, if (pos < 65536) 0 else 22), calls);
+        }
+    }
+}
+
 test "glm5_next pair: index split preserves logits, KV and greedy tokens across a chunk border" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -1455,7 +1485,7 @@ fn expectIndexSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     split.test_min_pools = 1024;
     defer split.test_min_pools = null;
     const candidate = &pairs[1];
-    candidate.options.index_split = true;
+    try t.expect(!pairs[0].options.index_split and candidate.options.index_split);
     for ([_]bool{ false, true }) |radix| {
         for (pairs) |*p| {
             try resetPair(p);
@@ -1499,11 +1529,11 @@ fn expectPromptParity(comparison: Comparison) !void {
     defer for (0..loaded) |i| pairs[i / 2].ranks[i % 2].close();
     for (&pairs, 0..) |*p, arm| {
         if (comparison == .rotate and arm == 1) break;
-        const set = env.override(.GLM5_TP_SET, if (comparison == .disabled or (comparison == .defaults and arm == 1)) null else "0");
+        const set = env.override(.GLM5_TP_SET, if (comparison == .disabled or comparison == .index or (comparison == .defaults and arm == 1)) null else "0");
         defer set.restore();
         const rotation = env.override(.GLM5_TP_ROTATE, switch (comparison) {
             .rotate => "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,set+select",
-            .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,last+select,last+select,set+select+last" else "",
+            .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,last+select,last+select,set+select+last+index" else "",
             else => null,
         });
         defer rotation.restore();
@@ -1522,6 +1552,7 @@ fn expectPromptParity(comparison: Comparison) !void {
                 p.options.checkpoint_order = false;
             },
             .order => p.options.checkpoint_order = arm == 1,
+            .index => p.options = if (arm == 0) measuredSet() else .read(),
             .defaults => if (arm == 1) {
                 p.options = .read();
             },
@@ -1529,7 +1560,7 @@ fn expectPromptParity(comparison: Comparison) !void {
             else => {},
         }
         // Load the reference with explicit settings, leaving the candidate's defaults unset.
-        const check_load = comparison == .defaults or comparison == .disabled;
+        const check_load = comparison == .defaults or comparison == .disabled or comparison == .index;
         var added: [pipeline_cases.len]bool = @splat(false);
         if (check_load and arm == 0) {
             inline for (pipeline_cases, 0..) |case, i| {
@@ -1620,7 +1651,7 @@ fn expectPromptParity(comparison: Comparison) !void {
         try expectPromptChunk(&pairs, tokens[0..4096], 1);
         for (&pairs[1].ranks) |*rank| {
             const m: *const Model = @ptrCast(@alignCast(rank.model));
-            try t.expect(m.pair_options.last_rows and m.pair_options.wide_groups);
+            try t.expect(m.pair_options.last_rows and m.pair_options.wide_groups and m.pair_options.index_split);
             try t.expectEqual(1, m.pair_calls.dsa_select);
             try t.expectEqual(5, m.pair_calls.wide_norm);
         }

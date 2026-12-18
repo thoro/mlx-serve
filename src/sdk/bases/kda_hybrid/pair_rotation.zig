@@ -7,7 +7,8 @@ pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all,
 const Suffix = enum { none, select, select_last, select_last_index };
 const Entry = struct { arm: Arm, suffix: Suffix = .none };
 const capacity = 512;
-pub const max_bytes = capacity * "set+select+last+index,".len - 1;
+const default_arm = "set+select+last+index";
+pub const max_bytes = capacity * (default_arm.len + 1) - 1;
 arms: [capacity]Entry = undefined,
 len: usize = 0,
 cursor: usize = 0,
@@ -69,6 +70,15 @@ pub fn prepare(r: *const Rotation, o: anytype) void {
 
 pub fn off(o: anytype) void {
     apply(&.{}, o);
+}
+
+/// Match the configured switches before the chunk's position and width gates.
+pub fn fixedName(o: anytype) []const u8 {
+    if (!o.set) return "custom";
+    var expected = o;
+    apply(&.{.{ .arm = .set, .suffix = if (o.index_split) .select_last_index else .select_last }}, &expected);
+    if (!std.meta.eql(o, expected)) return "custom";
+    return if (o.index_split) default_arm else "set+select+last";
 }
 
 fn apply(arms: []const Entry, o: anytype) void {

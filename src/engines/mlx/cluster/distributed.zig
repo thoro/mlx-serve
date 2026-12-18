@@ -4756,10 +4756,10 @@ test "glm5_next pair: index split requires matching gathers with every other hel
         for ([_][:0]const u8{ "0", "1" }) |value| {
             const flag = env.override(other, value);
             defer flag.restore();
-            const off = env.override(.GLM5_TP_INDEX_SPLIT, null);
+            const off = env.override(.GLM5_TP_INDEX_SPLIT, "0");
             defer off.restore();
             const remote = h.msg();
-            const on = env.override(.GLM5_TP_INDEX_SPLIT, "1");
+            const on = env.override(.GLM5_TP_INDEX_SPLIT, null);
             defer on.restore();
             try std.testing.expectEqual(@as(i32, 1 << 17), remote[6] ^ h.msg()[6]);
             try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote)).checkPair(&cfg));

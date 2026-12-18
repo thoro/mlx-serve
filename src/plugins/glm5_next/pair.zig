@@ -299,7 +299,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         m.pair_options = fixed;
     };
     const rotated = m.pair_rotation.start(pos, f.rows, &m.pair_options);
-    const suffix = m.pair_rotation.suffix;
+    const suffix = if (rotated != null) m.pair_rotation.suffix else "";
     if (rotated) |arm| {
         log.info("[glm5-rotate] rank={d} n={d} arm={s}{s} rows={d}\n", .{
             m.dist.?.rank, m.pair_rotation.n, @tagName(arm), suffix, f.rows,
@@ -333,7 +333,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s} index_split={d}\n", .{
+        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s} arm={s}{s} index_split={d}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -359,6 +359,8 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             m.pair_calls.single,
             m.pair_calls.dsa_select != 0,
             opts.lastRows(f.rows, prompt, m.layers[m.c.num_hidden_layers - 1].mixer == .kda).label(),
+            if (rotated) |arm| @tagName(arm) else if (f.rows > 16) prefill.Rotation.fixedName(fixed) else "none",
+            suffix,
             m.pair_calls.index_split,
         });
     }

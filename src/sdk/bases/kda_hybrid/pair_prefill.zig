@@ -113,7 +113,7 @@ pub const Options = struct {
             .checkpoint_order = env.notOff(.GLM5_TP_CKPT_ORDER),
             .set = sched.set,
             .dsa_select = Rotation.setFlag(.GLM5_TP_DSA_SELECT),
-            .index_split = env.on(.GLM5_TP_INDEX_SPLIT),
+            .index_split = env.notOff(.GLM5_TP_INDEX_SPLIT),
             .kda_single = Rotation.setFlag(.GLM5_TP_KDA_SINGLE),
             .kda_window = env.on(.GLM5_TP_KDA_WINDOW),
             .down_2x2 = Rotation.setFlag(.GLM5_TP_DOWN_2X2),
@@ -563,14 +563,15 @@ test "glm5_next pair: rotation prepares the union and preserves the 2049-row exc
     const t = std.testing;
     const set = env.override(.GLM5_TP_SET, "0");
     defer set.restore();
-    const pipeline = Options.read().wire();
+    var pipeline = Options.read();
+    Rotation.off(&pipeline);
     const list = "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,last";
     const rotate = env.override(.GLM5_TP_ROTATE, list ++ "," ++ list ++ "," ++ list ++ "," ++ list);
     defer rotate.restore();
     const union_bits = 8192 | 2048 | 16384 | 512 | 1024 | 256 | 32768;
     const set_bits = 8192 | 16384 | 256 | 32768 | 524288;
     const last = 65536;
-    try t.expectEqual(pipeline | union_bits | set_bits | last, Options.read().wire());
+    try t.expectEqual(pipeline.wire() | union_bits | set_bits | last, Options.read().wire());
     try t.expect(Options.schedule().keep_lift);
     var opts = Options{ .overlap = true, .checkpoint_order = true, .keep_pool = true, .mhc_fuse = true };
     const fixed = opts.wire();
@@ -730,7 +731,7 @@ test "glm5_next pair: fixed switches gate again on the next chunk and explicit a
     try t.expect(o.kda_window and !o.dsa_select);
 }
 
-test "glm5_next pair: defaults match the measured pipeline with set+select+last" {
+test "glm5_next pair: defaults match the measured pipeline with set+select+last+index" {
     const device = @import("../../../mlx/device.zig");
     const saved = device.device_override;
     defer device.device_override = saved;
@@ -740,6 +741,7 @@ test "glm5_next pair: defaults match the measured pipeline with set+select+last"
     try defaults.validate();
     const pipeline = Options{
         .bf16 = true,
+        .index_split = true,
         .overlap = true,
         .fuse_combine = true,
         .direct = true,
@@ -755,7 +757,8 @@ test "glm5_next pair: defaults match the measured pipeline with set+select+last"
     expected.last_rows = true;
     expected.includeSet(true);
     try t.expectEqualDeep(expected, defaults);
-    try t.expectEqual(1 | 2 | 8 | 16 | 32 | 64 | 256 | 512 | 4096 | 8192 | 16384 | 32768 | 65536 | 524288 | 1048576, defaults.wire());
+    try t.expectEqualStrings("set+select+last+index", Rotation.fixedName(defaults));
+    try t.expectEqual(1 | 2 | 8 | 16 | 32 | 64 | 256 | 512 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 524288 | 1048576, defaults.wire());
     try t.expect(Options.schedule().keep_lift and Options.schedule().pipelined(35));
     const set = env.override(.GLM5_TP_SET, "1");
     defer set.restore();
@@ -763,6 +766,7 @@ test "glm5_next pair: defaults match the measured pipeline with set+select+last"
     const off = env.override(.GLM5_TP_SET, "0");
     defer off.restore();
     try t.expectEqualDeep(pipeline, Options.read());
+    try t.expectEqualStrings("custom", Rotation.fixedName(Options.read()));
     try t.expect(!Options.schedule().keep_lift);
     const last = env.override(.GLM5_TP_LAST_ROWS, "1");
     defer last.restore();
@@ -795,7 +799,7 @@ test "glm5_next pair: rotation controls stay off between default prompts" {
     const defaults = Options.read();
     var control = defaults;
     Rotation.off(&control);
-    const list = env.override(.GLM5_TP_ROTATE, "off,set+select+last,off2");
+    const list = env.override(.GLM5_TP_ROTATE, "off,set+select+last+index,off2");
     defer list.restore();
     var r = try Rotation.read();
     var o = Options.read();
@@ -811,6 +815,11 @@ test "glm5_next pair: rotation controls stay off between default prompts" {
 
 test "glm5_next pair: index split rotation only gathers on the requested chunks" {
     const t = std.testing;
+    const defaults = Options.read();
+    const disabled = env.override(.GLM5_TP_INDEX_SPLIT, "0");
+    defer disabled.restore();
+    const baseline = Options.read();
+    try t.expectEqualStrings("set+select+last", Rotation.fixedName(baseline));
     const base = "set+select+last";
     const list = env.override(.GLM5_TP_ROTATE, base ++ "," ++ base ++ "+index");
     defer list.restore();
@@ -819,9 +828,10 @@ test "glm5_next pair: index split rotation only gathers on the requested chunks"
     const bit = 1 << 17;
     try t.expect(o.wire() & bit != 0);
     for (0..4) |i| {
-        try t.expectEqual(.set, rotation.start(@intCast(65536 + 16384 * i), 16384, &o));
+        const pos: u32 = @intCast(65536 + 16384 * i);
+        try t.expectEqual(.set, rotation.start(pos, 16384, &o));
         try t.expectEqualStrings(if (i % 2 == 0) "+select+last" else "+select+last+index", rotation.suffix);
-        try t.expect(o.last_rows and o.dsa_select);
+        try t.expectEqualDeep((if (i % 2 == 0) baseline else defaults).gated(pos, 16384), o);
         try t.expectEqual(i % 2 == 1, o.wire() & bit != 0);
     }
 }
