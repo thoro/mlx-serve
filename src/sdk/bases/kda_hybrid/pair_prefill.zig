@@ -89,8 +89,9 @@ pub const Options = struct {
     fn baseSchedule() Options {
         return .{
             .set = env.notOff(.GLM5_TP_SET),
-            .overlap = env.on(.GLM5_TP_OVERLAP),
-            .no_drain = env.on(.GLM5_TP_NO_DRAIN),
+            .direct = env.notOff(.GLM5_TP_FP8_DIRECT),
+            .overlap = env.notOff(.GLM5_TP_OVERLAP),
+            .no_drain = env.notOff(.GLM5_TP_NO_DRAIN),
             .keep_lift = Rotation.setFlag(.GLM5_TP_KEEP_LIFT),
             .profile = env.on(.GLM5_TP_PROFILE),
         };
@@ -102,11 +103,13 @@ pub const Options = struct {
 
     pub fn read() Options {
         const sched = baseSchedule();
+        const direct = sched.direct and fp.directAvailable();
+        const split_banks = env.notOff(.GLM5_TP_SPLIT_BANKS);
         return (Options{
-            .bf16 = env.on(.GLM5_TP_BF16),
+            .bf16 = env.notOff(.GLM5_TP_BF16),
             .overlap = sched.overlap,
             .no_drain = sched.no_drain,
-            .checkpoint_order = env.on(.GLM5_TP_CKPT_ORDER),
+            .checkpoint_order = env.notOff(.GLM5_TP_CKPT_ORDER),
             .set = sched.set,
             .dsa_select = Rotation.setFlag(.GLM5_TP_DSA_SELECT),
             .kda_single = Rotation.setFlag(.GLM5_TP_KDA_SINGLE),
@@ -118,14 +121,14 @@ pub const Options = struct {
             .keep_lift = sched.keep_lift,
             .last_rows = Rotation.setFlag(.GLM5_TP_LAST_ROWS),
             .profile = sched.profile,
-            .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
-            .split_banks = env.on(.GLM5_TP_SPLIT_BANKS),
-            .tiled = env.on(.GLM5_TP_TILED),
-            .mhc_fuse = env.on(.GLM5_TP_MHC_FUSE),
+            .direct = direct,
+            .split_banks = split_banks,
+            .tiled = if (direct and split_banks) env.notOff(.GLM5_TP_TILED) else env.on(.GLM5_TP_TILED),
+            .mhc_fuse = env.notOff(.GLM5_TP_MHC_FUSE),
             .mhc_one = env.on(.GLM5_TP_MHC_ONE),
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
-            .fuse_combine = env.on(.GLM5_TP_COMBINE),
+            .fuse_combine = env.notOff(.GLM5_TP_COMBINE),
         }).forRotation();
     }
 
@@ -338,6 +341,8 @@ test "glm5_next pair: preserve the wait and payload time for each ordered sum" {
 }
 
 test "glm5_next pair: routed GEMM experiments only run on prompt tiles on NAX" {
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "0");
+    defer direct.restore();
     const half = env.override(.GLM5_TP_HALF, "1");
     defer half.restore();
     const reuse = env.override(.GLM5_TP_REUSE, "0");
@@ -369,6 +374,8 @@ test "glm5_next pair: only effective FP8 direct on Metal 4.1 and NAX changes the
     const saved = device.device_override;
     defer device.device_override = saved;
     const t = std.testing;
+    const banks = env.override(.GLM5_TP_SPLIT_BANKS, "0");
+    defer banks.restore();
     const off = env.override(.GLM5_TP_FP8_DIRECT, "0");
     defer off.restore();
     device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
@@ -397,6 +404,8 @@ test "glm5_next pair: split banks pick run widths per span without changing the 
     defer direct.restore();
     const overlap = env.override(.GLM5_TP_OVERLAP, "1");
     defer overlap.restore();
+    const tile = env.override(.GLM5_TP_TILED, "0");
+    defer tile.restore();
     const split = env.override(.GLM5_TP_SPLIT_BANKS, "1");
     defer split.restore();
     const opts = Options.read();
@@ -438,6 +447,8 @@ test "glm5_next pair: tiled banks require direct split kernels and advertise the
     defer direct.restore();
     const banks = env.override(.GLM5_TP_SPLIT_BANKS, "1");
     defer banks.restore();
+    const untiled = env.override(.GLM5_TP_TILED, "0");
+    defer untiled.restore();
     const base = Options.read();
     const tile = env.override(.GLM5_TP_TILED, "1");
     defer tile.restore();
@@ -550,13 +561,14 @@ test "glm5_next pair: rotation prepares the union and preserves the 2049-row exc
     const t = std.testing;
     const set = env.override(.GLM5_TP_SET, "0");
     defer set.restore();
+    const pipeline = Options.read().wire();
     const list = "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,last";
     const rotate = env.override(.GLM5_TP_ROTATE, list ++ "," ++ list ++ "," ++ list ++ "," ++ list);
     defer rotate.restore();
     const union_bits = 8192 | 2048 | 16384 | 512 | 1024 | 256 | 32768;
     const set_bits = 8192 | 16384 | 256 | 32768 | 524288;
     const last = 65536;
-    try t.expectEqual(union_bits | set_bits | last, Options.read().wire());
+    try t.expectEqual(pipeline | union_bits | set_bits | last, Options.read().wire());
     try t.expect(Options.schedule().keep_lift);
     var opts = Options{ .overlap = true, .checkpoint_order = true, .keep_pool = true, .mhc_fuse = true };
     const fixed = opts.wire();
@@ -716,33 +728,45 @@ test "glm5_next pair: fixed switches gate again on the next chunk and explicit a
     try t.expect(o.kda_window and !o.dsa_select);
 }
 
-test "glm5_next pair: prompt defaults match set+select+last and SET=0 restores all-off" {
+test "glm5_next pair: defaults match the measured pipeline with set+select+last" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
     const t = std.testing;
     const defaults = Options.read();
-    const expected = Options{
-        .set = true,
-        .route_fuse = true,
-        .wide_groups = true,
-        .kda_single = true,
-        .down_2x2 = true,
-        .keep_lift = true,
-        .dsa_select = true,
-        .keep_pool = true,
-        .last_rows = true,
+    try defaults.validate();
+    const pipeline = Options{
+        .bf16 = true,
+        .overlap = true,
+        .fuse_combine = true,
+        .direct = true,
+        .split_banks = true,
+        .mhc_fuse = true,
+        .tiled = true,
+        .no_drain = true,
+        .checkpoint_order = true,
     };
+    var expected = pipeline;
+    expected.set = true;
+    expected.keep_pool = true;
+    expected.last_rows = true;
+    expected.includeSet(true);
     try t.expectEqualDeep(expected, defaults);
-    try t.expectEqual(256 | 512 | 4096 | 8192 | 16384 | 32768 | 65536 | 524288 | 1048576, defaults.wire());
-    try t.expect(Options.schedule().keep_lift);
+    try t.expectEqual(1 | 2 | 8 | 16 | 32 | 64 | 256 | 512 | 4096 | 8192 | 16384 | 32768 | 65536 | 524288 | 1048576, defaults.wire());
+    try t.expect(Options.schedule().keep_lift and Options.schedule().pipelined(35));
     const set = env.override(.GLM5_TP_SET, "1");
     defer set.restore();
     try t.expectEqualDeep(defaults, Options.read());
     const off = env.override(.GLM5_TP_SET, "0");
     defer off.restore();
-    try t.expectEqualDeep(Options{}, Options.read());
+    try t.expectEqualDeep(pipeline, Options.read());
     try t.expect(!Options.schedule().keep_lift);
     const last = env.override(.GLM5_TP_LAST_ROWS, "1");
     defer last.restore();
-    try t.expectEqualDeep(Options{ .last_rows = true }, Options.read());
+    var with_last = pipeline;
+    with_last.last_rows = true;
+    try t.expectEqualDeep(with_last, Options.read());
 }
 
 test "glm5_next pair: each zero overrides the prompt set independently" {
@@ -767,16 +791,18 @@ test "glm5_next pair: each zero overrides the prompt set independently" {
 test "glm5_next pair: rotation controls stay off between default prompts" {
     const t = std.testing;
     const defaults = Options.read();
+    var control = defaults;
+    Rotation.off(&control);
     const list = env.override(.GLM5_TP_ROTATE, "off,set+select+last,off2");
     defer list.restore();
     var r = try Rotation.read();
     var o = Options.read();
     for ([_]u32{ 4096, 8192, 16384 }) |rows| {
         try t.expectEqual(.off, r.start(0, rows, &o).?);
-        try t.expectEqualDeep(Options{ .set = true, .keep_pool = true }, o);
+        try t.expectEqualDeep(control, o);
         try t.expectEqual(.set, r.start(0, rows, &o).?);
         try t.expectEqualDeep(defaults.gated(0, rows), o);
         try t.expectEqual(.off2, r.start(0, rows, &o).?);
-        try t.expectEqualDeep(Options{ .set = true, .keep_pool = true }, o);
+        try t.expectEqualDeep(control, o);
     }
 }

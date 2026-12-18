@@ -193,7 +193,7 @@ fn loadRank(spec: RankSpec, pins: ?[]const rank_pack.Pin) !void {
         const n = if (i == 2) h else w;
         const k = if (i == 2) w else h;
         const tiled = try @import("../../sdk/quant/fp8_block128_gemv.zig").ExpertTiles.shape(e, n, k);
-        try testing.expectEqualSlices(i32, if (@import("../../env.zig").on(.GLM5_TP_TILED)) &tiled else &.{ e, n, k }, fp.shape);
+        try testing.expectEqualSlices(i32, if (prompt.tiled) &tiled else &.{ e, n, k }, fp.shape);
     }
     if (pins != null) {
         const bank = try rank_weights.Fp8.of(moe.down);

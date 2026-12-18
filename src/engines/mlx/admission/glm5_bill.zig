@@ -91,7 +91,7 @@ pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     const lifts = windows *| prefix *| (config.num_attention_heads / 2) *| config.dsa_head_dim *| 4;
     const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2) +| streams +| lifts;
     // Admission can precede the device probe. Budget both planes whenever direct is requested.
-    if (rows <= 16 or !@import("../../../env.zig").on(.GLM5_TP_FP8_DIRECT)) return slots;
+    if (rows <= 16 or !opts.direct) return slots;
     const codes = rows *| top *| config.hidden_size;
     return slots +| codes +| (codes / 128 * @sizeOf(f32));
 }
@@ -589,6 +589,6 @@ test "GLM bill: rotation reserves the dense lift only when an arm uses it" {
     for ([_][:0]const u8{ "off,route", "off,lift", "all,off" }, 0..) |list, i| {
         const rotate = env.override(.GLM5_TP_ROTATE, list);
         defer rotate.restore();
-        try std.testing.expectEqual(base + @as(u64, if (i == 0) 0 else 2048 * 32 * 256 * 4), pairScratch(&cfg, 4096));
+        try std.testing.expectEqual(base + @as(u64, if (i == 0) 0 else 2 * 2048 * 32 * 256 * 4), pairScratch(&cfg, 4096));
     }
 }

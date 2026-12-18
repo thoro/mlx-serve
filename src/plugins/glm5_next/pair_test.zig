@@ -6,6 +6,7 @@ const abi = @import("../../abi/plugin.zig");
 const fp = @import("../../sdk/quant/fp8_dynamic_ref.zig");
 const bf = @import("../../sdk/quant/fp8_block128_gemv.zig");
 const cut = @import("../../sdk/weights/dist_cut.zig");
+const Options = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
 
 const Pack = struct {
     data: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -390,7 +391,7 @@ fn Pair(comptime Rank: type) type {
         ranks: [2]Rank,
         stack: []align(16) u8,
         fault: Fault,
-        options: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options = .{},
+        options: Options = .{},
         reverse_rows: bool = false,
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
@@ -757,7 +758,8 @@ const Metal = struct {
         var ctx: abi.LoadCtx = .{ .model_dir = .of(path), .dir = &pd, .parsed = &m.parsed, .stream = .{ .ctx = s.ctx }, .weights = &src, .tp_size = 2, .tp_rank = d.rank, .dist = &d };
         m.model = glm.table.load(&ctx, &v) orelse return error.GlmPairLoad;
         const env = @import("../../env.zig");
-        if (env.on(.GLM5_TP_TILED)) {
+        const loaded: *const @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(m.model));
+        if (loaded.pair_options.tiled) {
             const wrong = env.override(.GLM5_TP_TILED, "0");
             defer wrong.restore();
             try t.expect(glm.table.load(&ctx, &v) == null);
@@ -857,6 +859,9 @@ const Metal = struct {
 test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // The F32, half and staged kernels share an untiled bank.
+    const tile = @import("../../env.zig").override(.GLM5_TP_TILED, "0");
+    defer tile.restore();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -905,9 +910,11 @@ test "glm5_next pair: both Metal table forwards against the whole F64 model" {
     for (prompt, 0..) |token, i| serial[i] = try pair.step(token);
     const next = try pair.step(17);
     const Case = struct { name: []const u8, opts: @TypeOf(pair.options) };
+    var prompt_set: @TypeOf(pair.options) = .{ .set = true, .keep_pool = true, .last_rows = true };
+    prompt_set.includeSet(true);
     const cases = [_]Case{
         .{ .name = "f32", .opts = .{} },
-        .{ .name = "defaults", .opts = .read() },
+        .{ .name = "f32+set", .opts = prompt_set },
         .{ .name = "bf16", .opts = .{ .bf16 = true } },
         .{ .name = "overlap", .opts = .{ .overlap = true } },
         .{ .name = "bf16+overlap", .opts = .{ .bf16 = true, .overlap = true } },
@@ -1306,30 +1313,81 @@ fn expectLastRows(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     for (&pairs[1].ranks) |*rank| try t.expect(!mlx.arrayIsAvailable(rank.slot.ssm[3].ssm_state));
 }
 
-test "glm5_next pair: defaults and each disabled switch match all-off logits, state and greedy IDs" {
+test "glm5_next pair: defaults and each prompt override match the measured control" {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const env = @import("../../env.zig");
-    const overlap = env.override(.GLM5_TP_OVERLAP, "1");
-    defer overlap.restore();
-    const drain = env.override(.GLM5_TP_NO_DRAIN, "1");
-    defer drain.restore();
-    const order = env.override(.GLM5_TP_CKPT_ORDER, "1");
-    defer order.restore();
-    const bf16 = env.override(.GLM5_TP_BF16, "1");
-    defer bf16.restore();
-    const combine = env.override(.GLM5_TP_COMBINE, "1");
-    defer combine.restore();
-    const mhc = env.override(.GLM5_TP_MHC_FUSE, "1");
-    defer mhc.restore();
     try expectPromptParity(.defaults);
+}
+
+const pipeline_cases = .{
+    .{ .GLM5_TP_BF16, "bf16", 1 },
+    .{ .GLM5_TP_OVERLAP, "overlap", 2 },
+    .{ .GLM5_TP_COMBINE, "fuse_combine", 0 },
+    .{ .GLM5_TP_FP8_DIRECT, "direct", 8 | 16 },
+    .{ .GLM5_TP_SPLIT_BANKS, "split_banks", 16 },
+    .{ .GLM5_TP_MHC_FUSE, "mhc_fuse", 0 },
+    .{ .GLM5_TP_TILED, "tiled", 16 },
+    .{ .GLM5_TP_NO_DRAIN, "no_drain", 32 },
+    .{ .GLM5_TP_CKPT_ORDER, "checkpoint_order", 64 },
+};
+
+test "glm5_next pair: pipeline zeroes preserve the hello layout and dependent defaults" {
+    const env = @import("../../env.zig");
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const base = Options.read();
+    inline for (pipeline_cases) |case| {
+        const flag, const field, const bits = case;
+        const zero = env.override(flag, "0");
+        defer zero.restore();
+        var want = base;
+        @field(want, field) = false;
+        if (!want.direct or !want.split_banks) want.tiled = false;
+        const got = Options.read();
+        try got.validate();
+        try t.expectEqualDeep(want, got);
+        try t.expectEqual(bits, base.wire() ^ got.wire());
+        try t.expectEqual(got.pipelined(35), Options.schedule().pipelined(35));
+        if (!want.direct or !want.split_banks) {
+            const forced = env.override(.GLM5_TP_TILED, "1");
+            defer forced.restore();
+            try t.expectError(error.GlmTiledNeedsDirectSplit, Options.read().validate());
+        }
+    }
+    device.device_override = .{ .nax = true, .os = .{ 26, 6 } };
+    const fallback = Options.read();
+    try fallback.validate();
+    try t.expect(!fallback.direct and !fallback.tiled);
+    try t.expectEqual(.baseline, fallback.gemm(2048, true));
+    device.device_override = .{ .os = .{ 27, 0 } };
+    try t.expectEqualDeep(fallback, Options.read());
+}
+
+test "glm5_next pair: each pipeline zero preserves logits and state against its matching control" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    inline for (pipeline_cases) |case| {
+        const flag, const field, _ = case;
+        var control = measuredPipeline();
+        control.set = true;
+        control.keep_pool = true;
+        control.last_rows = true;
+        control.includeSet(true);
+        @field(control, field) = false;
+        if (!control.direct or !control.split_banks) control.tiled = false;
+        // Reload both ranks because the override can change the bank layout.
+        const zero = @import("../../env.zig").override(flag, "0");
+        defer zero.restore();
+        try expectPromptParity(.{ .disabled = control });
+    }
 }
 
 fn expectDefaults(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
     for (pairs, 0..) |*p, arm| for (&p.ranks) |*rank| {
         const m: *Model = @ptrCast(@alignCast(rank.model));
-        try t.expectEqualDeep(p.options, m.pair_options);
         try t.expectEqual(arm == 1, m.layers[3].pair_router != null);
         @constCast(m.c).dsa_index_topk = 2048;
     };
@@ -1354,56 +1412,75 @@ fn expectDefaults(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
     }
 }
 
-fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate, gates, last, defaults }) !void {
+fn measuredPipeline() Options {
+    const direct = @import("../../sdk/quant/fp8_dynamic.zig").directAvailable();
+    return .{
+        .bf16 = true,
+        .overlap = true,
+        .no_drain = true,
+        .checkpoint_order = true,
+        .direct = direct,
+        .tiled = direct,
+        .split_banks = true,
+        .fuse_combine = true,
+        .mhc_fuse = true,
+    };
+}
+
+const Comparison = union(enum) { pipeline, order, kernels, reuse, rotate, gates, last, defaults, disabled: Options };
+
+fn expectPromptParity(comparison: Comparison) !void {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
     defer t.allocator.free(stack);
-    const direct = @import("../../sdk/quant/fp8_dynamic.zig").directAvailable();
     const env = @import("../../env.zig");
-    const tile = env.override(.GLM5_TP_TILED, if (direct) "1" else "0");
-    defer tile.restore();
-    const fp8 = env.override(.GLM5_TP_FP8_DIRECT, if (direct) "1" else "0");
-    defer fp8.restore();
-    const split = env.override(.GLM5_TP_SPLIT_BANKS, "1");
-    defer split.restore();
     var pairs: [2]Pair(Metal) = undefined;
     var loaded: usize = 0;
     defer for (0..loaded) |i| pairs[i / 2].ranks[i % 2].close();
     for (&pairs, 0..) |*p, arm| {
         if (comparison == .rotate and arm == 1) break;
-        const set = env.override(.GLM5_TP_SET, if (comparison == .defaults and arm == 1) null else "0");
+        const set = env.override(.GLM5_TP_SET, if (comparison == .disabled or (comparison == .defaults and arm == 1)) null else "0");
         defer set.restore();
         const rotation = env.override(.GLM5_TP_ROTATE, switch (comparison) {
             .rotate => "off,route,mhc,groups,single,window,down,lift,all,off2,set+select,set+select",
             .gates => if (arm == 1) "set+select,set+select,set+select,set+select,set+select,off+select,route+select,mhc+select,groups+select,last+select,last+select,set+select+last" else "",
-            else => "",
+            else => null,
         });
         defer rotation.restore();
-        const one = env.override(.GLM5_TP_MHC_ONE, if (comparison == .kernels and arm == 1) "1" else "0");
+        const one = env.override(.GLM5_TP_MHC_ONE, if (comparison == .kernels and arm == 1) "1" else null);
         defer one.restore();
         p.* = .{
             .ranks = .{ .{}, .{} },
             .stack = stack,
             .fault = .none,
             .device = s,
-            .options = .{
-                .bf16 = true,
-                .overlap = true,
-                .no_drain = comparison != .pipeline or arm == 1,
-                .checkpoint_order = switch (comparison) {
-                    .pipeline => false,
-                    .order => arm == 1,
-                    else => true,
-                },
-                .direct = direct,
-                .tiled = direct,
-                .split_banks = true,
-                .fuse_combine = true,
-                .mhc_fuse = true,
-            },
+            .options = measuredPipeline(),
         };
-        if (comparison == .defaults and arm == 1) p.options = .read();
+        switch (comparison) {
+            .pipeline => {
+                p.options.no_drain = arm == 1;
+                p.options.checkpoint_order = false;
+            },
+            .order => p.options.checkpoint_order = arm == 1,
+            .defaults => if (arm == 1) {
+                p.options = .read();
+            },
+            .disabled => |control| p.options = if (arm == 0) control else .read(),
+            else => {},
+        }
+        // Load the reference with explicit settings, leaving the candidate's defaults unset.
+        const check_load = comparison == .defaults or comparison == .disabled;
+        var added: [pipeline_cases.len]bool = @splat(false);
+        if (check_load and arm == 0) {
+            inline for (pipeline_cases, 0..) |case, i| {
+                added[i] = !env.present(case[0]);
+                if (added[i]) env.set(case[0], if (@field(p.options, case[1])) "1" else "0");
+            }
+        }
+        defer inline for (pipeline_cases, 0..) |case, i| {
+            if (added[i]) env.unset(case[0]);
+        };
         for (&p.ranks, 0..) |*m, r| {
             var tmp = t.tmpDir(.{});
             defer tmp.cleanup();
@@ -1412,11 +1489,21 @@ fn expectPromptParity(comparison: enum { pipeline, order, kernels, reuse, rotate
             try fixture.split(tmp.dir, .{ .rank = rank, .size = 2 }, &pins);
             try m.open(tmp.dir, &pins, p.ops(rank), s);
             loaded += 1;
+            if (check_load) {
+                const model: *const @import("../../sdk/bases/kda_hybrid/trunk.zig").Model = @ptrCast(@alignCast(m.model));
+                try t.expectEqualDeep(p.options, model.pair_options);
+            }
         }
     }
     var tokens: [16384]u32 = undefined;
     var prng = std.Random.DefaultPrng.init(594);
     for (&tokens) |*id| id.* = prng.random().int(u8);
+    if (comparison == .disabled) {
+        try t.expectEqualDeep(pairs[0].options, pairs[1].options);
+        endInKda(&pairs);
+        try expectPromptChunk(&pairs, tokens[0..8192], 1);
+        return expectPromptChunk(&pairs, &.{17}, 1);
+    }
     if (comparison == .defaults) return expectDefaults(&pairs, &tokens);
     if (comparison == .last) return expectLastRows(&pairs, &tokens);
     if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
