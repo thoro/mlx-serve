@@ -1171,7 +1171,7 @@ pub fn initWithOptions(
                 const peer = xfm.plugin.?.dist_peer orelse break :blk null;
                 const pair = if (peer.glm_pair) |*p| p else break :blk null;
                 if (pair.copy_enabled) break :blk @import("../spec/dspark.zig").glmCopyPolicy(pair.depth);
-                break :blk if (pair.depth == 3 and env.one(.GLM5_TP_AUTO3)) .{ .glm_third = .{} } else null;
+                break :blk if (pair.depth == 3 and env.notOff(.GLM5_TP_AUTO3)) .{ .glm_third = .{} } else null;
             } else if (plugin_driver.nativeDrafter(xfm) != null and !plugin_driver.nativeEveryRound(xfm)) .{
                 .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,

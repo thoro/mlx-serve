@@ -64,52 +64,57 @@ pub const Options = struct {
     pub fn read() Options {
         return .{
             .submit = submitInterval(),
-            .kda_sum16 = env.one(.GLM5_TP_KDA_SUM16),
-            .kda_tail = env.one(.GLM5_TP_KDA_TAIL),
+            .kda_sum16 = env.notOff(.GLM5_TP_KDA_SUM16),
+            .kda_tail = env.notOff(.GLM5_TP_KDA_TAIL),
             .mtp_probe = probePath() != null,
             .mtp_depth = liveDepth(null),
-            .copy_enabled = env.one(.GLM5_TP_COPY),
+            .copy_enabled = env.notOff(.GLM5_TP_COPY),
             .decode = .{
-                .router1 = env.on(.GLM5_TP_ROUTER1),
-                .route1 = env.on(.GLM5_TP_ROUTE1),
-                .combine1 = env.on(.GLM5_TP_COMBINE1),
+                .router1 = env.notOff(.GLM5_TP_ROUTER1),
+                .route1 = env.notOff(.GLM5_TP_ROUTE1),
+                .combine1 = env.notOff(.GLM5_TP_COMBINE1),
             },
-            .prefetch_mb = env.int(.GLM5_TP_PREFETCH_MB, u32, 0),
-            .bf16 = env.on(.GLM5_TP_BF16),
-            .overlap = env.on(.GLM5_TP_OVERLAP),
+            .prefetch_mb = setting(.GLM5_TP_PREFETCH_MB, u32, 24),
+            .bf16 = env.notOff(.GLM5_TP_BF16),
+            .overlap = env.notOff(.GLM5_TP_OVERLAP),
             .profile = env.on(.GLM5_TP_PROFILE),
-            .direct = env.on(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
-            .exact_rows = env.one(.GLM5_TP_EXACT_ROWS),
-            .fp8_tiles = env.one(.GLM5_TP_FP8_TILES),
-            .join_attn = env.one(.GLM5_TP_JOIN_ATTN),
-            .join_proj = env.one(.GLM5_TP_JOIN_PROJ),
-            .dsa_rows = env.one(.GLM5_TP_DSA_ROWS),
-            .dsa_tail = env.one(.GLM5_TP_DSA_TAIL),
-            .dsa_top2 = env.one(.GLM5_TP_DSA_TOP2),
-            .sparse_rows = env.one(.GLM5_TP_SPARSE_ROWS),
-            .kda_rows = env.one(.GLM5_TP_KDA_ROWS),
-            .expert_rows = env.one(.GLM5_TP_EXPERT_ROWS),
-            .router_rows = env.one(.GLM5_TP_ROUTER_ROWS),
-            .draft_ahead = env.one(.GLM5_TP_DRAFT_AHEAD),
-            .draft4 = env.one(.GLM5_TP_DRAFT4),
+            .direct = env.notOff(.GLM5_TP_FP8_DIRECT) and fp.directAvailable(),
+            .exact_rows = env.notOff(.GLM5_TP_EXACT_ROWS),
+            .fp8_tiles = env.notOff(.GLM5_TP_FP8_TILES),
+            .join_attn = env.notOff(.GLM5_TP_JOIN_ATTN),
+            .join_proj = env.notOff(.GLM5_TP_JOIN_PROJ),
+            .dsa_rows = env.notOff(.GLM5_TP_DSA_ROWS),
+            .dsa_tail = env.notOff(.GLM5_TP_DSA_TAIL),
+            .dsa_top2 = env.notOff(.GLM5_TP_DSA_TOP2),
+            .sparse_rows = env.notOff(.GLM5_TP_SPARSE_ROWS),
+            .kda_rows = env.notOff(.GLM5_TP_KDA_ROWS),
+            .expert_rows = env.notOff(.GLM5_TP_EXPERT_ROWS),
+            .router_rows = env.notOff(.GLM5_TP_ROUTER_ROWS),
+            .draft_ahead = env.notOff(.GLM5_TP_DRAFT_AHEAD),
+            .draft4 = env.notOff(.GLM5_TP_DRAFT4),
             .lossy = .{
                 .one_p = env.on(.GLM5_TP_DSA_ONE_P) and @import("../../../mlx/device.zig").device().nax,
                 .int8 = env.on(.GLM5_TP_KDA_INT8) and @import("../../../mlx/device.zig").device().nax,
             },
             .half = env.on(.GLM5_TP_HALF),
             .reuse = env.on(.GLM5_TP_REUSE),
-            .fuse_combine = env.on(.GLM5_TP_COMBINE),
+            .fuse_combine = env.notOff(.GLM5_TP_COMBINE),
         };
     }
 
+    // An invalid explicit setting still disables that path.
+    fn setting(comptime name: @EnumLiteral(), comptime T: type, default: T) T {
+        return if (env.present(name)) env.int(name, T, 0) else default;
+    }
+
     pub fn submitInterval() u8 {
-        const n = env.int(.GLM5_TP_SUBMIT, u8, 0);
+        const n = setting(.GLM5_TP_SUBMIT, u8, 1);
         return if (n <= max_submit) n else 0;
     }
 
     pub fn liveDepth(allowed: ?bool) u8 {
         if (allowed == false) return 0;
-        const depth = env.int(.GLM5_TP_MTP, u8, 0);
+        const depth = setting(.GLM5_TP_MTP, u8, max_depth);
         return if (depth <= max_depth) depth else 0;
     }
 
@@ -301,7 +306,7 @@ test "glm5_next pair: wire modes cover width, profiling and the number of ordere
     const overlap = env.override(.GLM5_TP_OVERLAP, "1");
     defer overlap.restore();
     const opts = Options.read();
-    try t.expectEqual(7, opts.wire());
+    try t.expectEqual(7, opts.wire() & 7);
     try t.expectEqual(0, opts.split(1));
     try t.expectEqual(0, opts.split(17));
     try t.expectEqual(0, opts.split(33));
@@ -338,6 +343,8 @@ test "glm5_next pair: preserve the wait and payload time for each ordered sum" {
 }
 
 test "glm5_next pair: routed GEMM experiments only run on prompt tiles on NAX" {
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "0");
+    defer direct.restore();
     const half = env.override(.GLM5_TP_HALF, "1");
     defer half.restore();
     const reuse = env.override(.GLM5_TP_REUSE, "0");
@@ -400,6 +407,9 @@ test "glm5_next pair: early submission is restricted to one through sixteen rows
 }
 
 test "glm5_next pair: KDA read length is local to the rank" {
+    const invalid = env.override(.GLM5_TP_PREFETCH_MB, "-1");
+    defer invalid.restore();
+    try std.testing.expectEqual(0, Options.read().prefetch_mb);
     const off = env.override(.GLM5_TP_PREFETCH_MB, "0");
     defer off.restore();
     const base = Options.read();
@@ -440,6 +450,8 @@ test "glm5_next pair: lossy choices are independent of mesh flags and limited to
     const saved = device.device_override;
     defer device.device_override = saved;
     device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const direct = env.override(.GLM5_TP_FP8_DIRECT, "0");
+    defer direct.restore();
     const off = Options.read();
     try t.expectEqual(Lossy{}, off.lossy);
     const p = env.override(.GLM5_TP_DSA_ONE_P, "1");
@@ -460,37 +472,35 @@ test "glm5_next pair: lossy choices are independent of mesh flags and limited to
     try t.expectEqual(off.wire(), Options.read().wire());
 }
 
-test "glm5_next pair: KDA tail is local to the rank and off by default" {
+test "glm5_next pair: KDA tail is local to the rank and on by default" {
     const t = std.testing;
     const unset = env.override(.GLM5_TP_KDA_TAIL, null);
     defer unset.restore();
     const base = Options.read();
-    try t.expect(!base.kda_tail);
+    try t.expect(base.kda_tail);
     const off = env.override(.GLM5_TP_KDA_TAIL, "0");
     defer off.restore();
     try t.expect(!Options.read().kda_tail);
+    try t.expectEqual(base.wire(), Options.read().wire());
     const on = env.override(.GLM5_TP_KDA_TAIL, "1");
     defer on.restore();
     var opts = Options.read();
     try opts.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
     try t.expect(opts.kda_tail);
-    try t.expectEqual(base.wire(), opts.wire());
 }
 
 test "glm5_next pair: exact BF16 rows need their own hello bit on both ranks" {
     const t = std.testing;
-    const unset = env.override(.GLM5_TP_EXACT_ROWS, null);
-    defer unset.restore();
-    const base = Options.read().wire();
-    try t.expectEqual(0, base & 4096);
     const off = env.override(.GLM5_TP_EXACT_ROWS, "0");
     defer off.restore();
-    try t.expectEqual(base, Options.read().wire());
-    const on = env.override(.GLM5_TP_EXACT_ROWS, "1");
+    const base = Options.read().wire();
+    try t.expectEqual(0, base & 4096);
+    const on = env.override(.GLM5_TP_EXACT_ROWS, null);
     defer on.restore();
     var worker = Options.read();
-    try worker.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
     try t.expectEqual(base | 4096, worker.wire());
+    try worker.applyPlan("{\"glm_submit\":1,\"glm_sum16\":true}");
+    try t.expect(worker.exact_rows);
 }
 
 test "glm5_next pair: one expert sum across all verify rows still splits long prompts" {
@@ -520,19 +530,12 @@ test "glm5_next pair: warm only reachable widths without copies and keep width o
 }
 
 test "glm5_next pair: either joined switch alone warms live rounds" {
-    const depth = env.override(.GLM5_TP_MTP, "2");
-    defer depth.restore();
-    inline for (.{ .GLM5_TP_JOIN_ATTN, .GLM5_TP_JOIN_PROJ }) |flag| {
-        const on = env.override(flag, "1");
-        defer on.restore();
-        try std.testing.expect(Options.read().needsWarmup());
-    }
+    try std.testing.expect((Options{ .mtp_depth = 2, .join_attn = true }).needsWarmup());
+    try std.testing.expect((Options{ .mtp_depth = 2, .join_proj = true }).needsWarmup());
 }
 
 test "glm5_next pair: warm joined values before crossing into sparse selection" {
-    const on = env.override(.GLM5_TP_JOIN_ATTN, "1");
-    defer on.restore();
-    const prefix = Options.read().warmPrefix();
+    const prefix = (Options{ .join_attn = true }).warmPrefix();
     try std.testing.expect(prefix > 1024 and prefix + Options.warm_rows[0] <= 2048);
     try std.testing.expect(prefix + 2 + Options.warm_rows[2] >= 2052);
     try std.testing.expectEqual(2048, (Options{}).warmPrefix());
@@ -544,7 +547,7 @@ test "glm5_next pair: sparse rows warm every reachable width wholly past the las
     const sparse = env.override(.GLM5_TP_SPARSE_ROWS, "1");
     defer sparse.restore();
     for ([_]bool{ false, true }) |join| {
-        const joined = env.override(.GLM5_TP_JOIN_ATTN, if (join) "1" else null);
+        const joined = env.override(.GLM5_TP_JOIN_ATTN, if (join) "1" else "0");
         defer joined.restore();
         const opts = Options.read();
         try std.testing.expect(opts.needsWarmup());

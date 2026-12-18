@@ -495,7 +495,11 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             if (p.live) |l| {
-                var expected: usize = if (l.mode != .round) 9 else if (l.copy.len > 0) 10 else 10 + 3 * @as(usize, l.result[0].rows - 1);
+                var expected: usize = switch (l.mode) {
+                    .plain => p.sumCalls() + 1,
+                    .verify => 9,
+                    .round => if (l.copy.len > 0) 10 else 10 + 3 * @as(usize, l.result[0].rows - 1),
+                };
                 const split = !p.options.expert_rows and p.options.overlap and (if (l.mode == .verify) tokens.len >= 8 else l.copy.len >= 7);
                 if (l.mode == .round and p.options.draft_ahead and l.result[0].rows > 1) {
                     if (!reused or l.copy.len > 0) expected += 3;
@@ -838,6 +842,8 @@ const Metal = struct {
         defer cfg.deinit(t.allocator);
         cfg.dist_shard = .{ .rank = d.rank, .size = 2 };
         cfg.mtp_override = probe;
+        cfg.glm_submit = DecodeOptions.submitInterval();
+        cfg.glm_sum16 = DecodeOptions.read().kda_sum16;
         cfg.glm_mtp_depth = if (probe and @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.probePath() == null)
             @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.liveDepth(true)
         else
@@ -2035,5 +2041,124 @@ test "glm5_next pair: sparse rows live MTP Metal windows match per-row verificat
             if (on) try t.expectEqualDeep(rounds[width - 1], round) else rounds[width - 1] = round;
             try keepRows(&p, round.n, s);
         }
+    }
+}
+
+const DecodeOptions = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+const phase_b = .{
+    .{ .GLM5_TP_SUBMIT, "submit", 1 },
+    .{ .GLM5_TP_PREFETCH_MB, "prefetch_mb", 24 },
+    .{ .GLM5_TP_MTP, "mtp_depth", 3 },
+    .{ .GLM5_TP_BF16, "bf16", true },
+    .{ .GLM5_TP_OVERLAP, "overlap", true },
+    .{ .GLM5_TP_COMBINE, "fuse_combine", true },
+    .{ .GLM5_TP_FP8_DIRECT, "direct", true },
+    .{ .GLM5_TP_ROUTER1, "router1", true },
+    .{ .GLM5_TP_ROUTE1, "route1", true },
+    .{ .GLM5_TP_COMBINE1, "combine1", true },
+    .{ .GLM5_TP_KDA_SUM16, "kda_sum16", true },
+    .{ .GLM5_TP_KDA_TAIL, "kda_tail", true },
+    .{ .GLM5_TP_JOIN_ATTN, "join_attn", true },
+    .{ .GLM5_TP_JOIN_PROJ, "join_proj", true },
+    .{ .GLM5_TP_KDA_ROWS, "kda_rows", true },
+    .{ .GLM5_TP_EXPERT_ROWS, "expert_rows", true },
+    .{ .GLM5_TP_ROUTER_ROWS, "router_rows", true },
+    .{ .GLM5_TP_EXACT_ROWS, "exact_rows", true },
+    .{ .GLM5_TP_FP8_TILES, "fp8_tiles", true },
+    .{ .GLM5_TP_DSA_ROWS, "dsa_rows", true },
+    .{ .GLM5_TP_DSA_TAIL, "dsa_tail", true },
+    .{ .GLM5_TP_DSA_TOP2, "dsa_top2", true },
+    .{ .GLM5_TP_SPARSE_ROWS, "sparse_rows", true },
+    .{ .GLM5_TP_COPY, "copy_enabled", true },
+    .{ .GLM5_TP_DRAFT_AHEAD, "draft_ahead", true },
+    .{ .GLM5_TP_DRAFT4, "draft4", true },
+};
+
+const DecodeCase = struct { control: DecodeOptions, actual: DecodeOptions };
+
+fn decodeCases() [phase_b.len + 1]DecodeCase {
+    const env = @import("../../env.zig");
+    var cases: [phase_b.len + 1]DecodeCase = undefined;
+    var control: DecodeOptions = .{};
+    inline for (phase_b) |arm| {
+        if (@hasField(DecodeOptions.Decode, arm[1])) {
+            @field(control.decode, arm[1]) = arm[2];
+        } else @field(control, arm[1]) = arm[2];
+    }
+    control.direct = @import("../../sdk/quant/fp8_dynamic.zig").directAvailable();
+    cases[0] = .{ .control = control, .actual = .read() };
+    inline for (phase_b, 1..) |arm, i| {
+        const off = env.override(arm[0], "0");
+        defer off.restore();
+        var expected = control;
+        if (@hasField(DecodeOptions.Decode, arm[1])) {
+            @field(expected.decode, arm[1]) = false;
+        } else @field(expected, arm[1]) = @field(DecodeOptions{}, arm[1]);
+        cases[i] = .{ .control = expected, .actual = .read() };
+    }
+    return cases;
+}
+
+test "glm5_next pair: decode defaults match phase B and each zero selects the original path" {
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    for ([_]bool{ true, false }) |nax| {
+        device.device_override = .{ .nax = nax, .os = .{ 27, 0 } };
+        for (decodeCases()) |case| try t.expectEqualDeep(case.control, case.actual);
+    }
+}
+
+test "glm5_next pair: decode defaults and each zero match explicit serial Metal logits and greedy tokens" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const stack = try t.allocator.alignedAlloc(u8, .@"16", 4 << 20);
+    defer t.allocator.free(stack);
+    var p: Pair(Metal) = .{ .ranks = .{ .{}, .{} }, .stack = stack, .fault = .none };
+    try openJoined(&p, s);
+    defer for (&p.ranks) |*m| m.close();
+    const cases = decodeCases();
+    for (p.ranks) |m| {
+        const model = live_host.of(m.model);
+        try t.expectEqualDeep(cases[0].control, model.pair_options);
+        try t.expectEqual(4, model.draft_head.bits);
+        try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(model.head.w));
+        @import("rank_weights.zig").report(model, model.dist.?.rank);
+    }
+
+    var prompt: [2051]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast((17 + 53 * i) % 256);
+    for (cases) |case| {
+        try resetPair(&p);
+        p.options = case.control;
+        p.live = .{};
+        const last = try p.last(&prompt);
+        var ids: [9]u32 = undefined;
+        var serial: [8]Scores = undefined;
+        ids[0] = try greedy(last);
+        for (&serial, 0..) |*row, i| {
+            row.* = try p.step(ids[i]);
+            ids[i + 1] = try greedy(row.*);
+        }
+
+        try resetPair(&p);
+        p.options = case.actual;
+        try expectWords(&last, &try p.last(&prompt));
+        if (p.options.mtp_depth == 0) {
+            for (&serial, 0..) |*row, i| try expectWords(row, &try p.step(ids[i]));
+            continue;
+        }
+        p.live = .{ .mode = .round, .depth = p.options.mtp_depth };
+        try p.run(ids[0..1], &.{});
+        const round = p.live.?.result[0];
+        try t.expectEqualSlices(u32, ids[0..round.n], round.tokens[0..round.n]);
+        try t.expectEqual(ids[round.n], round.next_token);
+        try keepRows(&p, round.n, s);
+        p.live = .{ .mode = .verify };
+        var verified: [8]Scores = undefined;
+        try p.run(ids[round.n..8], verified[round.n..]);
+        for (serial[round.n..], verified[round.n..]) |*want, *got| try expectWords(want, got);
     }
 }

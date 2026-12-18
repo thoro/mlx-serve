@@ -73,7 +73,7 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
 }
 
 fn copyStates(config: *const model_mod.ModelConfig, output: u64) u64 {
-    if (!config.glm_fp8 or config.glm_mtp_depth == 0 or !@import("../../../env.zig").one(.GLM5_TP_COPY)) return 0;
+    if (!config.glm_fp8 or config.glm_mtp_depth == 0 or !@import("../../../env.zig").notOff(.GLM5_TP_COPY)) return 0;
     // The resident bill already includes one capture.
     return @min(output -| 1, @import("../../../sdk/spec/rounds.zig").MAX_DRAFTS) *| config.ssmCheckpointBytes();
 }
@@ -86,7 +86,7 @@ pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     // Admission can precede the device probe. Reserve the sorted FP8 slots and one KDA activation with scales.
     if (rows <= 16) return slots;
     const env = @import("../../../env.zig");
-    const direct = if (env.on(.GLM5_TP_FP8_DIRECT)) top else 0;
+    const direct = if (env.notOff(.GLM5_TP_FP8_DIRECT)) top else 0;
     const kda: u64 = @intFromBool(env.on(.GLM5_TP_KDA_INT8));
     const codes = rows *| (direct + kda) *| config.hidden_size;
     return slots +| codes +| (codes / 128 * @sizeOf(f32));
@@ -528,12 +528,12 @@ test "glm5_next pair: copy rounds reserve the extra recurrent states only with l
     cfg.glm_fp8 = true;
     var served = @import("../../../host/registry/served_context.zig").decide(.{ .model_max = cfg.contextCap(), .launch_ctx = cfg.ctx_override });
     cfg.served = &served;
-    const off = env.override(.GLM5_TP_COPY, null);
+    const off = env.override(.GLM5_TP_COPY, "0");
     defer off.restore();
     const plain = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
     cfg.glm_mtp_depth = 2;
     const fixed = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
-    const on = env.override(.GLM5_TP_COPY, "1");
+    const on = env.override(.GLM5_TP_COPY, null);
     defer on.restore();
     try t.expect(glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{}) >= fixed + 15 * cfg.ssmCheckpointBytes());
     cfg.glm_mtp_depth = 0;

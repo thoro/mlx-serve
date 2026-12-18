@@ -98,7 +98,7 @@ pub fn release(c: anytype, w: Widths, vision: bool) !Options {
         .experts = c.num_experts,
         .vision = vision and c.has_vision,
         .mtp = c.mtp_override,
-        .draft4 = c.glm_mtp_depth != 0 and @import("../../env.zig").one(.GLM5_TP_DRAFT4),
+        .draft4 = c.glm_mtp_depth != 0 and @import("../../env.zig").notOff(.GLM5_TP_DRAFT4),
         .kda_int8 = @import("../../env.zig").on(.GLM5_TP_KDA_INT8),
     };
 }

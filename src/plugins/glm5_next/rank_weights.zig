@@ -217,8 +217,23 @@ pub fn report(m: *const trunk.Model, rank: u32) void {
         const b = @field(moe, key);
         info("[glm5-rank] rank={d} {s} u8={any} f32={any}\n", .{ rank, key, mlx.getShape(b.w), mlx.getShape(b.s) });
     }
-    if (m.dist != null) info("[glm5-decode] rank={d} submit={d} prefetch_mb={d} dsa_tail={} dsa_top2={} sparse_rows={}\n", .{ rank, m.pair_options.submit, m.pair_options.prefetch_mb, m.pair_options.dsa_tail, m.pair_options.dsa_top2, m.pair_options.sparse_rows });
+    if (m.dist != null) reportOptions(rank, m.pair_options);
     info("[glm5-rank] rank={d} mtp={}\n", .{ rank, m.mtp != null });
+}
+
+fn reportOptions(rank: u32, o: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options) void {
+    info("[glm5-decode] rank={d} submit={d} prefetch_mb={d} dsa_tail={} dsa_top2={} sparse_rows={} kda_sum16={} kda_tail={} router1={} route1={} combine1={}\n", .{
+        rank, o.submit, o.prefetch_mb, o.dsa_tail, o.dsa_top2, o.sparse_rows, o.kda_sum16, o.kda_tail, o.decode.router1, o.decode.route1, o.decode.combine1,
+    });
+    info("[glm5-decode] rank={d} join_attn={} join_proj={} kda_rows={} expert_rows={} router_rows={} exact_rows={} fp8_tiles={} dsa_rows={}\n", .{
+        rank, o.join_attn, o.join_proj, o.kda_rows, o.expert_rows, o.router_rows, o.exact_rows, o.fp8_tiles, o.dsa_rows,
+    });
+    info("[glm5-decode] rank={d} bf16={} overlap={} combine={} fp8_direct={} half={} reuse={} kda_int8={} dsa_one_p={} profile={}\n", .{
+        rank, o.bf16, o.overlap, o.fuse_combine, o.direct, o.half, o.reuse, o.lossy.int8, o.lossy.one_p, o.profile,
+    });
+    const live = o.mtp_depth != 0;
+    const copy = live and o.copy_enabled;
+    info("[glm5-mtp] rank={d} depth={d} probe={} copy={} draft_ahead={} draft4={}\n", .{ rank, o.mtp_depth, o.mtp_probe, copy, live and o.draft_ahead, live and o.draft4 });
 }
 
 test "glm5_next rank guard: preserve the floor before a new buffer and catch a later drop" {

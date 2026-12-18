@@ -689,7 +689,7 @@ const Hello = struct {
     const glm_protocol = 6;
 
     fn glmOptions() i32 {
-        return GlmOptions.read().wire() | (meshSumFlags() << 4);
+        return GlmOptions.read().wire() | (meshSumFlags(true) << 4);
     }
 
     fn here(name_len: usize) Hello {
@@ -743,8 +743,8 @@ const Plan = struct {
 
     fn setGlm(p: *Plan, submit: u8) void {
         p.glm_submit = submit;
-        p.glm_queue = submit != 0 and env.on(.GLM5_TP_QUEUE);
-        p.glm_sum16 = env.one(.GLM5_TP_KDA_SUM16);
+        p.glm_queue = submit != 0 and env.notOff(.GLM5_TP_QUEUE);
+        p.glm_sum16 = env.notOff(.GLM5_TP_KDA_SUM16);
         p.glm_probe = GlmOptions.probePath() != null;
     }
 
@@ -1656,7 +1656,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         .tensor => {
             try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
-            if (config.glm_fp8) self.glm_pair = .{ .queue = pl.glm_queue, .depth = pl.glm_mtp_depth, .copy_enabled = env.one(.GLM5_TP_COPY) };
+            if (config.glm_fp8) self.glm_pair = try PairState.init(0, pl.glm_mtp_depth, pl.glm_queue);
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2793,6 +2793,21 @@ const PairState = struct {
     const max_rows = @import("../../../sdk/spec/rounds.zig").MAX_ROWS;
     const Bin = struct { count: u32 = 0, accepted: u32 = 0, ns: u64 = 0 };
 
+    fn init(rank: u32, depth: u8, queue: bool) !PairState {
+        // JACCL reads literal "1" once per dtype. Wait for a GLM plan so other models and probes keep their defaults.
+        inline for (mesh_sum_keys) |key| {
+            if (!env.present(key) and !env.setForeign(@tagName(key), "1")) return error.DistMeshSettings;
+        }
+        log.info("[glm5-decode] rank={d} queue={} mesh_f32={} mesh_tail={} mesh_fewer_copies={}\n", .{
+            rank, queue, env.one(.JACCL_MESH_REDUCE_F32), env.one(.JACCL_MESH_REDUCE_TAIL), env.one(.JACCL_MESH_REDUCE_FEWER_COPIES),
+        });
+        const copy = depth != 0 and env.notOff(.GLM5_TP_COPY);
+        if (rank == 0) log.info("[glm5-mtp] rank=0 copy_map={} auto3={} row_costs={}\n", .{
+            copy and env.notOff(.GLM5_TP_COPY_MAP), depth == 3 and env.notOff(.GLM5_TP_AUTO3), copy and env.notOff(.GLM5_TP_ROW_COSTS),
+        });
+        return .{ .queue = queue, .depth = depth, .copy_enabled = copy };
+    }
+
     fn verified(p: *PairState, rows: u32) !void {
         if (rows == 0 or rows > p.verify_rows) return error.DistPeerDiverged;
         if (rows == p.verify_rows) return;
@@ -3018,6 +3033,10 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
         }
     };
+    var pair: PairState = if (config.glm_fp8) PairState.init(link.rank, config.glm_mtp_depth, queue) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    } else .{};
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
@@ -3055,7 +3074,6 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
-    var pair: PairState = .{ .queue = config.glm_fp8 and queue, .depth = config.glm_mtp_depth, .copy_enabled = env.one(.GLM5_TP_COPY) };
     errdefer if (config.glm_fp8) abortPair(error.DistWorkerForward);
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
@@ -3498,10 +3516,14 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
     log.info("[dist-probe] ring soak rank {d}/{d}: {d} laps clean\n", .{ link.rank, link.size, laps });
 }
 
-fn meshSumFlags() i32 {
-    return @as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_F32))) |
-        (@as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_TAIL))) << 1) |
-        (@as(i32, @intFromBool(env.one(.JACCL_MESH_REDUCE_FEWER_COPIES))) << 2);
+const mesh_sum_keys = .{ .JACCL_MESH_REDUCE_F32, .JACCL_MESH_REDUCE_TAIL, .JACCL_MESH_REDUCE_FEWER_COPIES };
+
+fn meshSumFlags(glm: bool) i32 {
+    var flags: i32 = 0;
+    inline for (mesh_sum_keys, 0..) |key, bit| {
+        if ((glm and !env.present(key)) or env.one(key)) flags |= 1 << bit;
+    }
+    return flags;
 }
 
 const sweep_f32 = [_]usize{ 16384, 147456, 294912, 589824 };
@@ -3598,7 +3620,7 @@ fn checkKdaBits(link: ?*const Link, s: mlx.mlx_stream) !void {
 }
 
 fn sumSweep(io: std.Io, link: *const Link) !void {
-    const flags = meshSumFlags();
+    const flags = meshSumFlags(false);
     if (try pairIntSum(link, flags) != flags * 2) return error.DistProtocolMismatch;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -5193,7 +5215,7 @@ test "glm5_next pair: live MTP settles by header before another queued step" {
 test "glm5_next pair: live MTP depth must agree before the worker loads layer 45" {
     const t = std.testing;
     const cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
-    const off = env.override(.GLM5_TP_MTP, null);
+    const off = env.override(.GLM5_TP_MTP, "0");
     defer off.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     for ([_][*:0]const u8{ "0", "1", "2", "3", "4", "-1" }, [_]u8{ 0, 1, 2, 3, 0, 0 }) |value, depth| {
@@ -5253,16 +5275,16 @@ test "glm5_next pair: copy rounds require a payload marker and settle at every k
 
 test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
     const t = std.testing;
-    const unset = env.override(.GLM5_TP_COPY, null);
-    defer unset.restore();
+    const off = env.override(.GLM5_TP_COPY, "0");
+    defer off.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try t.expectEqual(0, hello[6] & (1 << 13));
-    const on = env.override(.GLM5_TP_COPY, "1");
+    const on = env.override(.GLM5_TP_COPY, null);
     defer on.restore();
     try t.expectEqual(1 << 13, Hello.glmOptions() ^ hello[6]);
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
     const worker = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    const map = env.override(.GLM5_TP_COPY_MAP, "1");
+    const map = env.override(.GLM5_TP_COPY_MAP, "0");
     defer map.restore();
     try (try Hello.parse(worker)).checkPair(&.{ .glm_fp8 = true });
     var opts = GlmOptions.read();
@@ -5270,17 +5292,17 @@ test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
     try t.expect(opts.copy_enabled);
 }
 
-test "glm5_next pair: verify switches default off and must agree independently" {
+test "glm5_next pair: verify switches default on and must agree independently" {
     const t = std.testing;
     const a = env.override(.GLM5_TP_FP8_TILES, null);
     defer a.restore();
     const b = env.override(.GLM5_TP_DSA_ROWS, null);
     defer b.restore();
     const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    try t.expectEqual(0, hello[6] & (4095 << 14));
+    try t.expectEqual(4095 << 14, hello[6] & (4095 << 14));
     inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS, .GLM5_TP_KDA_ROWS, .GLM5_TP_EXPERT_ROWS, .GLM5_TP_ROUTER_ROWS, .GLM5_TP_DRAFT_AHEAD, .GLM5_TP_DRAFT4, .GLM5_TP_JOIN_ATTN, .GLM5_TP_JOIN_PROJ, .GLM5_TP_DSA_TAIL, .GLM5_TP_DSA_TOP2, .GLM5_TP_SPARSE_ROWS }, 14..) |key, bit| {
-        const on = env.override(key, "1");
-        defer on.restore();
+        const off = env.override(key, "0");
+        defer off.restore();
         try t.expectEqual(1 << bit, Hello.glmOptions() ^ hello[6]);
         try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
     }
@@ -5303,4 +5325,54 @@ test "glm5_next pair: warm every verify width on one scratch generation and rele
     try t.expectEqual(0, p.position);
     try p.accept(p.message(2, 0, .prefill, .all_rows, 0));
     try t.expectEqual(2, p.generation);
+}
+
+test "glm5_next pair: decode defaults agree at hello and survive the rank zero plan" {
+    const t = std.testing;
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(0x03fff67b, hello[6]);
+    var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+    pl.setGlm(GlmOptions.submitInterval());
+    pl.glm_mtp_depth = GlmOptions.liveDepth(null);
+    var worker = try Plan.parse(pl.msg(1));
+    _ = try worker.takeIdMsg(pl.idMsg(123));
+    try t.expect(worker.glm_queue and worker.glm_sum16 and !worker.glm_probe);
+    var cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+    worker.applyGlm(&cfg);
+    var opts = GlmOptions.read();
+    var buf: [256]u8 = undefined;
+    try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+    try t.expectEqualDeep(GlmOptions.read(), opts);
+    inline for (.{ .JACCL_MESH_REDUCE_F32, .JACCL_MESH_REDUCE_TAIL, .JACCL_MESH_REDUCE_FEWER_COPIES }, 4..) |key, bit| {
+        const off = env.override(key, "0");
+        defer off.restore();
+        try t.expectEqual(1 << bit, hello[6] ^ Hello.glmOptions());
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
+    }
+}
+
+test "glm5_next pair: JACCL receives the GLM hello settings before the first sum" {
+    const t = std.testing;
+    for (0..8) |off| {
+        const a = env.override(.JACCL_MESH_REDUCE_F32, if (off & 1 == 0) null else "0");
+        defer a.restore();
+        const b = env.override(.JACCL_MESH_REDUCE_TAIL, if (off & 2 == 0) null else "0");
+        defer b.restore();
+        const c = env.override(.JACCL_MESH_REDUCE_FEWER_COPIES, if (off & 4 == 0) null else "0");
+        defer c.restore();
+        const hello = Hello.glmOptions();
+        try t.expectEqual(0, meshSumFlags(false));
+        const host = try PairState.init(0, 3, true);
+        const worker = try PairState.init(1, 3, true);
+        try t.expect(host.copy_enabled and worker.copy_enabled);
+        try t.expectEqual(hello, Hello.glmOptions());
+        try t.expectEqual((hello >> 4) & 7, meshSumFlags(false));
+        inline for (mesh_sum_keys, 0..) |key, bit| {
+            try t.expectEqualStrings(if (off & (1 << bit) == 0) "1" else "0", env.span(key).?);
+        }
+    }
 }

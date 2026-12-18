@@ -1803,7 +1803,7 @@ test "glm5_next pair: FP8 direct reserves one sorted code and scale copy per rou
     defer off.restore();
     const base = scratch(&cfg, 8192);
     const short = scratch(&cfg, 16);
-    const on = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    const on = env.override(.GLM5_TP_FP8_DIRECT, null);
     defer on.restore();
     try std.testing.expectEqual(base + 264 * 1024 * 1024, scratch(&cfg, 8192));
     try std.testing.expectEqual(short, scratch(&cfg, 16));
