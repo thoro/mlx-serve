@@ -119,7 +119,7 @@ test "a DeepSeek-V4.1 tensor pair's default diag tokens are each a registered di
         for (name, buf[0..name.len]) |ch, *o| o.* = if (ch == '-') '_' else std.ascii.toUpper(ch);
         try std.testing.expect(env.registered(buf[0..name.len]));
     }
-    try std.testing.expectEqual(@as(usize, 52), n);
+    try std.testing.expectEqual(@as(usize, 54), n);
 }
 
 test "a DeepSeek-V4.1 tensor pair defaults to split Engram rows unless the launch sets the switch" {

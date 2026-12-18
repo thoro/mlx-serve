@@ -711,6 +711,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     var d = (try dsv41_mod.takeDraftAhead(mdl, allocator, st, t1)) orelse try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
     const draft_ms = msSince(&watch);
+    const drafted = d.len;
     const costs = verifyCosts(self, pol.plain.ms);
     // The tokens the row choice expects of the rows it picked (none under a forced or pinned depth).
     var expect: ?f32 = null;
@@ -730,6 +731,8 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
     log.debug("[dspark-solo] rows={d} kept={d} draft={d:.1}ms verify={d:.1}ms rate={d:.0}\n", .{ d.len + 1, round.accepted + 1, draft_ms, verify_ms, 1000 * (rate orelse 0) });
+    // Exclude drafts past the token budget from the observed outcomes.
+    if (env.on(.DSPARK_CONF_TRACE)) logConf(0, d.confidence[0..drafted], @min(d.len, cap), round.accepted);
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
@@ -766,6 +769,21 @@ fn launchAhead(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.D
     const idx = self.mtpLookupIndex(allocator) catch return;
     if (dsparkCopyLen(idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl))), self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl)) > 0) return;
     dsv41_mod.launchDraftAhead(mdl, allocator, &mdl.dec_state.?, t1) catch |e| log.warn("[dsv41-draft-ahead] not launched: {s}\n", .{@errorName(e)});
+}
+
+/// `dspark-conf-trace` records draft logits and counts, excluding the trunk token.
+pub fn logConf(slot: usize, conf: []const f32, verified: usize, accepted: u32) void {
+    var buf: [160]u8 = undefined;
+    log.debug("[dspark-conf] slot={d} verified={d} kept={d} conf={s}\n", .{ slot, verified, accepted, confLogits(&buf, conf) });
+}
+
+fn confLogits(buf: []u8, conf: []const f32) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    for (conf, 0..) |c, k| {
+        if (!std.math.isFinite(c)) return "";
+        w.print("{s}{d:.2}", .{ if (k == 0) "" else "/", c }) catch return "";
+    }
+    return w.buffered();
 }
 
 pub fn sigmoid(x: f32) f32 {
@@ -1667,4 +1685,11 @@ test "samplePlainMs: concurrent requests share model plain-step learning without
     samplePlainMs(&b, 400);
     try testing.expect(xfm.dspark_plain.ms < 33.5);
     try testing.expectEqual(xfm.dspark_plain.ms, b.dspark_pol.?.plain.ms);
+}
+
+test "dspark-conf-trace: numeric logits or an empty field for an unusable record" {
+    var buf: [160]u8 = undefined;
+    try testing.expectEqualStrings("-3.25/0.00/4.50", confLogits(&buf, &.{ -3.25, 0, 4.5 }));
+    try testing.expectEqualStrings("", confLogits(&buf, &.{ 1, std.math.nan(f32) }));
+    try testing.expectEqualStrings("", confLogits(buf[0..6], &.{ 1, 2 }));
 }

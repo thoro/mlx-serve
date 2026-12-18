@@ -205,6 +205,30 @@ fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
 
 const Kind = enum { plain, copy, stage };
 
+const Pricing = enum {
+    fitted,
+    measured,
+    raw_head,
+
+    fn forRound(force: ?u32, bucketed: bool) Pricing {
+        if (force != null or bucketed or !env.on(.DSV41_GROUP_COSTS)) return .fitted;
+        return if (env.on(.DSV41_GROUP_RAW_HEAD)) .raw_head else .measured;
+    }
+
+    fn stageRates(self: Pricing, gen: *const Generator, logits: []const f32, out: []f32) void {
+        if (self == .raw_head) {
+            if (!raw_logged and logits.len != 0) {
+                raw_logged = true;
+                log.info("[dspark-group] raw head engaged: a staged slot's drafts are priced at the head's sigmoid\n", .{});
+            }
+            return dflash_policy.headRates(logits, out);
+        }
+        const pol = if (gen.dspark_pol) |*p| p else return @memset(out, 1);
+        for (logits, out) |c, *o| o.* = pol.calib.probability(dspark.sigmoid(c));
+        if (self == .measured) dflash_policy.floorMeasured(&pol.acc, out);
+    }
+};
+
 fn greedyHeadPicks(gens: []const *Generator, depths: []const u32, vocab: usize) ?dsv41_mod.HeadPicks {
     var picks: dsv41_mod.HeadPicks = .{};
     for (gens, depths, 0..) |gen, depth, k| {
@@ -257,7 +281,9 @@ pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.A
     // `MLX_SERVE_DSV41_GROUP_BUCKETS`: the verify's rows in all and the slots that draft, from each slot's own counts.
     const bucketed = force == null and env.on(.MLX_SERVE_DSV41_GROUP_BUCKETS);
     // `dsv41-group-costs`: the rows priced on the round costs this process measures, at the group's own rate.
-    const measured = force == null and !bucketed and env.on(.DSV41_GROUP_COSTS);
+    const pricing = Pricing.forRound(force, bucketed);
+    const measured = pricing != .fitted;
+    const conf_trace = env.on(.DSPARK_CONF_TRACE);
     const gm = &xfm.dspark_group_measured;
     const block = dsv41_mod.groupBlock(mdl);
     // Measured: a slot's own backoff decides whether it would draft, the group's whether any slot does this round.
@@ -327,20 +353,18 @@ pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.A
     if (tick) |t| t.draft = t.lap();
     const pick_watch = io_util.Stopwatch.init(gens[0].timer.io);
 
-    // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
-    // calibration, a copy's survival), never past its token budget.
+    // Price each slot's drafts only up to its token budget.
     var probs: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
     var p: [MAX_SLOTS][]const f32 = undefined;
     for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
         const avail = @min(d.len, caps[k], dflash_policy.MAX_DRAFTS);
-        for (probs[k][0..avail], 0..) |*o, j| o.* = switch (kind) {
-            .stage => if (gen.dspark_pol) |*pol| pol.calib.probability(dspark.sigmoid(d.confidence[j])) else 1,
-            .copy => if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1,
-            .plain => unreachable,
-        };
-        // Measured: a drafted slot's draft is priced at no less than its own measured acceptance at its place.
-        if (measured and kind == .stage) if (gen.dspark_pol) |*pol| dflash_policy.floorMeasured(&pol.acc, probs[k][0..avail]);
-        p[k] = probs[k][0..avail];
+        const rates = probs[k][0..avail];
+        switch (kind) {
+            .stage => pricing.stageRates(gen, d.confidence[0..avail], rates),
+            .copy => @memset(rates, if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1),
+            .plain => {},
+        }
+        p[k] = rates;
     }
     const cost = &xfm.dspark_group_cost;
     var rows_k: [MAX_SLOTS]u32 = undefined;
@@ -462,6 +486,7 @@ pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.A
         shareAllocatorClear(gens, k);
         switch (kind) {
             .stage => {
+                if (conf_trace) dspark.logConf(k, d.confidence, d.len, accepted[k]);
                 if (gen.dspark_pol) |*pol| for (d.confidence[0..d.len], 0..) |c, j| {
                     if (j > accepted[k]) break;
                     pol.calib.observe(dspark.sigmoid(c), j < accepted[k]);
@@ -513,6 +538,7 @@ pub fn moduleGroupRoundTimed(gens: []const *Generator, allocs: []const std.mem.A
 }
 
 var buckets_logged = false;
+var raw_logged = false;
 
 /// `dsv41-draft-ahead`: the slots the next group round will draft from the stages, as that round decides (its gate and
 /// each slot's backoff owe no plain round, no copy is due, the slot goes on), drafted now, before the engine's tick.
@@ -659,4 +685,44 @@ test "dsv41 tick draft ubench: 16 slots check loops and look up a continuation t
         std.mem.sort(u64, &lookup_ns, {}, std.sort.asc(u64));
         std.debug.print("\n[tick-prelude] hits={d} guard_ns={d}/{d} extend_lookup_twice_ns={d}/{d}\n", .{ hits, guard_ns[count / 2], guard_ns[count * 9 / 10], lookup_ns[count / 2], lookup_ns[count * 9 / 10] });
     }
+}
+
+test "dsv41 group slots: the pair's raw head gives 32 extra rows to the 16 strongest slots" {
+    const diag = env.override(.MLX_SERVE_DIAG, env.dsv41_pair_diag);
+    defer diag.restore();
+    try std.testing.expectEqual(32, try dsv41_mod.groupLimit());
+    try std.testing.expect(!env.on(.DSPARK_CONF_TRACE));
+    const pricing = Pricing.forRound(null, false);
+    try std.testing.expectEqual(Pricing.raw_head, pricing);
+    try std.testing.expectEqual(Pricing.fitted, Pricing.forRound(3, false));
+    try std.testing.expectEqual(Pricing.fitted, Pricing.forRound(null, true));
+
+    // Both the calibration bin and the measured floor favor the weak drafts.
+    var gen: Generator = undefined;
+    gen.dspark_pol = dspark.dsparkPolicy(.{}, 0);
+    for (0..12) |_| {
+        gen.dspark_pol.?.acc.observe(3, 3);
+        gen.dspark_pol.?.calib.observe(dspark.sigmoid(-4), true);
+    }
+    var probs: [32][3]f32 = undefined;
+    var p: [32][]const f32 = undefined;
+    for (&probs, &p, 0..) |*row, *slot, k| {
+        const logits: [3]f32 = @splat(if (k < 16) -4 else 1.5);
+        pricing.stageRates(&gen, &logits, row);
+        slot.* = row;
+    }
+    const gm: dflash_policy.GroupMeasured = .{};
+    var extra: [dflash_policy.GroupMeasured.EXTRA + 1]f32 = undefined;
+    gm.extraCosts(&extra);
+    var drafts: [32]u32 = undefined;
+    _ = dflash_policy.chooseGroupRowsAt(&p, &extra, gm.rateAt(32), &drafts);
+    for (drafts, 0..) |count, k| try std.testing.expectEqual(@as(u32, if (k < 16) 0 else 2), count);
+
+    env.set(.MLX_SERVE_DIAG, "dsv41-group-raw-head");
+    try std.testing.expectEqual(Pricing.fitted, Pricing.forRound(null, false));
+    env.set(.MLX_SERVE_DIAG, "dsv41-group-costs");
+    const measured = Pricing.forRound(null, false);
+    try std.testing.expectEqual(Pricing.measured, measured);
+    measured.stageRates(&gen, &.{-4}, probs[0][0..1]);
+    try std.testing.expectEqual(1, probs[0][0]);
 }
