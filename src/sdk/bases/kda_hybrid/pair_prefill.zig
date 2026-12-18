@@ -37,6 +37,7 @@ pub const Options = struct {
     no_drain: bool = false,
     checkpoint_order: bool = false,
     dsa_select: bool = false,
+    index_split: bool = false,
     set: bool = false,
     kda_single: bool = false,
     kda_window: bool = false,
@@ -112,6 +113,7 @@ pub const Options = struct {
             .checkpoint_order = env.notOff(.GLM5_TP_CKPT_ORDER),
             .set = sched.set,
             .dsa_select = Rotation.setFlag(.GLM5_TP_DSA_SELECT),
+            .index_split = env.on(.GLM5_TP_INDEX_SPLIT),
             .kda_single = Rotation.setFlag(.GLM5_TP_KDA_SINGLE),
             .kda_window = env.on(.GLM5_TP_KDA_WINDOW),
             .down_2x2 = Rotation.setFlag(.GLM5_TP_DOWN_2X2),
@@ -170,8 +172,8 @@ pub const Options = struct {
             1024 * @as(i32, @intFromBool(o.kda_window)) + 2048 * @as(i32, @intFromBool(o.mhc_one)) +
             4096 * @as(i32, @intFromBool(o.keep_pool)) + 8192 * @as(i32, @intFromBool(o.route_fuse)) +
             16384 * @as(i32, @intFromBool(o.wide_groups)) + 32768 * @as(i32, @intFromBool(o.keep_lift)) +
-            65536 * @as(i32, @intFromBool(o.last_rows)) + 524288 * @as(i32, @intFromBool(o.dsa_select)) +
-            1048576 * @as(i32, @intFromBool(o.set));
+            65536 * @as(i32, @intFromBool(o.last_rows)) + 131072 * @as(i32, @intFromBool(o.index_split)) +
+            524288 * @as(i32, @intFromBool(o.dsa_select)) + 1048576 * @as(i32, @intFromBool(o.set));
     }
 
     pub const LastRows = enum {
@@ -536,7 +538,7 @@ test "glm5_next pair: one-launch mHC chooses each span independently through the
 }
 
 test "glm5_next pair: each prefill switch owns one distinct hello bit" {
-    const flags = .{ .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT, .GLM5_TP_LAST_ROWS };
+    const flags = .{ .GLM5_TP_DOWN_2X2, .GLM5_TP_KDA_SINGLE, .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE, .GLM5_TP_KEEP_POOL, .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT, .GLM5_TP_LAST_ROWS, .GLM5_TP_INDEX_SPLIT };
     inline for (flags, 0..) |flag, i| {
         const off = env.override(flag, "0");
         defer off.restore();
@@ -592,7 +594,7 @@ test "glm5_next pair: rotation prepares the union and preserves the 2049-row exc
 
 test "glm5_next pair: rotation rejects unknown arms and profiling, empty preserves fixed options" {
     const t = std.testing;
-    for ([_][:0]const u8{ "pool", "kda160", "off,", "route,,down", "other", "+select", "set+select+select", "off+bad", "off+select+last" }) |invalid| {
+    for ([_][:0]const u8{ "pool", "kda160", "off,", "route,,down", "other", "+select", "set+select+select", "off+bad", "off+select+last", "set+index", "set+select+index", "off+select+last+index", "set+select+last+index+index" }) |invalid| {
         const bad = env.override(.GLM5_TP_ROTATE, invalid);
         defer bad.restore();
         try t.expectError(error.GlmRotationArm, Options.read().validate());
@@ -668,10 +670,10 @@ test "glm5_next pair: deep chunks consume the same rotation on both ranks and le
 }
 
 test "glm5_next pair: a full rotation accepts the longest suffix on every arm" {
-    const entry = "set+select+last,";
+    const entry = "set+select+last+index,";
     var names: [entry.len * 512 - 1:0]u8 = undefined;
     for (0..511) |i| names[i * entry.len ..][0..entry.len].* = entry.*;
-    names[511 * entry.len ..].* = "set+select+last".*;
+    names[511 * entry.len ..].* = "set+select+last+index".*;
     try std.testing.expectEqual(names.len, Rotation.max_bytes);
     const rotate = env.override(.GLM5_TP_ROTATE, &names);
     defer rotate.restore();
@@ -804,5 +806,37 @@ test "glm5_next pair: rotation controls stay off between default prompts" {
         try t.expectEqualDeep(defaults.gated(0, rows), o);
         try t.expectEqual(.off2, r.start(0, rows, &o).?);
         try t.expectEqualDeep(control, o);
+    }
+}
+
+test "glm5_next pair: index split rotation only gathers on the requested chunks" {
+    const t = std.testing;
+    const base = "set+select+last";
+    const list = env.override(.GLM5_TP_ROTATE, base ++ "," ++ base ++ "+index");
+    defer list.restore();
+    var rotation = try Rotation.read();
+    var o = Options.read();
+    const bit = 1 << 17;
+    try t.expect(o.wire() & bit != 0);
+    for (0..4) |i| {
+        try t.expectEqual(.set, rotation.start(@intCast(65536 + 16384 * i), 16384, &o));
+        try t.expectEqualStrings(if (i % 2 == 0) "+select+last" else "+select+last+index", rotation.suffix);
+        try t.expect(o.last_rows and o.dsa_select);
+        try t.expectEqual(i % 2 == 1, o.wire() & bit != 0);
+    }
+}
+
+test "glm5_next pair: hello distinguishes index split, last rows, selection and set in combination" {
+    var seen: std.StaticBitSet(32) = .empty;
+    for (0..16) |flags| {
+        const o = Options{
+            .last_rows = flags & 1 != 0,
+            .dsa_select = flags & 2 != 0,
+            .set = flags & 4 != 0,
+            .index_split = flags & 8 != 0,
+        };
+        const bits: usize = @intCast(o.wire() >> 16);
+        try std.testing.expect(bits < 32 and !seen.isSet(bits));
+        seen.set(bits);
     }
 }

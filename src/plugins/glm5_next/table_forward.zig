@@ -373,7 +373,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
     }
     const part = switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
-        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift, if (m.pair_options.dsa_select) &m.pair_calls.dsa_select else null),
+        .dsa => |*d| try dsaSpan(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len, st.lift),
         .mla => return error.GlmLayerIsMla,
     };
     if (m.dist == null) return part;
@@ -458,8 +458,8 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
-pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
-    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null, null);
+pub fn dsaAttn(m: *Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+    return dsaSpan(m, sl, slot, x, d, layer, batch, seq_len, null);
 }
 
 const Lift = struct { keys: Array, values: Array };
@@ -501,7 +501,7 @@ fn denseAttention(g: *@import("../../mlx/ops.zig").Graph, m: *const Model, d: *c
     return .{ .keys = keys, .values = values, .out = try g.sdpa(q_rows, keys, values, scale, .causal) };
 }
 
-fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache, select_calls: ?*u32) !Array {
+fn dsaSpan(m: *Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int, lift: ?*LiftCache) !Array {
     const cfg = m.c;
     const s = m.s;
     const offset: usize = sl.positions[slot];
@@ -654,29 +654,30 @@ fn dsaSpan(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Ds
         } else if (glm5.selectsAll(t, ix)) {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_lat, q_abs, view.k, view.k, q_scale orelse 1.0, if (rows > 1) "causal" else "", none, none, false, s));
         } else {
-            const qr_s = try rowsFrom(q_resid, 1, sparse_from, s);
-            defer _ = mlx.mlx_array_free(qr_s);
-            const q_idx_flat = try m.mm(&d.idx_wq_b, qr_s);
-            defer _ = mlx.mlx_array_free(q_idx_flat);
-            var q_idx = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_idx);
-            try mlx.check(mlx.mlx_reshape(&q_idx, q_idx_flat, &[_]c_int{ batch, rows, ih, ihd }, 4, s));
-            const x_s = try rowsFrom(x, 1, sparse_from, s);
-            defer _ = mlx.mlx_array_free(x_s);
-            const wp = try m.mm(&d.idx_wproj, x_s);
-            defer _ = mlx.mlx_array_free(wp);
-            var wpf = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wpf);
-            try mlx.check(mlx.mlx_astype(&wpf, wp, .float32, s));
-            const hscale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ih))));
-            defer _ = mlx.mlx_array_free(hscale);
-            var wts = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wts);
-            try mlx.check(mlx.mlx_multiply(&wts, wpf, hscale, s));
-            var idx_cache = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(idx_cache);
-            try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ batch, t, 2 * ihd }, 3, s));
-            const sel = try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile, select_calls);
+            const pools = @divTrunc(t, ix.kpool);
+            // Gate on pools already complete when this span starts. Transport must fit the new pools too.
+            const split = if (m.pair_options.index_split and m.dist != null and batch == 1)
+                @import("index_split.zig").Slice.index(rows, @intCast(offset / cfg.dsa_index_kpool), m.dist.?.rank)
+            else
+                null;
+            const start = if (split) |a| sparse_from + a.start else sparse_from;
+            const count = if (split) |a| a.h else rows;
+            if (split != null) try @import("../../mlx/ops.zig").asyncMany(&.{ q_abs, view.k, view.v });
+            var g = @import("../../mlx/ops.zig").Graph.init(std.heap.c_allocator, s);
+            defer g.deinit();
+            const qr_s = try g.sliceAxis(q_resid, 1, start, start + count);
+            const q_idx = try g.reshape(try g.adopt(try m.mm(&d.idx_wq_b, qr_s)), &.{ batch, count, ih, ihd });
+            const x_s = try g.sliceAxis(x, 1, start, start + count);
+            const wp = try g.adopt(try m.mm(&d.idx_wproj, x_s));
+            const wts = try g.mulScalar(try g.astype(wp, .float32), 1.0 / @sqrt(@as(f32, @floatFromInt(ih))));
+            const idx_cache = try g.reshape(view.v, &.{ batch, t, 2 * ihd });
+            const select_calls = if (m.pair_options.dsa_select) &m.pair_calls.dsa_select else null;
+            const sel = if (split) |a| blk: {
+                const local = try g.adopt(try glm5.selectChunks(s, q_idx, wts, idx_cache, ix, m.profile, select_calls, .{ .n = rows, .start = a.start }));
+                const ids = try a.gatherPools(&g, &m.dist.?, local, pools);
+                m.pair_calls.index_split += 1;
+                break :blk try glm5.expandSelection(s, ids, t - rows, pools, ix);
+            } else try glm5.selectTokensTimed(s, q_idx, wts, idx_cache, ix, m.profile, select_calls);
             defer _ = mlx.mlx_array_free(sel);
             if (m.profile) |p| try p.mark(.dsa_selection, &.{sel});
             const nax = if (rows > 8) try glm5.sparseLatentNax(s, q_abs, view.k, sel, q_scale orelse 1.0) else null;

@@ -183,6 +183,7 @@ pub const Model = struct {
         kept_lifts: u32 = 0,
         single: bool = false,
         dsa_select: u32 = 0,
+        index_split: u32 = 0,
     } = .{},
     wide_quant: ?*u32 = null,
     pair_fused_routes: u32 = 0,

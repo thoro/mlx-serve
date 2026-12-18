@@ -4,10 +4,10 @@ const env = @import("../../../env.zig");
 const Rotation = @This();
 
 pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, set, last };
-const Suffix = enum { none, select, select_last };
+const Suffix = enum { none, select, select_last, select_last_index };
 const Entry = struct { arm: Arm, suffix: Suffix = .none };
 const capacity = 512;
-pub const max_bytes = capacity * "set+select+last,".len - 1;
+pub const max_bytes = capacity * "set+select+last+index,".len - 1;
 arms: [capacity]Entry = undefined,
 len: usize = 0,
 cursor: usize = 0,
@@ -38,6 +38,8 @@ pub fn read() !Rotation {
             .select
         else if (arm == .set and std.mem.eql(u8, tail, "+select+last"))
             .select_last
+        else if (arm == .set and std.mem.eql(u8, tail, "+select+last+index"))
+            .select_last_index
         else
             return error.GlmRotationArm;
         r.arms[r.len] = .{ .arm = arm, .suffix = suffix };
@@ -71,10 +73,12 @@ pub fn off(o: anytype) void {
 
 fn apply(arms: []const Entry, o: anytype) void {
     o.dsa_select = false;
+    o.index_split = false;
     o.last_rows = has(arms, .last);
     for (arms) |a| {
         if (a.suffix != .none) o.dsa_select = true;
-        if (a.suffix == .select_last) o.last_rows = true;
+        if (a.suffix == .select_last or a.suffix == .select_last_index) o.last_rows = true;
+        if (a.suffix == .select_last_index) o.index_split = true;
     }
     o.route_fuse = has(arms, .route);
     o.mhc_one = has(arms, .mhc);
@@ -102,6 +106,7 @@ pub fn start(r: *Rotation, pos: u32, rows: u32, o: anytype) ?Arm {
         .none => "",
         .select => "+select",
         .select_last => "+select+last",
+        .select_last_index => "+select+last+index",
     };
     apply(&.{entry}, o);
     if (entry.arm == .set) o.* = o.gated(pos, rows);

@@ -645,7 +645,7 @@ const EXPAND_SEL_SOURCE = kernelSource("plugins/glm5_next/kernels/expand_sel.met
 var expand_sel_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// int32 [B, S, topk + kpool - 1] token indices from the selected pools `sel` [B, S, select_k].
-fn expandSelection(s: mlx.mlx_stream, sel: mlx.mlx_array, q_start: c_int, p: c_int, ix: Indexer) !mlx.mlx_array {
+pub fn expandSelection(s: mlx.mlx_stream, sel: mlx.mlx_array, q_start: c_int, p: c_int, ix: Indexer) !mlx.mlx_array {
     const ssh = mlx.getShape(sel);
     if (!mlx.streamIsGpu(s)) return expandSelectionOps(s, sel, q_start, p, ix);
     const kern = expand_sel_kernel orelse blk: {
@@ -764,18 +764,40 @@ pub fn selectTokens(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, i
 }
 
 pub fn selectTokensTimed(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, profile: ?*Profile, select_calls: ?*u32) !mlx.mlx_array {
+    return selectChunks(s, q_idx, w, idx_cache, ix, profile, select_calls, null);
+}
+
+fn scoreChunkRows(pools: c_int) c_int {
+    return @max(64, @divTrunc(@divTrunc(@as(c_int, 1 << 27), @max(1, pools)), 64) * 64);
+}
+
+pub const PoolSpan = struct {
+    n: c_int,
+    start: c_int,
+
+    // A final 1..16 rows can use the decode scorer, which reduces heads in a different order.
+    fn shortTail(span: PoolSpan, sq: c_int, rows: c_int) c_int {
+        const tail = @rem(span.n, rows);
+        return if (span.start + sq == span.n and tail <= HC_PRE_MAX_ROWS) tail else 0;
+    }
+};
+
+/// A rank's slice returns chronological pool IDs. Whole spans expand each chunk to token IDs as usual.
+pub fn selectChunks(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, profile: ?*Profile, select_calls: ?*u32, span: ?PoolSpan) !mlx.mlx_array {
     const t = mlx.getShape(idx_cache)[1];
     const sq = mlx.getShape(q_idx)[1];
-    const rows = @max(64, @divTrunc(@divTrunc(@as(c_int, 1 << 27), @max(1, @divTrunc(t, ix.kpool))), 64) * 64);
-    if (sq <= rows) return selectRows(s, q_idx, w, idx_cache, ix, t - sq, profile, select_calls);
+    const rows = scoreChunkRows(@divTrunc(t, ix.kpool));
+    const first = if (span) |r| t - r.n + r.start else t - sq;
+    const main = sq - if (span) |r| r.shortTail(sq, rows) else 0;
+    if (sq <= rows and main == sq) return selectRows(s, q_idx, w, idx_cache, ix, first, profile, select_calls, span != null);
     var parts: std.ArrayList(mlx.mlx_array) = .empty;
     defer {
         for (parts.items) |a| _ = mlx.mlx_array_free(a);
         parts.deinit(std.heap.c_allocator);
     }
     var r0: c_int = 0;
-    while (r0 < sq) : (r0 += rows) {
-        const r1 = @min(sq, r0 + rows);
+    while (r0 < sq) {
+        const r1 = if (r0 < main) @min(main, r0 + rows) else sq;
         const qsh = mlx.getShape(q_idx);
         var qc = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qc);
@@ -783,7 +805,10 @@ pub fn selectTokensTimed(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_arr
         var wc = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wc);
         try mlx.check(mlx.mlx_slice(&wc, w, &[_]c_int{ 0, r0, 0 }, 3, &[_]c_int{ qsh[0], r1, qsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        try parts.append(std.heap.c_allocator, try selectRows(s, qc, wc, idx_cache, ix, t - sq + r0, profile, select_calls));
+        const part = try selectRows(s, qc, wc, idx_cache, ix, first + r0, profile, select_calls, span != null);
+        errdefer _ = mlx.mlx_array_free(part);
+        try parts.append(std.heap.c_allocator, part);
+        r0 = r1;
     }
     const vec = mlx.mlx_vector_array_new_data(parts.items.ptr, parts.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -864,10 +889,17 @@ fn decodeScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_
     return applyOne(s, sk, cfg, &.{ idx_cache, q_idx, ws, dims });
 }
 
-/// `selectRows` for one query at `q_pos` with `select_k` < `p` pools: int32 [1, 1, topk + kpool - 1].
-fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
+/// One query at `q_pos`, returning either pool IDs or the expanded token indices.
+fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int, pools_only: bool) !mlx.mlx_array {
     const scores = try decodeScores(s, q_idx, ws, idx_cache, ix, q_pos, p);
     defer _ = mlx.mlx_array_free(scores);
+    // Scores already include the causal mask. Unit-width expansion emits the raw IDs, even for masked pools.
+    if (pools_only) {
+        var unit = ix;
+        unit.kpool = 1;
+        unit.topk = select_k;
+        return topkExpand(s, scores, unit, p - 1, p, select_k);
+    }
     return topkExpand(s, scores, ix, q_pos, p, select_k);
 }
 
@@ -889,7 +921,7 @@ fn topkExpand(s: mlx.mlx_stream, scores: mlx.mlx_array, ix: Indexer, q_pos: c_in
 }
 
 /// `selectTokens` for queries at positions `q_start .. q_start + S`.
-fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_start: c_int, profile: ?*Profile, select_calls: ?*u32) !mlx.mlx_array {
+fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_start: c_int, profile: ?*Profile, select_calls: ?*u32, pools_only: bool) !mlx.mlx_array {
     const csh = mlx.getShape(idx_cache);
     const b = csh[0];
     const t = csh[1];
@@ -897,12 +929,13 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
     const p = @divTrunc(t, ix.kpool);
     const select_k = @min(@divTrunc(ix.topk, ix.kpool), p);
 
-    var sel = mlx.mlx_array_new(); // int32 [B, S, select_k] pool ids, chronological
-    defer _ = mlx.mlx_array_free(sel);
+    var sel: mlx.mlx_array = undefined; // int32 [B, S, select_k] pool ids, chronological
     if (select_k == p) {
         // Every complete pool (none yet: pool 0, which the expansion finds unusable).
         const pi = try iota(s, @max(p, 1), 0);
         defer _ = mlx.mlx_array_free(pi);
+        sel = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sel);
         try mlx.check(mlx.mlx_broadcast_to(&sel, pi, &[_]c_int{ b, sq, @max(p, 1) }, 3, s));
     } else if (decodeSelectServes(s, q_idx, idx_cache, ix)) {
         const scale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
@@ -910,7 +943,7 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
         var ws = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ws);
         try mlx.check(mlx.mlx_multiply(&ws, w, scale, s));
-        return decodeSelect(s, q_idx, ws, idx_cache, ix, q_start, p, select_k);
+        return decodeSelect(s, q_idx, ws, idx_cache, ix, q_start, p, select_k, pools_only);
     } else if (sq <= HC_PRE_MAX_ROWS and decodeRowsServe(s, q_idx, idx_cache, ix)) {
         // A verify window: the one-query select per row (its own position), joined.
         const scale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
@@ -932,7 +965,7 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
             var wi = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(wi);
             try mlx.check(mlx.mlx_slice(&wi, ws, &[_]c_int{ 0, i, 0 }, 3, &[_]c_int{ 1, i + 1, qsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            rows_out[n] = try decodeSelect(s, qi, wi, idx_cache, ix, q_start + i, p, select_k);
+            rows_out[n] = try decodeSelect(s, qi, wi, idx_cache, ix, q_start + i, p, select_k, pools_only);
         }
         const vec = mlx.mlx_vector_array_new_data(&rows_out, n);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -957,13 +990,13 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
             masked = nax;
         } else try maskedScores(s, &masked, q_idx, ws, pk, q_start, p, ix);
         if (profile) |prof| try prof.mark(.dsa_indexer, &.{masked});
-        _ = mlx.mlx_array_free(sel);
-        sel = .{};
         if (select_calls != null and sq > HC_PRE_MAX_ROWS and select_k == 512 and mlx.streamIsGpu(s)) {
             sel = try selectPools(s, masked);
             select_calls.?.* += 1;
         } else sel = try sortPools(s, masked, select_k);
     }
+    if (pools_only) return sel;
+    defer _ = mlx.mlx_array_free(sel);
     return expandSelection(s, sel, q_start, p, ix);
 }
 
@@ -2544,4 +2577,17 @@ test "glm5_next pair: DSA selector takes a one-element int32 buffer for dims[0]"
     try std.testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(dims));
     try std.testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(dims));
     try std.testing.expectEqual(2049, mlx.mlx_array_data_int32(dims).?[0]);
+}
+
+test "glm5_next pair: index split preserves a short final score chunk on rank one" {
+    const cap = scoreChunkRows(65536);
+    try testing.expectEqual(2048, cap);
+    for ([_]c_int{ 1, 7, 16, 17, 127 }) |tail| {
+        const n = cap * 2 + tail;
+        const h = cap + 64;
+        const a = PoolSpan{ .n = n, .start = 0 };
+        const b = PoolSpan{ .n = n, .start = n - h };
+        try testing.expectEqual(0, a.shortTail(h, cap));
+        try testing.expectEqual(if (tail <= 16) tail else 0, b.shortTail(h, cap));
+    }
 }

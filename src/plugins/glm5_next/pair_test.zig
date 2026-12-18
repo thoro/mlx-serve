@@ -396,6 +396,8 @@ fn Pair(comptime Rank: type) type {
         contexts: [2]fiber.Context = undefined,
         pending: ?abi.Array = null,
         pending_gather: bool = false,
+        index_gathers: usize = 0,
+        index_halves: [2]c_int = @splat(0),
         rank: usize = 0,
         done: bool = false,
         tokens: []const u32 = &.{},
@@ -448,6 +450,7 @@ fn Pair(comptime Rank: type) type {
             p.tokens = tokens;
             p.done = false;
             p.calls = 0;
+            p.index_gathers = 0;
             const end = @intFromPtr(p.stack.ptr) + p.stack.len;
             p.contexts[1] = switch (@import("builtin").cpu.arch) {
                 .aarch64 => .{ .sp = end, .fp = 0, .pc = @intFromPtr(&worker) },
@@ -460,7 +463,7 @@ fn Pair(comptime Rank: type) type {
             try t.expect(p.done);
             try p.other;
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(scores), std.mem.sliceAsBytes(p.other_logits));
-            try t.expectEqual(p.sumCalls() + @as(usize, @intFromBool(scores.len > 0)), p.calls);
+            try t.expectEqual(p.sumCalls() + p.index_gathers + @as(usize, @intFromBool(scores.len > 0)), p.calls);
         }
 
         fn trimmed(p: *Self) bool {
@@ -489,10 +492,11 @@ fn Pair(comptime Rank: type) type {
         }
 
         fn arrive(p: *Self, x: abi.Array, out: *abi.Array, concat: bool) !void {
-            const i = p.calls;
+            const ids = Rank == Metal and concat and p.options.index_split and mlx.mlx_array_dtype(.{ .ctx = x.ctx }) == .uint16;
+            const i = p.calls - p.index_gathers;
             const sums = p.sumCalls();
-            if (p.fail_at == i) return error.PlantedCollective;
-            if (i > sums or concat != (i == sums) or p.done) return error.BadOrder;
+            if (p.fail_at == p.calls) return error.PlantedCollective;
+            if (p.done or i > sums or concat != (ids or i == sums)) return error.BadOrder;
             const split = p.options.split(@intCast(p.tokens.len));
             const profiled = p.options.profile and p.tokens.len > 1;
             const barrier = profiled and !concat and i % 2 == 0;
@@ -513,7 +517,15 @@ fn Pair(comptime Rank: type) type {
                 if (p.device != null) {
                     const a: mlx.mlx_array = .{ .ctx = (p.pending orelse return error.BadOrder).ctx };
                     const b: mlx.mlx_array = .{ .ctx = x.ctx };
-                    for ([_]mlx.mlx_array{ a, b }) |v| {
+                    if (ids) {
+                        try t.expect(i == 12 or i == 13);
+                        const sh = mlx.getShape(a);
+                        try t.expectEqualSlices(c_int, sh, mlx.getShape(b));
+                        try t.expectEqual(mlx.mlx_dtype.uint16, mlx.mlx_array_dtype(a));
+                        try t.expect(sh.len == 2 and sh[1] == 512 and p.index_gathers < p.index_halves.len);
+                        p.index_halves[p.index_gathers] = sh[0];
+                        p.index_gathers += 1;
+                    } else for ([_]mlx.mlx_array{ a, b }) |v| {
                         try t.expectEqual(len, mlx.mlx_array_size(v));
                         try t.expectEqual(if (concat or narrow) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float32, mlx.mlx_array_dtype(v));
                     }
@@ -1427,7 +1439,54 @@ fn measuredPipeline() Options {
     };
 }
 
-const Comparison = union(enum) { pipeline, order, kernels, reuse, rotate, gates, last, defaults, disabled: Options };
+test "glm5_next pair: index split preserves logits, KV and greedy tokens across a chunk border" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectPromptParity(.index);
+}
+
+fn expectIndexSplit(pairs: *[2]Pair(Metal), tokens: []const u32) !void {
+    const Model = @import("../../sdk/bases/kda_hybrid/trunk.zig").Model;
+    for (pairs) |*p| for (&p.ranks) |*rank| {
+        const m: *Model = @ptrCast(@alignCast(rank.model));
+        @constCast(m.c).dsa_index_topk = 2048;
+    };
+    const split = @import("index_split.zig");
+    split.test_min_pools = 1024;
+    defer split.test_min_pools = null;
+    const candidate = &pairs[1];
+    candidate.options.index_split = true;
+    for ([_]bool{ false, true }) |radix| {
+        for (pairs) |*p| {
+            try resetPair(p);
+            p.options.dsa_select = radix;
+        }
+        try expectPromptChunk(pairs, tokens[0..8193], 8193);
+        try t.expectEqualSlices(c_int, &.{2112}, candidate.index_halves[0..candidate.index_gathers]);
+        try expectPromptChunk(pairs, tokens[8193..10242], 2049);
+        try t.expectEqualSlices(c_int, &.{ 512, 576 }, candidate.index_halves[0..candidate.index_gathers]);
+        try t.expectEqual(0, pairs[0].index_gathers);
+        for (&candidate.ranks) |*rank| {
+            const m: *Model = @ptrCast(@alignCast(rank.model));
+            try t.expectEqual(2, m.pair_calls.index_split);
+            try t.expectEqual(radix, m.pair_calls.dsa_select != 0);
+        }
+    }
+    try expectGreedyContinuation(pairs, tokens[0..10242], 8193);
+    try t.expectEqual(0, candidate.index_gathers);
+    for (pairs) |*p| try resetPair(p);
+    split.test_min_pools = 0;
+    // The first span has 2051 dense rows and 6141 sparse rows.
+    try expectPromptChunk(pairs, tokens[0..16384], 1);
+    try t.expectEqualSlices(c_int, &.{ 3072, 4096 }, candidate.index_halves[0..candidate.index_gathers]);
+    split.test_min_pools = 1024;
+    try resetPair(candidate);
+    candidate.fail_at = 13;
+    try t.expectError(error.GlmCollectiveFailed, candidate.last(tokens[0..8193]));
+    try t.expectError(error.GlmCollectiveFailed, candidate.other);
+}
+
+const Comparison = union(enum) { pipeline, order, kernels, reuse, rotate, gates, last, index, defaults, disabled: Options };
 
 fn expectPromptParity(comparison: Comparison) !void {
     const s = mlx.gpuStream();
@@ -1505,6 +1564,7 @@ fn expectPromptParity(comparison: Comparison) !void {
         return expectPromptChunk(&pairs, &.{17}, 1);
     }
     if (comparison == .defaults) return expectDefaults(&pairs, &tokens);
+    if (comparison == .index) return expectIndexSplit(&pairs, &tokens);
     if (comparison == .last) return expectLastRows(&pairs, &tokens);
     if (comparison == .rotate) return expectRotation(&pairs[0], tokens[0..3000]);
     if (comparison == .gates) {

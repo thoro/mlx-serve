@@ -153,7 +153,7 @@ fn warmVariants(m: *trunk.Model) !usize {
     return count;
 }
 
-fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
+pub fn collective(g: *Graph, dist: *const abi.DistOps, x: Array, comptime gather: bool) !Array {
     var out: abi.Array = .{};
     const op = if (gather) dist.all_gather else dist.all_sum;
     const v = op(dist.ctx, .{ .ctx = x.ctx }, &out);
@@ -333,7 +333,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
         const split = opts.split(f.rows);
         const span = if (split == 0) f.rows else split;
         const mode = opts.gemm(span, device.naxAvailable());
-        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s}\n", .{
+        log.info("[glm5-prefill] rank={d} pos={d} rows={d} bf16={} split={d} profile={} nax={} tile={d} routed={s} combine={} down={s} dense={s} mhc={} tiled={} no_drain={} ckpt_order={} kda160={} down_2x2={} kda_single={} route={} mhc_one={} groups={} single={} select={} last_rows={s} index_split={d}\n", .{
             m.dist.?.rank,
             st.slots.positions[0],
             f.rows,
@@ -359,6 +359,7 @@ pub fn forward(m: *trunk.Model, f: *const abi.Forward, out: *abi.ForwardOut) !vo
             m.pair_calls.single,
             m.pair_calls.dsa_select != 0,
             opts.lastRows(f.rows, prompt, m.layers[m.c.num_hidden_layers - 1].mixer == .kda).label(),
+            m.pair_calls.index_split,
         });
     }
     if (f.rows > 1) log.info("[glm5-prefill-reuse] rank={d} pos={d} rows={d} wide_groups={} wide_quant={d} wide_norm={d} keep_lift={} kept_lifts={d}\n", .{

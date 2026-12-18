@@ -682,7 +682,7 @@ const Hello = struct {
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
     rotation_len: usize = 0,
-    const glm_protocol = wire.op("glm_pair_row_split");
+    const glm_protocol = wire.op("glm_pair_index_split");
 
     fn glmOptions() i32 {
         return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
@@ -4732,7 +4732,7 @@ test "glm5_next pair: mismatched prompt switches reject the other rank" {
     inline for (.{
         .GLM5_TP_SET,        .GLM5_TP_KDA_WINDOW, .GLM5_TP_MHC_ONE,    .GLM5_TP_WIDE_GROUPS,
         .GLM5_TP_KEEP_LIFT,  .GLM5_TP_LAST_ROWS,  .GLM5_TP_DSA_SELECT, .GLM5_TP_DOWN_2X2,
-        .GLM5_TP_KDA_SINGLE, .GLM5_TP_KEEP_POOL,  .GLM5_TP_ROUTE_FUSE,
+        .GLM5_TP_KDA_SINGLE, .GLM5_TP_KEEP_POOL,  .GLM5_TP_ROUTE_FUSE, .GLM5_TP_INDEX_SPLIT,
     }) |flag| {
         const off = env.override(flag, "0");
         defer off.restore();
@@ -4741,6 +4741,30 @@ test "glm5_next pair: mismatched prompt switches reject the other rank" {
         defer on.restore();
         try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote_hello)).checkPair(&cfg));
         try (try Hello.parse(h.msg())).checkPair(&cfg);
+    }
+}
+
+test "glm5_next pair: index split requires matching gathers with every other hello bit" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    inline for (.{
+        .GLM5_TP_BF16,      .GLM5_TP_OVERLAP,    .GLM5_TP_PROFILE,    .GLM5_TP_FP8_DIRECT,  .GLM5_TP_TILED,
+        .GLM5_TP_NO_DRAIN,  .GLM5_TP_CKPT_ORDER, .GLM5_TP_DOWN_2X2,   .GLM5_TP_KDA_SINGLE,  .GLM5_TP_KDA_WINDOW,
+        .GLM5_TP_MHC_ONE,   .GLM5_TP_KEEP_POOL,  .GLM5_TP_ROUTE_FUSE, .GLM5_TP_WIDE_GROUPS, .GLM5_TP_KEEP_LIFT,
+        .GLM5_TP_LAST_ROWS, .GLM5_TP_DSA_SELECT, .GLM5_TP_SET,
+    }) |other| {
+        for ([_][:0]const u8{ "0", "1" }) |value| {
+            const flag = env.override(other, value);
+            defer flag.restore();
+            const off = env.override(.GLM5_TP_INDEX_SPLIT, null);
+            defer off.restore();
+            const remote = h.msg();
+            const on = env.override(.GLM5_TP_INDEX_SPLIT, "1");
+            defer on.restore();
+            try std.testing.expectEqual(@as(i32, 1 << 17), remote[6] ^ h.msg()[6]);
+            try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote)).checkPair(&cfg));
+            try (try Hello.parse(h.msg())).checkPair(&cfg);
+        }
     }
 }
 
