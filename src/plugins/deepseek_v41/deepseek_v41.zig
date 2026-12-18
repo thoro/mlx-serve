@@ -27361,7 +27361,7 @@ test "dsv41 batched cut ubench: a tensor rank's batched verify layer of 16 state
             }
             const t0 = monoUs();
             for (lo..hi) |li| {
-                try batchedLayer(m, gpa, &states, &sp, li, null);
+                try batchedLayer(m, gpa, &states, &sp, li, null, null);
                 var ev: std.ArrayList(A) = .empty;
                 defer ev.deinit(gpa);
                 for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
@@ -27543,7 +27543,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                         try Restart.f(&sp, &in, &sc);
                         const t0 = monoUs();
                         for (rg.lo..hi) |li| {
-                            try batchedLayer(m, gpa, &states, &sp, li, null);
+                            try batchedLayer(m, gpa, &states, &sp, li, null, null);
                             var ev: std.ArrayList(A) = .empty;
                             defer ev.deinit(gpa);
                             for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
@@ -27575,7 +27575,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                     start[0] = x;
                     start[1] = pre0;
                     try Restart.f(&sp, &start, &sc);
-                    for (rg.lo..tli) |li| try batchedLayer(m, gpa, &states, &sp, li, null);
+                    for (rg.lo..tli) |li| try batchedLayer(m, gpa, &states, &sp, li, null, null);
                     var ev: std.ArrayList(A) = .empty;
                     defer ev.deinit(gpa);
                     for (held[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(gpa, v);
@@ -27612,7 +27612,7 @@ test "dsv41 verify layer ubench: a tensor rank's 58-row verify of 16 states on t
                         try Restart.f(&sp, &in, &sc);
                         const t0 = monoUs();
                         for (0..reps) |_| {
-                            try batchedLayer(m, gpa, &states, &sp, tli, null);
+                            try batchedLayer(m, gpa, &states, &sp, tli, null, null);
                             for (states, &marks) |st, *row| row[tli - rg.lo].rewind(&st.layers[tli]);
                             var ev: std.ArrayList(A) = .empty;
                             defer ev.deinit(gpa);
@@ -27773,7 +27773,7 @@ test "dsv41 verify pace ubench: a tensor rank's 58-row verify of 16 states on XA
                 const l0 = monoUs();
                 m.early.verify_li0 = li == rg.lo and m.early.verify;
                 defer m.early.verify_li0 = false;
-                try batchedLayer(m, gpa, &states, &sp, li, null);
+                try batchedLayer(m, gpa, &states, &sp, li, null, null);
                 if (li == rg.lo and rep >= 3 and arm == .served) first[rep - 3] = @floatFromInt((if (m.gaps.commits != 0) m.gaps.first_us else monoUs()) - tb);
                 var ev: std.ArrayList(A) = .empty;
                 defer ev.deinit(gpa);
@@ -27867,7 +27867,7 @@ test "dsv41 verify sizes ubench: a tensor rank's 16-state verify at 33 row count
             }
             const t0 = monoUs();
             for (lo..hi) |li| {
-                try batchedLayer(mm, g, sts_, &sp, li, null);
+                try batchedLayer(mm, g, sts_, &sp, li, null, null);
                 var ev: std.ArrayList(A) = .empty;
                 defer ev.deinit(g);
                 for (hd[2 * region_rows ..]) |v| if (v.ctx != null) try ev.append(g, v);

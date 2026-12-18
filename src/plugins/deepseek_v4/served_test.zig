@@ -1901,7 +1901,76 @@ test "deepseek_v41 served: an ablated slot's admission promise carries its write
     pending.releasePromise(&h.sch, s);
 }
 
-test "deepseek_v41 served: group slots keep every verify row's bits through 32 slots" {
+test "dsv41 group slots: two consecutive groups keep each slot's own verify prefix" {
+    const v41 = @import("../deepseek_v41/plugin.zig");
+    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
+    const policy = @import("../../engines/mlx/spec/dflash/policy.zig");
+    const a = testing.allocator;
+    var m: dsv41.Dsv41Model = undefined;
+    m.gpa = a;
+    m.s = .{ .ctx = null };
+    m.pair = null;
+    m.streamed = null;
+    m.solo = .{};
+    m.commit_exact = false;
+    var plugin: v41.Model = undefined;
+    plugin.mdl = &m;
+    plugin.parked = .empty;
+    defer plugin.parked.deinit(a);
+    var table: abi.ModelTable = undefined;
+    table.name = .of(v41.plugin.name);
+    var binding: driver.Bound = .{ .table = &table, .model = &plugin };
+    var xfm: Transformer = undefined;
+    xfm.plugin = &binding;
+    var ctxs: [63]ForwardCtx = undefined;
+    var refs: [63]*ForwardCtx = undefined;
+    for (&ctxs, &refs, 0..) |*ctx, *ref, k| {
+        ctx.plugin_slot = @intCast(200 - 3 * k);
+        ref.* = ctx;
+        const st: dsv41.State = .{ .gpa = a, .n = 5 + k, .layers = &.{} };
+        if (k == 48) {
+            plugin.owner = ctx.plugin_slot;
+            m.dec_state = st;
+            m.state_gen = 101 + k;
+        } else try plugin.parked.put(a, ctx.plugin_slot, .{ .st = st, .gen = 101 + k });
+    }
+    defer m.dec_state.?.deinit();
+    defer {
+        var it = plugin.parked.valueIterator();
+        while (it.next()) |entry| entry.st.deinit();
+    }
+    var first: usize = 0;
+    for ([_]usize{ 32, 31 }) |n| {
+        try testing.expectEqual(n, dsv41.groupSize(refs.len - first, 32));
+        var states: [32]*dsv41.State = undefined;
+        var gens: [32]u64 = undefined;
+        try testing.expect(intree.dsv41States(&xfm, refs[first..][0..n], states[0..n], gens[0..n]));
+        var probs: [32][]const f32 = undefined;
+        for (&probs, 0..) |*p, j| p.* = if (j % 2 == 0) &.{ 1, 1, 1 } else &.{};
+        var drafts: [32]u32 = undefined;
+        try testing.expectEqual(64, dsv41.batchRowLimit(n));
+        try testing.expectEqual(64, policy.forcedGroupRows(probs[0..n], 3, drafts[0..n]));
+        var keeps: [32]usize = undefined;
+        for (states[0..n], gens[0..n], 0..) |st, gen, j| {
+            const k = first + j;
+            try testing.expectEqual(101 + k, gen);
+            try testing.expectEqual(5 + k, st.n);
+            const depth: usize = if (j % 2 == 1) 0 else if (n == 31 and j == 0) 3 else 2;
+            try testing.expectEqual(depth, drafts[j]);
+            try dsv41.armVerify(st, 0);
+            st.n += 1 + depth;
+            keeps[j] = 1 + k % (1 + depth);
+        }
+        try dsv41.finishVerifyBatch(&m, a, states[0..n], keeps[0..n]);
+        for (states[0..n], keeps[0..n], first..) |st, keep, k| {
+            try testing.expect(st.verify == null);
+            try testing.expectEqual(5 + k + keep, st.n);
+        }
+        first += n;
+    }
+}
+
+test "deepseek_v41 served: group slots reproduce the same verify and stay within stock batch rounding through 32 slots" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
     const sameWords = @import("../deepseek_v41/decode/fixture.zig").sameWords;
@@ -1934,11 +2003,12 @@ test "deepseek_v41 served: group slots keep every verify row's bits through 32 s
         for (&prompt, 0..) |*id, j| id.* = @intCast((k * 7 + j * 13) % 90 + 2);
         _ = mlx.mlx_array_free(try dsv41.extend(m, a, st, prompt[0 .. 5 + k], .last));
     };
-    const gens: [N]u64 = @splat(0);
-    const keeps: [N]usize = @splat(0);
-    var ids: [N][6]u32 = undefined;
+    var gens: [N]u64 = undefined;
+    var keeps: [N]usize = @splat(0);
+    var ids: [N][3]u32 = undefined;
     var chunks: [N][]const u32 = undefined;
     for (&ids, &chunks, 0..) |*row, *ch, k| {
+        gens[k] = k + 1;
         for (row, 0..) |*id, j| id.* = @intCast(1 + (13 * k + j) % 92);
         ch.* = row[0..2];
     }
@@ -1946,33 +2016,63 @@ test "deepseek_v41 served: group slots keep every verify row's bits through 32 s
     chunks[0] = ids[0][0..3];
     try testing.expectError(error.Dsv41BatchUnsupported, dsv41.extendBatched(models[1], a, &ptrs[1], &gens, &chunks, true));
     chunks[0] = ids[0][0..2];
+
+    // Measure stock rounding on these same two rows per slot, once alone and once in each half of the group.
+    var refs = ops.Graph.init(a, mlx.gpuStream());
+    defer refs.deinit();
+    var alone: [N]Array = undefined;
+    for (ptrs[0], &ids, &alone) |st, *row, *out| {
+        const draft: dsv41.DsparkDraft = .{ .ids = row[0..2], .len = 1, .logits = &.{}, .confidence = &.{} };
+        var pending = try dsv41.dsparkBeginWith(models[0], a, st, row[0], &draft);
+        defer pending.deinit();
+        out.* = try refs.keep(pending.vl_g);
+        try dsv41.finishVerify(models[0], a, st, 0);
+    }
+    const solo = try refs.concat(&alone, 0);
+    var halves: [2]Array = undefined;
+    for (&halves, 0..) |*out, i| {
+        const start = 16 * i;
+        const batch = ptrs[0][start..][0..16];
+        out.* = try refs.adopt(try dsv41.extendBatched(models[0], a, batch, gens[start..][0..16], chunks[start..][0..16], true));
+        try dsv41.finishVerifyBatch(models[0], a, batch, keeps[0..16]);
+    }
+    const baseline = try refs.concat(&halves, 0);
+    // The measured bound must reject the two halves in the wrong order.
+    const swapped = try refs.concat(&.{ halves[1], halves[0] }, 0);
+    try testing.expect(try relGap(&refs, swapped, baseline) > try relGap(&refs, solo, baseline));
     for (1..N + 1) |n| {
         var g = ops.Graph.init(a, mlx.gpuStream());
         defer g.deinit();
         const got = try g.adopt(try dsv41.extendBatched(models[1], a, ptrs[1][0..n], gens[0..n], chunks[0..n], true));
-        // Keep both the selected states' chunks and the total row count identical, filling with unrelated states.
-        const count = @min(n, 16);
-        var start: usize = 0;
-        while (start < n) {
-            const take = if (n <= 16) n else @min(8, n - start);
-            var ref: [16]*dsv41.State = undefined;
-            var parts: [16][]const u32 = undefined;
-            var extra = 2 * (n - count);
-            for (0..count) |j| {
-                const k = (start + j) % n;
-                ref[j] = ptrs[0][k];
-                const add = if (j < take) 0 else @min(extra, 4);
-                parts[j] = ids[k][0 .. 2 + add];
-                extra -= add;
+        // Replay the identical plan on independently prefilled states, using stock wherever it accepts the plan.
+        const replay = if (n <= 16) models[0] else models[1];
+        const again = try g.adopt(try dsv41.extendBatched(replay, a, ptrs[0][0..n], gens[0..n], chunks[0..n], true));
+        errdefer std.debug.print("group verify failed at {d} slots, {d} rows\n", .{ n, 2 * n });
+        try testing.expect(try sameWords(got, again));
+        if (n > 16) {
+            const want = try g.sliceAxis(baseline, 0, 0, @intCast(2 * n));
+            const bound = try relGap(&g, try g.sliceAxis(solo, 0, 0, @intCast(2 * n)), want);
+            const gap = try relGap(&g, got, want);
+            if (!(gap <= bound)) {
+                std.debug.print("wide vs stock {e}, solo vs stock {e}\n", .{ gap, bound });
+                return error.TestUnexpectedResult;
             }
-            try testing.expectEqual(0, extra);
-            const want = try g.adopt(try dsv41.extendBatched(models[0], a, ref[0..count], gens[0..count], parts[0..count], true));
-            const mine = try g.sliceAxis(got, 0, @intCast(2 * start), @intCast(2 * (start + take)));
-            try testing.expect(try sameWords(mine, try g.sliceAxis(want, 0, 0, @intCast(2 * take))));
-            try dsv41.finishVerifyBatch(models[0], a, ref[0..count], keeps[0..count]);
-            start += take;
         }
+        if (n == N) for (&keeps, 0..) |*keep, k| {
+            keep.* = 1 + k % 2;
+        };
+        for (&ptrs) |*set| for (set[0..n], 0..) |st, k| {
+            try testing.expectEqual(5 + k, st.verify.?.n0);
+            try testing.expectEqual(7 + k, st.n);
+        };
+        try dsv41.finishVerifyBatch(replay, a, ptrs[0][0..n], keeps[0..n]);
         try dsv41.finishVerifyBatch(models[1], a, ptrs[1][0..n], keeps[0..n]);
+        for (ptrs[0][0..n], ptrs[1][0..n], keeps[0..n], 0..) |ref, st, keep, k| {
+            try testing.expect(ref.verify == null and st.verify == null);
+            try testing.expectEqual(5 + k + keep, ref.n);
+            try testing.expectEqual(ref.n, st.n);
+            if (keep != 0) try testing.expect(try sameWords(ref.mh, st.mh));
+        }
     }
 }
 
@@ -2054,6 +2154,8 @@ test "deepseek_v41 served: group slots on two ranks follow mixed rounds, a copy,
         }
         const n = end - first;
         var out: [32]Result = undefined;
+        var starts: [32]usize = undefined;
+        for (ctxs[first..end], starts[0..n]) |ctx, *start| start.* = ctx.cache.step;
         link.slots = 0;
         try group.moduleGroupRound(ptrs[first..end], allocs[0..n], out[0..n]);
         defer for (out[0..n]) |r| a.free(r.tokens);
@@ -2061,8 +2163,16 @@ test "deepseek_v41 served: group slots on two ranks follow mixed rounds, a copy,
         try testing.expectEqual(64, link.rows);
         if (end == 17) try testing.expectEqual(1, gens[0].dspark_copies);
         try testing.expect(intree.dsv41States(&p.xfm, ctxs[first..end], states[0..n], ids[0..n]));
-        for (states[0..n], ids[0..n], first..end) |st, id, k| {
+        for (states[0..n], ids[0..n], out[0..n], first..end) |st, id, result, k| {
             const remote = if (worker.state_gen == id) &worker.dec_state.? else parked.getPtr(id).?;
+            const j = k - first;
+            const plan = link.plan[j];
+            try testing.expectEqual(id, plan.gen);
+            try testing.expectEqual(starts[j], plan.start);
+            try testing.expectEqual(64 / n + @as(usize, @intFromBool(j < 64 % n)), plan.rows);
+            try testing.expectEqual(result.accepted_tokens + 1, result.tokens.len);
+            try testing.expect(result.tokens.len <= plan.rows);
+            try testing.expectEqual(starts[j] + result.tokens.len, st.n);
             try testing.expectEqual(k % 2 == 1, gens[k].dspark_stochastic);
             try testing.expectEqual(gens[k].ctx.cache.step, st.n);
             try testing.expectEqual(st.n, remote.n);

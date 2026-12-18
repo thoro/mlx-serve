@@ -4399,7 +4399,7 @@ test "tensor inline message: rank 0's batch, draft and step messages reach a wor
     const p0s = [_]usize{ 100, 2, 3000 };
     const chunks = [_][]const u32{ &.{ 1, 2, 3 }, &.{4}, &.{ 5, 6 } };
     // A group verify.
-    try dsv41TpBatch(&gens, &p0s, &chunks, true, null);
+    try dsv41TpBatch(&gens, &p0s, &chunks, true, null, false);
     try std.testing.expectEqualSlices(i32, &tpBatchHeader(3, 6, true, null), &(try recvMsg(&worker, 0)));
     const sent = try queuedRecv(&worker, &.{@intCast(tpBatchLen(3, 6))}, .int32, 0);
     defer _ = mlx.mlx_array_free(sent);
@@ -5366,7 +5366,7 @@ test "tensor inline masks: the batch and both plain-slot masks arrive over the b
         for (0..reps) |i| {
             const picks = dsv41_mod.HeadPicks{ .slots = bits, .masks = if (i % 2 == 0) .{ a, b } else .{ b, a } };
             const watch = io_util.Stopwatch.init(t.io);
-            try dsv41TpBatch(&gens, &pos, &chunks, true, picks);
+            try dsv41TpBatch(&gens, &pos, &chunks, true, picks, false);
             send_ns[i] = watch.read();
             const msg = try recvMsg(&worker, 0);
             try t.expectEqual(1, msg[7]);

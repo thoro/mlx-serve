@@ -721,6 +721,7 @@ pub const TpLink = struct {
 
     pub var slots: usize = 0;
     pub var rows: usize = 0;
+    pub var plan: [dsv41.group_slots]struct { gen: u64, start: usize, rows: usize } = undefined;
 
     pub fn joinGroup(worker: *dsv41.Dsv41Model, parked: *dsv41.Parked) void {
         join(worker, parked);
@@ -736,10 +737,15 @@ pub const TpLink = struct {
         try dsv41.tpWorkerDraft(w, testing.allocator, park, gens, p0s, t1s);
     }
 
-    fn batch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41.HeadPicks) anyerror!void {
+    fn batch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool, picks: ?dsv41.HeadPicks, kl_sorted: bool) anyerror!void {
         slots = gens.len;
         rows = 0;
-        for (chunks) |ch| rows += ch.len;
+        for (chunks, 0..) |ch, k| {
+            plan[k] = .{ .gen = gens[k], .start = p0s[k], .rows = ch.len };
+            rows += ch.len;
+        }
+        w.kl_sorted = kl_sorted;
+        defer w.kl_sorted = false;
         try dsv41.tpWorkerBatch(w, testing.allocator, park, gens, p0s, chunks, verify, picks);
     }
 
