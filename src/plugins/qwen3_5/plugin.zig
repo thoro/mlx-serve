@@ -132,6 +132,8 @@ pub const Loaded = struct {
     experts: ?streamed.Streamed = null,
     /// The LOSSY `int8_prefill` setting.
     int8_prefill: bool = false,
+    pipeline_batches: bool = false,
+    pipeline_logged: bool = false,
 
     fn release(m: *Loaded) void {
         lane_qmm.release(@intFromPtr(m));
@@ -228,6 +230,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps);
     if (c.moe()) {
         m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
+        m.pipeline_batches = m.experts == null and c.num_hidden_layers == 40 and c.hidden_size == 2048 and
+            c.num_experts == 256 and c.quant.mode == .affine and c.quant.bits == 4 and c.quant.group_size == 64 and
+            @import("../../sdk/blocks/embed_device.zig").measured(s);
         m.body = .{ .moe = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Moe.Layer, c.num_hidden_layers) } };
         m.routes = try gpa.alloc(compiled.Closure, c.num_hidden_layers);
         @memset(m.routes, .{ .ctx = null });
@@ -736,6 +741,12 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
     gpa.destroy(m);
 }
 
+fn moePipelineEvery(f: *const abi.Forward, measured: bool) u32 {
+    if (measured and f.mode == .batched_rows and f.caches.len >= 2 and f.caches.len <= 32 and
+        f.pipeline_every == 0 and f.eval_every == 0) return 4;
+    return f.pipeline_every;
+}
+
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
@@ -744,7 +755,17 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     return switch (m.body) {
         .none => Verdict.refuse(.failed, "qwen3_5: not loaded"),
         .dense => |*d| run_mod.tableForward(Dense, &d.base, f, out),
-        .moe => |*e| run_mod.tableForward(Moe, &e.base, f, out),
+        .moe => |*e| blk: {
+            const every = moePipelineEvery(f, m.pipeline_batches);
+            if (every == f.pipeline_every) break :blk run_mod.tableForward(Moe, &e.base, f, out);
+            if (!m.pipeline_logged) {
+                log.info("[qwen3_5] CUDA batch pipeline engaged (slots={d} rows={d} every={d})\n", .{ f.caches.len, f.rows, every });
+                m.pipeline_logged = true;
+            }
+            var batch = f.*;
+            batch.pipeline_every = every;
+            break :blk run_mod.tableForward(Moe, &e.base, &batch, out);
+        },
         .prism => |*d| run_mod.tableForward(Prism, &d.base, f, out),
     };
 }
@@ -831,4 +852,23 @@ test "qwen3_5: int8_prefill is on by default for a tiled dense trunk, opt-in on 
     try std.testing.expect(!int8Prefill("{}", false));
     try std.testing.expect(!int8Prefill("{\"int8_prefill\":false}", true));
     try std.testing.expect(int8Prefill("{\"int8_prefill\":true}", false));
+}
+
+test "qwen3_5: GB10 expert batches pipeline decode and merged verify only" {
+    var f: abi.Forward = .{ .mode = .batched_rows, .rows = 1, .tokens = .{}, .caches = .{ .len = 32 } };
+    try std.testing.expectEqual(4, moePipelineEvery(&f, true));
+    try std.testing.expectEqual(0, moePipelineEvery(&f, false));
+    f.rows = 3;
+    f.caches.len = 2;
+    try std.testing.expectEqual(4, moePipelineEvery(&f, true));
+    f.caches.len = 1;
+    try std.testing.expectEqual(0, moePipelineEvery(&f, true));
+    f.caches.len = 33;
+    try std.testing.expectEqual(0, moePipelineEvery(&f, true));
+    f.caches.len = 4;
+    f.mode = .verify;
+    try std.testing.expectEqual(0, moePipelineEvery(&f, true));
+    f.mode = .batched_rows;
+    f.pipeline_every = 8;
+    try std.testing.expectEqual(8, moePipelineEvery(&f, true));
 }

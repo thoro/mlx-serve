@@ -650,6 +650,15 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     observeGroupRound(vlive[0..vn], states[0..vn], group.len, &tick_sw, head_calls_before);
 }
 
+fn mtpKeepCount(slot: *const Slot, lengths: []const u32, ctx_max: u32, gb10: bool) usize {
+    if (gb10) if (slot.model.config) |cfg| {
+        const caps = cfg.caps();
+        // The recurrent audio verify reads private KV even below the usual per-slot threshold.
+        if (caps.audio and caps.merged_state and !caps.batch_pads_kv and cfg.quant_bits == 8 and cfg.quant_mode == .affine) return lengths.len;
+    };
+    return groupKeepCount(lengths, groupAttendsPerSlot(slot), ctx_max);
+}
+
 /// Group MTP slots by model (pad-waste capped like the plain group) and run one
 /// batched verify per group; a group of one takes the solo round.
 pub fn runMtpGroups(sch: *Scheduler, slots: []*Slot) !void {
@@ -689,7 +698,7 @@ pub fn runMtpGroups(sch: *Scheduler, slots: []*Slot) !void {
                 group[j] = slot_i;
                 kv_lens[j] = len_i;
             }
-            const keep = groupKeepCount(kv_lens[0..group.len], groupAttendsPerSlot(group[0]), ctx_max);
+            const keep = mtpKeepCount(group[0], kv_lens[0..group.len], ctx_max, @import("../../../sdk/blocks/embed_device.zig").defaultMeasured());
             for (group[keep..]) |s| {
                 noteSerial(sch, s, .pad_waste);
                 try runSingleDecodeTick(sch, s);
@@ -1377,6 +1386,23 @@ test "recurrent batch: merged verify shares up to 32 lanes only with per-slot KV
         try testing.expectEqual(2, plan.depthCap());
         try testing.expect(plan.fill);
     }
+}
+
+test "recurrent batch: GB10 mixed audio MTP keeps private KV lanes below the attention threshold" {
+    var config: @import("../../../sdk/config/model.zig").ModelConfig = .{ .quant_bits = 8 };
+    config.legacy.caps = .{ .audio = true, .merged_state = true, .batch_pads_kv = false };
+    var model: LoadedModel = undefined;
+    model.config = &config;
+    var slot: Slot = undefined;
+    slot.model = &model;
+    const lengths = [_]u32{ 114, 426 };
+    try testing.expectEqual(2, mtpKeepCount(&slot, &lengths, 426, true));
+    try testing.expectEqual(0, mtpKeepCount(&slot, &lengths, 426, false));
+    config.quant_bits = 0;
+    try testing.expectEqual(0, mtpKeepCount(&slot, &lengths, 426, true));
+    config.quant_bits = 8;
+    config.legacy.caps.batch_pads_kv = true;
+    try testing.expectEqual(0, mtpKeepCount(&slot, &lengths, 426, true));
 }
 
 test "recurrent batch: a failed final slice releases earlier verify rows and both lanes' captures" {
