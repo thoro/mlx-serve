@@ -1,0 +1,50 @@
+--- a/mlx/backend/metal/utils.h
++++ b/mlx/backend/metal/utils.h
+@@ -8,6 +8,9 @@
+ #include "mlx/array.h"
+ #include "mlx/backend/metal/device.h"
+ #include "mlx/primitives.h"
++#ifdef MLX_METAL_DEBUG
++#include "mlx/fast_primitives.h"
++#endif
+
+ namespace mlx::core {
+
+@@ -64,9 +67,13 @@
+ #ifdef MLX_METAL_DEBUG
+   std::ostringstream label;
+   if (auto cbuf_label = command_buffer->label(); cbuf_label) {
+-    label << cbuf_label->utf8String();
++    label << cbuf_label->utf8String() << " | ";
++  }
++  if (auto* kernel = dynamic_cast<fast::CustomKernel*>(&primitive)) {
++    label << kernel->kernel_name();
++  } else {
++    label << primitive.name();
+   }
+-  label << primitive.name();
+   command_buffer->setLabel(make_string(label));
+ #endif
+ }
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1,5 +1,7 @@
+ // Copyright © 2024-2026 Apple Inc.
+
++#pragma once
++
+ #include <optional>
+ #include <variant>
+
+@@ -543,6 +545,11 @@
+       override;
+
+   DEFINE_NAME(CustomKernel);
++#ifdef MLX_METAL_DEBUG
++  const std::string& kernel_name() const {
++    return name_;
++  }
++#endif
+   auto state() const {
+     return std::make_tuple(
+         name_,

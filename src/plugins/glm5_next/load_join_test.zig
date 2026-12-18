@@ -269,6 +269,12 @@ test "glm5_next rank fixture load: refuse a guard above host memory" {
 
 test {
     _ = @import("pair_test.zig");
+    _ = @import("decode_contract.zig");
+    _ = @import("kda_tail_contract.zig");
+    _ = @import("bf16_rows_contract.zig");
+    _ = @import("joined_contract.zig");
+    _ = @import("topk_contract.zig");
+    _ = @import("lossy_contract.zig");
     _ = @import("index_split.zig");
     _ = @import("table_forward.zig");
 }

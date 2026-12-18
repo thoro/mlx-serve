@@ -8,4 +8,5 @@ pub const defines: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/st
 pub const type_traits: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h");
 pub const integral_constant: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h");
 pub const nax: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h");
+pub const gemm_nax: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/steel/gemm/gemm_nax.h");
 pub const gemv: []const u8 = @embedFile("mlx-src/mlx/backend/metal/kernels/gemv.h");

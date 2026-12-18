@@ -64,6 +64,15 @@ pub const KVCacheEntry = struct {
     prefix_key_view: mlx.mlx_array = .{ .ctx = null },
     prefix_value_view: mlx.mlx_array = .{ .ctx = null },
     prefix_len: usize = 0,
+
+    /// A private copy of recent value rows. A snapshot only carries the authoritative buffers.
+    value_tail: mlx.mlx_array = .{},
+    tail_start: usize = 0,
+
+    pub fn dropTail(e: *KVCacheEntry) void {
+        if (e.value_tail.ctx != null) _ = mlx.mlx_array_free(e.value_tail);
+        e.value_tail = .{};
+    }
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
@@ -99,6 +108,7 @@ pub fn resetKVEntry(e: *KVCacheEntry) void {
 }
 
 pub fn freeKVEntry(e: *KVCacheEntry) void {
+    e.dropTail();
     _ = mlx.mlx_array_free(e.keys);
     _ = mlx.mlx_array_free(e.values);
     _ = mlx.mlx_array_free(e.keys_scales);
@@ -143,6 +153,66 @@ pub const KVCache = struct {
     split_prefix_enabled: bool = false,
     /// Per-cache threshold; null takes the GPU's (`splitPrefixMin`). Lowered in unit tests.
     min_split_prefix: ?usize = null,
+    moves: BufferMoves = .{},
+
+    const BufferMoves = struct {
+        const Prior = struct { k: usize = 0, v: usize = 0, first: bool = true };
+        prior: []Prior = &.{},
+        label: []const u8 = "",
+        rank: u32 = 0,
+        start: usize = 0,
+        checked: usize = 0,
+        k: usize = 0,
+        v: usize = 0,
+        first_k: usize = 0,
+        first_v: usize = 0,
+
+        fn sample(m: *BufferMoves, before: *Prior, e: *const KVCacheEntry) void {
+            const k = @intFromPtr(mlx.mlx_array_data_bfloat16(e.keys));
+            const v = @intFromPtr(mlx.mlx_array_data_bfloat16(e.values));
+            if (before.k != 0) {
+                m.checked += 1;
+                m.k += @intFromBool(k != before.k);
+                m.v += @intFromBool(v != before.v);
+                m.first_k += @intFromBool(before.first and k != before.k);
+                m.first_v += @intFromBool(before.first and v != before.v);
+            }
+            const first = before.k == 0;
+            before.* = .{ .k = k, .v = v, .first = first };
+        }
+    };
+
+    /// Sample the previous append before replacing it. Holding an array handle for comparison prevents donation.
+    pub fn traceAppend(self: *KVCache, layer: u32, rank: u32, label: []const u8) !void {
+        const e = &self.entries[layer];
+        if (!e.initialized or e.keys.ctx == null or mlx.mlx_array_dtype(e.keys) != .bfloat16) return;
+        const m = &self.moves;
+        if (m.prior.len == 0) {
+            m.* = .{ .prior = try self.allocator.alloc(BufferMoves.Prior, self.entries.len), .rank = rank, .label = label, .start = e.offset };
+            @memset(m.prior, .{});
+        }
+        // A second draft can reach us before the first has been submitted. Only the addresses are read.
+        if (!mlx.arrayIsAvailable(e.keys) or !mlx.arrayIsAvailable(e.values))
+            try @import("../../mlx/ops.zig").asyncMany(&.{ e.keys, e.values });
+        m.sample(&m.prior[layer], e);
+    }
+
+    fn reportMoves(self: *KVCache) void {
+        const m = &self.moves;
+        if (m.prior.len == 0) return;
+        var pending: usize = 0;
+        for (m.prior, self.entries) |*before, *e| {
+            if (before.k == 0) continue;
+            // Never submit an abandoned forward during teardown.
+            if (e.initialized and e.keys.ctx != null and mlx.arrayIsAvailable(e.keys) and mlx.arrayIsAvailable(e.values))
+                m.sample(before, e)
+            else
+                pending += 1;
+        }
+        log.info("[kv-moves] rank={d} scope={s} start={d} checked={d} k={d} v={d} first_k={d} first_v={d} pending={d}\n", .{ m.rank, m.label, m.start, m.checked, m.k, m.v, m.first_k, m.first_v, pending });
+        self.allocator.free(m.prior);
+        m.* = .{};
+    }
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -158,6 +228,7 @@ pub const KVCache = struct {
     }
 
     pub fn deinit(self: *KVCache) void {
+        self.reportMoves();
         for (self.entries) |*e| {
             freeKVEntry(e);
         }
@@ -204,7 +275,7 @@ pub const KVCache = struct {
         var total: u64 = 0;
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
-            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+            inline for (.{ e.value_tail, e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
                 total += arrayBytes(arr);
             }
         }
@@ -254,6 +325,7 @@ pub const KVCache = struct {
     /// re-binds via refcount-share from snapshot. After restore, the next
     /// `update()` will recreate `*_view` fields from the restored buffers.
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
+        self.reportMoves();
         std.debug.assert(self.entries.len == snap.entries.len);
         for (self.entries, snap.entries) |*dst, src| {
             freeKVEntry(dst);
@@ -845,6 +917,7 @@ pub const KVCache = struct {
     fn updateDense(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
         const entry = &self.entries[layer];
 
+        entry.dropTail();
         // 1. Free stale views — drops refcount on buffer → enables buffer donation.
         //    Reset the handles at once: a failing op below must not leave freed
         //    handles for `freeKVEntry` to free again.
@@ -1283,6 +1356,7 @@ pub const KVCache = struct {
         if (rows.len > idx_buf.len) return error.SpecTreeUnsupported;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
+            entry.dropTail();
             if (entry.prefix_len > 0) {
                 var all_in_tail = entry.keys.ctx != null and base + 1 >= entry.prefix_len;
                 if (all_in_tail) {
@@ -1349,10 +1423,12 @@ pub const KVCache = struct {
         for (self.entries) |*entry| {
             if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
         }
+        if (len == 0) self.reportMoves();
         self.step = len;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
             if (len >= entry.offset) continue;
+            if (len <= entry.tail_start) entry.dropTail();
 
             // Free stale views (all 6: dense + 4 quant scale/bias views)
             _ = mlx.mlx_array_free(entry.key_view);

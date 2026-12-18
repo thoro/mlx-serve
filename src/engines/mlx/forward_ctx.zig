@@ -219,6 +219,8 @@ pub const ForwardCtx = struct {
     /// still set reads zero rows.
     ple_defer: bool = false,
     ple_pending: ?PlePending = null,
+    /// Only the plain serial pipeline submits the next sample before resolving the previous one.
+    pair_lookahead: bool = false,
     /// A served model's id for this slot (`Forward.slots`), 0 until its first forward, and what its last `defer_host`
     /// forward left owed (`plugin/settle.zig`).
     plugin_slot: u32 = 0,

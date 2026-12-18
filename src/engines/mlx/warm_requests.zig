@@ -217,7 +217,7 @@ pub fn run(sch: *Scheduler, entry: *LoadedModel) bool {
 /// Whether `entry` serves a native drafter whose rounds no request has been asked to time, where rounds run at all.
 pub fn owesRounds(entry: *const LoadedModel) bool {
     const xfm = entry.transformer orelse return false;
-    return plugin_driver.nativeStages(xfm) > 0 and !xfm.plugin.?.ladder_asked and dsparkEnabled();
+    return !xfm.config.glm_fp8 and plugin_driver.nativeStages(xfm) > 0 and !xfm.plugin.?.ladder_asked and dsparkEnabled();
 }
 
 /// Time `entry`'s native drafter's rounds now, inside the load (`--warmup-full`: whoever asks next is served on them).

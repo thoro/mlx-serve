@@ -34,6 +34,7 @@ const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
 pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     if (self.done) return null;
     if (self.sampling.constraint != null) return self.nextConstrained(allocator);
+    errdefer abortIfQueued(self, error.DistHostForward);
 
     // Transition shim: speculative-decode paths may exit with
     // `next_token_id` set but `pending_logits` unset (drafter's exit
@@ -71,6 +72,8 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
             _ = mlx.mlx_array_free(lazy_token);
         };
         self.pushSsmLag();
+        self.ctx.pair_lookahead = self.xfm.config.glm_fp8;
+        defer self.ctx.pair_lookahead = false;
         if (lazyForward(self.xfm, &self.ctx, lazy_token)) |next_logits| {
             defer if (!adopted) {
                 _ = mlx.mlx_array_free(next_logits);
@@ -78,8 +81,9 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
             var sw = StepTrace.watch();
             const arr = [_]mlx.mlx_array{ lazy_token, next_logits };
             const vec = mlx.mlx_vector_array_new_data(&arr, 2);
-            _ = mlx.mlx_async_eval(vec);
+            const rc = mlx.mlx_async_eval(vec);
             _ = mlx.mlx_vector_array_free(vec);
+            if (rc != 0) abortIfQueued(self, error.MlxError);
             StepTrace.lap(&sw, .submit);
 
             // NOW resolve the pending token — GPU already computed it as a
@@ -112,7 +116,8 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
             adopted = true;
 
             return token;
-        } else |_| {
+        } else |err| {
+            abortIfQueued(self, err);
             // lazyForward failed — fall through to slow path
             try mlx.check(mlx.mlx_array_eval(lazy_token));
             var val: i32 = 0;
@@ -199,6 +204,12 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     }
 
     return token;
+}
+
+fn abortIfQueued(self: *Generator, err: anyerror) void {
+    const b = self.xfm.plugin orelse return;
+    const peer = b.dist_peer orelse return;
+    if (peer.glm_pair) |*p| if (p.count != 0) @import("../cluster/distributed.zig").abortPair(err);
 }
 
 /// Sample one token while the reasoning protocol has not reached the JSON

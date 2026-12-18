@@ -202,12 +202,30 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
             try checkMlp(moe.shared orelse return error.GlmBankGeometry, false);
         },
     };
-    const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
-    try guard.require(stats.available, 0);
     if (dist) |d| {
         m.dist = d.*;
         m.pair_options = opts;
         m.pair_rotation = try @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").read();
+        if (d.rank != 0) {
+            try m.pair_options.applyPlan(ctx.settings_json.slice());
+        } else if (m.pair_options.mtp_probe or !m.mtp_ready) m.pair_options.mtp_depth = 0;
+        if ((m.pair_options.mtp_probe or m.pair_options.mtp_depth != 0) and !m.mtp_ready) return error.NoMtpHead;
+        if (m.pair_options.mtp_depth != 0 and m.pair_options.draft4) {
+            const bytes = pack.draftBytes(mlx.mlx_array_size(m.head.w) * 2);
+            try guard.check(bytes);
+            try trunk.quantizeDraftHead(m, m.head.w, 4);
+            info("[glm5-mtp] rank={d} draft4 resident bytes={d}\n", .{ d.rank, bytes });
+        }
+        if (m.pair_options.dsa_top2) try @import("glm5_next.zig").warmSelection(m.s);
+        if (m.pair_options.sparse_rows) try @import("sparse_rows.zig").warm(m.s);
+        if (m.pair_options.lossy.int8) {
+            const int8 = @import("kda_int8.zig");
+            for (m.layers) |*layer| if (layer.mixer == .kda) {
+                const la = &layer.mixer.kda;
+                try guard.check(try int8.bytes(la.qkv.w) + try int8.bytes(la.out.w));
+                try int8.bind(m, la);
+            };
+        }
         if (mlx.streamIsGpu(m.s)) {
             const timer = @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
             const count = try @import("pair.zig").warmPrompt(m);
@@ -219,6 +237,8 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
         info("[glm5-rank] rank={d} pool_cap_bytes={d}\n", .{ d.rank, cap.prev });
         m.pair_pool_cap = pair_cap;
     }
+    const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
+    try guard.require(stats.available, 0);
     m.owns_config = true;
     if (!@import("builtin").is_test) report(m, ctx.tp_rank);
     return m;
@@ -237,7 +257,23 @@ pub fn report(m: *const trunk.Model, rank: u32) void {
         const b = @field(moe, key);
         info("[glm5-rank] rank={d} {s} u8={any} f32={any}\n", .{ rank, key, mlx.getShape(b.w), mlx.getShape(b.s) });
     }
+    if (m.dist != null) reportOptions(rank, m.pair_options);
     info("[glm5-rank] rank={d} mtp={}\n", .{ rank, m.mtp != null });
+}
+
+fn reportOptions(rank: u32, o: @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options) void {
+    info("[glm5-decode] rank={d} submit={d} prefetch_mb={d} dsa_tail={} dsa_top2={} sparse_rows={} kda_sum16={} kda_tail={} router1={} route1={} combine1={}\n", .{
+        rank, o.submit, o.prefetch_mb, o.dsa_tail, o.dsa_top2, o.sparse_rows, o.kda_sum16, o.kda_tail, o.decode.router1, o.decode.route1, o.decode.combine1,
+    });
+    info("[glm5-decode] rank={d} join_attn={} join_proj={} kda_rows={} expert_rows={} router_rows={} exact_rows={} fp8_tiles={} dsa_rows={}\n", .{
+        rank, o.join_attn, o.join_proj, o.kda_rows, o.expert_rows, o.router_rows, o.exact_rows, o.fp8_tiles, o.dsa_rows,
+    });
+    info("[glm5-decode] rank={d} bf16={} overlap={} combine={} fp8_direct={} half={} reuse={} kda_int8={} dsa_one_p={} profile={}\n", .{
+        rank, o.bf16, o.overlap, o.fuse_combine, o.direct, o.half, o.reuse, o.lossy.int8, o.lossy.one_p, o.profile,
+    });
+    const live = o.mtp_depth != 0;
+    const copy = live and o.copy_enabled;
+    info("[glm5-mtp] rank={d} depth={d} probe={} copy={} draft_ahead={} draft4={}\n", .{ rank, o.mtp_depth, o.mtp_probe, copy, live and o.draft_ahead, live and o.draft4 });
 }
 
 test "glm5_next rank guard: preserve the floor before a new buffer and catch a later drop" {

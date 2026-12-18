@@ -34,7 +34,14 @@ vocabulary heads stay whole. A cut copy loads only as its own rank on the built-
 
 The original GLM-5.3-Flash FP8 release has a separate two-rank cut, including the vocabulary head
 and layer 45. Keep its `config.json` and original shard names, use `--size 2` and omit `--stages`.
-This prepares files only. The server cannot yet load or serve these GLM rank packs.
+Serve the two cuts with `--dist tensor`. Use the same build and matching GLM pair settings on both Macs.
+Each rank sets `MLX_BFS_MAX_WIDTH=64` for this pair only when unset and logs its value under `[glm5-decode]`.
+
+The default prompt schedule is `set+select+last+index`. Index splitting starts at position 65,536
+for spans with at least 1,024 sparse queries. Greedy MTP defaults to depth 3 with automatic depth
+selection and copy recovery. MTP needs every prompt hidden row, so the pipelined `[glm5-prefill]`
+line shows `output=all_rows` and `last_rows=off` even with `last` in the schedule. Set `GLM5_TP_MTP=0`
+on both ranks to disable MTP and allow last-row trimming on eligible prompts.
 
 ## Driving the server directly
 

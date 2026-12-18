@@ -25,16 +25,26 @@ pub const table = abi.ModelTable{
     .bill = &bill,
     .load = &load,
     .unload = &host.unload,
+    .release_slot = &releaseSlot,
     .forward = &forward,
     .cache = &.{ .layout = &layout },
     .weights = &.{ .resident_bytes = &residentBytes },
-    .spec = &.{ .trunk_weight = &trunkWeight, .head = &head.hooks },
+    .spec = &.{ .trunk_weight = &trunkWeight, .head = &head.hooks, .native_drafter = &@import("mtp_live.zig").hooks },
     .meters = &host.meters,
     .dist = &.{ .plan = &noPlan, .serve = &noPipeline, .supports_tensor = &supportsTensor },
 };
 
 const Verdict = abi.Verdict;
 const Array = mlx.mlx_array;
+
+fn releaseSlot(mp: *anyopaque, _: u32) callconv(.c) void {
+    const m = host.of(mp);
+    if (m.dist == null) return;
+    // The last speculative append can still be in flight when the trace samples layer 45.
+    if (m.pair_state.ahead.ctx != null and @import("../../env.zig").on(.STEP_TRACE))
+        _ = mlx.mlx_array_eval(m.pair_state.ahead);
+    m.pair_state.deinit();
+}
 
 fn noPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
     return 0;
@@ -216,11 +226,12 @@ test "glm5_next bill: a streaming pack bills its own decode room, a resident one
 }
 
 test {
+    _ = @import("dsa_cache.zig");
     _ = config;
     _ = fixture;
 }
 
-test "glm5_next pair: only the FP8 release can request tensor parallelism and it never drafts" {
+test "glm5_next pair: only the FP8 release can request tensor parallelism and use the split drafter" {
     const t = std.testing;
     const json =
         \\{"model_type":"glm5_next","text_config":{"vocab_size":154880,"hidden_size":4096,
@@ -238,6 +249,9 @@ test "glm5_next pair: only the FP8 release can request tensor parallelism and it
     try t.expect(dist.supportsTensor(&p, 2));
     try t.expect(!dist.supportsTensor(&p, 1) and !dist.supportsTensor(&p, 4));
     try t.expect(!p.caps.images and !p.caps.batches_decode and !p.caps.dflash_capture and p.spec.mtp_layout == .none);
+    try t.expectEqual(1, p.spec.native_stages);
+    try t.expectEqual(4, p.spec.native_block);
+    try t.expect(!table.spec.?.native_drafter.?.every_round);
     const c = @constCast(config.of(&p));
     c.num_attention_heads = 32;
     try t.expect(!dist.supportsTensor(&p, 2));

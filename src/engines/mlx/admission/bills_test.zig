@@ -1804,10 +1804,25 @@ test "glm5_next pair: FP8 direct reserves one sorted code and scale copy per rou
     defer off.restore();
     const base = scratch(&cfg, 8192);
     const short = scratch(&cfg, 16);
-    const on = env.override(.GLM5_TP_FP8_DIRECT, "1");
+    const on = env.override(.GLM5_TP_FP8_DIRECT, null);
     defer on.restore();
     try std.testing.expectEqual(base + 264 * 1024 * 1024, scratch(&cfg, 8192));
     try std.testing.expectEqual(default_reserve, scratch(&cfg, 8192));
+    try std.testing.expectEqual(short, scratch(&cfg, 16));
+    cfg.glm_fp8 = false;
+    try std.testing.expectEqual(0, scratch(&cfg, 8192));
+}
+
+test "glm5_next pair: KDA int8 reserves a prompt activation and its scales above sixteen rows" {
+    const scratch = @import("glm5_bill.zig").pairScratch;
+    const env = @import("../../../env.zig");
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    const base = scratch(&cfg, 8192);
+    const short = scratch(&cfg, 16);
+    const on = env.override(.GLM5_TP_KDA_INT8, "1");
+    defer on.restore();
+    try std.testing.expectEqual(base + 33 * 1024 * 1024, scratch(&cfg, 8192));
     try std.testing.expectEqual(short, scratch(&cfg, 16));
     cfg.glm_fp8 = false;
     try std.testing.expectEqual(0, scratch(&cfg, 8192));

@@ -30,6 +30,10 @@ pub const ROW_TIE: f32 = 0.02;
 /// The row count with the best expected tokens per ms. `p[k]` is the probability that draft k is
 /// accepted given drafts 0..k-1 were; `costs` are the round's ms by rows.
 pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
+    return chooseWithin(p, costs, ROW_TIE);
+}
+
+fn chooseWithin(p: []const f32, costs: *const Costs, tie: f32) Choice {
     const n: usize = @min(p.len, MAX_DRAFTS); // typed: a bare @min narrows to u4 and n + 2 overflows at 15
     var tokens: [MAX_ROWS + 1]f32 = undefined;
     tokens[1] = 1;
@@ -41,7 +45,7 @@ pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
     var best: f32 = 0;
     for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
     for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
+        if (tokens[r] / costs[r] >= best * (1 - tie)) return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
     }
     return .{ .rows = 1, .tokens = 1, .ms = costs[1] };
 }
@@ -98,9 +102,16 @@ pub const CopyStats = struct {
     const PRIOR = [2]f32{ 0.7, 0.9 };
     const PRIOR_WEIGHT: f32 = 3;
     const KEEP: f32 = 0.95;
+    const IDLE_KEEP: f32 = 0.75;
 
+    tie: f32 = ROW_TIE,
+    prior: [2]f32 = PRIOR,
     hit: [2]f32 = .{ PRIOR[0] * PRIOR_WEIGHT, PRIOR[1] * PRIOR_WEIGHT },
     tries: [2]f32 = .{ PRIOR_WEIGHT, PRIOR_WEIGHT },
+
+    pub fn init(prior: [2]f32) CopyStats {
+        return .{ .prior = prior, .hit = .{ prior[0] * PRIOR_WEIGHT, prior[1] * PRIOR_WEIGHT } };
+    }
 
     fn class(suffix: u32) usize {
         return @intFromBool(suffix >= STRONG);
@@ -117,6 +128,13 @@ pub const CopyStats = struct {
         self.hit[c] = self.hit[c] * KEEP + @as(f32, @floatFromInt(accepted));
         self.tries[c] = self.tries[c] * KEEP + @as(f32, @floatFromInt(@min(accepted + 1, drafts)));
     }
+
+    /// Only a declined offer ages its class. Scaling both counts toward zero would freeze their ratio.
+    pub fn idle(self: *CopyStats, suffix: u32) void {
+        const c = class(suffix);
+        self.hit[c] = self.hit[c] * IDLE_KEEP + self.prior[c] * PRIOR_WEIGHT * (1 - IDLE_KEEP);
+        self.tries[c] = self.tries[c] * IDLE_KEEP + PRIOR_WEIGHT * (1 - IDLE_KEEP);
+    }
 };
 
 /// The copy round that pays most, of a copy `len` tokens long that agreed `suffix` tokens back, under `costs`.
@@ -124,7 +142,7 @@ pub fn copyChoice(copy: *const CopyStats, suffix: u32, len: usize, costs: *const
     var p: [MAX_DRAFTS]f32 = undefined;
     const n = @min(len, MAX_DRAFTS);
     @memset(p[0..n], copy.probability(suffix));
-    return chooseRows(p[0..n], costs);
+    return chooseWithin(p[0..n], costs, copy.tie);
 }
 
 /// How often a drafter's draft is kept, by its place in the block and given the drafts before it were: counts of this
@@ -491,6 +509,22 @@ test "CopyStats: a strong match starts trusted, and misses teach it otherwise" {
     var d = CopyStats{};
     for (0..12) |_| d.observe(20, 14, 14);
     try testing.expect(d.probability(20) > 0.9);
+}
+
+test "CopyStats: declined offers restore both counts to the configured prior of that class" {
+    const prior = CopyStats.init(.{ 0.9, 0.95 });
+    for ([_]u32{ 8, 16 }) |suffix| {
+        var stats = prior;
+        stats.observe(suffix, 13, 0);
+        const low = stats.probability(suffix);
+        stats.idle(suffix);
+        try testing.expect(stats.probability(suffix) > low and stats.probability(suffix) < prior.probability(suffix));
+        for (0..64) |_| stats.idle(suffix);
+        for (0..2) |c| {
+            try testing.expectApproxEqAbs(prior.hit[c], stats.hit[c], 1e-5);
+            try testing.expectApproxEqAbs(prior.tries[c], stats.tries[c], 1e-5);
+        }
+    }
 }
 
 test "Calibration: a head prior reads the drafter's confidence as its acceptance until verifies say otherwise" {

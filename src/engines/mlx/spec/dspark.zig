@@ -151,7 +151,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
 
 /// Whether this tick is a plain step of the serial pipeline: the policy owes one, or no round pays.
 fn staysPlain(self: *Generator, pol: *DflashPol, allocator: std.mem.Allocator) !bool {
-    if (pol.pin_rows != 0) return false;
+    if (pol.pin_rows != 0 or self.xfm.config.glm_fp8) return false;
     if (plugin_driver.nativeDrafter(self.xfm) == null) return !pol.drafting.shouldDraft() and self.dflashCanPipeline();
     if (!self.dflashCanPipeline()) return false;
     if (pol.timing) |*t| return t.next().?.kind == .plain;
@@ -229,24 +229,119 @@ fn nativeBlock(self: *const Generator) u32 {
 /// of at most `drafts`, or a plain step.
 const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0 };
 
+// The load sweep starts with plain steps, which discard the pair's shifted head inputs.
+// Warm pair estimates in milliseconds, including the dense FP8 tiles.
+pub fn glmCopyPolicy(depth: u32) DflashPol {
+    var ladder: spec_rounds.Ladder = .{
+        .plain = 17.9,
+        .copies = .{ 17.9, 23.1, 28.1, 31.9, 42.3, 44.3, 46.4, 52.5, 58.8, 63.4, 68.1, 71.7, 79.9, 81.8, 86.3, 92.3 },
+        .drafts = @splat(std.math.inf(f32)),
+        .block = depth,
+    };
+    ladder.drafts[0..4].* = .{ 19.2, 24.3, 30.4, 35.4 };
+    const auto = depth == 3 and env.notOff(.GLM5_TP_AUTO3);
+    const costs = env.notOff(.GLM5_TP_ROW_COSTS);
+    const joined = costs and env.notOff(.GLM5_TP_JOIN_ATTN) and env.notOff(.GLM5_TP_JOIN_PROJ);
+    if ((auto or costs) and env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 row_costs={} auto3={} joined={}\n", .{ costs, auto, joined });
+    if (costs) {
+        ladder.plain = 17.748;
+        ladder.copies = .{ 17.748, 23.0, 30.766, 31.134, 42.3, 44.3, 46.652, 52.5, 58.8, 63.4, 68.1, 72.056, 79.9, 81.8, 85.391, 92.3 };
+        ladder.drafts[0..4].* = .{ 18.294, 24.463, 30.35, 35.27 };
+    }
+    if (joined) {
+        ladder.drafts[1..4].* = .{ 23.963, 29.35, 33.87 };
+        ladder.copies[1..4].* = .{ 22.5, 29.766, 29.734 };
+        ladder.copies[6] = 43.752;
+        ladder.copies[11] = 66.856;
+        ladder.copies[14] = 78.691;
+    }
+    var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
+    // Strong matches must be able to beat a full layer-45 block at the sparse row prices.
+    ctl.copy = .init(.{ 0.9, if (joined) 0.95 else 0.9 });
+    // Compare the best copy rate against the head without a tie discount.
+    ctl.copy.tie = 0;
+    return .{ .rounds = ctl, .glm_third = if (auto) .{} else null };
+}
+
+fn sparsePrices(base: spec_rounds.Ladder, pos: usize, ahead: bool) spec_rounds.Ladder {
+    if (pos <= 2048) return base;
+    var prices = base;
+    if (ahead and env.notOff(.GLM5_TP_ROW_COSTS) and env.notOff(.GLM5_TP_JOIN_ATTN) and env.notOff(.GLM5_TP_JOIN_PROJ)) {
+        // Whole round ms for 2..16 rows, interpolated between measured widths. Includes sparse selection.
+        prices.copies[1..].* = .{ 24.9, 30.2, 34.6, 39.07, 43.53, 48, 52.84, 57.68, 62.52, 67.36, 72.2, 76.83, 81.47, 86.1, 90.73 };
+        prices.drafts[1..4].* = prices.copies[1..4].*;
+        return prices;
+    }
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    // Microseconds saved per DSA layer. Interpolate between measured widths and extend the last slope to 16.
+    const layers: f32 = if (ahead) 12 else 11;
+    for (1..spec_rounds.MAX_ROWS) |i| {
+        const n = Options.sparseCount(pos, i + 1);
+        const us: f32 = switch (n) {
+            0, 1 => continue,
+            2 => 38.8,
+            3 => 74.9,
+            4...7 => 114.3 + @as(f32, @floatFromInt(n - 4)) * ((232.3 - 114.3) / 3.0),
+            else => 232.3 + @as(f32, @floatFromInt(n - 7)) * ((543.0 - 232.3) / 8.0),
+        };
+        const ms = us * layers / 1000;
+        prices.copies[i] -= ms;
+        prices.drafts[i] -= ms;
+    }
+    return prices;
+}
+
+pub fn glmCopyMap() ?mtp_lookup.Replacements {
+    if (!env.notOff(.GLM5_TP_COPY_MAP)) return null;
+    if (env.on(.STEP_TRACE)) log.info("[glm5-mtp] rank=0 copy map enabled\n", .{});
+    return .{};
+}
+
 /// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
 /// load's timing runs next, or (no policy) the drafter's block.
-fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garbage: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
-    const block = @min(nativeBlock(self), budget);
+fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, scratch: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
+    var block = @min(nativeBlock(self), budget);
     const pol = if (self.dspark_pol) |*p| p else return .{ .kind = .draft, .drafts = block };
+    if (pol.glm_third) |gate| {
+        block = @min(block, gate.cap());
+        if (pol.rounds == null) return .{ .kind = .draft, .drafts = block };
+    }
     if (pol.timing) |*t| {
         const r = t.next().?;
         // A round costs what its rows do, whatever their ids.
-        @memset(garbage[0..r.drafts], self.next_token_id);
-        return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) garbage[0..r.drafts] else &.{} };
+        @memset(scratch[0..r.drafts], self.next_token_id);
+        return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) scratch[0..r.drafts] else &.{} };
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
+    const pair = self.xfm.config.glm_fp8;
+    const first = self.mtp_lookup_idx == null;
+    const idx = try self.mtpLookupIndex(allocator);
+    if (pair and first) idx.replacements = glmCopyMap();
+    const match = idx.copyMatch(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
+    var plan = if (pair and env.notOff(.GLM5_TP_SPARSE_ROWS) and @import("../../../mlx/device.zig").naxAvailable()) blk: {
+        var priced = ctl.*;
+        priced.ladder = sparsePrices(ctl.ladder, self.prompt_ids_owned.len + self.generated_ids.items.len, env.notOff(.GLM5_TP_DRAFT_AHEAD));
+        break :blk chooseNative(&priced, block, match, true);
+    } else chooseNative(ctl, block, match, pair);
+    if (plan.kind == .copy) if (idx.replacements) |*m| {
+        const raw = plan.copy;
+        plan.copy = m.rewrite(match.?.start, raw, scratch);
+        if (env.on(.STEP_TRACE) and !std.mem.eql(u32, plan.copy, raw))
+            log.info("[glm5-mtp] rank=0 mapped copy pos={d} rows={d}\n", .{ idx.toks.items.len, plan.drafts + 1 });
+    };
+    return plan;
+}
+
+fn chooseNative(ctl: *const spec_rounds.Controller, block: u32, match: ?mtp_lookup.Match, pair: bool) NativePlan {
     var plan: NativePlan = .{ .kind = .plain };
-    if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |m| if (m.suffix >= mtp_lookup.STRONG_SUFFIX) {
+    const min_suffix = if (pair) mtp_lookup.MIN_SUFFIX else mtp_lookup.STRONG_SUFFIX;
+    if (match) |m| if (m.suffix >= min_suffix) {
         plan.copy = m.draft;
         plan.suffix = m.suffix;
     };
     const r = ctl.choose(block, plan.suffix, @intCast(plan.copy.len));
+    // A plain step loses the previous hidden row needed by layer 45.
+    if (pair and r.kind == .plain) return .{ .kind = .draft, .drafts = @min(1, block), .suffix = plan.suffix };
     plan.kind = r.kind;
     plan.drafts = r.drafts;
     plan.copy = if (r.kind == .copy) plan.copy[0..r.drafts] else &.{};
@@ -257,12 +352,31 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
 fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) void {
     self.dspark_stats.record(verified, accepted);
     if (plan.kind == .copy and verified > 0) self.noteCopy(verified, accepted);
-    const ctl = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| c else return) else return;
+    const pol = if (self.dspark_pol) |*p| p else return;
+    if (plan.kind == .draft) if (pol.glm_third) |*gate| gate.observe(verified, accepted);
+    const ctl = if (pol.rounds) |*c| c else return;
     switch (plan.kind) {
         .copy => ctl.copy.observe(plan.suffix, verified, accepted),
-        // A block its drafter was not sure enough of to verify a draft is a miss.
-        .draft => ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1)),
+        .draft => {
+            if (plan.suffix != 0 and self.xfm.config.glm_fp8) ctl.copy.idle(plan.suffix);
+            // A block its drafter was not sure enough of to verify a draft is a miss.
+            ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1));
+        },
         .plain => ctl.acc.idle(),
+    }
+}
+
+fn noteGreedy(self: *Generator, plan: NativePlan, r: *const abi.Round) !void {
+    noteNative(self, plan, r.rows -| 1, r.accepted);
+    if (!self.xfm.config.glm_fp8) return;
+    const idx = if (self.mtp_lookup_idx) |*i| i else return;
+    const m = if (idx.replacements) |*v| v else return;
+    const src = idx.toks.items;
+    if (plan.kind == .copy) {
+        m.afterCopy(src, r.accepted, r.next_token);
+    } else if (try m.afterDraft(idx.allocator, src, r.tokens[1..r.n], r.next_token)) |change| {
+        if (env.on(.STEP_TRACE))
+            log.info("[glm5-mtp] rank=0 replacement pos={d} old={d} new={d}\n", .{ src.len, change.old, change.new });
     }
 }
 
@@ -314,14 +428,14 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const m = gens.len;
     std.debug.assert(m >= 2 and m <= max);
     var plans: [max]NativePlan = undefined;
-    var garbage: [max][spec_rounds.MAX_DRAFTS]u32 = undefined;
+    var scratch: [max][spec_rounds.MAX_DRAFTS]u32 = undefined;
     var ctxs: [max]*ForwardCtx = undefined;
     var t1s: [max]u32 = undefined;
     var asks: [max]plugin_driver.RoundAsk = undefined;
     for (gens, allocs, 0..) |gen, alloc, i| {
         try plugin_settle.activate(gen.xfm, &gen.ctx);
         const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
-        plans[i] = try nativePlan(gen, alloc, budget, &garbage[i]);
+        plans[i] = try nativePlan(gen, alloc, budget, &scratch[i]);
         // A slot the controller sends plain rides the group on its one row.
         if (plans[i].kind == .plain) plans[i].drafts = 0;
         const ladder: ?*const spec_rounds.Ladder = if (gen.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -534,13 +648,13 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     // publish it and sample `t1` from its logits, so the drafter never takes it a second time.
     if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
-    var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
-    const plan = try nativePlan(self, allocator, budget, &garbage);
+    var scratch: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+    const plan = try nativePlan(self, allocator, budget, &scratch);
     if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
     const ask: plugin_driver.RoundAsk = .{
-        .cap = if (plan.kind == .draft and !self.dspark_stochastic) @min(nativeBlock(self), budget) else plan.drafts,
+        .cap = if (plan.kind == .draft and !self.dspark_stochastic and !self.xfm.config.glm_fp8) @min(nativeBlock(self), budget) else plan.drafts,
         .stops = self.eos_token_ids,
         .copy = plan.copy,
         .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{},
@@ -587,7 +701,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
-    noteNative(self, plan, r.rows -| 1, r.accepted);
+    try noteGreedy(self, plan, &r);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
 }
 
@@ -1826,4 +1940,283 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     try testing.expect(gen.done);
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+test "glm5_next pair: copy rounds start at eight matches and respect the newest token and budget" {
+    const t = std.testing;
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7 });
+    var pol = glmCopyPolicy(2);
+    const ctl = &pol.rounds.?;
+    const match = idx.matchBest(8, 15).?;
+    try t.expectEqual(8, match.suffix);
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }, match.draft);
+    const plan = chooseNative(ctl, 2, match, true);
+    try t.expectEqual(.copy, plan.kind);
+    try t.expect(plan.copy.len > 0 and plan.copy.len <= 7);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, match, false).kind);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, .{ .suffix = 7, .draft = match.draft }, true).kind);
+    for (0..20) |_| ctl.copy.observe(32, 15, 15);
+    const long: [15]u32 = @splat(9);
+    try t.expectEqual(14, chooseNative(ctl, 2, .{ .suffix = 32, .draft = &long }, true).drafts);
+    const cap = capAcceptedForTokenBudget(15, 97, 100);
+    try t.expectEqual(2, chooseNative(ctl, 2, .{ .suffix = 32, .draft = long[0..cap] }, true).drafts);
+    for (0..40) |_| ctl.acc.observe(2, 0, false);
+    try t.expectEqual(.plain, chooseNative(ctl, 2, null, false).kind);
+    try t.expectEqual(.draft, chooseNative(ctl, 2, null, true).kind);
+    try t.expectEqual(1, chooseNative(ctl, 2, null, true).drafts);
+    try t.expectEqual(0, chooseNative(ctl, 0, null, true).drafts);
+}
+
+test "glm5_next pair: copy rounds can price three layer 45 drafts" {
+    const off = env.override(.GLM5_TP_ROW_COSTS, "0");
+    defer off.restore();
+    const ctl = glmCopyPolicy(3).rounds.?;
+    try testing.expectEqual(3, chooseNative(&ctl, 3, null, true).drafts);
+    try testing.expectEqual(@as(f32, 30.4), ctl.ladder.drafts[2]);
+    try testing.expectEqual(@as(f32, 35.4), ctl.ladder.drafts[3]);
+}
+
+// Probe 3 edit_rename: token IDs, layer 45 triples, then engine.py traces (source, hex width and kept).
+test "glm5_next pair: copy rounds with replacements replay every edit_rename decision and greedy ID" {
+    const live = @import("../../../plugins/glm5_next/mtp_live.zig");
+    const joined = env.override(.GLM5_TP_JOIN_ATTN, "0");
+    defer joined.restore();
+    const sparse = env.override(.GLM5_TP_SPARSE_ROWS, "0");
+    defer sparse.restore();
+    const prompt = 1281;
+    var ids: [prompt + 997]u32 = undefined;
+    var drafts: [996][3]u32 = undefined;
+    var data = std.mem.tokenizeAny(u8, @embedFile("fixtures/glm_edit_rename.txt"), " \n");
+    for (&ids) |*id| id.* = try std.fmt.parseInt(u32, data.next().?, 10);
+    for (&drafts) |*row| for (row) |*id| {
+        id.* = try std.fmt.parseInt(u32, data.next().?, 10);
+    };
+    const Case = struct { depth: u32, map: bool, head: u32, copies: u32, kept: u32, auto: bool = false };
+    for ([_]Case{
+        .{ .depth = 2, .map = true, .head = 56, .copies = 69, .kept = 774 },
+        .{ .depth = 3, .map = true, .head = 52, .copies = 67, .kept = 763 },
+        .{ .depth = 2, .map = false, .head = 160, .copies = 84, .kept = 457 },
+        .{ .depth = 3, .map = true, .head = 56, .copies = 66, .kept = 772, .auto = true },
+    }) |case| {
+        const auto = env.override(.GLM5_TP_AUTO3, if (case.auto) "1" else "0");
+        defer auto.restore();
+        const costs = env.override(.GLM5_TP_ROW_COSTS, if (case.auto) "1" else "0");
+        defer costs.restore();
+        const flag = env.override(.GLM5_TP_COPY_MAP, if (case.map) "1" else "0");
+        defer flag.restore();
+        var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined, .parsed = .{ .spec = .{ .native_block = 4 } } };
+        var xfm: Transformer = undefined;
+        xfm.config = .{ .plugin = &binding, .glm_fp8 = true };
+        var gen: Generator = undefined;
+        gen.xfm = &xfm;
+        gen.sampling = .{ .temperature = 0 };
+        gen.prompt_ids_owned = ids[0..prompt];
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(testing.allocator);
+        gen.mtp_lookup_idx = null;
+        defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+        gen.dspark_pol = null;
+        gen.dspark_stats = .{};
+        gen.dspark_copies = 0;
+        gen.dspark_copy_drafted = 0;
+        gen.dspark_copy_accepted = 0;
+        gen.next_token_id = ids[prompt];
+        var buf: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+        try testing.expectEqual(.draft, (try nativePlan(&gen, testing.allocator, buf.len, &buf)).kind);
+        try testing.expect(gen.mtp_lookup_idx == null);
+        gen.dspark_pol = glmCopyPolicy(case.depth);
+        var planted = false;
+        for (0..case.head + case.copies) |_| {
+            const pos = prompt + gen.generated_ids.items.len;
+            const plan = try nativePlan(&gen, testing.allocator, buf.len, &buf);
+            const proposal = if (plan.kind == .copy) plan.copy else drafts[pos - prompt][0..plan.drafts];
+            var picks: [spec_rounds.MAX_ROWS]u32 = @splat(std.math.maxInt(u32));
+            const tail = ids[pos + 1 ..];
+            @memcpy(picks[0..@min(tail.len, picks.len)], tail[0..@min(tail.len, picks.len)]);
+            const votes = picks[0 .. proposal.len + 1];
+            const r = try live.decide(@intCast(pos), gen.next_token_id, proposal, proposal, votes, &.{});
+            const idx = &gen.mtp_lookup_idx.?;
+            if (!planted and plan.kind == .copy and idx.replacements != null) {
+                const start = idx.replacements.?.at.?;
+                for (proposal, start..) |id, i| {
+                    if (idx.toks.items[i] == id) continue;
+                    var worker = buf;
+                    worker[i - start] = idx.toks.items[i];
+                    try testing.expectError(error.GlmPairIdMismatch, live.decide(@intCast(pos), gen.next_token_id, proposal, worker[0..proposal.len], votes, &.{}));
+                    planted = true;
+                    break;
+                }
+            }
+            const trace = data.next().?;
+            try testing.expectEqual(if (trace[0] == 'c') spec_rounds.Timing.Kind.copy else .draft, plan.kind);
+            try testing.expectEqual(try std.fmt.parseInt(u32, trace[1..2], 16), plan.drafts);
+            try testing.expectEqual(try std.fmt.parseInt(u32, trace[2..3], 16), r.accepted);
+            try testing.expectEqualSlices(u32, ids[pos..r.position], r.tokens[0..r.n]);
+            try noteGreedy(&gen, plan, &r);
+            try gen.generated_ids.appendSlice(testing.allocator, r.tokens[0..r.n]);
+            gen.next_token_id = r.next_token;
+        }
+        try testing.expectEqualSlices(u32, ids[prompt..], gen.generated_ids.items);
+        if (case.map) try testing.expectEqual(10, gen.mtp_lookup_idx.?.replacements.?.map.count());
+        try testing.expectEqual(case.map, planted);
+        try testing.expectEqual(case.copies, gen.dspark_copies);
+        try testing.expectEqual(case.kept, gen.dspark_copy_accepted);
+    }
+    try testing.expect(data.next() == null);
+}
+
+test "glm5_next pair: row costs leave estimates in unmeasured cells and change copy choices" {
+    const joined = env.override(.GLM5_TP_JOIN_ATTN, "0");
+    defer joined.restore();
+    const off = env.override(.GLM5_TP_ROW_COSTS, "0");
+    defer off.restore();
+    const old = glmCopyPolicy(3).rounds.?;
+    const on = env.override(.GLM5_TP_ROW_COSTS, "1");
+    defer on.restore();
+    const ctl = glmCopyPolicy(3).rounds.?;
+    try testing.expectEqual(@as(f32, 17.748), ctl.ladder.plain);
+    try testing.expectEqualSlices(f32, &.{ 17.748, 23.0, 30.766, 31.134, 42.3, 44.3, 46.652, 52.5, 58.8, 63.4, 68.1, 72.056, 79.9, 81.8, 85.391, 92.3 }, &ctl.ladder.copies);
+    try testing.expectEqualSlices(f32, &.{ 18.294, 24.463, 30.35, 35.27 }, ctl.ladder.drafts[0..4]);
+    try testing.expectEqual(@as(f32, 17.9), old.ladder.plain);
+    try testing.expect(old.copied(32, 3).rate() != ctl.copied(32, 3).rate());
+}
+
+test "glm5_next pair: third draft starts closed, opens on two hits and closes on a miss" {
+    const live = @import("../../../plugins/glm5_next/mtp_live.zig");
+    const enabled = env.override(.GLM5_TP_AUTO3, "1");
+    defer enabled.restore();
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = undefined, .parsed = .{ .spec = .{ .native_block = 4 } } };
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .plugin = &binding, .glm_fp8 = true };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dspark_pol = glmCopyPolicy(3);
+    gen.dspark_stats = .{};
+    gen.dspark_copies = 0;
+    gen.dspark_copy_drafted = 0;
+    gen.dspark_copy_accepted = 0;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    gen.mtp_lookup_idx = null;
+    defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+    gen.next_token_id = 42;
+    var buf: [spec_rounds.MAX_DRAFTS]u32 = undefined;
+    const ids = [_]u32{ 1, 2, 3 };
+    for (0..5) |_| {
+        noteNative(&gen, .{ .kind = .copy, .suffix = 22 }, 3, 3);
+        noteNative(&gen, .{ .kind = .draft }, 1, 1);
+    }
+    for ([_]u32{ 2, 2, 2, 2, 2, 3, 3, 2 }, 0..) |depth, i| {
+        const plan = try nativePlan(&gen, testing.allocator, 3, &buf);
+        try testing.expectEqual(depth, plan.drafts);
+        const picks = [_]u32{ 1, if (i == 6) 7 else 2, if (i == 5) 3 else 9, 10 };
+        const r = try live.decide(1, 42, ids[0..depth], ids[0..depth], picks[0 .. depth + 1], &.{});
+        try noteGreedy(&gen, plan, &r);
+    }
+    const disabled = env.override(.GLM5_TP_AUTO3, "0");
+    defer disabled.restore();
+    gen.dspark_pol = glmCopyPolicy(3);
+    try testing.expectEqual(3, (try nativePlan(&gen, testing.allocator, 3, &buf)).drafts);
+}
+
+test "glm5_next pair: joined savings require both switches and row costs" {
+    for (0..8) |flags| {
+        const a = env.override(.GLM5_TP_JOIN_ATTN, if (flags & 1 != 0) "1" else "0");
+        defer a.restore();
+        const b = env.override(.GLM5_TP_JOIN_PROJ, if (flags & 2 != 0) "1" else "0");
+        defer b.restore();
+        const c = env.override(.GLM5_TP_ROW_COSTS, if (flags & 4 != 0) "1" else "0");
+        defer c.restore();
+        const prices = glmCopyPolicy(3).rounds.?.ladder;
+        if (flags == 7) {
+            try testing.expectEqualSlices(f32, &.{ 17.748, 22.5, 29.766, 29.734, 42.3, 44.3, 43.752, 52.5, 58.8, 63.4, 68.1, 66.856, 79.9, 81.8, 78.691, 92.3 }, &prices.copies);
+            try testing.expectEqualSlices(f32, &.{ 18.294, 23.963, 29.35, 33.87 }, prices.drafts[0..4]);
+        } else {
+            try testing.expectEqual(@as(f32, if (flags & 4 != 0) 23.0 else 23.1), prices.copies[1]);
+        }
+    }
+}
+
+test "glm5_next pair: sparse row estimates without joined attention include queued layer 45" {
+    const off = env.override(.GLM5_TP_JOIN_ATTN, "0");
+    defer off.restore();
+    const base = glmCopyPolicy(3).rounds.?.ladder;
+    try testing.expectEqualDeep(base, sparsePrices(base, 2048, true));
+    for ([_]bool{ false, true }) |ahead| {
+        const long = sparsePrices(base, 4100, ahead);
+        const layers: f32 = if (ahead) 12 else 11;
+        for ([_]usize{ 1, 2, 3, 4, 7, 15 }, [_]f32{ 0, 38.8, 74.9, 114.3, 232.3, 543 }) |n, us| {
+            const delta = us * layers / 1000;
+            try testing.expectApproxEqAbs(base.copies[n - 1] - delta, long.copies[n - 1], 0.00001);
+            if (n <= 4) try testing.expectApproxEqAbs(base.drafts[n - 1] - delta, long.drafts[n - 1], 0.00001);
+        }
+        try testing.expectEqual(base.plain, long.plain);
+        const mixed = sparsePrices(base, 2049, ahead);
+        try testing.expectEqualSlices(f32, base.copies[0..3], mixed.copies[0..3]);
+        try testing.expectApproxEqAbs(base.copies[3] - 0.0388 * layers, mixed.copies[3], 0.00001);
+        try testing.expect(long.copies[15] < base.copies[15]);
+    }
+}
+
+test "glm5_next pair: decode defaults enable the copy planner and adaptive depth" {
+    const pol = glmCopyPolicy(3);
+    try testing.expect(glmCopyMap() != null);
+    try testing.expectEqual(2, pol.glm_third.?.cap());
+    try testing.expect(glmCopyPolicy(2).glm_third == null);
+    try testing.expectEqual(@as(f32, 23.963), pol.rounds.?.ladder.drafts[1]);
+}
+
+test "glm5_next pair: decode defaults price both sources by measured width above 2048" {
+    const base = glmCopyPolicy(3).rounds.?.ladder;
+    try testing.expectEqualDeep(base, sparsePrices(base, 2048, true));
+    for ([_]usize{ 2049, 4100, 32768 }) |pos| {
+        const prices = sparsePrices(base, pos, true);
+        try testing.expectEqual(base.plain, prices.plain);
+        try testing.expectEqual(base.copies[0], prices.copies[0]);
+        try testing.expectEqual(base.drafts[0], prices.drafts[0]);
+        for ([_]usize{ 2, 3, 4, 7, 12, 15 }, [_]f32{ 24.9, 30.2, 34.6, 48, 72.2, 86.1 }) |n, ms| {
+            try testing.expectEqual(ms, prices.copies[n - 1]);
+            if (n <= 4) try testing.expectEqual(ms, prices.drafts[n - 1]);
+        }
+        for (1..spec_rounds.MAX_ROWS) |i| {
+            try testing.expect(prices.copies[i] > prices.copies[i - 1]);
+            if (i > 3) try testing.expect(std.math.isInf(prices.drafts[i]));
+        }
+    }
+}
+
+test "glm5_next pair: a missed copy yields to layer 45 then recovers on strong offers" {
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .glm_fp8 = true };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dspark_pol = glmCopyPolicy(3);
+    gen.dspark_stats = .{};
+    gen.dspark_copies = 0;
+    gen.dspark_copy_drafted = 0;
+    gen.dspark_copy_accepted = 0;
+    const ctl = &gen.dspark_pol.?.rounds.?;
+    ctl.ladder = sparsePrices(ctl.ladder, 5682, true);
+    ctl.acc.prior = 0.97;
+    const ids: [15]u32 = @splat(1);
+    const offer = mtp_lookup.Match{ .draft = &ids, .suffix = mtp_lookup.STRONG_SUFFIX };
+    try testing.expectEqual(.copy, chooseNative(ctl, 3, offer, true).kind);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 10 }, 6, 6);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 19 }, 6, 6);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 16 }, 13, 0);
+    const weak = ctl.copy.probability(10);
+    var first: usize = 51;
+    for (1..51) |i| {
+        const plan = chooseNative(ctl, 3, offer, true);
+        if (plan.kind == .copy) first = @min(first, i);
+        noteNative(&gen, plan, plan.drafts, plan.drafts);
+    }
+    try testing.expect(first > 1 and first <= 10);
+    try testing.expectEqual(weak, ctl.copy.probability(10));
+    const recovered = ctl.copy;
+    const head = chooseNative(ctl, 3, null, true);
+    noteNative(&gen, head, head.drafts, head.drafts);
+    try testing.expectEqualDeep(recovered, ctl.copy);
 }

@@ -294,7 +294,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // single-slot fallbacks, prompt-cache reuse).
     // Per-model settings (stamped on the config at BOTH construction sites) outrank the flags.
     const kv_quant_config = params.config.kv_quant_override orelse params.kv_quant_config;
-    const mtp_enabled = params.config.mtp_override orelse params.mtp_enabled;
+    // A GLM tensor rank loads its own split head with the trunk and serves it through NativeDrafter.
+    const mtp_enabled = !params.config.glm_fp8 and (params.config.mtp_override orelse params.mtp_enabled);
     const tail_override = params.config.mtp_greedy_tail_override;
     if (mtp_enabled and (tail_override != null or generate_mod.mtp_greedy_tail_default)) log.info("[mtp] greedy tail {s} ({s})\n", .{
         if (generate_mod.mtpGreedyTailFor(tail_override)) "on" else "off",
@@ -844,6 +845,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         };
     }
 
+    if (params.config.glm_fp8 and params.config.glm_mtp_depth != 0 and @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().needsWarmup()) {
+        params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
+        try plugin_driver.warmGlmPair(xfm_ptr, sch.io);
+    }
+
     // ── Phase 05: install everything onto the LoadedModel entry, mark
     //    ready, and update the scheduler's borrowed views. The registry
     //    mutex guards the state transition + `current_resident_bytes`
@@ -1097,7 +1103,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
 
 /// The preflight's MTP terms beside the weights: the head's sidecar and its coarse shortlist head.
 fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
-    const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
+    const mtp_on = !params.config.glm_fp8 and (params.config.mtp_override orelse params.mtp_enabled);
     const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
     const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
     return .{ mtp_bytes, coarse_bytes };

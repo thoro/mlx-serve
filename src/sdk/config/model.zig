@@ -336,6 +336,9 @@ pub const ModelConfig = struct {
     /// An NVIDIA ModelOpt checkpoint served as published (`modelopt_pack`).
     modelopt: bool = false,
     glm_fp8: bool = false,
+    glm_submit: u8 = 0,
+    glm_sum16: bool = false,
+    glm_mtp_depth: u8 = 0,
     /// A GLM streaming pack (`expert_streaming`): the release's tensor names beside a bank its outside quant plugin
     /// streams, the trunk moved as ModelOpt's (`glm_adapt.adapt`). Set by `parseConfig`.
     expert_bank: bool = false,
@@ -1119,9 +1122,11 @@ pub const ModelConfig = struct {
     /// memory estimate that sizes a KV cache reads this one helper so the
     /// auto-context sizer and the prefill admission guard cannot disagree.
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
+        // The split drafter keeps one additional full latent and indexer cache on each rank.
+        const history: u64 = if (self.glm_mtp_depth > 0) (self.dsa_kv_lora_rank + 2 * self.dsa_index_head_dim) * 2 else 0;
         if (self.plugin) |b| {
             const kv = b.billTerms().kv_per_token;
-            if (kv > 0) return kv;
+            if (kv > 0) return kv + history;
         }
         // DeepSeek-V4.1 grows only its KV sources' compressed latents and index
         // keys (bf16); the window is a fixed ring per slot.
@@ -1136,7 +1141,7 @@ pub const ModelConfig = struct {
             return sum * 2;
         }
         // GLM-5-Next stores one latent row plus the indexer's key and gate per token.
-        if (self.isGlm5()) return @as(u64, self.attnCacheLayerCount()) * (self.dsa_kv_lora_rank + 2 * self.dsa_index_head_dim) * 2;
+        if (self.isGlm5()) return history + @as(u64, self.attnCacheLayerCount()) * (self.dsa_kv_lora_rank + 2 * self.dsa_index_head_dim) * 2;
         // An arch that declares its own V width (MiMo) or keeps sliding rings also varies KV heads
         // and widths per layer type: billed layer by layer. Ring layers are a fixed per-slot term,
         // and a KV-shared layer reads another layer's rows.
@@ -10400,4 +10405,17 @@ test "glm5_next rank admission: the checkpoint is local, the latent and token ID
     try testing.expectEqual(6 * (32 * 128 * 128 * 4 + 3 * 3 * 32 * 128 * 2), cfg.ssmCheckpointBytes());
     try testing.expectError(error.DistTensorPartMismatch, glmRankBytes(testing.io, testing.allocator, ".", &cfg, null));
     try testing.expectError(error.GlmRankGeometry, glmRankBytes(testing.io, testing.allocator, ".", &cfg, .{ .rank = 0, .size = 2 }));
+}
+
+test "glm5_next pair: live MTP bills one extra latent and indexer cache at every depth" {
+    const json =
+        \\{"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128]},
+    ++ glm5_next_pack_json[1..];
+    var cfg = try parseConfigFromJson(testing.allocator, json);
+    defer cfg.deinit(testing.allocator);
+    const plain = cfg.kvBytesPerToken();
+    for ([_]u8{ 1, 2, 3, 0 }) |d| {
+        cfg.glm_mtp_depth = d;
+        try testing.expectEqual(plain + @as(u64, if (d == 0) 0 else 1536), cfg.kvBytesPerToken());
+    }
 }

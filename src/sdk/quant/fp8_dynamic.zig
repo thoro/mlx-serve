@@ -26,6 +26,9 @@ var nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub const gemv_source = source("kernels/linear/fp8_dynamic_gemv.metal");
 pub const header = block.header ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(128)\n";
 pub const gemv_inputs: []const [*:0]const u8 = &.{ "x", "w", "sc", "up", "us", "ids", "order" };
+// Metal specialization keys seen by the pair's warm-up test.
+pub const TestVariants = std.AutoHashMap([6]c_int, void);
+pub var test_variants: ?*TestVariants = null;
 var quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -172,6 +175,7 @@ pub fn quantizeGrouped(x: Array, routed: bool, mode: Gemm, wide_calls: ?*u32, s:
     const blocks = @divExact(sh[1], 128);
     const layout = activation(sh[0], routed, blocks);
     const direct = mode.planes() and sh[0] > 16;
+    if (@import("builtin").is_test) if (test_variants) |keys| try keys.put(.{ layout.tile, -1, @intFromBool(direct), 0, 0, 0 }, {});
     const shape: []const c_int = if (direct) &.{ sh[0], blocks * 33 } else &.{ sh[0], blocks, layout.words };
     const launch = quantLaunch(sh[0], blocks, mode, wide_calls != null);
     const c = try config(launch, shape, .uint32);
@@ -338,6 +342,7 @@ pub fn projectFor(x: Array, w: Weight, up: ?Weight, routes: ?Routes, limit: c_in
         return gemm(sorted orelse x, w, up, routes, limit, dt, s, g, jobs, mode.kernel(limit));
     }
     const p = projection(rows, top, limit, g.n, xs[1]);
+    if (@import("builtin").is_test) if (test_variants) |keys| try keys.put(.{ p.tile, top, limit, p.cols, p.split, @backingInt(dt) }, {});
     const c = try config(p.launch, &.{ jobs, g.n }, dt);
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     inline for (.{ .{ "TILE", p.tile }, .{ "ROUTES", top }, .{ "LIMIT", limit }, .{ "COLS", p.cols }, .{ "SPLIT", p.split } }) |arg|

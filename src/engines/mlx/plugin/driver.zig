@@ -160,6 +160,9 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
+    if (config.glm_fp8) w.print("{s}\"glm_submit\":{d}", .{ if (w.end > 1) "," else "", config.glm_submit }) catch unreachable;
+    if (config.glm_fp8 and config.glm_sum16) w.writeAll(",\"glm_sum16\":true") catch unreachable;
+    if (config.glm_fp8 and config.glm_mtp_depth != 0) w.print(",\"glm_mtp_depth\":{d}", .{config.glm_mtp_depth}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
@@ -1525,6 +1528,7 @@ fn forwardDistTensor(
     f: *const abi.Forward,
     token_ids: Array,
     offset: usize,
+    lookahead: bool,
     peer: *distributed.Peer,
     out: *abi.ForwardOut,
     captured: []abi.Array,
@@ -1542,19 +1546,23 @@ fn forwardDistTensor(
     } else {
         try mlx.check(mlx.mlx_astype(&ids_i32, token_ids, .int32, s));
     }
-    try mlx.check(mlx.mlx_array_eval(ids_i32));
-    const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
-    for (0..n) |i| toks[i] = @intCast(ptr[i]);
-
     if (peer.glm_pair != null and (f.positions.slice()[0] != offset or f.media.ctx != null or
         f.embeds.ctx != null or f.capture_layers.len != 0 or (f.mode != .prefill and f.mode != .decode)))
         return error.PluginForwardUnsupported;
-    try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, f.want_hidden, offset, toks);
-    errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
 
     var f_tp = f.*;
-    f_tp.tokens = .of(toks);
-    f_tp.ids = .{};
+    const queued = lookahead and distributed.queuePairStep(peer, f, offset);
+    if (queued) {
+        f_tp.ids = .{ .ctx = ids_i32.ctx };
+    } else {
+        try mlx.check(mlx.mlx_array_eval(ids_i32));
+        const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
+        for (0..n) |i| toks[i] = @intCast(ptr[i]);
+        try distributed.broadcastPluginTpStep(peer, f.slots.slice()[0], f.mode, f.logits, f.want_hidden, offset, toks);
+        f_tp.tokens = .of(toks);
+        f_tp.ids = .{};
+    }
+    errdefer if (peer.glm_pair != null) distributed.abortPair(error.PluginForwardFailed);
     if (distributed.tensorNeedsHidden(peer.glm_pair != null, f_tp.rows, f_tp.logits)) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {
@@ -1563,8 +1571,8 @@ fn forwardDistTensor(
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
     errdefer freeOut(out, captured);
-    // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
-    // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
+    // The generator submits the queued logits together with its sample. A header step drains here.
+    if (queued) return peer.glm_pair.?.hold(0, out.logits);
     {
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -1604,6 +1612,11 @@ const RowBuild = struct {
     ablated: Ablated = .{},
 };
 
+fn singleRowMode(config: *const ModelConfig, prefill: bool) abi.Mode {
+    // The pair broadcasts the mode, so a one-row prompt tail must extend the head history on both ranks.
+    return if (prefill and config.glm_fp8 and config.mtp_override == true) .prefill else .decode;
+}
+
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
 /// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
 /// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
@@ -1636,7 +1649,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     if (ids.len > row.captured.len) return error.PluginForwardUnsupported;
     @memset(row.captured[0..ids.len], .{});
     row.n_captured = ids.len;
-    const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
+    const mode: abi.Mode = if (capture) .verify else if (rows == 1) singleRowMode(&xfm.config, ctx.prefill) else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
@@ -1757,7 +1770,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, ctx.pair_lookahead, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
@@ -1850,6 +1863,11 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
+    // A table can also serve a regular in-checkpoint head on its other layouts.
+    if (spec.head != null) if (spec.native_drafter) |nd| {
+        if (nd.size >= @offsetOf(abi.NativeDrafter, "active") + @sizeOf(@TypeOf(nd.active)))
+            if (nd.active) |enabled| if (!enabled(b.model)) return null;
+    };
     return spec.native_drafter;
 }
 
@@ -1896,7 +1914,8 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    // A GLM rank starts with a recurrent layer, so layer zero never advances KVCache.step.
+    const pos = [_]u32{@intCast(if (b.positions == .gdn) ctx.moe_seq_offset.* else ctx.cache.step)};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches (not module-owned state) verifies and commits through them.
@@ -1920,8 +1939,18 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    const pair = if (b.dist_peer != null and b.dist_peer.?.glm_pair != null) b.dist_peer else null;
+    var clock: @import("../../../sdk/util/io_util.zig").Stopwatch = undefined;
+    var round = f;
+    if (pair) |peer| {
+        clock = .init(std.Io.Threaded.global_single_threaded.io());
+        round.mode = .verify;
+        round.accept_cap = try distributed.startPairRound(peer, slot_ids[0], pos[0], t1, ask.cap, ask.copy);
+        round.rows = 1 + round.accept_cap;
+    }
+    errdefer if (pair != null) distributed.abortPair(error.PluginForwardFailed);
     intree.enter(ctx);
-    const v = nd.step(b.model, &f, &out);
+    const v = nd.step(b.model, &round, &out);
     intree.leave();
     if (!v.isOk()) {
         log.err("[plugin] {s}: draft round failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -1929,7 +1958,44 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
     try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
+    if (pair) |peer| try peer.glm_pair.?.noteRound(out.round, clock.read());
     return out.round;
+}
+
+/// The shell slot is scratch. The prompt joins the worker and the sweep crosses the sparse indexer's boundary.
+pub fn warmGlmPair(xfm: *Transformer, io: std.Io) !void {
+    const b = xfm.plugin orelse return error.NotPluginServed;
+    const peer = b.dist_peer orelse return error.DistWorkerNotJoined;
+    const pair = if (peer.glm_pair) |*p| p else return error.NoMtpHead;
+    if (pair.depth == 0 or nativeStages(xfm) == 0) return error.NoMtpHead;
+    const total = @import("../../../sdk/util/io_util.zig").Stopwatch.init(io);
+    try xfm.resetCache();
+    var ctx = xfm.defaultCtx();
+    defer settle.release(xfm, &ctx);
+    ctx.prefill = true;
+    ctx.last_row_logits = true;
+    const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
+    const ids: [Options.sparse_start]i32 = @splat(0);
+    const input = mlx.mlx_array_new_data(&ids, &.{ 1, @intCast(Options.read().warmPrefix()) }, 2, .int32);
+    defer _ = mlx.mlx_array_free(input);
+    _ = mlx.mlx_array_free(try xfm.forwardWith(&ctx, input));
+    ctx.prefill = false;
+    const drafts: [rounds.MAX_DRAFTS]u32 = @splat(0);
+    for (Options.warm_rows) |rows| {
+        if (!Options.warmWidth(rows, pair.depth, pair.copy_enabled)) continue;
+        const start = total.read();
+        const r = try nativeRound(xfm, &ctx, 0, .{ .cap = rows - 1, .copy = if (rows > 2 and pair.copy_enabled) drafts[0 .. rows - 1] else &.{} });
+        if (r.rows != rows) return error.GlmPairRows;
+        log.info("[glm5-mtp] warm rows={d} elapsed_us={d}\n", .{ rows, (total.read() - start) / std.time.ns_per_us });
+    }
+    try xfm.resetCache();
+    log.info("[glm5-mtp] verify warmup complete ms={d}\n", .{total.read() / std.time.ns_per_ms});
+}
+
+// Only the explicit ID trace may disclose generated text. Keep the JSON inside a single log line.
+fn traceIds(a: std.mem.Allocator, ids: []const u32) !?[]u8 {
+    if (ids.len > 1024 or !std.mem.eql(u8, @import("../../../env.zig").span(.STEP_TRACE) orelse "", "ids")) return null;
+    return try std.json.Stringify.valueAlloc(a, ids, .{});
 }
 
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
@@ -1941,7 +2007,21 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
 /// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
 /// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
 pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
-    if (slot == 0 or nativeDrafter(xfm) == null) return;
+    if (slot == 0) return;
+    if (xfm.plugin) |bound| if (bound.dist_peer) |peer| if (peer.glm_pair != null) {
+        // Hash committed IDs before UTF-8 streaming joins split tokens. Logprobs disable native rounds.
+        if (@import("../../../env.zig").on(.STEP_TRACE)) {
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(generated), &hash, .{});
+            log.info("[glm5-decode] prompt={d} generated={d} sha256={s}\n", .{ prompt.len, generated.len, std.fmt.bytesToHex(hash, .lower) });
+            if (traceIds(std.heap.c_allocator, generated) catch null) |payload| {
+                defer std.heap.c_allocator.free(payload);
+                log.info("[glm5-decode] ids={s}\n", .{payload});
+            }
+        }
+        return;
+    };
+    if (nativeDrafter(xfm) == null) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
     for (b.seqs, 0..) |q, i| {
@@ -3255,14 +3335,14 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     };
     var m: u8 = 0;
     // A recurrent model: its forward is positioned from `moe_seq_offset`.
-    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .gdn };
     var x: Transformer = undefined;
     x.plugin = &bound;
     x.suppress_mask = null;
     // A model whose layers the engine's cache does not hold (no entries): the settle checks positions only.
     var kv: KVCache = undefined;
     kv.entries = &.{};
-    kv.step = 12;
+    kv.step = 0;
     var off: usize = 12;
     var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     const r = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
@@ -3743,4 +3823,33 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "glm5_next pair: the probe and live MTP mark a single prompt row as prefill on both ranks" {
+    const t = std.testing;
+    var config: ModelConfig = .{ .glm_fp8 = true, .mtp_override = true };
+    for ([_]u8{ 0, 1, 2 }) |depth| {
+        config.glm_mtp_depth = depth;
+        try t.expectEqual(abi.Mode.prefill, singleRowMode(&config, true));
+        try t.expectEqual(abi.Mode.decode, singleRowMode(&config, false));
+    }
+    config.glm_mtp_depth = 0;
+    config.mtp_override = false;
+    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
+    config = .{ .mtp_override = true };
+    try t.expectEqual(abi.Mode.decode, singleRowMode(&config, true));
+}
+
+test "glm5_next pair: step trace only includes committed IDs when explicitly requested" {
+    const t = std.testing;
+    const env_mod = @import("../../../env.zig");
+    const plain = env_mod.override(.MLX_SERVE_DIAG, "step-trace");
+    defer plain.restore();
+    const ids = [_]u32{ 0, 154879, 1001 };
+    try t.expectEqual(null, try traceIds(t.allocator, &ids));
+    const detailed = env_mod.override(.MLX_SERVE_DIAG, "step-trace=ids");
+    defer detailed.restore();
+    const json = (try traceIds(t.allocator, &ids)).?;
+    defer t.allocator.free(json);
+    try t.expectEqualStrings("[0,154879,1001]", json);
 }

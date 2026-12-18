@@ -23,6 +23,8 @@ const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
+const glm_pair = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig");
+const GlmOptions = glm_pair.Options;
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
@@ -316,6 +318,7 @@ const Bell = struct {
 
     const msg_byte: u8 = 1;
     const pipe_byte: u8 = 2;
+    const step_byte: u8 = 3;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -658,6 +661,10 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
     if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    return recvHeader(link, src);
+}
+
+fn recvHeader(link: *const Link, src: u32) !Msg {
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -682,27 +689,34 @@ const Hello = struct {
     // A row-serial peer would enter a different number of collectives for the same message.
     glm_steps: bool = true,
     rotation_len: usize = 0,
-    const glm_protocol = wire.op("glm_pair_index_split");
+    const glm_protocol = wire.op("glm_pair_prefill_decode");
 
-    fn glmOptions() i32 {
-        return @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read().wire();
+    fn glmOptions(opts: GlmOptions) i32 {
+        return opts.wire() | (meshSumFlags(true) << 4);
+    }
+
+    fn promptOptions(opts: GlmOptions) i32 {
+        return opts.promptWire() | @as(i32, @intCast(GlmRotation.raw().len));
     }
 
     fn here(name_len: usize) Hello {
         return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, glmOptions(), @intCast(GlmRotation.raw().len) };
+        const opts = GlmOptions.read();
+        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, if (h.glm_steps) glm_protocol else 0, glmOptions(opts), promptOptions(opts) };
     }
     fn parse(m: Msg) !Hello {
         if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
-        if (m[4] < 0 or m[4] > 64 or m[7] < 0 or m[7] > GlmRotation.max_bytes) return error.DistBadMessage;
+        const rotation_len = m[7] & 0xffff;
+        if (m[4] < 0 or m[4] > 64 or rotation_len > GlmRotation.max_bytes) return error.DistBadMessage;
+        const opts = GlmOptions.read();
         return .{
             .avail_mib = m[2],
             .total_mib = m[3],
             .name_len = m[4],
-            .rotation_len = @intCast(m[7]),
-            .glm_steps = m[5] == glm_protocol and m[6] == glmOptions() and m[7] == GlmRotation.raw().len,
+            .rotation_len = @intCast(rotation_len),
+            .glm_steps = m[5] == glm_protocol and m[6] == glmOptions(opts) and m[7] == promptOptions(opts),
         };
     }
     fn matchRotation(h: *Hello, bytes: []const u8) void {
@@ -710,7 +724,7 @@ const Hello = struct {
     }
     fn checkPair(h: Hello, config: *const model_mod.ModelConfig) !void {
         if (config.glm_fp8 and !h.glm_steps) {
-            log.err("[dist] glm5_next needs matching tensor protocol and prompt settings on both ranks\n", .{});
+            log.err("[dist] glm5_next needs matching tensor protocol, prefill, verify, draft and JACCL sum settings on both ranks\n", .{});
             return error.DistProtocolMismatch;
         }
     }
@@ -736,6 +750,29 @@ const Plan = struct {
     stages: bool = false,
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
+    glm_submit: u8 = 0,
+    glm_queue: bool = false,
+    glm_sum16: bool = false,
+    glm_probe: bool = false,
+    glm_mtp_depth: u8 = 0,
+    const depth_mask = 3 << 8;
+    const queue_bit = 1 << 4;
+    const sum16_bit = 1 << 5;
+    const probe_bit = 1 << 6;
+
+    fn setGlm(p: *Plan, submit: u8) void {
+        p.glm_submit = submit;
+        p.glm_queue = submit != 0 and env.notOff(.GLM5_TP_QUEUE);
+        p.glm_sum16 = env.notOff(.GLM5_TP_KDA_SUM16);
+        p.glm_probe = GlmOptions.probePath() != null;
+    }
+
+    fn applyGlm(p: Plan, cfg: *model_mod.ModelConfig) void {
+        cfg.glm_submit = p.glm_submit;
+        cfg.glm_sum16 = p.glm_sum16;
+        cfg.glm_mtp_depth = p.glm_mtp_depth;
+        cfg.mtp_override = p.glm_probe or p.glm_mtp_depth != 0;
+    }
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -755,7 +792,9 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, 0 };
+        const glm = p.glm_submit | @as(u8, if (p.glm_queue) queue_bit else 0) |
+            @as(u8, if (p.glm_sum16) sum16_bit else 0) | @as(u8, if (p.glm_probe) probe_bit else 0);
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, glm | (@as(i32, p.glm_mtp_depth) << 8) };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -763,6 +802,15 @@ const Plan = struct {
         if (idm[0] != MAGIC) return error.DistProtocolMismatch;
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
+        const depth = (idm[7] & depth_mask) >> 8;
+        if (depth != 0 and idm[7] & probe_bit != 0) return error.DistBadMessage;
+        p.glm_mtp_depth = @intCast(depth);
+        const submit = idm[7] & ~@as(i32, queue_bit | sum16_bit | probe_bit | depth_mask);
+        if (submit < 0 or submit > GlmOptions.max_submit or (submit == 0 and idm[7] & queue_bit != 0)) return error.DistBadMessage;
+        p.glm_submit = @intCast(submit);
+        p.glm_queue = idm[7] & queue_bit != 0;
+        p.glm_sum16 = idm[7] & sum16_bit != 0;
+        p.glm_probe = idm[7] & probe_bit != 0;
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
@@ -1258,6 +1306,10 @@ fn noteJob(split: [2]u32, line: []const u8) void {
 pub fn shutdown() void {
     const p = peer() orelse return;
     if (cluster().stopping.swap(true, .acq_rel)) return;
+    if (p.glm_pair) |*pair| {
+        pair.drain();
+        pair.restoreWidth();
+    }
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
@@ -1278,6 +1330,10 @@ pub fn shutdown() void {
 pub fn release() void {
     const p = peer() orelse return;
     if (!p.ready) return;
+    if (p.glm_pair) |*pair| {
+        pair.drain();
+        pair.restoreWidth();
+    }
     // Cleared first, and kept cleared past a worker the release missed: the ranks it did reach wait for a plan, and a
     // control message sent as if the model were still loaded would meet that plan's magic word.
     p.planned = false;
@@ -1617,12 +1673,21 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
-    const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+    var pl: Plan = .{
+        .mode = self.mode,
+        .span = .{ .start = 0, .end = n, .total = n },
+        .hidden = @intCast(config.hidden_size),
+        .experts = @intCast(config.num_experts),
+    };
+    if (config.glm_fp8) {
+        pl.setGlm(GlmOptions.submitInterval());
+        pl.glm_mtp_depth = config.glm_mtp_depth;
+    }
     switch (self.mode) {
         .tensor => {
             try self.worker().hello.checkPair(config);
             self.shard = try tensorPlanShard(config, self.link.size);
-            if (config.glm_fp8) self.glm_pair = .{ .pool = .init() };
+            if (config.glm_fp8) self.glm_pair = try PairState.init(0, pl.glm_mtp_depth, pl.glm_queue);
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -1653,6 +1718,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             return;
         },
     }
+    errdefer if (self.glm_pair) |*pair| pair.restoreWidth();
     self.plan_id = try pl.send(&self.link, model_dir);
     self.planned = true;
 }
@@ -2491,7 +2557,8 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
+    if (config.glm_fp8) pl.applyGlm(&config);
+    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl.glm_queue) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2741,12 +2808,160 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
 /// A zero-row command releases both caches. A new generation must start at position zero.
 const PairState = struct {
     pool: @import("glm_pool.zig").State = .{},
+    previous_width: ?c_int = null,
     serial: u32 = 0,
     generation: u32 = 0,
     position: u32 = 0,
     slot: u32 = 0,
+    queue: bool = false,
+    pending: [2]mlx.mlx_array = undefined,
+    count: usize = 0,
+    queued_steps: u32 = 0,
+    depth: u8 = 0,
+    copy_enabled: bool = false,
+    copied: bool = false,
+    draft_ready: bool = false,
+    verify_rows: u32 = 0,
+    rounds: u32 = 0,
+    drafts: u32 = 0,
+    accepted: u32 = 0,
+    elapsed_ns: u64 = 0,
+    bins: [2][max_rows]Bin = @splat(@splat(.{})),
 
-    fn message(p: PairState, rows: i32, pos: u32, mode: abi.Mode, logits: abi.Logits, token: i32) Msg {
+    const max_rows = @import("../../../sdk/spec/rounds.zig").MAX_ROWS;
+    const Bin = struct { count: u32 = 0, accepted: u32 = 0, ns: u64 = 0 };
+
+    extern "c" fn msv_mlx_bfs_width(width: c_int, previous: ?*c_int) c_int;
+
+    fn restoreWidth(p: *PairState) void {
+        const previous = p.previous_width orelse return;
+        p.previous_width = null;
+        env.unsetForeign("MLX_BFS_MAX_WIDTH");
+        if (builtin.os.tag == .macos and msv_mlx_bfs_width(previous, null) != 0)
+            log.warn("[glm5-decode] could not restore MLX_BFS_MAX_WIDTH\n", .{});
+    }
+
+    fn init(rank: u32, depth: u8, queue: bool) !PairState {
+        // JACCL reads literal "1" once per dtype. Wait for a GLM plan so other models and probes keep their defaults.
+        inline for (mesh_sum_keys) |key| {
+            if (!env.present(key) and !env.setForeign(@tagName(key), "1")) return error.DistMeshSettings;
+        }
+        var state: PairState = .{ .pool = .init(), .queue = queue, .depth = depth };
+        const width = env.span(.MLX_BFS_MAX_WIDTH);
+        if (width == null) {
+            // The hello already ran MLX, which caches the width on its first evaluation.
+            var previous: c_int = 0;
+            if (builtin.os.tag == .macos and msv_mlx_bfs_width(64, &previous) != 0) return error.DistGraphWidth;
+            state.previous_width = previous;
+            errdefer state.restoreWidth();
+            if (!env.setForeign("MLX_BFS_MAX_WIDTH", "64")) return error.DistGraphWidth;
+        }
+        log.info("[glm5-decode] rank={d} MLX_BFS_MAX_WIDTH={s}\n", .{ rank, width orelse "64" });
+        log.info("[glm5-decode] rank={d} queue={} mesh_f32={} mesh_tail={} mesh_fewer_copies={}\n", .{
+            rank, queue, env.one(.JACCL_MESH_REDUCE_F32), env.one(.JACCL_MESH_REDUCE_TAIL), env.one(.JACCL_MESH_REDUCE_FEWER_COPIES),
+        });
+        const copy = depth != 0 and env.notOff(.GLM5_TP_COPY);
+        if (rank == 0) log.info("[glm5-mtp] rank=0 copy_map={} auto3={} row_costs={}\n", .{
+            copy and env.notOff(.GLM5_TP_COPY_MAP), depth == 3 and env.notOff(.GLM5_TP_AUTO3), copy and env.notOff(.GLM5_TP_ROW_COSTS),
+        });
+        state.copy_enabled = copy;
+        return state;
+    }
+
+    fn verified(p: *PairState, rows: u32) !void {
+        if (rows == 0 or rows > p.verify_rows) return error.DistPeerDiverged;
+        if (rows == p.verify_rows) return;
+        // A gap in layer 45's history reduces the entire round to the pending token on both ranks.
+        if (rows != 1 or p.copy_enabled) return error.DistPeerDiverged;
+        p.position -= p.verify_rows - 1;
+        p.verify_rows = 1;
+        p.draft_ready = false;
+    }
+
+    pub fn noteRound(p: *PairState, r: abi.Round, ns: u64) !void {
+        try p.verified(r.rows);
+        if (r.n != r.accepted + 1 or r.n > r.rows) return error.DistPeerDiverged;
+        p.rounds += 1;
+        p.drafts += r.rows - 1;
+        p.accepted += r.accepted;
+        p.elapsed_ns += ns;
+        const bin = &p.bins[@intFromBool(p.copied)][r.rows - 1];
+        bin.count += 1;
+        bin.accepted += r.accepted;
+        bin.ns += ns;
+        if (env.on(.STEP_TRACE)) log.info("[glm5-mtp] generation={d} round={d} rows={d} accepted={d} elapsed_ns={d}\n", .{ p.generation, p.rounds, r.rows, r.accepted, ns });
+    }
+
+    fn canQueue(p: *const PairState, f: *const abi.Forward, pos: usize, bell_open: bool) bool {
+        return p.verify_rows == 0 and p.queue and bell_open and p.position != 0 and p.position == pos and p.slot == f.slots.slice()[0] and
+            f.defer_host and !f.prefill and f.mode == .decode and f.rows == 1 and f.logits == .all_rows and !f.want_hidden;
+    }
+
+    // Both ranks derive the same header. A normal bell must drain even before posting the RDMA receive.
+    fn onBell(p: *PairState, byte: u8, comptime wait: anytype) !?Msg {
+        const step = byte == Bell.step_byte;
+        if (step) {
+            if (!p.queue or p.position == 0 or p.verify_rows != 0) return error.DistBadMessage;
+        } else if (byte != Bell.msg_byte) return error.DistBadMessage;
+        while (p.count > @as(usize, @intFromBool(step))) {
+            try wait(p.pending[0]);
+            p.count -= 1;
+            if (p.count > 0) p.pending[0] = p.pending[1];
+        }
+        return if (step) p.message(1, p.position, .decode, .all_rows, 0) else null;
+    }
+
+    fn finish(x: mlx.mlx_array) !void {
+        defer _ = mlx.mlx_array_free(x);
+        try evalOne(x);
+    }
+
+    fn drain(p: *PairState) void {
+        _ = p.onBell(Bell.msg_byte, finish) catch |err| abortPair(err);
+    }
+
+    fn keep(p: *PairState, logits: mlx.mlx_array) !void {
+        if (p.count == p.pending.len or logits.ctx == null) return error.DistPeerDiverged;
+        p.pending[p.count] = logits;
+        p.count += 1;
+    }
+
+    // The final gather covers the step's collectives, even if the generator drops its lookahead.
+    pub fn hold(p: *PairState, rank: u32, logits: abi.Array) !void {
+        if (logits.ctx == null) return error.PluginForwardFailed;
+        var owned = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(owned);
+        try mlx.check(mlx.mlx_array_set(&owned, .{ .ctx = logits.ctx }));
+        if (rank != 0) try @import("../../../mlx/ops.zig").asyncMany(&.{owned});
+        try p.keep(owned);
+        p.queued_steps += 1;
+    }
+
+    fn report(p: *PairState, rank: u32) void {
+        if (p.rounds != 0) {
+            const ms = @as(f64, @floatFromInt(p.elapsed_ns)) / @as(f64, @floatFromInt(p.rounds)) / 1e6;
+            log.info("[glm5-mtp] rank={d} generation={d} depth={d} rounds={d} drafts={d} accepted={d} ms_per_round={d:.3}\n", .{ rank, p.generation, p.depth, p.rounds, p.drafts, p.accepted, ms });
+            for (&p.bins, 0..) |*bins, source| for (bins, 0..) |*bin, drafts| {
+                if (bin.count == 0) continue;
+                const mean = @as(f64, @floatFromInt(bin.ns)) / @as(f64, @floatFromInt(bin.count)) / 1e6;
+                log.info("[glm5-mtp] generation={d} source={s} rows={d} copied={d} rounds={d} drafts={d} accepted={d} ms_per_round={d:.3}\n", .{
+                    p.generation, if (source == 1) @as([]const u8, "copy") else "layer45", drafts + 1, source * drafts, bin.count, drafts * bin.count, bin.accepted, mean,
+                });
+                bin.* = .{};
+            };
+            p.rounds = 0;
+            p.drafts = 0;
+            p.accepted = 0;
+            p.elapsed_ns = 0;
+        }
+        defer p.queued_steps = 0;
+        if (!env.on(.STEP_TRACE)) return;
+        var peak: usize = 0;
+        if (mlx.mlx_get_peak_memory(&peak) == 0)
+            log.info("[glm5-decode] rank={d} generation={d} queued={d} peak_bytes={d}\n", .{ rank, p.generation, p.queued_steps, peak });
+    }
+
+    fn message(p: *const PairState, rows: i32, pos: u32, mode: abi.Mode, logits: abi.Logits, token: i32) Msg {
         const gen = p.generation +% @as(u32, @intFromBool(p.position == 0));
         return .{ OP_PLUGIN_TP, rows, @intCast(pos), @bitCast(p.serial +% 1), @backingInt(mode), token, @backingInt(logits), @bitCast(gen) };
     }
@@ -2755,16 +2970,62 @@ const PairState = struct {
         if (m[1] < 0 or m[1] > @import("../../../sdk/quant/fp8_block128_gemv.zig").prompt_rows or m[2] < 0) return error.DistBadMessage;
         const gen: u32 = @bitCast(m[7]);
         const seq: u32 = @bitCast(m[3]);
-        if (seq != p.serial +% 1 or m[2] != p.position or
+        const pos: u32 = @intCast(m[2]);
+        const verify = m[4] == @backingInt(abi.Mode.verify);
+        // A negative token marks a verify with the entire [t1, drafts...] in the prompt ID payload.
+        const copied = verify and m[5] == -1;
+        if (verify) {
+            if (p.depth == 0 or pos == 0 or m[1] < 1 or (!p.draft_ready and (p.copy_enabled or m[1] > 1)) or
+                m[6] != @backingInt(abi.Logits.all_rows)) return error.DistBadMessage;
+            if (copied) {
+                if (!p.copy_enabled or m[1] < 2 or m[1] > max_rows) return error.DistBadMessage;
+            } else if (m[5] < 0 or m[1] > 1 + p.depth) return error.DistBadMessage;
+        }
+        // A verify leaves the worker at the end of the window until the next header names the kept prefix.
+        const first = if (p.verify_rows != 0) p.position - p.verify_rows + 1 else p.position;
+        if (p.count == p.pending.len or seq != p.serial +% 1 or pos < first or pos > p.position or
             (if (p.position == 0) m[1] == 0 or gen != p.generation +% 1 else gen != p.generation))
             return error.DistPeerDiverged;
-        const end = p.position + @as(u32, @intCast(m[1]));
+        const end = pos + @as(u32, @intCast(m[1]));
         if (end > std.math.maxInt(i32)) return error.DistBadMessage;
+        p.draft_ready = m[1] != 0 and (m[4] == @backingInt(abi.Mode.prefill) or (verify and m[1] > 1));
+        p.copied = copied;
+        p.verify_rows = if (verify) @intCast(m[1]) else 0;
         p.position = if (m[1] == 0) 0 else end;
         p.serial = seq;
         p.generation = gen;
     }
 };
+
+pub fn startPairRound(self: *Peer, slot: u32, pos: u32, token: u32, cap: u32, copy: []const u32) !u32 {
+    const p = if (self.glm_pair) |*p| p else return error.DistBadMessage;
+    if (p.slot != slot or !self.ready) return error.DistPeerDiverged;
+    p.drain();
+    if (copy.len >= PairState.max_rows or copy.len > cap) return error.DistBadMessage;
+    const depth: u32 = if (copy.len > 0) @intCast(copy.len) else if (p.draft_ready) @min(cap, p.depth) else 0;
+    const msg = p.message(@intCast(1 + depth), pos, .verify, .all_rows, if (copy.len > 0) -1 else @intCast(token));
+    try p.accept(msg);
+    sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
+    if (p.copied) {
+        var ids: [PairState.max_rows]u32 = undefined;
+        ids[0] = token;
+        @memcpy(ids[1 .. depth + 1], copy);
+        sendPluginIds(&self.link, ids[0 .. depth + 1]) catch |err| abortPair(err);
+    }
+    self.exchanges += 1;
+    return depth;
+}
+
+pub fn queuePairStep(self: *Peer, f: *const abi.Forward, pos: usize) bool {
+    const p = if (self.glm_pair) |*p| p else return false;
+    const bell = self.link.bells[1];
+    if (!self.ready or !p.canQueue(f, pos, bell.open()) or mlx.arrayIsAvailable(.{ .ctx = f.ids.ctx })) return false;
+    const step = p.onBell(Bell.step_byte, PairState.finish) catch |err| abortPair(err);
+    p.accept(step.?) catch |err| abortPair(err);
+    bell.ringWith(Bell.step_byte) catch |err| abortPair(err);
+    self.exchanges += 1;
+    return true;
+}
 
 /// A peer may already be polling inside a collective. Closing the bell is the only safe exit.
 pub fn abortPair(err: anyerror) noreturn {
@@ -2775,20 +3036,22 @@ pub fn abortPair(err: anyerror) noreturn {
 pub fn releasePairSlot(self: *Peer, slot: u32) void {
     const p = if (self.glm_pair) |*p| p else return;
     if (!self.ready or p.position == 0 or slot != p.slot) return;
+    p.drain();
+    p.report(0);
     const msg = p.message(0, p.position, .decode, .none, 0);
     p.accept(msg) catch |err| abortPair(err);
     sendMsg(&self.link, msg, 1) catch |err| abortPair(err);
 }
 
 /// Other logit-free steps need an output to settle their collectives. The pipelined GLM prompt waits internally.
-pub fn tensorNeedsHidden(glm_pair: bool, rows: u32, logits: abi.Logits) bool {
+pub fn tensorNeedsHidden(is_glm: bool, rows: u32, logits: abi.Logits) bool {
     const Options = @import("../../../sdk/bases/kda_hybrid/pair_prefill.zig").Options;
-    return logits == .none and !(glm_pair and rows > 16 and Options.schedule().pipelined(rows));
+    return logits == .none and !(is_glm and rows > 16 and Options.schedule().pipelined(rows));
 }
 
-fn workerNeedsHidden(glm_pair: bool, m: Msg, logits: abi.Logits) bool {
+fn workerNeedsHidden(is_glm: bool, m: Msg, logits: abi.Logits) bool {
     // A one-row step carries its token in word 5. Prompts send IDs separately.
-    return (glm_pair and m[1] > 1 and m[5] != 0) or tensorNeedsHidden(glm_pair, @intCast(m[1]), logits);
+    return (is_glm and m[1] > 1 and m[4] != @backingInt(abi.Mode.verify) and m[5] != 0) or tensorNeedsHidden(is_glm, @intCast(m[1]), logits);
 }
 
 /// Read the peak after the step's last collective, including the vocab gather when present.
@@ -2807,6 +3070,7 @@ pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi
     const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
     errdefer if (self.glm_pair != null) abortPair(error.DistPeerDiverged);
     if (self.glm_pair) |*p| {
+        p.drain();
         if (pos == 0 and p.position != 0) releasePairSlot(self, p.slot);
         if (pos > std.math.maxInt(i32) or (p.position != 0 and slot != p.slot)) return error.DistPeerDiverged;
         const msg = p.message(rows_i32, @intCast(pos), mode, logits, if (rows_i32 == 1) tok0 else @intFromBool(want_hidden));
@@ -2823,12 +3087,14 @@ pub fn broadcastPluginTpStep(self: *Peer, slot: u32, mode: abi.Mode, logits: abi
         @intFromEnum(logits),
         0,
     });
-    if (tokens.len > 1) {
-        const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(a);
-        for (1..self.link.size) |r| try sendNow(&self.link, a, @intCast(r));
-    }
+    if (tokens.len > 1) try sendPluginIds(&self.link, tokens);
     self.exchanges += 1;
+}
+
+fn sendPluginIds(link: *const Link, tokens: []const u32) !void {
+    const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    for (1..link.size) |r| try sendNow(link, a, @intCast(r));
 }
 
 fn resetPluginCache(xfm: *@import("../transformer.zig").Transformer, cache_layers: u32) !void {
@@ -2840,14 +3106,18 @@ fn resetPluginCache(xfm: *@import("../transformer.zig").Transformer, cache_layer
 }
 
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
-fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, queue: bool) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
         }
     };
+    var pair: PairState = if (config.glm_fp8) PairState.init(link.rank, config.glm_mtp_depth, queue) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    } else .{};
+    defer pair.restoreWidth();
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
-    if (config.glm_fp8) config.mtp_override = false;
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
@@ -2884,14 +3154,14 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
-    var pair: PairState = .{};
     errdefer if (config.glm_fp8) abortPair(error.DistWorkerForward);
     var tok_buf: std.ArrayList(u32) = .empty;
     defer tok_buf.deinit(allocator);
     var off: usize = 0;
     var forwards: u64 = 0;
     while (true) {
-        const m = try recvMsg(link, 0);
+        const queued = try pair.onBell(try link.bells[0].wait(), PairState.finish);
+        const m = queued orelse try recvHeader(link, 0);
         switch (m[0]) {
             OP_STOP => break,
             OP_RELEASE => return true,
@@ -2899,6 +3169,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 if (config.glm_fp8) {
                     pair.accept(m) catch |err| abortPair(err);
                     if (m[1] == 0) {
+                        pair.report(link.rank);
+                        if (bound.table.release_slot) |release_slot| release_slot(bound.model, 0);
                         try resetPluginCache(&xfm, cache_layers);
                         off = 0;
                         continue;
@@ -2910,12 +3182,20 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                 const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
                 const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
 
+                const verify = config.glm_fp8 and mode == .verify;
                 tok_buf.clearRetainingCapacity();
-                try tok_buf.resize(allocator, rows);
-                if (rows == 1) {
+                var ids: mlx.mlx_array = .{};
+                defer if (ids.ctx != null) {
+                    _ = mlx.mlx_array_free(ids);
+                };
+                if (queued != null) {
+                    const zero: i32 = 0;
+                    ids = mlx.mlx_array_new_data(&zero, &.{ 1, 1 }, 2, .int32);
+                } else if (rows == 1 or (verify and !pair.copied)) {
                     if (m[5] < 0) return error.DistBadMessage;
-                    tok_buf.items[0] = @intCast(m[5]);
+                    try tok_buf.append(allocator, @intCast(m[5]));
                 } else {
+                    try tok_buf.resize(allocator, rows);
                     const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
                     defer _ = mlx.mlx_array_free(id_arr);
                     const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
@@ -2924,7 +3204,9 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
                 if (config.glm_fp8) {
                     for (tok_buf.items) |id| if (id >= config.vocab_size) return error.DistBadMessage;
-                    if (pos != off) return error.DistPeerDiverged;
+                    if (pos > off) return error.DistPeerDiverged;
+                    if (pos < off) try xfm.cache.truncate(pos, s);
+                    off = pos;
                 } else if (pos == 0) {
                     try resetPluginCache(&xfm, cache_layers);
                     off = 0;
@@ -2945,7 +3227,10 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     .logits = logits_mode,
                     .want_hidden = workerNeedsHidden(config.glm_fp8, m, logits_mode),
                     .rows = rows,
-                    .tokens = .of(tok_buf.items),
+                    .tokens = .of(if (pair.copied) tok_buf.items[0..1] else tok_buf.items),
+                    .draft_ids = .of(if (pair.copied) tok_buf.items[1..] else &.{}),
+                    .accept_cap = if (verify) rows - 1 else 0,
+                    .ids = .{ .ctx = ids.ctx },
                     .slots = .of(&slot_ids),
                     .positions = .of(&positions),
                     .caches = .of(&handles),
@@ -2953,7 +3238,10 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, pos + rows, xfm.cache.config.scheme != .off),
                 };
                 var out: abi.ForwardOut = .{};
-                const v = bound.table.forward(bound.model, &f, &out);
+                const v = if (verify)
+                    bound.table.spec.?.native_drafter.?.step(bound.model, &f, &out)
+                else
+                    bound.table.forward(bound.model, &f, &out);
                 if (!v.isOk()) {
                     if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
                     if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
@@ -2966,15 +3254,18 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
                     if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
                     if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
                 }
-                if (out.logits.ctx != null) {
+                if (queued != null) {
+                    try pair.hold(link.rank, out.logits);
+                } else if (out.logits.ctx != null) {
                     try evalOne(.{ .ctx = out.logits.ctx });
                 } else if (out.hidden.ctx != null) {
                     try evalOne(.{ .ctx = out.hidden.ctx });
                 }
                 if (config.glm_fp8 and rows > 16) try finishGlmPrompt(link.rank, rows);
-                off += rows;
+                if (verify) try pair.verified(out.round.rows);
+                off += if (verify) out.round.rows else rows;
                 forwards += 1;
-                if (rows > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens\n", .{ link.rank, forwards, rows, off });
+                if ((!verify and rows > 1) or forwards % 256 == 0) log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens\n", .{ link.rank, forwards, rows, off });
             },
             else => return error.DistBadMessage,
         }
@@ -3120,6 +3411,7 @@ pub const ring_steps = [_]RingStep{
 
 pub const ProbeMode = enum {
     standard,
+    sum_sweep,
     chain,
     pair_soak,
     ring,
@@ -3141,6 +3433,7 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     var soak_secs: u64 = 0;
     var chain = false;
     var ring = false;
+    var sum_sweep = false;
     var rest: [16][]const u8 = undefined;
     var n_rest: usize = 0;
     var ai: usize = 0;
@@ -3155,6 +3448,8 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             soak_secs = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
             if (soak_secs == 0) return error.InvalidArgs;
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--sum-sweep")) {
+            sum_sweep = true;
         } else if (std.mem.eql(u8, args[ai], "--chain")) {
             chain = true;
         } else if (std.mem.eql(u8, args[ai], "--ring")) {
@@ -3165,9 +3460,12 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
             n_rest += 1;
         }
     }
-    if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
+    if ((chain or sum_sweep) and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
-    const mode: ProbeMode = if (chain)
+    if (sum_sweep and (chain or cfg.size != 2)) return error.InvalidArgs;
+    const mode: ProbeMode = if (sum_sweep)
+        .sum_sweep
+    else if (chain)
         .chain
     else if (ring)
         (if (soak > 0 or soak_secs > 0) .ring_soak else .ring)
@@ -3339,7 +3637,152 @@ fn probeGlm(io: std.Io, args: []const []const u8) !void {
     }
 }
 
-/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
+const mesh_sum_keys = .{ .JACCL_MESH_REDUCE_F32, .JACCL_MESH_REDUCE_TAIL, .JACCL_MESH_REDUCE_FEWER_COPIES };
+
+fn meshSumFlags(glm: bool) i32 {
+    var flags: i32 = 0;
+    inline for (mesh_sum_keys, 0..) |key, bit| {
+        if ((glm and !env.present(key)) or env.one(key)) flags |= 1 << bit;
+    }
+    return flags;
+}
+
+const sweep_f32 = [_]usize{ 16384, 147456, 294912, 589824 };
+const bf = @import("../../../sdk/quant/fp8_block128_gemv.zig");
+
+// Small signed integers sum exactly in either format.
+fn sweepWord(comptime T: type, rank: u32, i: usize) T {
+    const v = @as(f32, @floatFromInt((i * (11 + rank * 6) + rank) % 127)) - 63;
+    return if (T == f32) v else bf.f32ToBf16(v);
+}
+
+fn checkSweep(comptime T: type, words: []const T) bool {
+    for (words, 0..) |got, i| {
+        const a = sweepWord(T, 0, i);
+        const b = sweepWord(T, 1, i);
+        const want = if (T == f32) a + b else bf.f32ToBf16(bf.bf16ToF32(a) + bf.bf16ToF32(b));
+        if (!std.mem.eql(u8, std.mem.asBytes(&got), std.mem.asBytes(&want))) return false;
+    }
+    return true;
+}
+
+fn pairIntSum(link: *const Link, value: i32) !i32 {
+    const x = mlx.mlx_array_new_int(value);
+    defer _ = mlx.mlx_array_free(x);
+    const y = try link.allSum(x);
+    defer _ = mlx.mlx_array_free(y);
+    var result: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&result, y));
+    return result;
+}
+
+// The Mac unit test substitutes CPU adds. The two-rank sweep exercises both actual JACCL paths.
+fn checkKdaBits(link: ?*const Link, s: mlx.mlx_stream) !void {
+    const Graph = @import("../../../mlx/ops.zig").Graph;
+    const a = std.heap.c_allocator;
+    const cs = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cs);
+    const count = 512 * 512 + 6;
+    const width = 4096;
+    var rng = std.Random.DefaultPrng.init(45);
+    var nan: usize = 0;
+    var tiny: usize = 0;
+    var other: usize = 0;
+    // Keep both collectives at their actual one-row sizes, including the final padded row.
+    var start: usize = 0;
+    while (start < count) : (start += width) {
+        var cpu = Graph.init(a, cs);
+        defer cpu.deinit();
+        var gpu = Graph.init(a, s);
+        defer gpu.deinit();
+        var x: [width]u16 = @splat(0);
+        var y: [width]u16 = @splat(0);
+        if (start < 512 * 512) {
+            for (&x, &y, start..) |*l, *r, i| {
+                l.* = @intCast(((i / 512) << 7) | rng.random().int(u7));
+                r.* = @intCast(((i % 512) << 7) | rng.random().int(u7));
+            }
+        } else {
+            // Normal cancellation to a subnormal, signed zero, a tie and distinct NaN payloads.
+            x[0..6].* = .{ 0x0081, 0x8000, 0x3f81, 0xff81, 0x7fc1, 0x7f80 };
+            y[0..6].* = .{ 0x8080, 0x8000, 0x3b80, 0x3f80, 0xffc7, 0xff80 };
+        }
+
+        const left = try gpu.adopt(mlx.mlx_array_new_data(&x, &.{width}, 1, .bfloat16));
+        const right = try gpu.adopt(mlx.mlx_array_new_data(&y, &.{width}, 1, .bfloat16));
+        const wide = if (link) |l|
+            try cpu.adopt(try l.allSum(try gpu.astype(if (l.rank == 0) left else right, .float32)))
+        else
+            try cpu.add(try gpu.astype(left, .float32), try gpu.astype(right, .float32));
+        const old = try gpu.astype(wide, .bfloat16);
+        try evalOne(old);
+        const direct = if (link) |l| try cpu.adopt(try l.allSum(if (l.rank == 0) left else right)) else try cpu.add(left, right);
+        const result = try glm_pair.finishKdaSum16(&gpu, direct);
+        try evalOne(result);
+        const before = mlx.mlx_array_data_bfloat16(old) orelse return error.NoData;
+        const after = mlx.mlx_array_data_bfloat16(result) orelse return error.NoData;
+        if (start == 512 * 512) {
+            const raw = mlx.mlx_array_data_bfloat16(direct) orelse return error.NoData;
+            const f = mlx.mlx_array_data_float32(wide) orelse return error.NoData;
+            std.debug.print("[dist-probe] KDA 0081 + 8080: f32={x:0>8} cast={x:0>4} sum16={x:0>4} final={x:0>4}\n", .{ @as(u32, @bitCast(f[0])), before[0], raw[0], after[0] });
+        }
+        const n = @min(width, count - start);
+        for (before[0..n], after[0..n], x[0..n], y[0..n]) |u, v, l, r| {
+            if (u == v) continue;
+            const sum = bf.bf16ToF32(l) + bf.bf16ToF32(r);
+            if (std.math.isNan(sum)) nan += 1 else if (@abs(sum) < std.math.floatMin(f32)) tiny += 1 else other += 1;
+        }
+    }
+    std.debug.print("[dist-probe] KDA sum16 pairs={d} bit mismatches other={d} below_min_normal={d} nan={d}\n", .{ count, other, tiny, nan });
+    const ok = other + tiny + nan == 0;
+    if (link) |l| {
+        if (try pairIntSum(l, @intFromBool(ok)) != 2) return error.DistSumMismatch;
+    } else if (!ok) return error.DistSumMismatch;
+}
+
+fn sumSweep(io: std.Io, link: *const Link) !void {
+    const flags = meshSumFlags(false);
+    if (try pairIntSum(link, flags) != flags * 2) return error.DistProtocolMismatch;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkKdaBits(link, s);
+    inline for (.{ f32, u16 }) |T| {
+        const sizes = if (T == f32) sweep_f32 else [_]usize{ 8192, 65536, 262144, 491520, 524288, 593920, 655360 };
+        const dtype: mlx.mlx_dtype = if (T == f32) .float32 else .bfloat16;
+        for (sizes) |bytes| {
+            const words = try std.heap.c_allocator.alloc(T, bytes / @sizeOf(T));
+            defer std.heap.c_allocator.free(words);
+            for (words, 0..) |*w, i| w.* = sweepWord(T, link.rank, i);
+            const x = mlx.mlx_array_new_data(words.ptr, &.{@intCast(words.len)}, 1, dtype);
+            defer _ = mlx.mlx_array_free(x);
+            const warm = try link.allSum(x);
+            defer _ = mlx.mlx_array_free(warm);
+            try evalOne(warm);
+            const data = if (T == f32) mlx.mlx_array_data_float32(warm) else mlx.mlx_array_data_bfloat16(warm);
+            const ok = data != null and checkSweep(T, data.?[0..words.len]);
+            if (try pairIntSum(link, @intFromBool(ok)) != 2) return error.DistSumMismatch;
+            const iters = 200;
+            var total: u64 = 0;
+            var best: u64 = std.math.maxInt(u64);
+            for (0..iters + 6) |i| {
+                var sw = io_util.Stopwatch.init(io);
+                const result = try link.allSum(x);
+                defer _ = mlx.mlx_array_free(result);
+                try evalOne(result);
+                const ns = sw.read();
+                if (i >= 6) {
+                    total += ns;
+                    best = @min(best, ns);
+                }
+            }
+            log.info("[dist-probe] all_sum {s} {d} B: mean {d:.1} us, best {d:.1} us, bits ok\n", .{
+                @tagName(dtype), bytes, @as(f64, @floatFromInt(total)) / (iters * 1000), @as(f64, @floatFromInt(best)) / 1000,
+            });
+        }
+    }
+}
+
+/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain] [--sum-sweep]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     preferFastSynch();
@@ -3351,6 +3794,7 @@ pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     defer _ = mlx.mlx_stream_free(s);
     switch (probe.mode) {
         .pair_soak => return soakLink(io, &link, probe.next, probe.soak_iters, s),
+        .sum_sweep => return sumSweep(io, &link),
         .chain => return chainProbe(io, &link, s),
         .ring => return ringProbe(io, &link, probe.steps, s),
         .ring_soak => return soakRing(io, &link, probe.soak_iters, probe.soak_secs, s),
@@ -4666,13 +5110,13 @@ test "glm5_next pair: only a GLM plan requires the worker's generation protocol"
     const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true };
     var hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
     try (try Hello.parse(hello)).checkPair(&cfg);
-    for ([_]i32{ 1, 2, 4, 8, 16, 32, 64 }) |bit| {
+    for ([_]i32{ 1, 2, 4, 8, 16, 32, 64, 128, 256 }) |bit| {
         hello[6] ^= bit;
         try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
         try (try Hello.parse(hello)).checkPair(&.{ .model_type = "qwen4_exp" });
         hello[6] ^= bit;
     }
-    hello[5] = 2;
+    hello[5] = 4;
     try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
     hello[5] = 0;
     const old = try Hello.parse(hello);
@@ -4761,9 +5205,47 @@ test "glm5_next pair: index split requires matching gathers with every other hel
             const remote = h.msg();
             const on = env.override(.GLM5_TP_INDEX_SPLIT, null);
             defer on.restore();
-            try std.testing.expectEqual(@as(i32, 1 << 17), remote[6] ^ h.msg()[6]);
+            try std.testing.expectEqual(@as(i32, 1 << 30), remote[7] ^ h.msg()[7]);
             try std.testing.expectError(error.DistProtocolMismatch, (try Hello.parse(remote)).checkPair(&cfg));
             try (try Hello.parse(h.msg())).checkPair(&cfg);
+        }
+    }
+}
+
+test "glm5_next pair: rank zero sets the submission interval for both ranks" {
+    const t = std.testing;
+    var plan0: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+    for ([_]u8{ 0, 1, 2, 4, 8 }) |n| {
+        plan0.glm_submit = n;
+        var worker = try Plan.parse(plan0.msg(1));
+        try t.expectEqual(123, try worker.takeIdMsg(plan0.idMsg(123)));
+        const cfg: model_mod.ModelConfig = .{ .model_type = "glm5_next", .glm_fp8 = true, .glm_submit = worker.glm_submit };
+        var buf: [256]u8 = undefined;
+        var opts: GlmOptions = .{};
+        try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+        try t.expectEqual(n, opts.submit);
+    }
+    var bad = plan0.idMsg(123);
+    for ([_]i32{ -1, 9, 16, 25, 48, 80, 128 }) |n| {
+        bad[7] = n;
+        try t.expectError(error.DistBadMessage, plan0.takeIdMsg(bad));
+    }
+}
+
+test "glm5_next pair: rank zero enables the queue only with early submit" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |on| {
+        const mark = env.override(.GLM5_TP_QUEUE, if (on) "1" else "0");
+        defer mark.restore();
+        for ([_]u8{ 0, 1, 4, 8 }) |n| {
+            var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+            pl.setGlm(n);
+            const other = env.override(.GLM5_TP_QUEUE, if (on) "0" else "1");
+            defer other.restore();
+            var worker = try Plan.parse(pl.msg(1));
+            _ = try worker.takeIdMsg(pl.idMsg(123));
+            try t.expectEqual(n, worker.glm_submit);
+            try t.expectEqual(on and n != 0, worker.glm_queue);
         }
     }
 }
@@ -4775,7 +5257,7 @@ test "glm5_next pair: rotation hello checks order, repeats and both off names" {
     const sender = env.override(.GLM5_TP_ROTATE, list);
     defer sender.restore();
     const msg = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
-    try t.expectEqual(@as(i32, list.len), msg[7]);
+    try t.expectEqual(@as(i32, list.len), msg[7] & 0xffff);
     for ([_][:0]const u8{ list, "off,route,mhc,route+select,off2", "off2,route+select,mhc,route,off", "off,route,mhc,off2", "" }) |other| {
         const receiver = env.override(.GLM5_TP_ROTATE, other);
         defer receiver.restore();
@@ -4808,5 +5290,384 @@ test "glm5_next pair: header probe bills the unchanged sort scratch and refuses 
         const short = glmProbeBill(&c, tokens, 1, 1024, expected + 1023);
         try t.expect(short.needed > short.available);
         try t.expectEqual(0, glmProbeBill(&c, tokens, 1, 1024, 1023).available);
+    }
+}
+
+test "glm5_next pair: a lazy step needs a live matching slot, an open bell and all logits" {
+    const t = std.testing;
+    var p: PairState = .{ .queue = true, .position = 5, .slot = 7 };
+    var f: abi.Forward = .{ .rows = 1, .mode = .decode, .logits = .all_rows, .tokens = .{}, .slots = .of(&.{7}), .defer_host = true };
+    try t.expect(p.canQueue(&f, 5, true));
+    try t.expect(!p.canQueue(&f, 5, false));
+    try t.expect(!p.canQueue(&f, 4, true));
+    p.slot = 8;
+    try t.expect(!p.canQueue(&f, 5, true));
+    p.slot = 7;
+    f.logits = .last_row;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.logits = .all_rows;
+    f.prefill = true;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.prefill = false;
+    f.defer_host = false;
+    try t.expect(!p.canQueue(&f, 5, true));
+    f.defer_host = true;
+    f.rows = 2;
+    try t.expect(!p.canQueue(&f, 5, true));
+    try t.expectError(error.DistBadMessage, p.onBell(Bell.pipe_byte, PairState.finish));
+    p.queue = false;
+    try t.expectError(error.DistBadMessage, p.onBell(Bell.step_byte, PairState.finish));
+}
+
+test "glm5_next pair: stop with lookahead at every position, drain both ranks and restart" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var fds: [2]std.c.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    const host: Bell = .{ .fd = fds[0] };
+    const worker: Bell = .{ .fd = fds[1] };
+    const Ticket = struct {
+        done: bool = false,
+        fn finish(a: mlx.mlx_array) !void {
+            const x: *@This() = @ptrCast(@alignCast(a.ctx.?));
+            try t.expect(!x.done);
+            x.done = true;
+        }
+    };
+    var ranks: [2]PairState = @splat(.{ .queue = true });
+    for (0..9) |stop| {
+        const prompt = ranks[0].message(4, 0, .prefill, .last_row, 0);
+        for (&ranks) |*p| try p.accept(prompt);
+        const first = ranks[0].message(1, 4, .decode, .all_rows, 17);
+        for (&ranks) |*p| try p.accept(first);
+        var tickets: [2][9]Ticket = @splat(@splat(.{}));
+        for (0..stop + 1) |i| {
+            try host.ringWith(Bell.step_byte);
+            for (&ranks, 0..) |*p, r| {
+                if (i >= 2) try t.expectError(error.DistPeerDiverged, p.accept(p.message(1, p.position, .decode, .all_rows, 0)));
+                const byte = if (r == 0) Bell.step_byte else try worker.wait();
+                const step = (try p.onBell(byte, Ticket.finish)).?;
+                try t.expectEqual(@as(i32, @intCast(5 + i)), step[2]);
+                try p.accept(step);
+                if (i >= 2) try t.expect(tickets[r][i - 2].done);
+                if (i > 0) try t.expect(!tickets[r][i - 1].done);
+                try p.keep(.{ .ctx = &tickets[r][i] });
+            }
+        }
+        try host.ring();
+        const release_msg = ranks[0].message(0, ranks[0].position, .decode, .none, 0);
+        for (&ranks, 0..) |*p, r| {
+            const byte = if (r == 0) Bell.msg_byte else try worker.wait();
+            try t.expect(try p.onBell(byte, Ticket.finish) == null);
+            for (tickets[r][0 .. stop + 1]) |ticket| try t.expect(ticket.done);
+            try p.accept(release_msg);
+            try t.expectEqual(0, p.position);
+            try t.expectEqual(stop + 1, p.generation);
+        }
+    }
+    // Drop a step bell. The next header must expose the missing collective.
+    for (&ranks) |*p| try p.accept(p.message(2, 0, .prefill, .last_row, 0));
+    try ranks[0].accept((try ranks[0].onBell(Bell.step_byte, Ticket.finish)).?);
+    try t.expectError(error.DistPeerDiverged, ranks[1].accept(ranks[0].message(0, 3, .decode, .none, 0)));
+}
+
+test {
+    _ = @import("sum_sweep.zig");
+}
+
+test "dist-probe sum sweep accepts the pair and rejects competing modes" {
+    const pair = .{ "--rank", "1", "--coordinator", "192.168.0.1:49180", "--device", "rdma_en3+rdma_en4" };
+    const sweep = try parseProbeArgs(&(.{"--sum-sweep"} ++ pair));
+    try std.testing.expectEqual(ProbeMode.sum_sweep, sweep.mode);
+    try std.testing.expectEqual(@as(u32, 1), sweep.cfg.rank);
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--chain" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--ring", "--sum-sweep" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--soak", "10" })));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(pair ++ .{ "--sum-sweep", "--size", "3" })));
+}
+
+test "dist-probe sum sweep checks every GLM F32 word, including the last expert" {
+    const t = std.testing;
+    try t.expectEqualSlices(usize, &.{ 16384, 147456, 294912, 589824 }, &sweep_f32);
+    const words = try t.allocator.alloc(f32, 147456 / 4);
+    defer t.allocator.free(words);
+    for (words, 0..) |*x, i| x.* = sweepWord(f32, 0, i) + sweepWord(f32, 1, i);
+    try t.expect(checkSweep(f32, words));
+    words[words.len - 1] += 1;
+    try t.expect(!checkSweep(f32, words));
+}
+
+test "glm5_next pair: sum16 and the MTP probe follow rank zero even with opposite worker settings" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |sum16| for ([_]bool{ false, true }) |probe| {
+        const a = env.override(.GLM5_TP_KDA_SUM16, if (sum16) "1" else "0");
+        defer a.restore();
+        const b = env.override(.MLX_SERVE_DIAG, if (probe) "step-trace,glm5-mtp-probe=out.bin" else "glm5-mtp-probe=0");
+        defer b.restore();
+        var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+        pl.setGlm(0);
+        const x = env.override(.GLM5_TP_KDA_SUM16, if (sum16) "0" else "1");
+        defer x.restore();
+        const y = env.override(.MLX_SERVE_DIAG, if (probe) "step-trace" else "glm5-mtp-probe=worker.bin");
+        defer y.restore();
+        var worker = try Plan.parse(pl.msg(1));
+        _ = try worker.takeIdMsg(pl.idMsg(123));
+        var cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+        worker.applyGlm(&cfg);
+        try t.expectEqual(probe, cfg.mtp_override.?);
+        var opts = GlmOptions.read();
+        var buf: [256]u8 = undefined;
+        try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+        try t.expectEqual(sum16, opts.kda_sum16);
+        try t.expectEqual(probe, opts.mtp_probe);
+    };
+}
+
+test "glm5_next pair: sum16 against Metal widen and cast for every exponent pair" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkKdaBits(null, s);
+}
+
+test "glm5_next pair: live MTP settles by header before another queued step" {
+    const t = std.testing;
+    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .slots = .of(&.{7}), .logits = .all_rows, .defer_host = true };
+    for (1..3) |d| for (0..d + 1) |a| {
+        var p: PairState = .{ .depth = 2, .draft_ready = true, .position = 40, .queue = true, .slot = 7 };
+        try p.accept(p.message(@intCast(1 + d), 40, .verify, .all_rows, 11));
+        try t.expect(!p.canQueue(&f, p.position, true));
+        try t.expectError(error.DistBadMessage, p.onBell(Bell.step_byte, PairState.finish));
+        for ([_]u32{ 40, @intCast(42 + d) }) |bad| try t.expectError(error.DistPeerDiverged, p.accept(p.message(1, bad, .decode, .all_rows, 1)));
+        const pos: u32 = @intCast(41 + a);
+        try p.accept(p.message(1, pos, .decode, .all_rows, 2));
+        try t.expect(p.canQueue(&f, pos + 1, true));
+        try p.accept((try p.onBell(Bell.step_byte, PairState.finish)).?);
+        try p.accept(p.message(1, pos + 2, .verify, .all_rows, 3));
+        try p.accept(p.message(0, p.position, .decode, .none, 0));
+        try p.accept(p.message(4, 0, .prefill, .last_row, 0));
+        try t.expectEqual(4, p.position);
+    };
+}
+
+test "glm5_next pair: live MTP depth must agree before the worker loads layer 45" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+    const off = env.override(.GLM5_TP_MTP, "0");
+    defer off.restore();
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    for ([_][*:0]const u8{ "0", "1", "2", "3", "4", "-1" }, [_]u8{ 0, 1, 2, 3, 0, 0 }) |value, depth| {
+        const on = env.override(.GLM5_TP_MTP, value);
+        defer on.restore();
+        if (depth == 0) try (try Hello.parse(hello)).checkPair(&cfg) else try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
+        var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+        pl.setGlm(1);
+        pl.glm_mtp_depth = GlmOptions.liveDepth(null);
+        try t.expectEqual(0, GlmOptions.liveDepth(false));
+        var worker = try Plan.parse(pl.msg(1));
+        _ = try worker.takeIdMsg(pl.idMsg(123));
+        var model = cfg;
+        worker.applyGlm(&model);
+        var opts: GlmOptions = .{};
+        var buf: [256]u8 = undefined;
+        try opts.applyPlan(plugin_driver.loadSettings(&buf, &model));
+        try t.expectEqual(depth, opts.mtp_depth);
+        try t.expectEqual(depth != 0, model.mtp_override.?);
+        try t.expect(!opts.mtp_probe);
+    }
+}
+
+test "glm5_next pair: live MTP history gap commits only the pending token" {
+    const t = std.testing;
+    var p: PairState = .{ .depth = 2 };
+    try p.accept(p.message(14, 0, .prefill, .last_row, 0));
+    try p.accept(p.message(3, 14, .verify, .all_rows, 0));
+    try p.noteRound(.{ .n = 1, .rows = 1, .position = 15 }, 123);
+    try t.expectEqual(15, p.position);
+    try t.expectEqual(0, p.drafts);
+    try t.expectEqual(1, p.rounds);
+    try t.expectEqual(123, p.elapsed_ns);
+    try t.expectError(error.DistBadMessage, p.accept(p.message(3, 15, .verify, .all_rows, 0)));
+    p.copy_enabled = true;
+    try t.expectError(error.DistBadMessage, p.accept(p.message(1, 15, .verify, .all_rows, 0)));
+    p.copy_enabled = false;
+    try p.accept(p.message(1, 15, .verify, .all_rows, 0));
+}
+
+test "glm5_next pair: copy rounds require a payload marker and settle at every kept position" {
+    const t = std.testing;
+    for (2..17) |width| for (1..width + 1) |keep| {
+        var p: PairState = .{ .depth = 2, .draft_ready = true, .position = 2047 };
+        const msg = p.message(@intCast(width), 2047, .verify, .all_rows, -1);
+        try t.expectError(error.DistBadMessage, p.accept(msg));
+        p.copy_enabled = true;
+        try t.expectError(error.DistBadMessage, p.accept(p.message(17, 2047, .verify, .all_rows, -1)));
+        try t.expectError(error.DistBadMessage, p.accept(p.message(1, 2047, .verify, .all_rows, -1)));
+        try p.accept(msg);
+        try t.expectError(error.DistPeerDiverged, p.accept(p.message(2, 2047, .verify, .all_rows, 5)));
+        try t.expectError(error.DistPeerDiverged, p.accept(p.message(2, p.position + 1, .verify, .all_rows, 5)));
+        try p.accept(p.message(3, @intCast(2047 + keep), .verify, .all_rows, 5));
+        try t.expectError(error.DistPeerDiverged, p.verified(1));
+    };
+}
+
+test "glm5_next pair: copy rounds have a separate hello bit on both ranks" {
+    const t = std.testing;
+    const off = env.override(.GLM5_TP_COPY, "0");
+    defer off.restore();
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(0, hello[6] & (1 << 13));
+    const on = env.override(.GLM5_TP_COPY, null);
+    defer on.restore();
+    try t.expectEqual(1 << 13, Hello.glmOptions(GlmOptions.read()) ^ hello[6]);
+    try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
+    const worker = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    const map = env.override(.GLM5_TP_COPY_MAP, "0");
+    defer map.restore();
+    try (try Hello.parse(worker)).checkPair(&.{ .glm_fp8 = true });
+    var opts = GlmOptions.read();
+    try opts.applyPlan("{\"glm_submit\":1,\"glm_mtp_depth\":2,\"mtp\":true}");
+    try t.expect(opts.copy_enabled);
+}
+
+test "glm5_next pair: verify switches default on and must agree independently" {
+    const t = std.testing;
+    const a = env.override(.GLM5_TP_FP8_TILES, null);
+    defer a.restore();
+    const b = env.override(.GLM5_TP_DSA_ROWS, null);
+    defer b.restore();
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(4095 << 14, hello[6] & (4095 << 14));
+    inline for (.{ .GLM5_TP_FP8_TILES, .GLM5_TP_DSA_ROWS, .GLM5_TP_KDA_ROWS, .GLM5_TP_EXPERT_ROWS, .GLM5_TP_ROUTER_ROWS, .GLM5_TP_DRAFT_AHEAD, .GLM5_TP_DRAFT4, .GLM5_TP_JOIN_ATTN, .GLM5_TP_JOIN_PROJ, .GLM5_TP_DSA_TAIL, .GLM5_TP_DSA_TOP2, .GLM5_TP_SPARSE_ROWS }, 14..) |key, bit| {
+        const off = env.override(key, "0");
+        defer off.restore();
+        try t.expectEqual(1 << bit, Hello.glmOptions(GlmOptions.read()) ^ hello[6]);
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&.{ .glm_fp8 = true }));
+    }
+}
+
+test "glm5_next pair: warm every verify width on one scratch generation and release both ranks" {
+    const t = std.testing;
+    var p: PairState = .{ .depth = 1, .copy_enabled = true };
+    try p.accept(p.message(2048, 0, .prefill, .last_row, 0));
+    var seen: [PairState.max_rows]bool = @splat(false);
+    for (GlmOptions.warm_rows) |width| {
+        try t.expect(!seen[width - 1]);
+        seen[width - 1] = true;
+        const pos = p.position -| (p.verify_rows -| 1);
+        try p.accept(p.message(@intCast(width), pos, .verify, .all_rows, if (width > 2) -1 else 0));
+        try p.verified(width);
+    }
+    try t.expect(std.mem.allEqual(bool, &seen, true));
+    try p.accept(p.message(0, p.position, .decode, .none, 0));
+    try t.expectEqual(0, p.position);
+    try p.accept(p.message(2, 0, .prefill, .all_rows, 0));
+    try t.expectEqual(2, p.generation);
+}
+
+test "glm5_next pair: decode defaults agree at hello and survive the rank zero plan" {
+    const t = std.testing;
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const hello = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    try t.expectEqual(0x03fff67b, hello[6]);
+    var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 45, .total = 45 }, .hidden = 4096, .experts = 288 };
+    pl.setGlm(GlmOptions.submitInterval());
+    pl.glm_mtp_depth = GlmOptions.liveDepth(null);
+    var worker = try Plan.parse(pl.msg(1));
+    _ = try worker.takeIdMsg(pl.idMsg(123));
+    try t.expect(worker.glm_queue and worker.glm_sum16 and !worker.glm_probe);
+    var cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+    worker.applyGlm(&cfg);
+    var opts = GlmOptions.read();
+    var buf: [256]u8 = undefined;
+    try opts.applyPlan(plugin_driver.loadSettings(&buf, &cfg));
+    try t.expectEqualDeep(GlmOptions.read(), opts);
+    inline for (.{ .JACCL_MESH_REDUCE_F32, .JACCL_MESH_REDUCE_TAIL, .JACCL_MESH_REDUCE_FEWER_COPIES }, 4..) |key, bit| {
+        const off = env.override(key, "0");
+        defer off.restore();
+        try t.expectEqual(1 << bit, hello[6] ^ Hello.glmOptions(GlmOptions.read()));
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(hello)).checkPair(&cfg));
+    }
+}
+
+test "glm5_next pair: JACCL receives the GLM hello settings before the first sum" {
+    const t = std.testing;
+    const width = env.override(.MLX_BFS_MAX_WIDTH, "20");
+    defer width.restore();
+    for (0..8) |off| {
+        const a = env.override(.JACCL_MESH_REDUCE_F32, if (off & 1 == 0) null else "0");
+        defer a.restore();
+        const b = env.override(.JACCL_MESH_REDUCE_TAIL, if (off & 2 == 0) null else "0");
+        defer b.restore();
+        const c = env.override(.JACCL_MESH_REDUCE_FEWER_COPIES, if (off & 4 == 0) null else "0");
+        defer c.restore();
+        const hello = Hello.glmOptions(GlmOptions.read());
+        try t.expectEqual(0, meshSumFlags(false));
+        const host = try PairState.init(0, 3, true);
+        const worker = try PairState.init(1, 3, true);
+        try t.expect(host.copy_enabled and worker.copy_enabled);
+        try t.expectEqual(hello, Hello.glmOptions(GlmOptions.read()));
+        try t.expectEqual((hello >> 4) & 7, meshSumFlags(false));
+        inline for (mesh_sum_keys, 0..) |key, bit| {
+            try t.expectEqualStrings(if (off & (1 << bit) == 0) "1" else "0", env.span(key).?);
+        }
+    }
+}
+
+test "glm5_next pair: merged hello checks both words and rejects either previous protocol" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .glm_fp8 = true };
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .nax = true, .os = .{ 27, 0 } };
+    const h = Hello{ .avail_mib = 1, .total_mib = 2 };
+    const hello = h.msg();
+    try t.expectEqual(0x03fff67b, hello[6]);
+    try t.expectEqual(0x7f9f0000, hello[7]);
+    try (try Hello.parse(hello)).checkPair(&cfg);
+    for ([_]i32{ 6, wire.op("glm_pair_index_split") }) |old| {
+        var peer_msg = hello;
+        peer_msg[5] = old;
+        try t.expectError(error.DistProtocolMismatch, (try Hello.parse(peer_msg)).checkPair(&cfg));
+    }
+    for (6..8) |word| {
+        for (0..32) |bit| {
+            var other = hello;
+            other[word] ^= @as(i32, 1) << @intCast(bit);
+            if (word == 7 and bit < 16 and other[word] & 0xffff > GlmRotation.max_bytes) {
+                try t.expectError(error.DistBadMessage, Hello.parse(other));
+            } else {
+                try t.expectError(error.DistProtocolMismatch, (try Hello.parse(other)).checkPair(&cfg));
+            }
+        }
+    }
+}
+
+test "glm5_next pair: both ranks set MLX graph width only when unset" {
+    const t = std.testing;
+    const a = env.override(.JACCL_MESH_REDUCE_F32, null);
+    defer a.restore();
+    const b = env.override(.JACCL_MESH_REDUCE_TAIL, null);
+    defer b.restore();
+    const c = env.override(.JACCL_MESH_REDUCE_FEWER_COPIES, null);
+    defer c.restore();
+    for (0..2) |rank| {
+        for ([_]?[:0]const u8{ null, "0", "512" }) |value| {
+            const saved = env.override(.MLX_BFS_MAX_WIDTH, if (value) |v| v.ptr else null);
+            defer saved.restore();
+            var state = try PairState.init(@intCast(rank), 3, true);
+            try t.expectEqualStrings(value orelse "64", std.mem.span(env.byName("MLX_BFS_MAX_WIDTH") orelse return error.MissingGraphWidth));
+            state.restoreWidth();
+            const actual = env.byName("MLX_BFS_MAX_WIDTH");
+            try t.expectEqualDeep(value, if (actual) |v| std.mem.span(v) else null);
+        }
     }
 }

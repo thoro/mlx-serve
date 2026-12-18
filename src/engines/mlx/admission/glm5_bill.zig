@@ -71,10 +71,16 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const prefill_scratch = envelope +| pairScratch(config, fwd) +| dq_weights +| windows *| dsa;
 
     // A decode graph spans every layer: at the last grow all old buffers sit beside the new rows.
-    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
+    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok +| copyStates(config, output);
 
     const gross = resident +| @max(prefill_scratch, decode_growth) +| PREFILL_RUNTIME_FLOOR_BYTES;
     return (gross -| warm.creditedRows(seq) *| kv_tok) * 5 / 4;
+}
+
+fn copyStates(config: *const model_mod.ModelConfig, output: u64) u64 {
+    if (!config.glm_fp8 or config.glm_mtp_depth == 0 or !@import("../../../env.zig").notOff(.GLM5_TP_COPY)) return 0;
+    // The resident bill already includes one capture.
+    return @min(output -| 1, @import("../../../sdk/spec/rounds.zig").MAX_DRAFTS) *| config.ssmCheckpointBytes();
 }
 
 /// Routed F32 down and weighted slots plus both sides of the hidden sum, even when the link narrows.
@@ -90,9 +96,12 @@ pub fn pairScratch(config: *const model_mod.ModelConfig, rows: u64) u64 {
     // Each live DSA window can retain both BF16 lifts for this rank's half of the heads.
     const lifts = windows *| prefix *| (config.num_attention_heads / 2) *| config.dsa_head_dim *| 4;
     const slots = rows *| config.hidden_size *| 4 *| (2 * top + 2) +| streams +| lifts;
-    // Admission can precede the device probe. Budget both planes whenever direct is requested.
-    if (rows <= 16 or !opts.direct) return slots;
-    const codes = rows *| top *| config.hidden_size;
+    // Admission can precede the device probe. Reserve the sorted FP8 slots and one KDA activation with scales.
+    if (rows <= 16) return slots;
+    const env = @import("../../../env.zig");
+    const direct = if (opts.direct) top else 0;
+    const kda: u64 = @intFromBool(env.on(.GLM5_TP_KDA_INT8));
+    const codes = rows *| (direct + kda) *| config.hidden_size;
     return slots +| codes +| (codes / 128 * @sizeOf(f32));
 }
 
@@ -155,7 +164,7 @@ pub fn glm5DecodeMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, ma
     const view_tok: u64 = if (kv_bits < 16) glm5DequantWidth(config) else 0;
     const resident = seq *| kv_tok +| retainedSsmCheckpointBytes(config, seq, 0, chunk) +|
         4 *| config.ssmCheckpointBytes() +| slotFixedKvBytes(config, kv_bits, chunk);
-    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
+    const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok +| copyStates(config, output);
     return (resident +| decode_growth +| PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4 +| GLM5_HOT_CACHE_BYTES;
 }
 
@@ -591,4 +600,23 @@ test "GLM bill: rotation reserves the dense lift only when an arm uses it" {
         defer rotate.restore();
         try std.testing.expectEqual(base + @as(u64, if (i == 0) 0 else 2 * 2048 * 32 * 256 * 4), pairScratch(&cfg, 4096));
     }
+}
+
+test "glm5_next pair: copy rounds reserve the extra recurrent states only with live MTP" {
+    const t = std.testing;
+    const env = @import("../../../env.zig");
+    var cfg = glm5TestConfig();
+    cfg.glm_fp8 = true;
+    var served = @import("../../../host/registry/served_context.zig").decide(.{ .model_max = cfg.contextCap(), .launch_ctx = cfg.ctx_override });
+    cfg.served = &served;
+    const off = env.override(.GLM5_TP_COPY, "0");
+    defer off.restore();
+    const plain = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
+    cfg.glm_mtp_depth = 2;
+    const fixed = glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{});
+    const on = env.override(.GLM5_TP_COPY, null);
+    defer on.restore();
+    try t.expect(glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{}) >= fixed + 15 * cfg.ssmCheckpointBytes());
+    cfg.glm_mtp_depth = 0;
+    try t.expectEqual(plain, glm5PrefillMemoryNeeded(&cfg, 1, 64, 16, 512, .{}));
 }

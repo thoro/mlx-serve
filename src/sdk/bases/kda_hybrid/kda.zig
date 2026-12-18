@@ -151,7 +151,7 @@ pub const CaptureIn = struct { q: Array, k: Array, v: Array, g: Array, beta: Arr
 pub const CaptureOut = struct { y: Array, state: Array, state_seq: Array };
 
 /// A row's projections, given in place of the layer's own.
-const Pre = struct { qkv: Array, z: Array, a: Array, b: Array };
+pub const Pre = struct { qkv: Array, z: Array, a: Array, b: Array };
 
 /// A serial-rows verify (`Model.serial_rows`): the projections over every row (row-exact through `Model.mm`), then each
 /// row's conv, gates, recurrence and gated norm on the one-row decode path from the row before's state, each row's
@@ -216,6 +216,10 @@ fn ref(a: Array) Array {
 fn outProj(m: *Model, la: *const Kda, y: Array, given: bool) !Array {
     if (given) return y;
     defer _ = mlx.mlx_array_free(y);
+    if (m.pair_lossy.int8 and mlx.getShape(y)[1] > 16) {
+        const prompt = la.prompt orelse return error.MissingKdaInt8;
+        return prompt.project(m.s, y, prompt.out);
+    }
     return m.mm(&la.out, y);
 }
 
@@ -237,7 +241,7 @@ pub fn promptTail(m: *Model, x: Array, la: *const Kda, e: *Entry, keep: Keep) !A
 }
 
 /// `forward`'s body; `given`: a row's projections, its out projection left to the caller.
-fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, keep: ?Keep) !Array {
+pub fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, keep: ?Keep) !Array {
     const s = m.s;
     const c = m.c;
     const num_k_heads: c_int = @intCast(c.linear_num_key_heads);
@@ -280,7 +284,10 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         try sliceQkvPart(&a_proj, all, w[0] + w[1], w[2], s);
         try sliceQkvPart(&b_proj, all, w[0] + w[1] + w[2], w[3], s);
     } else {
-        qkv = try qkvProj(m, la, x);
+        qkv = if (m.pair_lossy.int8 and seq_len > 16) blk: {
+            const prompt = la.prompt orelse return error.MissingKdaInt8;
+            break :blk try prompt.project(s, x, prompt.qkv);
+        } else try qkvProj(m, la, x);
         z_proj = try m.mm(&la.z, x);
         a_proj = try m.mm(&la.a, x);
         b_proj = try m.mm(&la.b, x);
@@ -315,6 +322,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         e.ssm_state = r.state;
         return m.mm(&la.out, r.y);
     }
+    // GLM pair kda_tail.metal must match MLX GEMV (4096 x 128) here, including its shuffle order.
     // Low-rank gates: the projections above are the first stage; the joined buffer's a/z columns are then
     // first-stage values, so readers lose it.
     if (la.a2.w.ctx != null or la.z2.w.ctx != null) {

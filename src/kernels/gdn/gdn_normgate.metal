@@ -1,3 +1,4 @@
+// Keep the one-row BF16 arithmetic in sync with plugins/glm5_next/kernels/kda_tail.metal.
 uint lane = thread_position_in_threadgroup.x;
 uint row = thread_position_in_grid.y;
 uint head = threadgroup_position_in_grid.z;

@@ -139,6 +139,17 @@ int dsv41_alloc_alias(mlx_array* out, mlx_array base, uint64_t offset, const int
   }
 }
 
+// The hello can evaluate MLX arrays before the model is known, caching the environment default.
+int msv_mlx_bfs_width(int width, int* previous) {
+  try {
+    if (previous) *previous = mx::config::get("MLX_BFS_MAX_WIDTH", 20);
+    mx::config::update("MLX_BFS_MAX_WIDTH", width);
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 // MLX's command-buffer split: every commit check (CommandEncoder::needs_commit) reads it through mlx::core::config,
 // over the device's default for its architecture.
 int dsv41_command_buffer_limits(int ops, int mb, int* prev_ops, int* prev_mb) {
