@@ -181,7 +181,6 @@ pub const Model = struct {
         wide_quant: u32 = 0,
         wide_norm: u32 = 0,
         kept_lifts: u32 = 0,
-        holds: u32 = 0,
         single: bool = false,
         dsa_select: u32 = 0,
     } = .{},

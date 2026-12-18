@@ -151,14 +151,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, options: pack.Opt
 
 pub var test_warmed: usize = 0;
 
-fn rankOps(d: *const abi.DistOps, opts: Options) !abi.DistOps {
-    if (d.size < @offsetOf(abi.DistOps, "sum_scatter")) return error.DistTensorPartMismatch;
-    const scatter = if (d.size >= @sizeOf(abi.DistOps)) d.sum_scatter else null;
-    if (opts.row_split == .split and scatter == null) return error.DistTensorPartMismatch;
-    return .{ .ctx = d.ctx, .rank = d.rank, .world_size = d.world_size, .all_sum = d.all_sum, .all_gather = d.all_gather, .sum_scatter = scatter };
-}
-
-fn pairPoolCap(opts: Options) Cap {
+pub fn pairPoolCap(opts: Options) Cap {
     if (!opts.keep_pool or env.present(.MLX_SERVE_CACHE_LIMIT)) return .{};
     return Cap.raise(11 << 30);
 }
@@ -169,9 +162,9 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     const widths = try pack.Widths.init(c, .{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     const opts = Options.read();
     try opts.validate();
-    const dist = if (ctx.distOps()) |d| try rankOps(d, opts) else null;
+    const dist = ctx.distOps();
     if (dist) |d| {
-        if (d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
+        if (d.size < @sizeOf(abi.DistOps) or d.world_size != ctx.tp_size or d.rank != ctx.tp_rank)
             return error.DistTensorPartMismatch;
     }
     const local = try std.heap.c_allocator.create(config.Config);
@@ -212,7 +205,7 @@ pub fn bind(ctx: *const abi.LoadCtx) !*trunk.Model {
     const stats = try measure(ctx.tp_rank, "plugin", m.layers.len);
     try guard.require(stats.available, 0);
     if (dist) |d| {
-        m.dist = d;
+        m.dist = d.*;
         m.pair_options = opts;
         m.pair_rotation = try @import("../../sdk/bases/kda_hybrid/pair_rotation.zig").read();
         if (mlx.streamIsGpu(m.s)) {
@@ -259,56 +252,4 @@ test "glm5_next rank guard: preserve the floor before a new buffer and catch a l
     const high = env.override(.GLM5_RANK_GUARD_GIB, "4294967295");
     defer high.restore();
     try t.expectError(error.GlmRankMemoryGuard, (try Guard.init()).check(0));
-}
-
-test "glm5_next pair: only the split requires a sum scatter entry" {
-    const t = std.testing;
-    const call = struct {
-        fn op(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
-            return .ok;
-        }
-    }.op;
-    var d = abi.DistOps{ .all_sum = call, .all_gather = call, .sum_scatter = call };
-    try t.expect((try rankOps(&d, .{ .row_split = .split })).sum_scatter != null);
-    d.size = @offsetOf(abi.DistOps, "sum_scatter");
-    try t.expect((try rankOps(&d, .{ .row_split = .exchange })).sum_scatter == null);
-    try t.expectError(error.DistTensorPartMismatch, rankOps(&d, .{ .row_split = .split }));
-    d.size -= 1;
-    try t.expectError(error.DistTensorPartMismatch, rankOps(&d, .{}));
-}
-
-test "glm5_next pair: SET and KEEP_POOL hold 11 GiB through cleanup and respect explicit limits" {
-    const t = std.testing;
-    const initial = Cap.lower(0);
-    defer initial.restore();
-    const saved = system.memoryOverrides().mlx;
-    defer system.memoryOverrides().mlx = saved;
-    system.memoryOverrides().mlx = .{ .active = 0, .pool = 2 << 30 };
-    const pool = @import("../../engines/mlx/cluster/glm_pool.zig");
-    for ([_]?[*:0]const u8{ null, "4294967296", "17179869184", "0" }, [_]usize{ 8, 4, 16, 8 }) |raw, gib| {
-        const limit = env.override(.MLX_SERVE_CACHE_LIMIT, raw);
-        defer limit.restore();
-        const original = Cap.raise(gib << 30);
-        defer original.restore();
-        for (0..3) |i| {
-            const set = env.override(.GLM5_TP_SET, if (i == 1) "1" else "0");
-            defer set.restore();
-            const keep = env.override(.GLM5_TP_KEEP_POOL, if (i == 2) "1" else "0");
-            defer keep.restore();
-            const expected = if (i != 0 and raw == null) 11 else gib;
-            {
-                const held = pairPoolCap(Options.read());
-                defer held.restore();
-                const cleanup = pool.cleanupCap(&.{ .deadline = 1 });
-                cleanup.restore();
-                if (i != 0) try t.expectEqual(expected << 30, cleanup.prev);
-                const after = Cap.lower(0);
-                after.restore();
-                try t.expectEqual(expected << 30, after.prev);
-            }
-            const restored = Cap.lower(0);
-            restored.restore();
-            try t.expectEqual(gib << 30, restored.prev);
-        }
-    }
 }

@@ -3,16 +3,21 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const Rotation = @This();
 
-pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, set, last, order, exchange, split, both };
-const Suffix = enum { none, select, hold, holdall, select_last };
+pub const Arm = enum { off, route, mhc, groups, single, window, down, lift, all, off2, set, last };
+const Suffix = enum { none, select, select_last };
 const Entry = struct { arm: Arm, suffix: Suffix = .none };
 const capacity = 512;
-pub const max_bytes = capacity * "exchange+holdall,".len - 1;
+pub const max_bytes = capacity * "set+select+last,".len - 1;
 arms: [capacity]Entry = undefined,
 len: usize = 0,
 cursor: usize = 0,
 n: u64 = 0,
 suffix: []const u8 = "",
+
+/// A fixed switch inherits SET unless explicitly enabled or disabled. Rotation names its own switches.
+pub fn setFlag(comptime flag: @EnumLiteral()) bool {
+    return if (env.notOff(.GLM5_TP_SET)) env.notOff(flag) else env.on(flag);
+}
 
 pub fn raw() []const u8 {
     return env.span(.GLM5_TP_ROTATE) orelse "";
@@ -33,15 +38,8 @@ pub fn read() !Rotation {
             .select
         else if (arm == .set and std.mem.eql(u8, tail, "+select+last"))
             .select_last
-        else switch (arm) {
-            .order, .exchange, .split, .both => if (std.mem.eql(u8, tail, "+hold"))
-                .hold
-            else if (std.mem.eql(u8, tail, "+holdall"))
-                .holdall
-            else
-                return error.GlmRotationArm,
-            else => return error.GlmRotationArm,
-        };
+        else
+            return error.GlmRotationArm;
         r.arms[r.len] = .{ .arm = arm, .suffix = suffix };
         r.len += 1;
     }
@@ -73,20 +71,11 @@ pub fn off(o: anytype) void {
 
 fn apply(arms: []const Entry, o: anytype) void {
     o.dsa_select = false;
-    o.hold = .off;
-    o.last_rows = false;
-    for (arms) |a| switch (a.suffix) {
-        .none => {},
-        .select => o.dsa_select = true,
-        .hold => if (o.hold == .off) {
-            o.hold = .attention;
-        },
-        .holdall => o.hold = .all,
-        .select_last => {
-            o.dsa_select = true;
-            o.last_rows = true;
-        },
-    };
+    o.last_rows = has(arms, .last);
+    for (arms) |a| {
+        if (a.suffix != .none) o.dsa_select = true;
+        if (a.suffix == .select_last) o.last_rows = true;
+    }
     o.route_fuse = has(arms, .route);
     o.mhc_one = has(arms, .mhc);
     o.wide_groups = has(arms, .groups);
@@ -95,22 +84,6 @@ fn apply(arms: []const Entry, o: anytype) void {
     o.down_2x2 = has(arms, .down);
     o.keep_lift = has(arms, .lift);
     if (has(arms, .set)) o.includeSet(o.dsa_select);
-    o.row_split = .off;
-    for (arms) |entry| switch (entry.arm) {
-        .last => o.last_rows = true,
-        .both => {
-            o.last_rows = true;
-            o.row_split = .split;
-        },
-        .split => o.row_split = .split,
-        .exchange => if (o.row_split != .split) {
-            o.row_split = .exchange;
-        },
-        .order => if (o.row_split == .off) {
-            o.row_split = .order;
-        },
-        else => {},
-    };
 }
 
 pub fn start(r: *Rotation, pos: u32, rows: u32, o: anytype) ?Arm {
@@ -128,8 +101,6 @@ pub fn start(r: *Rotation, pos: u32, rows: u32, o: anytype) ?Arm {
     r.suffix = switch (entry.suffix) {
         .none => "",
         .select => "+select",
-        .hold => "+hold",
-        .holdall => "+holdall",
         .select_last => "+select+last",
     };
     apply(&.{entry}, o);

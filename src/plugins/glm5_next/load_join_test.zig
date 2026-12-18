@@ -104,7 +104,8 @@ fn loadRank(spec: RankSpec, pins: ?[]const rank_pack.Pin) !void {
     cfg.dist_shard = .{ .rank = rank, .size = 2 };
     cfg.mtp_override = spec.mtp;
     const vision = spec.vision and rank == 0;
-    const opts: rank_pack.Options = .{ .sh = cfg.dist_shard, .experts = cfg.num_experts, .vision = vision, .mtp = spec.mtp };
+    const prompt = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read();
+    const opts: rank_pack.Options = .{ .sh = cfg.dist_shard, .experts = cfg.num_experts, .vision = vision, .mtp = spec.mtp, .route_fuse = prompt.route_fuse, .mhc_one = prompt.mhc_one };
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     const cap = @import("../../mlx/pool.zig").Cap.lower(0);
@@ -157,7 +158,7 @@ fn loadRank(spec: RankSpec, pins: ?[]const rank_pack.Pin) !void {
             .{ "0.self_attn.conv1d.weight", k.conv_w },
             .{ "0.attn_hc.fn", m.layers[0].attn_hc.?.fn_rows },
             .{ "3.self_attn.indexer.index_kpool_compress_gate", m.layers[3].mixer.dsa.idx_gate_t },
-            .{ "3.mlp.gate.weight", moe_layer.router.w },
+            .{ "3.mlp.gate.weight", m.layers[3].pair_router orelse moe_layer.router.w },
             .{ "3.mlp.experts.down_proj.weight", moe_layer.down.w },
         }) |pair| {
             const original = res.weights.get(layer ++ pair[0]) orelse return error.MissingWeight;
@@ -277,18 +278,76 @@ test "glm5_next rank pack: SET needs only the router BF16 copy unless rotation i
     cfg.glm_fp8 = true;
     cfg.first_k_dense_replace = 3;
     cfg.dsa_q_lora_rank = 1536;
-    const set = env.override(.GLM5_TP_SET, "1");
-    defer set.restore();
-    for ([_][:0]const u8{ "", "off,set+select", "set,mhc", "all" }, 0..) |arms, i| {
-        const rotate = env.override(.GLM5_TP_ROTATE, arms);
+    const Case = struct { set: ?[*:0]const u8 = "1", route: ?[*:0]const u8 = null, arms: [*:0]const u8 = "", router: bool = true, mhc: bool = false };
+    for ([_]Case{
+        .{ .set = null },
+        .{ .set = null, .route = "0", .router = false },
+        .{ .set = "0", .router = false },
+        .{ .route = "0", .router = false },
+        .{},
+        .{ .arms = "off,set+select" },
+        .{ .arms = "set,mhc", .mhc = true },
+        .{ .arms = "all", .mhc = true },
+    }) |case| {
+        const set = env.override(.GLM5_TP_SET, case.set);
+        defer set.restore();
+        const route = env.override(.GLM5_TP_ROUTE_FUSE, case.route);
+        defer route.restore();
+        const rotate = env.override(.GLM5_TP_ROTATE, case.arms);
         defer rotate.restore();
         const opts = @import("../../sdk/bases/kda_hybrid/pair_prefill.zig").Options.read();
         for (0..2) |r| {
             const w = try rank_pack.Widths.init(&cfg, .{ .rank = @intCast(r), .size = 2 });
             const layout = try rank_pack.release(&cfg, w, false);
-            try testing.expect(layout.route_fuse and opts.route_fuse);
-            try testing.expectEqual(i >= 2, layout.mhc_one);
-            try testing.expectEqual(layout.mhc_one, opts.mhc_one);
+            try testing.expectEqual(case.router, layout.route_fuse);
+            try testing.expectEqual(opts.route_fuse, layout.route_fuse);
+            try testing.expectEqual(case.mhc, layout.mhc_one);
+            try testing.expectEqual(opts.mhc_one, layout.mhc_one);
+        }
+    }
+}
+
+test "glm5_next pair: SET and KEEP_POOL hold 11 GiB through cleanup and respect explicit limits" {
+    const env = @import("../../env.zig");
+    const Cap = @import("../../mlx/pool.zig").Cap;
+    const system = @import("../../sdk/util/system.zig");
+    const initial = Cap.lower(0);
+    defer initial.restore();
+    const saved = system.memoryOverrides().mlx;
+    defer system.memoryOverrides().mlx = saved;
+    system.memoryOverrides().mlx = .{ .active = 0, .pool = 2 << 30 };
+    const pool = @import("../../engines/mlx/cluster/glm_pool.zig");
+    for ([_]?[*:0]const u8{ null, "4294967296", "17179869184", "0" }, [_]usize{ 8, 4, 16, 8 }) |raw, gib| {
+        const limit = env.override(.MLX_SERVE_CACHE_LIMIT, raw);
+        defer limit.restore();
+        const original = Cap.raise(gib << 30);
+        defer original.restore();
+        const Case = struct { set: ?[*:0]const u8, keep: ?[*:0]const u8, enabled: bool };
+        for ([_]Case{
+            .{ .set = null, .keep = null, .enabled = true },
+            .{ .set = "0", .keep = null, .enabled = false },
+            .{ .set = "0", .keep = "1", .enabled = true },
+            .{ .set = "1", .keep = "0", .enabled = false },
+        }) |case| {
+            const set = env.override(.GLM5_TP_SET, case.set);
+            defer set.restore();
+            const keep = env.override(.GLM5_TP_KEEP_POOL, case.keep);
+            defer keep.restore();
+            const expected = if (case.enabled and raw == null) 11 else gib;
+            {
+                const held = rank_weights.pairPoolCap(.read());
+                defer held.restore();
+                const cleanup = pool.cleanupCap(&.{ .deadline = 1 });
+                cleanup.restore();
+                try testing.expectEqual(case.enabled, cleanup.moved);
+                if (case.enabled) try testing.expectEqual(expected << 30, cleanup.prev);
+                const after = Cap.lower(0);
+                after.restore();
+                try testing.expectEqual(expected << 30, after.prev);
+            }
+            const restored = Cap.lower(0);
+            restored.restore();
+            try testing.expectEqual(gib << 30, restored.prev);
         }
     }
 }

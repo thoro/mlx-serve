@@ -1381,8 +1381,6 @@ pub const DistOps = extern struct {
     all_sum: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
     /// Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`.
     all_gather: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
-    /// This rank's equal slice of the sum on axis 0, owned by the caller.
-    sum_scatter: ?*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict = null,
 };
 
 pub const DistHooks = extern struct {

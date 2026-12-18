@@ -10,7 +10,7 @@ const nowMs = @import("../../../sdk/util/crt.zig").monotonicMs;
 const Boundary = enum { chunk, finish, cleanup, idle };
 const gib = 1 << 30;
 fn enabled() bool {
-    return env.on(.GLM5_TP_KEEP_POOL) or env.on(.GLM5_TP_SET);
+    return @import("../../../sdk/bases/kda_hybrid/pair_rotation.zig").setFlag(.GLM5_TP_KEEP_POOL);
 }
 
 pub const State = struct {
@@ -160,4 +160,13 @@ test "glm5_next pair: 17 GiB clear diagnostic survives pressure and idle" {
     try std.testing.expect(!p.retain(.cleanup, gib, 2, 30_002));
     try std.testing.expect(p.retain(.cleanup, 17 * gib, 1, 30_003));
     try std.testing.expect(!p.retain(.chunk, 17 * gib + 1, 1, 30_004));
+}
+
+test "glm5_next pair: retention follows the default set and an explicit pool zero" {
+    try std.testing.expect(enabled());
+    const set = env.override(.GLM5_TP_SET, "1");
+    defer set.restore();
+    const off = env.override(.GLM5_TP_KEEP_POOL, "0");
+    defer off.restore();
+    try std.testing.expect(!enabled());
 }

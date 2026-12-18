@@ -543,9 +543,10 @@ test "glm5_next pair: no drain reserves a second four-layer window only for over
     const on = env.override(.GLM5_TP_NO_DRAIN, "1");
     defer on.restore();
     const streams = 4 * rows * 4 * @as(u64, cfg.hidden_size) * 2;
+    const lifts = (rows / 2) * (cfg.num_attention_heads / 2) * cfg.dsa_head_dim * 4;
     const dsa = rows * (rows / 4) * GLM5_INDEXER_BYTES_PER_POOL + rows * cfg.kvBytesPerToken() / 11;
-    try std.testing.expectEqual(reserve + streams, pairScratch(&cfg, rows));
-    try std.testing.expectEqual(base + (streams + dsa) * 5 / 4, glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{}));
+    try std.testing.expectEqual(reserve + streams + lifts, pairScratch(&cfg, rows));
+    try std.testing.expectEqual(base + (streams + lifts + dsa) * 5 / 4, glm5PrefillMemoryNeeded(&cfg, rows, 64, 16, rows, .{}));
     try std.testing.expectEqual(small, pairScratch(&cfg, 16));
     cfg.glm_fp8 = false;
     try std.testing.expectEqual(0, pairScratch(&cfg, rows));

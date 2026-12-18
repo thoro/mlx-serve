@@ -146,7 +146,6 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
-        \\                      --sum-scatter checks BF16 scatter and gather on a pair
         \\  dist-cut <model_dir> --rank R --size N [--stages]
         \\                      Rewrite a copy of the pack in place for one
         \\                      --dist tensor rank. --stages cuts DSpark too.

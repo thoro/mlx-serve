@@ -7,7 +7,7 @@ const Array = mlx.mlx_array;
 const fp = @import("../../sdk/quant/fp8_dynamic.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const source = @import("../../mlx/kernels.zig").source;
-pub const Result = struct { ids: Array, weights: Array, routes: ?fp.Routes = null };
+const Result = struct { ids: Array, weights: Array, routes: ?fp.Routes = null };
 pub const eps = 1e-20;
 
 pub fn eligible(rows: c_int, width: u32, experts: u32, k: u32, input: mlx.mlx_dtype, stored: mlx.mlx_dtype) bool {
