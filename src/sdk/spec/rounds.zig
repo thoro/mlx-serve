@@ -102,10 +102,16 @@ pub const CopyStats = struct {
     const PRIOR = [2]f32{ 0.7, 0.9 };
     const PRIOR_WEIGHT: f32 = 3;
     const KEEP: f32 = 0.95;
+    const IDLE_KEEP: f32 = 0.75;
 
     tie: f32 = ROW_TIE,
+    prior: [2]f32 = PRIOR,
     hit: [2]f32 = .{ PRIOR[0] * PRIOR_WEIGHT, PRIOR[1] * PRIOR_WEIGHT },
     tries: [2]f32 = .{ PRIOR_WEIGHT, PRIOR_WEIGHT },
+
+    pub fn init(prior: [2]f32) CopyStats {
+        return .{ .prior = prior, .hit = .{ prior[0] * PRIOR_WEIGHT, prior[1] * PRIOR_WEIGHT } };
+    }
 
     fn class(suffix: u32) usize {
         return @intFromBool(suffix >= STRONG);
@@ -121,6 +127,13 @@ pub const CopyStats = struct {
         const c = class(suffix);
         self.hit[c] = self.hit[c] * KEEP + @as(f32, @floatFromInt(accepted));
         self.tries[c] = self.tries[c] * KEEP + @as(f32, @floatFromInt(@min(accepted + 1, drafts)));
+    }
+
+    /// Only a declined offer ages its class. Scaling both counts toward zero would freeze their ratio.
+    pub fn idle(self: *CopyStats, suffix: u32) void {
+        const c = class(suffix);
+        self.hit[c] = self.hit[c] * IDLE_KEEP + self.prior[c] * PRIOR_WEIGHT * (1 - IDLE_KEEP);
+        self.tries[c] = self.tries[c] * IDLE_KEEP + PRIOR_WEIGHT * (1 - IDLE_KEEP);
     }
 };
 
@@ -496,6 +509,22 @@ test "CopyStats: a strong match starts trusted, and misses teach it otherwise" {
     var d = CopyStats{};
     for (0..12) |_| d.observe(20, 14, 14);
     try testing.expect(d.probability(20) > 0.9);
+}
+
+test "CopyStats: declined offers restore both counts to the configured prior of that class" {
+    const prior = CopyStats.init(.{ 0.9, 0.95 });
+    for ([_]u32{ 8, 16 }) |suffix| {
+        var stats = prior;
+        stats.observe(suffix, 13, 0);
+        const low = stats.probability(suffix);
+        stats.idle(suffix);
+        try testing.expect(stats.probability(suffix) > low and stats.probability(suffix) < prior.probability(suffix));
+        for (0..64) |_| stats.idle(suffix);
+        for (0..2) |c| {
+            try testing.expectApproxEqAbs(prior.hit[c], stats.hit[c], 1e-5);
+            try testing.expectApproxEqAbs(prior.tries[c], stats.tries[c], 1e-5);
+        }
+    }
 }
 
 test "Calibration: a head prior reads the drafter's confidence as its acceptance until verifies say otherwise" {

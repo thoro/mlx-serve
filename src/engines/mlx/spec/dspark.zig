@@ -256,8 +256,8 @@ pub fn glmCopyPolicy(depth: u32) DflashPol {
         ladder.copies[14] = 78.691;
     }
     var ctl: spec_rounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = spec_rounds.Acceptance.GREEDY } };
-    // Give eight-token matches the same starting chance as longer copies, then learn separately.
-    ctl.copy.hit[0] = ctl.copy.hit[1];
+    // Strong matches must be able to beat a full layer-45 block at the sparse row prices.
+    ctl.copy = .init(.{ 0.9, if (joined) 0.95 else 0.9 });
     // Compare the best copy rate against the head without a tie discount.
     ctl.copy.tie = 0;
     return .{ .rounds = ctl, .glm_third = if (auto) .{} else null };
@@ -341,7 +341,7 @@ fn chooseNative(ctl: *const spec_rounds.Controller, block: u32, match: ?mtp_look
     };
     const r = ctl.choose(block, plan.suffix, @intCast(plan.copy.len));
     // A plain step loses the previous hidden row needed by layer 45.
-    if (pair and r.kind == .plain) return .{ .kind = .draft, .drafts = @min(1, block) };
+    if (pair and r.kind == .plain) return .{ .kind = .draft, .drafts = @min(1, block), .suffix = plan.suffix };
     plan.kind = r.kind;
     plan.drafts = r.drafts;
     plan.copy = if (r.kind == .copy) plan.copy[0..r.drafts] else &.{};
@@ -357,8 +357,11 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
     const ctl = if (pol.rounds) |*c| c else return;
     switch (plan.kind) {
         .copy => ctl.copy.observe(plan.suffix, verified, accepted),
-        // A block its drafter was not sure enough of to verify a draft is a miss.
-        .draft => ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1)),
+        .draft => {
+            if (plan.suffix != 0 and self.xfm.config.glm_fp8) ctl.copy.idle(plan.suffix);
+            // A block its drafter was not sure enough of to verify a draft is a miss.
+            ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1));
+        },
         .plain => ctl.acc.idle(),
     }
 }
@@ -2182,4 +2185,38 @@ test "glm5_next pair: decode defaults price both sources by measured width above
             if (i > 3) try testing.expect(std.math.isInf(prices.drafts[i]));
         }
     }
+}
+
+test "glm5_next pair: a missed copy yields to layer 45 then recovers on strong offers" {
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .glm_fp8 = true };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dspark_pol = glmCopyPolicy(3);
+    gen.dspark_stats = .{};
+    gen.dspark_copies = 0;
+    gen.dspark_copy_drafted = 0;
+    gen.dspark_copy_accepted = 0;
+    const ctl = &gen.dspark_pol.?.rounds.?;
+    ctl.ladder = sparsePrices(ctl.ladder, 5682, true);
+    ctl.acc.prior = 0.97;
+    const ids: [15]u32 = @splat(1);
+    const offer = mtp_lookup.Match{ .draft = &ids, .suffix = mtp_lookup.STRONG_SUFFIX };
+    try testing.expectEqual(.copy, chooseNative(ctl, 3, offer, true).kind);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 10 }, 6, 6);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 19 }, 6, 6);
+    noteNative(&gen, .{ .kind = .copy, .suffix = 16 }, 13, 0);
+    const weak = ctl.copy.probability(10);
+    var first: usize = 51;
+    for (1..51) |i| {
+        const plan = chooseNative(ctl, 3, offer, true);
+        if (plan.kind == .copy) first = @min(first, i);
+        noteNative(&gen, plan, plan.drafts, plan.drafts);
+    }
+    try testing.expect(first > 1 and first <= 10);
+    try testing.expectEqual(weak, ctl.copy.probability(10));
+    const recovered = ctl.copy;
+    const head = chooseNative(ctl, 3, null, true);
+    noteNative(&gen, head, head.drafts, head.drafts);
+    try testing.expectEqualDeep(recovered, ctl.copy);
 }

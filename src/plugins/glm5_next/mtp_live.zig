@@ -216,6 +216,13 @@ pub fn verify(g: *Graph, m: *trunk.Model, sl: slots.Slots, ids: Array) !struct {
     return .{ h, try pair.head(g, m, h) };
 }
 
+fn replayIds(buf: []u8, rank: u32, ids: []const u32, picks: []const u32) ?[]const u8 {
+    if (rank != 0 or !std.mem.eql(u8, @import("../../env.zig").span(.STEP_TRACE) orelse "", "ids")) return null;
+    var w = std.Io.Writer.fixed(buf);
+    std.json.Stringify.value(.{ .input = ids, .picks = picks }, .{}, &w) catch return null;
+    return w.buffered();
+}
+
 fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     const trace = @import("../../env.zig").on(.STEP_TRACE);
     const clock = if (trace) @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io()) else undefined;
@@ -301,7 +308,13 @@ fn run(m: *trunk.Model, f: *const abi.Forward) !abi.Round {
     if (ahead) state.rememberPicks(data[0 .. d + 1], data[d + 1 .. n]);
     if (data[0] != data[n]) return error.GlmPairIdMismatch;
     const result = try decide(pos, f.tokens.slice()[0], data[1..n], data[n + 1 .. 2 * n], picks[0 .. d + 1], f.stop_ids.slice());
-    if (trace) @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d} draft_steps={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited, draft_steps });
+    if (trace) {
+        const log = @import("../../sdk/util/log.zig");
+        log.info("[glm5-mtp] rank={d} pos={d} rows={d} copied={d} build_ns={d} wait_ns={d} draft_steps={d}\n", .{ m.dist.?.rank, pos, result.rows, copy.len, built, waited, draft_steps });
+        var buf: [512]u8 = undefined;
+        if (replayIds(&buf, m.dist.?.rank, data[0 .. d + 1], picks[0 .. d + 1])) |payload|
+            log.info("[glm5-mtp] replay pos={d} copied={d} ids={s}\n", .{ pos, copy.len, payload });
+    }
     if (copied and (!state.copy_logged or trace)) {
         @import("../../sdk/util/log.zig").info("[glm5-mtp] rank={d} copy engaged pos={d} rows={d} copied={d}\n", .{ m.dist.?.rank, pos, result.rows, d });
         state.copy_logged = true;
@@ -483,4 +496,20 @@ test "glm5_next pair: 4-bit draft at rank size keeps the serial winner through c
             try t.expectEqual(0, best[i]);
         }
     }
+}
+
+test "glm5_next pair: replay records proposals and verifier picks only on explicit rank zero ID traces" {
+    const env = @import("../../env.zig");
+    const ids = [_]u32{ 42, 11, 12 };
+    const picks = [_]u32{ 11, 13, 14 };
+    var buf: [512]u8 = undefined;
+    const plain = env.override(.MLX_SERVE_DIAG, "step-trace");
+    defer plain.restore();
+    try std.testing.expectEqual(null, replayIds(&buf, 0, &ids, &picks));
+    const detail = env.override(.MLX_SERVE_DIAG, "step-trace=ids");
+    defer detail.restore();
+    try std.testing.expectEqual(null, replayIds(&buf, 1, &ids, &picks));
+    try std.testing.expectEqualStrings(
+        \\{"input":[42,11,12],"picks":[11,13,14]}
+    , replayIds(&buf, 0, &ids, &picks) orelse return error.MissingReplay);
 }
