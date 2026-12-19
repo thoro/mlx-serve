@@ -486,7 +486,32 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
 
     const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
-    if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
+    const cuda_decode = @import("../moe_decode_cuda.zig");
+    const cuda_shared = cuda_decode.sharedTail(mw.shared_expert_gate_w, shared_down, routed.gate_logit);
+    const cuda_sum: ?mlx.mlx_array = if (!@import("builtin").os.tag.isDarwin() and mlx.cudaAvailable() and B * S <= 8 and
+        affine4Eligible(cfg, gate_qp, up_qp, down_qp))
+    blk: {
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const result = (try cuda_decode.decode(
+            &g,
+            expert_x,
+            .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b, .qp = gate_qp, .expert_scale = mw.gate_expert_scale },
+            .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b, .qp = up_qp, .expert_scale = mw.up_expert_scale },
+            .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b, .qp = down_qp },
+            inds,
+            norm_scores,
+            cuda_shared,
+        )) orelse break :blk null;
+        break :blk g.escape(result.sum);
+    } else null;
+    if (cuda_sum) |sum| {
+        _ = mlx.mlx_array_free(down_out);
+        down_out = sum;
+        moe_reduced = true;
+        shared_fused = cuda_shared != null;
+        cost_arm = 1;
+    } else if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
         try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
     {
         moe_reduced = true;

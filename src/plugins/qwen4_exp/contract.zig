@@ -660,6 +660,20 @@ fn depth(shape: Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    const cuda = @import("moe_decode_cuda.zig");
+    const sm = kc.limits.target(121).?;
+    var issues: std.ArrayList(u8) = .empty;
+    defer issues.deinit(set.a);
+    for ([_]kc.limits.CudaLaunch{
+        .{ .name = "msv_qwen4_affine_swiglu", .threads = cuda.gate_threads },
+        .{ .name = "msv_qwen4_affine_down_sum", .threads = cuda.down_threads },
+    }, [_]u32{ 0, @sizeOf([8][4]u16) }) |launch, bytes| {
+        if (try kc.limits.cuda(launch, .{ .regs = sm.regs_thread, .static = bytes }, sm, &issues, set.a) != 0) {
+            std.debug.print("{s}", .{issues.items});
+            return error.CudaLaunchLimit;
+        }
+    }
+
     try set.add(PoolRope, .init(set.a), .{
         .name = "qsa_pool_rope bf16 (mean, rms norm, partial rope)",
         .accum = .f32,
