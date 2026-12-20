@@ -88,7 +88,7 @@ pub fn specYieldTick(active: []const *Slot, comptime tick: enum { main, interlea
         const gen = if (s.legacy_gen) |*g| g else continue;
         if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
-        // Tensor plugins draft one slot at a time during prefill. Plain slots still count as company.
+        // Only tensor plugin drafters count interleaved ticks. Plain slots still count as company.
         if (tick == .interleaved) {
             if (mode != .dspark or gen.xfm.config.dist_tensor_slots == null) continue;
             if (plugin_driver.nativeDrafter(gen.xfm) == null) continue;

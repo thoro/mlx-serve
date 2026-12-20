@@ -152,9 +152,15 @@ fn draftingRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     const pos = f.positions.slice()[0];
     var ids: [4]u32 = undefined;
     const k = oracleDrafts(f.tokens.slice()[0], pos, &ids);
+    try verifyGreedy(m, f, out, ids[0 .. k + 1]);
+}
+
+fn verifyGreedy(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut, ids: []const u32) !void {
+    const pos = f.positions.slice()[0];
+    const k: u32 = @intCast(ids.len - 1);
     var g = ops.Graph.init(testing.allocator, trunk.x.s);
     defer g.deinit();
-    const logits = try g.adopt(.{ .ctx = (try verifyRows(m, f, ids[0 .. k + 1])).ctx });
+    const logits = try g.adopt(.{ .ctx = (try verifyRows(m, f, ids)).ctx });
     const arg = try g.astype(try g.argmax(try g.reshape(logits, &.{ @intCast(k + 1), -1 }), -1, false), .int32);
     try mlx.check(mlx.mlx_array_eval(arg));
     const best = mlx.mlx_array_data_int32(arg) orelse return error.NoData;
@@ -881,7 +887,7 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     try testing.expectEqual(1, pair.peer.tensor_slots);
     try testing.expectEqualDeep(dist.TensorDraft.of(x), dist.TensorDraft.of(y));
     try testing.expect(driver.nativeDrafter(x) == &native);
-    try testing.expect(!driver.nativeGroups(x) and !driver.nativeStepGroupAvail(x));
+    try testing.expect(!driver.nativeGroups(x) and !driver.nativeStepGroupAvail(x, 1));
     var want: [12]u32 = undefined;
     try decode(x, false, false, want.len, &.{}, &want);
     oracle = .{ .want = &want, .prompt_len = 6 };
@@ -923,6 +929,59 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     try testing.expect(driver.adoptRetainedFor(x, &.{ 1, 2 }) == null);
 }
 
+const scheduler = @import("../scheduler.zig");
+const registry = @import("../../../host/registry/registry.zig");
+const chatPass = @import("../step.zig").chatPass;
+
+const TensorSchedule = struct {
+    tok: Tokenizer,
+    lm: registry.LoadedModel,
+    sch: scheduler.Scheduler,
+
+    fn init(f: *TensorSchedule, x: *Transformer) !void {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        f.tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+        f.lm = std.mem.zeroInit(registry.LoadedModel, .{ .allocator = a, .id = "test", .state = .ready, .transformer = x, .config = &x.config, .tokenizer = &f.tok });
+        f.sch = std.mem.zeroInit(scheduler.Scheduler, .{
+            .allocator = a,
+            .io = io,
+            .registry = try registry.ModelRegistry.init(a, io, null, 1, 0, null),
+            .kv_quant_config = @import("../transformer.zig").KVQuantConfig.dense,
+            .max_concurrent = 3,
+            .queue_cap = 3,
+        });
+    }
+
+    fn deinit(f: *TensorSchedule) void {
+        _ = @import("../runtime/loop.zig").drainSideQueues(&f.sch);
+        f.sch.cleanup_queue.deinit(testing.allocator);
+        f.sch.decoding.deinit(testing.allocator);
+        f.sch.pending.deinit(testing.allocator);
+        f.sch.registry.deinit();
+        f.tok.deinit();
+    }
+
+    fn requests(f: *TensorSchedule) [2]scheduler.SubmitParams {
+        const first: scheduler.SubmitParams = .{ .model = &f.lm, .prompt_ids = &.{ 3, 7, 1, 12, 30, 5 }, .max_tokens = 12, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{} };
+        var second = first;
+        second.prompt_ids = &.{ 7, 9, 3, 8, 11, 6 };
+        second.max_tokens = 5;
+        return .{ first, second };
+    }
+
+    fn solo(f: *TensorSchedule, p: scheduler.SubmitParams, ids: []u32) !void {
+        const s = try scheduler.submitNow(&f.sch, p);
+        defer scheduler.complete(&f.sch, s);
+        for (0..p.max_tokens + 1) |_| {
+            try testing.expectEqual(.ran, chatPass(&f.sch, .yield));
+            if (s.finished) break;
+        }
+        try testing.expectEqual(p.max_tokens, s.out_buf.items.len);
+        @memcpy(ids[0..p.max_tokens], s.out_buf.items);
+    }
+};
+
 test "dist: a lone tensor native drafter keeps the rounds and accepts of direct decode" {
     try checkSpecYield(.lone);
 }
@@ -940,9 +999,6 @@ test "prefill_interleave: PLD keeps looking up through interleaved ticks with co
 }
 
 fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !void {
-    const scheduler = @import("../scheduler.zig");
-    const registry = @import("../../../host/registry/registry.zig");
-    const chatPass = @import("../step.zig").chatPass;
     const Trace = struct {
         drafts: usize = 0,
         accepted: usize = 0,
@@ -996,29 +1052,18 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
     Trace.host = x.plugin.?.model;
     Trace.ranks = @splat(.{});
 
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const clock = @import("../../../sdk/testing/clock.zig").Frozen.init(io);
-    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
-    defer tok.deinit();
-    const reg = try registry.ModelRegistry.init(a, io, null, 1, 0, null);
-    defer reg.deinit();
-    var lm = std.mem.zeroInit(registry.LoadedModel, .{ .allocator = a, .id = "test", .state = .ready, .transformer = x, .config = &x.config, .tokenizer = &tok });
-    var sch = std.mem.zeroInit(scheduler.Scheduler, .{
-        .allocator = a,
-        .io = if (scenario == .staggered) io else clock.io(),
-        .registry = reg,
-        .kv_quant_config = @import("../transformer.zig").KVQuantConfig.dense,
-        .max_concurrent = 3,
-        .queue_cap = 3,
-    });
-    defer sch.pending.deinit(a);
-    defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
-    defer _ = @import("../runtime/loop.zig").drainSideQueues(&sch);
-    var first: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 3, 7, 1, 12, 30, 5 }, .max_tokens = 12, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{} };
-    first.enable_mtp = scenario == .native_burst or scenario == .lone;
-    first.enable_pld = scenario == .pld_burst;
+    var session: TensorSchedule = undefined;
+    try session.init(x);
+    defer session.deinit();
+    const sch = &session.sch;
+    const clock = @import("../../../sdk/testing/clock.zig").Frozen.init(sch.io);
+    if (scenario != .staggered) sch.io = clock.io();
+    var requests = session.requests();
+    for (&requests) |*p| {
+        p.enable_mtp = scenario == .native_burst or scenario == .lone;
+        p.enable_pld = scenario == .pld_burst;
+    }
+    var first, const second = requests;
     if (scenario == .lone) {
         var want: [12]u32 = undefined;
         try decode(x, false, false, want.len, &.{}, &want);
@@ -1036,11 +1081,11 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
         try testing.expect(expected.drafts > 1 and expected.accepted > 0 and plain > 0);
         for ([_]bool{ false, true }) |interleave| {
             Trace.ranks = @splat(.{});
-            const s = try scheduler.submitNow(&sch, first);
-            defer scheduler.complete(&sch, s);
+            const s = try scheduler.submitNow(sch, first);
+            defer scheduler.complete(sch, s);
             for (0..first.max_tokens + 1) |_| {
-                try testing.expectEqual(.ran, chatPass(&sch, .yield));
-                if (interleave and !s.finished) _ = @import("../prefill_interleave.zig").interleaveDecodeTick(&sch);
+                try testing.expectEqual(.ran, chatPass(sch, .yield));
+                if (interleave and !s.finished) _ = @import("../prefill_interleave.zig").interleaveDecodeTick(sch);
                 if (s.finished) break;
             }
             const gen = &s.legacy_gen.?;
@@ -1052,9 +1097,6 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
         }
         return;
     }
-    var second = first;
-    second.prompt_ids = &.{ 7, 9, 3, 8, 11, 6 };
-    second.max_tokens = 5;
     if (scenario != .staggered) {
         // The pair ticks before the third prompt, then once between its two chunks on the frozen clock.
         const chunk = 32;
@@ -1064,12 +1106,12 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
         third.prompt_ids = &prompt;
         var slots: [3]*scheduler.Slot = undefined;
         var submitted: usize = 0;
-        defer for (slots[0..submitted]) |slot| scheduler.complete(&sch, slot);
+        defer for (slots[0..submitted]) |slot| scheduler.complete(sch, slot);
         for ([_]scheduler.SubmitParams{ first, second, third }) |p| {
-            slots[submitted] = try scheduler.submitNow(&sch, p);
+            slots[submitted] = try scheduler.submitNow(sch, p);
             submitted += 1;
         }
-        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        try testing.expectEqual(.ran, chatPass(sch, .yield));
         try testing.expectEqual(3, sch.decoding.items.len);
         if (scenario == .pld_burst) {
             try testing.expectEqual(0, Trace.ranks[0].batches);
@@ -1088,28 +1130,20 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
         return;
     }
     var want: [2][12]u32 = undefined;
-    for ([_]scheduler.SubmitParams{ first, second }, &want) |p, *ids| {
-        const s = try scheduler.submitNow(&sch, p);
-        defer scheduler.complete(&sch, s);
-        for (0..p.max_tokens + 1) |_| {
-            try testing.expectEqual(.ran, chatPass(&sch, .yield));
-            if (s.finished) break;
-        }
-        try testing.expectEqual(p.max_tokens, s.out_buf.items.len);
-        @memcpy(ids[0..p.max_tokens], s.out_buf.items);
-    }
+    try session.solo(first, &want[0]);
+    try session.solo(second, &want[1]);
     oracle = .{ .want = &want[0], .prompt_len = @intCast(first.prompt_ids.len) };
     defer oracle = .{};
     for ([_]bool{ true, false }) |draft| {
         Trace.ranks = @splat(.{});
         first.enable_mtp = draft;
-        const s = try scheduler.submitNow(&sch, first);
-        defer scheduler.complete(&sch, s);
-        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        const s = try scheduler.submitNow(sch, first);
+        defer scheduler.complete(sch, s);
+        try testing.expectEqual(.ran, chatPass(sch, .yield));
         try testing.expectEqual(@as(usize, @intFromBool(draft)), Trace.ranks[0].drafts);
-        const other = try scheduler.submitNow(&sch, second);
-        defer scheduler.complete(&sch, other);
-        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        const other = try scheduler.submitNow(sch, second);
+        defer scheduler.complete(sch, other);
+        try testing.expectEqual(.ran, chatPass(sch, .yield));
         try testing.expectEqual(2, sch.decoding.items.len);
         try testing.expectEqual(2, pair.loop.worker.states.count());
         try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
@@ -1119,7 +1153,7 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
             try testing.expect(!s.legacy_gen.?.spec_disabled_runtime);
             try testing.expectEqual(2, Trace.ranks[0].drafts);
             try testing.expectEqual(0, Trace.ranks[0].batches);
-            try testing.expectEqual(.ran, chatPass(&sch, .yield));
+            try testing.expectEqual(.ran, chatPass(sch, .yield));
             try testing.expect(s.legacy_gen.?.spec_disabled_runtime);
             try testing.expectEqual(.company, s.legacy_gen.?.spec_disable_reason);
         }
@@ -1132,12 +1166,236 @@ fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !
         // The second request ends first. The remaining slot must keep decoding plain.
         for (0..first.max_tokens) |_| {
             if (s.finished and other.finished) break;
-            try testing.expectEqual(.ran, chatPass(&sch, .yield));
+            try testing.expectEqual(.ran, chatPass(sch, .yield));
             try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
         }
         try testing.expectEqual(if (draft) @as(usize, 2) else 0, Trace.ranks[0].drafts);
         try testing.expectEqualSlices(u32, &want[0], s.out_buf.items);
         try testing.expectEqualSlices(u32, want[1][0..second.max_tokens], other.out_buf.items);
         try testing.expectEqual(0, pair.loop.worker.states.count());
+    }
+}
+
+test "dist: tensor native drafter groups two slots, matches solo greedy and repeats seeded sampling" {
+    const Trace = struct {
+        solo: usize = 0,
+        groups: usize = 0,
+        fused: usize = 0,
+        slots: [2]u32 = @splat(0),
+        starts: [2]u32 = @splat(0),
+        drafts: [2][4]u32 = @splat(@splat(0)),
+        accepted: [2]u32 = @splat(0),
+        positions: [2]u64 = @splat(0),
+        seed: u64 = 0,
+        var host: *anyopaque = undefined;
+        var ranks: [2]@This() = undefined;
+        var decline = false;
+        var wrong: u32 = undefined;
+        fn rank(m: *anyopaque) *@This() {
+            return &ranks[@intFromBool(m != host)];
+        }
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            rank(m).solo += 1;
+            return dStep(m, f, out);
+        }
+        fn run(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32, fused: bool) abi.Verdict {
+            const r = rank(m);
+            if (n != 2) return .refuse(.failed, "wrong group width");
+            r.groups += 1;
+            for (fs[0..n], outs[0..n], 0..) |*f, *out, i| {
+                if (!f.settles_round or f.mode != .verify or f.rows != 1) return .refuse(.failed, "wrong group input");
+                r.slots[i] = f.slots.slice()[0];
+                r.starts[i] = f.positions.slice()[0];
+                r.drafts[i] = @splat(0);
+                const k = @min(f.accept_cap, oracleDrafts(f.tokens.slice()[0], r.starts[i], &r.drafts[i]));
+                if (i == 1 and r.groups == 1) r.drafts[i][1] = wrong;
+                const ids = r.drafts[i][0 .. k + 1];
+                if (fused) {
+                    verifyGreedy(m, f, out, ids) catch return .refuse(.failed, "greedy verify");
+                    r.accepted[i] = out.round.accepted;
+                    r.positions[i] = out.round.position;
+                } else {
+                    out.logits = verifyRows(m, f, ids) catch return .refuse(.failed, "split verify");
+                    out.round = .{ .n = k + 1, .rows = k + 1 };
+                    @memcpy(out.round.tokens[0..ids.len], ids);
+                }
+            }
+            return .ok;
+        }
+        fn stepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            r.fused += 1;
+            if (n != 2) return .refuse(.failed, "wrong fused width");
+            if (fs[1].draft_temperature > 0) {
+                if (fs[1].draft_temperature != 0.75 or fs[1].top_k != 7 or fs[1].top_p != 0.9 or fs[1].min_p != 0.01)
+                    return .refuse(.failed, "sampling filters");
+                r.seed = fs[1].draft_seed;
+            }
+            if (decline) return .refuse(.unsupported, "split");
+            return run(m, fs, outs, n, true);
+        }
+        fn verify(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            return run(m, fs, outs, n, false);
+        }
+        fn finish(m: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            if (!std.mem.eql(u32, &r.slots, slots[0..n])) return .refuse(.failed, "finish order");
+            for (accepted[0..n], outs[0..n], 0..) |a, *out, i| {
+                r.accepted[i] = a;
+                r.positions[i] = r.starts[i] + 1 + a;
+                out.round.position = r.positions[i];
+            }
+            return .ok;
+        }
+    };
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const keyed = env.override(.MLX_SERVE_KEYED_SAMPLING, null);
+    defer keyed.restore();
+    const groups = env.override(.MLX_SERVE_NATIVE_GROUPS, null);
+    defer groups.restore();
+    var native = grouped;
+    native.step = Trace.step;
+    native.verify_group = Trace.verify;
+    native.finish_group = Trace.finish;
+    native.step_group = Trace.stepGroup;
+    var table = grouped_table;
+    table.spec = &.{ .native_drafter = &native };
+    var pair: TensorPair = undefined;
+    try pair.open(&table, true);
+    defer pair.close();
+    const x = &pair.leader.xfm;
+    trunk.x = x;
+    Trace.host = x.plugin.?.model;
+    Trace.ranks = @splat(.{});
+    x.plugin.?.ladder = cheapLadder();
+    var session: TensorSchedule = undefined;
+    try session.init(x);
+    defer session.deinit();
+    const sch = &session.sch;
+    var req = session.requests();
+    var plain: [12]u32 = undefined;
+    try session.solo(req[0], &plain);
+    oracle = .{ .want = &plain, .prompt_len = 6 };
+    defer oracle = .{};
+    var solo: [2][12]u32 = undefined;
+    for (&req, &solo) |*p, *ids| {
+        p.enable_mtp = true;
+        try session.solo(p.*, ids);
+    }
+    try testing.expect(Trace.ranks[0].solo > 1);
+    try testing.expectEqual(0, Trace.ranks[0].fused);
+    try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+
+    Trace.wrong = (solo[1][1] + 1) % 64;
+    var sampled_ids: [5]u32 = undefined;
+    const Arm = enum { fused, split, sampled };
+    for ([_]Arm{ .fused, .split, .sampled }) |arm| for (0..2) |rep| {
+        Trace.decline = arm != .fused;
+        if (arm == .sampled) req[1].sampling = .{ .temperature = 0.75, .top_k = 7, .top_p = 0.9, .min_p = 0.01, .seed = 19 };
+        Trace.ranks = @splat(.{});
+        const a = try scheduler.submitNow(sch, req[0]);
+        defer scheduler.complete(sch, a);
+        const b = try scheduler.submitNow(sch, req[1]);
+        defer scheduler.complete(sch, b);
+        for (0..plain.len) |tick| {
+            if (a.finished and b.finished) break;
+            try testing.expectEqual(.ran, chatPass(sch, .yield));
+            const r = Trace.ranks[0];
+            try testing.expectEqual(r.groups, Trace.ranks[1].groups);
+            try testing.expectEqualDeep(r, Trace.ranks[1]);
+            if (tick == 0) {
+                try testing.expectEqual(1, r.groups);
+                try testing.expectEqual(1, r.fused);
+                if (arm == .sampled) try testing.expect(r.seed != 0) else try testing.expectEqualSlices(u32, &.{ 1, 0 }, &r.accepted);
+            }
+            for ([_]*scheduler.Slot{ a, b }, 0..) |slot, i| {
+                if (slot.finished) continue;
+                const gen = &slot.legacy_gen.?;
+                const st = pair.loop.worker.states.getPtr(gen.ctx.plugin_slot).?;
+                try expectSettled(&gen.ctx);
+                try testing.expectEqual(slot.cache.step, st.pos);
+                for (st.kv.entries) |e| try testing.expectEqual(st.pos, e.offset);
+                if (!a.finished and !b.finished) {
+                    try testing.expectEqual(tick + 1, gen.dspark_group_rounds);
+                    try testing.expectEqual(gen.ctx.plugin_slot, r.slots[i]);
+                    try testing.expectEqual(r.starts[i] + 1 + r.accepted[i], r.positions[i]);
+                    try testing.expectEqual(r.positions[i], st.pos);
+                }
+            }
+        }
+        try testing.expect(Trace.ranks[0].groups >= 2);
+        try testing.expectEqualSlices(u32, &solo[0], a.out_buf.items);
+        if (arm == .sampled and rep == 0) {
+            try testing.expectEqual(sampled_ids.len, b.out_buf.items.len);
+            @memcpy(&sampled_ids, b.out_buf.items);
+        }
+        try testing.expectEqualSlices(u32, if (arm == .sampled) &sampled_ids else solo[1][0..req[1].max_tokens], b.out_buf.items);
+        try testing.expectEqual(0, pair.loop.worker.states.count());
+    };
+}
+
+test "dist: tensor native drafter observes the load width and opt-out on both ranks" {
+    const Trace = struct {
+        var host: *anyopaque = undefined;
+        var groups: [2]u32 = undefined;
+        fn width(_: *anyopaque) callconv(.c) u32 {
+            return 2;
+        }
+        fn stepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            if (n != 2) return .refuse(.failed, "wrong width");
+            groups[@intFromBool(m != host)] += 1;
+            return gStepGroup(m, fs, outs, n);
+        }
+    };
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const groups = env.override(.MLX_SERVE_NATIVE_GROUPS, null);
+    defer groups.restore();
+    var native = grouped;
+    native.step_group = Trace.stepGroup;
+    var table = grouped_table;
+    table.spec = &.{ .native_drafter = &native };
+    var pair: TensorPair = undefined;
+    try pair.open(&table, true);
+    defer pair.close();
+    const x = &pair.leader.xfm;
+    trunk.x = x;
+    Trace.host = x.plugin.?.model;
+    x.plugin.?.ladder = cheapLadder();
+    try testing.expectEqual(16, driver.nativeGroupWidth(x));
+    native.group_width = Trace.width;
+    try testing.expectEqual(2, driver.nativeGroupWidth(x));
+    var session: TensorSchedule = undefined;
+    try session.init(x);
+    defer session.deinit();
+    const sch = &session.sch;
+    var p = session.requests()[0];
+    var want: [12]u32 = undefined;
+    try session.solo(p, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    p.enable_mtp = true;
+    for ([_]bool{ true, false }) |enabled| {
+        Trace.groups = @splat(0);
+        for ([_]*Transformer{ x, &pair.follower.xfm }) |t| t.config.plugin.?.parsed.caps.tensor_native_drafter = enabled;
+        try testing.expectEqual(enabled, driver.nativeGroups(x));
+        const first = try scheduler.submitNow(sch, p);
+        defer scheduler.complete(sch, first);
+        const second = try scheduler.submitNow(sch, p);
+        defer scheduler.complete(sch, second);
+        try testing.expectEqual(.ran, chatPass(sch, .yield));
+        const third = try scheduler.submitNow(sch, p);
+        defer scheduler.complete(sch, third);
+        for (0..want.len + 1) |tick| {
+            if (first.finished and second.finished and third.finished) break;
+            try testing.expectEqual(.ran, chatPass(sch, .yield));
+            try testing.expectEqual(Trace.groups[0], Trace.groups[1]);
+            if (enabled and tick == 1) {
+                for ([_]*scheduler.Slot{ first, second, third }) |slot| try testing.expectEqual(.company, slot.legacy_gen.?.spec_disable_reason);
+            }
+        }
+        try testing.expectEqual(if (enabled) @as(u32, 2) else 0, Trace.groups[0]);
+        for ([_]*scheduler.Slot{ first, second, third }) |slot| try testing.expectEqualSlices(u32, &want, slot.out_buf.items);
     }
 }

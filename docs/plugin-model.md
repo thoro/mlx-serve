@@ -113,16 +113,19 @@ requests with media (including M-RoPE), a runtime LoRA adapter, GLP steering or 
 unsupported feature. This applies with or without `Caps.tensor_batched`.
 
 Tensor groups disable native drafting by default. To opt in, set `Caps.tensor_native_drafter` and load the same
-active stages on every rank. A round covers one slot. With `Caps.tensor_batched` and `Caps.batches_decode`,
-plain requests still batch. On the second consecutive tick with another request decoding on the same model,
-rank zero moves the drafting slot to plain decode for the rest of the request. Follow the slot IDs in each
-forward, including `.batched_rows`. Without batched decode the host serves one request at a time.
+active stages and hooks on every rank. Without batched decode the host serves one request at a time.
+For a single slot, use `NativeDrafter.step` (`.decode`) for greedy requests and `verify` (`.verify`) and
+`finish` for sampling. Rank zero chooses the accepted count for each open verify.
 
-Each rank gets the same slot, token, position and draft inputs. For greedy requests, run draft and verify inside
-`NativeDrafter.step` (`.decode`) and return the same committed tokens and next token on every rank. For sampling,
-implement `verify` (`.verify`) and `finish`. Rank zero chooses how many drafts to keep and sends that count to
-every rank. Rewind plugin state to the committed position. The host trims its caches and releases each slot
-on all ranks. Group hooks stay off.
+With tensor batching, supply `verify_group` and `finish_group` to verify several slots together. Rank zero picks
+up to `group_width` slots (at most 16). Each rank receives the same ordered one-row `.verify` inputs with its
+own cache handles. Return identical draft IDs and evaluate the same collectives. Rank zero sends the accepted
+counts in slot order. Rewind plugin state to each committed position. The host trims its caches on every rank.
+
+An optional `step_group` executes the whole round on every rank. Use the supplied sampling filters and seeds
+to reproduce the same committed IDs, counts and next tokens. To fall back to split verify and finish, return
+`unsupported` on all ranks before changing state. Without a group partner or above the width limit, the
+existing scheduler can switch a drafting slot to plain batched decode on its second tick with company.
 
 For examples of the hooks a model family uses, see `src/plugins/<similar family>/AGENTS.md` in the repo
 and [recipes/add-a-model.md](recipes/add-a-model.md).

@@ -179,8 +179,8 @@ pub const Caps = packed struct(u64) {
     /// On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`.
     /// See `DistHooks` for the per-rank contract. Older plugins keep one live request.
     tensor_batched: bool = false,
-    /// Run the native drafter on every tensor rank, one slot per round. All ranks must load the same
-    /// stages and agree on the verified IDs and greedy result. Rank zero chooses the sampled accept count.
+    /// Run the native drafter on every tensor rank. All ranks must load the same stages and hooks.
+    /// With tensor batching, the host can group rounds through NativeDrafter (see DistHooks).
     tensor_native_drafter: bool = false,
     _: u23 = 0,
 };
@@ -1443,11 +1443,14 @@ pub const DistOps = extern struct {
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. Prompt resume and grouped verify stay off.
+/// step. This protocol covers plain text prefill and decode. Prompt resume stays off.
 ///
-/// With `Caps.tensor_native_drafter`, every rank runs `NativeDrafter.step` or the same `verify` and `finish` pair
-/// for one slot. Only rank zero samples. With batched decode, a drafting slot switches to plain decode for
-/// the rest of the request on its second consecutive tick with company. Follow rank zero's forward mode and slots.
+/// With `Caps.tensor_native_drafter`, every rank runs `NativeDrafter.step` or `verify` and `finish` for one slot.
+/// With tensor batching and both group hooks, rank zero can send several slots in order to `verify_group`.
+/// Return identical verified IDs. Rank zero chooses each accepted count for `finish_group` on all ranks.
+///
+/// Optional `step_group` must reproduce rank zero's committed blocks from the same inputs and seeds on every
+/// rank, or all ranks must return `unsupported` before changing state. Rewind each slot to its own prefix.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

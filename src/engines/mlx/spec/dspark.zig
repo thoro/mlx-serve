@@ -337,7 +337,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var typical = false;
     for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
-    if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
+    if (!typical and plugin_driver.nativeStepGroupAvail(xfm, m)) {
         var step_asks = asks;
         var copy_slices: [max][]const u32 = @splat(&.{});
         for (gens, allocs, 0..) |gen, alloc, i| {
@@ -549,7 +549,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm, 1)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
             if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |match| {

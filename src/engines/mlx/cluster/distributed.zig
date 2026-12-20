@@ -589,6 +589,7 @@ pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
 pub const OP_PLUGIN_TP_MASK = wire.op("plugin_tp_mask");
 pub const OP_PLUGIN_TP_DRAFT = wire.op("plugin_tp_draft");
 pub const OP_PLUGIN_TP_COMMIT = wire.op("plugin_tp_commit");
+pub const OP_PLUGIN_TP_GROUP_COMMIT = wire.op("plugin_tp_group_commit");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -938,7 +939,7 @@ pub const Peer = struct {
     selected: u32 = 0,
     draft: TensorDraft = .{},
     draft_mask_sent: bool = false,
-    verified: abi.Round = .{},
+    verified: [max_tensor_group]abi.Round = undefined,
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
 
@@ -1031,7 +1032,7 @@ pub const Peer = struct {
                 }
                 return error.DistWorkerLoadFailed;
             }
-            if (self.mode == .tensor and (m[6] != self.draft.stages or m[7] != @intFromBool(self.draft.split))) {
+            if (self.mode == .tensor and (m[6] != self.draft.stages or m[7] != self.draft.flags())) {
                 self.failed = true;
                 log.err("[dist] worker rank {d} loaded a different native drafter\n", .{k});
                 return error.DistWorkerLoadFailed;
@@ -2812,11 +2813,24 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
 pub const TensorDraft = struct {
     stages: u32 = 0,
     split: bool = false,
+    groups: bool = false,
+    fused: bool = false,
+
+    fn flags(d: TensorDraft) i32 {
+        return @as(i32, @intFromBool(d.split)) | (@as(i32, @intFromBool(d.groups)) << 1) | (@as(i32, @intFromBool(d.fused)) << 2);
+    }
 
     pub fn of(xfm: *const Transformer) TensorDraft {
         if (!xfm.config.caps().tensor_native_drafter) return .{};
         const stages = plugin_driver.nativeStages(xfm);
-        return .{ .stages = stages, .split = stages != 0 and plugin_driver.nativeSplit(xfm) };
+        if (stages == 0) return .{};
+        const groups = plugin_driver.nativeGroupHooks(xfm, true);
+        return .{
+            .stages = stages,
+            .split = plugin_driver.nativeSplit(xfm),
+            .groups = groups,
+            .fused = groups and plugin_driver.nativeStepGroupAvail(xfm, 2),
+        };
     }
 };
 
@@ -2830,11 +2844,26 @@ fn sendDraft(self: *Peer, msg: Msg, body: []const i32) !void {
     self.exchanges += 1;
 }
 
-const DraftFlags = packed struct(i32) {
-    verify: bool,
-    packed_reads: bool,
-    packed_verify: bool,
-    _: u29 = 0,
+pub const max_tensor_group = @import("../spec/dspark_group.zig").MAX_SLOTS;
+
+/// One header followed by this slot's stop IDs, copy IDs and timing ladder, all in 32-bit words.
+const DraftLane = extern struct {
+    slot: u32,
+    pos: u32,
+    token: u32,
+    cap: u32,
+    stops: u32,
+    copy: u32,
+    ms: u32,
+    packed_reads: u32,
+    packed_verify: u32,
+    temperature: f32,
+    seed: [2]u32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+
+    const words = @sizeOf(DraftLane) / @sizeOf(i32);
 };
 
 /// The model's reserved-token mask is fixed at load. Workers have no tokenizer to derive it from.
@@ -2850,27 +2879,44 @@ fn sendDraftMask(self: *Peer, mask: mlx.mlx_array) !void {
     self.draft_mask_sent = true;
 }
 
-pub fn broadcastPluginTpDraft(self: *Peer, f: *const abi.Forward, ctx: *const ForwardCtx) !void {
-    if (f.adapter_id != 0 or f.glp or f.ablation != null) return error.PluginForwardUnsupported;
-    if (f.suppress_mask.ctx != null and !self.draft_mask_sent) try sendDraftMask(self, .{ .ctx = f.suppress_mask.ctx });
-    const flags: DraftFlags = .{ .verify = f.mode == .verify, .packed_reads = ctx.kv_attn_fused, .packed_verify = ctx.kv_attn_verify_fused };
-    const stops = f.stop_ids.slice();
-    const copy = f.draft_ids.slice();
-    const ms = f.round_ms.slice();
-    var buf: [3 * abi.max_round_tokens]i32 = undefined;
-    const len = 4 + stops.len + copy.len + ms.len;
+pub fn broadcastPluginTpDraft(self: *Peer, fs: []const abi.Forward, ctxs: []const *ForwardCtx, split: bool) !void {
+    if (fs.len == 0 or fs.len > max_tensor_group or fs.len > self.tensor_slots) return error.DistBadMessage;
+    var len: usize = 0;
+    for (fs, ctxs) |f, ctx| {
+        if (ctx.adapter_id != 0 or ctx.glp or ctx.ablation != null) return error.PluginForwardUnsupported;
+        len += DraftLane.words + f.stop_ids.len + f.draft_ids.len + f.round_ms.len;
+    }
+    const mask = fs[0].suppress_mask;
+    if (mask.ctx != null and !self.draft_mask_sent) try sendDraftMask(self, .{ .ctx = mask.ctx });
+    var buf: [max_tensor_group * (DraftLane.words + 2 * abi.max_round_tokens)]i32 = undefined;
     const body = if (len <= buf.len) buf[0..len] else try std.heap.c_allocator.alloc(i32, len);
     defer if (len > buf.len) std.heap.c_allocator.free(body);
-    body[0] = @bitCast(flags);
-    body[1] = @bitCast(f.draft_temperature);
-    body[2..4].* = @bitCast(f.draft_seed);
-    @memcpy(body[4..][0..stops.len], @as([]const i32, @ptrCast(stops)));
-    @memcpy(body[4 + stops.len ..][0..copy.len], @as([]const i32, @ptrCast(copy)));
-    @memcpy(body[len - ms.len ..], @as([]const i32, @ptrCast(ms)));
-    try sendDraft(self, .{
-        OP_PLUGIN_TP_DRAFT,     @bitCast(f.slots.slice()[0]), @bitCast(f.positions.slice()[0]), @bitCast(f.tokens.slice()[0]),
-        @intCast(f.accept_cap), @intCast(stops.len),          @intCast(copy.len),               @intCast(ms.len),
-    }, body);
+    var tail = body;
+    for (fs, ctxs) |f, ctx| {
+        const h: *DraftLane = @ptrCast(tail.ptr);
+        h.* = .{
+            .slot = f.slots.slice()[0],
+            .pos = f.positions.slice()[0],
+            .token = f.tokens.slice()[0],
+            .cap = f.accept_cap,
+            .stops = @intCast(f.stop_ids.len),
+            .copy = @intCast(f.draft_ids.len),
+            .ms = @intCast(f.round_ms.len),
+            .packed_reads = @intFromBool(ctx.kv_attn_fused),
+            .packed_verify = @intFromBool(ctx.kv_attn_verify_fused),
+            .temperature = f.draft_temperature,
+            .seed = @bitCast(f.draft_seed),
+            .top_k = f.top_k,
+            .top_p = f.top_p,
+            .min_p = f.min_p,
+        };
+        tail = tail[DraftLane.words..];
+        inline for (.{ f.stop_ids.slice(), f.draft_ids.slice(), f.round_ms.slice() }) |xs| {
+            @memcpy(tail[0..xs.len], @as([]const i32, @ptrCast(xs)));
+            tail = tail[xs.len..];
+        }
+    }
+    try sendDraft(self, .{ OP_PLUGIN_TP_DRAFT, @intCast(fs.len), @intFromBool(split), @intCast(len), 0, 0, 0, 0 }, body);
 }
 
 /// Greedy steps have already committed locally. A sampled verify is still open until this count arrives.
@@ -2880,6 +2926,21 @@ pub fn broadcastPluginTpCommit(self: *Peer, r: *const abi.Round, accepted: u32) 
     const ids: []const i32 = @ptrCast(r.tokens[0..r.n]);
     if (ids.len <= 3) @memcpy(msg[5..][0..ids.len], ids);
     try sendDraft(self, msg, if (ids.len <= 3) &.{} else ids);
+}
+
+/// A split commit names every verified ID, including rejected drafts. A fused hook returns only the kept prefix.
+pub fn broadcastPluginTpGroupCommit(self: *Peer, results: []const abi.Round, accepted: ?[]const u32) !void {
+    var buf: [max_tensor_group * (4 + abi.max_round_tokens)]i32 = undefined;
+    var at: usize = 0;
+    for (results, 0..) |r, k| {
+        const keep = if (accepted) |counts| counts[k] else r.accepted;
+        if (keep >= r.n) return error.DistBadMessage;
+        buf[at..][0..4].* = .{ @intCast(keep), @intCast(r.n), @bitCast(r.next_token), @bitCast(r.rows) };
+        at += 4;
+        @memcpy(buf[at..][0..r.n], @as([]const i32, @ptrCast(r.tokens[0..r.n])));
+        at += r.n;
+    }
+    try sendDraft(self, .{ OP_PLUGIN_TP_GROUP_COMMIT, @intCast(results.len), @intFromBool(accepted != null), @intCast(at), 0, 0, 0, 0 }, buf[0..at]);
 }
 
 const TensorWorker = struct {
@@ -2893,9 +2954,10 @@ const TensorWorker = struct {
     newest: u32 = 0,
     legacy_pos: usize = 0,
     drafter: ?*Transformer = null,
-    // A verify can keep its cache handle until finish. Only one generation may have a round open.
-    draft_ctx: ForwardCtx = undefined,
-    open: ?abi.Round = null,
+    // The plugin can hold each cache handle from verify through finish.
+    draft_ctx: [max_tensor_group]ForwardCtx = undefined,
+    open: [max_tensor_group]abi.Round = undefined,
+    n_open: usize = 0,
     split: bool = false,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
 
@@ -2944,10 +3006,12 @@ const TensorWorker = struct {
             if (m[1] <= 0 or m[1] > self.config.vocab_size) return error.DistBadMessage;
             return @intCast((@as(u32, @intCast(m[1])) + 3) / 4);
         }
-        if (m[0] == OP_PLUGIN_TP_DRAFT) {
-            if (m[4] < 0 or m[4] >= abi.max_round_tokens or m[5] < 0 or m[6] < 0 or m[6] >= abi.max_round_tokens or m[7] < 0 or m[7] > abi.max_round_tokens)
+        if (m[0] == OP_PLUGIN_TP_DRAFT or m[0] == OP_PLUGIN_TP_GROUP_COMMIT) {
+            if (m[1] < 1 or m[1] > max_tensor_group or m[1] > self.limit or m[2] < 0 or m[2] > 1 or m[3] <= 0)
                 return error.DistBadMessage;
-            return std.math.cast(c_int, 4 + @as(i64, m[5]) + m[6] + m[7]) orelse error.DistBadMessage;
+            if (m[0] == OP_PLUGIN_TP_GROUP_COMMIT and (m[1] < 2 or m[3] > m[1] * (4 + abi.max_round_tokens)))
+                return error.DistBadMessage;
+            return m[3];
         }
         if (m[0] == OP_PLUGIN_TP_COMMIT) {
             if (m[1] < 0 or m[1] >= m[2] or m[2] > abi.max_round_tokens) return error.DistBadMessage;
@@ -2969,7 +3033,10 @@ const TensorWorker = struct {
                     self.selected = gen;
                 } else {
                     if (self.selected == gen) self.selected = 0;
-                    if (self.open != null and self.draft_ctx.plugin_slot == gen) self.open = null;
+                    for (self.draft_ctx[0..self.n_open]) |*ctx| if (ctx.plugin_slot == gen) {
+                        self.n_open = 0;
+                        break;
+                    };
                     if (self.states.fetchRemove(gen)) |e| {
                         var st = e.value;
                         self.drop(gen, &st);
@@ -2982,7 +3049,7 @@ const TensorWorker = struct {
                 xfm.suppress_mask = mlx.mlx_array_new_data(body.ptr, &.{m[1]}, 1, .bool_);
             },
             OP_PLUGIN_TP_DRAFT => try self.draft(m, body),
-            OP_PLUGIN_TP_COMMIT => try self.commit(m, body),
+            OP_PLUGIN_TP_COMMIT, OP_PLUGIN_TP_GROUP_COMMIT => try self.commit(m, body),
             OP_PLUGIN_TP_BATCH => try self.batch(m, body),
             OP_PLUGIN_TP => try self.single(m, body),
             else => return error.DistBadMessage,
@@ -2991,59 +3058,111 @@ const TensorWorker = struct {
 
     fn draft(self: *TensorWorker, m: Msg, body: []const i32) !void {
         const xfm = self.drafter orelse return error.DistBadMessage;
-        const gen: u32 = @bitCast(m[1]);
-        const st = self.states.getPtr(gen) orelse return error.DistBadMessage;
-        const pos: u32 = @bitCast(m[2]);
-        if (st.pos != pos or self.open != null) return error.DistPeerDiverged;
-        const flags: DraftFlags = @bitCast(body[0]);
-        const stops: usize = @intCast(m[5]);
-        const copy: usize = @intCast(m[6]);
-        const ask: plugin_driver.RoundAsk = .{
-            .cap = @intCast(m[4]),
-            .stops = @ptrCast(body[4..][0..stops]),
-            .copy = @ptrCast(body[4 + stops ..][0..copy]),
-            .round_ms = @ptrCast(body[4 + stops + copy ..]),
-            .law = .{ .temperature = @bitCast(body[1]), .seed = @bitCast(body[2..4].*) },
-        };
-        // A module-owned cache has no layer zero to advance its step on the prompt.
-        st.kv.step = pos;
-        self.draft_ctx = .{
-            .cache = &st.kv,
-            .moe_seq_offset = &st.pos,
-            .ssm_entries = st.ssm,
-            .capture_hidden = null,
-            .vision_embeddings = null,
-            .plugin_slot = gen,
-            .kv_attn_fused = flags.packed_reads,
-            .kv_attn_verify_fused = flags.packed_verify,
-        };
-        try @import("../plugin/settle.zig").activate(xfm, &self.draft_ctx);
-        const t1: u32 = @bitCast(m[3]);
-        self.split = flags.verify;
-        if (flags.verify) {
-            if (!plugin_driver.nativeSplit(xfm)) return error.DistBadMessage;
-            const v = try plugin_driver.nativeVerify(xfm, &self.draft_ctx, t1, ask);
-            defer _ = mlx.mlx_array_free(v.logits);
-            defer if (v.law.ctx != null) {
-                _ = mlx.mlx_array_free(v.law);
+        if (self.n_open != 0) return error.DistPeerDiverged;
+        const n: usize = @intCast(m[1]);
+        self.split = m[2] != 0;
+        var ctxs: [max_tensor_group]*ForwardCtx = undefined;
+        var t1s: [max_tensor_group]u32 = undefined;
+        var asks: [max_tensor_group]plugin_driver.RoundAsk = undefined;
+        var tail = body;
+        for (0..n) |k| {
+            if (tail.len < DraftLane.words) return error.DistBadMessage;
+            const h: *const DraftLane = @ptrCast(tail.ptr);
+            tail = tail[DraftLane.words..];
+            const len = @as(usize, h.stops) + h.copy + h.ms;
+            if (len > tail.len or h.cap >= abi.max_round_tokens or h.copy >= abi.max_round_tokens or h.ms > abi.max_round_tokens)
+                return error.DistBadMessage;
+            const st = self.states.getPtr(h.slot) orelse return error.DistBadMessage;
+            if (st.pos != h.pos) return error.DistPeerDiverged;
+            for (ctxs[0..k]) |prev| if (prev.plugin_slot == h.slot) return error.DistBadMessage;
+            // A module-owned cache has no layer zero to advance its step on the prompt.
+            st.kv.step = h.pos;
+            self.draft_ctx[k] = .{
+                .cache = &st.kv,
+                .moe_seq_offset = &st.pos,
+                .ssm_entries = st.ssm,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .plugin_slot = h.slot,
+                .kv_attn_fused = h.packed_reads != 0,
+                .kv_attn_verify_fused = h.packed_verify != 0,
             };
-            try v.eval();
-            self.open = v.round;
-        } else {
-            self.open = try plugin_driver.nativeRound(xfm, &self.draft_ctx, t1, ask);
+            ctxs[k] = &self.draft_ctx[k];
+            t1s[k] = h.token;
+            asks[k] = .{
+                .cap = h.cap,
+                .stops = @ptrCast(tail[0..h.stops]),
+                .copy = @ptrCast(tail[h.stops..][0..h.copy]),
+                .round_ms = @ptrCast(tail[len - h.ms .. len]),
+                .law = .{ .temperature = h.temperature, .seed = @bitCast(h.seed) },
+                .top_k = h.top_k,
+                .top_p = h.top_p,
+                .min_p = h.min_p,
+            };
+            tail = tail[len..];
         }
+        if (tail.len != 0) return error.DistBadMessage;
+        for (ctxs[0..n]) |ctx| try @import("../plugin/settle.zig").activate(xfm, ctx);
+        if (n == 1) {
+            if (self.split) {
+                if (!plugin_driver.nativeSplit(xfm)) return error.DistBadMessage;
+                const v = try plugin_driver.nativeVerify(xfm, ctxs[0], t1s[0], asks[0]);
+                defer _ = mlx.mlx_array_free(v.logits);
+                defer if (v.law.ctx != null) {
+                    _ = mlx.mlx_array_free(v.law);
+                };
+                try v.eval();
+                self.open[0] = v.round;
+            } else self.open[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]);
+        } else {
+            if (!plugin_driver.nativeGroupHooks(xfm, true) or (!self.split and !plugin_driver.nativeStepGroupAvail(xfm, n)))
+                return error.DistBadMessage;
+            if (self.split) {
+                var verified: [max_tensor_group]plugin_driver.Verified = undefined;
+                try plugin_driver.nativeVerifyGroup(xfm, ctxs[0..n], t1s[0..n], asks[0..n], verified[0..n]);
+                defer for (verified[0..n]) |v| {
+                    _ = mlx.mlx_array_free(v.logits);
+                    if (v.law.ctx != null) _ = mlx.mlx_array_free(v.law);
+                };
+                try plugin_driver.evalVerifiedGroup(verified[0..n], self.open[0..n]);
+            } else {
+                plugin_driver.nativeStepGroup(xfm, ctxs[0..n], t1s[0..n], asks[0..n], self.open[0..n]) catch |err| switch (err) {
+                    error.PluginStepGroupUnsupported => return, // Rank zero will send a split verify.
+                    else => return err,
+                };
+            }
+        }
+        self.n_open = n;
     }
 
     fn commit(self: *TensorWorker, m: Msg, body: []const i32) !void {
-        const r = self.open orelse return error.DistBadMessage;
-        const accepted: u32 = @intCast(m[1]);
-        const ids = if (body.len == 0) m[5..][0..@intCast(m[2])] else body;
-        if (!std.mem.eql(u32, r.tokens[0..r.n], @ptrCast(ids)) or r.rows != @as(u32, @bitCast(m[4])))
-            return error.DistPeerDiverged;
+        const group = m[0] == OP_PLUGIN_TP_GROUP_COMMIT;
+        const n: usize = if (group) @intCast(m[1]) else 1;
+        if (n != self.n_open or (group and self.split != (m[2] != 0))) return error.DistPeerDiverged;
+        var ctxs: [max_tensor_group]*ForwardCtx = undefined;
+        var accepted: [max_tensor_group]u32 = undefined;
+        var tail = body;
+        for (self.open[0..n], 0..) |r, k| {
+            if (group and tail.len < 4) return error.DistBadMessage;
+            const h = if (group) tail[0..4].* else m[1..5].*;
+            if (group) tail = tail[4..];
+            if (h[1] != r.n or r.rows != @as(u32, @bitCast(h[3]))) return error.DistPeerDiverged;
+            if (h[0] < 0 or h[0] >= h[1]) return error.DistBadMessage;
+            if (!group and r.n <= 3) tail = m[5..][0..r.n];
+            if (tail.len < r.n) return error.DistBadMessage;
+            if (!std.mem.eql(u32, r.tokens[0..r.n], @ptrCast(tail[0..r.n]))) return error.DistPeerDiverged;
+            tail = tail[r.n..];
+            accepted[k] = @intCast(h[0]);
+            ctxs[k] = &self.draft_ctx[k];
+            if (!self.split and (r.accepted != accepted[k] or r.next_token != @as(u32, @bitCast(h[2])))) return error.DistPeerDiverged;
+        }
+        if (tail.len != 0) return error.DistBadMessage;
         if (self.split) {
-            _ = try plugin_driver.nativeFinish(self.drafter.?, &self.draft_ctx, accepted);
-        } else if (r.accepted != accepted or r.next_token != @as(u32, @bitCast(m[3]))) return error.DistPeerDiverged;
-        self.open = null;
+            if (group) {
+                try plugin_driver.nativeFinishGroup(self.drafter.?, ctxs[0..n], accepted[0..n]);
+            } else _ = try plugin_driver.nativeFinish(self.drafter.?, ctxs[0], accepted[0]);
+        }
+        self.n_open = 0;
     }
 
     fn single(self: *TensorWorker, m: Msg, body: []const i32) !void {
@@ -3173,7 +3292,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const draft = TensorDraft.of(&xfm);
-    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, @intCast(draft.stages), @intFromBool(draft.split) }, 0);
+    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, @intCast(draft.stages), draft.flags() }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var worker: TensorWorker = .{
@@ -4918,7 +5037,8 @@ test "dist: tensor native drafter detects a different committed token on the wor
     var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .split_link = loop.link() };
     var r: abi.Round = .{ .n = 2, .accepted = 1, .next_token = 42, .rows = 4 };
     r.tokens[0..2].* = .{ 5, 7 };
-    loop.worker.open = r;
+    loop.worker.open[0] = r;
+    loop.worker.n_open = 1;
     r.tokens[1] += 1;
     try std.testing.expectError(error.DistPeerDiverged, broadcastPluginTpCommit(&host, &r, 1));
     try std.testing.expect(host.failed and !host.ready);
@@ -5269,4 +5389,27 @@ test "dist: tensor admission keeps a plugin's native drafter on one device" {
     try std.testing.expect(plugin_driver.nativeDrafter(&xfm) == null);
     host.tensor_slots = 2;
     try std.testing.expect(plugin_driver.nativeDrafter(&xfm) == null);
+}
+
+test "dist: tensor native drafter detects a rejected draft or a fused accept that differs in the second slot" {
+    var loop: TensorLoopback = .{ .worker = .{
+        .allocator = std.testing.allocator,
+        .config = undefined,
+        .bound = undefined,
+        .s = undefined,
+        .base = undefined,
+        .limit = 2,
+    } };
+    defer loop.deinit();
+    const counts = [_]u32{ 1, 0 };
+    for ([_]bool{ true, false }) |split| {
+        var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .split_link = loop.link() };
+        var results: [2]abi.Round = @splat(.{ .n = 2, .rows = 3, .accepted = 1 });
+        loop.worker.split = split;
+        loop.worker.n_open = 2;
+        loop.worker.open[0..2].* = results;
+        if (split) results[1].tokens[1] += 1 else loop.worker.open[1].accepted = 0;
+        try std.testing.expectError(error.DistPeerDiverged, broadcastPluginTpGroupCommit(&host, &results, if (split) &counts else null));
+        try std.testing.expect(host.failed and !host.ready);
+    }
 }
