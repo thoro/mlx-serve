@@ -248,6 +248,13 @@ pub fn Table(comptime D: type) type {
 
         pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
             const m: *Loaded(D) = @ptrCast(@alignCast(mp));
+            // The group requests logits in lockstep. Only rank zero holds the untied head.
+            if (m.base.tp.rank != 0) {
+                var worker = f.*;
+                worker.logits = .none;
+                worker.want_hidden = true;
+                return run_mod.tableForward(D, &m.base, &worker, out);
+            }
             return run_mod.tableForward(D, &m.base, f, out);
         }
 
@@ -365,7 +372,7 @@ test "llama pipeline: two and three Macs' spans, driven stage by stage, give one
 
         fn load(r: *@This(), d: *const abi.PackDir, json: []const u8, span: ?*const abi.LayerSpan, st: mlx.mlx_stream) !void {
             if (!table.parse(d, .of(json), .of(""), span, false, &r.parsed).isOk()) return error.ParseFailed;
-            r.res = try testWeights(testing.allocator, layers);
+            r.res = try testWeights(testing.allocator, layers, false);
             const src = r.res.source();
             var why: Verdict = .{};
             r.m = table.load(&.{ .model_dir = .of("/tmp/llama-pp"), .dir = d, .parsed = &r.parsed, .stream = .{ .ctx = st.ctx }, .stream_kind = .cpu, .weights = &src }, &why) orelse return error.LoadFailed;
@@ -504,7 +511,7 @@ test "llama loader TP refusal: fp8_block128 and fp8_rows projections return Dist
 
 /// A llama pack of `layers` layers (width 128, 8 heads over 4 KV heads, biased q/k/v, an untied head): seeded f32
 /// tensors, for one rank's load.
-fn testWeights(al: std.mem.Allocator, layers: usize) !@import("../../sdk/weights/resident.zig").Resident {
+fn testWeights(al: std.mem.Allocator, layers: usize, comptime exact: bool) !@import("../../sdk/weights/resident.zig").Resident {
     const Resident = @import("../../sdk/weights/resident.zig").Resident;
     const Weights = @import("../../sdk/weights/resident.zig").Weights;
 
@@ -520,6 +527,13 @@ fn testWeights(al: std.mem.Allocator, layers: usize) !@import("../../sdk/weights
             var rng = std.Random.DefaultPrng.init(sd.*);
             sd.* += 1;
             for (buf) |*x| x.* = (rng.random().float(f32) * 2.0 - 1.0) * scale;
+            // One seeded term per output keeps split reductions independent of the BLAS summation order.
+            if (exact and shape.len == 2 and !std.mem.eql(u8, name, "model.embed_tokens.weight")) {
+                const width: usize = @intCast(shape[1]);
+                for (buf, 0..) |*x, i| {
+                    if (i % width != (13 * (i / width) + 7) % width) x.* = 0;
+                }
+            }
             const arr = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
             try mlx.check(mlx.mlx_array_eval(arr));
             try m.map.put(try a.dupe(u8, name), arr);
@@ -557,8 +571,15 @@ fn testWeights(al: std.mem.Allocator, layers: usize) !@import("../../sdk/weights
 }
 
 test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode, batched_rows, verify, worker untied head release)" {
+    try tensorParity(false);
+}
+
+test "llama table TP2 & TP4 tensor batch keeps three mixed positions in slot order" {
+    try tensorParity(true);
+}
+
+fn tensorParity(comptime exact: bool) !void {
     const testing = std.testing;
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const tp_test = @import("../../sdk/bases/tp_test.zig");
     const test_cache = @import("../../sdk/testing/cache_ops.zig");
     const parity = @import("../../sdk/testing/parity.zig");
@@ -578,7 +599,7 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
     defer table.free_parsed(&parsed);
 
     // Load TP1 reference model through `table.load`.
-    var ref_res = try testWeights(testing.allocator, 2);
+    var ref_res = try testWeights(testing.allocator, 2, exact);
     defer ref_res.deinit();
     const ref_src = ref_res.source();
     var why: Verdict = .{};
@@ -602,7 +623,7 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
         defer for (0..loaded_n) |r| table.unload(models[r]);
         var dops: [4]abi.DistOps = undefined;
         for (0..n_ranks) |r| {
-            var res = try testWeights(testing.allocator, 2);
+            var res = try testWeights(testing.allocator, 2, exact);
             defer res.deinit();
             const src = res.source();
             dops[r] = mg.distOps(@intCast(r));
@@ -632,13 +653,18 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
         defer ref_c0.deinit();
         var ref_c1 = try test_cache.TestCache.init(testing.allocator, 2);
         defer ref_c1.deinit();
+        var ref_c2 = try test_cache.TestCache.init(testing.allocator, 2);
+        defer ref_c2.deinit();
+        var rc2: [4]test_cache.TestCache = undefined;
         var rc0: [4]test_cache.TestCache = undefined;
         var rc1: [4]test_cache.TestCache = undefined;
         for (0..n_ranks) |r| {
+            rc2[r] = try test_cache.TestCache.init(testing.allocator, 2);
             rc0[r] = try test_cache.TestCache.init(testing.allocator, 2);
             rc1[r] = try test_cache.TestCache.init(testing.allocator, 2);
         }
         defer for (0..n_ranks) |r| {
+            rc2[r].deinit();
             rc0[r].deinit();
             rc1[r].deinit();
         };
@@ -648,15 +674,17 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
             .{ .tokens = &.{ 1, 4, 9, 16 }, .mode = .prefill, .logits = .last_row, .slot = 0 },
             .{ .tokens = &.{ 2, 5, 8 }, .mode = .prefill, .logits = .last_row, .slot = 1 },
             .{ .tokens = &.{25}, .mode = .decode, .logits = .last_row, .slot = 0 },
-            .{ .tokens = &.{ 27, 31 }, .mode = .batched_rows, .logits = .all_rows, .slot = 2 },
+            .{ .tokens = &.{ 8, 6 }, .mode = .prefill, .logits = .last_row, .slot = 3 },
+            .{ .tokens = &.{ 27, 31, 12 }, .mode = .batched_rows, .logits = .all_rows, .slot = 2 },
             .{ .tokens = &.{ 33, 35, 39 }, .mode = .verify, .logits = .all_rows, .slot = 0 },
         }) |st| {
-            var ref_cs = [_]abi.Handle{ ref_c0.handle(), ref_c1.handle() };
-            var ref_one = [_]abi.Handle{if (st.slot == 1) ref_c1.handle() else ref_c0.handle()};
-            const sids_b = [_]u32{ 1, 2 };
-            const sids_1 = [_]u32{if (st.slot == 1) 2 else 1};
-            const ref_pos_b = [_]u32{ @intCast(ref_c0.layers[0].rows), @intCast(ref_c1.layers[0].rows) };
-            const ref_pos_1 = [_]u32{@intCast(if (st.slot == 1) ref_c1.layers[0].rows else ref_c0.layers[0].rows)};
+            const ref_single = if (st.slot == 3) &ref_c2 else if (st.slot == 1) &ref_c1 else &ref_c0;
+            var ref_cs = [_]abi.Handle{ ref_c2.handle(), ref_c0.handle(), ref_c1.handle() };
+            var ref_one = [_]abi.Handle{ref_single.handle()};
+            const sids_b = [_]u32{ 4, 1, 2 };
+            const sids_1 = [_]u32{st.slot + 1};
+            const ref_pos_b = [_]u32{ @intCast(ref_c2.layers[0].rows), @intCast(ref_c0.layers[0].rows), @intCast(ref_c1.layers[0].rows) };
+            const ref_pos_1 = [_]u32{@intCast(ref_single.layers[0].rows)};
             var ref_out: abi.ForwardOut = .{};
             const rf: abi.Forward = .{
                 .mode = st.mode,
@@ -685,23 +713,24 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
             };
             var errs: [4]?anyerror = @splat(null);
             const W = struct {
-                fn go(g: *tp_test.MockGroup, rank: u32, mdl: *anyopaque, c0: *test_cache.TestCache, c1: *test_cache.TestCache, step: Step, out_p: *abi.ForwardOut, err_p: *?anyerror) void {
+                fn go(g: *tp_test.MockGroup, rank: u32, mdl: *anyopaque, c0: *test_cache.TestCache, c1: *test_cache.TestCache, c2: *test_cache.TestCache, step: Step, out_p: *abi.ForwardOut, err_p: *?anyerror) void {
                     if (!g.enter(rank)) return;
                     defer g.leave(rank);
                     const ts = mlx.mlx_default_cpu_stream_new();
                     defer _ = mlx.mlx_stream_free(ts);
                     const lm: *Loaded(Dense) = @ptrCast(@alignCast(mdl));
                     lm.base.s = ts;
-                    var cs = [_]abi.Handle{ c0.handle(), c1.handle() };
-                    var one = [_]abi.Handle{if (step.slot == 1) c1.handle() else c0.handle()};
-                    const sb = [_]u32{ 1, 2 };
-                    const s1 = [_]u32{if (step.slot == 1) 2 else 1};
-                    const pb = [_]u32{ @intCast(c0.layers[0].rows), @intCast(c1.layers[0].rows) };
-                    const p1 = [_]u32{@intCast(if (step.slot == 1) c1.layers[0].rows else c0.layers[0].rows)};
+                    const single = if (step.slot == 3) c2 else if (step.slot == 1) c1 else c0;
+                    var cs = [_]abi.Handle{ c2.handle(), c0.handle(), c1.handle() };
+                    var one = [_]abi.Handle{single.handle()};
+                    const sb = [_]u32{ 4, 1, 2 };
+                    const s1 = [_]u32{step.slot + 1};
+                    const pb = [_]u32{ @intCast(c2.layers[0].rows), @intCast(c0.layers[0].rows), @intCast(c1.layers[0].rows) };
+                    const p1 = [_]u32{@intCast(single.layers[0].rows)};
                     const fwd: abi.Forward = .{
                         .mode = step.mode,
-                        .logits = if (rank == 0) step.logits else .none,
-                        .want_hidden = true,
+                        .logits = step.logits,
+                        .want_hidden = rank == 0,
                         .rows = if (step.slot == 2) 1 else @intCast(step.tokens.len),
                         .tokens = abi.Span(u32).of(step.tokens),
                         .slots = if (step.slot == 2) abi.Span(u32).of(&sb) else abi.Span(u32).of(&s1),
@@ -730,7 +759,7 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
                 }
             };
             var th: [4]std.Thread = undefined;
-            for (0..n_ranks) |r| th[r] = try std.Thread.spawn(.{}, W.go, .{ &mg, @as(u32, @intCast(r)), models[r], &rc0[r], &rc1[r], st, &outs[r], &errs[r] });
+            for (0..n_ranks) |r| th[r] = try std.Thread.spawn(.{}, W.go, .{ &mg, @as(u32, @intCast(r)), models[r], &rc0[r], &rc1[r], &rc2[r], st, &outs[r], &errs[r] });
             for (0..n_ranks) |r| th[r].join();
             for (0..n_ranks) |r| if (errs[r]) |e| return e;
 
@@ -749,6 +778,13 @@ test "llama table TP2 & TP4 end-to-end load and forward parity (prefill, decode,
             for (1..n_ranks) |r| {
                 try testing.expect(outs[r].logits.ctx == null);
                 try testing.expect(outs[r].hidden.ctx != null);
+                if (st.mode == .batched_rows) {
+                    var first: [3 * 128]f32 = undefined;
+                    var other: @TypeOf(first) = undefined;
+                    try parity.testReadF32(.{ .ctx = outs[0].hidden.ctx }, &first, s);
+                    try parity.testReadF32(.{ .ctx = outs[r].hidden.ctx }, &other, s);
+                    try testing.expectEqualSlices(u8, std.mem.asBytes(&first), std.mem.asBytes(&other));
+                }
                 try testing.expect((try parity.maxAbsDiffF32(.{ .ctx = outs[r].hidden.ctx }, .{ .ctx = ref_out.hidden.ctx }, s)) <= 2e-2);
             }
         }
