@@ -830,6 +830,7 @@ test "dist: tensor batch admission and startup require opt-in and pipelines stay
     try testing.expect(peer.tensor_slots == 1 and slotExclusiveDecode(slot));
 
     binding.parsed.caps.tensor_native_drafter = true;
+    binding.parsed.caps.tensor_batched = false;
     peer.tensor_slots = dist.tensorSlots(binding.parsed.caps, 3);
     xfm.config.dist_tensor_slots = peer.tensor_slots;
     slot.enable_mtp = true;

@@ -179,7 +179,7 @@ pub const Caps = packed struct(u64) {
     /// On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`.
     /// See `DistHooks` for the per-rank contract. Older plugins keep one live request.
     tensor_batched: bool = false,
-    /// Run the native drafter on every tensor rank, one request at a time. All ranks must load the same
+    /// Run the native drafter on every tensor rank, one slot per round. All ranks must load the same
     /// stages and agree on the verified IDs and greedy result. Rank zero chooses the sampled accept count.
     tensor_native_drafter: bool = false,
     _: u23 = 0,
@@ -1445,8 +1445,9 @@ pub const DistOps = extern struct {
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
 /// step. This protocol covers plain text prefill and decode. Prompt resume and grouped verify stay off.
 ///
-/// With `Caps.tensor_native_drafter`, the load serves one named slot at a time even with `Caps.tensor_batched`.
-/// Every rank runs `NativeDrafter.step` or the same `verify` and `finish` pair. Only rank zero samples.
+/// With `Caps.tensor_native_drafter`, every rank runs `NativeDrafter.step` or the same `verify` and `finish` pair
+/// for one slot. Only rank zero samples. With batched decode, a drafting slot switches to plain decode for
+/// the rest of the request on its second consecutive tick with company. Follow rank zero's forward mode and slots.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

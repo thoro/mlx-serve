@@ -1336,11 +1336,10 @@ pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Pa
 }
 
 pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
-    // One named generation gives every rank the same slot and release, even without batched decode.
-    if (caps.tensor_native_drafter) return 1;
-    if (!caps.tensor_batched or !caps.batches_decode or caps.streamed_weights) return 0;
-    if (caps.owns_decode_state and !caps.slot_state) return 0;
-    return @min(limit, std.math.maxInt(i32));
+    if (caps.tensor_batched and caps.batches_decode and !caps.streamed_weights and
+        (!caps.owns_decode_state or caps.slot_state)) return @min(limit, std.math.maxInt(i32));
+    // Even a single-flight drafter needs a named generation and release on every rank.
+    return @intFromBool(caps.tensor_native_drafter);
 }
 
 pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32) !?Part {

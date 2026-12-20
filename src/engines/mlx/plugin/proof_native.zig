@@ -771,6 +771,50 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
     }
 }
 
+const TensorPair = struct {
+    const dist = @import("../cluster/distributed.zig");
+    leader: proof.Served,
+    follower: proof.Served,
+    loop: dist.TensorLoopback,
+    peer: dist.Peer,
+
+    fn open(pair: *TensorPair, table: *const abi.ModelTable, batched: bool) !void {
+        try pair.leader.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
+        errdefer pair.leader.close();
+        try pair.follower.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
+        const x = &pair.leader.xfm;
+        const y = &pair.follower.xfm;
+        for ([_]*Transformer{ x, y }) |t| {
+            t.plugin.?.table = table;
+            const p = &t.config.plugin.?.parsed;
+            p.spec.native_stages = 1;
+            p.spec.native_block = 4;
+            p.caps.tensor_native_drafter = true;
+            p.caps.tensor_batched = batched;
+        }
+        const limit = dist.tensorSlots(x.config.caps(), 3);
+        pair.loop = .{ .worker = .{
+            .allocator = testing.allocator,
+            .config = &y.config,
+            .bound = y.plugin.?,
+            .s = y.s,
+            .base = .{ .kv = &y.cache },
+            .limit = limit,
+            .drafter = y,
+        } };
+        pair.peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = limit, .split_link = pair.loop.link() };
+        x.plugin.?.dist_peer = &pair.peer;
+        x.config.dist_tensor_slots = limit;
+    }
+
+    fn close(pair: *TensorPair) void {
+        pair.leader.xfm.plugin.?.dist_peer = null;
+        pair.loop.deinit();
+        pair.follower.close();
+        pair.leader.close();
+    }
+};
+
 test "dist: tensor native drafter matches plain greedy tokens and settles the same rounds on both ranks" {
     const dist = @import("../cluster/distributed.zig");
     const Trace = struct {
@@ -820,43 +864,21 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     };
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
-    var leader: proof.Served = undefined;
-    try leader.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
-    defer leader.close();
-    var follower: proof.Served = undefined;
-    try follower.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
-    defer follower.close();
-    const x = &leader.xfm;
-    const y = &follower.xfm;
     var native = grouped;
     native.step = Trace.step;
     native.verify = Trace.verify;
     native.finish = Trace.finish;
     var table = grouped_table;
     table.spec = &.{ .native_drafter = &native };
+    var pair: TensorPair = undefined;
+    try pair.open(&table, false);
+    defer pair.close();
+    const x = &pair.leader.xfm;
+    const y = &pair.follower.xfm;
+    const loop = &pair.loop;
     Trace.host = x.plugin.?.model;
     Trace.ranks = @splat(.{});
-    for ([_]*Transformer{ x, y }) |t| {
-        t.plugin.?.table = &table;
-        const p = &t.config.plugin.?.parsed;
-        p.spec.native_stages = 1;
-        p.spec.native_block = 4;
-        p.caps.tensor_native_drafter = true;
-    }
-    const limit = dist.tensorSlots(x.config.caps(), 3);
-    var loop: dist.TensorLoopback = .{ .worker = .{
-        .allocator = testing.allocator,
-        .config = &y.config,
-        .bound = y.plugin.?,
-        .s = y.s,
-        .base = .{ .kv = &y.cache },
-        .limit = limit,
-        .drafter = y,
-    } };
-    defer loop.deinit();
-    var peer: dist.Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = limit, .split_link = loop.link() };
-    x.plugin.?.dist_peer = &peer;
-    defer x.plugin.?.dist_peer = null;
+    try testing.expectEqual(1, pair.peer.tensor_slots);
     try testing.expectEqualDeep(dist.TensorDraft.of(x), dist.TensorDraft.of(y));
     try testing.expect(driver.nativeDrafter(x) == &native);
     try testing.expect(!driver.nativeGroups(x) and !driver.nativeStepGroupAvail(x));
@@ -874,7 +896,7 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     try testing.expectEqual(0, loop.worker.states.count());
 
     var slot: proof.Slot = undefined;
-    try slot.init(leader.layers);
+    try slot.init(pair.leader.layers);
     defer slot.deinit();
     defer @import("settle.zig").release(x, &slot.ctx);
     var g = ops.Graph.init(testing.allocator, x.s);
@@ -899,4 +921,129 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     for (st.kv.entries) |e| try testing.expectEqual(st.pos, e.offset);
     driver.noteSequence(x, slot.ctx.plugin_slot, &.{ 1, 2 }, &.{3});
     try testing.expect(driver.adoptRetainedFor(x, &.{ 1, 2 }) == null);
+}
+
+test "dist: tensor native drafter yields on the second tick with company on both ranks" {
+    const scheduler = @import("../scheduler.zig");
+    const registry = @import("../../../host/registry/registry.zig");
+    const chatPass = @import("../step.zig").chatPass;
+    const Trace = struct {
+        drafts: usize = 0,
+        batches: usize = 0,
+        slots: [2]u32 = @splat(0),
+        positions: [2]u32 = @splat(0),
+        tokens: [2]u32 = @splat(0),
+        var host: *anyopaque = undefined;
+        var ranks: [2]@This() = undefined;
+        fn rank(m: *anyopaque) *@This() {
+            return &ranks[@intFromBool(m != host)];
+        }
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            rank(m).drafts += 1;
+            return dStep(m, f, out);
+        }
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (f.mode == .batched_rows) {
+                if (f.slots.len != 2 or f.rows != 1) return .refuse(.failed, "expected two plain rows");
+                const r = rank(m);
+                r.batches += 1;
+                r.slots = f.slots.slice()[0..2].*;
+                r.positions = f.positions.slice()[0..2].*;
+                r.tokens = f.tokens.slice()[0..2].*;
+            }
+            return llama.table.forward(m, f, out);
+        }
+    };
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var native = grouped;
+    native.step = Trace.step;
+    native.every_round = true;
+    var table = grouped_table;
+    table.spec = &.{ .native_drafter = &native };
+    table.forward = Trace.forward;
+    var pair: TensorPair = undefined;
+    try pair.open(&table, true);
+    defer pair.close();
+    const x = &pair.leader.xfm;
+    trunk.x = x;
+    Trace.host = x.plugin.?.model;
+    Trace.ranks = @splat(.{});
+
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    const reg = try registry.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    var lm = std.mem.zeroInit(registry.LoadedModel, .{ .allocator = a, .id = "test", .state = .ready, .transformer = x, .config = &x.config, .tokenizer = &tok });
+    var sch = std.mem.zeroInit(scheduler.Scheduler, .{
+        .allocator = a,
+        .io = io,
+        .registry = reg,
+        .kv_quant_config = @import("../transformer.zig").KVQuantConfig.dense,
+        .max_concurrent = 3,
+        .queue_cap = 3,
+    });
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer _ = @import("../runtime/loop.zig").drainSideQueues(&sch);
+    var first: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 3, 7, 1, 12, 30, 5 }, .max_tokens = 12, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{} };
+    var second = first;
+    second.prompt_ids = &.{ 7, 9, 3, 8, 11, 6 };
+    second.max_tokens = 5;
+    var want: [2][12]u32 = undefined;
+    for ([_]scheduler.SubmitParams{ first, second }, &want) |p, *ids| {
+        const s = try scheduler.submitNow(&sch, p);
+        defer scheduler.complete(&sch, s);
+        for (0..p.max_tokens + 1) |_| {
+            try testing.expectEqual(.ran, chatPass(&sch, .yield));
+            if (s.finished) break;
+        }
+        try testing.expectEqual(p.max_tokens, s.out_buf.items.len);
+        @memcpy(ids[0..p.max_tokens], s.out_buf.items);
+    }
+    oracle = .{ .want = &want[0], .prompt_len = @intCast(first.prompt_ids.len) };
+    defer oracle = .{};
+    for ([_]bool{ true, false }) |draft| {
+        Trace.ranks = @splat(.{});
+        first.enable_mtp = draft;
+        const s = try scheduler.submitNow(&sch, first);
+        defer scheduler.complete(&sch, s);
+        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        try testing.expectEqual(@as(usize, @intFromBool(draft)), Trace.ranks[0].drafts);
+        const other = try scheduler.submitNow(&sch, second);
+        defer scheduler.complete(&sch, other);
+        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        try testing.expectEqual(2, sch.decoding.items.len);
+        try testing.expectEqual(2, pair.loop.worker.states.count());
+        try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+
+        if (draft) {
+            try testing.expectEqual(1, s.company_ticks);
+            try testing.expect(!s.legacy_gen.?.spec_disabled_runtime);
+            try testing.expectEqual(2, Trace.ranks[0].drafts);
+            try testing.expectEqual(0, Trace.ranks[0].batches);
+            try testing.expectEqual(.ran, chatPass(&sch, .yield));
+            try testing.expect(s.legacy_gen.?.spec_disabled_runtime);
+            try testing.expectEqual(.company, s.legacy_gen.?.spec_disable_reason);
+        }
+        try testing.expectEqual(1, Trace.ranks[0].batches);
+        try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+        for ([_]@TypeOf(s){ s, other }) |slot| {
+            const st = pair.loop.worker.states.getPtr(slot.legacy_gen.?.ctx.plugin_slot).?;
+            try testing.expectEqual(slot.cache.step, st.pos);
+        }
+        // The second request ends first. The remaining slot must keep decoding plain.
+        for (0..first.max_tokens) |_| {
+            if (s.finished and other.finished) break;
+            try testing.expectEqual(.ran, chatPass(&sch, .yield));
+            try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+        }
+        try testing.expectEqual(if (draft) @as(usize, 2) else 0, Trace.ranks[0].drafts);
+        try testing.expectEqualSlices(u32, &want[0], s.out_buf.items);
+        try testing.expectEqualSlices(u32, want[1][0..second.max_tokens], other.out_buf.items);
+        try testing.expectEqual(0, pair.loop.worker.states.count());
+    }
 }

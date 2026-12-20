@@ -118,9 +118,8 @@ pub fn dsparkEnabled() bool {
 /// that forwardDsv4WithImpl keys fresh-vs-decode on) in sync.
 pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     if (self.done) return null;
-    if (!self.dspark_enabled) {
-        // Same defensive fallback as nextPld's disarmed arm: the
-        // dispatching caller's flag alone must never run a draft.
+    // A tensor plugin that yielded to the batch must stay plain when it ticks alone again.
+    if (!self.dspark_enabled or (self.spec_disabled_runtime and self.xfm.config.dist_tensor_slots != null)) {
         const tok_opt = try self.next(allocator);
         if (tok_opt == null) return null;
         const tokens = try allocator.alloc(u32, 1);

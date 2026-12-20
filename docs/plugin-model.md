@@ -113,7 +113,11 @@ requests with media (including M-RoPE), a runtime LoRA adapter, GLP steering or 
 unsupported feature. This applies with or without `Caps.tensor_batched`.
 
 Tensor groups disable native drafting by default. To opt in, set `Caps.tensor_native_drafter` and load the same
-active stages on every rank. The host serves one request at a time on that load, even with `Caps.tensor_batched`.
+active stages on every rank. A round covers one slot. With `Caps.tensor_batched` and `Caps.batches_decode`,
+plain requests still batch. On the second consecutive tick with another request decoding on the same model,
+rank zero moves the drafting slot to plain decode for the rest of the request. Follow the slot IDs in each
+forward, including `.batched_rows`. Without batched decode the host serves one request at a time.
+
 Each rank gets the same slot, token, position and draft inputs. For greedy requests, run draft and verify inside
 `NativeDrafter.step` (`.decode`) and return the same committed tokens and next token on every rank. For sampling,
 implement `verify` (`.verify`) and `finish`. Rank zero chooses how many drafts to keep and sends that count to
