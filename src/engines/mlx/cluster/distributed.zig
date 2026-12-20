@@ -4878,3 +4878,187 @@ test "dist: plugin tensor batch refuses layer capture before rank one waits in a
     try pair.worker.handle(pair.step.?, &.{});
     try std.testing.expectEqual(1, pair.worker.states.get(1).?.pos);
 }
+
+fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, glp, ablation, text }, refusal: ?anyerror) !void {
+    const scheduler = @import("../scheduler.zig");
+    const testing = std.testing;
+    const a = testing.allocator;
+    const Loop = struct {
+        worker: TensorWorker,
+        sent: usize = 0,
+        forwards: usize = 0,
+        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = undefined, .recv_op = undefined, .recv_now = undefined };
+
+        fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
+            const loop: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            loop.sent += 1;
+            try testing.expectEqual(1, dst);
+            try loop.worker.handle(m, &.{});
+        }
+
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const loop: *@This() = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u32, f.tokens.slice(), &.{7})) return .refuse(.failed, "wrong token");
+            loop.forwards += 1;
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{1}, 1, .int32).ctx };
+            return .ok;
+        }
+    };
+    var table = @import("../../../plugins/llama/plugin.zig").table;
+    table.forward = &Loop.forward;
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{
+        .images = true,
+        .video = true,
+        .audio = true,
+        .lora = true,
+        .glp = true,
+        .ablation = true,
+        .batches_decode = true,
+    } } };
+    var loop: Loop = undefined;
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "fixture", .split = null, .ready = true, .split_link = .{ .vt = &Loop.vt, .ctx = &loop, .rank = 0, .size = 2 } };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &loop };
+    const s = mlx.mlx_default_cpu_stream_new();
+    var xfm = try @import("../modules/shell.zig").moduleShell(a, .{ .plugin = &binding, .num_hidden_layers = 0 }, s);
+    defer xfm.deinit();
+    xfm.plugin = &bound;
+    defer xfm.plugin = null;
+    var lm: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.transformer = &xfm;
+    lm.config = &xfm.config;
+    lm.engine = null;
+    lm.prefix_cache = null;
+    var sch: scheduler.Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = testing.io;
+    sch.kv_quant_config = .dense;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.queue_cap = 1;
+    sch.shutdown = .init(false);
+    sch.pending = .empty;
+    sch.vision_queue = .empty;
+    sch.embed_queue = .empty;
+    defer sch.pending.deinit(a);
+    defer sch.vision_queue.deinit(a);
+    defer sch.embed_queue.deinit(a);
+
+    const Route = enum { device, single_cache, batched };
+    for ([_]Route{ .device, .single_cache, .batched }) |route| {
+        binding.parsed.caps.tensor_batched = route == .batched;
+        host.tensor_slots = tensorSlots(binding.parsed.caps, 2);
+        bound.dist_peer = if (route == .device) null else &host;
+        xfm.config.dist_tensor_slots = if (route == .device) null else host.tensor_slots;
+        loop = .{ .worker = .{ .allocator = a, .config = &xfm.config, .bound = &bound, .s = s, .base = .{ .kv = &xfm.cache }, .limit = host.tensor_slots } };
+        defer loop.worker.deinit();
+        sch.in_flight = 0;
+        defer while (sch.pending.pop()) |slot| slot.deinit();
+        var p: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{7}, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+        switch (kind) {
+            .media => {
+                if (route == .device) continue;
+                var counts: [3]usize = undefined;
+                // A completed request makes an accidental enqueue observable without waiting for a GPU thread.
+                var req: scheduler.VisionEncodeRequest = .{ .model = &lm, .allocator = a, .item_keys = &.{ 1, 2, 3 }, .item_tokens = &counts, .done = true, .items = &.{
+                    .{ .image = .{ .pixels = "", .width = 1, .height = 1 } },
+                    .{ .video = .{ .pixels = "", .grid_t = 1, .grid_h = 1, .grid_w = 1 } },
+                    .{ .audio = "" },
+                } };
+                try testing.expectError(refusal.?, scheduler.encodeVision(&sch, &req));
+                try testing.expectEqual(0, sch.vision_queue.items.len);
+            },
+            .embed => {
+                if (route == .device) continue;
+                const rows = mlx.mlx_array_new_float(1);
+                defer _ = mlx.mlx_array_free(rows);
+                var req: scheduler.EmbedRequest = .{ .model = &lm, .allocator = a, .token_seqs = &.{p.prompt_ids}, .vision_embeddings = rows, .done = true };
+                try testing.expectError(refusal.?, scheduler.computeEmbeddings(&sch, &req));
+                try testing.expectEqual(0, sch.embed_queue.items.len);
+            },
+            .rows => p.vision_embeddings = mlx.mlx_array_new_float(1),
+            .spans => p.media = &.{.{ .start = 0, .key = 1 }},
+            .mrope => {
+                p.mrope_pos = try a.dupe(i32, &.{ 0, 0, 0 });
+                p.mrope_total = 1;
+            },
+            .lora => p.adapter_id = 42,
+            .glp => p.glp = true,
+            .ablation => p.ablation = .{ .direction = &.{1}, .strength = 0.5, .key = 1 },
+            .text => {},
+        }
+        if (route == .device) {
+            _ = try scheduler.submit(&sch, p);
+            continue;
+        }
+        if (refusal) |err| {
+            if (kind != .media and kind != .embed) {
+                const got: ?anyerror = if (scheduler.submit(&sch, p)) |_| null else |e| blk: {
+                    // Early refusals leave the caller's media outside a slot.
+                    if (p.vision_embeddings) |rows| _ = mlx.mlx_array_free(rows);
+                    if (p.mrope_pos) |pos| a.free(pos);
+                    break :blk e;
+                };
+                try testing.expectEqual(@as(?anyerror, err), got);
+            }
+            try testing.expectEqual(0, sch.pending.items.len);
+            try testing.expectEqual(0, sch.in_flight);
+            try testing.expectEqual(0, loop.sent);
+            try testing.expectEqual(0, loop.forwards);
+        } else {
+            const slot = try scheduler.submit(&sch, p);
+            try testing.expectEqual(slot, sch.pending.items[0]);
+            const ids = mlx.mlx_array_new_data(slot.prompt_ids.ptr, &.{ 1, 1 }, 2, .int32);
+            defer _ = mlx.mlx_array_free(ids);
+            const logits = try plugin_driver.forward(&xfm, &bound, &slot.ctx, ids);
+            defer _ = mlx.mlx_array_free(logits);
+            defer @import("../plugin/settle.zig").release(&xfm, &slot.ctx);
+            try testing.expectEqual(2, loop.forwards);
+            try testing.expectEqual(@as(usize, if (route == .batched) 2 else 1), loop.sent);
+        }
+    }
+}
+
+test "dist: tensor admission refuses media before the tower runs" {
+    try expectTensorAdmission(.media, error.DistTensorMediaUnsupported);
+}
+
+test "dist: tensor admission refuses encoded media and M-RoPE" {
+    try expectTensorAdmission(.rows, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.spans, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.mrope, error.DistTensorMediaUnsupported);
+}
+
+test "dist: tensor admission refuses pre-encoded media on embedding requests" {
+    try expectTensorAdmission(.embed, error.DistTensorMediaUnsupported);
+}
+
+test "dist: tensor admission refuses runtime LoRA" {
+    try expectTensorAdmission(.lora, error.DistTensorLoraUnsupported);
+}
+
+test "dist: tensor admission refuses GLP steering" {
+    try expectTensorAdmission(.glp, error.DistTensorGlpUnsupported);
+}
+
+test "dist: tensor admission refuses directional ablation" {
+    try expectTensorAdmission(.ablation, error.DistTensorAblationUnsupported);
+}
+
+test "dist: tensor admission runs plain text on both ranks" {
+    try expectTensorAdmission(.text, null);
+}
+
+test "dist: tensor admission keeps a plugin's native drafter on one device" {
+    var table = @import("../../../plugins/llama/plugin.zig").table;
+    var nd: abi.NativeDrafter = undefined;
+    table.spec = &.{ .native_drafter = &nd };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &nd };
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.plugin = &bound;
+    try std.testing.expect(plugin_driver.nativeDrafter(&xfm) == &nd);
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "fixture", .split = null };
+    bound.dist_peer = &host;
+    try std.testing.expect(plugin_driver.nativeDrafter(&xfm) == null);
+    host.tensor_slots = 2;
+    try std.testing.expect(plugin_driver.nativeDrafter(&xfm) == null);
+}

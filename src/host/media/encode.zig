@@ -408,3 +408,10 @@ test "parseAudioContent decodes base64 float32 PCM and rejects bad lengths" {
     // 6 decoded bytes is not a whole number of float32s → rejected.
     try testing.expect(parseAudioContent(testing.allocator, "AAAAAAAA") == null);
 }
+
+test "dist: tensor admission explains the media refusal before generation" {
+    const failure = multimodalFailure(error.DistTensorMediaUnsupported);
+    try testing.expectEqual(400, failure.code);
+    try testing.expectEqualStrings("invalid_request_error", failure.kind);
+    for ([_][]const u8{ "image", "video", "audio", "tensor" }) |name| try testing.expect(std.mem.indexOf(u8, failure.message, name) != null);
+}

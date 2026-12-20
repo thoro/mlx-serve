@@ -831,3 +831,23 @@ test "a wrong-model 400 after an unknown-id fallback names the id, not the defau
     const long: [1024]u8 = @splat('x');
     try t.expectEqualStrings(own, wrongModelMessage(&buf, &long, own));
 }
+
+test "dist: tensor admission errors cross the engine boundary as named client errors" {
+    var buf: [320]u8 = undefined;
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.DistTensorMediaUnsupported, "audio" },
+        .{ error.DistTensorLoraUnsupported, "LoRA" },
+        .{ error.DistTensorGlpUnsupported, "GLP" },
+        .{ error.DistTensorAblationUnsupported, "ablation" },
+    }) |case| {
+        const err = err_name.toError(@errorName(case[0]));
+        try testing.expectEqual(case[0], err);
+        const w = mapGenerationError(err, &buf);
+        try testing.expectEqual(400, w.code);
+        try testing.expectEqualStrings("400 Bad Request", w.status_line);
+        try testing.expectEqualStrings("invalid_request_error", w.openai_type);
+        try testing.expectEqualStrings("invalid_request_error", w.anthropic_type);
+        try testing.expect(std.mem.indexOf(u8, w.message, case[1]) != null);
+        try testing.expect(std.mem.indexOf(u8, w.message, "tensor") != null);
+    }
+}
