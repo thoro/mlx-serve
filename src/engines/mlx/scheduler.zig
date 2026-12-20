@@ -538,6 +538,20 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, false);
 }
 
+// A tensor step carries token IDs and positions only. Media can reach the tower queue before generation.
+fn checkTensorInputs(model: *const LoadedModel, request: union(enum) { media, generate: *const SubmitParams }) !void {
+    const config = model.config orelse return;
+    if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return;
+    const p = switch (request) {
+        .media => return error.DistTensorMediaUnsupported,
+        .generate => |p| p,
+    };
+    if (p.vision_embeddings != null or p.mrope_pos != null or p.media.len != 0) return error.DistTensorMediaUnsupported;
+    if (p.adapter_id != 0) return error.DistTensorLoraUnsupported;
+    if (p.glp) return error.DistTensorGlpUnsupported;
+    if (p.ablation != null) return error.DistTensorAblationUnsupported;
+}
+
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     // Construct the slot up front so we don't hold the queue mutex
     // through any allocation. Per-request `kv_quant_config` override (Wave
@@ -549,6 +563,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     // different architectures (e.g. pure-attention + hybrid SSM)
     // share one scheduler.
     const slot_config: *const ModelConfig = params.model.config orelse return error.ModelNotReady;
+    try checkTensorInputs(params.model, .{ .generate = &params });
     if (params.model.engine) |e| if (engine_requests.missingCap(e, params)) |cap| {
         refusal.refused().* = .{ .kind = e.kind, .cap = cap };
         return error.EngineUnsupported;
@@ -1225,6 +1240,7 @@ pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
 /// as `encodeVision`: post + block + return results. Caller frees the
 /// returned rows + outer slice (allocated with `req.allocator`).
 pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
+    if (req.vision_embeddings != null) try checkTensorInputs(req.model, .media);
     self.queue_mu.lockUncancelable(self.io);
     self.embed_queue.append(self.allocator, req) catch |err| {
         self.queue_mu.unlock(self.io);
@@ -1255,6 +1271,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 /// The request struct must outlive this call, but since the call blocks,
 /// a stack allocation in the caller works.
 pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
+    try checkTensorInputs(req.model, .media);
     // Post + wake.
     self.queue_mu.lockUncancelable(self.io);
     self.vision_queue.append(self.allocator, req) catch |err| {

@@ -87,6 +87,18 @@ pub const GenErrorWire = struct {
     reason: ?[]const u8 = null,
 };
 
+fn tensorRefusal(comptime feature: []const u8) GenErrorWire {
+    return .{
+        .status_line = "400 Bad Request",
+        .code = 400,
+        .openai_type = "invalid_request_error",
+        .anthropic_type = "invalid_request_error",
+        .message = "This plugin cannot serve " ++ feature ++ " on a tensor group. Run the model on one device.",
+    };
+}
+
+pub const tensor_media_refusal = tensorRefusal("image, video or audio input");
+
 /// The mapping from a failed generation to what the client is told. It existed only on the
 /// non-streaming arms; streaming arms wrote a bare `server_error` into an SSE frame, so agents
 /// never saw the actionable 400/503. The unknown arm keeps the error name at a mapped 500.
@@ -140,6 +152,10 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .anthropic_type = "invalid_request_error",
             .message = engine_requests.refusalMessage(buf),
         },
+        error.DistTensorMediaUnsupported => tensor_media_refusal,
+        error.DistTensorLoraUnsupported => tensorRefusal("runtime LoRA adapters"),
+        error.DistTensorGlpUnsupported => tensorRefusal("GLP steering"),
+        error.DistTensorAblationUnsupported => tensorRefusal("directional ablation"),
         error.DistWorkerLeft => .{
             .status_line = "503 Service Unavailable",
             .code = 503,

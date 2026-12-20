@@ -260,6 +260,10 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
 
 /// The error response for a failed `prepareMultimodalPrompt`.
 pub fn multimodalFailure(err: anyerror) struct { status: []const u8, code: u16, kind: []const u8, message: []const u8 } {
+    if (err == error.DistTensorMediaUnsupported) {
+        const w = @import("../http/errors.zig").tensor_media_refusal;
+        return .{ .status = w.status_line, .code = w.code, .kind = w.openai_type, .message = w.message };
+    }
     if (err == error.VideoUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "video input is not supported by this model's loaded vision tower" };
     if (err == error.MediaPlaceholderMismatch) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = MEDIA_PLACEHOLDER_REJECT };
     return .{ .status = "500 Internal Server Error", .code = 500, .kind = "server_error", .message = "media encoding failed" };

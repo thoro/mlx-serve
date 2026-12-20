@@ -796,47 +796,6 @@ fn handleResponsesInner(
         .max_tool_calls = max_tool_calls_echo,
     };
 
-    // SSE event sequence counter, owned by the wrapper (see `handleResponses`).
-
-    // ── streaming: send SSE headers + response.created + response.in_progress ──
-    if (is_stream) {
-        if (stream.ws_mode == null) {
-            try sendSseHeaders(stream, "responses", SSE_ALLOW_HEADERS_DEFAULT);
-        }
-
-        // Skeleton envelope (status:in_progress, output:[])
-        // Timings are all zero on the skeleton — the real numbers appear on
-        // the final `response.completed` envelope after generation.
-        const skel = try buildResponsesEnvelope(
-            stream.io,
-            allocator,
-            esc_resp_id,
-            esc_model,
-            "in_progress",
-            "[]",
-            0,
-            0,
-            0,
-            0,
-            should_store,
-            prev_id,
-            false,
-            false,
-            response_echo,
-            0,
-            0,
-            tokenize_ns,
-            0,
-        );
-        defer allocator.free(skel);
-        const created_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.created\",\"response\":{s}}}", .{skel});
-        defer allocator.free(created_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, "response.created", created_payload);
-        const ip_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.in_progress\",\"response\":{s}}}", .{skel});
-        defer allocator.free(ip_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
-    }
-
     // ── generate (streaming path: emit deltas live; non-streaming: existing) ──
     const eos_slice = config.eosTokenSlice();
 
@@ -959,10 +918,50 @@ fn handleResponsesInner(
             .kv_attn_verify_fused = kv_attn.verify_fused,
             .logprobs_n = 0,
             .kv_quant_config = kv_quant_override,
+            .adapter_id = stream.adapter_id,
             .glp = stream.glp,
         });
         var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_slice);
         defer ts.deinit(allocator);
+
+        // A failed submit can still return HTTP 400 until the SSE headers go out.
+        {
+            if (stream.ws_mode == null) {
+                try sendSseHeaders(stream, "responses", SSE_ALLOW_HEADERS_DEFAULT);
+            }
+
+            // Skeleton envelope (status:in_progress, output:[])
+            // Timings are all zero on the skeleton — the real numbers appear on
+            // the final `response.completed` envelope after generation.
+            const skel = try buildResponsesEnvelope(
+                stream.io,
+                allocator,
+                esc_resp_id,
+                esc_model,
+                "in_progress",
+                "[]",
+                0,
+                0,
+                0,
+                0,
+                should_store,
+                prev_id,
+                false,
+                false,
+                response_echo,
+                0,
+                0,
+                tokenize_ns,
+                0,
+            );
+            defer allocator.free(skel);
+            const created_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.created\",\"response\":{s}}}", .{skel});
+            defer allocator.free(created_payload);
+            try sendResponsesEvent(allocator, stream, seq_num, "response.created", created_payload);
+            const ip_payload = try std.fmt.allocPrint(allocator, "{{\"type\":\"response.in_progress\",\"response\":{s}}}", .{skel});
+            defer allocator.free(ip_payload);
+            try sendResponsesEvent(allocator, stream, seq_num, "response.in_progress", ip_payload);
+        }
 
         var decode_buf = std.ArrayList(u8).empty;
         defer decode_buf.deinit(allocator);

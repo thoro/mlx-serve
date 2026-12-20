@@ -1857,7 +1857,8 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
-    if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
+    // A native round would advance only rank zero's caches.
+    if (b.dist_peer) |p| if (p.mode == .tensor) return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;

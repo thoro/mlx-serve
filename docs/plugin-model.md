@@ -103,12 +103,18 @@ The kit carries the contract and a working example, so a plain decoder needs not
 - `src/sdk/root.zig` and `src/kit.zig`: what `kit.sdk` and `kit.generation` export.
 - `include/mlx_serve_plugin.h`: the same ABI for C, C++ or Rust plugins.
 
-## Out of scope for an outside plugin
+## One device and tensor groups
 
-Vision towers, speculative decoding heads, MoE streaming, ANE offload and cluster plans are in-tree territory. They
-need `Caps` bits and engine hooks that a plain decoder does not. Start from the scaffold; if the model needs more,
-read `src/plugins/<similar family>/AGENTS.md` in the repo and consider
-[recipes/add-a-model.md](recipes/add-a-model.md).
+On one device a plugin can use `MediaHooks` for image, video and audio input, declare runtime LoRA, GLP steering
+and directional ablation in `Caps`, and supply a drafter through `SpecHooks.native_drafter`.
+
+On a `ModelTable.dist` tensor group, workers receive token IDs and positions. Until workers can use the same inputs,
+requests with media (including M-RoPE), a runtime LoRA adapter, GLP steering or ablation return HTTP 400 naming the
+unsupported feature. This applies with or without `Caps.tensor_batched`. The plugin still loads and serves plain
+text with its native drafter disabled.
+
+For examples of the hooks a model family uses, see `src/plugins/<similar family>/AGENTS.md` in the repo
+and [recipes/add-a-model.md](recipes/add-a-model.md).
 
 ## 4. Check, then run on the real pack
 
