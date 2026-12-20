@@ -179,7 +179,10 @@ pub const Caps = packed struct(u64) {
     /// On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`.
     /// See `DistHooks` for the per-rank contract. Older plugins keep one live request.
     tensor_batched: bool = false,
-    _: u24 = 0,
+    /// Run the native drafter on every tensor rank, one request at a time. All ranks must load the same
+    /// stages and agree on the verified IDs and greedy result. Rank zero chooses the sampled accept count.
+    tensor_native_drafter: bool = false,
+    _: u23 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1440,7 +1443,10 @@ pub const DistOps = extern struct {
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+/// step. This protocol covers plain text prefill and decode. Prompt resume and grouped verify stay off.
+///
+/// With `Caps.tensor_native_drafter`, the load serves one named slot at a time even with `Caps.tensor_batched`.
+/// Every rank runs `NativeDrafter.step` or the same `verify` and `finish` pair. Only rank zero samples.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
@@ -1610,6 +1616,9 @@ test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prom
 test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
     try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "tensor_batched"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_batched") + 1, @bitOffsetOf(Caps, "tensor_native_drafter"));
+    const batched: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_native_drafter")) - 1);
+    try testing.expect(batched.tensor_batched and !batched.tensor_native_drafter);
     const previous: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_batched")) - 1);
     try testing.expect(previous.dflash_whole_block and !previous.tensor_batched);
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);

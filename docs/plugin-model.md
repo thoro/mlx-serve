@@ -110,8 +110,15 @@ and directional ablation in `Caps`, and supply a drafter through `SpecHooks.nati
 
 On a `ModelTable.dist` tensor group, workers receive token IDs and positions. Until workers can use the same inputs,
 requests with media (including M-RoPE), a runtime LoRA adapter, GLP steering or ablation return HTTP 400 naming the
-unsupported feature. This applies with or without `Caps.tensor_batched`. The plugin still loads and serves plain
-text with its native drafter disabled.
+unsupported feature. This applies with or without `Caps.tensor_batched`.
+
+Tensor groups disable native drafting by default. To opt in, set `Caps.tensor_native_drafter` and load the same
+active stages on every rank. The host serves one request at a time on that load, even with `Caps.tensor_batched`.
+Each rank gets the same slot, token, position and draft inputs. For greedy requests, run draft and verify inside
+`NativeDrafter.step` (`.decode`) and return the same committed tokens and next token on every rank. For sampling,
+implement `verify` (`.verify`) and `finish`. Rank zero chooses how many drafts to keep and sends that count to
+every rank. Rewind plugin state to the committed position. The host trims its caches and releases each slot
+on all ranks. Group hooks stay off.
 
 For examples of the hooks a model family uses, see `src/plugins/<similar family>/AGENTS.md` in the repo
 and [recipes/add-a-model.md](recipes/add-a-model.md).

@@ -82,6 +82,10 @@ pub const Bound = struct {
     /// Rank 0's handle on its workers (`ModelTable.dist`), null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
 
+    fn position(b: *const Bound, ctx: *const ForwardCtx) usize {
+        return if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
+    }
+
     /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
     pub fn isRetainedSlot(b: *const Bound, slot: u32) bool {
         if (slot == 0) return false;
@@ -1249,6 +1253,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
+    if (tp_peer) |p| p.draft = distributed.TensorDraft.of(&xfm);
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
 }
@@ -1624,7 +1629,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.slot = slotFor(xfm, ctx);
     row.handles = .{row.slot.handle()};
     row.slot_ids = .{settle.slotId(b, ctx)};
-    const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
+    const base = b.position(ctx);
     row.angles = try mropeAngles(xfm, ctx, base, rows);
     errdefer if (row.angles.ctx != null) {
         _ = mlx.mlx_array_free(row.angles);
@@ -1854,11 +1859,15 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
+fn tensorPeer(b: *const Bound) ?*distributed.Peer {
+    const p = b.dist_peer orelse return null;
+    return if (p.mode == .tensor) p else null;
+}
+
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
-    // A native round would advance only rank zero's caches.
-    if (b.dist_peer) |p| if (p.mode == .tensor) return null;
+    if (tensorPeer(b) != null and !xfm.config.caps().tensor_native_drafter) return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;
@@ -1914,7 +1923,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    const pos = [_]u32{@intCast(b.position(ctx))};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches (not module-owned state) verifies and commits through them.
@@ -1939,6 +1948,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    if (tensorPeer(b)) |p| try distributed.broadcastPluginTpDraft(p, &f, ctx);
     intree.enter(ctx);
     const v = nd.step(b.model, &f, &out);
     intree.leave();
@@ -1948,6 +1958,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
     try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
+    if (tensorPeer(b)) |p| try distributed.broadcastPluginTpCommit(p, &out.round, out.round.accepted);
     return out.round;
 }
 
@@ -1982,7 +1993,8 @@ pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, gener
     b.clock += 1;
     q.slot = slot;
     q.at = b.clock;
-    q.retained = retain_slot;
+    // A worker frees the generation at release. Only the token sequence can feed a later copy.
+    q.retained = retain_slot and tensorPeer(b) == null;
 }
 
 /// A recorded slot and the positions its sequence shares with a prompt. `tail`: the record past them (a repeated
@@ -2051,7 +2063,18 @@ pub fn nativeSplit(xfm: *const Transformer) bool {
 }
 
 /// `law`: the drafts' law `[drafts, vocab]` f32 when the drafter drew them (`ForwardOut.draft_probs`), else unset.
-pub const Verified = struct { round: abi.Round, logits: Array, law: Array = .{} };
+pub const Verified = struct {
+    round: abi.Round,
+    logits: Array,
+    law: Array = .{},
+
+    /// Workers discard the logits but must run every collective before receiving the commit.
+    pub fn eval(v: Verified) !void {
+        const ops = @import("../../../mlx/ops.zig");
+        if (v.law.ctx == null) return ops.eval(v.logits);
+        try ops.evalMany(&.{ v.logits, v.law });
+    }
+};
 
 /// A sampled round's drafter law: drafts drawn at `temperature`, keyed by `seed` (`Forward.draft_temperature`).
 pub const DraftLaw = struct { temperature: f32, seed: u64 };
@@ -2064,7 +2087,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    const pos = [_]u32{@intCast(b.position(ctx))};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches commits through them at the finish: the slot outlives this call.
@@ -2092,6 +2115,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    if (tensorPeer(b)) |p| try distributed.broadcastPluginTpDraft(p, &f, ctx);
     intree.enter(ctx);
     const v = nd.verify.?(b.model, &f, &out);
     intree.leave();
@@ -2104,7 +2128,13 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         freeOut(&out, &.{});
         return error.PluginForwardFailed;
     }
-    return .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
+    const result: Verified = .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
+    if (tensorPeer(b)) |p| {
+        errdefer freeOut(&out, &.{});
+        try result.eval();
+        p.verified = result.round;
+    }
+    return result;
 }
 
 /// The second half (`NativeDrafter.finish`): keeps `accepted` drafts; the caches settle from the verify's start.
@@ -2112,6 +2142,7 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
     var out: abi.ForwardOut = .{};
+    if (tensorPeer(b)) |p| try distributed.broadcastPluginTpCommit(p, &p.verified, accepted);
     const v = nd.finish.?(b.model, accepted, &out);
     if (!v.isOk()) {
         log.err("[plugin] {s}: draft finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -2138,6 +2169,7 @@ pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
+    if (tensorPeer(xfm.plugin.?) != null) return false;
     return nd.size >= @offsetOf(abi.NativeDrafter, "step_group") + @sizeOf(@FieldType(abi.NativeDrafter, "step_group")) and nd.step_group != null;
 }
 
@@ -2212,6 +2244,7 @@ pub const max_native_group = 64;
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
 pub fn nativeGroups(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
+    if (tensorPeer(xfm.plugin.?) != null) return false;
     return nd.verify_group != null and nd.finish_group != null and nativeGroupWidth(xfm) > 1;
 }
 
@@ -3262,6 +3295,12 @@ test "plugin driver: a native verify carries the slot's cache, its ops and the s
     // The host settles after the round, from the position the verify started at.
     try t.expect(Fake.settles);
     try t.expectEqual(@as(u64, 12), ctx.native_p0);
+    // A linear first layer leaves cache.step at zero after prefill.
+    bound.positions = .gdn;
+    kv.step = 0;
+    const linear = try nativeVerify(&x, &ctx, 5, .{ .cap = 4 });
+    defer _ = mlx.mlx_array_free(linear.logits);
+    try t.expectEqual(@as(u64, 12), ctx.native_p0);
 }
 
 test "plugin driver: a native round and a finish move moe_seq_offset with cache.step" {
@@ -3303,6 +3342,10 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     try t.expectEqual(@as(u64, 17), try nativeFinish(&x, &ctx, 1));
     try t.expectEqual(@as(usize, 17), kv.step);
     try t.expectEqual(kv.step, off);
+    bound.positions = .gdn;
+    kv.step = 0;
+    const linear = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
+    try t.expectEqual(@as(u64, 20), linear.position);
 }
 
 // Bar: a served drafter groups slots only where its load batches them: verify_group and finish_group set and a

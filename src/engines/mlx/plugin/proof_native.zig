@@ -770,3 +770,133 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
         if (every) try testing.expectEqual(@as(u64, 0), plain) else try testing.expect(plain > 0);
     }
 }
+
+test "dist: tensor native drafter matches plain greedy tokens and settles the same rounds on both ranks" {
+    const dist = @import("../cluster/distributed.zig");
+    const Trace = struct {
+        rounds: [12]abi.Round = @splat(.{}),
+        count: usize = 0,
+        verified: u32 = 0,
+        finished: ?u32 = null,
+        pos: u64 = 0,
+        var host: *anyopaque = undefined;
+        var ranks: [2]@This() = undefined;
+        fn rank(m: *anyopaque) *@This() {
+            return &ranks[@intFromBool(m != host)];
+        }
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            if (f.mode != .decode or !f.settles_round or (r.count != 0 and r.pos != f.positions.slice()[0]))
+                return .refuse(.failed, "wrong draft position");
+            const v = dStep(m, f, out);
+            if (!v.isOk()) return v;
+            r.rounds[r.count] = out.round;
+            r.count += 1;
+            r.pos = out.round.position;
+            return .ok;
+        }
+        fn verify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            if (f.mode != .verify or !f.settles_round or f.accept_cap != 3 or f.draft_temperature != 0.75 or
+                f.draft_seed != 0xfedcba9876543210 or !std.mem.eql(u32, f.stop_ids.slice(), &.{ 99, 100 }) or
+                !std.mem.eql(u32, f.draft_ids.slice(), &.{ 3, 5, 7 }) or !std.mem.eql(f32, f.round_ms.slice(), &.{ 1, 1.5, 2, 3 }) or
+                f.suppress_mask.ctx == null or !(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }) orelse return .refuse(.failed, "mask"))[5])
+                return .refuse(.failed, "wrong verify inputs");
+            out.round = .{ .n = 4, .rows = 4, .position = f.positions.slice()[0] };
+            out.round.tokens[0] = f.tokens.slice()[0];
+            @memcpy(out.round.tokens[1..4], f.draft_ids.slice());
+            out.logits = verifyRows(m, f, out.round.tokens[0..4]) catch return .refuse(.failed, "test verify");
+            r.verified = out.round.n;
+            r.pos = f.positions.slice()[0];
+            return .ok;
+        }
+        fn finish(m: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            r.finished = accepted;
+            r.pos += 1 + accepted;
+            out.round.position = r.pos;
+            return .ok;
+        }
+    };
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var leader: proof.Served = undefined;
+    try leader.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
+    defer leader.close();
+    var follower: proof.Served = undefined;
+    try follower.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
+    defer follower.close();
+    const x = &leader.xfm;
+    const y = &follower.xfm;
+    var native = grouped;
+    native.step = Trace.step;
+    native.verify = Trace.verify;
+    native.finish = Trace.finish;
+    var table = grouped_table;
+    table.spec = &.{ .native_drafter = &native };
+    Trace.host = x.plugin.?.model;
+    Trace.ranks = @splat(.{});
+    for ([_]*Transformer{ x, y }) |t| {
+        t.plugin.?.table = &table;
+        const p = &t.config.plugin.?.parsed;
+        p.spec.native_stages = 1;
+        p.spec.native_block = 4;
+        p.caps.tensor_native_drafter = true;
+    }
+    const limit = dist.tensorSlots(x.config.caps(), 3);
+    var loop: dist.TensorLoopback = .{ .worker = .{
+        .allocator = testing.allocator,
+        .config = &y.config,
+        .bound = y.plugin.?,
+        .s = y.s,
+        .base = .{ .kv = &y.cache },
+        .limit = limit,
+        .drafter = y,
+    } };
+    defer loop.deinit();
+    var peer: dist.Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = limit, .split_link = loop.link() };
+    x.plugin.?.dist_peer = &peer;
+    defer x.plugin.?.dist_peer = null;
+    try testing.expectEqualDeep(dist.TensorDraft.of(x), dist.TensorDraft.of(y));
+    try testing.expect(driver.nativeDrafter(x) == &native);
+    try testing.expect(!driver.nativeGroups(x) and !driver.nativeStepGroupAvail(x));
+    var want: [12]u32 = undefined;
+    try decode(x, false, false, want.len, &.{}, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    var got: [want.len]u32 = undefined;
+    try decode(x, true, false, got.len, &.{}, &got);
+    try testing.expectEqualSlices(u32, &want, &got);
+    const a, const b = Trace.ranks;
+    try testing.expect(a.count > 1 and a.rounds[0].accepted == 1 and a.rounds[0].rows == 4);
+    try testing.expectEqual(a.count, b.count);
+    try testing.expectEqualDeep(a, b);
+    try testing.expectEqual(0, loop.worker.states.count());
+
+    var slot: proof.Slot = undefined;
+    try slot.init(leader.layers);
+    defer slot.deinit();
+    defer @import("settle.zig").release(x, &slot.ctx);
+    var g = ops.Graph.init(testing.allocator, x.s);
+    defer g.deinit();
+    _ = try g.adopt(try x.forwardWith(&slot.ctx, try fixture.tokens(&g, &.{ 3, 7, 1, 12, 30, 5 })));
+    x.suppress_mask = try @import("../sampling/params.zig").buildSuppressMask(&.{5}, 0, x.config.vocab_size, x.s);
+    const v = try driver.nativeVerify(x, &slot.ctx, want[0], .{
+        .cap = 3,
+        .stops = &.{ 99, 100 },
+        .copy = &.{ 3, 5, 7 },
+        .round_ms = &.{ 1, 1.5, 2, 3 },
+        .law = .{ .temperature = 0.75, .seed = 0xfedcba9876543210 },
+    });
+    defer _ = mlx.mlx_array_free(v.logits);
+    try testing.expectEqual(4, v.round.n);
+    try testing.expectEqual(8, try driver.nativeFinish(x, &slot.ctx, 1));
+    try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+    try testing.expectEqual(1, Trace.ranks[1].finished.?);
+    try expectSettled(&slot.ctx);
+    const st = loop.worker.states.getPtr(slot.ctx.plugin_slot).?;
+    try testing.expectEqual(slot.kv.step, st.pos);
+    for (st.kv.entries) |e| try testing.expectEqual(st.pos, e.offset);
+    driver.noteSequence(x, slot.ctx.plugin_slot, &.{ 1, 2 }, &.{3});
+    try testing.expect(driver.adoptRetainedFor(x, &.{ 1, 2 }) == null);
+}

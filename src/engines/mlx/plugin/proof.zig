@@ -39,6 +39,7 @@ pub const Geo = struct {
     vocab: u32 = 256,
     layers: u32 = 2,
     quantized: bool = false,
+    cpu: bool = false,
     llama3: bool = false,
     tied: bool = false,
 };
@@ -105,7 +106,7 @@ pub const Served = struct {
         sv.cfg = try model.parseConfig(io, a, sv.dir);
         errdefer sv.cfg.deinit(a);
         if (sv.cfg.plugin == null) return error.TestExpectedServedPack;
-        sv.xfm = try driver.load(io, a, &sv.cfg, sv.dir, fixture.stream());
+        sv.xfm = try driver.load(io, a, &sv.cfg, sv.dir, if (g.cpu) mlx.mlx_default_cpu_stream_new() else fixture.stream());
     }
 
     pub fn close(sv: *Served) void {
