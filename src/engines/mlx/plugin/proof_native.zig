@@ -924,6 +924,18 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
 }
 
 test "dist: tensor native drafter yields on the second tick with company on both ranks" {
+    try checkSpecYield(.staggered);
+}
+
+test "dist: tensor native drafter batches on the second interleaved tick with company" {
+    try checkSpecYield(.native_burst);
+}
+
+test "prefill_interleave: PLD keeps looking up through interleaved ticks with company" {
+    try checkSpecYield(.pld_burst);
+}
+
+fn checkSpecYield(scenario: enum { staggered, native_burst, pld_burst }) !void {
     const scheduler = @import("../scheduler.zig");
     const registry = @import("../../../host/registry/registry.zig");
     const chatPass = @import("../step.zig").chatPass;
@@ -959,12 +971,18 @@ test "dist: tensor native drafter yields on the second tick with company on both
     var native = grouped;
     native.step = Trace.step;
     native.every_round = true;
-    var table = grouped_table;
-    table.spec = &.{ .native_drafter = &native };
+    var table = llama.table;
     table.forward = Trace.forward;
     var pair: TensorPair = undefined;
-    try pair.open(&table, true);
-    defer pair.close();
+    if (scenario == .pld_burst) {
+        // A tensor worker cannot roll back a rejected lookup, so only the local trunk arms PLD.
+        try pair.leader.open(.{ .quantized = true, .cpu = true }, 0x9a7e);
+        pair.leader.xfm.plugin.?.table = &table;
+    } else {
+        table.spec = &.{ .native_drafter = &native };
+        try pair.open(&table, true);
+    }
+    defer if (scenario == .pld_burst) pair.leader.close() else pair.close();
     const x = &pair.leader.xfm;
     trunk.x = x;
     Trace.host = x.plugin.?.model;
@@ -972,6 +990,7 @@ test "dist: tensor native drafter yields on the second tick with company on both
 
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+    const clock = @import("../../../sdk/testing/clock.zig").Frozen.init(io);
     var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
     defer tok.deinit();
     const reg = try registry.ModelRegistry.init(a, io, null, 1, 0, null);
@@ -979,7 +998,7 @@ test "dist: tensor native drafter yields on the second tick with company on both
     var lm = std.mem.zeroInit(registry.LoadedModel, .{ .allocator = a, .id = "test", .state = .ready, .transformer = x, .config = &x.config, .tokenizer = &tok });
     var sch = std.mem.zeroInit(scheduler.Scheduler, .{
         .allocator = a,
-        .io = io,
+        .io = if (scenario == .staggered) io else clock.io(),
         .registry = reg,
         .kv_quant_config = @import("../transformer.zig").KVQuantConfig.dense,
         .max_concurrent = 3,
@@ -990,9 +1009,43 @@ test "dist: tensor native drafter yields on the second tick with company on both
     defer sch.cleanup_queue.deinit(a);
     defer _ = @import("../runtime/loop.zig").drainSideQueues(&sch);
     var first: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 3, 7, 1, 12, 30, 5 }, .max_tokens = 12, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{} };
+    first.enable_mtp = scenario == .native_burst;
+    first.enable_pld = scenario == .pld_burst;
     var second = first;
     second.prompt_ids = &.{ 7, 9, 3, 8, 11, 6 };
     second.max_tokens = 5;
+    if (scenario != .staggered) {
+        // The pair ticks before the third prompt, then once between its two chunks on the frozen clock.
+        const chunk = 32;
+        x.config.pinned_prefill_chunk = chunk;
+        const prompt: [chunk + @import("../generate/prefill_chunk.zig").TAIL_MERGE_MAX + 1]u32 = @splat(3);
+        var third = first;
+        third.prompt_ids = &prompt;
+        var slots: [3]*scheduler.Slot = undefined;
+        var submitted: usize = 0;
+        defer for (slots[0..submitted]) |slot| scheduler.complete(&sch, slot);
+        for ([_]scheduler.SubmitParams{ first, second, third }) |p| {
+            slots[submitted] = try scheduler.submitNow(&sch, p);
+            submitted += 1;
+        }
+        try testing.expectEqual(.ran, chatPass(&sch, .yield));
+        try testing.expectEqual(3, sch.decoding.items.len);
+        if (scenario == .pld_burst) {
+            try testing.expectEqual(0, Trace.ranks[0].batches);
+            for (slots, [_]u64{ 4, 3, 1 }) |slot, steps| {
+                try testing.expectEqual(steps, slot.legacy_gen.?.yield_steps);
+                try testing.expect(!slot.legacy_gen.?.spec_disabled_runtime);
+                try testing.expectEqual(@as(u8, @intFromBool(mlx.cudaAvailable())), slot.company_ticks);
+            }
+        } else {
+            try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+            try testing.expectEqual(2, Trace.ranks[0].batches);
+            try testing.expectEqual(4, Trace.ranks[0].drafts);
+            for (slots[0..2]) |slot| try testing.expectEqual(.company, slot.legacy_gen.?.spec_disable_reason);
+            try testing.expectEqual(1, slots[2].company_ticks);
+        }
+        return;
+    }
     var want: [2][12]u32 = undefined;
     for ([_]scheduler.SubmitParams{ first, second }, &want) |p, *ids| {
         const s = try scheduler.submitNow(&sch, p);
