@@ -279,7 +279,15 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
     const found = (try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
-    return nativeChoice(ctl, block, found, preference);
+    const plan = nativeChoice(ctl, block, found, preference);
+    if (preference == .long_copy and self.max_tokens == 512 and fixtureName() != null) {
+        const ids = if (found) |m| m.draft else &.{};
+        var buf: [240]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        for (ids, 0..) |id, i| w.print("{s}{d}", .{ if (i == 0) "" else ",", id }) catch return plan;
+        log.info("[offer] pos={d} budget={d} suffix={d} planned={d} ids={s}\n", .{ self.completion_tokens, budget, if (found) |m| m.suffix else 0, plan.drafts, w.buffered() });
+    }
+    return plan;
 }
 
 fn nativeChoice(ctl: *const spec_rounds.Controller, block: u32, found: ?mtp_lookup.Match, preference: NativePreference) NativePlan {
