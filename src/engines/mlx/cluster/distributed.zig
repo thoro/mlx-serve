@@ -590,6 +590,10 @@ pub const OP_PLUGIN_TP_MASK = wire.op("plugin_tp_mask");
 pub const OP_PLUGIN_TP_DRAFT = wire.op("plugin_tp_draft");
 pub const OP_PLUGIN_TP_COMMIT = wire.op("plugin_tp_commit");
 pub const OP_PLUGIN_TP_GROUP_COMMIT = wire.op("plugin_tp_group_commit");
+pub const OP_PLUGIN_TP_BEGIN = wire.op("plugin_tp_begin");
+pub const OP_PLUGIN_TP_SAVE = wire.op("plugin_tp_save");
+pub const OP_PLUGIN_TP_RESTORE = wire.op("plugin_tp_restore");
+pub const OP_PLUGIN_TP_DROP = wire.op("plugin_tp_drop");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -938,10 +942,76 @@ pub const Peer = struct {
     tensor_slots: u32 = 0,
     selected: u32 = 0,
     draft: TensorDraft = .{},
+    tensor_prefix: bool = false,
+    prefix_sequence: u64 = 0,
     draft_mask_sent: bool = false,
     verified: [max_tensor_group]abi.Round = undefined,
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
+
+    /// A refusal is recoverable after every rank replies. A broken or mismatched exchange is not.
+    fn prefixRequest(self: *Peer, m: Msg, ids: []const u32) !?u64 {
+        if (!self.tensor_prefix or self.failed) return error.DistWorkerLoadFailed;
+        errdefer {
+            self.failed = true;
+            self.ready = false;
+        }
+        if (!self.ready) try self.awaitReady();
+        const link = self.split_link;
+        const payload = if (ids.len > 0) mlx.mlx_array_new_data(ids.ptr, &.{@intCast(ids.len)}, 1, .int32) else null;
+        defer if (payload) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var accepted = true;
+        var bytes: u64 = 0;
+        for (1..link.size) |r| {
+            const rank: u32 = @intCast(r);
+            try link.sendOp(m, rank);
+            if (payload) |a| try link.sendNow(a, rank);
+            // Complete each rank's reply before ringing the next: a send may wait for its receive.
+            const ack = try link.recvOp(rank);
+            if (!std.mem.eql(i32, m[0..5], ack[0..5]) or (ack[5] != 0 and ack[5] != 1)) return error.DistBadMessage;
+            if (ack[5] == 0) accepted = false;
+            bytes = @max(bytes, prefixValue(ack[6], ack[7]));
+        }
+        self.exchanges += 1;
+        return if (accepted) bytes else null;
+    }
+
+    pub fn prefixBegin(self: *Peer, gen: u32, ids: []const u32, pos: u64, capture: bool) !bool {
+        if (pos >= ids.len or ids.len > std.math.maxInt(i32)) return error.DistBadMessage;
+        var m = prefixHeader(OP_PLUGIN_TP_BEGIN, gen, 0, ids.len);
+        m[5] = @intCast(pos);
+        m[6] = @intFromBool(capture);
+        return (try self.prefixRequest(m, ids)) != null;
+    }
+
+    /// Warmup and live requests use different caches with independent entry IDs but share one worker map.
+    pub fn nextPrefixId(self: *Peer) u64 {
+        self.prefix_sequence += 1;
+        return self.prefix_sequence;
+    }
+
+    pub fn prefixSave(self: *Peer, gen: u32, id: u64, ids: []const u32, key: u64) !?u64 {
+        if (ids.len == 0 or ids.len > std.math.maxInt(i32)) return error.DistBadMessage;
+        var m = prefixHeader(OP_PLUGIN_TP_SAVE, gen, id, ids.len);
+        m[5..7].* = @bitCast(key);
+        return self.prefixRequest(m, ids);
+    }
+
+    pub fn prefixRestore(self: *Peer, gen: u32, id: u64, n: usize) !bool {
+        return (try self.prefixRequest(prefixHeader(OP_PLUGIN_TP_RESTORE, gen, id, n), &.{})) != null;
+    }
+
+    /// The workers free their copies on unload, even if the host frees its cache afterwards.
+    pub fn prefixDrop(self: *Peer, id: u64) void {
+        if (!self.ready or self.failed) return;
+        self.split_link.sendOpAll(prefixHeader(OP_PLUGIN_TP_DROP, 0, id, 0)) catch |err| {
+            self.failed = true;
+            self.ready = false;
+            log.err("[dist] tensor prefix release failed: {s}\n", .{@errorName(err)});
+        };
+    }
 
     /// A pair's worker (rank 1).
     fn worker(self: *const Peer) *const Remote {
@@ -1030,6 +1100,11 @@ pub const Peer = struct {
                     MISMATCH => log.err("[dist] worker rank {d}'s copy of {s} is not the same model (quantization, revision or geometry)\n", .{ k, self.model }),
                     else => log.err("[dist] worker rank {d} failed to load its part of {s}\n", .{ k, self.model }),
                 }
+                return error.DistWorkerLoadFailed;
+            }
+            if (self.mode == .tensor and m[5] != @intFromBool(self.tensor_prefix)) {
+                self.failed = true;
+                log.err("[dist] worker rank {d} loaded different prefix cache hooks\n", .{k});
                 return error.DistWorkerLoadFailed;
             }
             if (self.mode == .tensor and (m[6] != self.draft.stages or m[7] != self.draft.flags())) {
@@ -1287,6 +1362,7 @@ pub fn release() void {
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
     p.draft = .{};
+    p.tensor_prefix = false;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -2943,6 +3019,17 @@ pub fn broadcastPluginTpGroupCommit(self: *Peer, results: []const abi.Round, acc
     try sendDraft(self, .{ OP_PLUGIN_TP_GROUP_COMMIT, @intCast(results.len), @intFromBool(accepted != null), @intCast(at), 0, 0, 0, 0 }, buf[0..at]);
 }
 
+// Full-width IDs and plugin keys, including the high bit of either word.
+fn prefixHeader(op: i32, gen: u32, id: u64, n: usize) Msg {
+    var m: Msg = .{ op, @bitCast(gen), 0, 0, @intCast(n), 0, 0, 0 };
+    m[2..4].* = @bitCast(id);
+    return m;
+}
+
+fn prefixValue(lo: i32, hi: i32) u64 {
+    return @bitCast([2]i32{ lo, hi });
+}
+
 const TensorWorker = struct {
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
@@ -2960,11 +3047,14 @@ const TensorWorker = struct {
     n_open: usize = 0,
     split: bool = false,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
+    prefix: ?*const Transformer = null,
+    snapshots: std.AutoHashMapUnmanaged(u64, abi.Handle) = .empty,
 
     const State = struct {
         kv: KVCache,
         ssm: []SSMCacheEntry,
         pos: usize = 0,
+        forwarded: bool = false,
 
         fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };
@@ -2972,6 +3062,9 @@ const TensorWorker = struct {
     };
 
     fn deinit(self: *TensorWorker) void {
+        var snaps = self.snapshots.valueIterator();
+        while (snaps.next()) |snap| plugin_driver.auxFree(self.prefix.?, snap.*);
+        self.snapshots.deinit(self.allocator);
         var it = self.states.iterator();
         while (it.next()) |e| self.drop(e.key_ptr.*, e.value_ptr);
         self.states.deinit(self.allocator);
@@ -3001,6 +3094,13 @@ const TensorWorker = struct {
     }
 
     fn payloadLen(self: *const TensorWorker, m: Msg) !c_int {
+        if (m[0] == OP_PLUGIN_TP_BEGIN or m[0] == OP_PLUGIN_TP_SAVE or m[0] == OP_PLUGIN_TP_RESTORE) {
+            if (self.prefix == null or self.limit == 0 or m[1] == 0 or m[4] <= 0) return error.DistBadMessage;
+            if (m[0] == OP_PLUGIN_TP_BEGIN) {
+                if (m[5] < 0 or m[5] >= m[4] or m[6] < 0 or m[6] > 1) return error.DistBadMessage;
+            } else if (prefixValue(m[2], m[3]) == 0) return error.DistBadMessage;
+            return if (m[0] == OP_PLUGIN_TP_RESTORE) 0 else m[4];
+        }
         if (m[0] == OP_PLUGIN_TP) return if (m[1] > 1) m[1] else 0;
         if (m[0] == OP_PLUGIN_TP_MASK) {
             if (m[1] <= 0 or m[1] > self.config.vocab_size) return error.DistBadMessage;
@@ -3023,9 +3123,70 @@ const TensorWorker = struct {
         return @intCast(tpBatchLen(@intCast(m[1]), @intCast(m[2])));
     }
 
+    /// Each worker owns only its rank's snapshot. Compare the complete token span, even for a
+    /// plugin whose prefix key describes only the media in that span.
+    fn save(self: *TensorWorker, gen: u32, id: u64, ids: []const u32, key: u64) ?u64 {
+        const xfm = self.prefix.?;
+        const st = self.states.getPtr(gen) orelse return null;
+        if (st.pos < ids.len or self.snapshots.contains(id)) return null;
+        const snap = plugin_driver.auxSnapshot(xfm, gen) orelse return null;
+        var kept = false;
+        defer if (!kept) plugin_driver.auxFree(xfm, snap);
+        var info: abi.AuxSnapshotInfo = .{};
+        if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or info.n != ids.len or
+            info.prefix_key != key or !std.mem.eql(u32, info.ids.slice(), ids)) return null;
+        const bytes = plugin_driver.auxBytes(xfm, snap);
+        if (mlx.errorPending()) return null;
+        self.snapshots.putNoClobber(self.allocator, id, snap) catch return null;
+        kept = true;
+        return bytes;
+    }
+
+    fn prefixOp(self: *TensorWorker, m: Msg, ids: []const u32) !?u64 {
+        const xfm = self.prefix.?;
+        const gen: u32 = @bitCast(m[1]);
+        const id = prefixValue(m[2], m[3]);
+        if (self.n_open != 0) return error.DistPeerDiverged;
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        if (m[0] == OP_PLUGIN_TP_SAVE) return self.save(gen, id, ids, prefixValue(m[5], m[6]));
+        const st = try self.state(gen, 0);
+        if (st.forwarded) return error.DistPeerDiverged;
+        const pos: usize = @intCast(if (m[0] == OP_PLUGIN_TP_RESTORE) m[4] else m[5]);
+        if (m[0] == OP_PLUGIN_TP_RESTORE) {
+            const snap = self.snapshots.get(id) orelse return null;
+            if (st.pos != 0 or !plugin_driver.auxRestoreAt(xfm, gen, snap, pos).isOk()) return null;
+        } else {
+            // Admission or another rank can decline a restore: the same generation restarts cold.
+            if (pos != 0 and pos != st.pos) return null;
+            if (!plugin_driver.auxBeginPrompt(xfm, gen, ids, null, pos, m[6] != 0).isOk()) return null;
+        }
+        if (mlx.errorPending()) return null;
+        st.pos = pos;
+        st.kv.step = pos;
+        return 0;
+    }
+
+    fn dispatch(self: *TensorWorker, m: Msg, body: []const i32) !?Msg {
+        if (m[0] == OP_PLUGIN_TP_BEGIN or m[0] == OP_PLUGIN_TP_SAVE or m[0] == OP_PLUGIN_TP_RESTORE) {
+            if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
+            const bytes = try self.prefixOp(m, @ptrCast(body));
+            var ack = m;
+            ack[5] = @intFromBool(bytes != null);
+            ack[6..8].* = @bitCast(bytes orelse @as(u64, 0));
+            return ack;
+        }
+        try self.handle(m, body);
+        return null;
+    }
+
     fn handle(self: *TensorWorker, m: Msg, body: []const i32) !void {
         if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
         switch (m[0]) {
+            OP_PLUGIN_TP_DROP => {
+                const xfm = self.prefix orelse return error.DistBadMessage;
+                if (self.snapshots.fetchRemove(prefixValue(m[2], m[3]))) |e| plugin_driver.auxFree(xfm, e.value);
+            },
             OP_PLUGIN_TP_SELECT, OP_PLUGIN_TP_FREE => {
                 if (self.limit == 0 or m[1] == 0) return error.DistBadMessage;
                 const gen: u32 = @bitCast(m[1]);
@@ -3180,6 +3341,7 @@ const TensorWorker = struct {
             slot = st.slot();
             off = &st.pos;
             if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
+            st.forwarded = true;
         }
         if (pos == 0 and (self.limit == 0 or off.* != 0)) {
             try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
@@ -3292,7 +3454,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const draft = TensorDraft.of(&xfm);
-    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, @intCast(draft.stages), draft.flags() }, 0);
+    const prefix = plugin_driver.tensorAux(&xfm, slots);
+    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, @intFromBool(prefix), @intCast(draft.stages), draft.flags() }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var worker: TensorWorker = .{
@@ -3303,6 +3466,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = slots,
         .drafter = if (draft.stages != 0) &xfm else null,
+        .prefix = if (prefix) &xfm else null,
     };
     defer worker.deinit();
     var forwards: u64 = 0;
@@ -3312,12 +3476,12 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         if (m[0] == OP_RELEASE) return true;
         const len = try worker.payloadLen(m);
         if (len == 0) {
-            try worker.handle(m, &.{});
+            if (try worker.dispatch(m, &.{})) |ack| try sendMsg(link, ack, 0);
         } else {
             const payload = try recvNow(link, &.{len}, .int32, 0);
             defer _ = mlx.mlx_array_free(payload);
             const data = mlx.mlx_array_data_int32(payload) orelse return error.DistBadMessage;
-            try worker.handle(m, data[0..@intCast(len)]);
+            if (try worker.dispatch(m, data[0..@intCast(len)])) |ack| try sendMsg(link, ack, 0);
         }
         if (m[0] == OP_PLUGIN_TP or m[0] == OP_PLUGIN_TP_BATCH) {
             forwards += 1;
@@ -5002,21 +5166,29 @@ test "dist N-rank: Qwen4 stays in lockstep after the host applies its expert sha
 pub const TensorLoopback = struct {
     worker: TensorWorker,
     msg: Msg = undefined,
+    reply: ?Msg = null,
+
+    fn recv(ctx: *const anyopaque, src: u32) !Msg {
+        const self: *TensorLoopback = @ptrCast(@alignCast(@constCast(ctx)));
+        try std.testing.expectEqual(1, src);
+        defer self.reply = null;
+        return self.reply orelse error.DistBadMessage;
+    }
 
     pub fn link(self: *TensorLoopback) wire.Link {
-        return .{ .vt = &.{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined }, .ctx = self, .rank = 0, .size = 2 };
+        return .{ .vt = &.{ .send_op = send, .send_now = body, .recv_op = recv, .recv_now = undefined }, .ctx = self, .rank = 0, .size = 2 };
     }
 
     fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
         const self: *TensorLoopback = @ptrCast(@alignCast(@constCast(ctx)));
         try std.testing.expectEqual(1, dst);
         self.msg = m;
-        if (try self.worker.payloadLen(m) == 0) try self.worker.handle(m, &.{});
+        if (try self.worker.payloadLen(m) == 0) self.reply = try self.worker.dispatch(m, &.{});
     }
 
     fn body(ctx: *const anyopaque, a: mlx.mlx_array, _: u32) !void {
         const self: *TensorLoopback = @ptrCast(@alignCast(@constCast(ctx)));
-        try self.worker.handle(self.msg, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        self.reply = try self.worker.dispatch(self.msg, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
     }
 
     pub fn deinit(self: *TensorLoopback) void {
@@ -5412,4 +5584,45 @@ test "dist: tensor native drafter detects a rejected draft or a fused accept tha
         try std.testing.expectError(error.DistPeerDiverged, broadcastPluginTpGroupCommit(&host, &results, if (split) &counts else null));
         try std.testing.expect(host.failed and !host.ready);
     }
+}
+
+test "dist: tensor prefix drains all refusals and poisons a link on a mismatched reply" {
+    const GroupReply = struct {
+        msg: Msg = undefined,
+        received: u32 = 0,
+        wrong_id: bool = false,
+        const vt: wire.Link.VTable = .{ .send_op = send, .recv_op = recv, .send_now = undefined, .recv_now = undefined };
+
+        fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
+            const g: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            try std.testing.expectEqual(g.received + 1, dst);
+            g.msg = m;
+        }
+        fn recv(ctx: *const anyopaque, src: u32) !Msg {
+            const g: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            g.received += 1;
+            try std.testing.expectEqual(g.received, src);
+            if (g.wrong_id) g.msg[2] ^= 1;
+            g.msg[5] = @intFromBool(src != 1);
+            return g.msg;
+        }
+    };
+    var g: GroupReply = .{};
+    var host: Peer = .{
+        .mode = .tensor,
+        .link = undefined,
+        .model = "",
+        .split = null,
+        .ready = true,
+        .tensor_prefix = true,
+        .split_link = .{ .ctx = &g, .vt = &GroupReply.vt, .rank = 0, .size = 4 },
+    };
+    try std.testing.expect(!try host.prefixRestore(12, 0x8000_0000_ffff_ffff, 3));
+    try std.testing.expectEqual(3, g.received);
+    try std.testing.expect(host.ready and !host.failed);
+    g = .{ .wrong_id = true };
+    try std.testing.expectError(error.DistBadMessage, host.prefixRestore(13, 1, 3));
+    try std.testing.expect(host.failed and !host.ready);
+    try std.testing.expectError(error.DistWorkerLoadFailed, host.prefixRestore(14, 1, 3));
+    try std.testing.expectEqual(1, g.received);
 }

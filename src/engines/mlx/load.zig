@@ -947,7 +947,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // RAM cache is unaffected.
         const has_ssm_layers = params.config.hasSsmLayers();
         entry.prefix_cache.?.hybrid = has_ssm_layers;
-        const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
+        // A local SSD record cannot rebuild a tensor worker's module state.
+        const disk_ok = if (module_binding) |b| b.tensorPeer() == null else !has_ssm_layers or enable_ssm_cps;
         if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;

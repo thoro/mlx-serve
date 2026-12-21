@@ -256,10 +256,24 @@ pub const ModuleBinding = struct {
     /// prefix key it stores and looks up (`variantKey`), so an entry is restored only by a request of the same variant.
     variant: u64 = 0,
 
+    /// Only a live slot can supply the other ranks' halves of a new checkpoint.
+    capture_slot: u32 = 0,
+
+    pub fn fromSlot(self: ModuleBinding, slot: u32) ModuleBinding {
+        var b = self;
+        b.capture_slot = slot;
+        return b;
+    }
+
+    pub fn tensorPeer(self: ModuleBinding) ?*@import("../cluster/distributed.zig").Peer {
+        return plugin_driver.tensorPeer(self.xfm.plugin.?);
+    }
+
     /// Null unless the auxiliary table is complete and this loaded instance permits caching.
     pub fn init(xfm: *const transformer_mod.Transformer) ?ModuleBinding {
         const aux = plugin_driver.auxBinding(xfm) orelse return null;
         if (!plugin_driver.auxEnabled(xfm)) return null;
+        if (plugin_driver.tensorPeer(xfm.plugin.?)) |p| if (!p.tensor_prefix) return null;
         return .{ .xfm = xfm, .aux = aux };
     }
 
@@ -305,6 +319,7 @@ pub const ModulePayload = struct {
     n: usize,
     prefix_key: u64,
     aux_bytes: u64,
+    mirror_id: u64 = 0,
     disk_id: ?u64 = null,
     /// Past 0, a decode-end entry: the length of the prompt its generated tail follows. RAM only: the SSD keeps a
     /// conversation's prompt boundary, which every later turn extends whatever its template makes of the tail.
@@ -989,6 +1004,7 @@ pub const HotPrefixCache = struct {
     /// they don't drift apart.
     fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
         if (e.module) |m| {
+            if (m.binding.tensorPeer()) |p| p.prefixDrop(m.mirror_id);
             plugin_driver.auxFree(m.binding.xfm, m.snapshot);
             e.module = null;
         }
@@ -1213,10 +1229,9 @@ pub const HotPrefixCache = struct {
     /// Load-time gate after the plugin has loaded. Auxiliary-only caches use the module
     /// commit/restore functions; their disk tier, if any, is a module tier (`DiskTier.initWithModule`).
     pub fn shouldUseInstance(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool, xfm: *const transformer_mod.Transformer) bool {
-        // Generic `ModelTable.dist` tensor workers hold only their live KV cache at the current step (not
-        // mirrored snapshots): restoring a hot prefix-cache entry on rank 0 would advance `cache.step` past
-        // the workers' offset and diverge on the next forward.
-        if (xfm.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) return false;
+        // A tensor worker's host KV is live only. Only a mirrored, entirely module-owned state can rewind.
+        if (xfm.plugin) |b| if (plugin_driver.tensorPeer(b) != null)
+            return config.dist_span == null and ModuleBinding.init(xfm) != null;
         // A module snapshot holds this rank's state only: a pipeline worker holds the rest at the live position, and a
         // tensor split's plugin says through its enabled hook whether its workers keep their halves of each snapshot.
         // Other models keep `shouldUse` exactly (a tensor-parallel rank 0 keeps its KV cache: the worker is stateless).
@@ -1559,7 +1574,7 @@ pub const HotPrefixCache = struct {
                 // worth what the plugin can cut it to, text only: its key covers image rows a cut cannot re-derive. A keyed
                 // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
-                const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
+                const cut = if (whole or !request.cuts or request.binding.tensorPeer() != null or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
                 const worth = if (whole) m.n else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
                 var key: u64 = 0;
@@ -2143,7 +2158,9 @@ pub const HotPrefixCache = struct {
             const payload = e.module orelse return 0;
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
-            if (!plugin_driver.auxRestoreAt(binding.xfm, slot, payload.snapshot, payload.n).isOk()) {
+            const local = plugin_driver.auxRestoreAt(binding.xfm, slot, payload.snapshot, payload.n);
+            const peer = binding.tensorPeer();
+            if (!local.isOk() or (peer != null and (mlx.errorPending() or !(peer.?.prefixRestore(slot, payload.mirror_id, payload.n) catch false)))) {
                 mlx.dropLatchedErrorUnless(had_error);
                 self.evictAt(i, "module restore failed");
                 return 0;
@@ -2189,6 +2206,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn restoreCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
+        if (binding.tensorPeer() != null) return 0;
         const part = plugin_driver.auxSlice(binding.xfm, snapshot, cut) orelse return 0;
         defer plugin_driver.auxFree(binding.xfm, part);
         var info: plugin_abi.AuxSnapshotInfo = .{};
@@ -2833,7 +2851,15 @@ pub const HotPrefixCache = struct {
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snapshot, &info).isOk()) return .declined;
         if (info.n != ids.len or info.prefix_key != prefix_key or !std.mem.eql(u32, info.ids.slice(), ids)) return .declined;
-        const aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        const peer = binding.tensorPeer();
+        if (peer != null and (binding.capture_slot == 0 or tail_from != 0 or media.len != 0 or self.disk != null)) return .declined;
+        const mirror_id = if (peer) |p| p.nextPrefixId() else 0;
+        defer if (!retained and peer != null) peer.?.prefixDrop(mirror_id);
+        if (peer) |p| {
+            const remote_bytes = (try p.prefixSave(binding.capture_slot, mirror_id, ids, prefix_key)) orelse return .declined;
+            aux_bytes = @max(aux_bytes, remote_bytes);
+        }
         // A state over the budget is kept whole or lost: with an SSD tier to write it to, it is held past the budget
         // until the writer has it, so the next turn restores instead of prefilling the conversation cold.
         const over = self.max_kv_bytes > 0 and aux_bytes > self.max_kv_bytes;
@@ -2902,7 +2928,7 @@ pub const HotPrefixCache = struct {
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
+            .module = .{ .binding = binding.fromSlot(0), .mirror_id = mirror_id, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -13686,13 +13712,12 @@ test "HotPrefixCache module: loaded instance gate keeps pipeline and streamed pa
     cfg.dist_shard = null;
 }
 
-test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel plugins with dist_peer" {
+test "HotPrefixCache: tensor plugins need named slots, module-owned state and enabled snapshots" {
     const distributed = @import("../cluster/distributed.zig");
     var cfg = model_mod.ModelConfig{};
     cfg.legacy.caps.prefix_cache = true;
     cfg.dist_shard = .{ .rank = 0, .size = 4 };
-    var fake_peer: distributed.Peer = undefined;
-    fake_peer.mode = .tensor;
+    var fake_peer: distributed.Peer = .{ .mode = .tensor, .model = "", .split = null, .link = undefined };
     const cache_hooks: plugin_abi.CacheHooks = .{};
     const weights: plugin_abi.WeightHooks = .{};
     const table: plugin_abi.ModelTable = .{
@@ -13719,10 +13744,26 @@ test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel p
     // Single-node plugin (`dist_peer == null`) keeps hot prefix cache enabled.
     bound.dist_peer = null;
     try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
-    // Aux-cache plugin bound to a generic tensor peer is also disabled.
+    // A worker storing only live KV cannot resume from a module snapshot.
     var fake: ModuleFake = .{};
     _ = fake.bind(&bound, &xfm);
     bound.dist_peer = &fake_peer;
+    xfm.config = cfg;
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
+    fake_peer.tensor_slots = 2;
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
+    cfg.legacy.caps.owns_decode_state = true;
+    cfg.legacy.caps.slot_state = true;
+    xfm.config = cfg;
+    try testing.expect(!plugin_driver.tensorAux(&xfm, fake_peer.tensor_slots));
+    var mirrored = ModuleFake.table;
+    mirrored.release_slot = &struct {
+        fn release(_: *anyopaque, _: u32) callconv(.c) void {}
+    }.release;
+    bound.table = &mirrored;
+    fake_peer.tensor_prefix = plugin_driver.tensorAux(&xfm, fake_peer.tensor_slots);
+    try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
+    fake.enabled = false;
     try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
 }
 

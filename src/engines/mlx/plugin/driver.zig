@@ -1253,7 +1253,10 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
-    if (tp_peer) |p| p.draft = distributed.TensorDraft.of(&xfm);
+    if (tp_peer) |p| {
+        p.draft = distributed.TensorDraft.of(&xfm);
+        p.tensor_prefix = tensorAux(&xfm, p.tensor_slots);
+    }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
 }
@@ -1859,7 +1862,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
-fn tensorPeer(b: *const Bound) ?*distributed.Peer {
+pub fn tensorPeer(b: *const Bound) ?*distributed.Peer {
     const p = b.dist_peer orelse return null;
     return if (p.mode == .tensor) p else null;
 }
@@ -2437,6 +2440,13 @@ pub fn auxEnabled(xfm: *const Transformer) bool {
     return b.hooks.enabled(b.model);
 }
 
+/// Only a plugin owning all per-slot decode state can resume without also mirroring host KV.
+pub fn tensorAux(xfm: *const Transformer, slots: u32) bool {
+    const caps = xfm.config.caps();
+    return slots != 0 and !caps.streamed_weights and caps.owns_decode_state and caps.slot_state and caps.prefix_cache and
+        auxEnabled(xfm) and xfm.plugin.?.table.release_slot != null;
+}
+
 /// Transfers a completed capture to the caller; absence or failure leaves no usable checkpoint.
 pub fn auxSnapshot(xfm: *const Transformer, slot: u32) abi.Handle {
     const b = auxBinding(xfm) orelse return null;
@@ -2459,7 +2469,13 @@ pub fn auxPrefixKey(xfm: *const Transformer, ids: []const u32, media: ?Array, ou
 
 pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, media: ?Array, restored_at: u64, capture: bool) abi.Verdict {
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
-    return b.hooks.begin_prompt(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, capture);
+    const v = b.hooks.begin_prompt(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, capture);
+    if (!v.isOk()) return v;
+    if (tensorPeer(xfm.plugin.?)) |peer| {
+        if (media != null or !peer.tensor_prefix) return abi.Verdict.refuse(.unsupported, "tensor snapshots require mirrored text slots");
+        if (!(peer.prefixBegin(slot, prompt, restored_at, capture) catch false)) return abi.Verdict.refuse(.failed, "tensor worker refused prompt setup");
+    }
+    return v;
 }
 
 pub fn auxImportPlan(xfm: *const Transformer, header: []const u8, out_peak_bytes: *u64) abi.Verdict {
@@ -3872,4 +3888,113 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "plugin aux: mirrored tensor checkpoint resumes only after a worker acknowledgement and clears on failure" {
+    const t = std.testing;
+    const prefix = @import("../cache/prefix_cache.zig");
+    const Fixture = struct {
+        fn run(_: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const pos = f.positions.slice()[0];
+            const kv: *cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
+            if (kv.kv.step != pos or !std.mem.eql(u32, f.tokens.slice(), (&[_]u32{ 4, 8, 15, 16 })[pos..]))
+                return abi.Verdict.refuse(.failed, "wrong suffix");
+            return .ok;
+        }
+        fn step(peer: *distributed.Peer, gen: u32, pos: u32) !void {
+            const ids = [_]u32{ 4, 8, 15, 16 };
+            try distributed.broadcastPluginTpStep(peer, &.{
+                .mode = if (ids.len - pos == 1) .decode else .prefill,
+                .prefill = true,
+                .rows = @intCast(ids.len - pos),
+                .tokens = .of(ids[pos..]),
+                .slots = .of(&.{gen}),
+                .positions = .of(&.{pos}),
+            });
+        }
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var kv = try KVCache.init(t.allocator, 1);
+    defer kv.deinit();
+    const hooks: abi.CacheHooks = .{ .aux = &AuxFake.hooks };
+    var table = AuxFake.table(&hooks);
+    table.forward = &Fixture.run;
+    var local: AuxFake = .{ .key = 0xff10_0000_ffff_ffff };
+    var remote: AuxFake = .{ .key = local.key, .resident = local.resident + 123 };
+    var worker_bound: Bound = .{ .table = &table, .model = &remote };
+    var worker: Transformer = undefined;
+    worker.plugin = &worker_bound;
+    worker.config = .{};
+    var loop: distributed.TensorLoopback = .{ .worker = .{
+        .allocator = t.allocator,
+        .config = &worker.config,
+        .bound = &worker_bound,
+        .s = s,
+        .base = .{ .kv = &kv },
+        .limit = 2,
+        .prefix = &worker,
+    } };
+    defer loop.deinit();
+    var peer: distributed.Peer = .{ .mode = .tensor, .model = "", .split = null, .ready = true, .link = undefined, .tensor_slots = 2, .tensor_prefix = true, .split_link = loop.link() };
+    var bound: Bound = .{ .table = &table, .model = &local, .dist_peer = &peer };
+    var host: Transformer = undefined;
+    host.plugin = &bound;
+    const binding = prefix.ModuleBinding.init(&host).?;
+    var cache = prefix.HotPrefixCache.initWithMem(t.allocator, 2, remote.resident);
+    defer cache.deinit();
+    const ids = [_]u32{ 4, 8, 15, 16 };
+    try t.expect(auxBeginPrompt(&host, 1, &ids, null, 0, true).isOk());
+    try t.expect(remote.capture);
+    try Fixture.step(&peer, 1, 0);
+    // Park the donor behind a second slot before asking the worker for its capture.
+    try t.expect(auxBeginPrompt(&host, 2, &ids, null, 0, true).isOk());
+    try Fixture.step(&peer, 2, 0);
+    const snap = auxSnapshot(&host, 1).?;
+    const entry = (try cache.commitModule(binding.fromSlot(1), snap, &local.ids, local.key, &.{}, false, kv.config, 0, 0)).ok.entry_id;
+    try t.expectEqual(1, remote.slot);
+    try t.expectEqual(remote.resident, cache.current_kv_bytes);
+    // Warmup's private cache starts its IDs at one too. Destroying it must leave the live cache usable.
+    {
+        var twin = cache.ramTwin();
+        defer twin.deinit();
+        local.captured = true;
+        remote.captured = true;
+        const warm = try twin.commitModule(binding.fromSlot(2), auxSnapshot(&host, 2), &local.ids, local.key, &.{}, false, kv.config, 0, 0);
+        try t.expect(warm == .ok);
+    }
+    distributed.broadcastPluginTpFree(&peer, 1);
+    distributed.broadcastPluginTpFree(&peer, 2);
+    for (3..6) |i| {
+        const gen: u32 = @intCast(i);
+        defer distributed.broadcastPluginTpFree(&peer, gen);
+        remote.fail_restore = gen == 5;
+        const n = cache.restoreModule(binding, entry, gen);
+        try t.expectEqual(@as(usize, if (remote.fail_restore) 0 else 3), n);
+        try t.expect(auxBeginPrompt(&host, gen, &ids, null, n, n == 0).isOk());
+        try t.expectEqual(n, remote.restored_at);
+        try t.expectEqual(n == 0, remote.capture);
+        // Admission can discard a successful restore before the first forward.
+        if (gen == 4) try t.expect(auxBeginPrompt(&host, gen, &ids, null, 0, true).isOk());
+        try Fixture.step(&peer, gen, if (gen == 3) 3 else 0);
+    }
+    try t.expectEqual(0, cache.entryCount());
+    try t.expectEqual(2, local.frees);
+    try t.expectEqual(2, remote.frees);
+    try t.expect(!peer.failed);
+    try t.expect(auxBeginPrompt(&host, 6, &ids, null, 0, true).isOk());
+    try Fixture.step(&peer, 6, 0);
+    // Wrong tokens, wrong prefix key and an oversized worker all decline the whole entry.
+    for (0..3) |i| {
+        remote.captured = true;
+        remote.ids[0] = if (i == 0) 7 else 4;
+        remote.key = local.key - @as(u64, @intFromBool(i == 1));
+        if (i == 2) remote.resident += 1;
+        local.captured = true;
+        const status = try cache.commitModule(binding.fromSlot(6), auxSnapshot(&host, 6), &local.ids, local.key, &.{}, false, kv.config, 0, 0);
+        try t.expectEqual(prefix.ModuleCommitStatus.declined, status);
+        try t.expectEqual(0, cache.entryCount());
+        try t.expectEqual(i + 3, remote.frees);
+        try t.expectEqual(local.frees, remote.frees);
+    }
 }

@@ -347,6 +347,8 @@ fn exportWireModuleOnce(
     const xfm = lm.transformer orelse return .unsupported_model;
     const cfg = lm.config orelse return .unsupported_model;
     const hc = lm.prefix_cache orelse return .unsupported_model;
+    // A tensor snapshot belongs to its whole group. A rank-zero export has only one shard.
+    if (xfm.plugin) |b| if (plugin_driver.tensorPeer(b) != null) return .unsupported_model;
     const kv_owned = engineOwnsCache(cfg, xfm);
     if (!kv_owned and prefix_cache_mod.ModuleBinding.init(xfm) == null) return .unsupported_model;
     const pack_identity = switch (pack_identity_mod.status(lm.pack_identity)) {
@@ -666,6 +668,7 @@ fn importEnvelope(
     const hc = lm.prefix_cache orelse return refuseUnsupportedModel();
     const kv_owned = engineOwnsCache(cfg, xfm);
     const model_binding = prefix_cache_mod.ModuleBinding.init(xfm);
+    if (xfm.plugin) |b| if (plugin_driver.tensorPeer(b) != null) return refuseUnsupportedModel();
     if (!kv_owned and model_binding == null) return refuseUnsupportedModel();
 
     const local_pack_id = switch (pack_identity_mod.status(lm.pack_identity)) {

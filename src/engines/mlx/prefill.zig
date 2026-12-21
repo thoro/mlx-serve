@@ -48,7 +48,9 @@ const intree = @import("plugin/intree.zig");
 
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
-    const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 else false;
+    // A mirrored whole hit retains the original entry. Only an extension needs a new capture.
+    const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 and
+        (binding.tensorPeer() == null or n + 1 < slot.full_prompt.len) else false;
     const v = plugin_driver.auxBeginPrompt(binding.xfm, id, slot.full_prompt, slot.vision_embeddings, n, capture);
     if (!v.isOk()) {
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});

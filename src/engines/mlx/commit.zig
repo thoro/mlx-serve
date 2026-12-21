@@ -168,7 +168,7 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
         return;
     }
     const n: usize = @intCast(info.n);
-    const st = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+    const st = hc.commitModule(binding.fromSlot(id), snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
         log.warn("[hot-cache] cancelled module commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -212,11 +212,11 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             return;
         }
         // The snapshot describes its own forwarded prompt boundary, excluding the generated tail.
-        const boundary = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+        const boundary = hc.commitModule(binding.fromSlot(gen.ctx.plugin_slot), snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
             log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
             return;
         };
-        commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
+        if (binding.tensorPeer() == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
         publishHotCacheResidency(sch);
         return;
     };

@@ -1439,11 +1439,16 @@ pub const DistOps = extern struct {
 /// the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay
 /// single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.
 ///
-/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero.
+/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`).
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. Prompt resume stays off.
+/// step. This protocol covers plain text prefill and decode. Each slot starts at zero unless all ranks restore it.
+///
+/// A plugin owning all slot state can enable RAM prefix caching with `Caps.prefix_cache` and enabled `CacheHooks.aux`
+/// on every rank. Each rank keeps its local snapshot through slot release. Hooks run without collectives and must
+/// report identical IDs, position and prefix key. Restore is whole only. A `begin_prompt` at zero resets any prior
+/// restore on that slot, including when another rank declined it. The first forward runs the remaining suffix.
 ///
 /// With `Caps.tensor_native_drafter`, every rank runs `NativeDrafter.step` or `verify` and `finish` for one slot.
 /// With tensor batching and both group hooks, rank zero can send several slots in order to `verify_group`.
