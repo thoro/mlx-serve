@@ -228,9 +228,20 @@ fn nativeBlock(self: *const Generator) u32 {
 /// of at most `drafts`, or a plain step.
 const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0 };
 
-/// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
-/// load's timing runs next, or (no policy) the drafter's block.
-fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garbage: *[spec_rounds.MAX_DRAFTS]u32) !NativePlan {
+const NativePreference = enum { fastest, long_copy };
+
+/// A wider verification batch can change the projection order. Use it only in the opt-in speed run.
+fn soloPreference(stochastic: bool) NativePreference {
+    if (stochastic) return .fastest;
+    const speed = std.c.getenv("DSV41TP_SPEED") orelse return .fastest;
+    if (!std.mem.eql(u8, std.mem.span(speed), "1")) return .fastest;
+    const copies = std.c.getenv("DSV41TP_LONG_COPY") orelse return .fastest;
+    return if (std.mem.eql(u8, std.mem.span(copies), "1")) .long_copy else .fastest;
+}
+
+/// The round after `t1`, of at most `budget` drafts: the request's choice, the load's timing round,
+/// or (no policy) the drafter's block.
+fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garbage: *[spec_rounds.MAX_DRAFTS]u32, preference: NativePreference) !NativePlan {
     const block = @min(nativeBlock(self), budget);
     const pol = if (self.dspark_pol) |*p| p else return .{ .kind = .draft, .drafts = block };
     if (pol.timing) |*t| {
@@ -240,8 +251,19 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
         return .{ .kind = r.kind, .drafts = r.drafts, .copy = if (r.kind == .copy) garbage[0..r.drafts] else &.{} };
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
+    const found = (try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
+    return nativeChoice(ctl, block, found, preference);
+}
+
+fn nativeChoice(ctl: *const spec_rounds.Controller, block: u32, found: ?mtp_lookup.Match, preference: NativePreference) NativePlan {
     var plan: NativePlan = .{ .kind = .plain };
-    if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |m| if (m.suffix >= mtp_lookup.STRONG_SUFFIX) {
+    if (found) |m| if (m.suffix >= mtp_lookup.STRONG_SUFFIX) {
+        // A long exact match can continue well past the drafter's block. In solo greedy
+        // rounds, price it against a plain step first, then fall back if it buys no rows.
+        if (preference == .long_copy and m.draft.len > block) {
+            const n = ctl.copied(m.suffix, @intCast(m.draft.len)).rows - 1;
+            if (n > 0) return .{ .kind = .copy, .drafts = n, .copy = m.draft[0..n], .suffix = m.suffix };
+        }
         plan.copy = m.draft;
         plan.suffix = m.suffix;
     };
@@ -320,7 +342,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     for (gens, allocs, 0..) |gen, alloc, i| {
         try plugin_settle.activate(gen.xfm, &gen.ctx);
         const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
-        plans[i] = try nativePlan(gen, alloc, budget, &garbage[i]);
+        plans[i] = try nativePlan(gen, alloc, budget, &garbage[i], .fastest);
         // A slot the controller sends plain rides the group on its one row.
         if (plans[i].kind == .plain) plans[i].drafts = 0;
         const ladder: ?*const spec_rounds.Ladder = if (gen.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -534,7 +556,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
-    const plan = try nativePlan(self, allocator, budget, &garbage);
+    const plan = try nativePlan(self, allocator, budget, &garbage, soloPreference(self.dspark_stochastic));
     if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -1495,6 +1517,26 @@ test "dspark stage costs share the draft across prefixes and leave copies and po
     try testing.expectEqual(@as(u32, 1), dflash_policy.chooseRows(&.{0.24}, &copy).rows);
     try testing.expectEqual(@as(u32, 2), dflash_policy.chooseRows(&.{0.24}, &stage).rows);
     try testing.expectEqual(verifyCosts(false, plain), stageCosts(false, plain));
+}
+
+test "dspark native solo greedy prefers a long strong copy but still prices its length and backs off" {
+    var ctl: spec_rounds.Controller = .{
+        .ladder = .{ .plain = 10, .block = 5, .copies = @splat(30), .drafts = @splat(12) },
+        .acc = .{ .prior = 0.9 },
+    };
+    ctl.ladder.copies[7] = 18;
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const hit: mtp_lookup.Match = .{ .suffix = mtp_lookup.STRONG_SUFFIX, .draft = &ids };
+    try testing.expectEqual(.draft, nativeChoice(&ctl, 5, hit, .fastest).kind);
+    const plan = nativeChoice(&ctl, 5, hit, .long_copy);
+    try testing.expectEqual(.copy, plan.kind);
+    try testing.expectEqual(7, plan.drafts);
+    try testing.expectEqualSlices(u32, ids[0..7], plan.copy);
+    try testing.expectEqual(hit.suffix, plan.suffix);
+    try testing.expectEqual(.draft, nativeChoice(&ctl, 5, .{ .suffix = hit.suffix - 1, .draft = &ids }, .long_copy).kind);
+    try testing.expectEqual(.draft, nativeChoice(&ctl, 5, .{ .suffix = hit.suffix, .draft = ids[0..5] }, .long_copy).kind);
+    for (0..40) |_| ctl.copy.observe(hit.suffix, 7, 0);
+    try testing.expectEqual(.draft, nativeChoice(&ctl, 5, hit, .long_copy).kind);
 }
 
 test "dsparkVerifyDrafts: V4.1 buys the sixth row for both a confident draft and a strong copy" {
