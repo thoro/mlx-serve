@@ -1300,7 +1300,26 @@ test "dist: tensor native drafter groups two slots, matches solo greedy and repe
         defer scheduler.complete(sch, b);
         for (0..plain.len) |tick| {
             if (a.finished and b.finished) break;
+            // Make just one slot due for allocator maintenance during the next
+            // grouped commit. Keep its remaining budget and sampling unchanged.
+            const interval = @import("../generate/prefill_chunk.zig").CACHE_CLEAR_INTERVAL;
+            const due = if (rep == 0) a else b;
+            if (tick == 1) {
+                const gen = &due.legacy_gen.?;
+                gen.step += interval;
+                gen.max_tokens += interval;
+                gen.last_cache_clear_step = gen.step - interval + 1;
+            }
             try testing.expectEqual(.ran, chatPass(sch, .yield));
+            if (tick == 1) {
+                const gen = &due.legacy_gen.?;
+                try testing.expectEqual(gen.step, gen.last_cache_clear_step);
+                gen.step -= interval;
+                gen.max_tokens -= interval;
+                gen.last_cache_clear_step -= interval;
+                const peer = &(if (rep == 0) b else a).legacy_gen.?;
+                try testing.expectEqual(peer.step, peer.last_cache_clear_step);
+            }
             const r = Trace.ranks[0];
             try testing.expectEqual(r.groups, Trace.ranks[1].groups);
             try testing.expectEqualDeep(r, Trace.ranks[1]);

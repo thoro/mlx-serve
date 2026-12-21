@@ -90,6 +90,15 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     if (n == 1) return runSingleDecodeTick(sch, live[0]);
     var results: [MAX_SLOTS]DrafterStepResult = undefined;
     try dspark.nativeGroupRound(gens[0..n], allocs[0..n], results[0..n]);
+    // Every successful commit advances at least one token. A clear at the
+    // resulting step returned the shared pool for the whole forward.
+    for (gens[0..n]) |gen| {
+        if (gen.last_cache_clear_step != gen.step) continue;
+        if (!@import("../finish.zig").keepsWarmPool(gen.xfm)) {
+            for (gens[0..n]) |peer| peer.last_cache_clear_step = peer.step;
+        }
+        break;
+    }
     for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
         publishSpeculativeBlock(sch, slot, gen, r.tokens);

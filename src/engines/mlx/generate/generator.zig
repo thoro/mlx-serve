@@ -75,8 +75,8 @@ pub const Generator = struct {
     tok: *const Tokenizer,
     next_token_id: u32,
     step: u32,
-    /// `step` at the last `mlx_clear_cache()`. Advanced only by `advanceStep`,
-    /// which is the ONE place `step` may move.
+    /// `step` at the last pool clear, including one shared with a native group.
+    /// Only `advanceStep` moves `step`.
     last_cache_clear_step: u32 = 0,
     max_tokens: u32,
     sampling: SamplingParams,
