@@ -2920,7 +2920,8 @@ fn sendDraft(self: *Peer, msg: Msg, body: []const i32) !void {
     self.exchanges += 1;
 }
 
-pub const max_tensor_group = @import("../spec/dspark_group.zig").MAX_SLOTS;
+/// A plugin's drafter names its own width (`group_width`); the pair carries whatever one device does.
+pub const max_tensor_group = plugin_driver.max_native_group;
 
 /// One header followed by this slot's stop IDs, copy IDs and timing ladder, all in 32-bit words.
 const DraftLane = extern struct {
@@ -5214,6 +5215,17 @@ test "dist: tensor native drafter detects a different committed token on the wor
     r.tokens[1] += 1;
     try std.testing.expectError(error.DistPeerDiverged, broadcastPluginTpCommit(&host, &r, 1));
     try std.testing.expect(host.failed and !host.ready);
+}
+
+test "dist: a tensor draft group carries as many slots as one device groups, and never more than the load has" {
+    var w: TensorWorker = undefined;
+    w.limit = 128;
+    for ([_]i32{ OP_PLUGIN_TP_DRAFT, OP_PLUGIN_TP_GROUP_COMMIT }) |op| {
+        for ([_]i32{ 16, 17, plugin_driver.max_native_group }) |n| try std.testing.expectEqual(4 * n, try w.payloadLen(.{ op, n, 0, 4 * n, 0, 0, 0, 0 }));
+        try std.testing.expectError(error.DistBadMessage, w.payloadLen(.{ op, plugin_driver.max_native_group + 1, 0, 8, 0, 0, 0, 0 }));
+    }
+    w.limit = 32;
+    try std.testing.expectError(error.DistBadMessage, w.payloadLen(.{ OP_PLUGIN_TP_DRAFT, 33, 0, 8, 0, 0, 0, 0 }));
 }
 
 test "dist: plugin tensor batch preserves slot order and frees each generation before reuse" {

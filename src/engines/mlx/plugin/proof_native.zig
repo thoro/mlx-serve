@@ -1382,7 +1382,7 @@ test "dist: tensor native drafter observes the load width and opt-out on both ra
     trunk.x = x;
     Trace.host = x.plugin.?.model;
     x.plugin.?.ladder = cheapLadder();
-    try testing.expectEqual(16, driver.nativeGroupWidth(x));
+    try testing.expectEqual(driver.max_native_group, driver.nativeGroupWidth(x));
     native.group_width = Trace.width;
     try testing.expectEqual(2, driver.nativeGroupWidth(x));
     var session: TensorSchedule = undefined;
