@@ -1,0 +1,49 @@
+--- a/mlx/backend/metal/allocator.h
++++ b/mlx/backend/metal/allocator.h
+@@ -48,6 +48,7 @@
+   size_t get_memory_limit();
+   size_t set_wired_limit(size_t limit);
+   void clear_cache();
++  bool trim_decode_cache();
+   // The wide reserve (mlx-serve patch, off until armed): see allocator.cpp.
+   int wide_reserve(size_t min_bytes, const size_t* sizes, size_t n);
+   void wide_stats(size_t* out, size_t n);
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -255,6 +255,23 @@
+   return buffer;
+ }
+ 
++// Decode checkpoints retain the most recently used buffers only. Decline
++// unbounded pools and pressure so the caller can perform its normal clear.
++bool MetalAllocator::trim_decode_cache() {
++  std::unique_lock lk(mutex_);
++  const auto cached = buffer_cache_.cache_size();
++  if (!max_pool_size_ || max_pool_size_ > (size_t{8} << 30) ||
++      active_memory_ >= gc_limit_ || cached >= gc_limit_ - active_memory_ ||
++      num_resources_ >= resource_limit_) {
++    return false;
++  }
++  const auto target = (max_pool_size_ / 4) * 3;
++  if (cached > target) {
++    num_resources_ -= buffer_cache_.release_cached_buffers(cached - target);
++  }
++  return true;
++}
++
+ void MetalAllocator::clear_cache() {
+   std::unique_lock lk(mutex_);
+   num_resources_ -= buffer_cache_.clear();
+@@ -507,3 +524,12 @@
+ mlx_metal_wide_reserve_plant(int alias) {
+   mlx::core::metal::allocator().wide_plant(alias != 0);
+ }
++
++extern "C" __attribute__((visibility("default"))) int
++mlx_metal_trim_decode_cache() {
++  try {
++    return mlx::core::metal::allocator().trim_decode_cache() ? 1 : 0;
++  } catch (...) {
++    return 0;
++  }
++}

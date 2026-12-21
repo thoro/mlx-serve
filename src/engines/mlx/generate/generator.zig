@@ -590,7 +590,10 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            if (!finish_mod.keepsWarmPool(self.xfm)) _ = mlx.mlx_clear_cache();
+            if (!finish_mod.keepsWarmPool(self.xfm)) {
+                const trim = @import("../../../env.zig").one(.MLX_SERVE_DECODE_TRIM) and !@import("../../../mlx/pool.zig").isLowered();
+                if (!trim or !mlx.trimDecodeCache()) _ = mlx.mlx_clear_cache();
+            }
             self.last_cache_clear_step = self.step;
         }
     }

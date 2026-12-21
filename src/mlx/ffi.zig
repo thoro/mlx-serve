@@ -1052,6 +1052,17 @@ pub const WiredResidency = struct {
     }
 };
 
+/// Periodic decode only. A missing hook, pressure or an unbounded pool
+/// asks the caller to return the entire pool as usual.
+pub fn trimDecodeCache() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return false;
+    defer _ = std.c.dlclose(self);
+    const sym = std.c.dlsym(self, "mlx_metal_trim_decode_cache") orelse return false;
+    const trim: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(sym));
+    return trim() == 1;
+}
+
 /// `mlx_metal_residency_stats` (patches/mlx-metal-wire-user-buffers.patch); null off Metal or on a libmlx without it.
 pub fn wiredResidency() ?WiredResidency {
     if (comptime !builtin.os.tag.isDarwin()) return null;
