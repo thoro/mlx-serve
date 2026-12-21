@@ -923,6 +923,10 @@ test "dist: tensor native drafter matches plain greedy tokens and settles the sa
     try testing.expect(driver.adoptRetainedFor(x, &.{ 1, 2 }) == null);
 }
 
+test "dist: a lone tensor native drafter keeps the rounds and accepts of direct decode" {
+    try checkSpecYield(.lone);
+}
+
 test "dist: tensor native drafter yields on the second tick with company on both ranks" {
     try checkSpecYield(.staggered);
 }
@@ -935,12 +939,13 @@ test "prefill_interleave: PLD keeps looking up through interleaved ticks with co
     try checkSpecYield(.pld_burst);
 }
 
-fn checkSpecYield(scenario: enum { staggered, native_burst, pld_burst }) !void {
+fn checkSpecYield(scenario: enum { lone, staggered, native_burst, pld_burst }) !void {
     const scheduler = @import("../scheduler.zig");
     const registry = @import("../../../host/registry/registry.zig");
     const chatPass = @import("../step.zig").chatPass;
     const Trace = struct {
         drafts: usize = 0,
+        accepted: usize = 0,
         batches: usize = 0,
         slots: [2]u32 = @splat(0),
         positions: [2]u32 = @splat(0),
@@ -951,8 +956,11 @@ fn checkSpecYield(scenario: enum { staggered, native_burst, pld_burst }) !void {
             return &ranks[@intFromBool(m != host)];
         }
         fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const v = dStep(m, f, out);
+            if (!v.isOk()) return v;
             rank(m).drafts += 1;
-            return dStep(m, f, out);
+            rank(m).accepted += out.round.accepted;
+            return .ok;
         }
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             if (f.mode == .batched_rows) {
@@ -970,7 +978,7 @@ fn checkSpecYield(scenario: enum { staggered, native_burst, pld_burst }) !void {
     defer saved.restore();
     var native = grouped;
     native.step = Trace.step;
-    native.every_round = true;
+    native.every_round = scenario != .lone;
     var table = llama.table;
     table.forward = Trace.forward;
     var pair: TensorPair = undefined;
@@ -1009,8 +1017,41 @@ fn checkSpecYield(scenario: enum { staggered, native_burst, pld_burst }) !void {
     defer sch.cleanup_queue.deinit(a);
     defer _ = @import("../runtime/loop.zig").drainSideQueues(&sch);
     var first: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 3, 7, 1, 12, 30, 5 }, .max_tokens = 12, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{} };
-    first.enable_mtp = scenario == .native_burst;
+    first.enable_mtp = scenario == .native_burst or scenario == .lone;
     first.enable_pld = scenario == .pld_burst;
+    if (scenario == .lone) {
+        var want: [12]u32 = undefined;
+        try decode(x, false, false, want.len, &.{}, &want);
+        oracle = .{ .want = &want, .prompt_len = @intCast(first.prompt_ids.len) };
+        defer oracle = .{};
+        // Price both paths on the same ladder, with plain ticks as well as accepted drafts.
+        var ladder = cheapLadder();
+        ladder.block = x.config.plugin.?.parsed.spec.native_block - 1;
+        ladder.plain = 6;
+        x.plugin.?.ladder = ladder;
+        var direct: [want.len]u32 = undefined;
+        const plain = try decodeRounds(x, &direct);
+        const expected = Trace.ranks[0];
+        try testing.expectEqualSlices(u32, &want, &direct);
+        try testing.expect(expected.drafts > 1 and expected.accepted > 0 and plain > 0);
+        for ([_]bool{ false, true }) |interleave| {
+            Trace.ranks = @splat(.{});
+            const s = try scheduler.submitNow(&sch, first);
+            defer scheduler.complete(&sch, s);
+            for (0..first.max_tokens + 1) |_| {
+                try testing.expectEqual(.ran, chatPass(&sch, .yield));
+                if (interleave and !s.finished) _ = @import("../prefill_interleave.zig").interleaveDecodeTick(&sch);
+                if (s.finished) break;
+            }
+            const gen = &s.legacy_gen.?;
+            try testing.expectEqual(expected.drafts, gen.dspark_attempted);
+            try testing.expectEqual(expected.accepted, gen.dspark_accepted_tokens);
+            try testing.expectEqual(plain, gen.dspark_plain);
+            for (Trace.ranks) |rank| try testing.expectEqualDeep(expected, rank);
+            try testing.expectEqualSlices(u32, &direct, s.out_buf.items);
+        }
+        return;
+    }
     var second = first;
     second.prompt_ids = &.{ 7, 9, 3, 8, 11, 6 };
     second.max_tokens = 5;
