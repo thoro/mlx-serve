@@ -594,16 +594,7 @@ pub const Generator = struct {
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
             if (!finish_mod.keepsWarmPool(self.xfm)) {
                 const trim = @import("../../../env.zig").one(.MLX_SERVE_DECODE_TRIM) and !@import("../../../mlx/pool.zig").isLowered();
-                var old_bytes: usize = 0;
-                _ = mlx.mlx_get_cache_memory(&old_bytes);
-                const clock = std.Io.Threaded.global_single_threaded.io();
-                const start = std.Io.Timestamp.now(clock, .awake);
-                const kept = trim and mlx.trimDecodeCache();
-                if (!kept) _ = mlx.mlx_clear_cache();
-                const end = std.Io.Timestamp.now(clock, .awake);
-                var remain: usize = 0;
-                _ = mlx.mlx_get_cache_memory(&remain);
-                log.info("[decode-pool] step={d} previous={d} old={d} new={d} us={d} kept={}\n", .{ self.step, self.last_cache_clear_step, old_bytes, remain, @divTrunc(end.toNanoseconds() - start.toNanoseconds(), 1000), kept });
+                if (!trim or !mlx.trimDecodeCache()) _ = mlx.mlx_clear_cache();
             }
             self.last_cache_clear_step = self.step;
         }

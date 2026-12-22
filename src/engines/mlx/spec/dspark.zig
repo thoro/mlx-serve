@@ -45,6 +45,7 @@ const intree = @import("../plugin/intree.zig");
 const abi = @import("../../../abi/plugin.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
+
 /// Which DSpark accept rule (if any) the dsv4 chokepoint may arm for a
 /// request. Pure over its inputs so every arm is unit-testable.
 pub const DsparkArm = enum { off, greedy, stochastic };
@@ -138,11 +139,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 return null;
             }
         }
-        if (try staysPlain(self, pol, allocator)) {
-            const step = try self.dsparkPlainPipelined(allocator);
-            if (step) |v| traceCommitted(self, "plain", 1, 0, v.tokens);
-            return step;
-        }
+        if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
         if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     }
@@ -181,7 +178,7 @@ pub fn timeRounds(self: *Generator) void {
 pub fn keepLadder(self: *Generator) void {
     const t = if (self.dspark_pol) |*pol| (if (pol.timing) |*x| x else return) else return;
     const p = self.xfm.plugin.?;
-    var l = t.ladder() orelse {
+    const l = t.ladder() orelse {
         if (p.timing) |*prev| {
             // `prev` is the sweep as the resume adopted it (timeRounds zeroes
             // its rep): an equal cell with no round priced since is a drafter
@@ -197,34 +194,10 @@ pub fn keepLadder(self: *Generator) void {
     };
     p.timing = null;
     p.ladder_asked = true;
-    if (fixtureName()) |value| {
-        if (price_fixture.apply(l, value)) |chosen| {
-            log.info("[price-fixture] measured={s} used={s}\n", .{ price_fixture.encode(l), price_fixture.encode(chosen) });
-            l = chosen;
-        } else log.warn("[price-fixture] invalid input, using measured prices\n", .{});
-    }
     self.xfm.plugin.?.ladder = l;
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;
     log.info("[rounds] plain step {d:.1} ms; a round by its drafts: copied {s}; drafted {s}\n", .{ l.plain, joinMs(&copies, &l.copies), joinMs(&drafts, l.drafts[0 .. l.block + 1]) });
-}
-
-const price_fixture = @import("price_fixture.zig");
-
-fn fixtureName() ?[]const u8 {
-    const value = env.get(.MLX_SERVE_DSPARK_PRICE_FIXTURE) orelse return null;
-    const speed = std.c.getenv("DSV41TP_SPEED") orelse return null;
-    if (!std.mem.eql(u8, std.mem.span(speed), "1")) return null;
-    return std.mem.span(value);
-}
-
-fn traceCommitted(self: *Generator, kind: []const u8, rows: u32, accepted: u32, ids: []const u32) void {
-    if (self.dspark_stochastic or self.max_tokens != 512 or fixtureName() == null) return;
-    if (self.dspark_pol) |*pol| if (pol.timing != null) return;
-    var buf: [400]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    for (ids, 0..) |id, i| w.print("{s}{d}", .{ if (i == 0) "" else ",", id }) catch return;
-    log.info("[decision] kind={s} rows={d} accepted={d} ids={s}\n", .{ kind, rows, accepted, w.buffered() });
 }
 
 fn joinMs(buf: []u8, ms: []const f32) []const u8 {
@@ -279,15 +252,7 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
     const found = (try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget));
-    const plan = nativeChoice(ctl, block, found, preference);
-    if (preference == .long_copy and self.max_tokens == 512 and fixtureName() != null) {
-        const ids = if (found) |m| m.draft else &.{};
-        var buf: [240]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        for (ids, 0..) |id, i| w.print("{s}{d}", .{ if (i == 0) "" else ",", id }) catch return plan;
-        log.info("[offer] pos={d} budget={d} suffix={d} planned={d} ids={s}\n", .{ self.completion_tokens, budget, if (found) |m| m.suffix else 0, plan.drafts, w.buffered() });
-    }
-    return plan;
+    return nativeChoice(ctl, block, found, preference);
 }
 
 fn nativeChoice(ctl: *const spec_rounds.Controller, block: u32, found: ?mtp_lookup.Match, preference: NativePreference) NativePlan {
@@ -571,10 +536,7 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
 
 fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     switch (try self.drainPipelineForSpec(allocator)) {
-        .drained => |tok| {
-            traceCommitted(self, "drain", 1, 0, &.{tok});
-            return try mtpSerialOneToken(allocator, tok);
-        },
+        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
         .stopped => {
             if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
                 self.forwarded_stop = .{ self.next_token_id, 0 };
@@ -647,7 +609,6 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             const r = r_out[0];
             const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
             errdefer allocator.free(tokens);
-            traceCommitted(self, @tagName(plan.kind), r.rows, r.accepted, tokens);
             noteNative(self, plan, r.rows -| 1, r.accepted);
             return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
         }
@@ -656,7 +617,6 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
-    traceCommitted(self, @tagName(plan.kind), r.rows, r.accepted, tokens);
     noteNative(self, plan, r.rows -| 1, r.accepted);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
 }
@@ -1256,6 +1216,7 @@ test "keyed DSpark (GPU): k-row verify draws equal k sequential 1-row draws over
     try testing.expectEqual(@as(usize, 0), flips);
 }
 
+
 test "native speculation: shared DSpark environment policy" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1296,6 +1257,7 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
@@ -1471,6 +1433,7 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
