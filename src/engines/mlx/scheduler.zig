@@ -538,7 +538,7 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, false);
 }
 
-// A tensor step carries token IDs and positions only. Media can reach the tower queue before generation.
+// A tensor step carries token IDs and positions only; a request's ablation goes ahead of its first. Media can reach the tower queue before generation.
 fn checkTensorInputs(model: *const LoadedModel, request: union(enum) { media, generate: *const SubmitParams }) !void {
     const config = model.config orelse return;
     if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return;
@@ -549,7 +549,8 @@ fn checkTensorInputs(model: *const LoadedModel, request: union(enum) { media, ge
     if (p.vision_embeddings != null or p.mrope_pos != null or p.media.len != 0) return error.DistTensorMediaUnsupported;
     if (p.adapter_id != 0) return error.DistTensorLoraUnsupported;
     if (p.glp) return error.DistTensorGlpUnsupported;
-    if (p.ablation != null) return error.DistTensorAblationUnsupported;
+    // The workers of a one-cache pair hold no requests, so none to keep an ablation for.
+    if (p.ablation != null and (config.dist_tensor_slots.? == 0 or !config.caps().ablation)) return error.DistTensorAblationUnsupported;
 }
 
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {

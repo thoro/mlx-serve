@@ -22,6 +22,7 @@ const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
@@ -602,6 +603,7 @@ pub const OP_PLUGIN_TP_BEGIN = wire.op("plugin_tp_begin");
 pub const OP_PLUGIN_TP_SAVE = wire.op("plugin_tp_save");
 pub const OP_PLUGIN_TP_RESTORE = wire.op("plugin_tp_restore");
 pub const OP_PLUGIN_TP_DROP = wire.op("plugin_tp_drop");
+pub const OP_PLUGIN_TP_ABLATE = wire.op("plugin_tp_ablate");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -982,6 +984,8 @@ pub const Peer = struct {
     tensor_prefix: bool = false,
     prefix_sequence: u64 = 0,
     draft_mask_sent: bool = false,
+    /// The generations whose ablation the workers hold; 0 = a free entry.
+    ablated: [max_tensor_batch]u32 = @splat(0),
     verified: [max_tensor_group]abi.Round = undefined,
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
@@ -1750,6 +1754,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.split_link = wireOf(&self.link);
             self.selected = 0;
             self.draft_mask_sent = false;
+            self.ablated = @splat(0);
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
@@ -2863,6 +2868,7 @@ fn sendStepTo(link: wire.Link, m: Msg, body: []const i32, dst: u32) !void {
 pub fn broadcastPluginTpFree(self: *Peer, gen: u32) void {
     if (!self.ready) return;
     if (self.selected == gen) self.selected = 0;
+    std.mem.replaceScalar(u32, &self.ablated, gen, 0);
     for (1..self.split_link.size) |r| {
         sendStepTo(self.split_link, .{ OP_PLUGIN_TP_FREE, @bitCast(gen), 0, 0, 0, 0, 0, 0 }, &.{}, @intCast(r)) catch |err| {
             self.failed = true;
@@ -2881,8 +2887,9 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     // Workers infer hidden output from the logits mode and never receive layer captures.
     if (self.tensor_slots != 0 and (f.mode == .verify or f.media.ctx != null or f.mrope.ctx != null or
         f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
-        f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
+        f.embeds.ctx != null or f.mask_add.ctx != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
+    if (self.tensor_slots == 0 and f.ablation != null) return error.PluginForwardUnsupported;
     if (f.mode == .batched_rows) {
         if (n > self.tensor_slots or n > max_tensor_batch or f.rows != 1) return error.DistBadMessage;
     } else if (n != 1) return error.DistBadMessage;
@@ -2891,6 +2898,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         self.failed = true;
         self.ready = false;
     }
+    try sendAblations(self, f);
     const flags: i32 = if (self.tensor_slots == 0) 0 else @as(i32, @intFromBool(f.prefill)) | (@as(i32, @intFromBool(f.row_exact)) << 1);
     if (f.mode == .batched_rows) {
         var gens: [max_tensor_batch]u64 = undefined;
@@ -2919,6 +2927,71 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         }, if (rows == 1) &.{} else @ptrCast(tokens));
     }
     self.exchanges += 1;
+}
+
+/// What `OP_PLUGIN_TP_ABLATE` says of generation `m[1]`'s ablation; its write rows, then its read rows, follow as f32.
+const AblationHeader = struct {
+    rows: u32,
+    sites: u8,
+    shared: bool,
+    strength: f32,
+    key: u64,
+
+    fn msg(h: AblationHeader, gen: u32) Msg {
+        const key: [2]i32 = @bitCast(h.key);
+        return .{ OP_PLUGIN_TP_ABLATE, @bitCast(gen), @intCast(h.rows), h.sites, @intFromBool(h.shared), @bitCast(h.strength), key[0], key[1] };
+    }
+
+    /// A value rank zero cannot send is refused before it sizes a receive.
+    fn of(m: Msg) !AblationHeader {
+        const h: AblationHeader = .{
+            .rows = std.math.cast(u32, m[2]) orelse return error.DistBadMessage,
+            .sites = std.math.cast(u8, m[3]) orelse return error.DistBadMessage,
+            .shared = m[4] == 1,
+            .strength = @bitCast(m[5]),
+            .key = prefixValue(m[6], m[7]),
+        };
+        if (m[1] == 0 or h.rows > ablation_req.max_rows or m[4] < 0 or m[4] > 1 or h.key == 0 or
+            !(h.strength > 0 and h.strength <= ablation_req.max_strength)) return error.DistBadMessage;
+        return h;
+    }
+
+    /// The f32 words that follow: one direction, or as many read rows as write rows.
+    fn words(h: AblationHeader, hidden: usize) usize {
+        return if (h.rows == 0) hidden else 2 * hidden * h.rows;
+    }
+};
+
+/// Each worker takes a request's ablation once, before the request's first step: the tables are the model's width by its
+/// depth, and every later step ablates by them.
+fn sendAblations(self: *Peer, f: *const abi.Forward) !void {
+    const a = f.ablation orelse return;
+    const dirs: mlx.mlx_array = .{ .ctx = a.directions.ctx };
+    const reads: mlx.mlx_array = .{ .ctx = a.reads.ctx };
+    const sh = mlx.getShape(dirs);
+    const hidden: usize = @intCast(sh[sh.len - 1]);
+    const per = mlx.mlx_array_size(dirs) / f.slots.len;
+    for (f.slots.slice(), 0..) |gen, k| {
+        if (a.strengths.slice()[k] == 0 or std.mem.indexOfScalar(u32, &self.ablated, gen) != null) continue;
+        const free = std.mem.indexOfScalar(u32, &self.ablated, 0) orelse return error.DistBadMessage;
+        const h: AblationHeader = .{
+            .rows = if (a.rows.len > 0) a.rows.slice()[k] else 0,
+            .sites = if (a.sites.len > 0) a.sites.slice()[k] else 0,
+            .shared = a.shared.len > 0 and a.shared.slice()[k] != 0,
+            .strength = a.strengths.slice()[k],
+            .key = a.keys.slice()[k],
+        };
+        const body = try std.heap.c_allocator.alloc(f32, h.words(hidden));
+        defer std.heap.c_allocator.free(body);
+        const half = hidden * @max(h.rows, 1);
+        for ([_]mlx.mlx_array{ dirs, reads }, 0..) |t, i| {
+            if (i * half == body.len) break;
+            const data = mlx.mlx_array_data_float32(t) orelse return error.DistBadMessage;
+            @memcpy(body[i * half ..][0..half], data[k * per ..][0..half]);
+        }
+        try sendPluginStep(self.split_link, h.msg(gen), @ptrCast(body));
+        self.ablated[free] = gen;
+    }
 }
 
 /// The worker must be able to enter the same collectives before rank zero starts a round.
@@ -2996,9 +3069,11 @@ pub fn broadcastPluginTpDraft(self: *Peer, fs: []const abi.Forward, ctxs: []cons
     if (fs.len == 0 or fs.len > max_tensor_group or fs.len > self.tensor_slots) return error.DistBadMessage;
     var len: usize = 0;
     for (fs, ctxs) |f, ctx| {
-        if (ctx.adapter_id != 0 or ctx.glp or ctx.ablation != null) return error.PluginForwardUnsupported;
+        if (ctx.adapter_id != 0 or ctx.glp) return error.PluginForwardUnsupported;
         len += DraftLane.words + f.stop_ids.len + f.draft_ids.len + f.round_ms.len;
     }
+    // A prompt's forward comes before its request's first round, and its ablation came with that.
+    for (fs) |f| if (f.ablation != null and std.mem.indexOfScalar(u32, &self.ablated, f.slots.slice()[0]) == null) return error.DistBadMessage;
     const mask = fs[0].suppress_mask;
     if (mask.ctx != null and !self.draft_mask_sent) try sendDraftMask(self, .{ .ctx = mask.ctx });
     var buf: [max_tensor_group * (DraftLane.words + 2 * abi.max_round_tokens)]i32 = undefined;
@@ -3092,6 +3167,9 @@ const TensorWorker = struct {
         ssm: []SSMCacheEntry,
         pos: usize = 0,
         forwarded: bool = false,
+        /// The request's ablation, over `tables`.
+        ablation: ?ablation_req.Request = null,
+        tables: []const f32 = &.{},
 
         fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };
@@ -3111,6 +3189,7 @@ const TensorWorker = struct {
         if (self.bound.table.release_slot) |release_slot| release_slot(self.bound.model, gen);
         for (st.ssm) |*e| Loaded.freeEntry(e);
         self.allocator.free(st.ssm);
+        self.allocator.free(st.tables);
         st.kv.deinit();
     }
 
@@ -3139,6 +3218,10 @@ const TensorWorker = struct {
             return if (m[0] == OP_PLUGIN_TP_RESTORE) 0 else m[4];
         }
         if (m[0] == OP_PLUGIN_TP) return if (m[1] > 1) m[1] else 0;
+        if (m[0] == OP_PLUGIN_TP_ABLATE) {
+            if (self.limit == 0 or !self.config.caps().ablation) return error.DistBadMessage;
+            return std.math.cast(c_int, (try AblationHeader.of(m)).words(self.config.hidden_size)) orelse error.DistBadMessage;
+        }
         if (m[0] == OP_PLUGIN_TP_MASK) {
             if (m[1] <= 0 or m[1] > self.config.vocab_size) return error.DistBadMessage;
             return @intCast((@as(u32, @intCast(m[1])) + 3) / 4);
@@ -3246,12 +3329,32 @@ const TensorWorker = struct {
                 if (xfm.suppress_mask != null) return error.DistBadMessage;
                 xfm.suppress_mask = mlx.mlx_array_new_data(body.ptr, &.{m[1]}, 1, .bool_);
             },
+            OP_PLUGIN_TP_ABLATE => try self.ablate(m, body),
             OP_PLUGIN_TP_DRAFT => try self.draft(m, body),
             OP_PLUGIN_TP_COMMIT, OP_PLUGIN_TP_GROUP_COMMIT => try self.commit(m, body),
             OP_PLUGIN_TP_BATCH => try self.batch(m, body),
             OP_PLUGIN_TP => try self.single(m, body),
             else => return error.DistBadMessage,
         }
+    }
+
+    /// The request's ablation comes before its first step, once.
+    fn ablate(self: *TensorWorker, m: Msg, body: []const i32) !void {
+        const h = try AblationHeader.of(m);
+        const st = try self.state(@bitCast(m[1]), 0);
+        if (st.forwarded or st.ablation != null) return error.DistPeerDiverged;
+        const tables = try self.allocator.dupe(f32, @ptrCast(body));
+        const half = if (h.rows == 0) tables.len else tables.len / 2;
+        st.tables = tables;
+        st.ablation = .{
+            .direction = tables[0..half],
+            .read = tables[half..],
+            .strength = h.strength,
+            .key = h.key,
+            .rows = h.rows,
+            .sites = h.sites,
+            .prefix = if (h.shared) .shared else .isolated,
+        };
     }
 
     fn draft(self: *TensorWorker, m: Msg, body: []const i32) !void {
@@ -3282,6 +3385,7 @@ const TensorWorker = struct {
                 .capture_hidden = null,
                 .vision_embeddings = null,
                 .plugin_slot = h.slot,
+                .ablation = st.ablation,
                 .kv_attn_fused = h.packed_reads != 0,
                 .kv_attn_verify_fused = h.packed_verify != 0,
             };
@@ -3370,6 +3474,9 @@ const TensorWorker = struct {
         const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
         const logits = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
         const gen = self.selected;
+        var ablated: plugin_driver.Ablated = .{};
+        defer ablated.deinit();
+        var ask: ?*const abi.Ablation = null;
         var slot = self.base;
         var off = &self.legacy_pos;
         if (self.limit != 0) {
@@ -3379,6 +3486,7 @@ const TensorWorker = struct {
             off = &st.pos;
             if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
             st.forwarded = true;
+            ask = try ablated.of(&.{st.ablation});
         }
         if (pos == 0 and (self.limit == 0 or off.* != 0)) {
             try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
@@ -3403,6 +3511,7 @@ const TensorWorker = struct {
             .positions = .of(&.{pos}),
             .caches = .of(&.{slot.handle()}),
             .cache_ops = &cache_ops.ops,
+            .ablation = ask,
             .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
         });
         off.* = end;
@@ -3415,6 +3524,9 @@ const TensorWorker = struct {
         var handles: [max_tensor_batch]abi.Handle = undefined;
         var gens: [max_tensor_batch]u32 = undefined;
         var positions: [max_tensor_batch]u32 = undefined;
+        var asks: [max_tensor_batch]?ablation_req.Request = undefined;
+        var ablated: plugin_driver.Ablated = .{};
+        defer ablated.deinit();
         for (body) |v| if (v < 0) return error.DistBadMessage;
         for (0..n) |i| {
             if (body[5 * i + 4] != 1) return error.DistBadMessage;
@@ -3426,9 +3538,11 @@ const TensorWorker = struct {
             positions[i] = std.math.cast(u32, e.p0) orelse return error.DistBadMessage;
             slots[i] = st.slot();
             handles[i] = slots[i].handle();
+            asks[i] = st.ablation;
         }
         try self.call(&.{
             .mode = .batched_rows,
+            .ablation = try ablated.of(asks[0..n]),
             .logits = logits,
             .want_hidden = logits == .none,
             .row_exact = m[7] & 2 != 0,
@@ -5498,7 +5612,7 @@ fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, gl
         .audio = true,
         .lora = true,
         .glp = true,
-        .ablation = true,
+        .ablation = kind != .ablation,
         .batches_decode = true,
     } } };
     var loop: Loop = undefined;
@@ -5626,8 +5740,114 @@ test "dist: tensor admission refuses GLP steering" {
     try expectTensorAdmission(.glp, error.DistTensorGlpUnsupported);
 }
 
-test "dist: tensor admission refuses directional ablation" {
+test "dist: tensor admission refuses directional ablation where the plugin runs none" {
     try expectTensorAdmission(.ablation, error.DistTensorAblationUnsupported);
+}
+
+test "dist: a tensor worker takes a request's ablation once, before its first step, and runs each step under it" {
+    const testing = std.testing;
+    const Seen = struct { rows: u32 = 0, slots: usize = 0, strength: f32 = 0, key: u64 = 0, sites: u8 = 0, shared: u8 = 0, depth: u32 = 0, write: [4]f32 = @splat(0), read: [4]f32 = @splat(0) };
+    const Pair = struct {
+        worker: TensorWorker,
+        arms: usize = 0,
+        seen: [16]Seen = undefined,
+        n: usize = 0,
+        const vt: wire.Link.VTable = .{ .send_op = undefined, .send_now = undefined, .recv_op = undefined, .recv_now = undefined, .send_step = step };
+
+        fn step(ctx: *const anyopaque, m: Msg, body: []const i32, _: u32) !bool {
+            const pair: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            pair.arms += @intFromBool(m[0] == OP_PLUGIN_TP_ABLATE);
+            try testing.expectEqual(try pair.worker.payloadLen(m), @as(c_int, @intCast(body.len)));
+            try pair.worker.handle(m, body);
+            return true;
+        }
+
+        /// Both ranks' forwards land here, the worker's first: what each was handed for slot 0.
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const pair: *@This() = @ptrCast(@alignCast(ctx));
+            var s: Seen = .{ .rows = f.rows, .slots = f.slots.len };
+            if (f.ablation) |a| {
+                s.strength = a.strengths.slice()[0];
+                s.key = a.keys.slice()[0];
+                s.sites = a.sites.slice()[0];
+                s.shared = a.shared.slice()[0];
+                s.depth = a.rows.slice()[0];
+                @memcpy(&s.write, mlx.mlx_array_data_float32(.{ .ctx = a.directions.ctx }).?[0..4]);
+                @memcpy(&s.read, mlx.mlx_array_data_float32(.{ .ctx = a.reads.ctx }).?[0..4]);
+            }
+            pair.seen[pair.n] = s;
+            pair.n += 1;
+            return .ok;
+        }
+    };
+    var table = @import("../../../plugins/llama/plugin.zig").table;
+    table.forward = &Pair.forward;
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .ablation = true, .batches_decode = true, .tensor_batched = true } } };
+    var config: model_mod.ModelConfig = .{ .plugin = &binding, .hidden_size = 2 };
+    var kv = try KVCache.initWithConfig(testing.allocator, 0, .dense);
+    defer kv.deinit();
+    var pair: Pair = undefined;
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &pair };
+    pair = .{ .worker = .{ .allocator = testing.allocator, .config = &config, .bound = &bound, .s = mlx.mlx_default_cpu_stream_new(), .base = .{ .kv = &kv }, .limit = 3 } };
+    defer _ = mlx.mlx_stream_free(pair.worker.s);
+    defer pair.worker.deinit();
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 3, .split_link = .{ .vt = &Pair.vt, .ctx = &pair, .rank = 0, .size = 2 } };
+    const ask: ablation_req.Request = .{ .direction = &.{ 1, 2, 3, 4 }, .read = &.{ 0, 1, 1, 0 }, .rows = 2, .sites = abi.ablation_site_attn, .strength = 30, .key = (1 << 63) + 5, .prefix = .shared };
+    const want: Seen = .{ .strength = 30, .key = ask.key, .sites = abi.ablation_site_attn, .shared = 1, .depth = 2, .write = ask.direction[0..4].*, .read = ask.read[0..4].* };
+
+    // A prompt, a step, a plain request's prompt, a step of both, then the first request ends and its like begins.
+    const Step = struct { gens: []const u32, pos: []const u32, ids: []const u32, ablated: bool, arms: usize };
+    for ([_]Step{
+        .{ .gens = &.{1}, .pos = &.{0}, .ids = &.{ 5, 6 }, .ablated = true, .arms = 1 },
+        .{ .gens = &.{1}, .pos = &.{2}, .ids = &.{7}, .ablated = true, .arms = 1 },
+        .{ .gens = &.{2}, .pos = &.{0}, .ids = &.{8}, .ablated = false, .arms = 1 },
+        .{ .gens = &.{ 1, 2 }, .pos = &.{ 3, 1 }, .ids = &.{ 7, 8 }, .ablated = true, .arms = 1 },
+        .{ .gens = &.{3}, .pos = &.{0}, .ids = &.{5}, .ablated = true, .arms = 2 },
+    }) |x| {
+        if (x.gens[0] == 3) {
+            broadcastPluginTpFree(&host, 1);
+            try testing.expect(!pair.worker.states.contains(1));
+        }
+        var ablated: plugin_driver.Ablated = .{};
+        defer ablated.deinit();
+        const both = [_]?ablation_req.Request{ if (x.ablated) ask else null, null };
+        const batch = x.gens.len > 1;
+        const f: abi.Forward = .{
+            .mode = if (batch) .batched_rows else .decode,
+            .logits = .none,
+            .want_hidden = true,
+            .rows = @intCast(x.ids.len / x.gens.len),
+            .tokens = .of(x.ids),
+            .slots = .of(x.gens),
+            .positions = .of(x.pos),
+            .ablation = try ablated.of(both[0..x.gens.len]),
+        };
+        var out: abi.ForwardOut = .{};
+        const from = pair.n;
+        try plugin_driver.callTensor(&bound, &host, &f, &out, &.{});
+        try testing.expectEqual(x.arms, pair.arms);
+        try testing.expectEqual(from + 2, pair.n);
+        var expected: Seen = if (x.ablated) want else .{};
+        expected.rows = f.rows;
+        expected.slots = x.gens.len;
+        for (pair.seen[from..pair.n]) |got| try testing.expectEqual(expected, got);
+    }
+
+    // What rank zero cannot send, and an ablation after its request's first step.
+    const good: AblationHeader = .{ .rows = 2, .sites = 2, .shared = false, .strength = 1, .key = 9 };
+    const m = good.msg(4);
+    try testing.expectEqual(good, try AblationHeader.of(m));
+    try testing.expectEqual(8, try pair.worker.payloadLen(m));
+    try testing.expectError(error.DistPeerDiverged, pair.worker.handle(good.msg(3), &@as([8]i32, @splat(0))));
+    const over: i32 = @bitCast(ablation_req.max_strength * 2);
+    const nan: i32 = @bitCast(std.math.nan(f32));
+    for ([_][2]i32{ .{ 1, 0 }, .{ 2, -1 }, .{ 2, @intCast(ablation_req.max_rows + 1) }, .{ 3, 256 }, .{ 4, 2 }, .{ 5, over }, .{ 5, nan }, .{ 5, 0 } }) |bad| {
+        var b = m;
+        b[@intCast(bad[0])] = bad[1];
+        try testing.expectError(error.DistBadMessage, pair.worker.payloadLen(b));
+    }
+    binding.parsed.caps.ablation = false;
+    try testing.expectError(error.DistBadMessage, pair.worker.payloadLen(m));
 }
 
 test "dist: tensor admission runs plain text on both ranks" {

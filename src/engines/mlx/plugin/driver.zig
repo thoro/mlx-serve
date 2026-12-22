@@ -18,6 +18,7 @@ const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 const quantizeHeadMxfp8 = @import("../../../sdk/quant/mxfp8.zig").quantizeHeadMxfp8;
 const floatDtypeTable = @import("../load/weights.zig").floatDtypeTable;
 const plugin_config = @import("config.zig");
+const AblationRequest = @import("../../../sdk/request/ablation.zig").Request;
 const owner = @import("../../../host/registry/served_context.zig");
 const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
@@ -1397,26 +1398,35 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
-/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key and sites per slot,
+/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key, sites and cache share per slot,
 /// a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets zeros at strength 0.
-const Ablated = struct {
+pub const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
     rows: [MAX_BATCH_ROWS]u32 = undefined,
     sites: [MAX_BATCH_ROWS]u8 = undefined,
+    shared: [MAX_BATCH_ROWS]u8 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
-        const first = for (ctxs) |c| {
-            if (c.ablation) |a| break a;
+        if (ctxs.len > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
+        var asks: [MAX_BATCH_ROWS]?AblationRequest = undefined;
+        for (ctxs, asks[0..ctxs.len]) |c, *ask| ask.* = c.ablation;
+        return self.of(asks[0..ctxs.len]);
+    }
+
+    /// The table of a forward whose slot `k` runs under `asks[k]`: a tensor worker's, which holds no contexts.
+    pub fn of(self: *Ablated, asks: []const ?AblationRequest) !?*const abi.Ablation {
+        const first = for (asks) |ask| {
+            if (ask) |a| break a;
         } else return null;
-        const n = ctxs.len;
+        const n = asks.len;
         const hidden = first.hidden();
         if (n > MAX_BATCH_ROWS or hidden == 0) return error.PluginForwardUnsupported;
         // The deepest layered slot sets the table's rows; 0 = the plain `[slots, hidden]` table.
         var depth: usize = 0;
-        for (ctxs) |c| if (c.ablation) |a| {
+        for (asks) |ask| if (ask) |a| {
             depth = @max(depth, a.rows);
         };
         const per = @max(depth, 1) * hidden;
@@ -1427,12 +1437,13 @@ const Ablated = struct {
         defer a_.free(q);
         @memset(w, 0);
         @memset(q, 0);
-        for (ctxs, 0..) |c, i| {
-            const a = c.ablation orelse {
+        for (asks, 0..) |ask, i| {
+            const a = ask orelse {
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
                 self.rows[i] = 0;
                 self.sites[i] = 0;
+                self.shared[i] = 0;
                 continue;
             };
             if (a.hidden() != hidden or (a.rows > 0 and a.read.len != a.direction.len)) return error.PluginForwardUnsupported;
@@ -1442,6 +1453,7 @@ const Ablated = struct {
             self.keys[i] = a.key;
             self.rows[i] = a.rows;
             self.sites[i] = a.sites;
+            self.shared[i] = @intFromBool(a.prefix == .shared);
         }
         const shape3 = [_]c_int{ @intCast(n), @intCast(@max(depth, 1)), @intCast(hidden) };
         const shape = if (depth > 0) shape3[0..] else &[_]c_int{ @intCast(n), @intCast(hidden) };
@@ -1452,6 +1464,7 @@ const Ablated = struct {
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
             .sites = .of(self.sites[0..n]),
+            .shared = .of(self.shared[0..n]),
         };
         if (depth > 0) {
             const reads = mlx.mlx_array_new_data(q.ptr, shape.ptr, @intCast(shape.len), .float32);
@@ -1463,7 +1476,7 @@ const Ablated = struct {
     }
 
     /// Idempotent: safe on a table that was never built and on a second call.
-    fn deinit(self: *Ablated) void {
+    pub fn deinit(self: *Ablated) void {
         if (self.abl.directions.ctx) |ctx| _ = mlx.mlx_array_free(.{ .ctx = ctx });
         if (self.abl.reads.ctx) |ctx| _ = mlx.mlx_array_free(.{ .ctx = ctx });
         self.abl.directions = .{};
