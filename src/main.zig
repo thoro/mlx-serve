@@ -667,13 +667,29 @@ fn loraRefuse(e: anyerror, path: []const u8) noreturn {
 
 pub fn main(init: std.process.Init) !void {
     crt.exportHomeDefault();
+    const allocator = init.gpa;
+    const io = init.io;
+
+    // Materialize CLI args from the iterator API into a flat slice
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args_iter.deinit();
+    var args_list: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (args_list.items) |a| allocator.free(a);
+        args_list.deinit(allocator);
+    }
+    while (args_iter.next()) |arg| {
+        try args_list.append(allocator, try allocator.dupe(u8, arg));
+    }
+    const args = args_list.items;
+    // A DeepSeek-V4.1 tensor pair's tuned settings, where the launch left them unset: before `env.init` snapshots the
+    // environment and before MLX or any thread reads it.
+    @import("host/cli/pair_env.zig").apply(io, allocator, args);
     env.init();
     // Referenced, or the linker strips the unreferenced section.
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
     // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
     @import("shared_all.zig").keep();
-    const allocator = init.gpa;
-    const io = init.io;
 
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
     // above every subcommand branch — a per-serve-path call is how
@@ -690,19 +706,6 @@ pub fn main(init: std.process.Init) !void {
     // The process's Host table, before any subcommand runs plugin code; building it latches MLX failures (mlx-c's
     // default handler exits the process).
     _ = @import("host/plugin_host_impl.zig").processHost();
-
-    // Materialize CLI args from the iterator API into a flat slice
-    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
-    defer args_iter.deinit();
-    var args_list: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (args_list.items) |a| allocator.free(a);
-        args_list.deinit(allocator);
-    }
-    while (args_iter.next()) |arg| {
-        try args_list.append(allocator, try allocator.dupe(u8, arg));
-    }
-    const args = args_list.items;
 
     if (args.len == 1) {
         printUsage(io);
@@ -1309,7 +1312,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM

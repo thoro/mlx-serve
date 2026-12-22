@@ -45,7 +45,6 @@ const intree = @import("../plugin/intree.zig");
 const abi = @import("../../../abi/plugin.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
-
 /// Which DSpark accept rule (if any) the dsv4 chokepoint may arm for a
 /// request. Pure over its inputs so every arm is unit-testable.
 pub const DsparkArm = enum { off, greedy, stochastic };
@@ -234,6 +233,7 @@ const NativePreference = enum { fastest, long_copy };
 fn soloPreference(stochastic: bool) NativePreference {
     if (stochastic) return .fastest;
     const speed = std.c.getenv("DSV41TP_SPEED") orelse return .fastest;
+    if (std.mem.eql(u8, std.mem.span(speed), "all")) return .long_copy;
     if (!std.mem.eql(u8, std.mem.span(speed), "1")) return .fastest;
     const copies = std.c.getenv("DSV41TP_LONG_COPY") orelse return .fastest;
     return if (std.mem.eql(u8, std.mem.span(copies), "1")) .long_copy else .fastest;
@@ -1217,7 +1217,6 @@ test "keyed DSpark (GPU): k-row verify draws equal k sequential 1-row draws over
     try testing.expectEqual(@as(usize, 0), flips);
 }
 
-
 test "native speculation: shared DSpark environment policy" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1258,7 +1257,6 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
@@ -1434,7 +1432,6 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
