@@ -1432,8 +1432,13 @@ test "dist: a tensor pair runs a lone sampled round whole, and splits for good o
             try testing.expect(r.refused == 1 and r.fused == 0 and r.split > 1);
         } else {
             try testing.expect(r.refused == 0 and r.fused > 1 and r.split == 0 and r.seed != 0);
-            // This drafter's fused round keeps its argmax.
-            try testing.expectEqualSlices(u32, want[1..], got[1..]);
+            // This drafter's fused round keeps its argmax: greedy decode after the word the prompt drew.
+            var drawn = session.requests()[0];
+            drawn.prompt_ids = &.{ 3, 7, 1, 12, 30, 5, got[0] };
+            drawn.max_tokens = got.len - 1;
+            var after: [got.len - 1]u32 = undefined;
+            try session.solo(drawn, &after);
+            try testing.expectEqualSlices(u32, &after, got[1..]);
         }
         // The prompt draws the first word, before any round: the same one on either route.
         try testing.expectEqual(first orelse got[0], got[0]);
