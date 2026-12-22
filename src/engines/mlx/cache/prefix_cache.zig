@@ -309,6 +309,12 @@ pub const ModuleMatch = struct {
     cut: usize = 0,
 };
 
+/// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
+pub fn sharedStart(other: []const u32, ids: []const u32) usize {
+    const n = token_scan.commonPrefixLen(u32, other, ids);
+    return if (n + 1 >= ids.len) 0 else n;
+}
+
 /// What restoring through a cut costs, in prompt tokens: the plugin rebuilds what the cut dropped (DeepSeek-V4.1
 /// replays a window through every layer), so a whole entry within this many tokens of the cut is the better restore.
 pub const MODULE_CUT_COST: usize = 512;
@@ -848,6 +854,8 @@ pub const HotPrefixCache = struct {
     /// evicts itself.
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
+    /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
+    whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
     /// The module commit that is making room: its tip is not resident yet, but the entries it extends are its
@@ -1642,6 +1650,18 @@ pub const HotPrefixCache = struct {
         quant_config: kv_quant.KVQuantConfig,
     ) ?ModuleMatch {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
+    }
+
+    /// The longest start the text prompt `ids` shares with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+        var best: usize = 0;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
+            best = @max(best, sharedStart(e.tokens, ids));
+        }
+        return best;
     }
 
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
@@ -15650,6 +15670,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.model = &model;
         slot.prefix_cache = &hc;
         slot.module_boundary = null;
+        slot.module_start = null;
         slot.error_code = if (cancelled) null else "test_failed_request";
         slot.cancelled = std.atomic.Value(bool).init(cancelled);
         slot.legacy_gen = null;
