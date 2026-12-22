@@ -2868,7 +2868,7 @@ pub const HotPrefixCache = struct {
         if (info.n != ids.len or info.prefix_key != prefix_key or !std.mem.eql(u32, info.ids.slice(), ids)) return .declined;
         var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
         const peer = binding.tensorPeer();
-        if (peer != null and (binding.capture_slot == 0 or tail_from != 0 or (media.len != 0 and !binding.xfm.config.caps().tensor_media) or self.disk != null)) return .declined;
+        if (peer != null and (binding.capture_slot == 0 or (media.len != 0 and !binding.xfm.config.caps().tensor_media) or self.disk != null)) return .declined;
         const mirror_id = if (peer) |p| p.nextPrefixId() else 0;
         defer if (!retained and peer != null) peer.?.prefixDrop(mirror_id);
         if (peer) |p| {

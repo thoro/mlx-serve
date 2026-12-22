@@ -237,7 +237,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         const gen = if (slot.legacy_gen) |*g| g else return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
         const boundary = slot.module_boundary orelse commitModuleBoundary(slot, gen.ctx.plugin_slot, binding, hc) orelse return;
-        if (binding.tensorPeer() == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
+        commitModuleDecodeEnd(sch, slot, gen, binding.fromSlot(gen.ctx.plugin_slot), hc, boundary.seq);
         publishHotCacheResidency(sch);
         return;
     };
@@ -715,14 +715,47 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
     }
 }
 
-test "commitPromptBoundary: a prompt is in the cache before its answer, and leaves it with an all-pad one" {
+/// A tensor pair's rank 1 behind rank 0's link: every step runs in the worker at once, its reply kept for `recv_op`.
+const PairFake = struct {
+    const distributed = @import("cluster/distributed.zig");
+    const Msg = [8]i32;
+    worker: distributed.TensorWorker,
+    reply: ?Msg = null,
+
+    const vt: distributed.wire.Link.VTable = .{ .send_op = undefined, .send_now = undefined, .recv_op = recv, .recv_now = undefined, .send_step = step };
+
+    fn step(ctx: *const anyopaque, m: Msg, body: []const i32, _: u32) !bool {
+        const p: *PairFake = @ptrCast(@alignCast(@constCast(ctx)));
+        if (try p.worker.dispatch(m, body)) |r| p.reply = r;
+        return true;
+    }
+    fn recv(ctx: *const anyopaque, _: u32) !Msg {
+        const p: *PairFake = @ptrCast(@alignCast(@constCast(ctx)));
+        defer p.reply = null;
+        return p.reply orelse error.TestUnexpectedResult;
+    }
+};
+
+test "commitPromptBoundary: a prompt is in the cache before its answer, on one Mac and a pair, and leaves it with an all-pad one" {
     const a = testing.allocator;
     var prompt = [_]u32{ 1, 2, 3, 4 };
     const next_turn = [_]u32{ 1, 2, 3, 4, 10, 11, 77 };
-    for ([_]bool{ false, true }) |pad_only| {
-        var fake: DecodeEndFake = .{ .allocator = a, .last_ids = try a.dupe(u32, prompt[0..3]) };
-        defer a.free(fake.last_ids.?);
-        var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true }, .{ true, true } }) |case| {
+        const pad_only, const pair = case;
+        var fakes: [2]DecodeEndFake = undefined;
+        for (&fakes) |*f| f.* = .{ .allocator = a, .last_ids = try a.dupe(u32, prompt[0..3]) };
+        defer for (fakes) |f| a.free(f.last_ids.?);
+        const fake = &fakes[0];
+        var there: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fakes[1] };
+        var there_xfm: transformer_mod.Transformer = undefined;
+        there_xfm.plugin = &there;
+        var kv = try transformer_mod.KVCache.init(a, 0);
+        defer kv.deinit();
+        var other: PairFake = .{ .worker = .{ .allocator = a, .config = undefined, .bound = &there, .s = undefined, .base = .{ .kv = &kv }, .limit = 2, .prefix = &there_xfm } };
+        defer other.worker.deinit();
+        try other.worker.states.put(a, 1, .{ .kv = try .init(a, 0), .ssm = &.{}, .pos = 4, .forwarded = true });
+        var peer: PairFake.distributed.Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 2, .tensor_prefix = true, .split_link = .{ .vt = &PairFake.vt, .ctx = &other, .rank = 0, .size = 2 } };
+        var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = fake, .dist_peer = if (pair) &peer else null };
         var xfm: transformer_mod.Transformer = undefined;
         xfm.plugin = &bound;
         const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
@@ -761,12 +794,16 @@ test "commitPromptBoundary: a prompt is in the cache before its answer, and leav
 
         try gen.generated_ids.appendSlice(a, &.{ 10, 11 });
         slot.was_pad_only = pad_only;
-        fake.state_len = 6;
+        for (&fakes) |*f| f.state_len = 6;
+        other.worker.states.getPtr(1).?.pos = 6;
         commitSlotIfApplicable(&sch, &slot);
         const prompt_hit = hc.findWholeModuleMatch(binding, &prompt, false, &.{}, null, .dense);
         const turn_hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense);
         try testing.expectEqual(pad_only, prompt_hit == null);
         try testing.expectEqual(pad_only, turn_hit == null);
+        // Rank 1 holds a copy of each entry and of nothing dropped.
+        try testing.expectEqual(@as(usize, if (!pair or pad_only) 0 else 2), other.worker.snapshots.count());
+        try testing.expect(!peer.failed);
         if (pad_only) continue;
         try testing.expectEqual(waiting.entry_id, prompt_hit.?.entry_id);
         try testing.expectEqual(@as(usize, 6), turn_hit.?.n);

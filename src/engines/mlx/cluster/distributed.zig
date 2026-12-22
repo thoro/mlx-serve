@@ -19,7 +19,7 @@ const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
-const wire = @import("../../../sdk/util/wire.zig");
+pub const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const ablation_req = @import("../../../sdk/request/ablation.zig");
@@ -3187,7 +3187,7 @@ fn prefixValue(lo: i32, hi: i32) u64 {
     return @bitCast([2]i32{ lo, hi });
 }
 
-const TensorWorker = struct {
+pub const TensorWorker = struct {
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
     bound: *const plugin_driver.Bound,
@@ -3223,7 +3223,7 @@ const TensorWorker = struct {
         }
     };
 
-    fn deinit(self: *TensorWorker) void {
+    pub fn deinit(self: *TensorWorker) void {
         if (self.media.ctx != null) _ = mlx.mlx_array_free(self.media);
         var snaps = self.snapshots.valueIterator();
         while (snaps.next()) |snap| plugin_driver.auxFree(self.prefix.?, snap.*);
@@ -3323,8 +3323,9 @@ const TensorWorker = struct {
         defer mlx.dropLatchedErrorUnless(had_error);
         if (m[0] == OP_PLUGIN_TP_SAVE) return self.save(gen, id, ids, prefixValue(m[5], m[6]));
         const st = try self.state(gen, 0);
-        if (st.forwarded) return error.DistPeerDiverged;
         const pos: usize = @intCast(if (m[0] == OP_PLUGIN_TP_RESTORE) m[4] else m[5]);
+        // A state that has run takes only a prompt that ends where it stands: a decode-end checkpoint's.
+        if (st.forwarded and (m[0] == OP_PLUGIN_TP_RESTORE or pos == 0)) return error.DistPeerDiverged;
         if (m[0] == OP_PLUGIN_TP_RESTORE) {
             const snap = self.snapshots.get(id) orelse return null;
             if (st.pos != 0 or !plugin_driver.auxRestoreAt(xfm, gen, snap, pos).isOk()) return null;
@@ -3339,7 +3340,7 @@ const TensorWorker = struct {
         return 0;
     }
 
-    fn dispatch(self: *TensorWorker, m: Msg, body: []const i32) !?Msg {
+    pub fn dispatch(self: *TensorWorker, m: Msg, body: []const i32) !?Msg {
         if (m[0] == OP_PLUGIN_TP_BEGIN or m[0] == OP_PLUGIN_TP_SAVE or m[0] == OP_PLUGIN_TP_RESTORE) {
             if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
             const bytes = try self.prefixOp(m, @ptrCast(body));
