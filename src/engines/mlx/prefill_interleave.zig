@@ -368,6 +368,16 @@ pub fn slotUncachedTail(slot: *Slot) usize {
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
 }
 
+/// `slotUncachedTail`, which knows only the server's own cache entries, for a slot whose plugin may own them.
+pub fn slotJoinTail(slot: *Slot) usize {
+    const total = slot.full_prompt.len;
+    const xfm = slot.model.transformer orelse return slotUncachedTail(slot);
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant) orelse return slotUncachedTail(slot);
+    if (slot.skip_prefix_cache or slot.media.len > 0) return total;
+    const hc = slot.prefix_cache orelse return total;
+    return total - @min(total, hc.peekModuleTokens(binding, slot.full_prompt, slot.has_tools, slot.cache.config));
+}
+
 /// An uncached tail a prefill reads in about one decode step.
 pub const JOIN_SMALL_TAIL: usize = 64;
 

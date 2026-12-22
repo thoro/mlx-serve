@@ -34,6 +34,7 @@ const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
 const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
 const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
+const slotJoinTail = @import("prefill_interleave.zig").slotJoinTail;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -311,7 +312,7 @@ const BatchRun = struct {
         // staircase collapse). A batched prefill's members forward together instead.
         // Requests whose prompt is cached may join several at a time (`joinTickOwed`).
         const per_tick = joinsPerTick();
-        const tail = if (per_tick > 1) slotUncachedTail(slot) else 0;
+        const tail = if (per_tick > 1) slotJoinTail(slot) else 0;
         if (pi > 0 and pi >= run.n_group and (per_tick == 1 or joinTickOwed(per_tick, run.joined, run.last_tail, tail))) {
             _ = interleaveDecodeTick(sch);
             run.joined = 0;
