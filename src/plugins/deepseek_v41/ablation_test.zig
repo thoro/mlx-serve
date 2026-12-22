@@ -93,7 +93,11 @@ test "deepseek_v41 ablation: a forward without the field, a null one, or strengt
     ab.strengths = .of(&half);
     const got = (try ablation.of(&f)) orelse return error.TestExpectedAblation;
     try testing.expectEqual(@as(f32, 0.5), got.strength);
-    const big = [_]f32{1.5};
+    // A model setting goes past removal, up to the host's ceiling.
+    const most = [_]f32{30};
+    ab.strengths = .of(&most);
+    try testing.expectEqual(@as(f32, 30), (try ablation.of(&f)).?.strength);
+    const big = [_]f32{30.5};
     ab.strengths = .of(&big);
     try testing.expectError(error.AblationStrength, ablation.of(&f));
     const two = [_]f32{ 1, 1 };
@@ -119,7 +123,7 @@ test "deepseek_v41 ablation: a batch reads each slot's own row, strength and key
     try testing.expectEqual(@as(f32, 0.25), second.strength);
     try testing.expectEqual(@as(u64, 0xab1e), second.key);
     // A bad strength in any slot refuses the batch, whichever slot asks.
-    const bad = [_]f32{ 0, 2 };
+    const bad = [_]f32{ 0, 31 };
     ab.strengths = .of(&bad);
     try testing.expectError(error.AblationStrength, ablation.ofSlot(&f, 0));
 }

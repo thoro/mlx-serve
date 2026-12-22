@@ -17,6 +17,7 @@ const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const Scope = dsv41.Scope;
 const projectOut = @import("../../sdk/blocks/project_out.zig").projectOut;
+const max_strength = @import("../../sdk/request/ablation.zig").max_strength;
 pub const probe = @import("probe.zig");
 
 pub const Refusal = error{ AblationStrength, AblationSlots };
@@ -29,7 +30,7 @@ pub const supported = @hasField(abi.Forward, "ablation");
 pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0 };
 
 /// Slot `k`'s ablation, or null: a host whose `Forward` ends before `ablation`, a forward without one, or a strength of
-/// 0 (that slot runs plain). A table without one strength per slot, or with a strength outside [0, 1], refuses whichever
+/// 0 (that slot runs plain). A table without one strength per slot, or with one outside [0, `max_strength`], refuses whichever
 /// slot asks, so a batch refuses whole.
 pub fn ofSlot(f: *const abi.Forward, k: usize) Refusal!?Spec {
     if (comptime !supported) return null else {
@@ -37,7 +38,7 @@ pub fn ofSlot(f: *const abi.Forward, k: usize) Refusal!?Spec {
         const a = f.ablation orelse return null;
         const strengths = a.strengths.slice();
         if (strengths.len == 0 or strengths.len != f.slots.len or k >= strengths.len) return error.AblationSlots;
-        for (strengths) |v| if (!(v >= 0 and v <= 1)) return error.AblationStrength;
+        for (strengths) |v| if (!(v >= 0 and v <= max_strength)) return error.AblationStrength;
         const strength = strengths[k];
         if (strength == 0) return null;
         const keyed = a.size >= @offsetOf(abi.Ablation, "keys") + @sizeOf(abi.Span(u64)) and a.keys.len == strengths.len;
