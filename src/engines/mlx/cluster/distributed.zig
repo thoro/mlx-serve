@@ -311,12 +311,14 @@ pub const Link = struct {
 /// writes one byte before each control message to a worker and the worker sleeps on it before receiving
 /// one: JACCL waits by polling the link in a loop, which held a core at 100% while a worker idled. A worker
 /// names its rank in the first byte it writes. A `pipe_byte` alone is a DeepSeek-V4.1 tensor pipe step: no message
-/// follows it (`OP_DSV41_TP_PIPE`).
+/// follows it (`OP_DSV41_TP_PIPE`). After a `step_byte` a plugin's step comes whole on this connection, past any
+/// collectives the plugin has queued on the link (`MLX_SERVE_TP_STEP_BELL`).
 const Bell = struct {
     fd: std.c.fd_t = none,
 
     const msg_byte: u8 = 1;
     const pipe_byte: u8 = 2;
+    const step_byte: u8 = 3;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -409,6 +411,12 @@ const Bell = struct {
 
     fn pipe(b: Bell) !void {
         return b.ringWith(pipe_byte);
+    }
+
+    fn step(b: Bell, m: Msg, body: []const i32) !void {
+        const head: [1 + @sizeOf(Msg)]u8 = [_]u8{step_byte} ++ @as([@sizeOf(Msg)]u8, @bitCast(m));
+        try b.writeAll(&head);
+        try b.writeAll(std.mem.sliceAsBytes(body));
     }
 
     fn ringWith(b: Bell, byte: u8) !void {
@@ -606,7 +614,7 @@ pub fn wireOf(link: *const Link) wire.Link {
 }
 
 const WireOps = struct {
-    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_ };
+    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_, .send_step = sendStep_ };
 
     fn of(ctx: *const anyopaque) *const Link {
         return @ptrCast(@alignCast(ctx));
@@ -622,6 +630,13 @@ const WireOps = struct {
     }
     fn recvNow_(ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array {
         return recvNow(of(ctx), shape, dtype, src);
+    }
+    fn sendStep_(ctx: *const anyopaque, m: Msg, body: []const i32, dst: u32) anyerror!bool {
+        const bell = of(ctx).bells[dst];
+        if (!bell.open() or !env.on(.MLX_SERVE_TP_STEP_BELL)) return false;
+        cluster().tp_live = null;
+        try bell.step(m, body);
+        return true;
     }
 };
 
@@ -660,7 +675,29 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
-    if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    if (link.rank != 0) switch (try link.bells[0].wait()) {
+        Bell.pipe_byte => return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 },
+        Bell.step_byte => return error.DistBadMessage, // only a plugin's worker takes steps (`recvStep`)
+        else => {},
+    };
+    return recvLinkMsg(link, src);
+}
+
+/// A plugin worker's next message, and whether it came on the bell: its body then follows there.
+fn recvStep(link: *const Link) !struct { m: Msg, on_bell: bool } {
+    const bell = link.bells[0];
+    switch (try bell.wait()) {
+        Bell.pipe_byte => return error.DistBadMessage,
+        Bell.step_byte => {
+            var m: Msg = undefined;
+            try bell.readAll(std.mem.asBytes(&m));
+            return .{ .m = m, .on_bell = true };
+        },
+        else => return .{ .m = try recvLinkMsg(link, 0), .on_bell = false },
+    }
+}
+
+fn recvLinkMsg(link: *const Link, src: u32) !Msg {
     // Rank 0 waiting on a worker (its READY after a load) counts as a receive: when that worker has left,
     // `watchWorker` ends the wait instead of holding the server until a request's receive begins.
     if (link.rank == 0) _ = cluster().recvs.fetchAdd(1, .acq_rel);
@@ -958,16 +995,11 @@ pub const Peer = struct {
         }
         if (!self.ready) try self.awaitReady();
         const link = self.split_link;
-        const payload = if (ids.len > 0) mlx.mlx_array_new_data(ids.ptr, &.{@intCast(ids.len)}, 1, .int32) else null;
-        defer if (payload) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
         var accepted = true;
         var bytes: u64 = 0;
         for (1..link.size) |r| {
             const rank: u32 = @intCast(r);
-            try link.sendOp(m, rank);
-            if (payload) |a| try link.sendNow(a, rank);
+            try sendStepTo(link, m, @ptrCast(ids), rank);
             // Complete each rank's reply before ringing the next: a send may wait for its receive.
             const ack = try link.recvOp(rank);
             if (!std.mem.eql(i32, m[0..5], ack[0..5]) or (ack[5] != 0 and ack[5] != 1)) return error.DistBadMessage;
@@ -1006,7 +1038,7 @@ pub const Peer = struct {
     /// The workers free their copies on unload, even if the host frees its cache afterwards.
     pub fn prefixDrop(self: *Peer, id: u64) void {
         if (!self.ready or self.failed) return;
-        self.split_link.sendOpAll(prefixHeader(OP_PLUGIN_TP_DROP, 0, id, 0)) catch |err| {
+        sendPluginStep(self.split_link, prefixHeader(OP_PLUGIN_TP_DROP, 0, id, 0), &.{}) catch |err| {
             self.failed = true;
             self.ready = false;
             log.err("[dist] tensor prefix release failed: {s}\n", .{@errorName(err)});
@@ -2815,20 +2847,24 @@ const max_tensor_batch = @import("../batched/layered.zig").MAX_BATCH_ROWS;
 
 /// Complete the header and payload on each link before moving to the next rank.
 fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32) !void {
-    if (body.len == 0) return link.sendOpAll(m);
+    for (1..link.size) |r| try sendStepTo(link, m, body, @intCast(r));
+}
+
+/// Beside the link where the transport has a way, so the step does not wait for collectives queued there.
+fn sendStepTo(link: wire.Link, m: Msg, body: []const i32, dst: u32) !void {
+    if (link.vt.send_step) |step| if (try step(link.ctx, m, body, dst)) return;
+    try link.sendOp(m, dst);
+    if (body.len == 0) return;
     const a = mlx.mlx_array_new_data(body.ptr, &.{@intCast(body.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
-    for (1..link.size) |r| {
-        try link.sendOp(m, @intCast(r));
-        try link.sendNow(a, @intCast(r));
-    }
+    try link.sendNow(a, dst);
 }
 
 pub fn broadcastPluginTpFree(self: *Peer, gen: u32) void {
     if (!self.ready) return;
     if (self.selected == gen) self.selected = 0;
     for (1..self.split_link.size) |r| {
-        self.split_link.sendOp(.{ OP_PLUGIN_TP_FREE, @bitCast(gen), 0, 0, 0, 0, 0, 0 }, @intCast(r)) catch |err| {
+        sendStepTo(self.split_link, .{ OP_PLUGIN_TP_FREE, @bitCast(gen), 0, 0, 0, 0, 0, 0 }, &.{}, @intCast(r)) catch |err| {
             self.failed = true;
             self.ready = false;
             log.err("[dist] tensor slot release failed on rank {d}: {s}\n", .{ r, @errorName(err) });
@@ -2871,7 +2907,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_BATCH, @intCast(n), @intCast(n), 0, @backingInt(f.mode), 0, @backingInt(f.logits), flags }, body);
     } else {
         if (self.tensor_slots != 0 and self.selected != ids[0]) {
-            try self.split_link.sendOpAll(.{ OP_PLUGIN_TP_SELECT, @bitCast(ids[0]), 0, 0, 0, 0, 0, 0 });
+            try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_SELECT, @bitCast(ids[0]), 0, 0, 0, 0, 0, 0 }, &.{});
             self.selected = ids[0];
         }
         const rows = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
@@ -3472,12 +3508,16 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     defer worker.deinit();
     var forwards: u64 = 0;
     while (true) {
-        const m = try recvMsg(link, 0);
+        const got = try recvStep(link);
+        const m = got.m;
         if (m[0] == OP_STOP) break;
         if (m[0] == OP_RELEASE) return true;
         const len = try worker.payloadLen(m);
-        if (len == 0) {
-            if (try worker.dispatch(m, &.{})) |ack| try sendMsg(link, ack, 0);
+        if (len == 0 or got.on_bell) {
+            const body = try allocator.alloc(i32, @intCast(len));
+            defer allocator.free(body);
+            if (got.on_bell) try link.bells[0].readAll(std.mem.sliceAsBytes(body));
+            if (try worker.dispatch(m, body)) |ack| try sendMsg(link, ack, 0);
         } else {
             const payload = try recvNow(link, &.{len}, .int32, 0);
             defer _ = mlx.mlx_array_free(payload);
@@ -4308,6 +4348,41 @@ test "the worker's watcher leaves the rings to wait and ends when rank 0's bell 
     _ = std.c.close(host.fd);
     t.join();
     try std.testing.expect(gone.load(.acquire));
+}
+
+test "a plugin's step comes whole on the bell, in order with the rings, and only where it is asked for" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    var host: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    host.bells[1] = .{ .fd = sv[0] };
+    var worker: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+    worker.bells[0] = .{ .fd = sv[1] };
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    const m: Msg = .{ OP_PLUGIN_TP_DRAFT, 1, 0, 3, 0, 0, 0, -7 };
+    const step = wireOf(&host).vt.send_step.?;
+    const saved = env.override(.MLX_SERVE_TP_STEP_BELL, null);
+    defer saved.restore();
+    try std.testing.expect(!try step(&host, m, &.{}, 1));
+    env.set(.MLX_SERVE_TP_STEP_BELL, "1");
+    try std.testing.expect(!try step(&worker, m, &.{}, 1)); // no bell to that rank
+    try std.testing.expect(try step(&host, m, &.{ 4, -5, 6 }, 1));
+    try std.testing.expect(try step(&host, .{ OP_PLUGIN_TP_FREE, 9, 0, 0, 0, 0, 0, 0 }, &.{}, 1));
+    try host.bells[1].ring();
+    const got = try recvStep(&worker);
+    try std.testing.expect(got.on_bell);
+    try std.testing.expectEqual(m, got.m);
+    var body: [3]i32 = undefined;
+    try worker.bells[0].readAll(std.mem.sliceAsBytes(&body));
+    try std.testing.expectEqual([_]i32{ 4, -5, 6 }, body);
+    // A worker that takes no steps refuses one instead of waiting on the link for a message that never comes.
+    try std.testing.expectError(error.DistBadMessage, recvMsg(&worker, 0));
+    var rest: Msg = undefined;
+    try worker.bells[0].readAll(std.mem.asBytes(&rest));
+    try std.testing.expectEqual(OP_PLUGIN_TP_FREE, rest[0]);
+    try std.testing.expectEqual(Bell.msg_byte, try worker.bells[0].wait());
 }
 
 test "an idle bell notices a peer that vanished within a minute, on both ends" {

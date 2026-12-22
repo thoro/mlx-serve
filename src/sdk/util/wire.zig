@@ -54,6 +54,8 @@ pub const Link = struct {
         recv_op: *const fn (ctx: *const anyopaque, src: u32) anyerror!Msg,
         send_now: *const fn (ctx: *const anyopaque, x: mlx.mlx_array, dst: u32) anyerror!void,
         recv_now: *const fn (ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array,
+        /// A message and its body in one, beside the queued collectives; false: this transport has no such way now.
+        send_step: ?*const fn (ctx: *const anyopaque, m: Msg, body: []const i32, dst: u32) anyerror!bool = null,
     };
 
     /// A control message to rank `dst`.
