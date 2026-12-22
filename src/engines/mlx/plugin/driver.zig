@@ -1536,6 +1536,7 @@ fn forwardDistPipeline(
 /// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
 fn forwardDistTensor(
     a: std.mem.Allocator,
+    config: *const ModelConfig,
     b: *Bound,
     f: *const abi.Forward,
     token_ids: Array,
@@ -1566,7 +1567,40 @@ fn forwardDistTensor(
     // The drain below evaluates the step at once: host work deferred past it would land after its reads.
     f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
+    var media: Array = .{};
+    defer if (media.ctx != null) {
+        _ = mlx.mlx_array_free(media);
+    };
+    if (f.media.ctx != null) {
+        if (!config.caps().tensor_media) return error.PluginForwardUnsupported;
+        // A slot keeps its request's rows through decode, where no token takes one.
+        if (f.prefill) media = try stepMediaRows(config, toks, .{ .ctx = f.media.ctx }, f.media_offset, s);
+        f_tp.media = .{ .ctx = media.ctx };
+        f_tp.media_offset = 0;
+    }
     try callTensor(b, peer, &f_tp, out, captured);
+}
+
+/// The rows of the request's `[.., N, hidden]` media that this step's placeholders take, evaluated and contiguous as
+/// `[1, k, hidden]`: what every rank is given. Null handle when the step has no placeholder. The caller frees.
+fn stepMediaRows(config: *const ModelConfig, toks: []const u32, media: Array, offset: usize, s: mlx.mlx_stream) !Array {
+    const k = @import("../generate.zig").countSpliceRows(@ptrCast(toks), config.image_token_id, config.audio_token_id, config.video_token_id);
+    if (k == 0) return .{};
+    const sh = mlx.getShape(media);
+    if (sh.len < 2) return error.PluginForwardUnsupported;
+    const hidden = sh[sh.len - 1];
+    if ((offset + k) * @as(usize, @intCast(hidden)) > mlx.mlx_array_size(media)) return error.PluginForwardUnsupported;
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, media, &[_]c_int{ 1, -1, hidden }, 3, s));
+    var cut = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cut);
+    try mlx.check(mlx.mlx_slice(&cut, flat, &[_]c_int{ 0, @intCast(offset), 0 }, 3, &[_]c_int{ 1, @intCast(offset + k), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, cut, false, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
 }
 
 pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
@@ -1774,7 +1808,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, &xfm.config, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
@@ -2472,7 +2506,7 @@ pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, m
     const v = b.hooks.begin_prompt(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, capture);
     if (!v.isOk()) return v;
     if (tensorPeer(xfm.plugin.?)) |peer| {
-        if (media != null or !peer.tensor_prefix) return abi.Verdict.refuse(.unsupported, "tensor snapshots require mirrored text slots");
+        if (!peer.tensor_prefix or (media != null and !xfm.config.caps().tensor_media)) return abi.Verdict.refuse(.unsupported, "tensor snapshots require mirrored slots");
         if (!(peer.prefixBegin(slot, prompt, restored_at, capture) catch false)) return abi.Verdict.refuse(.failed, "tensor worker refused prompt setup");
     }
     return v;
@@ -3996,5 +4030,19 @@ test "plugin aux: mirrored tensor checkpoint resumes only after a worker acknowl
         try t.expectEqual(0, cache.entryCount());
         try t.expectEqual(i + 3, remote.frees);
         try t.expectEqual(local.frees, remote.frees);
+    }
+    // A prompt with media rows is mirrored only for a plugin that takes them on every rank. The worker's hook gets none.
+    const rows = mlx.mlx_array_new_float(1);
+    defer _ = mlx.mlx_array_free(rows);
+    remote.resident -= 1;
+    for ([_]bool{ false, true }) |takes| {
+        host.config = .{};
+        host.config.legacy.caps.tensor_media = takes;
+        try t.expectEqual(takes, auxBeginPrompt(&host, 7, &ids, rows, 0, true).isOk());
+        try t.expect(local.media == rows.ctx and remote.media == null);
+        local.captured = true;
+        remote.captured = true;
+        const status = try cache.commitModule(binding.fromSlot(6), auxSnapshot(&host, 6), &local.ids, local.key, &.{.{ .start = 1, .key = 5 }}, false, kv.config, 0, 0);
+        try t.expectEqual(takes, status == .ok);
     }
 }

@@ -112,6 +112,9 @@ On a `ModelTable.dist` tensor group, workers receive token IDs and positions. Un
 requests with media (including M-RoPE), a runtime LoRA adapter, GLP steering or ablation return HTTP 400 naming the
 unsupported feature. This applies with or without `Caps.tensor_batched`.
 
+With `Caps.tensor_media` beside `Caps.tensor_batched`, media without M-RoPE is served: rank zero runs `MediaHooks`, and
+each prompt step brings its placeholders' rows to `Forward.media` on every rank. Key prefix snapshots by those rows.
+
 Tensor groups disable native drafting by default. To opt in, set `Caps.tensor_native_drafter` and load the same
 active stages and hooks on every rank. Without batched decode the host serves one request at a time.
 For a single slot, use `NativeDrafter.step` (`.decode`) for greedy requests and `verify` (`.verify`) and
