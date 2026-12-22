@@ -57,7 +57,7 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, promp
     const v = plugin_driver.auxBeginPrompt(binding.xfm, id, prompt, slot.vision_embeddings, n, capture);
     if (!v.isOk()) {
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
-        return error.PluginForwardFailed;
+        return if (v.code == .unsupported) error.PluginForwardUnsupported else error.PluginForwardFailed;
     }
     slot.cache.step = n;
     slot.moe_seq_offset = n;
@@ -94,9 +94,10 @@ const SHARED_GRID: usize = 256;
 const SHARED_MIN: usize = 4096;
 
 /// Where to cut `slot`'s prompt, of which `restored` tokens are held, to save the start it shares with a saved prompt or
-/// with one that waits; null where the next prompt gains too little. A pair's plugin cannot cut a saved state itself.
+/// with one that waits; null where the next prompt gains too little. A pair's plugin cannot cut a saved state itself. The
+/// start is one forward, so only a plugin that chunks its own prompts gets one.
 fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, restored: usize) ?usize {
-    if (binding.tensorPeer() == null or slot.skip_prefix_cache or slot.media.len > 0 or slot.vision_embeddings != null) return null;
+    if (binding.tensorPeer() == null or !binding.xfm.prefillsWholePrompt() or slot.skip_prefix_cache or slot.media.len > 0 or slot.vision_embeddings != null) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0 or hc.whole_prompts) return null;
     var shared = hc.sharedModuleStart(binding, slot.full_prompt, slot.has_tools, slot.cache.config);
@@ -104,11 +105,13 @@ fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBindi
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |queued| for (queued) |s| {
-            if (s == slot or s.model != slot.model or s.cache_variant != slot.cache_variant or s.has_tools != slot.has_tools or s.media.len > 0) continue;
+            if (s == slot or s.model != slot.model or s.cache_variant != slot.cache_variant or s.has_tools != slot.has_tools) continue;
+            if (s.skip_prefix_cache or s.media.len > 0 or s.vision_embeddings != null or !std.meta.eql(s.cache.config, slot.cache.config)) continue;
             shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt));
         };
     }
-    const cut = shared / SHARED_GRID * SHARED_GRID;
+    // The state after a cut stands one token past it, and the prompt's own boundary needs another before its last.
+    const cut = @min(shared, slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;
     return if (cut >= restored + SHARED_MIN) cut else null;
 }
 
@@ -130,13 +133,20 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
     _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, input));
     try mlx.checkError();
     slot.module_start = commitModuleBoundary(slot, slot.ctx.plugin_slot, binding, slot.prefix_cache.?);
-    publishHotCacheResidency(sch);
-    log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ cut, slot.full_prompt.len });
+    if (slot.module_start) |saved| if (saved.entry_id != 0) {
+        slot.prefix_cache.?.holdSharedStart(saved.entry_id);
+        publishHotCacheResidency(sch);
+        log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ cut, slot.full_prompt.len });
+    };
     const had_error = mlx.errorPending();
-    beginModulePrompt(slot, binding, slot.full_prompt, ids.len) catch {
-        // A plugin that reads a prompt in one piece or not at all: no later prompt is cut either.
+    beginModulePrompt(slot, binding, slot.full_prompt, ids.len) catch |err| {
         mlx.dropLatchedErrorUnless(had_error);
-        slot.prefix_cache.?.whole_prompts = true;
+        if (err == error.PluginForwardUnsupported) {
+            // A plugin that reads a prompt in one piece or not at all: nothing restores the start, and no later prompt is cut.
+            if (slot.module_start) |saved| slot.prefix_cache.?.dropModuleEntry(saved.entry_id, "the plugin goes on from no cut");
+            slot.module_start = null;
+            slot.prefix_cache.?.whole_prompts = true;
+        }
         // The other ranks start no prompt over in a state that has run.
         plugin_settle.release(xfm, &slot.ctx);
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
@@ -633,11 +643,24 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         break :blk decision.width;
     } else 0;
 
+    // Seed the progress cell: time_ms starts HERE (queue wait and tokenization
+    // excluded, llama.cpp semantics); counts before start_ns, release-ordered.
+    if (slot.progress) |pc| {
+        pc.total.store(@intCast(hot_matched + prefill_tokens.len), .release);
+        pc.cached.store(@intCast(hot_matched), .release);
+        pc.processed.store(@intCast(hot_matched), .release);
+        pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
+    }
     // What the request took from the cache; `hot_matched` also counts a shared start it reads and saves here.
     const restored = hot_matched;
-    if (module_binding) |binding| if (sharedCut(sch, slot, binding, hot_matched)) |cut| {
+    // Not where admission had to evict for this prompt: it billed no other state.
+    if (admitted_prefill_chunk == 0) if (module_binding) |binding| if (sharedCut(sch, slot, binding, hot_matched)) |cut| {
         hot_matched = @intCast(try readSharedStart(sch, slot, binding, hot_matched, cut));
         prefill_tokens = slot.full_prompt[hot_matched..];
+        if (slot.progress) |pc| {
+            pc.cached.store(@intCast(@min(restored, hot_matched)), .release);
+            pc.processed.store(@intCast(hot_matched), .release);
+        }
     };
 
     // Chunk-boundary decode yields: the hook advances already-decoding
@@ -676,14 +699,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
-    // Seed the progress cell: time_ms starts HERE (queue wait and tokenization
-    // excluded, llama.cpp semantics); counts before start_ns, release-ordered.
-    if (slot.progress) |pc| {
-        pc.total.store(@intCast(hot_matched + prefill_tokens.len), .release);
-        pc.cached.store(@intCast(restored), .release);
-        pc.processed.store(@intCast(hot_matched), .release);
-        pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
-    }
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
@@ -887,6 +902,8 @@ const SharedFake = struct {
     read: usize = 0,
     /// Refuses to go on inside a prompt, as a plugin in its exact mode does.
     whole: bool = false,
+    /// Fails once to go on inside a prompt.
+    hiccup: bool = false,
 
     fn get(m: *anyopaque) *Self {
         return @ptrCast(@alignCast(m));
@@ -906,6 +923,10 @@ const SharedFake = struct {
         const f = get(m);
         if (pos > 0 and pos != f.n) return .refuse(.failed, "not at that position");
         if (f.whole and pos > 0 and pos + 1 < prompt.len) return .refuse(.unsupported, "whole prompts only");
+        if (f.hiccup and pos > 0 and pos + 1 < prompt.len) {
+            f.hiccup = false;
+            return .refuse(.failed, "once");
+        }
         f.prompt = prompt.slice();
         f.n = @intCast(pos);
         f.capture = capture;
@@ -957,15 +978,18 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
     for (&prompts, 0..) |*p, k| for (p, 0..) |*id, i| {
         id.* = @intCast(if (i < 9000) i else 20000 + 10 * k + i);
     };
-    // Shared with a saved prompt, with one that waits, and a plugin that goes on from no cut.
-    for ([_]enum { saved, waiting, whole }{ .saved, .waiting, .whole }) |case| {
+    // Shared with a saved prompt, the same in a full cache, with one that waits, rank 1 failing once to go on, and
+    // a plugin that goes on from no cut.
+    for ([_]enum { saved, full, waiting, hiccup, whole }{ .saved, .full, .waiting, .hiccup, .whole }) |case| {
         var table: plugin_abi.ModelTable = undefined;
         table.name = .of("shared_fake");
         table.forward = &SharedFake.forward;
         table.release_slot = null;
         table.cache = &SharedFake.cache_hooks;
-        var parsed: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+        var parsed: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true, .whole_prompt_prefill = true } } };
         var ranks: [2]SharedFake = @splat(.{ .whole = case == .whole });
+        ranks[1].hiccup = case == .hiccup;
+        const over = case == .whole or case == .hiccup;
         var xfm = try @import("modules/shell.zig").moduleShell(a, .{ .plugin = &parsed, .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
         defer xfm.deinit();
         var there: transformer_mod.Transformer = undefined;
@@ -979,7 +1003,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         xfm.plugin = &bound;
         defer xfm.plugin = null;
         const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
-        var hc = prefix_cache_mod.HotPrefixCache.init(a, 8);
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, if (case == .full) 2 else 8);
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
         sch.queue_mu = .init;
@@ -1011,6 +1035,11 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
 
         const cuts = [3]?usize{ if (case == .waiting) 8960 else null, if (case == .waiting) null else 8960, null };
         const took = [3]usize{ 0, if (case == .waiting) 8960 else 0, if (case == .whole) 0 else 8960 };
+        const held: usize = switch (case) {
+            .saved, .waiting, .hiccup => 4,
+            .full => 2,
+            .whole => 3,
+        };
         for (&slots, cuts, took) |*slot, want_cut, want_took| {
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
             for (&ranks) |*r| r.read = 0;
@@ -1019,7 +1048,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c) else restored;
-            if (cut) |c| try testing.expectEqual(if (case == .whole) 0 else c + 1, at);
+            if (cut) |c| try testing.expectEqual(if (over) 0 else c + 1, at);
             // The rest, as the generator reads it.
             const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
             defer _ = mlx.mlx_array_free(rest);
@@ -1027,12 +1056,16 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, rest));
             slot.module_boundary = commitModuleBoundary(slot, slot.ctx.plugin_slot, binding, &hc);
             try testing.expect(slot.module_boundary != null);
-            const again: usize = if (case == .whole and cut != null) cut.? + 1 else 0;
+            const again: usize = if (over and cut != null) cut.? + 1 else 0;
             for (ranks) |r| try testing.expectEqual(len - restored + again, r.read);
             try testing.expectEqual(hc.entryCount(), loop.worker.snapshots.count());
         }
-        try testing.expectEqual(@as(usize, 4), hc.entryCount());
-        // An answer of padding alone takes back both states its request saved.
+        try testing.expectEqual(held, hc.entryCount());
+        // A cut one token short of a prompt's last would leave no boundary to save.
+        slots[0].full_prompt = prompts[0][0..8962];
+        try testing.expectEqual(@as(?usize, if (case == .whole) null else 8704), sharedCut(&sch, &slots[0], binding, 0));
+        if (case == .full) continue;
+        // An answer of padding alone takes back what its request saved.
         const cutter = &slots[if (case == .waiting) 0 else 1];
         cutter.was_pad_only = true;
         cutter.legacy_gen = @as(generate_mod.Generator, undefined);
@@ -1041,7 +1074,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         try cutter.legacy_gen.?.generated_ids.appendSlice(a, &.{ 0, 0 });
         @import("commit.zig").settleSlotCache(&sch, cutter, false);
         try testing.expectEqual(@as(usize, 2), hc.entryCount());
-        try testing.expectEqual(@as(usize, 2), loop.worker.snapshots.count());
+        try testing.expectEqual(hc.entryCount(), loop.worker.snapshots.count());
         try testing.expect(!peer.failed);
     }
 }
