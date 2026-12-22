@@ -368,6 +368,22 @@ pub fn slotUncachedTail(slot: *Slot) usize {
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
 }
 
+/// An uncached tail a prefill reads in about one decode step.
+pub const JOIN_SMALL_TAIL: usize = 64;
+
+/// Requests of one admitted batch that prefill between two decode ticks while each has a small tail: every tick makes the
+/// next request wait for a whole round, so a group of 32 cached prompts took 31 rounds to fill. 1: a tick after each.
+pub fn joinsPerTick(raw: ?[]const u8) u32 {
+    const n = std.fmt.parseInt(u32, raw orelse return 1, 10) catch return 1;
+    return if (n >= 1 and n <= 32) n else 1;
+}
+
+/// Whether the running requests get a decode tick before the next request of the batch prefills. `joined`: the requests
+/// prefilled since the last tick, the last of them with `last_tail` tokens to read; `next_tail`: the next one's.
+pub fn joinTickOwed(per_tick: u32, joined: u32, last_tail: usize, next_tail: usize) bool {
+    return joined >= per_tick or last_tail > JOIN_SMALL_TAIL or next_tail > JOIN_SMALL_TAIL;
+}
+
 pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };
 
 /// The ticks after a boundary's first one: run until none is owed or the decoders run out
@@ -1132,6 +1148,16 @@ test "decode share: a boundary ticks to the budget, keeps today's count at S=0, 
     const n = runOwedDecodeTicks(0.5, 2300 * ms, 0, &none, FakeDecodeTicks.tick);
     try testing.expectEqual(@as(u32, 1), n.ticks);
     try testing.expectEqual(@as(u32, 0), none.calls);
+}
+
+test "joinTickOwed: cached prompts join together up to the limit, a prompt to read never waits behind one or delays a tick" {
+    try testing.expect(joinTickOwed(1, 1, 1, 1)); // the default: a tick after every request
+    for (1..8) |n| try testing.expect(!joinTickOwed(8, @intCast(n), 1, JOIN_SMALL_TAIL));
+    try testing.expect(joinTickOwed(8, 8, 1, 1));
+    try testing.expect(joinTickOwed(8, 1, JOIN_SMALL_TAIL + 1, 1));
+    try testing.expect(joinTickOwed(8, 1, 1, JOIN_SMALL_TAIL + 1));
+    for ([_]?[]const u8{ null, "", "0", "33", "-1", "x" }) |v| try testing.expectEqual(1, joinsPerTick(v));
+    try testing.expectEqual(8, joinsPerTick("8"));
 }
 
 test "interleaveTicksFor: decode keeps a quarter of wall time across a slow chunk, capped" {

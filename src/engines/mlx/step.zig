@@ -33,6 +33,7 @@ const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
 const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
+const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -225,6 +226,10 @@ fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot, cur_tokens: *usize, cur
     return true;
 }
 
+fn joinsPerTick() u32 {
+    return @import("prefill_interleave.zig").joinsPerTick(@import("../../env.zig").span(.MLX_SERVE_JOINS_PER_TICK));
+}
+
 /// The slots of one admitted batch, prefilled from `next` up to `end`. A batched prefill's slot resumes it from
 /// inside its own prefill, so every member reaches the joint forward before any finishes.
 const BatchRun = struct {
@@ -241,6 +246,9 @@ const BatchRun = struct {
     next: usize = 0,
     n_held: usize = 0,
     ran: bool = false,
+    /// Requests prefilled since the last decode tick, and the last one's uncached tail before it was read.
+    joined: u32 = 0,
+    last_tail: usize = 0,
 
     fn resume_(p: *anyopaque) void {
         @as(*BatchRun, @ptrCast(@alignCast(p))).go();
@@ -301,7 +309,15 @@ const BatchRun = struct {
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
         // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group) _ = interleaveDecodeTick(sch);
+        // Requests whose prompt is cached may join several at a time (`joinTickOwed`).
+        const per_tick = joinsPerTick();
+        const tail = if (per_tick > 1) slotUncachedTail(slot) else 0;
+        if (pi > 0 and pi >= run.n_group and (per_tick == 1 or joinTickOwed(per_tick, run.joined, run.last_tail, tail))) {
+            _ = interleaveDecodeTick(sch);
+            run.joined = 0;
+        }
+        run.joined += 1;
+        run.last_tail = tail;
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
