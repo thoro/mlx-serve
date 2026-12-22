@@ -162,7 +162,6 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     slot.prefill_ns = prefill_sw.read() -| slot.prefill_interleaved_ns;
     slot.emitPrefilled();
     publishFirstToken(slot);
-    commitPromptBoundary(sch, slot);
     if (slot.prefill_interleaved_ns > 0) log.debug("[interleave] prefill {d} ms, hosted decode {d} ms\n", .{
         slot.prefill_ns / std.time.ns_per_ms, slot.prefill_interleaved_ns / std.time.ns_per_ms,
     });
@@ -171,6 +170,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // here rather than derived by subtraction in finishSlot, so a
     // slot that finishes mid-tick can't skew it (metrics TTFT fix).
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+    commitPromptBoundary(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);

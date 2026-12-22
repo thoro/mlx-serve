@@ -217,15 +217,20 @@ pub fn commitSlotEligible(slot: *const Slot) bool {
     return true;
 }
 
+/// What an ended slot leaves in the cache: its commit when `commit`. An all-pad answer says the prompt's state is
+/// bad, so the boundary committed when the prompt was read goes again, whether the slot was picked to commit or not.
+pub fn settleSlotCache(sch: *Scheduler, slot: *Slot, commit: bool) void {
+    if (slot.module_boundary) |b| if (slot.legacy_gen) |*g| if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only))
+        slot.prefix_cache.?.dropModuleEntry(b.entry_id, "its answer was all padding");
+    if (commit) commitSlotIfApplicable(sch, slot);
+}
+
 /// Phase A6: commit a successfully completed slot's KV cache to the hot
 /// prefix cache. Called from the inference thread BEFORE `markFinished`
 /// broadcasts, so the slot is still alive (the conn thread is blocked in
 /// `waitNext`). Skipped for pad-only generations, vision-bearing slots
 /// (stale embeddings would be reused), and slots with no generated tokens.
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
-    // An all-pad answer says the prompt's state is bad: its boundary goes too.
-    if (slot.module_boundary) |b| if (slot.legacy_gen) |*g| if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only))
-        slot.prefix_cache.?.dropModuleEntry(b.entry_id, "its answer was all padding");
     // Phase D: per-model prefix cache — read off the slot's LoadedModel.
     if (!commitSlotEligible(slot)) return;
     const hc: *prefix_cache_mod.HotPrefixCache = slot.prefix_cache.?;
@@ -796,7 +801,8 @@ test "commitPromptBoundary: a prompt is in the cache before its answer, on one M
         slot.was_pad_only = pad_only;
         for (&fakes) |*f| f.state_len = 6;
         other.worker.states.getPtr(1).?.pos = 6;
-        commitSlotIfApplicable(&sch, &slot);
+        // The same-tick selection picks no all-pad slot.
+        settleSlotCache(&sch, &slot, !pad_only);
         const prompt_hit = hc.findWholeModuleMatch(binding, &prompt, false, &.{}, null, .dense);
         const turn_hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense);
         try testing.expectEqual(pad_only, prompt_hit == null);

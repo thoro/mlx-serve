@@ -5004,9 +5004,12 @@ pub const HotPrefixCache = struct {
         }) catch {};
     }
 
-    /// Drops module entry `id`, if it is still resident.
+    /// Drops module entry `id`, if it is still resident, and its SSD record: a suspect state must die on both tiers.
     pub fn dropModuleEntry(self: *HotPrefixCache, id: u64, reason: []const u8) void {
-        for (self.entries.items, 0..) |*e, i| if (e.id == id and e.module != null) return self.evictAt(i, reason);
+        for (self.entries.items, 0..) |*e, i| if (e.id == id) if (e.module) |m| {
+            self.cancelModule(m, .invalidation);
+            return self.evictAt(i, reason);
+        };
     }
 
     fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
@@ -15455,6 +15458,32 @@ test "invalidation retires queued module exports" {
     try testing.expect(hc.findModuleMatch(binding, &ids, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
     hc.invalidateAll("again");
     try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
+}
+
+test "a dropped module entry leaves no SSD record, written or still owed" {
+    for ([_]bool{ false, true }) |written| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fake: ModuleFake = .{};
+        var bound: plugin_driver.Bound = undefined;
+        var xfm: transformer_mod.Transformer = undefined;
+        const binding = fake.bind(&bound, &xfm);
+        var hc = try ModuleDiskTest.init(&tmp, 2);
+        defer hc.deinit();
+        const ids = ModuleDiskTest.ids(7);
+        var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try snap.put(&hc, binding, &.{});
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        if (written) try ModuleDiskTest.finish(&hc, cpu);
+        const e = &hc.entries.items[0];
+        const id = e.module.?.disk_id.?;
+        try testing.expectEqual(written, hc.disk.?.moduleState(id).? == .committed);
+        hc.dropModuleEntry(e.id, "test");
+        try testing.expectEqual(@as(usize, 1), snap.frees);
+        try ModuleDiskTest.finish(&hc, cpu);
+        try testing.expect(hc.findModuleMatch(binding, &ids, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
+    }
 }
 
 test "expired shutdown starts no module files" {

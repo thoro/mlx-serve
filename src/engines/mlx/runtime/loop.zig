@@ -10,7 +10,7 @@ const testing = std.testing;
 
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
-const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
+const settleSlotCache = @import("../commit.zig").settleSlotCache;
 const finish_mod = @import("../finish.zig");
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
 const releasePluginSlot = finish_mod.releasePluginSlot;
@@ -194,7 +194,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
         if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
-            commitSlotIfApplicable(sch, s);
+            settleSlotCache(sch, s, true);
             if (s.prefix_cache) |hc| {
                 if (s.model.transformer) |xf| hc.flushPendingDisk(xf.s);
             }
