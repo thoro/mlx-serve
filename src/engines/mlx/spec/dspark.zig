@@ -609,9 +609,12 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm, 1)) {
+    // On a tensor pair only a sampled round goes there: its split round gathers the rows' whole logits for this rank.
+    const on_pair = plugin_driver.nativeSampledAlone(self.xfm);
+    const fused = if (on_pair) self.dspark_stochastic and !self.dspark_fused_refused else plugin_driver.nativeStepGroupAvail(self.xfm, 1);
+    if (!is_timing and !is_keyed and !is_typical and fused) {
         var copy_slice = plan.copy;
-        if (copy_slice.len == 0) {
+        if (copy_slice.len == 0 and !on_pair) {
             if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |match| {
                 if (match.suffix >= mtp_lookup.STRONG_SUFFIX) copy_slice = match.draft;
             }
@@ -625,11 +628,17 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             .top_p = if (self.dspark_stochastic) self.sampling.top_p else 1.0,
             .min_p = if (self.dspark_stochastic) (self.sampling.min_p orelse 0.0) else 0.0,
         };
+        // The plan's own width, as the pair's greedy round takes it: the drafter cuts its block.
+        if (on_pair) fused_ask.cap = if (plan.kind == .draft) @min(nativeBlock(self), budget) else plan.drafts;
         if (self.dspark_stochastic) fused_ask.law = .{ .temperature = self.sampling.temperature, .seed = self.prng.random().int(u64) };
         var r_out: [1]abi.Round = undefined;
         const used_fused = blk: {
             plugin_driver.nativeStepGroup(self.xfm, &.{&self.ctx}, &.{self.next_token_id}, &.{fused_ask}, &r_out) catch |e| switch (e) {
-                error.PluginStepGroupUnsupported => break :blk false,
+                error.PluginStepGroupUnsupported => {
+                    // Its filter stays what it is for the request: both ranks need not be asked every round.
+                    self.dspark_fused_refused = on_pair;
+                    break :blk false;
+                },
                 else => return e,
             };
             break :blk true;

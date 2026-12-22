@@ -1354,6 +1354,90 @@ test "dist: tensor native drafter groups two slots, matches solo greedy and repe
     };
 }
 
+test "dist: a tensor pair runs a lone sampled round whole, and splits for good once the plugin refuses its filter" {
+    const Trace = struct {
+        solo: usize = 0,
+        fused: usize = 0,
+        split: usize = 0,
+        refused: usize = 0,
+        seed: u64 = 0,
+        var host: *anyopaque = undefined;
+        var ranks: [2]@This() = undefined;
+        var decline = false;
+        fn rank(m: *anyopaque) *@This() {
+            return &ranks[@intFromBool(m != host)];
+        }
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            rank(m).solo += 1;
+            return dStep(m, f, out);
+        }
+        fn verify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            rank(m).split += 1;
+            return sVerify(m, f, out);
+        }
+        fn stepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            const r = rank(m);
+            if (n != 1 or fs[0].draft_temperature != 0.75 or fs[0].top_p != 0.9 or fs[0].min_p != 0.01) return .refuse(.failed, "sampling filters");
+            if (decline) {
+                r.refused += 1;
+                return .refuse(.unsupported, "split");
+            }
+            r.fused += 1;
+            r.seed = fs[0].draft_seed;
+            return gStepGroup(m, fs, outs, n);
+        }
+    };
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const keyed = env.override(.MLX_SERVE_KEYED_SAMPLING, null);
+    defer keyed.restore();
+    var native = grouped;
+    native.step = Trace.step;
+    native.verify = Trace.verify;
+    native.step_group = Trace.stepGroup;
+    var table = grouped_table;
+    table.spec = &.{ .native_drafter = &native };
+    var pair: TensorPair = undefined;
+    try pair.open(&table, true);
+    defer pair.close();
+    const x = &pair.leader.xfm;
+    trunk.x = x;
+    Trace.host = x.plugin.?.model;
+    Trace.ranks = @splat(.{});
+    x.plugin.?.ladder = cheapLadder();
+    var session: TensorSchedule = undefined;
+    try session.init(x);
+    defer session.deinit();
+    var p = session.requests()[0];
+    var want: [12]u32 = undefined;
+    try session.solo(p, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    p.enable_mtp = true;
+    var got: [12]u32 = undefined;
+    try session.solo(p, &got);
+    // A greedy request keeps `step`.
+    try testing.expect(Trace.ranks[0].solo > 1 and Trace.ranks[0].fused == 0);
+    try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
+    p.sampling = .{ .temperature = 0.75, .top_p = 0.9, .min_p = 0.01, .seed = 19 };
+    for ([_]bool{ false, true }) |decline| {
+        Trace.decline = decline;
+        Trace.ranks = @splat(.{});
+        try session.solo(p, &got);
+        const r = Trace.ranks[0];
+        try testing.expectEqualDeep(r, Trace.ranks[1]);
+        try testing.expectEqual(0, r.solo);
+        if (decline) {
+            try testing.expect(r.refused == 1 and r.fused == 0 and r.split > 1);
+        } else {
+            try testing.expect(r.refused == 0 and r.fused > 1 and r.split == 0 and r.seed != 0);
+            // This drafter's fused round keeps its argmax.
+            try testing.expectEqualSlices(u32, &want, &got);
+        }
+        try testing.expectEqual(0, pair.loop.worker.states.count());
+    }
+}
+
 test "dist: tensor native drafter observes the load width and opt-out on both ranks" {
     const Trace = struct {
         var host: *anyopaque = undefined;

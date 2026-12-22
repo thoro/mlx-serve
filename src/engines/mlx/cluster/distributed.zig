@@ -3415,6 +3415,13 @@ const TensorWorker = struct {
                 };
                 try v.eval();
                 self.open[0] = v.round;
+            } else if (asks[0].law.?.temperature > 0) {
+                // One sampled request's fused round (`plugin_driver.nativeSampledAlone`).
+                if (!plugin_driver.nativeStepGroupAvail(xfm, 2)) return error.DistBadMessage;
+                plugin_driver.nativeStepGroup(xfm, ctxs[0..1], t1s[0..1], asks[0..1], self.open[0..1]) catch |err| switch (err) {
+                    error.PluginStepGroupUnsupported => return, // Rank zero will send a split verify.
+                    else => return err,
+                };
             } else self.open[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]);
         } else {
             if (!plugin_driver.nativeGroupHooks(xfm, true) or (!self.split and !plugin_driver.nativeStepGroupAvail(xfm, n)))

@@ -2214,6 +2214,12 @@ pub fn nativeStepGroupAvail(xfm: *const Transformer, n: usize) bool {
     return nd.size >= @offsetOf(abi.NativeDrafter, "step_group") + @sizeOf(@FieldType(abi.NativeDrafter, "step_group")) and nd.step_group != null;
 }
 
+/// Whether a sampled request's solo round on a tensor pair can be one `step_group` call. The worker tells it from a greedy
+/// one (`nativeRound`) by its temperature.
+pub fn nativeSampledAlone(xfm: *const Transformer) bool {
+    return nativeDrafter(xfm) != null and tensorPeer(xfm.plugin.?) != null and nativeStepGroupAvail(xfm, 2);
+}
+
 /// Fused single-call round for `n` slots (`NativeDrafter.step_group`): greedy or sampled, each slot with its own
 /// sampling parameters, writing each slot's committed block into `out[k]`; each slot's caches settle from its start
 /// (`settleNativeRound`). Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to
@@ -2277,7 +2283,10 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         try settleNativeRound(xfm, ctx, p[0], o.round.n, o.round.position);
         r.* = o.round;
     }
-    if (tensorPeer(b)) |p| try distributed.broadcastPluginTpGroupCommit(p, out[0..n], null);
+    if (tensorPeer(b)) |p| {
+        if (n == 1) return distributed.broadcastPluginTpCommit(p, &out[0], out[0].accepted);
+        try distributed.broadcastPluginTpGroupCommit(p, out[0..n], null);
+    }
 }
 
 /// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).

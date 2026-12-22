@@ -187,6 +187,8 @@ pub const Generator = struct {
     /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
     /// (`dspark.draftRule`).
     dspark_typical: ?mtp_acceptance.Typical = null,
+    /// A tensor plugin refused this request's sampling in its fused round (`NativeDrafter.step_group`): its solo rounds split.
+    dspark_fused_refused: bool = false,
     /// Sampled rounds the typical rule decided (`dspark.stochasticVerdict`), for `[spec-stats] dspark typical`.
     dspark_typical_rounds: u64 = 0,
     dspark_attempted: u64 = 0,
