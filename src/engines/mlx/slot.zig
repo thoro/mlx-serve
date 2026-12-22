@@ -80,6 +80,8 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
+    module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
     /// (`ablation.Prefix`) takes its adapter's variant, as an unablated request does (`ablation_req.cacheVariant`).

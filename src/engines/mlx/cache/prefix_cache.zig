@@ -210,6 +210,9 @@ pub const ModuleCommit = struct {
     seq: u64 = 0,
 };
 
+/// A committed prompt boundary: its session order and its entry, zeros when the cache declined it.
+pub const ModuleBoundary = struct { seq: u64 = 0, entry_id: u64 = 0 };
+
 pub const ModuleCommitStatus = union(enum) {
     ok: ModuleCommit,
     declined,
@@ -4999,6 +5002,11 @@ pub const HotPrefixCache = struct {
             .list = e.arc_list,
             .bytes = e.kv_bytes,
         }) catch {};
+    }
+
+    /// Drops module entry `id`, if it is still resident.
+    pub fn dropModuleEntry(self: *HotPrefixCache, id: u64, reason: []const u8) void {
+        for (self.entries.items, 0..) |*e, i| if (e.id == id and e.module != null) return self.evictAt(i, reason);
     }
 
     fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
@@ -15612,6 +15620,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         var slot: @import("../slot.zig").Slot = undefined;
         slot.model = &model;
         slot.prefix_cache = &hc;
+        slot.module_boundary = null;
         slot.error_code = if (cancelled) null else "test_failed_request";
         slot.cancelled = std.atomic.Value(bool).init(cancelled);
         slot.legacy_gen = null;

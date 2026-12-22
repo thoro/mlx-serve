@@ -25,6 +25,7 @@ const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
+const commitPromptBoundary = @import("commit.zig").commitPromptBoundary;
 const runPrefill = @import("prefill.zig").runPrefill;
 const sumInflightGeneratedTokens = @import("prefill.zig").sumInflightGeneratedTokens;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
@@ -161,6 +162,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     slot.prefill_ns = prefill_sw.read() -| slot.prefill_interleaved_ns;
     slot.emitPrefilled();
     publishFirstToken(slot);
+    commitPromptBoundary(sch, slot);
     if (slot.prefill_interleaved_ns > 0) log.debug("[interleave] prefill {d} ms, hosted decode {d} ms\n", .{
         slot.prefill_ns / std.time.ns_per_ms, slot.prefill_interleaved_ns / std.time.ns_per_ms,
     });
