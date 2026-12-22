@@ -1,0 +1,29 @@
+On M5 Ultra (applegpu_g17d) MLX picks 64x128 or 128x64 NAX GEMM tiles by N vs M
+only. With a transposed B (x @ W.T, how linear layers store weights) and long K
+those tiles run at 75-90 TFLOP/s; 128x128 tiles with bk 256 (already
+instantiated) reach 113-123. Applied to fp16/bf16 with K >= 8192 and a large
+output; skewed outputs and fp32 measured slower with the square tiles.
+Results are bit-identical. Upstream: ml-explore/mlx PR pending.
+
+diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
+index 3de3ffd..3d8cf94 100644
+--- a/mlx/backend/metal/matmul.cpp
++++ b/mlx/backend/metal/matmul.cpp
+@@ -215,7 +215,16 @@ void steel_matmul_regular_axpby_nax(
+     bm = 64;
+     wm = 2;
+   } else if (devc == 'd') {
+-    if (N > M) {
++    if (K >= 8192 && std::min(M, N) >= 1024 && int64_t(M) * N >= 4096 * 4096 &&
++        a.dtype() != float32) {
++      // Faster for 16-bit types with long K and large outputs.
++      bm = 128;
++      bn = 128;
++      bk = 256;
++
++      wm = 4;
++      wn = 4;
++    } else if (N > M) {
+       bm = 128;
+       bn = 64;
+ 

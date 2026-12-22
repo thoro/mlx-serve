@@ -5,7 +5,11 @@ lib/mlx-src patches/mlx-cpu-bnns-accumulate-copy.patch
 lib/mlx-src patches/mlx-gpu-waits-for-reads.patch
 lib/mlx-src patches/mlx-metal-wire-user-buffers.patch
 lib/mlx-src patches/mlx-metal-wide-reserve.patch
+# The pair's link: the three of release mac-20261218. Main's newer wide-rdma copies the large sums of two Macs differently.
 lib/mlx-src patches/mlx-jaccl-wide-rdma.patch
+lib/mlx-src patches/mlx-jaccl-wire-min.patch
+lib/mlx-src patches/mlx-jaccl-dec-sums.patch
+lib/mlx-src patches/mlx-nax-g17d-long-k-tiles.patch
 lib/mlx-src patches/mlx-metal-fp4-block-loader.patch
 lib/mlx-src patches/mlx-metal-sdpa-padding.patch
 lib/mlx-src patches/mlx-metal-trim-decode.patch
