@@ -1420,6 +1420,7 @@ test "dist: a tensor pair runs a lone sampled round whole, and splits for good o
     try testing.expect(Trace.ranks[0].solo > 1 and Trace.ranks[0].fused == 0);
     try testing.expectEqualDeep(Trace.ranks[0], Trace.ranks[1]);
     p.sampling = .{ .temperature = 0.75, .top_p = 0.9, .min_p = 0.01, .seed = 19 };
+    var first: ?u32 = null;
     for ([_]bool{ false, true }) |decline| {
         Trace.decline = decline;
         Trace.ranks = @splat(.{});
@@ -1432,8 +1433,11 @@ test "dist: a tensor pair runs a lone sampled round whole, and splits for good o
         } else {
             try testing.expect(r.refused == 0 and r.fused > 1 and r.split == 0 and r.seed != 0);
             // This drafter's fused round keeps its argmax.
-            try testing.expectEqualSlices(u32, &want, &got);
+            try testing.expectEqualSlices(u32, want[1..], got[1..]);
         }
+        // The prompt draws the first word, before any round: the same one on either route.
+        try testing.expectEqual(first orelse got[0], got[0]);
+        first = got[0];
         try testing.expectEqual(0, pair.loop.worker.states.count());
     }
 }

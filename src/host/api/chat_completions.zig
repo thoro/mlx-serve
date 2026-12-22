@@ -802,7 +802,7 @@ pub fn handleChatCompletions(
             prompt_ids_raw,
             has_tools,
             kv_quant_override,
-            request_ablation.cacheVariant(stream.ablation, stream.adapter_id),
+            request_ablation.cacheVariant(stream.ablation, stream.adapter_id) ^ stream.cache_group,
             cache_key,
             stream.cache_deadline_ms,
         );

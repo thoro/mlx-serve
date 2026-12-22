@@ -33,6 +33,7 @@ const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 pub const config = @import("config.zig");
@@ -127,12 +128,13 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
 }
 
 /// A slot's state when the host's caches are not the engine's: the KV cache, the per-layer recurrent entries (GDN
-/// pair, PLE window and history, QSA keys) and the next position. Position 0 starts it over.
+/// pair, PLE window and history, QSA keys) and the next position. A whole-prompt table ends the slot.
 const OwnSlot = struct {
     id: u32,
     cache: KVCache,
     ssm: []SSMCacheEntry,
     pos: u64 = 0,
+    release_required: bool = false,
 
     fn init(id: u32, layers: u32) !OwnSlot {
         var cache = try KVCache.init(gpa, layers);
@@ -200,6 +202,7 @@ pub const Model = struct {
 
     fn ownSlot(m: *Model, id: u32, pos: u64) !*OwnSlot {
         for (m.own.items) |o| if (o.id == id) {
+            if (o.release_required) return error.ReleaseRequired;
             if (pos == 0) {
                 const fresh = try OwnSlot.init(id, m.cfg.num_hidden_layers);
                 o.deinit(&m.trunk);
@@ -293,7 +296,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (config.of(ctx.parsed).expert_quant) return error.Qwen4OutsideStreamedExperts;
         const stream_s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
         m.cfg.stream_experts_override = st;
-        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts));
+        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts), true);
     };
     errdefer if (m.experts) |*x| x.close();
     const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
@@ -333,9 +336,30 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
     m.trunk.prepare();
+    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLmHeadLora(m, ctx.model_dir.slice());
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
     return m;
+}
+
+/// The launch's `--lora` adapter on `lm_head`, served unfused: the only projection `qwen4_exp`
+/// takes (`--lora-module` is refused, as on `qwen3_5`). The ref lives on the trunk, so every head
+/// site — decode, the joined vocabulary verify and the MTP draft — adds the same delta.
+fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
+    var at = (try lora.LaunchAttach.open(model_dir, .qwen4_exp, .bfloat16, m.trunk.s)) orelse return;
+    defer at.deinit();
+    if (at.ad.file.find("lm_head")) |e| {
+        const sh_a = mlx.getShape(e.at);
+        const sh_b = mlx.getShape(e.bt);
+        if (sh_a[0] != m.cfg.hidden_size or sh_b[1] != m.cfg.vocab_size) {
+            log.err("[lora] {s}: lm_head A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ model_dir, sh_a, sh_b, m.cfg.hidden_size, m.cfg.vocab_size });
+            return error.LoraShape;
+        }
+        at.taken += 1;
+        m.trunk.lm_head_lora = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, m.trunk.s);
+        at.n += 1;
+    }
+    try at.finish(model_dir);
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -398,20 +422,27 @@ fn batchOps(d: device.Device, positions: []const u32) i32 {
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
-    // Pooled QSA keys rope at block starts off the slot's whole M-RoPE table, which only the engine's context carries.
-    if (f.mrope.ctx != null and engineCtx().* == null) return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    // A nested trunk can see its caller's engine context. Only the engine's rank-five angles use it.
+    const axes = if (f.mrope.ctx != null and (engineCtx().* == null or mlx.mlx_array_ndim(.{ .ctx = f.mrope.ctx }) != 5))
+        promptAxes(f) catch |e| return switch (e) {
+            error.AxesUnfit => Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table"),
+            error.AxesNotEvaluated => Verdict.refuse(.unsupported, "qwen4_exp: the M-RoPE position table is not evaluated on the host"),
+        }
+    else
+        null;
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
     const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
     m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
     m.split.follow(batched_decode);
-    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
+    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
+        if (e == error.ReleaseRequired) return Verdict.refuse(.unsupported, "qwen4_exp: release the slot after an axis-table prefill");
         const last = err_name.last();
         const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
         // The verdict text is static; the cause is only named here.
@@ -445,7 +476,24 @@ fn shapeLogits(m: *Model, logits: Array, all: bool) !Array {
     return out;
 }
 
-fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+// Pooled QSA keys need positions at block starts, which a chunk's precomputed angles cannot supply.
+fn promptAxes(f: *const abi.Forward) error{ AxesUnfit, AxesNotEvaluated }![]const i32 {
+    if (f.mode != .prefill or (f.positions.len != 0 and f.positions.slice()[0] != 0)) return error.AxesUnfit;
+    if (f.ids.ctx != null) {
+        const ids = mlx.getShape(.{ .ctx = f.ids.ctx });
+        if (ids.len != 2 or ids[0] != 1 or ids[1] != f.rows) return error.AxesUnfit;
+    }
+    const a = Array{ .ctx = f.mrope.ctx };
+    const shape = mlx.getShape(a);
+    if (mlx.mlx_array_dtype(a) != .int32 or shape.len != 2 or shape[0] != 3 or shape[1] != f.rows) return error.AxesUnfit;
+    const strides = mlx.arrayStridesIfAvailable(a) orelse return error.AxesNotEvaluated;
+    if (strides[0] != f.rows or strides[1] != 1) return error.AxesUnfit;
+    const pos = (mlx.mlx_array_data_int32(a) orelse return error.AxesNotEvaluated)[0 .. 3 * @as(usize, f.rows)];
+    for (pos) |v| if (v < 0 or v >= f.rows) return error.AxesUnfit;
+    return pos;
+}
+
+fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const i32) !void {
     const sc = try slotCaches(m, f, 0);
     const ids = try tokenArray(f, 1);
     defer _ = mlx.mlx_array_free(ids);
@@ -463,7 +511,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const r = try m.rec(if (f.slots.len > 0) f.slots.slice()[0] else 0);
     r.ssm = sc.ssm;
     // On the M-RoPE table the slot's position is the engine's own (`Forward.positions` carries its delta past it).
-    const ec = engineCtx().*;
+    const ec = if (axes == null) engineCtx().* else null;
     const on_table = if (ec) |e| e.mrope_pos != null else false;
     if (on_table) offset = ec.?.moe_seq_offset.*;
     // A verify leaves each recurrent row's state for the partial-accept rollback; the stream is the head's input.
@@ -486,6 +534,13 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .ple_defer = f.defer_host and m.experts == null,
         .ple_pending = r.pending,
     };
+    defer if (axes != null) m.trunk.markQsaPooledRopeStale();
+    if (axes) |pos| {
+        if (sc.own) |o| o.release_required = true;
+        ctx.mrope_pos = pos;
+        ctx.mrope_total = f.rows;
+        ctx.mrope_delta = std.mem.max(i32, pos) + 1 - @as(i32, @intCast(f.rows));
+    }
     r.pending = null;
     defer {
         r.pending = ctx.ple_pending;

@@ -363,7 +363,10 @@ test "scheduler: shutdown waits for the inference thread past the flush deadline
     try std.testing.expectEqual(@as(i64, 90_000 + JOIN_GRACE_MS), joinDeadlineMs(46_000, 90_000));
 }
 
-pub fn deinit(self: *Scheduler) void {
+extern "c" fn _exit(code: c_int) noreturn;
+
+/// Allow the inference loop to persist its caches without freeing state a handler may still borrow.
+pub fn stopInference(self: *Scheduler) void {
     self.shutdown.store(true, .release);
     // Wake inference thread if it's waiting on queue_cond.
     self.queue_mu.lockUncancelable(self.io);
@@ -371,7 +374,7 @@ pub fn deinit(self: *Scheduler) void {
     self.submit_cond.broadcast(self.io);
     self.queue_mu.unlock(self.io);
 
-    if (self.inference_thread) |t| {
+    if (self.inference_thread != null) {
         // A step that never returns (a receive from a cluster worker that left) or runs for minutes (a streamed pass
         // on a slow SSD) would hold the join forever: past the flush deadline and a grace, exit without it.
         const start = io_util.nowMsMonotonic(self.io);
@@ -379,12 +382,16 @@ pub fn deinit(self: *Scheduler) void {
         while (!self.inference_done.load(.acquire)) {
             if (io_util.nowMsMonotonic(self.io) >= until) {
                 log.err("[shutdown] the inference thread is still inside a step after {d} s; exiting without it\n", .{@divTrunc(until - start, 1000)});
-                std.process.exit(1);
+                _exit(1);
             }
             std.Io.sleep(self.io, .fromMilliseconds(20), .real) catch {};
         }
-        t.join();
     }
+}
+
+pub fn deinit(self: *Scheduler) void {
+    stopInference(self);
+    if (self.inference_thread) |t| t.join();
     // Past the join: the cluster's last message is this process's last MLX call on the link.
     @import("cluster/distributed.zig").shutdown();
     // A build in flight still writes its entry and request.
@@ -884,6 +891,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         self.registry.mutex.lockUncancelable(self.io);
         self.registry.markErrorLocked(entry, @errorName(err));
         self.registry.mutex.unlock(self.io);
+        if (err == error.UnsupportedQuantMode or err == error.UnsupportedQuantBits) return err;
         return error.LoadFailed;
     };
     // Ownership: on success transfers to the entry inside the
@@ -1173,6 +1181,19 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
+    self.registry.refreshKeepResident();
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+}
+
+fn orphanCompanion(self: *Scheduler) ?[]const u8 {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
+}
+
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
@@ -1353,7 +1374,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slotReleasePending(slot)) return .head_release_pending;
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
-    if (slot.sampling.penalized()) return .penalty;
+    // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
+    // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;

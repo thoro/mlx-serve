@@ -282,6 +282,26 @@ tokens, while every single response was fluent and no token window repeated. Fix
 
 ## Media backends and parity
 
+### A valid portrait hid a missing audio weight
+
+The H3 reference decoder prepared a formatted refusal before decoding. Even on success it filled the host's
+message buffer, so a missing Realita audio weight appeared as a bad photo. Format the refusal only on failure.
+The image and video tests check the empty buffer after decoding. The shared media fixture checks it after every successful step.
+
+### Adding avatar speed presets changed the reference render
+
+Packing extra diffusion times into Realita's four-step table switched the quantized matrix multiply at load time.
+Even the original modulation rows changed. Project the reference schedule separately and join the results before
+freeing each block's weights. The Realita time table test compares all six projections with a standalone schedule
+on a real pack supplied through `MINIMAX_H3_DIR`.
+
+### Portrait size changed later avatar requests
+
+Realita's Qwen vision tower produced different features for the same portrait depending on the first grid after startup.
+MLX cached a shape-dependent default for padding 72- and 80-wide attention heads to 96. The Metal patch caches only
+the override and computes the automatic choice on each call. `tests/test_mlx_sdpa_padding.sh` compares alternating
+grids against explicitly selected kernels.
+
 ### A faithful port that made the model worse (H3 `<Picture i>` splice)
 Defect: splicing fl2va keyframes into the text conditioning as the reference does inverted frame 0 (+215 → -98
 contrast). Cause: the tower's rows carry 41x a token embedding's norm in the residual stream, competing with the
@@ -918,6 +938,13 @@ Defect: a `model_type: "nemochonk"` pack failed at load with `PluginDeclinedNoLe
 
 ### NemoChonk's first real prefill died in the Metal driver though the pack loaded clean
 Defect: 53 GB Nano on a 128 GB Mac — load, warmup and admission all fine; the first 4096-token chunk died with `kIOGPUCommandBufferCallbackErrorOutOfMemory`, and every later request failed on the poisoned device. Cause: `runForward` kept every activation of the whole chunk's block loop in one `Scope`; an evaluated handle pins its buffer, so the `eval_every` boundaries materialized a chunk's activations without ever unpinning them — ~50 GB of transient over the weights. Fix: `Scope.releaseExcept` at each boundary (only the live wide stream survives it) and out-of-scope handles for the slot results that cross the slot loop. Guards: `nemochonk forward: an eval boundary releases earlier blocks' activations` (16-block fixture, eval-every-block pins under half of never-releasing), `Scope.releaseExcept unpins every evaluated buffer it does not name`.
+
+### Qwen4 on CUDA refused 517-token prompts beside its pinned n-gram table
+Defect: on a 16 GB card in a 30 GB Linux box, every server whose PLE gather ran on the GPU refused prompts at
+admission (a 517-token one included); `--no-ple-gpu` refused none. Cause: the CUDA arm pins the 10.7 GB IQ4_NL table
+in host RAM and auto asked only that table + 8 GB fit in RAM, while native Linux bills weights and prompts against
+that same RAM (`memoryPool`). Fix: auto asks the Metal arm's room test (weights + table + headroom + a 256k-token
+context, `chooseCudaArm`). Guard: `ple gpu CUDA arm gate`.
 
 ### oMLX's oQ export of NemoChonk Flash failed with `MissingWeight`, and its experts would then have loaded as MXFP8
 Defect: `NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp` refused to load with `MissingWeight`, and the experts it would have reached next resolved to the wrong format. Cause: the oQ export names its tensors differently from mlx-lm's layout — one fused `self_attn.wqkv_gate` + `w_decay_beta` + a single `conv1d` per GDP layer, one fused `qkv_proj` per DSA layer — and the loader read only the split names. Its quantization is affine at the top level over MXFP4 g32 expert banks (u32 words, u8 scales), and `computeQuantParams` sent every fp-shaped tensor in an affine model to its MXFP8 fallback, which reads the same words as 8-bit.

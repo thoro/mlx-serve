@@ -768,6 +768,8 @@ const Plan = struct {
     moe_rows: u8 = 0,
     /// Zero keeps the single-cache plugin protocol.
     tensor_slots: u32 = 0,
+    /// Both ranks must submit the same number of sums in the same order.
+    prefill_overlap: bool = false,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -787,7 +789,8 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @intCast(p.tensor_slots) };
+        const flags = (p.tensor_slots << 1) | @intFromBool(p.prefill_overlap);
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @bitCast(flags) };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -799,7 +802,9 @@ const Plan = struct {
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
         p.moe_rows = @intCast(idm[6]);
-        p.tensor_slots = std.math.cast(u32, idm[7]) orelse return error.DistBadMessage;
+        const flags: u32 = @bitCast(idm[7]);
+        p.tensor_slots = flags >> 1;
+        p.prefill_overlap = flags & 1 != 0;
         return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
@@ -827,11 +832,15 @@ const Plan = struct {
     }
 };
 
-/// Hash the config and each weight file's path and original size so a tensor rank can pair with a whole copy.
+/// Hash the config (`config.json`, or `params.json` for a raw release) and each weight file's path and original size so a tensor rank can pair with a whole copy.
 fn modelIdentity(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !u64 {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
-    const cfg = try dir.readFileAlloc(io, "config.json", allocator, .limited(16 * 1024 * 1024));
+    const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
+    const cfg = dir.readFileAlloc(io, "config.json", allocator, limit) catch |err| switch (err) {
+        error.FileNotFound => try dir.readFileAlloc(io, "params.json", allocator, limit),
+        else => return err,
+    };
     defer allocator.free(cfg);
     var id = std.hash.Wyhash.hash(0, cfg);
     var walker = try dir.walk(allocator);
@@ -965,6 +974,7 @@ pub const Peer = struct {
     spans: [max_ranks]LayerSpan = @splat(.{ .start = 0, .end = 0, .total = 0 }),
     shard: ?Shard = null,
     planned: bool = false,
+    prefill_overlap: bool = false,
     /// The `modelIdentity` of the copy the plan was made for.
     plan_id: u64 = 0,
     /// DeepSeek-V4.1: the worker's layers in the middle or tail of the trunk.
@@ -1760,6 +1770,8 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
+            pl.prefill_overlap = self.link.size == 2 and env.one(.MLX_SERVE_TP_PREFILL_OVERLAP);
+            self.prefill_overlap = pl.prefill_overlap;
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2622,7 +2634,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .tensor and lockstepTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl.tensor_slots) catch |err| {
+    if (pl.mode == .tensor and lockstepTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2848,6 +2860,12 @@ pub fn makeDistOps(link: *const Link) abi.DistOps {
         .all_sum = &Call.sum,
         .all_gather = &Call.gather,
     };
+}
+
+pub fn tensorOps(link: *const Link, prefill_overlap: bool) abi.DistOps {
+    var d = makeDistOps(link);
+    if (prefill_overlap) @import("overlap.zig").install(&d);
+    return d;
 }
 
 const max_tensor_batch = @import("../batched/layered.zig").MAX_BATCH_ROWS;
@@ -3618,7 +3636,7 @@ const TensorWorker = struct {
 };
 
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards.
-fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, slots: u32) !bool {
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
@@ -3630,7 +3648,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         return error.NotPluginServed;
     };
     const s = mlx.gpuStream();
-    var dist_ops = makeDistOps(link);
+    var dist_ops = tensorOps(link, pl.prefill_overlap);
     var xfm = plugin_driver.loadWithDist(io, allocator, config, dir, s, &dist_ops) catch |err| {
         log.err("[dist] worker tensor load failed: {s}\n", .{@errorName(err)});
         fail.send(link, LOAD_FAILED);
@@ -3659,7 +3677,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const draft = TensorDraft.of(&xfm);
-    const prefix = plugin_driver.tensorAux(&xfm, slots);
+    const prefix = plugin_driver.tensorAux(&xfm, pl.tensor_slots);
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, @intFromBool(prefix), @intCast(draft.stages), draft.flags() }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
@@ -3669,7 +3687,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .bound = bound,
         .s = s,
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
-        .limit = slots,
+        .limit = pl.tensor_slots,
         .drafter = if (draft.stages != 0) &xfm else null,
         .prefix = if (prefix) &xfm else null,
     };
@@ -6094,4 +6112,34 @@ test "dist: tensor prefix drains all refusals and poisons a link on a mismatched
     try std.testing.expect(host.failed and !host.ready);
     try std.testing.expectError(error.DistWorkerLoadFailed, host.prefixRestore(14, 1, 3));
     try std.testing.expectEqual(1, g.received);
+}
+test "dist: raw releases pair only with the same params.json and weight sizes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "nano" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abc" });
+    const id = try modelIdentity(io, a, path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abcd" });
+    try std.testing.expect(id != try modelIdentity(io, a, path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abc" });
+    try std.testing.expectEqual(id, try modelIdentity(io, a, path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "flash" });
+    try std.testing.expect(id != try modelIdentity(io, a, path));
+}
+
+test "dist: prefill overlap follows rank zero's tensor pair plan" {
+    for ([_]bool{ false, true }) |on| {
+        const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 2, .total = 2 }, .hidden = 128, .experts = 0, .prefill_overlap = on };
+        var got = try Plan.parse(pl.msg(4));
+        try std.testing.expectEqual(@as(u64, 42), try got.takeIdMsg(pl.idMsg(42)));
+        for ([_]u32{ 2, 4 }) |n| {
+            const link: Link = .{ .rank = 1, .size = n, .group = undefined };
+            const d = tensorOps(&link, got.prefill_overlap);
+            try std.testing.expectEqual(on and n == 2, d.prefill_halves != null);
+        }
+    }
 }

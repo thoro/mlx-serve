@@ -13,6 +13,7 @@ const testing = std.testing;
 const ImageData = @import("types.zig").ImageData;
 const VideoData = @import("types.zig").VideoData;
 const Message = @import("types.zig").Message;
+const ToolCall = @import("types.zig").ToolCall;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
@@ -216,6 +217,15 @@ fn sidecarPath(io: std.Io, allocator: std.mem.Allocator, tok_dir: []const u8, mo
 /// Load chat template configuration from tokenizer_config.json (or embedded family fallback when absent,
 /// e.g. raw Mistral consolidated checkpoints with `params.json` + `tekken.json`).
 pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
+    return loadChatConfigWithPreparation(io, allocator, model_dir, true);
+}
+
+/// The same template selection for discovery, without compiling or executing it.
+pub fn loadChatConfigForMetadata(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
+    return loadChatConfigWithPreparation(io, allocator, model_dir, false);
+}
+
+fn loadChatConfigWithPreparation(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, prepare: bool) !ChatConfig {
     const tok_dir = try tokenizerDir(io, allocator, model_dir);
     defer allocator.free(tok_dir);
     const maybe_content: ?[]u8 = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
@@ -244,7 +254,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         errdefer if (bos_token) |b| allocator.free(b);
         const eos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "</s>") else null;
         errdefer if (eos_token) |e| allocator.free(e);
-        const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
+        const renders_tool_turn: ?bool = if (prepare) templateRendersToolTurn(allocator, chat_template) catch null else null;
         var config: ChatConfig = .{
             .chat_template = chat_template,
             .bos_token = bos_token,
@@ -253,7 +263,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
             .allocator = allocator,
             .renders_tool_turn = renders_tool_turn,
         };
-        compileChatTemplates(allocator, chat_template, &config);
+        if (prepare) compileChatTemplates(allocator, chat_template, &config);
         return config;
     }
     const content = maybe_content.?;
@@ -262,6 +272,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
 
+    if (parsed.value != .object) return error.InvalidTokenizerConfig;
     const root = parsed.value.object;
 
     // DeepSeek's V4.1 template merges dicts with `**` (jinja.cpp cannot parse it)
@@ -313,7 +324,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     else
         false;
 
-    const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
+    const renders_tool_turn: ?bool = if (prepare) templateRendersToolTurn(allocator, chat_template) catch null else null;
     var config: ChatConfig = .{
         .chat_template = chat_template,
         .bos_token = bos_token,
@@ -323,7 +334,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         .renders_tool_turn = renders_tool_turn,
         .image_placeholder = if (dsv41) "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>" else null,
     };
-    compileChatTemplates(allocator, chat_template, &config);
+    if (prepare) compileChatTemplates(allocator, chat_template, &config);
     return config;
 }
 
@@ -364,20 +375,28 @@ pub fn formatChat(
 }
 
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'
-/// `sanitize_control_tokens`). Assistant turns are the model's own output, and the server writes their
-/// think tags itself (the Responses history), so they keep their specials, all but a media placeholder: only an
-/// attached item renders one, so in any turn's text, reasoning included, it is text.
+/// `sanitize_control_tokens`). An assistant turn's `content` keeps its specials (the server writes think tags
+/// there itself, the Responses history), all but a media placeholder: only an attached item renders one, so in
+/// any turn's text it is text. Its reasoning and tool arguments sit inside tags the TEMPLATE writes, so a control
+/// token spelled there is quoted text too.
 fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, messages: []const Message, chat_config: *const ChatConfig) ![]const Message {
     const media: Tokenizer.Marks = .{ .ids = &chat_config.media_ids };
     const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids };
     var out: ?[]Message = null;
     for (messages, 0..) |m, i| {
         const content = try tok.markControlTokens(arena, m.content, if (std.mem.eql(u8, m.role, "assistant")) media else untrusted);
-        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, media) else null;
-        if (content == null and reasoning == null) continue;
+        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, untrusted) else null;
+        var calls: ?[]ToolCall = null;
+        for (m.tool_calls orelse &.{}, 0..) |tc, j| {
+            const args = try tok.markControlTokens(arena, tc.arguments, untrusted) orelse continue;
+            if (calls == null) calls = try arena.dupe(ToolCall, m.tool_calls.?);
+            calls.?[j].arguments = args;
+        }
+        if (content == null and reasoning == null and calls == null) continue;
         if (out == null) out = try arena.dupe(Message, messages);
         if (content) |c| out.?[i].content = c;
         if (reasoning) |r| out.?[i].reasoning_content = r;
+        if (calls) |c| out.?[i].tool_calls = c;
     }
     return out orelse messages;
 }

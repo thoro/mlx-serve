@@ -41,6 +41,7 @@ test {
     _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
+    _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
@@ -369,6 +370,7 @@ test {
     _ = @import("plugins/minimax_h3/vsa.zig");
     _ = @import("plugins/minimax_h3/cluster.zig");
     _ = @import("engines/mlx/cluster/distributed.zig");
+    _ = @import("engines/mlx/cluster/overlap_test.zig");
     _ = @import("plugins/minimax_h3/vision.zig");
     _ = @import("plugins/minimax_h3/vae.zig");
     _ = @import("plugins/minimax_h3/audio.zig");
@@ -390,8 +392,10 @@ test {
     _ = @import("host/media_jobs/plugin/http.zig");
     _ = @import("plugins/yue2/yue2.zig");
     _ = @import("sdk/bases/dit.zig");
-    _ = @import("plugins/trellis2/sparse.zig");
+    _ = @import("sdk/mesh/sparse.zig");
+    _ = @import("sdk/mesh/ss_decoder.zig");
     _ = @import("plugins/trellis2/trellis2.zig");
+    _ = @import("sdk/vision/dinov2.zig");
     _ = @import("sdk/vision/dinov3.zig");
     _ = @import("plugins/trellis2/mesh.zig");
     _ = @import("plugins/trellis2/remesh.zig");

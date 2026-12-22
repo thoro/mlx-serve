@@ -32,7 +32,6 @@ const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const Utf8Carry = @import("tokenize.zig").Utf8Carry;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
-const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCallDelta;
@@ -309,6 +308,7 @@ pub fn handleStreamingGeneration(
         .vision_embeddings = slot_ve_s,
         .media = media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
@@ -350,7 +350,7 @@ pub fn handleStreamingGeneration(
     var gen_started = false;
     var last_prog_ms: i64 = 0;
 
-    const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
+    const gated_stream = has_tools or (sampling.constraint == null and dialect == .harmony);
     var gate = chat_mod.ReasoningGate.init(.{
         .dialect = dialect,
         .atomic = rp.atomic,
