@@ -110,14 +110,14 @@ fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBindi
             shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt));
         };
     }
-    // The state after a cut stands one token past it, and the prompt's own boundary needs another before its last.
+    // Where the cache declines the start, the state stands one token past it, and the prompt's own boundary needs
+    // another before its last.
     const cut = @min(shared, slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;
     return if (cut >= restored + SHARED_MIN) cut else null;
 }
 
 /// Reads `slot`'s prompt from `from` to `cut` as a prompt of its own, which saves the state at `cut` on every rank, and
-/// hands the plugin the whole prompt again. Returns the tokens its state then holds (a prompt's last token runs too), 0
-/// where the plugin starts it over.
+/// goes on from there with the whole prompt. Returns the tokens the plugin's state then holds, 0 where it starts over.
 fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize) !usize {
     const xfm = slot.model.transformer.?;
     const ids = slot.full_prompt[0 .. cut + 1];
@@ -132,27 +132,34 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
     }
     _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, input));
     try mlx.checkError();
-    slot.module_start = commitModuleBoundary(slot, slot.ctx.plugin_slot, binding, slot.prefix_cache.?);
+    const hc = slot.prefix_cache.?;
+    // A prompt's last token runs too.
+    var at = ids.len;
+    slot.module_start = commitModuleBoundary(slot, slot.ctx.plugin_slot, binding, hc);
     if (slot.module_start) |saved| if (saved.entry_id != 0) {
-        slot.prefix_cache.?.holdSharedStart(saved.entry_id);
+        hc.holdSharedStart(saved.entry_id);
         publishHotCacheResidency(sch);
         log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ cut, slot.full_prompt.len });
+        // On from the saved state, as every later prompt: one token past the grid the same rows round otherwise.
+        plugin_settle.release(xfm, &slot.ctx);
+        at = hc.restoreModule(binding, saved.entry_id, plugin_settle.slotId(xfm.plugin.?, &slot.ctx));
     };
     const had_error = mlx.errorPending();
-    beginModulePrompt(slot, binding, slot.full_prompt, ids.len) catch |err| {
+    beginModulePrompt(slot, binding, slot.full_prompt, at) catch |err| {
+        if (at == 0) return err;
         mlx.dropLatchedErrorUnless(had_error);
         if (err == error.PluginForwardUnsupported) {
             // A plugin that reads a prompt in one piece or not at all: nothing restores the start, and no later prompt is cut.
-            if (slot.module_start) |saved| slot.prefix_cache.?.dropModuleEntry(saved.entry_id, "the plugin goes on from no cut");
+            if (slot.module_start) |saved| hc.dropModuleEntry(saved.entry_id, "the plugin goes on from no cut");
             slot.module_start = null;
-            slot.prefix_cache.?.whole_prompts = true;
+            hc.whole_prompts = true;
         }
         // The other ranks start no prompt over in a state that has run.
         plugin_settle.release(xfm, &slot.ctx);
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
         return 0;
     };
-    return ids.len;
+    return at;
 }
 
 fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts: bool) ?prefix_cache_mod.ModuleMatch {
@@ -1048,7 +1055,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c) else restored;
-            if (cut) |c| try testing.expectEqual(if (over) 0 else c + 1, at);
+            if (cut) |c| try testing.expectEqual(if (over) 0 else c, at);
             // The rest, as the generator reads it.
             const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
             defer _ = mlx.mlx_array_free(rest);
@@ -1056,7 +1063,8 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, rest));
             slot.module_boundary = commitModuleBoundary(slot, slot.ctx.plugin_slot, binding, &hc);
             try testing.expect(slot.module_boundary != null);
-            const again: usize = if (over and cut != null) cut.? + 1 else 0;
+            // The token after a cut runs with the start and with the rest.
+            const again: usize = if (cut) |c| (if (over) c + 1 else 1) else 0;
             for (ranks) |r| try testing.expectEqual(len - restored + again, r.read);
             try testing.expectEqual(hc.entryCount(), loop.worker.snapshots.count());
         }
