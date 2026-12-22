@@ -596,6 +596,8 @@ pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
 pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
 pub const OP_PLUGIN_TP_MASK = wire.op("plugin_tp_mask");
+/// The media rows of the prompt step that follows (rows, hidden, dtype, then their bytes).
+pub const OP_PLUGIN_TP_MEDIA = wire.op("plugin_tp_media");
 pub const OP_PLUGIN_TP_DRAFT = wire.op("plugin_tp_draft");
 pub const OP_PLUGIN_TP_COMMIT = wire.op("plugin_tp_commit");
 pub const OP_PLUGIN_TP_GROUP_COMMIT = wire.op("plugin_tp_group_commit");
@@ -1286,7 +1288,7 @@ pub fn propsJson(allocator: std.mem.Allocator) ![]u8 {
     const g = cluster().group orelse return allocator.dupe(u8, "");
     var mb: [64]u8 = undefined;
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":false,\"worker_ready\":false,\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"missing_ranks\":\"{s}\",\"lost_rank\":{d}}}", .{
-        @tagName(g.mode),                                   std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
+        @tagName(g.mode),                                               std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
         missingRanks(cluster().bells_seen.load(.acquire), g.size, &mb), cluster().lost_rank.load(.acquire),
     });
 }
@@ -1330,9 +1332,9 @@ fn clusterJson(allocator: std.mem.Allocator, p: *const Peer) ![]u8 {
     const w = p.worker();
     const w1 = workerSpan(p, 1);
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":{},\"worker_ready\":{},\"layers\":{d},\"here\":[{d},{d}],\"worker\":[{d},{d}],\"expert_shards\":{d},\"worker_free_mib\":{d},\"worker_total_mib\":{d},\"exchanges\":{d},\"worker_name\":{f},\"worker_speed\":{d:.2},\"link_gbps\":{d:.1},\"last_job\":{f},\"split_rows\":[{d},{d}],\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"lost_rank\":{d},\"workers\":[{s}]}}", .{
-        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,              sp.total,                  sp.start,                          sp.end,
-        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib,    p.exchanges,               std.json.fmt(p.workerName(), .{}), speed,
-        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),     worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
+        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,           sp.total,                   sp.start,                          sp.end,
+        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib, p.exchanges,                std.json.fmt(p.workerName(), .{}), speed,
+        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),  worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
         workers.written(),
     });
 }
@@ -1795,7 +1797,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2005,7 +2007,7 @@ fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerr
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
+    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @backingInt(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
 /// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
@@ -2109,7 +2111,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -2885,7 +2887,8 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     const n = ids.len;
     if (n == 0 or f.positions.len != n or f.rows == 0 or tokens.len != n * f.rows) return error.DistBadMessage;
     // Workers infer hidden output from the logits mode and never receive layer captures.
-    if (self.tensor_slots != 0 and (f.mode == .verify or f.media.ctx != null or f.mrope.ctx != null or
+    if (f.media.ctx != null and (self.tensor_slots == 0 or !f.prefill or f.media_offset != 0)) return error.PluginForwardUnsupported;
+    if (self.tensor_slots != 0 and (f.mode == .verify or f.mrope.ctx != null or
         f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
         f.embeds.ctx != null or f.mask_add.ctx != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
@@ -2918,6 +2921,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
             try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_SELECT, @bitCast(ids[0]), 0, 0, 0, 0, 0, 0 }, &.{});
             self.selected = ids[0];
         }
+        if (f.media.ctx != null) try sendMediaRows(self.split_link, .{ .ctx = f.media.ctx });
         const rows = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
         const pos = f.positions.slice()[0];
         const tok0: i32 = if (rows == 1) @intCast(tokens[0]) else 0;
@@ -2992,6 +2996,29 @@ fn sendAblations(self: *Peer, f: *const abi.Forward) !void {
         try sendPluginStep(self.split_link, h.msg(gen), @ptrCast(body));
         self.ablated[free] = gen;
     }
+}
+
+/// `x` `[1, rows, hidden]`, evaluated and contiguous, for the next step on every worker.
+fn sendMediaRows(link: wire.Link, x: mlx.mlx_array) !void {
+    const sh = mlx.getShape(x);
+    if (sh.len != 3 or sh[0] != 1) return error.DistBadMessage;
+    const m: Msg = .{ OP_PLUGIN_TP_MEDIA, sh[1], sh[2], @backingInt(mlx.mlx_array_dtype(x)), 0, 0, 0, 0 };
+    const n: usize = @intCast(try mediaWords(m));
+    const data = mlx.mlx_array_data_uint8(x) orelse return error.DistBadMessage;
+    try sendPluginStep(link, m, @as([*]const i32, @ptrCast(@alignCast(data)))[0..n]);
+}
+
+/// The 32-bit words of an `OP_PLUGIN_TP_MEDIA` body.
+fn mediaWords(m: Msg) !c_int {
+    const width: i64 = switch (std.enums.fromInt(mlx.mlx_dtype, m[3]) orelse return error.DistBadMessage) {
+        .bfloat16, .float16 => 2,
+        .float32 => 4,
+        else => return error.DistBadMessage,
+    };
+    if (m[1] <= 0 or m[2] <= 0) return error.DistBadMessage;
+    const bytes = std.math.mul(i64, @as(i64, m[1]) * m[2], width) catch return error.DistBadMessage;
+    if (@rem(bytes, 4) != 0) return error.DistBadMessage;
+    return std.math.cast(c_int, @divExact(bytes, 4)) orelse error.DistBadMessage;
 }
 
 /// The worker must be able to enter the same collectives before rank zero starts a round.
@@ -3161,6 +3188,8 @@ const TensorWorker = struct {
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
     prefix: ?*const Transformer = null,
     snapshots: std.AutoHashMapUnmanaged(u64, abi.Handle) = .empty,
+    /// The next step's media rows, null for a step without any.
+    media: mlx.mlx_array = .{},
 
     const State = struct {
         kv: KVCache,
@@ -3177,6 +3206,7 @@ const TensorWorker = struct {
     };
 
     fn deinit(self: *TensorWorker) void {
+        if (self.media.ctx != null) _ = mlx.mlx_array_free(self.media);
         var snaps = self.snapshots.valueIterator();
         while (snaps.next()) |snap| plugin_driver.auxFree(self.prefix.?, snap.*);
         self.snapshots.deinit(self.allocator);
@@ -3221,6 +3251,10 @@ const TensorWorker = struct {
         if (m[0] == OP_PLUGIN_TP_ABLATE) {
             if (self.limit == 0 or !self.config.caps().ablation) return error.DistBadMessage;
             return std.math.cast(c_int, (try AblationHeader.of(m)).words(self.config.hidden_size)) orelse error.DistBadMessage;
+        }
+        if (m[0] == OP_PLUGIN_TP_MEDIA) {
+            if (self.limit == 0 or !self.config.caps().tensor_media) return error.DistBadMessage;
+            return mediaWords(m);
         }
         if (m[0] == OP_PLUGIN_TP_MASK) {
             if (m[1] <= 0 or m[1] > self.config.vocab_size) return error.DistBadMessage;
@@ -3302,7 +3336,9 @@ const TensorWorker = struct {
 
     fn handle(self: *TensorWorker, m: Msg, body: []const i32) !void {
         if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
+        if (self.media.ctx != null and m[0] != OP_PLUGIN_TP) return error.DistPeerDiverged;
         switch (m[0]) {
+            OP_PLUGIN_TP_MEDIA => self.media = mlx.mlx_array_new_data(body.ptr, &.{ 1, m[1], m[2] }, 3, @fromBackingInt(m[3])),
             OP_PLUGIN_TP_DROP => {
                 const xfm = self.prefix orelse return error.DistBadMessage;
                 if (self.snapshots.fetchRemove(prefixValue(m[2], m[3]))) |e| plugin_driver.auxFree(xfm, e.value);
@@ -3480,6 +3516,17 @@ const TensorWorker = struct {
         const pos: u32 = @intCast(joined(m[2], m[3]));
         const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
         const logits = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
+        const tok = [_]u32{@intCast(m[5])};
+        const tokens: []const u32 = if (rows == 1) &tok else @ptrCast(body);
+        const media = self.media;
+        self.media = .{};
+        defer if (media.ctx != null) {
+            _ = mlx.mlx_array_free(media);
+        };
+        if (media.ctx != null) {
+            const k = @import("../generate.zig").countSpliceRows(@ptrCast(tokens), self.config.image_token_id, self.config.audio_token_id, self.config.video_token_id);
+            if (m[7] & 1 == 0 or k != mlx.getShape(media)[1]) return error.DistPeerDiverged;
+        }
         const gen = self.selected;
         var ablated: plugin_driver.Ablated = .{};
         defer ablated.deinit();
@@ -3505,7 +3552,6 @@ const TensorWorker = struct {
             try slot.kv.truncate(pos, self.s);
         } else if (pos > off.*) return error.DistPeerDiverged;
         const end = @as(usize, pos) + rows;
-        const tok = [_]u32{@intCast(m[5])};
         try self.call(&.{
             .mode = mode,
             .logits = logits,
@@ -3513,7 +3559,8 @@ const TensorWorker = struct {
             .prefill = m[7] & 1 != 0,
             .row_exact = m[7] & 2 != 0,
             .rows = rows,
-            .tokens = .of(if (rows == 1) &tok else @ptrCast(body)),
+            .tokens = .of(tokens),
+            .media = .{ .ctx = media.ctx },
             .slots = .of(&.{gen}),
             .positions = .of(&.{pos}),
             .caches = .of(&.{slot.handle()}),
@@ -5586,7 +5633,97 @@ test "dist: plugin tensor batch refuses layer capture before rank one waits in a
     try std.testing.expectEqual(1, pair.worker.states.get(1).?.pos);
 }
 
-fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, glp, ablation, text }, refusal: ?anyerror) !void {
+test "dist: a prompt step brings every rank the media rows of its own placeholders, and no other step sends any" {
+    const t = std.testing;
+    const Seen = struct {
+        rows: [8]f32 = undefined,
+        n: usize = 0,
+
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const seen: *@This() = @ptrCast(@alignCast(ctx));
+            seen.n = 0;
+            if (f.media.ctx != null) {
+                const x: mlx.mlx_array = .{ .ctx = f.media.ctx };
+                const sh = mlx.getShape(x);
+                if (f.media_offset != 0 or sh.len != 3 or sh[0] != 1 or sh[2] != 2 or mlx.mlx_array_dtype(x) != .float32) return .refuse(.failed, "wrong rows");
+                seen.n = mlx.mlx_array_size(x);
+                @memcpy(seen.rows[0..seen.n], mlx.mlx_array_data_float32(x).?[0..seen.n]);
+            }
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{ 1, @intCast(f.tokens.len) }, 2, .int32).ctx };
+            return .ok;
+        }
+    };
+    const Log = struct {
+        loop: TensorLoopback,
+        ops: [16]i32 = undefined,
+        n: usize = 0,
+
+        fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
+            const log_: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            log_.ops[log_.n] = m[0];
+            log_.n += 1;
+            try TensorLoopback.send(&log_.loop, m, dst);
+        }
+        fn body(ctx: *const anyopaque, a: mlx.mlx_array, dst: u32) !void {
+            const log_: *const @This() = @ptrCast(@alignCast(ctx));
+            try TensorLoopback.body(&log_.loop, a, dst);
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    table.forward = &Seen.forward;
+    table.release_slot = null;
+    table.name = .of("fixture");
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .images = true, .tensor_media = true, .owns_decode_state = true } } };
+    var ranks: [2]Seen = @splat(.{});
+    const s = mlx.mlx_default_cpu_stream_new();
+    var xfm = try @import("../modules/shell.zig").moduleShell(t.allocator, .{ .plugin = &binding, .num_hidden_layers = 0, .image_token_id = 9 }, s);
+    defer xfm.deinit();
+    const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
+    var log_: Log = .{ .loop = .{ .worker = .{ .allocator = t.allocator, .config = &xfm.config, .bound = &worker_bound, .s = s, .base = .{ .kv = &xfm.cache }, .limit = 2 } } };
+    defer log_.loop.deinit();
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 2, .split_link = .{ .vt = &.{ .send_op = Log.send, .send_now = Log.body, .recv_op = undefined, .recv_now = undefined }, .ctx = &log_, .rank = 0, .size = 2 } };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &host };
+    xfm.plugin = &bound;
+    defer xfm.plugin = null;
+
+    const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const media = mlx.mlx_array_new_data(&values, &.{ 1, 3, 2 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(media);
+    var pos: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = &xfm.cache, .moe_seq_offset = &pos, .capture_hidden = null, .vision_embeddings = media, .ssm_entries = null };
+    const Step = struct { ids: []const i32, taken: usize = 0, want: []const f32 = &.{}, prefill: bool = true };
+    // Two chunks and a tail, then a sampled placeholder, which takes no row.
+    for ([_]Step{
+        .{ .ids = &.{ 5, 9, 9, 6 }, .want = values[0..4] },
+        .{ .ids = &.{9}, .taken = 2, .want = values[4..] },
+        .{ .ids = &.{7}, .taken = 3 },
+        .{ .ids = &.{9}, .taken = 3, .prefill = false },
+    }) |step| {
+        const ids = mlx.mlx_array_new_data(step.ids.ptr, &.{ 1, @intCast(step.ids.len) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(ids);
+        ctx.prefill = step.prefill;
+        ctx.vision_splice_offset = step.taken;
+        _ = mlx.mlx_array_free(try plugin_driver.forward(&xfm, &bound, &ctx, ids));
+        for (ranks) |seen| try t.expectEqualSlices(f32, step.want, seen.rows[0..seen.n]);
+    }
+    const step_op = OP_PLUGIN_TP;
+    try t.expectEqualSlices(i32, &.{ OP_PLUGIN_TP_SELECT, OP_PLUGIN_TP_MEDIA, step_op, OP_PLUGIN_TP_MEDIA, step_op, step_op, step_op }, log_.ops[0..log_.n]);
+
+    // Rows that do not fit the step's placeholders are a divergence, and nothing may come between the two.
+    const w = &log_.loop.worker;
+    const rows: Msg = .{ OP_PLUGIN_TP_MEDIA, 1, 2, @backingInt(mlx.mlx_dtype.float32), 0, 0, 0, 0 };
+    const one = [_]i32{ 0, 0 };
+    try w.handle(rows, &one);
+    try t.expectError(error.DistPeerDiverged, w.handle(.{ OP_PLUGIN_TP, 2, 7, 0, @backingInt(abi.Mode.prefill), 0, 0, 1 }, &.{ 9, 9 }));
+    try w.handle(rows, &one);
+    try t.expectError(error.DistPeerDiverged, w.handle(.{ OP_PLUGIN_TP_SELECT, 1, 0, 0, 0, 0, 0, 0 }, &.{}));
+    for ([_]Msg{ .{ OP_PLUGIN_TP_MEDIA, 0, 2, 10, 0, 0, 0, 0 }, .{ OP_PLUGIN_TP_MEDIA, 1, 1, @backingInt(mlx.mlx_dtype.bfloat16), 0, 0, 0, 0 }, .{ OP_PLUGIN_TP_MEDIA, 1, 2, @backingInt(mlx.mlx_dtype.int32), 0, 0, 0, 0 } }) |bad|
+        try t.expectError(error.DistBadMessage, w.payloadLen(bad));
+    binding.parsed.caps.tensor_media = false;
+    try t.expectError(error.DistBadMessage, w.payloadLen(rows));
+}
+
+fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, glp, ablation, text }, takes_media: bool, want: ?anyerror) !void {
     const scheduler = @import("../scheduler.zig");
     const testing = std.testing;
     const a = testing.allocator;
@@ -5621,6 +5758,7 @@ fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, gl
         .glp = true,
         .ablation = kind != .ablation,
         .batches_decode = true,
+        .tensor_media = takes_media,
     } } };
     var loop: Loop = undefined;
     var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "fixture", .split = null, .ready = true, .split_link = .{ .vt = &Loop.vt, .ctx = &loop, .rank = 0, .size = 2 } };
@@ -5660,6 +5798,8 @@ fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, gl
         defer loop.worker.deinit();
         sch.in_flight = 0;
         defer while (sch.pending.pop()) |slot| slot.deinit();
+        // Media rows need named slots on every rank.
+        const refusal: ?anyerror = if (takes_media and route == .single_cache) error.DistTensorMediaUnsupported else want;
         var p: scheduler.SubmitParams = .{ .model = &lm, .prompt_ids = &.{7}, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
         switch (kind) {
             .media => {
@@ -5671,6 +5811,13 @@ fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, gl
                     .{ .video = .{ .pixels = "", .grid_t = 1, .grid_h = 1, .grid_w = 1 } },
                     .{ .audio = "" },
                 } };
+                if (refusal == null) {
+                    // Past admission: the request is queued, and this one's result was never written.
+                    try testing.expectError(error.VisionEncodeFailed, scheduler.encodeVision(&sch, &req));
+                    try testing.expectEqual(1, sch.vision_queue.items.len);
+                    _ = sch.vision_queue.pop();
+                    continue;
+                }
                 try testing.expectError(refusal.?, scheduler.encodeVision(&sch, &req));
                 try testing.expectEqual(0, sch.vision_queue.items.len);
             },
@@ -5726,29 +5873,37 @@ fn expectTensorAdmission(kind: enum { media, embed, rows, spans, mrope, lora, gl
 }
 
 test "dist: tensor admission refuses media before the tower runs" {
-    try expectTensorAdmission(.media, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.media, false, error.DistTensorMediaUnsupported);
 }
 
 test "dist: tensor admission refuses encoded media and M-RoPE" {
-    try expectTensorAdmission(.rows, error.DistTensorMediaUnsupported);
-    try expectTensorAdmission(.spans, error.DistTensorMediaUnsupported);
-    try expectTensorAdmission(.mrope, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.rows, false, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.spans, false, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.mrope, false, error.DistTensorMediaUnsupported);
 }
 
 test "dist: tensor admission refuses pre-encoded media on embedding requests" {
-    try expectTensorAdmission(.embed, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.embed, false, error.DistTensorMediaUnsupported);
+}
+
+test "dist: tensor admission takes media for a plugin that hands its rows to every rank, positions and embeddings aside" {
+    try expectTensorAdmission(.media, true, null);
+    try expectTensorAdmission(.rows, true, null);
+    try expectTensorAdmission(.spans, true, null);
+    try expectTensorAdmission(.mrope, true, error.DistTensorMediaUnsupported);
+    try expectTensorAdmission(.embed, true, error.DistTensorMediaUnsupported);
 }
 
 test "dist: tensor admission refuses runtime LoRA" {
-    try expectTensorAdmission(.lora, error.DistTensorLoraUnsupported);
+    try expectTensorAdmission(.lora, false, error.DistTensorLoraUnsupported);
 }
 
 test "dist: tensor admission refuses GLP steering" {
-    try expectTensorAdmission(.glp, error.DistTensorGlpUnsupported);
+    try expectTensorAdmission(.glp, false, error.DistTensorGlpUnsupported);
 }
 
 test "dist: tensor admission refuses directional ablation where the plugin runs none" {
-    try expectTensorAdmission(.ablation, error.DistTensorAblationUnsupported);
+    try expectTensorAdmission(.ablation, false, error.DistTensorAblationUnsupported);
 }
 
 test "dist: a tensor worker takes a request's ablation once, before its first step, and runs each step under it" {
@@ -5858,7 +6013,7 @@ test "dist: a tensor worker takes a request's ablation once, before its first st
 }
 
 test "dist: tensor admission runs plain text on both ranks" {
-    try expectTensorAdmission(.text, null);
+    try expectTensorAdmission(.text, false, null);
 }
 
 test "dist: tensor admission keeps a plugin's native drafter on one device" {

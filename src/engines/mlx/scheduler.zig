@@ -538,19 +538,23 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, false);
 }
 
-// A tensor step carries token IDs and positions only; a request's ablation goes ahead of its first. Media can reach the tower queue before generation.
-fn checkTensorInputs(model: *const LoadedModel, request: union(enum) { media, generate: *const SubmitParams }) !void {
+// A tensor step carries token IDs and positions, and media rows only for a plugin that takes them on every rank; a
+// request's ablation goes ahead of its first. Media can reach the tower queue before generation.
+fn checkTensorInputs(model: *const LoadedModel, request: union(enum) { media, embed, generate: *const SubmitParams }) !void {
     const config = model.config orelse return;
-    if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return;
+    const slots = config.dist_tensor_slots orelse return;
+    if (!@import("plugin/config.zig").hasDist(config)) return;
+    const media = slots != 0 and config.caps().tensor_media;
     const p = switch (request) {
-        .media => return error.DistTensorMediaUnsupported,
+        .media => return if (media) {} else error.DistTensorMediaUnsupported,
+        .embed => return error.DistTensorMediaUnsupported,
         .generate => |p| p,
     };
-    if (p.vision_embeddings != null or p.mrope_pos != null or p.media.len != 0) return error.DistTensorMediaUnsupported;
+    if (p.mrope_pos != null or (!media and (p.vision_embeddings != null or p.media.len != 0))) return error.DistTensorMediaUnsupported;
     if (p.adapter_id != 0) return error.DistTensorLoraUnsupported;
     if (p.glp) return error.DistTensorGlpUnsupported;
     // The workers of a one-cache pair hold no requests, so none to keep an ablation for.
-    if (p.ablation != null and (config.dist_tensor_slots.? == 0 or !config.caps().ablation)) return error.DistTensorAblationUnsupported;
+    if (p.ablation != null and (slots == 0 or !config.caps().ablation)) return error.DistTensorAblationUnsupported;
 }
 
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
@@ -1241,7 +1245,7 @@ pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
 /// as `encodeVision`: post + block + return results. Caller frees the
 /// returned rows + outer slice (allocated with `req.allocator`).
 pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
-    if (req.vision_embeddings != null) try checkTensorInputs(req.model, .media);
+    if (req.vision_embeddings != null) try checkTensorInputs(req.model, .embed);
     self.queue_mu.lockUncancelable(self.io);
     self.embed_queue.append(self.allocator, req) catch |err| {
         self.queue_mu.unlock(self.io);

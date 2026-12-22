@@ -182,7 +182,10 @@ pub const Caps = packed struct(u64) {
     /// Run the native drafter on every tensor rank. All ranks must load the same stages and hooks.
     /// With tensor batching, the host can group rounds through NativeDrafter (see DistHooks).
     tensor_native_drafter: bool = false,
-    _: u23 = 0,
+    /// With `tensor_batched`, take a prompt step's encoded media rows on every tensor rank (see DistHooks). The tower
+    /// runs on rank zero alone. Without it the host refuses media on a tensor group.
+    tensor_media: bool = false,
+    _: u22 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1463,6 +1466,10 @@ pub const DistOps = extern struct {
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
 /// step. This protocol covers plain text prefill and decode. Each slot starts at zero unless all ranks restore it.
 ///
+/// With `Caps.tensor_media`, a prompt step whose tokens hold media placeholders brings `Forward.media` on every rank:
+/// `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null. Only rank
+/// zero's `begin_prompt` and `prefix_key` get the request's rows, so a snapshot's key must come from the steps' rows.
+///
 /// A plugin owning all slot state can enable RAM prefix caching with `Caps.prefix_cache` and enabled `CacheHooks.aux`
 /// on every rank. Each rank keeps its local snapshot through slot release. Hooks run without collectives and must
 /// report identical IDs, position and prefix key. Restore is whole only. A `begin_prompt` at zero resets any prior
@@ -1644,6 +1651,9 @@ test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whol
     try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
     try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "tensor_batched"));
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_batched") + 1, @bitOffsetOf(Caps, "tensor_native_drafter"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_native_drafter") + 1, @bitOffsetOf(Caps, "tensor_media"));
+    const drafting: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
+    try testing.expect(drafting.tensor_native_drafter and !drafting.tensor_media);
     const batched: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_native_drafter")) - 1);
     try testing.expect(batched.tensor_batched and !batched.tensor_native_drafter);
     const previous: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_batched")) - 1);
