@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A DeepSeek-V4.1 prompt keeps each image where the request put it** between the message's text parts, so a caption or "the picture above" points at the right image.
+
 - **FLiTo turns one photo into a Gaussian splat in seconds** in the app's 3D pane (research and non-commercial use only), and cutting the subject out of a photo takes about half the memory it did.
 
 - **An embedding request posted during a long chat prefill no longer waits for the whole prompt** (#1959): it runs at the next chunk boundary, as queued image encodes do.

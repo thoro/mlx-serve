@@ -61,26 +61,34 @@ pub fn isImageItemStart(img: ImageData) bool {
     return img.tile_rows == 0 or img.tile_index == 0;
 }
 
-/// Media as content parts, so the model's own template renders one
-/// placeholder per item where the message sits: images, videos, audio (the
-/// order the server encodes them), then the text.
-/// `content` as one string: an `atom` per image, then the text, all joined by blank lines (DeepSeek's
-/// `process_image_messages`). Video and audio have no atom on such a template.
+/// `content` as one string: an `atom` per image where it stands in the text (`text_lines`), all joined by blank lines
+/// (DeepSeek's `process_image_messages`). Video and audio have no atom on such a template.
 fn appendImageAtomsText(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), msg: Message, atom: []const u8) !void {
     var text = std.ArrayList(u8).empty;
     defer text.deinit(allocator);
+    var at: usize = 0;
+    var lines: usize = 0;
     for (msg.images orelse &[_]ImageData{}) |img| {
         if (!isImageItemStart(img)) continue;
-        if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
-        try text.appendSlice(allocator, atom);
+        const from = at;
+        while (lines < img.text_lines and at <= msg.content.len) : (lines += 1)
+            at = (std.mem.indexOfScalarPos(u8, msg.content, at, '\n') orelse msg.content.len) + 1;
+        if (at > from) try appendBlock(allocator, &text, msg.content[from .. at - 1]);
+        try appendBlock(allocator, &text, atom);
     }
-    if (msg.content.len > 0) {
-        if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
-        try text.appendSlice(allocator, msg.content);
-    }
+    if (at < msg.content.len) try appendBlock(allocator, &text, msg.content[at..]);
     try appendJsonString(allocator, buf, text.items);
 }
 
+fn appendBlock(allocator: std.mem.Allocator, text: *std.ArrayList(u8), block: []const u8) !void {
+    if (block.len == 0) return;
+    if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
+    try text.appendSlice(allocator, block);
+}
+
+/// Media as content parts, so the model's own template renders one
+/// placeholder per item where the message sits: images, videos, audio (the
+/// order the server encodes them), then the text.
 fn appendMediaContentParts(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), msg: Message, video_placeholder: ?[]const u8) !void {
     try buf.append(allocator, '[');
     var first = true;

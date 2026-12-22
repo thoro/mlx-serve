@@ -31,6 +31,9 @@ pub const ImageData = struct {
     tile_rows: u16 = 0,
     tile_cols: u16 = 0,
     tile_index: u16 = 0,
+    /// Lines of the message's text that stand before the image (0 = the image leads), counted at the parse. Read for a
+    /// template with `image_placeholder`, which renders tool and system turns itself: text put in front would shift it.
+    text_lines: usize = 0,
 };
 
 /// Per-request image preprocessing selector, derived from the loaded model's
