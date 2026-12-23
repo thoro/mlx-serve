@@ -113,7 +113,7 @@ fn startsServe(slot: *const Slot, binding: prefix_cache_mod.ModuleBinding) bool 
 
 /// Where to cut `slot`'s prompt, of which `restored` tokens are held, to save the start it shares with a saved prompt or
 /// with one that waits; null where the next prompt gains too little.
-fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, restored: usize) ?usize {
+pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, restored: usize) ?usize {
     if (binding.peer == null or !startsServe(slot, binding) or !slot.tensorPrefixEligible()) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0 or hc.whole_prompts) return null;
@@ -156,13 +156,15 @@ fn readWhole(slot: *Slot, ids: []const u32) !void {
 
 /// Reads `slot`'s prompt from `from` to `cut` as a prompt of its own, which saves the state at `cut` on every rank, and
 /// goes on from there with the whole prompt. Returns the tokens the plugin's state then holds, 0 where it starts over.
-fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize, chunks: Generator.InitOptions) !usize {
+pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize, chunks: Generator.InitOptions) !usize {
     const xfm = slot.model.transformer.?;
     const ids = slot.full_prompt[0 .. cut + 1];
     try beginModulePrompt(slot, binding, ids, from);
     if (xfm.plugin.?.host_prefix != null) {
         // In the chunks of any prompt, with the other requests' turns between them.
         var read = try Generator.initWithOptions(sch.io, slot.allocator, xfm, slot.model.tokenizer.?, ids[from..], 1, .{ .temperature = 0 }, &.{}, chunks);
+        // The slot goes on with this state.
+        read.ctx.plugin_slot = 0;
         read.deinit(slot.allocator);
     } else try readWhole(slot, ids[from..]);
     const hc = slot.prefix_cache.?;
@@ -172,12 +174,12 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
     if (slot.module_start) |saved| if (saved.entry_id != 0) {
         hc.holdSharedStart(saved.entry_id);
         publishHotCacheResidency(sch);
-        log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ cut, slot.full_prompt.len });
         // On from the saved state, as every later prompt: one token past the grid the same rows round otherwise.
         plugin_settle.release(xfm, &slot.ctx);
         const id = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
         try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
         at = hc.restoreModule(binding, saved.entry_id, id);
+        log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ at, slot.full_prompt.len });
         if (!fitsBesideStart(slot, at)) {
             hc.dropModuleBoundary(saved, "the rest of its prompt does not fit beside it");
             slot.module_start = null;
