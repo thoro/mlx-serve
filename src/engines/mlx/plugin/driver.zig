@@ -1271,7 +1271,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
 /// Rank zero's load joins `p`'s workers, whose READY says what each drafts with.
 pub fn joinGroup(xfm: *const Transformer, p: *distributed.Peer) void {
     const b = xfm.plugin.?;
-    p.native_drafts = p.mode == .tensor and p.draftsAlike(distributed.draftWord(xfm));
+    const words = distributed.draftWords(xfm);
+    p.native_drafts = p.mode == .tensor and p.draftsAlike(words, 0);
+    p.native_groups = p.native_drafts and p.draftsAlike(words, 1);
     b.dist_peer = p;
 }
 
@@ -1998,7 +2000,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
-    if (peer) |p| try distributed.broadcastPluginTpDraft(p, &f);
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, distributed.OP_PLUGIN_TP_DRAFT, &.{f});
     errdefer if (peer) |p| p.breakTensorLink();
     intree.enter(ctx);
     const v = nd.step(b.model, &f, &out);
@@ -2009,7 +2011,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
     try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
-    if (peer) |p| try distributed.broadcastPluginTpCommit(p, &out.round, out.round.accepted);
+    if (peer) |p| try distributed.broadcastPluginTpCommit(p, &.{out.round});
     return out.round;
 }
 
@@ -2119,15 +2121,26 @@ pub const Verified = struct {
     logits: Array,
     law: Array = .{},
 
-    pub fn eval(v: Verified) !void {
-        try evalMany((&[_]Array{ v.logits, v.law })[0..if (v.law.ctx != null) 2 else 1]);
-    }
-
     pub fn free(v: Verified) void {
         _ = mlx.mlx_array_free(v.logits);
         if (v.law.ctx != null) _ = mlx.mlx_array_free(v.law);
     }
 };
+
+/// Runs the open verifies `vs` as one evaluation on a tensor rank and notes their rounds for the commit: the accept can
+/// give up before it reads them, and a finish must meet no open collective.
+pub fn evalVerified(vs: []const Verified, rounds_out: []abi.Round) !void {
+    var xs: [2 * max_native_group]Array = undefined;
+    var n: usize = 0;
+    for (vs, rounds_out) |v, *r| {
+        r.* = v.round;
+        for ([_]Array{ v.logits, v.law }) |x| if (x.ctx != null) {
+            xs[n] = x;
+            n += 1;
+        };
+    }
+    try evalMany(xs[0..n]);
+}
 
 /// A sampled round's drafter law: drafts drawn at `temperature`, keyed by `seed` (`Forward.draft_temperature`).
 pub const DraftLaw = struct { temperature: f32, seed: u64 };
@@ -2169,7 +2182,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
-    if (peer) |p| try distributed.broadcastPluginTpDraft(p, &f);
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, distributed.OP_PLUGIN_TP_VERIFY, &.{f});
     errdefer if (peer) |p| p.breakTensorLink();
     intree.enter(ctx);
     const v = nd.verify.?(b.model, &f, &out);
@@ -2186,9 +2199,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     const verified: Verified = .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
     if (peer) |p| {
         errdefer verified.free();
-        // The accept can give up before it reads these, and a finish must meet no open collective.
-        try verified.eval();
-        p.open_round = out.round;
+        try evalVerified(&.{verified}, p.open_rounds[0..1]);
     }
     return verified;
 }
@@ -2199,7 +2210,7 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     const nd = nativeDrafter(xfm).?;
     var out: abi.ForwardOut = .{};
     const peer = boundPeer(b);
-    if (peer) |p| try distributed.broadcastPluginTpCommit(p, &p.open_round, accepted);
+    if (peer) |p| try distributed.broadcastPluginTpFinish(p, &.{accepted});
     errdefer if (peer) |p| p.breakTensorLink();
     const v = nd.finish.?(b.model, accepted, &out);
     if (!v.isOk()) {
@@ -2224,11 +2235,16 @@ pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec
     return .{ .delta = delta, .eps = eps };
 }
 
+/// The native drafter where its group hooks may run: on a tensor group, only if every rank has the same.
+fn groupDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
+    const nd = nativeDrafter(xfm) orelse return null;
+    if (tensorPeer(xfm)) |p| if (!p.native_groups) return null;
+    return nd;
+}
+
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
-/// A tensor group drafts one request a round, through `step` or `verify` and `finish`.
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
-    const nd = nativeDrafter(xfm) orelse return false;
-    if (tensorPeer(xfm) != null) return false;
+    const nd = groupDrafter(xfm) orelse return false;
     return nd.size >= @offsetOf(abi.NativeDrafter, "step_group") + @sizeOf(@FieldType(abi.NativeDrafter, "step_group")) and nd.step_group != null;
 }
 
@@ -2280,10 +2296,14 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .settles_round = true,
         };
     }
+    const peer = boundPeer(b);
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, distributed.OP_PLUGIN_TP_DRAFT_GROUP, fs[0..n]);
     if (n == 1) intree.enter(ctxs[0]);
     const v = step_group(b.model, &fs, &outs, @intCast(n));
     if (n == 1) intree.leave();
+    // Every rank of a tensor group refuses alike, before any collective: the ranks stay in step.
     if (v.code == .unsupported) return error.PluginStepGroupUnsupported;
+    errdefer if (peer) |p| p.breakTensorLink();
     var ok = v.isOk();
     for (outs[0..n]) |o| ok = ok and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
     if (!ok) {
@@ -2294,6 +2314,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         try settleNativeRound(xfm, ctx, p[0], o.round.n, o.round.position);
         r.* = o.round;
     }
+    if (peer) |p| try distributed.broadcastPluginTpCommit(p, out[0..n]);
 }
 
 /// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
@@ -2302,16 +2323,17 @@ pub const max_native_group = 64;
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
 pub fn nativeGroups(xfm: *const Transformer) bool {
-    const nd = nativeDrafter(xfm) orelse return false;
-    if (tensorPeer(xfm) != null) return false;
+    const nd = groupDrafter(xfm) orelse return false;
     return nd.verify_group != null and nd.finish_group != null and nativeGroupWidth(xfm) > 1;
 }
 
-/// The most slots a group round carries to the benefit of each (`NativeDrafter.group_width`).
+/// The most slots a group round carries to the benefit of each (`NativeDrafter.group_width`), on a tensor group at most
+/// its `tensor_slots`.
 pub fn nativeGroupWidth(xfm: *const Transformer) u32 {
     const nd = nativeDrafter(xfm) orelse return 1;
-    const width = if (nd.group_width) |call| call(xfm.plugin.?.model) else max_native_group;
-    return @min(width, max_native_group);
+    const b = xfm.plugin.?;
+    const width = if (nd.group_width) |call| call(b.model) else max_native_group;
+    return @min(width, if (boundPeer(b)) |p| p.tensor_slots else max_native_group, max_native_group);
 }
 
 /// `nativeVerify` for several slots of one model at once (`NativeDrafter.verify_group`): `ctxs[k]` asks `asks[k]` after
@@ -2354,6 +2376,9 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
             .settles_round = true,
         };
     }
+    const peer = boundPeer(b);
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, distributed.OP_PLUGIN_TP_VERIFY, fs[0..n]);
+    errdefer if (peer) |p| p.breakTensorLink();
     const v = nd.verify_group.?(b.model, &fs, &outs, @intCast(n));
     var ok = v.isOk();
     for (outs[0..n]) |o| ok = ok and o.logits.ctx != null and o.round.n > 0 and o.round.n <= abi.max_round_tokens;
@@ -2363,6 +2388,10 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
         return error.PluginForwardFailed;
     }
     for (outs[0..n], out[0..n]) |o, *r| r.* = .{ .round = o.round, .logits = .{ .ctx = o.logits.ctx }, .law = .{ .ctx = o.draft_probs.ctx } };
+    if (peer) |p| {
+        errdefer for (out[0..n]) |x| x.free();
+        try evalVerified(out[0..n], p.open_rounds[0..n]);
+    }
 }
 
 /// `nativeFinish` for the group `nativeVerifyGroup` left open: `accepted[k]` drafts kept of `ctxs[k]`'s round, in the
@@ -2374,6 +2403,9 @@ pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted:
     var slot_ids: [max_native_group]u32 = undefined;
     var outs: [max_native_group]abi.ForwardOut = @splat(.{});
     for (ctxs, slot_ids[0..n]) |ctx, *s| s.* = settle.slotId(b, ctx);
+    const peer = boundPeer(b);
+    if (peer) |p| try distributed.broadcastPluginTpFinish(p, accepted[0..n]);
+    errdefer if (peer) |p| p.breakTensorLink();
     const v = nd.finish_group.?(b.model, &slot_ids, accepted.ptr, &outs, @intCast(n));
     if (!v.isOk()) {
         log.err("[plugin] {s}: group finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });

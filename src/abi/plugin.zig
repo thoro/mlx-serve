@@ -1486,9 +1486,14 @@ pub const DistOps = extern struct {
 /// With `Caps.tensor_drafts` the load's `NativeDrafter` (`SpecFacts.native_stages`) runs on every rank: each gets the same
 /// `NativeDrafter.step`, or the same `verify` and then `finish` with the count rank zero accepted, and rewinds its own
 /// state. Each rank must return the same round. A round's collectives end inside `step` and `finish`; the host evaluates
-/// what `verify` returns. The host calls no group hook. A round that fails on any rank ends the group, so refuse none that
-/// could decode plain. A rank without the drafter, or with other stages or another block, leaves the whole group on plain
-/// decode. A request drafts while it decodes alone and joins `Mode.batched_rows` while it has company.
+/// what `verify` returns. A round that fails on any rank ends the group, so refuse none that could decode plain. A rank
+/// without the drafter, or with other stages or another block, leaves the whole group on plain decode.
+///
+/// Requests that decode together draft as one group under the same rules (`step_group`, or `verify_group` and
+/// `finish_group`) if every rank has the same group hooks and `group_width`. A plugin without group hooks, or with other
+/// ones on a rank, drafts for one request at a time: it drafts while it decodes alone and joins `Mode.batched_rows` while
+/// it has company. `step_group` refuses a round it does not serve with `.unsupported`, on every rank alike and before any
+/// collective; the host then splits it. A sampled request alone comes as a `step_group` of one, a greedy one as `step`.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
