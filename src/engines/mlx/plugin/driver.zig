@@ -3459,6 +3459,21 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
     sch.pending = .empty;
     sch.prefilling_from = 0;
     sch.n_prefilling = 0;
+    {
+        // KV rows alone are cut from the saved prompt instead.
+        var kv: HostRanks = .{ .recurrent = false };
+        try kv.init(4);
+        defer kv.deinit();
+        var saved = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+        defer saved.deinit();
+        _ = try kv.read(&prompts[0], &saved);
+        try t.expect(try kv.r.commit(&kv.slot));
+        settle.release(&kv.r.xs[0], &kv.slot.ctx);
+        try t.expectEqual(4400, try kv.read(&prompts[1], &saved));
+        const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&kv.r.xs[0]).?;
+        try t.expectEqual(null, PrefixRanks.prefill.sharedCut(&sch, &kv.slot, binding, 0));
+        settle.release(&kv.r.xs[0], &kv.slot.ctx);
+    }
     // The first prompt finds nothing, the second saves the start, the third goes on from it.
     for (&prompts, cold, [_]usize{ 0, 0, 4322 }, [_]?usize{ null, 4352, null }, [_]usize{ 1, 3, 4 }) |*prompt, answer, took, want, held| {
         const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?;

@@ -163,8 +163,11 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
     if (xfm.plugin.?.host_prefix != null) {
         // In the chunks of any prompt, with the other requests' turns between them.
         var read = try Generator.initWithOptions(sch.io, slot.allocator, xfm, slot.model.tokenizer.?, ids[from..], 1, .{ .temperature = 0 }, &.{}, chunks);
-        // The slot goes on with this state.
+        // The slot goes on with this state, and Recall records its whole prompt.
         read.ctx.plugin_slot = 0;
+        if (read.prompt_ids_alloc) |a| a.free(read.prompt_ids_owned);
+        read.prompt_ids_alloc = null;
+        read.prompt_ids_owned = &.{};
         read.deinit(slot.allocator);
     } else try readWhole(slot, ids[from..]);
     const hc = slot.prefix_cache.?;
@@ -721,6 +724,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // streams between this prefill's chunks. Ticks hosted here are billed
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
+    // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
+    var width_ctx = ChunkWidthCtx{
+        .sch = sch,
+        .cfg = slot.model.config,
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+    };
+    const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
+    defer _ = mlx.setCudaGraphs(graphs_were);
     // What the request took from the cache; `hot_matched` also counts a shared start it reads and saves here.
     const restored = hot_matched;
     // Not where admission had to evict for this prompt: it billed no other state.
@@ -732,7 +743,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .ssm_checkpoint_max = cp_max,
             .ssm_checkpoint_pos_offset = hot_matched,
             .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
+            .decode_share_width_cap = decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch) + liveStreams(sch), prefillDecodeShare()),
+            .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null) .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null,
+            .adaptive_chunk_width = adaptiveChunkWidthFor(width_ctx.cfg),
             .cancel_flag = &slot.cancelled,
+            .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
+            .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
+            .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
         }));
         prefill_tokens = slot.full_prompt[hot_matched..];
@@ -753,13 +770,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
         .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
     });
-    // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
-    var width_ctx = ChunkWidthCtx{
-        .sch = sch,
-        .cfg = slot.model.config,
-        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
-    };
-
     // Ownership of the restored spec caches transfers AT THE CALL:
     // initWithOptions adopts them and frees them via its own errdefers on
     // any failure past adoption (a mid-prefill disconnect throws
@@ -774,8 +784,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
-    const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
-    defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
         sch.io,
         slot.allocator,
