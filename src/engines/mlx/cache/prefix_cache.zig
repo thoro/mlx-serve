@@ -2943,12 +2943,12 @@ pub const HotPrefixCache = struct {
             null;
         self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, session, tail_from, boundary_seq);
         self.dropSupersededTails(binding, ids, has_tools, quant_config, session, tail_from, boundary_seq);
-        const room = blk: {
-            if (tail_from == 0) self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
+        const own = if (tail_from > 0) self.ownBoundary(binding, ids, eff_media, has_tools, quant_config, tail_from) else null;
+        const room = if (tail_from > 0) self.makeTailRoom(aux_bytes, cache_key, own) else blk: {
+            self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
             defer self.incoming_tip = null;
-            const own = if (tail_from > 0) self.ownBoundary(binding, ids, eff_media, has_tools, quant_config) else null;
             // An over-budget state takes the whole budget: everything else goes first, so only it overshoots.
-            break :blk self.makeModuleRoom(if (over) self.max_kv_bytes else aux_bytes, cache_key, own, arc_incoming);
+            break :blk self.makeModuleRoom(if (over) self.max_kv_bytes else aux_bytes, cache_key, arc_incoming);
         };
         if (!room) {
             self.logModuleDecline(ids.len, aux_bytes, "no entry could be evicted for it");
@@ -2987,6 +2987,11 @@ pub const HotPrefixCache = struct {
                 @as(f64, @floatFromInt(self.max_kv_bytes)) / (1024.0 * 1024.0),
             });
         }
+        // Of the two the decode end leaves first: the next turn may render the answer differently.
+        for (self.entries.items) |*e| if (e.last_used == own) {
+            e.last_used = self.bumpCounter();
+            e.touched_ms = crt.monotonicMs();
+        };
         const entry = &self.entries.items[last];
         const seq = if (tail_from == 0) self.publishSessionBoundary(session, entry) else 0;
         self.logResident();
@@ -3034,7 +3039,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// Whether entry `i` is a rung: a longer resident prompt boundary of its conversation extends it, or the tip
-    /// a commit is making room for does (`incoming_tip`). A decode-end entry makes no rung: the next prompt may leave it.
+    /// a commit is making room for does (`incoming_tip`). A decode-end entry makes no rung.
     /// Computed from what is resident, never stored, so a tip that leaves by any path (thinning, a
     /// failed restore, the stale or idle passes) turns its rungs back into ordinary entries.
     fn isModuleRung(self: *const HotPrefixCache, i: usize) bool {
@@ -3149,39 +3154,44 @@ pub const HotPrefixCache = struct {
         return best;
     }
 
-    /// A decode-end entry makes room by age as a prompt boundary does, except from `own`, its request's boundary: the
-    /// next turn needs that one where its template renders the answer differently.
-    fn makeModuleRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, own: ?usize, arc_incoming: ?ArcList) bool {
-        var protect: ?u64 = null;
-        if (own) |i| {
-            const e = &self.entries.items[i];
-            if (self.max_entries < 2 or (self.max_kv_bytes > 0 and e.kv_bytes +| bytes > self.max_kv_bytes)) return false;
-            protect = e.last_used;
-        }
+    fn makeModuleRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, arc_incoming: ?ArcList) bool {
         while (self.entries.items.len >= self.max_entries) {
-            if (!self.evictOneForCapacity("count cap", cache_key, protect, arc_incoming)) return false;
+            if (!self.evictOneForCapacity("count cap", cache_key, null, arc_incoming)) return false;
         }
         if (self.max_kv_bytes == 0) return true;
-        return self.evictModuleBytesToFit(self.max_kv_bytes - bytes, "byte budget", cache_key, protect, arc_incoming);
+        return self.evictModuleBytesToFit(self.max_kv_bytes - bytes, "byte budget", cache_key, arc_incoming);
     }
 
-    /// The prompt boundary a decode-end entry of `ids` goes on from: the longest resident one they extend.
-    fn ownBoundary(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) ?usize {
-        var best: ?usize = null;
-        for (self.entries.items, 0..) |*e, i| {
-            const m = e.module orelse continue;
-            if (m.tail_from > 0 or !moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
-            if (best == null or e.tokens.len > self.entries.items[best.?].tokens.len) best = i;
+    /// A decode-end entry makes room by age too, but never from `own`, the prompt boundary it goes on from, nor from a
+    /// state still owed to the SSD: it is not written there itself.
+    fn makeTailRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, own: ?u64) bool {
+        for (self.entries.items) |*e| if (e.last_used == own) {
+            if (self.max_entries < 2 or (self.max_kv_bytes > 0 and e.kv_bytes +| bytes > self.max_kv_bytes)) return false;
+        };
+        while (self.entries.items.len >= self.max_entries or (self.max_kv_bytes > 0 and self.residentBytes() > self.max_kv_bytes - bytes)) {
+            const i = self.lruIndexWithFilter(own, cache_key, true, true, null) orelse return false;
+            self.evictCapacityAt(i, "for a decode-end checkpoint", null);
         }
-        return best;
+        return true;
+    }
+
+    /// `last_used` of the prompt boundary a decode-end entry of `ids` goes on from, `tail_from` the prompt's length.
+    fn ownBoundary(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, tail_from: usize) ?u64 {
+        var best: ?*const Entry = null;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (m.tail_from > 0 or e.tokens.len >= tail_from or !moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
+            if (best == null or e.tokens.len > best.?.tokens.len) best = e;
+        }
+        return if (best) |e| e.last_used else null;
     }
 
     /// Free bytes down to `limit` without losing in-flight SSD module exports when
     /// already-persisted or non-exporting entries can cover the room. Parked holders
     /// are cancelled one at a time only after non-exporting entries are exhausted.
-    fn evictModuleBytesToFit(self: *HotPrefixCache, limit: u64, reason: []const u8, incoming_key: ?u64, protect: ?u64, arc_incoming: ?ArcList) bool {
+    fn evictModuleBytesToFit(self: *HotPrefixCache, limit: u64, reason: []const u8, incoming_key: ?u64, arc_incoming: ?ArcList) bool {
         while (self.residentBytes() > limit) {
-            const idx = self.lruIndexWithFilter(protect, incoming_key, true, true, arc_incoming) orelse break;
+            const idx = self.lruIndexWithFilter(null, incoming_key, true, true, arc_incoming) orelse break;
             self.evictCapacityAt(idx, reason, .memory_pressure);
         }
         if (self.residentBytes() > limit) {
@@ -3191,7 +3201,7 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
         }
         while (self.residentBytes() > limit) {
-            const idx = self.lruIndexWithFilter(protect, incoming_key, false, true, arc_incoming) orelse return false;
+            const idx = self.lruIndexWithFilter(null, incoming_key, false, true, arc_incoming) orelse return false;
             self.evictCapacityAt(idx, reason, .memory_pressure);
         }
         return true;
@@ -4829,7 +4839,7 @@ pub const HotPrefixCache = struct {
         self.arc_recent_target = if (unit_changed) self.arcStartTarget() else @min(self.arc_recent_target, self.arcCapacity());
         if (unit_changed) self.arc_cold_floor = 0;
         if (!shrank) return;
-        _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null, null, null);
+        _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null, null);
         self.shedCheckpointsToFit();
         self.logResident();
     }
@@ -13685,7 +13695,7 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     try testing.expectEqual(@as(usize, 0), next.frees);
 }
 
-test "HotPrefixCache module: a decode-end entry and a prompt boundary leave a full cache by age, and a tail keeps its own prompt" {
+test "HotPrefixCache module: a decode-end entry and a prompt boundary leave a full cache by age, and a tail before its own prompt" {
     const saved = arc_override;
     arc_override = false;
     defer arc_override = saved;
@@ -13698,29 +13708,54 @@ test "HotPrefixCache module: a decode-end entry and a prompt boundary leave a fu
         // Room for four entries of 40 bytes.
         var cache = HotPrefixCache.initWithMem(testing.allocator, if (by_count) 4 else 64, if (by_count) 0 else 160);
         defer cache.deinit();
-        // Three requests, each its prompt boundary and then its decode end.
-        var prompts: [3]ModuleFake.Snap = undefined;
-        var tails: [3]ModuleFake.Snap = undefined;
-        const p = [_][]const u32{ &.{ 1, 2 }, &.{ 5, 6 }, &.{ 8, 9 } };
-        const d = [_][]const u32{ &.{ 1, 2, 3, 4 }, &.{ 5, 6, 7, 8 }, &.{ 8, 9, 10, 11 } };
-        for (0..3) |i| {
-            prompts[i] = .{ .owner = &fake, .ids = p[i], .key = p[i][0] + p[i][1] };
-            _ = try prompts[i].put(&cache, binding, &.{});
-            // The third prompt takes the oldest entry, not a tail for being one.
-            if (i == 2) try testing.expectEqual([2]usize{ 1, 0 }, [2]usize{ prompts[0].frees, tails[0].frees + prompts[1].frees + tails[1].frees });
-            tails[i] = .{ .owner = &fake, .ids = d[i], .key = d[i][0] + d[i][1] + d[i][2] + d[i][3] };
-            try testing.expect(try cache.commitModuleTail(binding, &tails[i], d[i], tails[i].key, &.{}, false, dense, 0, 0, 3, 0) != .declined);
+        var prompts: [4]ModuleFake.Snap = undefined;
+        var tails: [4]ModuleFake.Snap = undefined;
+        // The last prompt extends the first one's boundary by the token that one ends in.
+        const p = [_][]const u32{ &.{ 1, 2 }, &.{ 5, 6 }, &.{ 8, 9 }, &.{ 1, 2, 3 } };
+        const d = [_][]const u32{ &.{ 1, 2, 3, 4 }, &.{ 5, 6, 7, 8 }, &.{ 8, 9, 10, 11 }, &.{ 1, 2, 3, 4, 5 } };
+        for (&prompts, &tails, p, d) |*a, *b, x, y| {
+            a.* = .{ .owner = &fake, .ids = x, .key = 0 };
+            b.* = .{ .owner = &fake, .ids = y, .key = 0 };
+            for (x) |id| a.key += id;
+            for (y) |id| b.key += id;
         }
-        // The third tail took the next oldest, the first request's.
-        try testing.expectEqual([2]usize{ 1, 0 }, [2]usize{ tails[0].frees, prompts[1].frees + tails[1].frees + prompts[2].frees + tails[2].frees });
-        // Where only its own prompt could make room, a tail is declined and nothing leaves.
-        if (by_count) cache.max_entries = 1 else cache.max_kv_bytes = 40;
+        const Steps = struct {
+            fn tail(c: *HotPrefixCache, b: ModuleBinding, s: *ModuleFake.Snap, from: usize) !ModuleCommitStatus {
+                return c.commitModuleTail(b, s, s.ids, s.key, &.{}, false, kv_quant.KVQuantConfig.dense, 0, 0, from, 0);
+            }
+            fn gone(ps: []const ModuleFake.Snap, ds: []const ModuleFake.Snap) [8]usize {
+                var out: [8]usize = undefined;
+                for (ps, ds, 0..) |a, b, i| out[2 * i ..][0..2].* = .{ a.frees, b.frees };
+                return out;
+            }
+        };
+        _ = try prompts[0].put(&cache, binding, &.{});
+        try testing.expect(try Steps.tail(&cache, binding, &tails[0], 3) != .declined);
+        _ = try prompts[1].put(&cache, binding, &.{});
+        _ = try prompts[2].put(&cache, binding, &.{});
+        // The first request's answer goes, then its prompt: each the entry used longest ago.
+        try testing.expect(try Steps.tail(&cache, binding, &tails[1], 3) != .declined);
+        try testing.expectEqual([8]usize{ 0, 1, 0, 0, 0, 0, 0, 0 }, Steps.gone(&prompts, &tails));
+        try testing.expect(try Steps.tail(&cache, binding, &tails[2], 3) != .declined);
+        try testing.expectEqual([8]usize{ 1, 1, 0, 0, 0, 0, 0, 0 }, Steps.gone(&prompts, &tails));
+        // An answer that took so long that its own prompt is the oldest entry, beside a longer prompt that extends it.
         while (cache.entries.items.len > 0) cache.evictAt(0, "test");
-        var own: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 20, 21 }, .key = 41 };
-        var last: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 20, 21, 22, 23 }, .key = 86 };
+        var own: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+        var others: [2]ModuleFake.Snap = .{ .{ .owner = &fake, .ids = &.{ 30, 31 }, .key = 61 }, .{ .owner = &fake, .ids = &.{ 40, 41 }, .key = 81 } };
+        var late: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
         _ = try own.put(&cache, binding, &.{});
-        try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleTail(binding, &last, last.ids, last.key, &.{}, false, dense, 0, 0, 3, 0));
-        try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ own.frees, last.frees });
+        _ = try prompts[3].put(&cache, binding, &.{});
+        for (&others) |*o| _ = try o.put(&cache, binding, &.{});
+        try testing.expect(try Steps.tail(&cache, binding, &late, 3) != .declined);
+        try testing.expectEqual([5]usize{ 0, 1, 0, 0, 0 }, [5]usize{ own.frees, prompts[3].frees, others[0].frees, others[1].frees, late.frees });
+        // Where only its own prompt could make room, a tail is declined and nothing leaves.
+        while (cache.entries.items.len > 0) cache.evictAt(0, "test");
+        if (by_count) cache.max_entries = 1 else cache.max_kv_bytes = 40;
+        var alone: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 20, 21 }, .key = 41 };
+        var last: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 20, 21, 22, 23 }, .key = 86 };
+        _ = try alone.put(&cache, binding, &.{});
+        try testing.expectEqual(ModuleCommitStatus.declined, try Steps.tail(&cache, binding, &last, 3));
+        try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ alone.frees, last.frees });
     }
     // ARC takes the one reused entry first, but not from the tail that goes on from it.
     arc_override = true;
