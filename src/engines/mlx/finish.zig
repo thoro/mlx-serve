@@ -292,9 +292,11 @@ pub fn returnsPoolBeforeDecode(sch: *Scheduler, xfm: ?*const Transformer, prompt
 }
 
 /// Per-chunk prefill clear: skipped on batched prefill rows and on short prompts when a
-/// bounded SSM pool stays warm so fresh short-prompt waves do not flush the pool.
-pub fn clearsPoolAfterPrefillChunk(from_prefill_rows: bool, xfm: *const Transformer, prompt_tokens: usize) bool {
+/// bounded SSM pool stays warm so fresh short-prompt waves do not flush the pool, and between two chunks
+/// of a model whose passes reuse their buffers (`PassHooks.keeps_pool`).
+pub fn clearsPoolAfterPrefillChunk(from_prefill_rows: bool, xfm: *const Transformer, prompt_tokens: usize, last_chunk: bool) bool {
     if (from_prefill_rows) return false;
+    if (!last_chunk) if (xfm.plugin) |b| if (b.table.passHooks()) |h| if (h.keepsPool()) return false;
     return !(keepsWarmPool(xfm) and prompt_tokens < SHORT_PREFILL_POOL_KEEP_TOKENS);
 }
 
@@ -554,9 +556,9 @@ test "warm SSM pool keeps short prefill chunks warm and yields to lowered media 
 
     try testing.expect(keepsWarmPool(&xfm));
     try testing.expect(!returnsPoolOnCleanup(true));
-    try testing.expect(!clearsPoolAfterPrefillChunk(false, &xfm, 256));
-    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS));
-    try testing.expect(!clearsPoolAfterPrefillChunk(true, &xfm, 8192));
+    try testing.expect(!clearsPoolAfterPrefillChunk(false, &xfm, 256, false));
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS, false));
+    try testing.expect(!clearsPoolAfterPrefillChunk(true, &xfm, 8192, true));
 
     // Models without a warm SSM pool keep the unconditional #110 guards on cleanup, handover, and chunks.
     var sch: Scheduler = undefined;
@@ -575,7 +577,7 @@ test "warm SSM pool keeps short prefill chunks warm and yields to lowered media 
     plain_xfm.ssm_group = .{ .pool_cap_held = false };
     try testing.expect(returnsPoolOnCleanup(false));
     try testing.expect(returnsPoolBeforeDecode(&sch, &plain_xfm, 256));
-    try testing.expect(clearsPoolAfterPrefillChunk(false, &plain_xfm, 256));
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &plain_xfm, 256, false));
     // Warm SSM pool defers handover for short prompts or with live company.
     try testing.expect(!returnsPoolBeforeDecode(&sch, &xfm, 256));
     try testing.expect(!returnsPoolBeforeDecode(&sch, &xfm, SHORT_PREFILL_POOL_KEEP_TOKENS));
@@ -589,7 +591,23 @@ test "warm SSM pool keeps short prefill chunks warm and yields to lowered media 
     defer media.restore();
     try testing.expect(!keepsWarmPool(&xfm));
     try testing.expect(returnsPoolBeforeDecode(&sch, &xfm, 256));
-    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, 256));
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, 256, false));
+}
+
+test "a model whose passes reuse their buffers keeps the pool until the prompt's last chunk" {
+    const abi = @import("../../abi/plugin.zig");
+    var hooks: abi.PassHooks = .{ .widest = undefined, .chunk = undefined, .keeps_pool = true };
+    var tbl: abi.ModelTable = undefined;
+    tbl.size = @sizeOf(abi.ModelTable);
+    tbl.passes = &hooks;
+    var bound: plugin_driver.Bound = .{ .table = &tbl, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.plugin = &bound;
+    xfm.ssm_group = .{ .pool_cap_held = false };
+    try testing.expect(!clearsPoolAfterPrefillChunk(false, &xfm, 65_536, false));
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, 65_536, true));
+    hooks.keeps_pool = false;
+    try testing.expect(clearsPoolAfterPrefillChunk(false, &xfm, 65_536, false));
 }
 
 test "releasePluginSlot gates on module decode state or a native drafter, never plain release_slot plugins" {
