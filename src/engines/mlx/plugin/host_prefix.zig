@@ -44,6 +44,13 @@ const Snapshot = struct {
         a.destroy(snap);
     }
 
+    /// KV rows can be dropped off the end. A recurrent state or a ring stands only where it was taken.
+    fn holds(snap: *const Snapshot, pos: u64) bool {
+        if (pos == snap.ids.len) return true;
+        for (snap.kv.entries) |e| if (e.window != 0) return false;
+        return pos > 0 and pos < snap.ids.len and snap.ssm.len == 0;
+    }
+
     fn bytes(snap: *const Snapshot) u64 {
         var total = snap.kv.bytes();
         for (snap.ssm) |e| for ([_]mlx.mlx_array{ e.conv_state, e.ssm_state, e.aux_state, e.qsa_pooled }) |a| {
@@ -118,10 +125,10 @@ fn take(h: *HostPrefix, l: *Live) !*Snapshot {
     return snap;
 }
 
-fn install(h: *HostPrefix, at: cache_ops.Slot, snap: *const Snapshot) !void {
+fn install(h: *HostPrefix, at: cache_ops.Slot, snap: *const Snapshot, pos: usize) !void {
     if (at.kv.entries.len != snap.kv.entries.len or at.ssm.len != snap.ssm.len) return error.CacheShapeMismatch;
     try at.kv.restore(&snap.kv);
-    try at.kv.truncate(snap.ids.len, h.s);
+    try at.kv.truncate(pos, h.s);
     for (at.ssm, snap.ssm) |*e, *from| {
         ssm.ssmFreeSpecCapture(e);
         try ssm.ssmRestore(e, from);
@@ -174,8 +181,8 @@ const Hooks = struct {
         const h = host(m);
         const from = Snapshot.from(snap);
         const l = h.live.getPtr(slot) orelse return .refuse(.unsupported, "no caches are named for this slot");
-        if (pos != from.ids.len) return .refuse(.unsupported, "a prompt state is restored where it was taken");
-        h.install(l.at, from) catch return .refuse(.unsupported, "the caches did not take the prompt state");
+        if (!from.holds(pos)) return .refuse(.unsupported, "a prompt state is restored where it was taken");
+        h.install(l.at, from, pos) catch return .refuse(.unsupported, "the caches did not take the prompt state");
         return .ok;
     }
 

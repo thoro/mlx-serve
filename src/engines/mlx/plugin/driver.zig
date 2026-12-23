@@ -2552,7 +2552,8 @@ pub fn auxRestoreAt(xfm: *const Transformer, slot: u32, snap: abi.Handle, pos: u
     var info: abi.AuxSnapshotInfo = .{};
     const v = auxDescribe(xfm, snap, &info);
     if (!v.isOk()) return v;
-    if (pos != info.n) return abi.Verdict.refuse(.unsupported, "auxiliary restore requires the snapshot's exact position");
+    // The host's own snapshot says itself where else it can stand.
+    if (pos != info.n and xfm.plugin.?.host_prefix == null) return abi.Verdict.refuse(.unsupported, "auxiliary restore requires the snapshot's exact position");
     return b.hooks.restore_at(b.model, slot, snap, pos);
 }
 
@@ -3358,6 +3359,38 @@ test "tensor prefix keeps a host model's prompt on every rank, and its next turn
             if (warm) try t.expectEqual(cold, h.answers()) else cold = h.answers();
             settle.release(&h.r.xs[0], &h.slot.ctx);
         }
+    };
+}
+
+test "tensor prefix cuts a host model's saved prompt to what another one shares, on every rank" {
+    const t = std.testing;
+    var first: [50]u32 = undefined;
+    for (&first, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    var other: [45]u32 = undefined;
+    for (&other, 0..) |*id, i| id.* = if (i < 12) first[i] else @intCast(300 + i);
+    for ([_]bool{ false, true }) |recurrent| for ([_]u32{ 0, 2 }) |slots| {
+        var answers: [2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, warm| {
+            var h: HostRanks = .{ .recurrent = recurrent };
+            try h.init(slots);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (warm) {
+                _ = try h.read(&first, &hc);
+                try t.expect(try h.r.commit(&h.slot));
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            // A recurrent state stands only where it was taken.
+            try t.expectEqual(@as(usize, if (warm and !recurrent) 12 else 0), try h.read(&other, &hc));
+            answer.* = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            // The cut left the saved prompt whole.
+            if (!warm) continue;
+            try t.expectEqual(first.len - 31, try h.read(&first, &hc));
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+        try t.expectEqual(answers[0], answers[1]);
     };
 }
 
