@@ -3516,7 +3516,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    const capable = plugin_driver.tensorPrefixCapable(&xfm);
+    // The head's history is not among the prompt states the host keeps.
+    const capable = plugin_driver.tensorPrefixCapable(&xfm) and (head == null or bound.host_prefix == null);
     try sendMsg(link, readyMsg(active, capable, draftWords(&xfm)), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
