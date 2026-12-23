@@ -949,6 +949,7 @@ A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place
 | `size` | `u32` | `@sizeOf(PassHooks)` |  |
 | `widest` | `*const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32` |  | At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load: the ladder's chunk stands. |
 | `chunk` | `*const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32` |  | The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk. |
+| `keeps_pool` | `bool` | `false` | Each pass allocates the buffers of the one before it, so the engine keeps its buffer pool between two chunks of one prompt and empties it after the last. Read it through `keepsPool`. |
 
 ### `TrunkWeight` (enum(u8))
 

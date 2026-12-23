@@ -1318,6 +1318,14 @@ pub const PassHooks = extern struct {
     widest: *const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32,
     /// The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk.
     chunk: *const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32,
+    /// Each pass allocates the buffers of the one before it, so the engine keeps its buffer pool between two chunks of
+    /// one prompt and empties it after the last. Read it through `keepsPool`.
+    keeps_pool: bool = false,
+
+    /// `keeps_pool`, false from a plugin whose hooks end before it.
+    pub fn keepsPool(h: *const PassHooks) bool {
+        return h.size > @offsetOf(PassHooks, "keeps_pool") and h.keeps_pool;
+    }
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
@@ -1608,7 +1616,7 @@ pub const ModelTable = extern struct {
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
         const h = t.passes orelse return null;
-        return if (h.size >= @sizeOf(PassHooks)) h else null;
+        return if (h.size >= @offsetOf(PassHooks, "keeps_pool")) h else null;
     }
 
     /// `ready`, null on a table whose `size` ends before it.
@@ -1789,6 +1797,16 @@ test "abi plugin: a table that ends before passes, or leaves it null, plans no p
     t.size = @sizeOf(ModelTable);
     t.passes = null;
     try testing.expect(t.passHooks() == null);
+}
+
+test "abi plugin: hooks built before `keeps_pool` still cut their passes and keep no pool" {
+    var hooks: PassHooks = .{ .widest = undefined, .chunk = undefined, .keeps_pool = true };
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.passes = &hooks;
+    try testing.expect(t.passHooks().?.keepsPool());
+    hooks.size = @offsetOf(PassHooks, "keeps_pool");
+    try testing.expect(t.passHooks() == &hooks and !hooks.keepsPool());
 }
 
 test "abi plugin: a model table built before `ready` reads it as absent" {
