@@ -185,7 +185,14 @@ pub const Caps = packed struct(u64) {
     /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
     /// for a `ModelTable.dist` plugin on a tensor group.
     tensor_media: bool = false,
-    _: u22 = 0,
+    /// On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells
+    /// each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its
+    /// recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both.
+    tensor_follows_verify: bool = false,
+    /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
+    /// rank zero's draft steps in order. The host binds no sidecar drafter there.
+    tensor_drafts: bool = false,
+    _: u20 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1661,9 +1668,21 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 }
 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "tensor_follows_verify"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
     try testing.expect(older.dflash_flat_verify and !older.tensor_media);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_media, and reads tensor_follows_verify unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_follows_verify") + 1, @bitOffsetOf(Caps, "tensor_drafts"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_follows_verify")) - 1);
+    try testing.expect(older.tensor_media and !older.tensor_follows_verify);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
+    try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
