@@ -43,6 +43,8 @@ pub const log = @import("sdk/util/log.zig");
 pub const startup_work = @import("sdk/util/startup_work.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
+/// Compiled kernels kept by config (`mlx/kernel_cache.zig`): one build per shape a plugin's own kernel serves.
+pub const mlx_kernel_cache = @import("mlx/kernel_cache.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
 /// cores.
 pub const system = @import("sdk/util/system.zig");
@@ -68,6 +70,9 @@ pub const bases = struct {
     /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
     pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
+    /// A tensor rank's cuts and the sums that join them (`Tp.fromLoadCtx`), and the layer spans of an engine's plan.
+    pub const tp = @import("sdk/bases/tp.zig");
+    pub const span = @import("sdk/bases/span.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");
         pub const conv1d = @import("sdk/bases/blocks/conv1d.zig");
@@ -107,6 +112,7 @@ pub const quant = struct {
     pub const params = @import("sdk/quant/params.zig");
     /// The weight layouts (`Weight.layout`).
     pub const layout = @import("sdk/quant/layout.zig");
+    pub const fp4 = @import("sdk/quant/fp4.zig");
     pub const outside = @import("sdk/quant/outside.zig");
     pub const gguf = struct {
         pub const root = @import("sdk/quant/gguf/root.zig");
@@ -144,6 +150,7 @@ pub const spec = struct {
 pub const vision = struct {
     pub const mrope = @import("sdk/vision/mrope.zig");
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
+    pub const splice = @import("sdk/vision/splice.zig");
 };
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs
 /// the gates in its own test step.
@@ -196,7 +203,9 @@ pub const blocks = struct {
         pub const row_split = @import("sdk/blocks/dit/row_split.zig");
     };
     pub const embedding = @import("sdk/blocks/embedding.zig");
+    pub const cuda_launch = @import("sdk/blocks/cuda_launch.zig");
     pub const linear = struct {
+        pub const bf16_head_cuda = @import("sdk/blocks/linear/bf16_head_cuda.zig");
         pub const fused_rows = @import("sdk/blocks/linear/fused_rows.zig");
         pub const prefill_dq_gemm = @import("sdk/blocks/linear/prefill_dq_gemm.zig");
         pub const qmatmul = @import("sdk/blocks/linear/qmatmul.zig");
@@ -241,6 +250,7 @@ pub const blocks = struct {
         pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
+        pub const sparse_select = @import("sdk/blocks/attention/sparse_block/select.zig");
         /// The attention kernels' contract helpers, for a plugin that registers its own attention kernels.
         pub const contract = @import("sdk/blocks/attention/contract.zig");
     };
