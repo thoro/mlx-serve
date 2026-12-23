@@ -16,9 +16,13 @@ live: std.AutoHashMapUnmanaged(u32, Live) = .empty,
 
 const Live = struct {
     at: cache_ops.Slot,
-    /// The prompt being read, while its state is still to be taken; empty otherwise.
+    /// The prompt whose state is wanted; empty once it is handed over, or for none.
     prompt: []u32 = &.{},
-    taken: ?*Snapshot = null,
+    /// Where that state stands, 0 before a step reached it. The KV rows up to here stay in the live cache, so only what
+    /// the next step replaces is held: the recurrent states, and the whole cache where a ring may drop rows.
+    n: usize = 0,
+    states: []ssm.SSMCacheEntrySnapshot = &.{},
+    rings: ?KVCacheSnapshot = null,
 };
 
 const Snapshot = struct {
@@ -57,9 +61,10 @@ pub fn deinit(h: *HostPrefix) void {
 
 fn disarm(h: *HostPrefix, l: *Live) void {
     h.allocator.free(l.prompt);
-    l.prompt = &.{};
-    if (l.taken) |snap| snap.destroy();
-    l.taken = null;
+    for (l.states) |*e| ssm.ssmSnapshotDeinit(e);
+    h.allocator.free(l.states);
+    if (l.rings) |*kv| kv.deinit();
+    l.* = .{ .at = l.at };
 }
 
 /// Names the caches `slot` runs in, before its prompt is restored or begun.
@@ -79,36 +84,37 @@ fn target(prompt_len: usize) usize {
     return prompt_len - 1 - ssmSnapshotBackoff(true, prompt_len - 1, false);
 }
 
-/// Called before every step of `slot`, which starts at `pos`. The first one at or past the target takes the state: a KV
-/// cache is cut back to it, a recurrent layer or a ring stands where it is.
+/// Called before every step of `slot`, which starts at `pos`. The first one at or past the target fixes the state: a KV
+/// cache can be cut back to it, a recurrent layer or a ring stands where it is.
 pub fn reach(h: *HostPrefix, slot: u32, at: *const cache_ops.Slot, pos: usize) void {
     const l = h.live.getPtr(slot) orelse return;
-    if (l.prompt.len == 0) return;
+    if (l.prompt.len == 0 or l.n != 0) return;
     const want = target(l.prompt.len);
     if (pos < want) return;
-    l.at = at.*;
-    if (pos < l.prompt.len) l.taken = h.take(l, if (cuts(l.at)) want else pos) catch null;
-    h.allocator.free(l.prompt);
-    l.prompt = &.{};
+    if (pos >= l.prompt.len) return h.disarm(l);
+    h.fix(l, at, want, pos) catch h.disarm(l);
 }
 
-fn cuts(at: cache_ops.Slot) bool {
-    if (at.ssm.len != 0) return false;
-    for (at.kv.entries) |e| if (e.window != 0) return false;
-    return true;
+fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: usize) !void {
+    const ringed = for (at.kv.entries) |e| {
+        if (e.window != 0) break true;
+    } else false;
+    if (ringed) l.rings = try at.kv.snapshot();
+    l.states = try h.allocator.alloc(ssm.SSMCacheEntrySnapshot, at.ssm.len);
+    for (l.states, at.ssm) |*d, *e| d.* = ssm.ssmSnapshot(e);
+    l.n = if (ringed or at.ssm.len != 0) pos else want;
 }
 
-fn take(h: *HostPrefix, l: *const Live, n: usize) !*Snapshot {
+/// The state of `l`'s prompt, which it gives up. It shares the live KV buffers: the slot's next append copies them.
+fn take(h: *HostPrefix, l: *Live) !*Snapshot {
     const a = h.allocator;
     const snap = try a.create(Snapshot);
     errdefer a.destroy(snap);
-    const ids = try a.dupe(u32, l.prompt[0..n]);
+    const ids = try a.dupe(u32, l.prompt[0..l.n]);
     errdefer a.free(ids);
-    var kv = try l.at.kv.snapshot();
-    errdefer kv.deinit();
-    const states = try a.alloc(ssm.SSMCacheEntrySnapshot, l.at.ssm.len);
-    for (states, l.at.ssm) |*d, *e| d.* = ssm.ssmSnapshot(e);
-    snap.* = .{ .allocator = a, .ids = ids, .kv = kv, .ssm = states };
+    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings orelse try l.at.kv.snapshot(), .ssm = l.states };
+    l.rings = null;
+    l.states = &.{};
     return snap;
 }
 
@@ -156,9 +162,11 @@ const Hooks = struct {
 
     fn snapshot(m: *anyopaque, slot: u32, out: *abi.Handle) callconv(.c) Verdict {
         out.* = null;
-        const l = host(m).live.getPtr(slot) orelse return .ok;
-        if (l.taken) |snap| out.* = snap;
-        l.taken = null;
+        const h = host(m);
+        const l = h.live.getPtr(slot) orelse return .ok;
+        if (l.n == 0) return .ok;
+        defer h.disarm(l);
+        out.* = h.take(l) catch return .refuse(.failed, "no memory for the prompt state");
         return .ok;
     }
 

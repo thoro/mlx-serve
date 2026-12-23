@@ -97,9 +97,10 @@ pub const Worker = struct {
         w.held.deinit(w.allocator);
     }
 
-    fn save(w: *Worker, gen: u32, st: *const dist.TensorWorker.State, id: u64, n: usize, key: u64, room: u64) ?u64 {
+    fn save(w: *Worker, gen: u32, st: *dist.TensorWorker.State, id: u64, n: usize, key: u64, room: u64) ?u64 {
         // A module's prompt is taken before its last token, the host's where `HostPrefix.reach` took it.
         const whole = w.xfm.plugin.?.host_prefix == null;
+        if (w.xfm.plugin.?.host_prefix) |h| h.bind(gen, st.slot()) catch return null;
         if (st.prompt.items.len <= n or (whole and st.prompt.items.len != n + 1) or st.pos <= n) return null;
         const snap = driver.auxSnapshot(w.xfm, gen) orelse return null;
         var retained = false;

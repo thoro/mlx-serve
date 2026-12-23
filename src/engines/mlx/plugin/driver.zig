@@ -3174,6 +3174,9 @@ const PrefixRanks = struct {
     }
     /// Ends `slot` up to its release. True when its prompt was kept, which every rank then holds.
     fn commit(r: *PrefixRanks, slot: *Slot) !bool {
+        return r.keep(slot, @import("../commit.zig").commitSlotIfApplicable);
+    }
+    fn keep(r: *PrefixRanks, slot: *Slot, how: fn (*@import("../scheduler.zig").Scheduler, *Slot) void) !bool {
         for (&r.models) |*m| m.captured = true;
         var sch: @import("../scheduler.zig").Scheduler = undefined;
         sch.hot_prefix_cache = null;
@@ -3191,7 +3194,7 @@ const PrefixRanks = struct {
         slot.cache_key = 0;
         slot.session = 0;
         const before = slot.prefix_cache.?.entries.items.len;
-        @import("../commit.zig").commitSlotIfApplicable(&sch, slot);
+        how(&sch, slot);
         const after = slot.prefix_cache.?.entries.items.len;
         for (&r.held) |*h| try std.testing.expectEqual(after, h.held.count());
         return after > before;
@@ -3318,18 +3321,36 @@ test "tensor prefix keeps a host model's prompt on every rank, and its next turn
     // The next turn leaves the first prompt within its last tokens.
     var second: [60]u32 = undefined;
     for (&second, 0..) |*id, i| id.* = if (i < 40) first[i] else @intCast(200 + i);
+    const scheduler = @import("../scheduler.zig");
+    const Fits = struct {
+        var beside: bool = true;
+        fn call(_: *const ModelConfig, _: usize, _: u32, _: @import("../cache/kv_quant.zig").KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
+            return beside;
+        }
+    };
+    const old_fits = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old_fits;
+    scheduler.prefill_admission_fits = &Fits.call;
+    var config: ModelConfig = .{};
     for ([_]bool{ false, true }) |recurrent| for ([_]u32{ 0, 2 }) |slots| {
         var cold: [3]f32 = undefined;
-        for ([_]bool{ false, true }) |warm| {
+        for ([_]?bool{ null, true, false }) |beside| {
+            const warm = beside != null;
             var h: HostRanks = .{ .recurrent = recurrent };
             try h.init(slots);
             defer h.deinit();
             var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
             defer hc.deinit();
-            if (warm) {
+            if (beside) |room| {
+                h.r.loaded.config = &config;
+                h.slot.max_tokens = 1;
+                h.slot.enable_mtp = false;
+                Fits.beside = room;
                 try t.expectEqual(0, try h.read(&first, &hc));
+                // Without room for a second KV the prompt waits for the end of its answer.
+                try t.expectEqual(room, try h.r.keep(&h.slot, @import("../commit.zig").commitPromptBoundary));
                 try h.step(first.len, &.{77});
-                try t.expect(try h.r.commit(&h.slot));
+                try t.expectEqual(!room, try h.r.commit(&h.slot));
                 settle.release(&h.r.xs[0], &h.slot.ctx);
             }
             const restored = try h.read(&second, &hc);
