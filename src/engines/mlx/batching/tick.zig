@@ -93,25 +93,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if (gen.sampling.constraint != null and gen.has_pending_logits) {
-            // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
-            const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
-                slot.markError(@errorName(err));
-                continue;
-            };
-            const tok = emitted orelse {
-                slot.completion_tokens = gen.completion_tokens;
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            };
-            slot.pushToken(tok);
-            if (tok != 0) slot.was_pad_only = false;
-            slot.completion_tokens = gen.completion_tokens;
-            if (gen.done) {
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            }
-        } else if (gen.has_pending_logits or gen.has_pending_token) {
+        if (gen.has_pending_logits or gen.has_pending_token) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
                 continue;
@@ -158,8 +140,6 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const gen = &slot.legacy_gen.?;
         next_tokens[i] = gen.next_token_id;
         ctxs[i] = &gen.ctx;
-        // This forward is the one a constrained row owes for the token it emitted.
-        gen.owes_forward = false;
     }
 
     // Two batched kernels: the standard one, and the GatedDeltaNet twin for
@@ -235,8 +215,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var committed: [MAX_BATCH_GROUP]bool = @splat(false);
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        // A constrained row's fed token went out, and into the history, when it was sampled.
-        if (gen.sampling.constraint == null) gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
+        gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
             slot.markError(@errorName(err));
             continue;
         };
@@ -248,22 +227,10 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     defer for (pen_rows[0..live_n]) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
-    var masked: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
-    var masked_n: usize = 0;
-    defer for (masked[0..masked_n]) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         sample_params[i] = gen.sampling;
-        if (gen.sampling.constraint == null) {
-            sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], logits_arr[i]) else logits_arr[i];
-            continue;
-        }
-        // As its serial step: the mask on the raw logits, no penalty.
-        masked[masked_n] = try gen.constrainedRowLogits(allocator, logits_arr[i]);
-        sample_rows[i] = masked[masked_n];
-        masked_n += 1;
+        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], logits_arr[i]) else logits_arr[i];
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -277,26 +244,6 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
-        if (gen.sampling.constraint != null) {
-            // A constrained row emits what it sampled at once, as its serial step does; this tick forwarded the token
-            // it emitted last.
-            const val = sampled orelse continue;
-            const taken = gen.commitConstrainedRow(slot.allocator, @intCast(val)) catch |err| {
-                slot.markError(@errorName(err));
-                continue;
-            };
-            if (Planner.enabled()) plannerOutputClock(slot, gen);
-            const tok = taken orelse {
-                slot.completion_tokens = gen.completion_tokens;
-                finishSlot(sch, slot, gen.finish_reason);
-                continue;
-            };
-            slot.pushToken(tok);
-            if (tok != 0) slot.was_pad_only = false;
-            slot.completion_tokens = gen.completion_tokens;
-            if (gen.done) finishSlot(sch, slot, gen.finish_reason) else if (slot.completion_tokens >= slot.max_tokens) finishSlot(sch, slot, "length");
-            continue;
-        }
 
         // Already in `generated_ids` (committed above, before the draw).
         if (!committed[i]) continue;
