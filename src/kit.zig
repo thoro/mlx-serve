@@ -158,6 +158,12 @@ pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
     /// The reference comparisons the blocks' and plugins' parity tests share.
     pub const parity = @import("sdk/testing/parity.zig");
+    /// Every rank of a tensor group in one process (`MockGroup`), for a plugin that cuts its model across one.
+    pub const tensor_group = @import("sdk/bases/tp_test.zig");
+    /// A pack staged and loaded through a plugin's own table (`Loaded`, `Pack`), and the caches a test hands it.
+    pub const conformance = @import("sdk/testing/conformance.zig");
+    pub const cache_ops = @import("sdk/kv/cache_ops.zig");
+    pub const kv_cache = @import("sdk/kv/cache.zig");
     /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
     pub const pack_config = @import("sdk/testing/pack_config.zig");
 };
