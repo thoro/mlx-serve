@@ -404,20 +404,18 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             gen.last_logprob = null;
         }
     }
-    publishDecoded(slot, gen, t, lp_take);
+    // Publish the reasoning→payload boundary (if this is the token that
+    // carries it) BEFORE the token itself, so a streaming reader handed token
+    // i already sees its span.
+    if (gen.takeConstraintSpan()) |span| {
+        slot.publishConstraintSpan(span.token_index, span.byte_offset);
+    }
+    slot.pushTokenWithLogprob(t, lp_take);
+    if (t != 0) slot.was_pad_only = false;
+    slot.completion_tokens = gen.completion_tokens;
     if (gen.done or slot.completion_tokens >= slot.max_tokens) {
         finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
     }
-}
-
-/// Publishes a decoded token as every decode path must: the reasoning→payload boundary first when this token carries
-/// it, so a streaming reader handed token i already sees its span (a constrained payload's content is cut by it), then
-/// the token with its logprob entry.
-pub fn publishDecoded(slot: *Slot, gen: *Generator, t: u32, lp: ?generate_mod.LogprobResult) void {
-    if (gen.takeConstraintSpan()) |span| slot.publishConstraintSpan(span.token_index, span.byte_offset);
-    slot.pushTokenWithLogprob(t, lp);
-    if (t != 0) slot.was_pad_only = false;
-    slot.completion_tokens = gen.completion_tokens;
 }
 
 // ── tests ──
