@@ -3462,6 +3462,7 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
     // The first prompt finds nothing, the second saves the start, the third goes on from it.
     for (&prompts, cold, [_]usize{ 0, 0, 4322 }, [_]?usize{ null, 4352, null }, [_]usize{ 1, 3, 4 }) |*prompt, answer, took, want, held| {
         const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?;
+        defer h.kv = h.slot.cache;
         var at = try h.open(prompt, &hc);
         try t.expectEqual(took, at);
         const cut = PrefixRanks.prefill.sharedCut(&sch, &h.slot, binding, at);
