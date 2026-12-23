@@ -2987,7 +2987,7 @@ pub const TensorWorker = struct {
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
 
-        fn slot(st: *State) cache_ops.Slot {
+        pub fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };
         }
     };
@@ -3000,6 +3000,7 @@ pub const TensorWorker = struct {
 
     fn drop(self: *TensorWorker, gen: u32, st: *State) void {
         if (self.bound.table.release_slot) |release_slot| release_slot(self.bound.model, gen);
+        if (self.bound.host_prefix) |h| h.release(gen);
         for (st.ssm) |*e| Loaded.freeEntry(e);
         self.allocator.free(st.ssm);
         st.kv.deinit();
@@ -3094,7 +3095,9 @@ pub const TensorWorker = struct {
             const st = try self.state(gen, pos);
             slot = st.slot();
             off = &st.pos;
-            if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
+            // Where the host keeps the caches of the one live request, a verify that missed steps back.
+            const rewinds = self.limit == 0 and self.bound.host_prefix != null and pos < off.*;
+            if (pos != off.* and gen != ForwardCtx.shell_slot and !rewinds) return error.DistPeerDiverged;
         }
         if (pos == 0 and (self.limit == 0 or off.* != 0)) {
             try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
@@ -3254,7 +3257,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    const capable = plugin_driver.tensorPrefixCapable(&xfm);
+    // The head's history is not among the prompt states the host keeps.
+    const capable = plugin_driver.tensorPrefixCapable(&xfm) and (head == null or bound.host_prefix == null);
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, @intFromBool(capable), 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
