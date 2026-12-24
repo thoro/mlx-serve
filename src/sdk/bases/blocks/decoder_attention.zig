@@ -567,6 +567,12 @@ fn driveAttentionAt(comptime B: type, w: *const B.Weights, x: Array, rows: c_int
 /// through `.batched_rows`; the forward's memo rides along so the shared dyn offsets/table get
 /// the same recall/remember coverage a real forward gives them.
 fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, rows: c_int, positions: []const u32, fused: ?bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
+    return driveBatchedAfter(B, w, x, slots, rows, positions, null, fused, a, s);
+}
+
+/// The driveBatched driver whose slots already hold their first `positions[i]` rows of `past` (as keys and as values).
+/// One slot runs the ordinary `.decode` read.
+fn driveBatchedAfter(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, rows: c_int, positions: []const u32, past: ?Array, fused: ?bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
     qk_norm_rope.qk_fused_override = fused;
     defer qk_norm_rope.qk_fused_override = null;
     const before = qk_norm_rope.qk_fused_fires;
@@ -584,12 +590,19 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
     defer {
         for (0..n) |i| kvcs[i].deinit();
     }
+    if (past) |rows_before| for (handles[0..n], positions) |h, len| {
+        const sh = mlx.getShape(rows_before);
+        const kv_rows: abi.Array = .{ .ctx = (try g.slice(rows_before, &.{ 0, 0, 0, 0 }, &.{ 1, sh[1], @intCast(len), sh[3] })).ctx };
+        var seen: abi.KvView = .{};
+        if (!KVOps.ops.append(h, 0, kv_rows, kv_rows, 0, .{ .ctx = s.ctx }, &seen).isOk()) return error.CacheOpFailed;
+        KVOps.ops.release(&seen);
+    };
     var shared = block.Shared.init(1.0e-6, 1.0e-6);
     defer shared.deinit();
     var memo = block.Memo{ .g = &g };
     var c = Ctx{
         .g = &g,
-        .mode = .batched_rows,
+        .mode = if (past != null and slots == 1) .decode else .batched_rows,
         .rows = rows,
         .slots = slots,
         .positions = positions,
@@ -615,8 +628,8 @@ test "attention blocks: every slot of the engine's widest batch reads as it does
     defer _ = mlx.mlx_array_free(norm);
     const x = try gdnParityRand(rnd, &.{ n, 1, 32 }, 1.0, .float32, s);
     defer _ = mlx.mlx_array_free(x);
-    var at: [n]u32 = undefined;
-    for (&at, 0..) |*p, i| p.* = @intCast(3 * i);
+    const past = try gdnParityRand(rnd, &.{ 1, 2, 1030, 16 }, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(past);
     const geo = Geo{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .rope_scale = 1.0 };
     const D = DecoderAttention(.{});
     const G = gated_attention.GatedAttention;
@@ -624,17 +637,23 @@ test "attention blocks: every slot of the engine's widest batch reads as it does
     const dw = D.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
     const gw = G.Weights{ .q = .{ .lin = .{ .w = w } }, .k = .{ .lin = .{ .w = w } }, .v = .{ .lin = .{ .w = w } }, .o = .{ .lin = .{ .w = w } }, .q_norm = norm, .k_norm = norm, .geo = .{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .output_gate = false } };
     const lw = L.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
-    inline for (.{ D, G, L }, .{ &dw, &gw, &lw }) |B, weights| {
-        const all = try driveBatched(B, weights, x, n, 1, &at, false, a, s);
-        defer a.free(all.out);
-        const width = all.out.len / n;
-        for ([_]usize{ 0, n / 2, n - 1 }) |i| {
-            var g = ops.Graph.init(a, s);
-            defer g.deinit();
-            const lo: c_int = @intCast(i);
-            const alone = try driveBatched(B, weights, try g.slice(x, &.{ lo, 0, 0 }, &.{ lo + 1, 1, 32 }), 1, 1, at[i..][0..1], false, a, s);
-            defer a.free(alone.out);
-            for (alone.out, all.out[i * width ..][0..width]) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
+    // Short histories take the stacked, masked read; one of 1,024 rows or more sends the whole batch slot by slot.
+    for ([_]u32{ 5, 1030 }) |last| {
+        var at: [n]u32 = undefined;
+        for (&at, 0..) |*p, i| p.* = @intCast(1 + i % 7);
+        at[n - 1] = last;
+        inline for (.{ D, G, L }, .{ &dw, &gw, &lw }) |B, weights| {
+            const all = try driveBatchedAfter(B, weights, x, n, 1, &at, past, false, a, s);
+            defer a.free(all.out);
+            const width = all.out.len / n;
+            for (0..n) |i| {
+                var g = ops.Graph.init(a, s);
+                defer g.deinit();
+                const lo: c_int = @intCast(i);
+                const alone = try driveBatchedAfter(B, weights, try g.slice(x, &.{ lo, 0, 0 }, &.{ lo + 1, 1, 32 }), 1, 1, at[i..][0..1], past, false, a, s);
+                defer a.free(alone.out);
+                for (alone.out, all.out[i * width ..][0..width]) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
+            }
         }
     }
 }
