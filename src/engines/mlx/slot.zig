@@ -843,6 +843,8 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer ablated.deinit();
     try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
+    // A tensor group's cache holds plain prompts alone.
+    try testing.expect(plain.tensorPrefixEligible() and !ablated.tensorPrefixEligible());
     // A shared one takes the entries of its adapter, group and `+glp`.
     params.ablation.?.prefix = .shared;
     const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
