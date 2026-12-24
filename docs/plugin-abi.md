@@ -182,7 +182,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `tensor_follows_verify` | `bool` | `false` | On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both. |
 | `ablation_layers` | `bool` | `false` | With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that has layers or names its writes. |
 | `tensor_drafts` | `bool` | `false` | Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes rank zero's draft steps in order. The host binds no sidecar drafter there. |
-| `_` | `u18` | `0` |  |
+| `tensor_lazy_ids` | `bool` | `false` | On a tensor group every one-row decode step, `Mode.decode` and `Mode.batched_rows`, may bring its ids in `Forward.ids`, still being computed, on every rank. The forward builds its graph and returns without reading any of it: the host submits the step while the one before it runs. |
+| `_` | `u17` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 

@@ -1253,6 +1253,42 @@ test "plugin tensor pair: overlapped steps leave every request its own tokens" {
     try testing.expect(p.overlapped > limit and p.peer.ready);
 }
 
+// Bar: the token after a closed thought is drawn at the answer's temperature, whichever step the request joins a group at.
+test "plugin tensor pair: overlapped steps change the temperature where the thought closes" {
+    const ThinkBound = @import("../../../sdk/request/forced.zig").ThinkBound;
+    var p: Pair = undefined;
+    try p.open(.{ 0, 0 });
+    defer p.close();
+    const limit = 16;
+    const greedy = try p.start(false, .{ .temperature = 0 }, &.{});
+    while (greedy.legacy_gen.?.generated_ids.items.len < limit) try p.tick(.main);
+    const said = greedy.legacy_gen.?.generated_ids.items[0..limit].*;
+    try p.end(greedy);
+    const close = for (3..limit - 4) |i| {
+        if (std.mem.indexOfScalar(u32, said[0..i], said[i]) == null) break i;
+    } else return error.NoCloserInStream;
+
+    var want: [limit]u32 = undefined;
+    for (0..close + 2) |join| {
+        var bound: ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = std.math.maxInt(u32), .closer_id = said[close], .forced = &.{said[close]}, .in_think = true };
+        const s = try p.start(false, .{ .temperature = 0, .thinking_temperature = 0, .think_bound = &bound, .seed = 5 }, &.{});
+        s.legacy_gen.?.answer_temperature = 1;
+        for (0..join) |_| try p.tick(.main);
+        const other = if (join == 0) null else try p.start(false, .{ .temperature = 0 }, &.{});
+        while (s.legacy_gen.?.generated_ids.items.len < limit) try p.tick(.main);
+        const got = s.legacy_gen.?.generated_ids.items[0..limit];
+        if (other) |o| {
+            try testing.expectEqualSlices(u32, &want, got);
+            try p.end(o);
+        } else {
+            want = got.*;
+            try testing.expect(!std.mem.eql(u32, &said, &want));
+            try p.loop.overlap(&p.peer);
+        }
+        try p.end(s);
+    }
+}
+
 // Bar: a rank whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.
 test "plugin native drafter: a tensor pair whose ranks do not draft alike decodes plain" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);

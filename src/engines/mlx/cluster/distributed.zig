@@ -1471,6 +1471,16 @@ pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
     return @min(limit, std.math.maxInt(i32));
 }
 
+/// Whether rank 0 submits a decode step before the last one is done (`Peer.overlap`).
+fn overlapsSteps(config: *const model_mod.ModelConfig, link: *const Link) bool {
+    if (!env.one(.MLX_SERVE_TP_STEP_OVERLAP)) return false;
+    const missing: ?[]const u8 = if (!pluginSupportsTensor(config, link.size) or !config.caps().tensor_lazy_ids)
+        "the model takes no lazy ids"
+    else if (!everyBell(link)) "a worker has no bell" else null;
+    if (missing) |why| log.info("[dist] tensor: decode steps do not overlap: {s}\n", .{why}) else log.info("[dist] tensor: decode steps overlap\n", .{});
+    return missing == null;
+}
+
 /// Whether the load brings a native drafter that runs on every rank.
 pub fn draftsNatively(config: *const model_mod.ModelConfig) bool {
     const b = config.plugin orelse return false;
@@ -1817,8 +1827,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             pl.tensor_slots = self.tensor_slots;
             pl.tensor_media = config.caps().tensor_media;
             self.head_steps = headSteps(config, self.tensor_slots, mtp);
-            self.overlap = if (pluginSupportsTensor(config, self.link.size) and everyBell(&self.link) and env.one(.MLX_SERVE_TP_STEP_OVERLAP)) makeDistOps(&self.link) else null;
-            if (self.overlap != null) log.info("[dist] tensor: decode steps overlap\n", .{});
+            self.overlap = if (overlapsSteps(config, &self.link)) makeDistOps(&self.link) else null;
             pl.stages = self.head_steps;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
             if (pluginSupportsTensor(config, self.link.size))
@@ -5532,8 +5541,9 @@ pub const TensorLoopback = struct {
     apart: bool = false,
     /// Rank zero's end of the bell and the worker's, where steps overlap.
     bells: [2]Bell = @splat(.{}),
-    /// Rank zero's ids, while the worker runs the step they belong to.
+    /// Rank zero's ids while the worker runs the step they belong to, then both ranks' ids as the worker gathered them.
     ids: abi.Array = .{},
+    all: mlx.mlx_array = .{},
 
     const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined };
 
@@ -5564,15 +5574,24 @@ pub const TensorLoopback = struct {
 
     fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
         const self = get(ctx.?);
-        var all = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&all, .{ .ctx = if (self.ids.ctx != null) self.ids.ctx else x.ctx });
-        out.* = .{ .ctx = all.ctx };
-        if (self.ids.ctx != null) return .ok;
+        if (self.ids.ctx != null) {
+            const both = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ .{ .ctx = self.ids.ctx }, .{ .ctx = x.ctx } }, 2);
+            defer _ = mlx.mlx_vector_array_free(both);
+            self.all = mlx.mlx_array_new();
+            mlx.check(mlx.mlx_concatenate_axis(&self.all, both, 0, self.worker.s)) catch return .refuse(.failed, "no gather");
+            var mine = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&mine, self.all);
+            out.* = .{ .ctx = mine.ctx };
+            return .ok;
+        }
         self.ids = x;
         defer self.ids = .{};
         self.rung() catch |e| {
             self.worker_error = e;
         };
+        if (self.all.ctx == null) return .refuse(.failed, "the worker never gathered");
+        out.* = .{ .ctx = self.all.ctx };
+        self.all = .{};
         return .ok;
     }
 
@@ -6011,4 +6030,72 @@ test "dist: a tensor worker refuses a media header that disagrees with its own s
     try t.expect(try worker.mediaOf(.{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, 3 }, &.{}) == null);
     binding.parsed.caps.tensor_media = false;
     try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, fits }));
+}
+
+test "dist: decode steps overlap where the switch is on, the model takes lazy ids and every worker has a bell" {
+    const T = struct {
+        fn supports(_: *const abi.Parsed, n: u32) callconv(.c) bool {
+            return n == 2;
+        }
+    };
+    const t = std.testing;
+    const hooks: abi.DistHooks = .{ .plan = undefined, .serve = undefined, .supports_tensor = &T.supports };
+    var table: abi.ModelTable = undefined;
+    table.dist = &hooks;
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .tensor_lazy_ids = true } } };
+    const config: model_mod.ModelConfig = .{ .plugin = &binding };
+    var link: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    link.bells[1] = .{ .fd = 0 };
+    const off = env.override(.MLX_SERVE_TP_STEP_OVERLAP, null);
+    defer off.restore();
+    try t.expect(!overlapsSteps(&config, &link));
+    const on = env.override(.MLX_SERVE_TP_STEP_OVERLAP, "1");
+    defer on.restore();
+    try t.expect(overlapsSteps(&config, &link));
+    binding.parsed.caps.tensor_lazy_ids = false;
+    try t.expect(!overlapsSteps(&config, &link));
+    binding.parsed.caps.tensor_lazy_ids = true;
+    link.bells[1] = .{};
+    try t.expect(!overlapsSteps(&config, &link));
+}
+
+test "dist: a tensor worker refuses a step on lazy ids that is no one-row decode step, or without the group's collectives" {
+    const T = struct {
+        fn gather(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "no group");
+        }
+    };
+    const t = std.testing;
+    var table: abi.ModelTable = undefined; // a step that reached the model would crash here
+    table.release_slot = null;
+    var kv = try KVCache.init(t.allocator, 0);
+    defer kv.deinit();
+    const bound: plugin_driver.Bound = .{ .table = &table, .model = &kv };
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const group: abi.DistOps = .{ .ctx = null, .rank = 1, .world_size = 2, .all_sum = undefined, .all_gather = &T.gather };
+    var worker: TensorWorker = .{ .allocator = t.allocator, .config = &.{}, .bound = &bound, .s = cpu, .base = .{ .kv = &kv }, .limit = 0, .dist = group };
+    defer worker.deinit();
+    const decode, const verify, const prefill = .{ @backingInt(abi.Mode.decode), @backingInt(abi.Mode.verify), @backingInt(abi.Mode.prefill) };
+    for ([_]Msg{
+        .{ OP_PLUGIN_TP, 2, 0, 0, decode, graph_ids, 0, 0 },
+        .{ OP_PLUGIN_TP, 1, 0, 0, verify, graph_ids, 0, 0 },
+        .{ OP_PLUGIN_TP, 1, 0, 0, prefill, graph_ids, 0, 0 },
+        .{ OP_PLUGIN_TP, 1, 0, 0, decode, graph_ids, 0, 1 },
+    }) |m| try t.expectError(error.DistBadMessage, worker.handle(m, &.{}));
+    const step: Msg = .{ OP_PLUGIN_TP, 1, 0, 0, decode, graph_ids, 0, 0 };
+    try t.expectError(error.DistCollectiveFailed, worker.handle(step, &.{}));
+    worker.dist = null;
+    try t.expectError(error.DistBadMessage, worker.handle(step, &.{}));
+    worker.limit = 2;
+    const rows = @backingInt(abi.Mode.batched_rows);
+    try t.expectError(error.DistBadMessage, worker.payloadLen(.{ OP_PLUGIN_TP_BATCH, 2, 2, 0, rows, graph_ids, 0, 0 }));
+    worker.dist = group;
+    for ([_]u32{ 1, 2 }) |gen| _ = try worker.state(gen, 0);
+    const both: Msg = .{ OP_PLUGIN_TP_BATCH, 2, 0, 0, rows, graph_ids, 0, 0 };
+    var body: [tpBatchLen(2, 0)]i32 = undefined;
+    tpBatchPack(&body, &.{ 1, 2 }, &.{ 0, 0 }, &.{ &.{}, &.{} });
+    try t.expectError(error.DistCollectiveFailed, worker.handle(both, &body));
+    body[4] = 1; // counts a token
+    try t.expectError(error.DistBadMessage, worker.handle(both, &body));
 }
