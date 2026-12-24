@@ -6,6 +6,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const driver = @import("../plugin/driver.zig");
 const Transformer = @import("../transformer.zig").Transformer;
 const dist = @import("distributed.zig");
+const log = @import("../../../sdk/util/log.zig");
 
 pub const Op = enum(i32) { begin, store, restore, drop };
 
@@ -67,6 +68,7 @@ pub fn store(peer: *dist.Peer, gen: u32, n: usize, key: u64, bytes: *u64) !?u64 
     peer.prefix_serial = try std.math.add(u64, peer.prefix_serial, 1);
     const id = peer.prefix_serial;
     const largest = try exchange(peer, request(.store, gen, id, n, key), null) orelse {
+        log.info("[prefix] a prompt of {d} tokens is not saved: another rank declined it\n", .{n});
         drop(peer, id);
         return null;
     };
