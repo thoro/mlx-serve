@@ -1496,6 +1496,9 @@ pub const DistOps = extern struct {
 /// With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every
 /// rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null.
 /// `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
+///
+/// With `Caps.ablation` and `Caps.tensor_batched`, `Forward.ablation` holds the same table on every rank. Without
+/// `Caps.tensor_batched` the host refuses an ablated request on the group.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
