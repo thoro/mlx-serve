@@ -1439,7 +1439,7 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
 /// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key, cache share
 /// and sites per slot, a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets
 /// zeros at strength 0.
-const Ablated = struct {
+pub const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
@@ -1449,6 +1449,11 @@ const Ablated = struct {
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
+        return self.of(ForwardCtx, ctxs);
+    }
+
+    /// `init` over whatever holds the slots' requests: a tensor worker has its generations, no contexts.
+    pub fn of(self: *Ablated, comptime Holder: type, ctxs: []const *const Holder) !?*const abi.Ablation {
         const first = for (ctxs) |c| {
             if (c.ablation) |a| break a;
         } else return null;
@@ -1507,7 +1512,7 @@ const Ablated = struct {
     }
 
     /// Idempotent: safe on a table that was never built and on a second call.
-    fn deinit(self: *Ablated) void {
+    pub fn deinit(self: *Ablated) void {
         if (self.abl.directions.ctx) |ctx| {
             _ = mlx.mlx_array_free(.{ .ctx = ctx });
             self.abl.directions = .{};

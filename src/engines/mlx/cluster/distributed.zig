@@ -606,6 +606,8 @@ pub const OP_PLUGIN_TP_COMMIT = wire.op("plugin_tp_commit");
 /// The load's suppress mask, once: a worker has no tokenizer to derive it from.
 pub const OP_PLUGIN_TP_MASK = wire.op("plugin_tp_mask");
 pub const OP_PLUGIN_TP_HEAD = wire.op("plugin_tp_head");
+/// The ablation a new generation runs under until its free (`pluginArmHeader`), then `OP_DSV41_TP_ARM`'s two tables.
+pub const OP_PLUGIN_TP_ARM = wire.op("plugin_tp_arm");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -2016,10 +2018,7 @@ fn dsv41TpFree(gen: u64) void {
 fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
     const self = peer() orelse return error.DistWorkerNotJoined;
     if (!self.ready) try self.awaitReady();
-    for (1..self.link.size) |k| {
-        try sendMsg(&self.link, tpArmHeader(gen, w), @intCast(k));
-        if (w) |x| for ([_]mlx.mlx_array{ x.r, x.q }) |t| try sendNow(&self.link, t, @intCast(k));
-    }
+    try sendPayloads(wireOf(&self.link), tpArmHeader(gen, w), if (w) |x| .{ x.r, x.q } else .{ .{}, .{} });
 }
 
 /// The `OP_DSV41_TP_ARM` header for state `gen` under `w` (null: none).
@@ -2042,6 +2041,14 @@ fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
     const key_lo: u32 = @bitCast(m[6]);
     const key_hi: u32 = @bitCast(m[7]);
     return .{ .rows = @intCast(m[3]), .sites = @intCast(m[4]), .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo, .r = .{ .ctx = null }, .q = .{ .ctx = null } };
+}
+
+/// The tables behind the header `w` was read from, for the caller to free.
+fn recvArmTables(link: wire.Link, w: *dsv41_mod.AblationWire, hidden: u32) !void {
+    const shape = [_]c_int{ @intCast(@max(w.rows, 1)), @intCast(hidden) };
+    w.r = try link.recvNow(&shape, .float32, 0);
+    errdefer _ = mlx.mlx_array_free(w.r);
+    w.q = try link.recvNow(&shape, .float32, 0);
 }
 
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
@@ -2343,11 +2350,10 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     try dsv41_mod.tpWorkerArm(m, gen, null);
                     continue;
                 };
-                const shape = [_]c_int{ @intCast(@max(arm.rows, 1)), @intCast(m.cfg.hidden_size) };
-                arm.r = try queuedRecv(link, &shape, .float32, 0);
-                defer _ = mlx.mlx_array_free(arm.r);
-                arm.q = try queuedRecv(link, &shape, .float32, 0);
-                defer _ = mlx.mlx_array_free(arm.q);
+                try recvArmTables(wireOf(link), &arm, @intCast(m.cfg.hidden_size));
+                defer for ([_]mlx.mlx_array{ arm.r, arm.q }) |t| {
+                    _ = mlx.mlx_array_free(t);
+                };
                 try dsv41_mod.tpWorkerArm(m, gen, &arm);
             },
             OP_DSV41_TP_SNAP => {
@@ -2956,15 +2962,19 @@ pub fn tensorOps(link: *const Link, prefill_overlap: bool) abi.DistOps {
 const max_tensor_batch = @import("../batched/layered.zig").MAX_BATCH_ROWS;
 
 /// Complete the header and payloads on each link before moving to the next rank.
+fn sendPayloads(link: wire.Link, m: Msg, payloads: [2]mlx.mlx_array) !void {
+    for (1..link.size) |r| {
+        try link.sendOp(m, @intCast(r));
+        for (payloads) |x| if (x.ctx != null) try link.sendNow(x, @intCast(r));
+    }
+}
+
 pub fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32, media: mlx.mlx_array) !void {
     const a = if (body.len == 0) mlx.mlx_array{} else mlx.mlx_array_new_data(body.ptr, &.{@intCast(body.len)}, 1, .int32);
     defer if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
-    for (1..link.size) |r| {
-        try link.sendOp(m, @intCast(r));
-        for ([_]mlx.mlx_array{ a, media }) |x| if (x.ctx != null) try link.sendNow(x, @intCast(r));
-    }
+    try sendPayloads(link, m, .{ a, media });
 }
 
 /// What a step's media rows travel in; a header names one by its place here plus one.
@@ -2988,6 +2998,24 @@ pub fn broadcastPluginTpFree(self: *Peer, gen: u32) void {
     }
 }
 
+/// `tpArmHeader`'s words for a plugin's generation, behind its id and cache share.
+fn pluginArmHeader(gen: u32, prefix: ablation_req.Prefix, w: *const dsv41_mod.AblationWire) Msg {
+    return [_]i32{ OP_PLUGIN_TP_ARM, @bitCast(gen), @intFromBool(prefix == .shared) } ++ tpArmHeader(0, w)[3..].*;
+}
+
+/// Every worker opens the new generation `gen` with the request's tables and ablates each of its steps by them.
+pub fn broadcastPluginTpArm(self: *Peer, gen: u32, a: *const ablation_req.Request) !void {
+    if (!self.ready) try self.awaitReady();
+    const shape = [_]c_int{ @intCast(@max(a.rows, 1)), @intCast(a.hidden()) };
+    const r = mlx.mlx_array_new_data(a.direction.ptr, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(r);
+    const q = mlx.mlx_array_new_data(if (a.rows > 0) a.read.ptr else a.direction.ptr, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q);
+    if (r.ctx == null or q.ctx == null) return error.MlxError;
+    const w: dsv41_mod.AblationWire = .{ .r = r, .q = q, .strength = a.strength, .key = a.key, .rows = a.rows, .sites = a.sites };
+    try sendPayloads(self.split_link, pluginArmHeader(gen, a.prefix, &w), .{ r, q });
+}
+
 /// Rank zero sends the step before any rank enters the plugin's collectives.
 pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     const ids = f.slots.slice();
@@ -2998,8 +3026,10 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     if (f.media.ctx != null and !f.prefill) return error.PluginForwardUnsupported;
     if (self.tensor_slots != 0 and (f.mode == .verify or f.mrope.ctx != null or
         f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
-        f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
+        f.embeds.ctx != null or f.mask_add.ctx != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
+    // Workers without slots have no generation to arm: they would run this step plain.
+    if (self.tensor_slots == 0 and f.ablation != null) return error.PluginForwardUnsupported;
     // Without slots only a prompt's start may replace the generation the workers hold.
     if (self.mirror_prefix and self.tensor_slots == 0 and ids[0] != self.selected and f.positions.slice()[0] != 0) return error.DistPeerDiverged;
     if (f.mode == .batched_rows) {
@@ -3181,6 +3211,8 @@ pub const TensorWorker = struct {
         pos: usize = 0,
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
+        /// The request's ablation (`arm`); its tables are the worker's own.
+        ablation: ?ablation_req.Request = null,
 
         pub fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };
@@ -3200,6 +3232,7 @@ pub const TensorWorker = struct {
         self.allocator.free(st.ssm);
         st.kv.deinit();
         st.prompt.deinit(self.allocator);
+        if (st.ablation) |a| for ([_][]const f32{ a.direction, a.read }) |t| self.allocator.free(t);
     }
 
     /// New generations start with a singleton prompt or its restore. A delayed step cannot reopen a freed generation.
@@ -3244,6 +3277,7 @@ pub const TensorWorker = struct {
 
     /// Receives what follows the header `m` and runs it.
     fn take(self: *TensorWorker, link: wire.Link, m: Msg) !void {
+        if (m[0] == OP_PLUGIN_TP_ARM) return self.arm(link, m);
         const len = try self.payloadLen(m);
         const payload = if (len == 0) mlx.mlx_array{} else try link.recvNow(&.{len}, .int32, 0);
         defer if (payload.ctx != null) {
@@ -3360,6 +3394,25 @@ pub const TensorWorker = struct {
         self.n_open = 0;
     }
 
+    /// Opens a generation under its ablation. What rank zero cannot send is refused before a table is received.
+    fn arm(self: *TensorWorker, link: wire.Link, m: Msg) !void {
+        const caps = self.config.caps();
+        const gen: u32 = @bitCast(m[1]);
+        var w = try tpArmScalars(m) orelse return error.DistBadMessage;
+        if (self.limit == 0 or !caps.ablation or (!caps.ablation_layers and (w.rows != 0 or w.sites != 0)) or
+            (m[2] != 0 and m[2] != 1) or w.strength == 0 or self.states.contains(gen)) return error.DistBadMessage;
+        const st = try self.state(gen, 0);
+        try recvArmTables(link, &w, self.config.hidden_size);
+        defer for ([_]mlx.mlx_array{ w.r, w.q }) |t| {
+            _ = mlx.mlx_array_free(t);
+        };
+        const r = (mlx.mlx_array_data_float32(w.r) orelse return error.NoData)[0..mlx.mlx_array_size(w.r)];
+        const q = (mlx.mlx_array_data_float32(w.q) orelse return error.NoData)[0..if (w.rows > 0) r.len else 0];
+        const direction = try self.allocator.dupe(f32, r);
+        errdefer self.allocator.free(direction);
+        st.ablation = .{ .direction = direction, .read = try self.allocator.dupe(f32, q), .strength = w.strength, .key = w.key, .rows = w.rows, .sites = w.sites, .prefix = if (m[2] == 1) .shared else .isolated };
+    }
+
     fn single(self: *TensorWorker, m: Msg, body: []const i32) !void {
         if (m[1] <= 0 or m[2] < 0 or m[3] < 0 or m[3] > 1 or m[5] < 0) return error.DistBadMessage;
         const rows: u32 = @intCast(m[1]);
@@ -3459,8 +3512,16 @@ pub const TensorWorker = struct {
 
     fn call(self: *TensorWorker, f: *const abi.Forward) !void {
         if (self.prefix) |p| p.width = @max(p.width, f.rows * @as(u32, @intCast(f.slots.len)));
+        var step = f.*;
+        var ablated: plugin_driver.Ablated = .{};
+        defer ablated.deinit();
+        if (self.limit != 0) {
+            var held: [max_tensor_batch]*const State = undefined;
+            for (f.slots.slice(), held[0..f.slots.len]) |gen, *st| st.* = self.states.getPtr(gen).?;
+            step.ablation = try ablated.of(State, held[0..f.slots.len]);
+        }
         var out: abi.ForwardOut = .{};
-        try plugin_driver.callTensor(self.bound, null, f, &out, &.{});
+        try plugin_driver.callTensor(self.bound, null, &step, &out, &.{});
         defer plugin_driver.freeOut(&out, &.{});
         const head = self.head orelse return;
         if (out.hidden.ctx == null) return error.PluginForwardFailed;
@@ -5727,6 +5788,8 @@ const MediaPipe = struct {
     sent: [8]mlx.mlx_array = undefined,
     n_sent: usize = 0,
     received: usize = 0,
+    /// Every payload send fails.
+    broken: bool = false,
 
     const vt: wire.Link.VTable = .{ .send_op = sendOp, .send_now = send, .recv_op = undefined, .recv_now = recv };
 
@@ -5744,7 +5807,7 @@ const MediaPipe = struct {
     fn send(ctx: *const anyopaque, x: mlx.mlx_array, _: u32) !void {
         const p = get(ctx);
         // Rows still to compute could fail with the worker already in its receive.
-        if (!mlx.arrayIsAvailable(x)) return error.WouldHang;
+        if (p.broken or !mlx.arrayIsAvailable(x)) return error.WouldHang;
         p.sent[p.n_sent] = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&p.sent[p.n_sent], x));
         p.n_sent += 1;
@@ -5887,4 +5950,157 @@ test "dist: a tensor worker refuses a media header that disagrees with its own s
     try t.expect(try worker.mediaOf(.{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, 3 }, &.{}) == null);
     binding.parsed.caps.tensor_media = false;
     try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, fits }));
+}
+
+/// One rank of a plugin that keeps, byte for byte, the ablation table its last forward got.
+const AblatedRank = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        const r: *AblatedRank = @ptrCast(@alignCast(ctx));
+        r.keep(f.ablation) catch return .refuse(.failed, "the table does not fit");
+        out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{@intCast(f.tokens.len)}, 1, .int32).ctx };
+        return .ok;
+    }
+    fn keep(r: *AblatedRank, table: ?*const abi.Ablation) !void {
+        r.len = 0;
+        const a = table orelse return;
+        var w: std.Io.Writer = .fixed(&r.buf);
+        for ([_]mlx.mlx_array{ .{ .ctx = a.directions.ctx }, .{ .ctx = a.reads.ctx } }) |x| if (x.ctx != null) {
+            try w.writeAll(std.mem.sliceAsBytes(mlx.getShape(x)));
+            try w.writeAll(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)]));
+        };
+        inline for (.{ a.strengths, a.keys, a.shared, a.rows, a.sites }) |s| try w.writeAll(std.mem.sliceAsBytes(s.slice()));
+        r.len = w.end;
+    }
+};
+
+test "dist: every tensor rank's forward gets the same ablation table, one request's and a mixed batch's" {
+    const t = std.testing;
+    const settle = @import("../plugin/settle.zig");
+    var table: abi.ModelTable = undefined;
+    table.forward = &AblatedRank.forward;
+    table.release_slot = null;
+    table.name = .of("fixture");
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .ablation = true, .ablation_layers = true, .owns_decode_state = true } } };
+    const s = mlx.mlx_default_cpu_stream_new();
+    var xfm = try @import("../modules/shell.zig").moduleShell(t.allocator, .{ .plugin = &binding, .num_hidden_layers = 0, .hidden_size = 2 }, s);
+    defer xfm.deinit();
+    var ranks: [2]AblatedRank = @splat(.{});
+    var pipe: MediaPipe = .{};
+    const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
+    var worker: TensorWorker = .{ .allocator = t.allocator, .config = &xfm.config, .bound = &worker_bound, .s = s, .base = .{ .kv = &xfm.cache }, .limit = 3 };
+    defer worker.deinit();
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 3, .split_link = pipe.link(0) };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &host };
+    xfm.plugin = &bound;
+    defer xfm.plugin = null;
+
+    const one: ablation_req.Request = .{ .direction = &.{ 0.6, 0.8 }, .strength = max_strength, .key = (1 << 63) + 5, .prefix = .shared };
+    const layered: ablation_req.Request = .{ .direction = &.{ 1, 2, 3, 4, 5, 6 }, .read = &.{ 0, 1, 1, 0, 0.8, 0.6 }, .rows = 3, .sites = abi.ablation_site_attn, .strength = 0.5, .key = 7 };
+    var caches: [3]KVCache = undefined;
+    for (&caches) |*c| c.* = try KVCache.init(t.allocator, 0);
+    defer for (&caches) |*c| c.deinit();
+    var pos: [3]usize = @splat(0);
+    var ctx: [3]ForwardCtx = undefined;
+    for (&ctx, &caches, &pos, [_]?ablation_req.Request{ one, null, layered }) |*c, *kv, *p, a|
+        c.* = .{ .cache = kv, .moe_seq_offset = p, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null, .ablation = a };
+    // A prompt and a decode step each: the tables travel ahead of the first alone.
+    for ([_][]const i32{ &.{ 5, 6 }, &.{7} }) |tokens| for (&ctx) |*c| {
+        const ids = mlx.mlx_array_new_data(tokens.ptr, &.{ 1, @intCast(tokens.len) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(ids);
+        c.prefill = tokens.len > 1;
+        _ = mlx.mlx_array_free(try plugin_driver.forward(&xfm, &bound, c, ids));
+        try t.expectEqual(c.prefill and c.ablation != null, pipe.ops[0][0] == OP_PLUGIN_TP_ARM);
+        try pipe.deliver(&worker);
+        try t.expectEqual(c.ablation != null, ranks[0].len > 0);
+        try t.expectEqualSlices(u8, ranks[0].buf[0..ranks[0].len], ranks[1].buf[0..ranks[1].len]);
+    };
+    // All three, then the plain one beside the layered one once the other has ended.
+    const all = [_]*ForwardCtx{ &ctx[2], &ctx[0], &ctx[1] };
+    for ([_][]const *ForwardCtx{ &all, &.{ &ctx[1], &ctx[2] } }, [_]u32{ 3, 4 }) |group, at| {
+        const rows = try plugin_driver.forwardBatched(&xfm, &bound, ([_]u32{ 7, 8, 9 })[0..group.len], group, ([_]u32{ at, at, at })[0..group.len], null);
+        for (rows) |r| _ = mlx.mlx_array_free(r);
+        t.allocator.free(rows);
+        try t.expectEqual(1, pipe.n_ops);
+        try pipe.deliver(&worker);
+        try t.expect(ranks[0].len > 0);
+        try t.expectEqualSlices(u8, ranks[0].buf[0..ranks[0].len], ranks[1].buf[0..ranks[1].len]);
+        settle.release(&xfm, &ctx[0]);
+        try pipe.deliver(&worker);
+        try t.expectEqual(2, worker.states.count());
+    }
+    // A freed generation holds nothing: the test's allocator sees a table left behind.
+    for (ctx[1..]) |*c| settle.release(&xfm, c);
+    try pipe.deliver(&worker);
+    try t.expectEqual(0, worker.states.count());
+}
+
+test "dist: a tensor worker refuses an ablation rank zero cannot send before it receives a table" {
+    const t = std.testing;
+    var table: abi.ModelTable = undefined;
+    table.release_slot = null;
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .ablation = true } } };
+    const config: model_mod.ModelConfig = .{ .plugin = &binding, .hidden_size = 2 };
+    var kv = try KVCache.init(t.allocator, 0);
+    defer kv.deinit();
+    const bound: plugin_driver.Bound = .{ .table = &table, .model = &kv };
+    var worker: TensorWorker = .{ .allocator = t.allocator, .config = &config, .bound = &bound, .s = undefined, .base = .{ .kv = &kv }, .limit = 2 };
+    defer worker.deinit();
+    var pipe: MediaPipe = .{};
+    const plain = pluginArmHeader(1, .isolated, &.{ .r = .{}, .q = .{}, .strength = 1, .key = 9 });
+    // The generation, the share, then the scalars: none, too many rows, unknown sites, strength 0 and beyond the most.
+    for ([_]usize{ 1, 2, 3, 3, 4, 5, 5 }, [_]i32{ 0, 2, -1, ablation_req.max_rows + 1, 16, 0, @bitCast(max_strength + 1) }) |at, bad| {
+        var m = plain;
+        m[at] = bad;
+        try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), m));
+    }
+    // Layers and sites need their own capability; no slots, no generation to keep them with.
+    for ([_]usize{ 3, 4 }) |at| {
+        var m = plain;
+        m[at] = 1;
+        try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), m));
+    }
+    worker.limit = 0;
+    try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), plain));
+    worker.limit = 2;
+    binding.parsed.caps.ablation = false;
+    try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), plain));
+    binding.parsed.caps.ablation = true;
+    try t.expectEqual(0, worker.states.count());
+    // The header those came from asks for its tables, once.
+    try t.expectError(error.WouldHang, worker.take(pipe.link(1), plain));
+    try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), plain));
+}
+
+test "dist: an ablated step runs on no rank when the workers cannot ablate it" {
+    const t = std.testing;
+    var table: abi.ModelTable = undefined;
+    table.forward = &AblatedRank.forward;
+    table.release_slot = null;
+    table.name = .of("fixture");
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .ablation = true, .owns_decode_state = true } } };
+    const s = mlx.mlx_default_cpu_stream_new();
+    var xfm = try @import("../modules/shell.zig").moduleShell(t.allocator, .{ .plugin = &binding, .num_hidden_layers = 0, .hidden_size = 2 }, s);
+    defer xfm.deinit();
+    const ids = mlx.mlx_array_new_data(&[_]i32{ 5, 6 }, &.{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(ids);
+    // A worker that holds no slots, then one whose table send fails.
+    for ([_]u32{ 0, 2 }, [_]anyerror{ error.PluginForwardUnsupported, error.DistWorkerLoadFailed }) |slots, want| {
+        var pipe: MediaPipe = .{ .broken = slots != 0 };
+        var rank: AblatedRank = .{};
+        var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = slots, .split_link = pipe.link(0) };
+        var bound: plugin_driver.Bound = .{ .table = &table, .model = &rank, .dist_peer = &host };
+        xfm.plugin = &bound;
+        defer xfm.plugin = null;
+        var cache = try KVCache.init(t.allocator, 0);
+        defer cache.deinit();
+        var pos: usize = 0;
+        var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &pos, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null, .prefill = true, .ablation = .{ .direction = &.{ 0.6, 0.8 }, .strength = 1, .key = 5 } };
+        try t.expectError(want, plugin_driver.forward(&xfm, &bound, &ctx, ids));
+        for (pipe.ops[0..pipe.n_ops]) |m| try t.expectEqual(OP_PLUGIN_TP_ARM, m[0]);
+        try t.expectEqual(@intFromBool(slots != 0), pipe.n_ops);
+        try t.expectEqual(0, rank.len);
+    }
 }
