@@ -762,6 +762,8 @@ const Plan = struct {
     tensor_slots: u32 = 0,
     /// `Caps.tensor_media` of rank 0's plugin: a worker whose plugin says otherwise declines the plan.
     tensor_media: bool = false,
+    /// Decode steps bring lazy ids: a worker whose plugin takes none (`Caps.tensor_lazy_ids`) declines the plan.
+    lazy_ids: bool = false,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -781,7 +783,7 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        const flags = (p.tensor_slots << 2) | (@as(u32, @intFromBool(p.tensor_media)) << 1) | @intFromBool(p.prefill_overlap);
+        const flags = (p.tensor_slots << 3) | (@as(u32, @intFromBool(p.lazy_ids)) << 2) | (@as(u32, @intFromBool(p.tensor_media)) << 1) | @intFromBool(p.prefill_overlap);
         return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @bitCast(flags) };
     }
 
@@ -796,7 +798,8 @@ const Plan = struct {
         p.moe_rows = @intCast(idm[6]);
         p.prefill_overlap = idm[7] & 1 != 0;
         p.tensor_media = idm[7] & 2 != 0;
-        p.tensor_slots = @as(u32, @bitCast(idm[7])) >> 2;
+        p.lazy_ids = idm[7] & 4 != 0;
+        p.tensor_slots = @as(u32, @bitCast(idm[7])) >> 3;
         return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
@@ -1471,6 +1474,17 @@ pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
     return @min(limit, std.math.maxInt(i32));
 }
 
+/// Whether this rank's plugin serves what rank 0 chose for the group.
+fn servesPlan(config: *const model_mod.ModelConfig, pl: Plan, size: u32) bool {
+    const caps = config.caps();
+    if (pl.mode == .tensor and caps.tensor_media != pl.tensor_media) return false;
+    if (pl.lazy_ids and !caps.tensor_lazy_ids) return false;
+    if (pl.tensor_slots == 0) return true;
+    if (pl.mode != .tensor or !pluginSupportsTensor(config, size)) return false;
+    // Any plugin holds one live generation: a worker whose plugin does not draft still serves it plain.
+    return pl.tensor_slots == 1 or tensorSlots(caps, pl.tensor_slots) == pl.tensor_slots;
+}
+
 /// Whether rank 0 submits a decode step before the last one is done (`Peer.overlap`).
 fn overlapsSteps(config: *const model_mod.ModelConfig, link: *const Link) bool {
     if (!env.one(.MLX_SERVE_TP_STEP_OVERLAP)) return false;
@@ -1827,7 +1841,8 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             pl.tensor_slots = self.tensor_slots;
             pl.tensor_media = config.caps().tensor_media;
             self.head_steps = headSteps(config, self.tensor_slots, mtp);
-            self.overlap = if (overlapsSteps(config, &self.link)) makeDistOps(&self.link) else null;
+            pl.lazy_ids = overlapsSteps(config, &self.link);
+            self.overlap = if (pl.lazy_ids) makeDistOps(&self.link) else null;
             pl.stages = self.head_steps;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
             if (pluginSupportsTensor(config, self.link.size))
@@ -2739,11 +2754,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         fail.send(link, MISMATCH);
         return error.DistModelMismatch;
     }
-    if ((pl.mode == .tensor and config.caps().tensor_media != pl.tensor_media) or
-        (pl.tensor_slots != 0 and (pl.mode != .tensor or !pluginSupportsTensor(&config, link.size) or
-            // Any plugin holds one live generation: a worker whose plugin does not draft still serves it plain.
-            (pl.tensor_slots != 1 and tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots))))
-    {
+    if (!servesPlan(&config, pl, link.size)) {
         fail.send(link, MISMATCH);
         return error.DistArchUnsupported;
     }
@@ -5515,13 +5526,15 @@ test "dist: prefill overlap follows rank zero's tensor pair plan" {
     for ([_]bool{ false, true }) |on| {
         const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 2, .total = 2 }, .hidden = 128, .experts = 0, .prefill_overlap = on };
         var got = try Plan.parse(pl.msg(4));
-        for ([_]u32{ 0, 1, 32, std.math.maxInt(u30) }) |slots| {
+        for ([_]u32{ 0, 1, 32, std.math.maxInt(u29) }) |slots| {
             var sent = pl;
             sent.tensor_slots = slots;
             sent.tensor_media = slots == 1;
+            sent.lazy_ids = slots == 32;
             try std.testing.expectEqual(@as(u64, 42), try got.takeIdMsg(sent.idMsg(42)));
             try std.testing.expectEqual(slots, got.tensor_slots);
             try std.testing.expectEqual(slots == 1, got.tensor_media);
+            try std.testing.expectEqual(slots == 32, got.lazy_ids);
             try std.testing.expectEqual(on, got.prefill_overlap);
         }
         for ([_]u32{ 2, 4 }) |n| {
@@ -6041,6 +6054,7 @@ test "dist: decode steps overlap where the switch is on, the model takes lazy id
     const t = std.testing;
     const hooks: abi.DistHooks = .{ .plan = undefined, .serve = undefined, .supports_tensor = &T.supports };
     var table: abi.ModelTable = undefined;
+    table.size = @sizeOf(abi.ModelTable);
     table.dist = &hooks;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .tensor_lazy_ids = true } } };
     const config: model_mod.ModelConfig = .{ .plugin = &binding };
@@ -6052,7 +6066,13 @@ test "dist: decode steps overlap where the switch is on, the model takes lazy id
     const on = env.override(.MLX_SERVE_TP_STEP_OVERLAP, "1");
     defer on.restore();
     try t.expect(overlapsSteps(&config, &link));
+    // A worker's plugin has to take them too.
+    var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 1, .total = 1 }, .hidden = 1, .experts = 0, .tensor_slots = 1, .lazy_ids = true };
+    try t.expect(servesPlan(&config, pl, 2));
     binding.parsed.caps.tensor_lazy_ids = false;
+    try t.expect(!servesPlan(&config, pl, 2));
+    pl.lazy_ids = false;
+    try t.expect(servesPlan(&config, pl, 2));
     try t.expect(!overlapsSteps(&config, &link));
     binding.parsed.caps.tensor_lazy_ids = true;
     link.bells[1] = .{};
@@ -6077,8 +6097,8 @@ test "dist: a tensor worker refuses a step on lazy ids that is no one-row decode
     var worker: TensorWorker = .{ .allocator = t.allocator, .config = &.{}, .bound = &bound, .s = cpu, .base = .{ .kv = &kv }, .limit = 0, .dist = group };
     defer worker.deinit();
     const decode, const verify, const prefill = .{ @backingInt(abi.Mode.decode), @backingInt(abi.Mode.verify), @backingInt(abi.Mode.prefill) };
+    try t.expectError(error.DistBadMessage, worker.handle(.{ OP_PLUGIN_TP, 2, 0, 0, decode, graph_ids, 0, 0 }, &.{ 5, 6 }));
     for ([_]Msg{
-        .{ OP_PLUGIN_TP, 2, 0, 0, decode, graph_ids, 0, 0 },
         .{ OP_PLUGIN_TP, 1, 0, 0, verify, graph_ids, 0, 0 },
         .{ OP_PLUGIN_TP, 1, 0, 0, prefill, graph_ids, 0, 0 },
         .{ OP_PLUGIN_TP, 1, 0, 0, decode, graph_ids, 0, 1 },
