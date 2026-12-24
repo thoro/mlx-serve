@@ -69,6 +69,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_PREFIX_CACHE_ARC", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
     .{ "MLX_SERVE_TP_PREFILL_OVERLAP", .other_model },
+    .{ "MLX_SERVE_TP_STEP_OVERLAP", .other_model },
     .{ "MLX_SERVE_F16_PREFILL", .other_model },
     .{ "MLX_SERVE_KV_ATTN_MMA", .other_model },
     .{ "MLX_SERVE_GDN_STATE_F32", .other_model },

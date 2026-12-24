@@ -110,6 +110,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     _ = settings_json;
     const result = parseFamily(family, dir, config_json, span, stub, out);
     if (result.isOk()) out.caps.tensor_batched = out.caps.batches_decode;
+    if (result.isOk()) out.caps.tensor_lazy_ids = true;
     return result;
 }
 
@@ -357,6 +358,7 @@ test "llama config: the rope scalings mlx-lm builds are served; any other block 
         try testing.expectEqualStrings(case[1], p.cache.layout_namespace.slice());
         try testing.expectEqual(case[2], p.caps.batches_decode);
         try testing.expectEqual(case[2], p.caps.tensor_batched);
+        try testing.expect(p.caps.tensor_lazy_ids);
     }
 }
 

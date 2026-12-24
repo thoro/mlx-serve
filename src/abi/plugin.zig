@@ -195,7 +195,11 @@ pub const Caps = packed struct(u64) {
     /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
     /// has layers or names its writes.
     ablation_layers: bool = false,
-    _: u19 = 0,
+    /// On a tensor group every one-row decode step, `Mode.decode` and `Mode.batched_rows`, may bring its ids in
+    /// `Forward.ids`, still being computed, on every rank. The forward builds its graph and returns without reading any
+    /// of it: the host submits the step while the one before it runs.
+    tensor_lazy_ids: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1739,7 +1743,7 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "tensor_follows_verify"));
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "ablation_layers"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "tensor_lazy_ids"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
     try testing.expect(older.dflash_flat_verify and !older.tensor_media);
 }
@@ -1754,6 +1758,12 @@ test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "ablation_layers"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
     try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at ablation_layers, and reads tensor_lazy_ids unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_lazy_ids") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_lazy_ids")) - 1);
+    try testing.expect(older.tensor_drafts and !older.tensor_lazy_ids);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
