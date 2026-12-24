@@ -501,6 +501,7 @@ const host = @import("../../testing/kernel_contract/host.zig");
 const gdnParityRand = @import("../../blocks/gdn/decode_fused.zig").gdnParityRand;
 const gated_attention = @import("gated_attention.zig");
 const laguna_attention = @import("laguna_attention.zig");
+const MAX_BATCH_ROWS = @import("../run.zig").MAX_BATCH_ROWS;
 
 const testing = std.testing;
 
@@ -572,9 +573,9 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     const n: usize = @intCast(slots);
-    var kvcs: [8]KVCache = undefined;
-    var slot_arr: [8]KVOps.Slot = undefined;
-    var handles: [8]abi.Handle = undefined;
+    var kvcs: [MAX_BATCH_ROWS]KVCache = undefined;
+    var slot_arr: [MAX_BATCH_ROWS]KVOps.Slot = undefined;
+    var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
     for (0..n) |i| {
         kvcs[i] = try KVCache.init(a, 1);
         slot_arr[i] = .{ .kv = &kvcs[i] };
@@ -599,6 +600,43 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
     };
     const out = try B.forward(w, &c, x);
     return .{ .out = try host.read(a, out, s), .fires = qk_norm_rope.qk_fused_fires - before };
+}
+
+test "attention blocks: every slot of the engine's widest batch reads as it does alone" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(0x5107);
+    const rnd = prng.random();
+    const n = MAX_BATCH_ROWS;
+    const w = try gdnParityRand(rnd, &.{ 32, 32 }, 0.5, .float32, s);
+    defer _ = mlx.mlx_array_free(w);
+    const norm = try gdnParityRand(rnd, &.{16}, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(norm);
+    const x = try gdnParityRand(rnd, &.{ n, 1, 32 }, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(x);
+    var at: [n]u32 = undefined;
+    for (&at, 0..) |*p, i| p.* = @intCast(3 * i);
+    const geo = Geo{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .rope_scale = 1.0 };
+    const D = DecoderAttention(.{});
+    const G = gated_attention.GatedAttention;
+    const L = laguna_attention.LagunaAttention(.{});
+    const dw = D.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
+    const gw = G.Weights{ .q = .{ .lin = .{ .w = w } }, .k = .{ .lin = .{ .w = w } }, .v = .{ .lin = .{ .w = w } }, .o = .{ .lin = .{ .w = w } }, .q_norm = norm, .k_norm = norm, .geo = .{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .output_gate = false } };
+    const lw = L.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
+    inline for (.{ D, G, L }, .{ &dw, &gw, &lw }) |B, weights| {
+        const all = try driveBatched(B, weights, x, n, 1, &at, false, a, s);
+        defer a.free(all.out);
+        const width = all.out.len / n;
+        for ([_]usize{ 0, n / 2, n - 1 }) |i| {
+            var g = ops.Graph.init(a, s);
+            defer g.deinit();
+            const lo: c_int = @intCast(i);
+            const alone = try driveBatched(B, weights, try g.slice(x, &.{ lo, 0, 0 }, &.{ lo + 1, 1, 32 }), 1, 1, at[i..][0..1], false, a, s);
+            defer a.free(alone.out);
+            for (alone.out, all.out[i * width ..][0..width]) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
+        }
+    }
 }
 
 test "attention blocks: the fused qk-norm+rope arms are bit-equal to the composed chain" {
