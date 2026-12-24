@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const log = @import("../../../sdk/util/log.zig");
 
 const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
 const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP;
@@ -36,6 +37,20 @@ fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
         if (p.value == .object) return try allocator.dupe(u8, repaired);
     } else |_| {}
     return null;
+}
+
+/// One line for a call whose args stay unread: what broke and where, never the text itself.
+fn logUnreadArgs(allocator: std.mem.Allocator, name: []const u8, args: []const u8) void {
+    if (!log.enabled(.info)) return;
+    var scanner = std.json.Scanner.initCompleteInput(allocator, args);
+    defer scanner.deinit();
+    var diag = std.json.Diagnostics{};
+    scanner.enableDiagnostics(&diag);
+    const reason = if (std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{})) |p| blk: {
+        p.deinit();
+        break :blk "not an object";
+    } else |err| @errorName(err);
+    log.info("  [tool-parse] unread args for '{s}' → empty object ({s} at byte {d} of {d})\n", .{ name, reason, diag.getByteOffset(), args.len });
 }
 
 fn isJsonOutsideByte(c: u8) bool {
@@ -261,6 +276,7 @@ pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
 
         // Truncated call after `[ARGS]` (or unclosed `{`): salvage tool name with empty `{}` args.
         if (has_explicit_args or std.mem.startsWith(u8, after, "{")) {
+            if (bounded.len > 0) logUnreadArgs(allocator, name, bounded);
             const name_owned = try allocator.dupe(u8, name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, "{}");
