@@ -1265,11 +1265,14 @@ test "plugin tensor pair: overlapped steps change the temperature where the thou
             try p.end(o);
         } else {
             want = got.*;
-            try testing.expect(!std.mem.eql(u32, &said, &want));
+            // The first token of the answer already tells the two temperatures apart.
+            try testing.expectEqualSlices(u32, said[0 .. close + 1], want[0 .. close + 1]);
+            try testing.expect(want[close + 1] != said[close + 1]);
             try p.loop.overlap(&p.peer);
         }
         try p.end(s);
     }
+    try testing.expect(p.overlapped > limit);
 }
 
 // Bar: a rank whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.
