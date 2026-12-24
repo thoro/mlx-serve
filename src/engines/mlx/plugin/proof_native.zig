@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const env = @import("../../../env.zig");
 const driver = @import("driver.zig");
 const distributed = @import("../cluster/distributed.zig");
@@ -27,6 +28,7 @@ const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const interleave = @import("../prefill_interleave.zig");
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const settle = @import("settle.zig");
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
 
@@ -281,7 +283,9 @@ const Pair = struct {
     tables: [2]abi.ModelTable = undefined,
     loop: distributed.TensorLoopback = undefined,
     peer: distributed.Peer = undefined,
-    calls: [2]std.ArrayList(struct { kind: Kind, asked: u64 }) = @splat(.empty),
+    calls: [2]std.ArrayList(struct { kind: Kind, asked: u64, ablated: bool }) = @splat(.empty),
+    /// What `start` runs a request under.
+    ablation: ?ablation_req.Request = null,
     /// What a verify returned for each request, until its finish: every rank must have evaluated it by then.
     logits: [2][8]mlx.mlx_array = @splat(@splat(.{ .ctx = null })),
     /// The rank whose next round fails, and the one whose next round keeps nothing (a group's: for its last request).
@@ -371,8 +375,11 @@ const Pair = struct {
         inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |s| h.update(std.mem.sliceAsBytes(s.slice()));
         inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p }) |v| h.update(std.mem.asBytes(&v));
         if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
+        var table: distributed.AblatedRank = .{};
+        try table.keep(f.ablation);
+        h.update(table.buf[0..table.len]);
         const at = p.calls[rank].items.len;
-        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final() });
+        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final(), .ablated = f.ablation != null });
         if (rank == 0 and (p.calls[1].items.len <= at or !std.meta.eql(p.calls[0].items[at], p.calls[1].items[at]))) return error.RanksDiffer;
         return rank;
     }
@@ -396,9 +403,26 @@ const Pair = struct {
         return n;
     }
 
+    fn countAblated(p: *const Pair, kind: Kind) usize {
+        var n: usize = 0;
+        for (p.calls[0].items) |c| n += @intFromBool(c.kind == kind and c.ablated);
+        return n;
+    }
+
+    /// Both loads serve ablation; `rows` layers over the fixture's width, for the caller to free.
+    fn ablates(p: *Pair, rows: usize) ![]f32 {
+        for (&p.b) |*b| {
+            b.xfm.config.plugin.?.parsed.caps.ablation = true;
+            b.xfm.config.plugin.?.parsed.caps.ablation_layers = true;
+        }
+        const table = try testing.allocator.alloc(f32, rows * p.b[0].xfm.config.hidden_size);
+        for (table, 1..) |*v, i| v.* = @floatFromInt(i);
+        return table;
+    }
+
     fn start(p: *Pair, native: bool, sampling: SamplingParams, stops: []const u32) !*Slot {
         const a = testing.allocator;
-        const s = try Slot.init(a, io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = stops, .max_tokens = 64, .enable_mtp = native }, .dense);
+        const s = try Slot.init(a, io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = stops, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
         errdefer s.deinit();
         var tok: Tokenizer = undefined; // never read by the Generator
         s.legacy_gen = try Generator.initWithOptions(io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, stops, .{ .mtp_enabled = native, .ctx = s.ctx });
@@ -1330,6 +1354,78 @@ test "plugin native drafter: a tensor pair groups sampled and greedy requests" {
         for (pairs) |x| try p.end(x);
         try testing.expectEqual(0, p.count(.batched));
     }
+}
+
+// Bar: an ablated request's prompt, whole rounds and verifies run under rank zero's own table on the worker, byte for
+// byte (`note`), beside plain requests that draft as a group. No group round takes an ablated one, on any rank.
+test "plugin native drafter: a tensor pair ablates a request's rounds alike on both ranks" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    for ([_]bool{ false, true }) |split| {
+        var p: Pair = undefined;
+        try p.openWith(.{ 1, 1 }, @splat(&paired_groups));
+        defer p.close();
+        p.declines = split;
+        const rows = try p.ablates(4);
+        defer testing.allocator.free(rows);
+        const half = rows.len / 2;
+        var want: [48]u32 = undefined;
+        try p.direct(&want);
+        p.paced = true;
+        const greedy: SamplingParams = .{ .temperature = 0 };
+        var s: [4]*Slot = undefined;
+        p.ablation = .{ .direction = rows[0..half], .read = rows[half..], .rows = 2, .sites = abi.ablation_site_attn, .strength = 0.5, .key = 7 };
+        s[0] = try p.start(true, greedy, &.{});
+        p.ablation = .{ .direction = rows[0 .. half / 2], .strength = 1, .key = 9, .prefix = .shared };
+        s[1] = try p.start(true, .{ .temperature = 1, .top_p = 1e-6, .seed = 5 }, &.{});
+        p.ablation = null;
+        for (s[2..]) |*x| x.* = try p.start(true, greedy, &.{});
+        try testing.expect(p.countAblated(.forward) > 0);
+        for (0..3) |_| try p.tick(.main);
+        try testing.expectEqual(3, p.countAblated(.step));
+        try testing.expectEqual(3, p.countAblated(.step_group));
+        try testing.expectEqual(@as(usize, if (split) 3 else 0), p.countAblated(.verify));
+        // The plain two, each noted once a group call.
+        try testing.expectEqual(3 + 2 * 3, p.count(.step_group));
+        try testing.expectEqual(@as(usize, if (split) 2 * 3 else 0), p.count(.verify_group));
+
+        const x = &p.b[0].xfm;
+        const mixed = [_]*ForwardCtx{ &s[0].legacy_gen.?.ctx, &s[2].legacy_gen.?.ctx };
+        const asks: [2]driver.RoundAsk = @splat(.{ .cap = 3 });
+        const calls = p.calls[1].items.len;
+        var whole: [2]abi.Round = undefined;
+        var open: [2]driver.Verified = undefined;
+        try testing.expectError(error.PluginForwardUnsupported, driver.nativeStepGroup(x, &mixed, &.{ 1, 1 }, &asks, &whole));
+        try testing.expectError(error.PluginForwardUnsupported, driver.nativeVerifyGroup(x, &mixed, &.{ 1, 1 }, &asks, &open));
+        try testing.expect(p.peer.ready and p.calls[1].items.len == calls);
+        for (s) |y| {
+            try Pair.expectTokens(&want, y);
+            try p.end(y);
+        }
+    }
+}
+
+// Bar: an ablated request that comes while a verify is open ends the group, as any message out of turn does.
+test "plugin native drafter: a tensor pair's worker takes no ablation between a verify and its finish" {
+    var p: Pair = undefined;
+    try p.open(.{ 1, 1 });
+    defer p.close();
+    const rows = try p.ablates(1);
+    defer testing.allocator.free(rows);
+    var want: [8]u32 = undefined;
+    try p.direct(&want);
+    const s = try p.start(true, .{ .temperature = 0 }, &.{});
+    const x = &p.b[0].xfm;
+    (try driver.nativeVerify(x, &s.legacy_gen.?.ctx, want[0], .{ .cap = 3 })).free();
+    var other = s.ctx;
+    other.plugin_slot = 0;
+    other.ablation = .{ .direction = rows, .strength = 1, .key = 9 };
+    const id = settle.slotId(x.plugin.?, &other);
+    try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.worker_error);
+    try testing.expect(p.peer.failed and !p.peer.ready and !p.loop.worker.states.contains(id));
+    _ = p.sch.decoding.pop();
+    releasePluginSlot(s);
+    s.deinit();
 }
 
 // Bar: a rank without the group hooks, or with others than rank zero's, keeps the pair at one request a round: a request
