@@ -3741,12 +3741,23 @@ test "plugin driver: a recurrent model's native round starts at moe_seq_offset a
             out.round = .{ .n = 3, .accepted = 2, .next_token = 9, .rows = 3, .position = f.positions.slice()[0] + 3 };
             return .ok;
         }
+        fn stepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return step(mp, &fs[0], &outs[0]);
+        }
+        fn verify(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{ 1, 1 }, 2, .float32).ctx };
+            out.round = .{ .n = 1, .rows = 1, .position = f.positions.slice()[0] };
+            return .ok;
+        }
+        fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return verify(mp, &fs[0], &outs[0]);
+        }
         fn finish(_: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             // `t1` and the kept drafts after the verify that started at 15
             out.round = .{ .position = 15 + 1 + accepted };
             return .ok;
         }
-        const drafter: abi.NativeDrafter = .{ .step = &step, .finish = &finish };
+        const drafter: abi.NativeDrafter = .{ .step = &step, .step_group = &stepGroup, .verify = &verify, .verify_group = &verifyGroup, .finish = &finish };
         const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
         const cache: abi.CacheHooks = .{};
         const weights: abi.WeightHooks = .{};
@@ -3765,6 +3776,18 @@ test "plugin driver: a recurrent model's native round starts at moe_seq_offset a
     kv.step = 0;
     var off: usize = 12;
     var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var grouped: [1]Verified = undefined;
+    try nativeVerifyGroup(&x, &.{&ctx}, &.{5}, &.{.{ .cap = 4 }}, &grouped);
+    for ([_]Verified{ grouped[0], try nativeVerify(&x, &ctx, 5, .{ .cap = 4 }) }) |v| {
+        defer _ = mlx.mlx_array_free(v.logits);
+        try t.expectEqual(@as(u64, 12), v.round.position);
+    }
+    var got: [1]abi.Round = undefined;
+    try nativeStepGroup(&x, &.{&ctx}, &.{5}, &.{.{ .cap = 4 }}, &got);
+    try t.expectEqual(@as(u64, 15), got[0].position);
+    try t.expectEqual(@as(usize, 15), kv.step);
+    kv.step = 0;
+    off = 12;
     const r = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     try t.expectEqual(@as(u64, 15), r.position);
     try t.expectEqual(@as(usize, 15), kv.step);
