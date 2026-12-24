@@ -436,6 +436,7 @@ fn overlappedTick(xfm: *Transformer, batch: []*Slot, ctxs: []const *ForwardCtx, 
         const gen = &slot.legacy_gen.?;
         // A penalty counts the token before the draw, as on the plain tick.
         try gen.generated_ids.append(slot.allocator, gen.next_token_id);
+        gen.syncThinkingTemperatureCommitted();
         params[i] = gen.sampling;
         rows[i] = gen.penalizedLogits(&penalized[i], gen.pending_logits);
     }

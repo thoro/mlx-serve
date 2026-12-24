@@ -192,7 +192,11 @@ pub const Caps = packed struct(u64) {
     /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
     /// rank zero's draft steps in order. The host binds no sidecar drafter there.
     tensor_drafts: bool = false,
-    _: u20 = 0,
+    /// On a tensor group every one-row decode step, `Mode.decode` and `Mode.batched_rows`, may bring its ids in
+    /// `Forward.ids`, still being computed, on every rank. The forward builds its graph and returns without reading any
+    /// of it: the host submits the step while the one before it runs.
+    tensor_lazy_ids: bool = false,
+    _: u19 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1727,9 +1731,15 @@ test "abi plugin: an older plugin's caps word ends at tensor_media, and reads te
 }
 
 test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "tensor_lazy_ids"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
     try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_drafts, and reads tensor_lazy_ids unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_lazy_ids") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_lazy_ids")) - 1);
+    try testing.expect(older.tensor_drafts and !older.tensor_lazy_ids);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
