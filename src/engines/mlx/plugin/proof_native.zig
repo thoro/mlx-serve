@@ -290,6 +290,8 @@ const Pair = struct {
     /// The rank whose next group finish fails, and whether `step_group` refuses every round.
     fails_finish: ?usize = null,
     declines: bool = false,
+    /// Rank zero's steps whose ids came in the graph.
+    overlapped: usize = 0,
     /// Requests keep the engine's round policy, without which none joins a group round.
     paced: bool = false,
     model: LoadedModel = undefined,
@@ -371,6 +373,12 @@ const Pair = struct {
         inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |s| h.update(std.mem.sliceAsBytes(s.slice()));
         inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p }) |v| h.update(std.mem.asBytes(&v));
         if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
+        if (f.ids.ctx != null) {
+            const ids: mlx.mlx_array = .{ .ctx = f.ids.ctx };
+            try mlx.check(mlx.mlx_array_eval(ids));
+            h.update(std.mem.sliceAsBytes((mlx.mlx_array_data_int32(ids) orelse return error.NoIds)[0..mlx.mlx_array_size(ids)]));
+            if (rank == 0) p.overlapped += 1;
+        }
         const at = p.calls[rank].items.len;
         try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final() });
         if (rank == 0 and (p.calls[1].items.len <= at or !std.meta.eql(p.calls[0].items[at], p.calls[1].items[at]))) return error.RanksDiffer;
@@ -434,6 +442,7 @@ const Pair = struct {
             },
             .interleaved => _ = interleave.interleaveDecodeTick(&p.sch),
         }
+        if (p.loop.worker_error) |e| return e;
         for (p.sch.decoding.items) |s| {
             if (s.error_code) |e| {
                 std.debug.print("request failed: {s}\n", .{e});
@@ -1132,11 +1141,23 @@ test "plugin native drafter: a tensor pair's sampled rounds end at rank zero's c
 // another prompt's chunks, and drafts again once alone; both streams stay the direct decode's across the switches. A
 // drafter on one device keeps its rounds between chunks.
 test "plugin native drafter: a tensor pair's drafter yields to batched decode and comes back" {
+    try yieldsAndReturns(false);
+}
+
+// Bar: the same with overlapped steps. The two join with a step of their own, and the first round alone again starts at
+// the caches' end: the tick before it sends the token already in them.
+test "plugin native drafter: a tensor pair drafts again after an overlapped step" {
+    try yieldsAndReturns(true);
+}
+
+fn yieldsAndReturns(overlap: bool) !void {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
     var p: Pair = undefined;
     try p.open(.{ 1, 1 });
     defer p.close();
+    if (overlap) try p.loop.overlap(&p.peer);
+    const extra: usize = @intFromBool(overlap);
     var want: [40]u32 = undefined;
     try p.direct(&want);
     const x = &p.b[0].xfm;
@@ -1154,14 +1175,65 @@ test "plugin native drafter: a tensor pair's drafter yields to batched decode an
         try testing.expectEqual(steps + 2, p.count(.step));
         for (0..4) |_| try p.tick(kind);
         try testing.expectEqual(steps + 2, p.count(.step));
-        try testing.expectEqual(batched + 4, p.count(.batched));
+        try testing.expectEqual(batched + 4 + extra, p.count(.batched));
         try Pair.expectTokens(&want, second);
         try p.end(second);
         for (0..3) |_| try p.tick(kind);
-        try testing.expectEqual(steps + 5, p.count(.step));
+        try testing.expectEqual(steps + 5 - extra, p.count(.step));
         try Pair.expectTokens(&want, first);
         try p.end(first);
     }
+}
+
+// Bar: with overlapped steps, alone and together, each request sends the tokens it sends without them while others join,
+// meet a stop id, are cancelled or reach their limit; the ranks run the same steps on the same ids and stand level.
+test "plugin tensor pair: overlapped steps leave every request its own tokens" {
+    var p: Pair = undefined;
+    try p.open(.{ 0, 0 });
+    defer p.close();
+    const limit = 30;
+    const laws = [3]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 1, .seed = 11 }, .{ .temperature = 0, .presence_penalty = 50 } };
+    var want: [3][limit]u32 = undefined;
+    for (laws, &want) |law, *w| {
+        const s = try p.start(false, law, &.{});
+        while (s.legacy_gen.?.generated_ids.items.len < limit) try p.tick(.main);
+        w.* = s.legacy_gen.?.generated_ids.items[0..limit].*;
+        try p.end(s);
+    }
+    try testing.expectEqual(0, p.overlapped);
+    // The sampled request ends at a token it has not sent before, a few ticks after it joins.
+    const at = for (5..limit) |i| {
+        if (std.mem.indexOfScalar(u32, want[1][0..i], want[1][i]) == null) break i;
+    } else return error.NoStopInStream;
+
+    try p.loop.overlap(&p.peer);
+    const s0 = try p.start(false, laws[0], &.{});
+    s0.max_tokens = limit;
+    s0.legacy_gen.?.max_tokens = limit;
+    for (0..3) |_| try p.tick(.main);
+    const s1 = try p.start(false, laws[1], &.{want[1][at]});
+    for (0..2) |_| try p.tick(.main);
+    const s2 = try p.start(false, laws[2], &.{});
+    while (!s1.finished) try p.tick(.main);
+    try testing.expectEqualStrings("stop", s1.finish_reason);
+    try testing.expectEqualSlices(u32, want[1][0..at], s1.legacy_gen.?.generated_ids.items);
+    try p.end(s1);
+    try p.tick(.main);
+    s2.cancelled.store(true, .release);
+    try p.tick(.main);
+    try Pair.expectTokens(&want[2], s2);
+    try p.end(s2);
+    const s3 = try p.start(false, laws[2], &.{});
+    while (!s0.finished) try p.tick(.main);
+    try testing.expectEqualStrings("length", s0.finish_reason);
+    try testing.expectEqualSlices(u32, &want[0], s0.legacy_gen.?.generated_ids.items);
+    // Nothing is forwarded past the last token.
+    try testing.expectEqual(Pair.prompt.len + limit, s0.cache.step);
+    try p.end(s0);
+    while (s3.legacy_gen.?.generated_ids.items.len < limit) try p.tick(.main);
+    try testing.expectEqualSlices(u32, &want[2], s3.legacy_gen.?.generated_ids.items);
+    try p.end(s3);
+    try testing.expect(p.overlapped > limit and p.peer.ready);
 }
 
 // Bar: a rank whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.

@@ -8,6 +8,8 @@ const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const Transformer = transformer_mod.Transformer;
 const ForwardCtx = transformer_mod.ForwardCtx;
+const driver = @import("../plugin/driver.zig");
+const lazy_draw = @import("../sampling/lazy.zig");
 const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
@@ -82,6 +84,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // already-emitted token, corrupting any stream whose slot joined a
     // batch mid-generation (tests/test_batched_transition.sh). Slots that
     // finish during the drain are excluded from the batch.
+    const overlaps = overlapsSteps(xfm_ptr, active);
     const live = try allocator.alloc(*Slot, N);
     defer allocator.free(live);
     var live_n: usize = 0;
@@ -94,7 +97,20 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if (gen.sampling.constraint != null and gen.has_pending_logits) {
+        if (overlaps) {
+            // The serial step sends a request's last token without a forward.
+            if (gen.max_tokens - gen.step == 1) {
+                try runSingleDecodeTick(sch, slot);
+                continue;
+            }
+            if (gen.has_pending_logits) {
+                try gen.resolvePendingToken();
+                if (try gen.checkStop()) {
+                    finishSlot(sch, slot, gen.finish_reason);
+                    continue;
+                }
+            }
+        } else if (gen.sampling.constraint != null and gen.has_pending_logits) {
             // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
             const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
@@ -176,6 +192,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         for (batch) |s| try runSingleDecodeTick(sch, s);
         return;
     }
+    if (overlaps) return overlappedTick(xfm_ptr, batch, ctxs, rope_offsets);
     var want_hidden = false;
     for (batch) |slot| {
         want_hidden = want_hidden or slot.mtp_plain_tick;
@@ -391,6 +408,91 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
         _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
+    }
+}
+
+/// Whether this tick submits its step while the last one runs. A constraint's mask is built from the token before it.
+fn overlapsSteps(xfm: *const Transformer, active: []*Slot) bool {
+    const b = xfm.plugin orelse return false;
+    if (!b.overlaps()) return false;
+    for (active) |slot| if (slot.legacy_gen) |*g| {
+        if (g.sampling.constraint != null) return false;
+    };
+    return true;
+}
+
+/// One token for each of `batch` on a tensor group whose steps overlap. Between ticks a slot stands as after a serial
+/// `next()`: its cache holds `next_token_id`, not yet checked or sent, and `pending_logits` follow it.
+fn overlappedTick(xfm: *Transformer, batch: []*Slot, ctxs: []const *ForwardCtx, positions: []u32) !void {
+    const n = batch.len;
+    try seedPending(xfm, batch, ctxs, positions);
+    var params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
+    var rows: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+    var penalized: [MAX_BATCH_GROUP]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (penalized[0..n]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (batch, 0..) |slot, i| {
+        const gen = &slot.legacy_gen.?;
+        // A penalty counts the token before the draw, as on the plain tick.
+        try gen.generated_ids.append(slot.allocator, gen.next_token_id);
+        params[i] = gen.sampling;
+        rows[i] = gen.penalizedLogits(&penalized[i], gen.pending_logits);
+    }
+    const drawn = try lazy_draw.drawRows(rows[0..n], params[0..n], xfm.s);
+    defer _ = mlx.mlx_array_free(drawn);
+    // Out in its own batch: the read below then waits for the draw, not for the step built on it.
+    const vec = mlx.mlx_vector_array_new_value(drawn);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_async_eval(vec));
+    const next = try driver.forwardBatchedIds(xfm, xfm.plugin.?, drawn, ctxs, positions);
+    defer xfm.allocator.free(next);
+    for (batch, next) |slot, row| {
+        const gen = &slot.legacy_gen.?;
+        _ = mlx.mlx_array_free(gen.pending_logits);
+        gen.pending_logits = row;
+        slot.moe_seq_offset += 1;
+    }
+    var ids: [MAX_BATCH_GROUP]i32 = undefined;
+    try lazy_draw.readRows(ids[0..n], drawn);
+    for (batch, ids[0..n], params[0..n]) |slot, id, p| {
+        const gen = &slot.legacy_gen.?;
+        const emit = gen.next_token_id;
+        gen.advanceStep(1);
+        gen.sampling.draw = p.draw;
+        gen.next_token_id = @intCast(id);
+        if (emit != 0) slot.was_pad_only = false;
+        if (!batchedTickAction(slot.cancelled.load(.acquire)).publish) continue;
+        slot.pushToken(emit);
+        slot.completion_tokens = gen.completion_tokens;
+    }
+}
+
+/// Forwards the token of each slot that joins with it outside its cache; the others' steps are in flight already.
+fn seedPending(xfm: *Transformer, batch: []*Slot, ctxs: []const *ForwardCtx, positions: []u32) !void {
+    var fresh: [MAX_BATCH_GROUP]usize = undefined;
+    var tokens: [MAX_BATCH_GROUP]u32 = undefined;
+    var fresh_ctxs: [MAX_BATCH_GROUP]*ForwardCtx = undefined;
+    var at: [MAX_BATCH_GROUP]u32 = undefined;
+    var n: usize = 0;
+    for (batch, 0..) |slot, i| {
+        const gen = &slot.legacy_gen.?;
+        if (gen.has_pending_logits) continue;
+        fresh[n] = i;
+        tokens[n] = gen.next_token_id;
+        fresh_ctxs[n] = ctxs[i];
+        at[n] = positions[i];
+        n += 1;
+    }
+    if (n == 0) return;
+    const rows = try driver.forwardBatched(xfm, xfm.plugin.?, tokens[0..n], fresh_ctxs[0..n], at[0..n], null);
+    defer xfm.allocator.free(rows);
+    for (fresh[0..n], rows) |i, row| {
+        const gen = &batch[i].legacy_gen.?;
+        gen.pending_logits = row;
+        gen.has_pending_logits = true;
+        batch[i].moe_seq_offset += 1;
+        positions[i] += 1;
     }
 }
 

@@ -101,6 +101,12 @@ pub const Bound = struct {
         };
     }
 
+    /// Rank 0 of a tensor group whose decode steps overlap.
+    pub fn overlaps(b: *const Bound) bool {
+        const p = b.dist_peer orelse return false;
+        return p.overlap != null;
+    }
+
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
         return layer < b.kinds.len and switch (b.kinds[layer]) {
@@ -1588,6 +1594,16 @@ fn forwardDistTensor(
     captured: []abi.Array,
     s: mlx.mlx_stream,
 ) !void {
+    var f_tp = f.*;
+    // The drain below evaluates the step at once: host work deferred past it would land after its reads.
+    f_tp.defer_host = false;
+    if (f_tp.logits == .none) f_tp.want_hidden = true;
+    if (peer.overlap != null and f.mode == .decode and f.rows == 1 and !f.prefill) {
+        f_tp.tokens = .{};
+        f_tp.ids = .{ .ctx = token_ids.ctx };
+        f_tp.media = .{};
+        return callTensor(b, peer, &f_tp, out, captured, s);
+    }
     const n: usize = @intCast(f.rows);
     var stack_toks: [256]u32 = undefined;
     const toks: []u32 = if (n <= stack_toks.len) stack_toks[0..n] else try a.alloc(u32, n);
@@ -1604,12 +1620,8 @@ fn forwardDistTensor(
     const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
     for (0..n) |i| toks[i] = @intCast(ptr[i]);
 
-    var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
-    // The drain below evaluates the step at once: host work deferred past it would land after its reads.
-    f_tp.defer_host = false;
-    if (f_tp.logits == .none) f_tp.want_hidden = true;
     var media: Array = .{};
     defer if (media.ctx != null) {
         _ = mlx.mlx_array_free(media);
@@ -1621,7 +1633,7 @@ fn forwardDistTensor(
         f_tp.media = .{ .ctx = media.ctx };
         f_tp.media_offset = 0;
     }
-    try callTensor(b, peer, &f_tp, out, captured);
+    try callTensor(b, peer, &f_tp, out, captured, s);
 }
 
 /// The rows of the request's `[1, n, hidden]` media from `offset` on that this step's placeholders take, `[1, k, hidden]`
@@ -1634,12 +1646,20 @@ fn stepMediaRows(config: *const ModelConfig, toks: []const u32, media: Array, of
     return @import("../../../sdk/bases/tp.zig").sliceAxisMaterialized(media, 1, @intCast(offset), @intCast(offset + k), s);
 }
 
-pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
+/// One step on a tensor rank, `peer` on rank zero. A step on lazy ids is submitted, any other one also awaited.
+pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array, s: mlx.mlx_stream) !void {
     if (peer) |p| try distributed.broadcastPluginTpStep(p, f);
     if (b.host_prefix) |h| if (f.slots.len == 1) h.reach(f.slots.slice()[0], @ptrCast(@alignCast(f.caches.slice()[0].?)), f.positions.slice()[0]);
     // The workers are in this step now: a failure here can strand them in a collective.
     errdefer if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
-    const v = b.table.forward(b.model, f, out);
+    var step = f.*;
+    const lazy = f.ids.ctx != null;
+    const shared: Array = if (lazy and peer != null) try distributed.stepIds(&peer.?.overlap.?, .{ .ctx = f.ids.ctx }, f.slots.len, s) else .{};
+    defer if (shared.ctx != null) {
+        _ = mlx.mlx_array_free(shared);
+    };
+    if (shared.ctx != null) step.ids = .{ .ctx = shared.ctx };
+    const v = b.table.forward(b.model, &step, out);
     if (!v.isOk()) {
         freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -1648,6 +1668,7 @@ pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forwa
     errdefer freeOut(out, captured);
     // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
     // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
+    // An overlapped step is submitted here even if its result is dropped: every rank runs its collectives in order.
     {
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
@@ -1656,7 +1677,7 @@ pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forwa
         for (captured) |c| if (c.ctx != null) {
             _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = c.ctx });
         };
-        if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
+        if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(if (lazy) mlx.mlx_async_eval(eval_vec) else mlx.mlx_eval(eval_vec));
     }
 }
 
@@ -2683,7 +2704,16 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
 }
 
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
-    const n = next_tokens.len;
+    return forwardRows(xfm, b, next_tokens, .{}, ctxs, rope_offsets, hidden_rows);
+}
+
+/// `forwardBatched` on ids still being drawn (`Bound.overlaps`): the rows come back submitted, not evaluated.
+pub fn forwardBatchedIds(xfm: *Transformer, b: *Bound, ids: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32) ![]Array {
+    return forwardRows(xfm, b, &.{}, ids, ctxs, rope_offsets, null);
+}
+
+fn forwardRows(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ids: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
+    const n = ctxs.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
     var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
     var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
@@ -2712,6 +2742,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .row_exact = xfm.config.dflash_bound,
         .rows = 1,
         .tokens = .of(next_tokens),
+        .ids = .{ .ctx = ids.ctx },
         .slots = .of(slot_ids[0..n]),
         .positions = .of(positions[0..n]),
         .defer_host = b.dist_peer == null and settle.defersHost(xfm),
@@ -2726,7 +2757,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         defer intree.leaveBatch();
         if (b.dist_peer) |peer| {
             if (peer.mode != .tensor or peer.tensor_slots <= 1) return error.PluginForwardUnsupported;
-            try callTensor(b, peer, &f, &out, &.{});
+            try callTensor(b, peer, &f, &out, &.{}, xfm.s);
         } else {
             const v = b.table.forward(b.model, &f, &out);
             if (!v.isOk()) {
@@ -3299,7 +3330,7 @@ const PrefixRanks = struct {
     /// One step of the generations in `gens`, each at its position, through rank zero's own driver.
     fn step(r: *PrefixRanks, gens: []const u32, at: []const u32, tokens: []const u32) !void {
         var out: abi.ForwardOut = .{};
-        try callTensor(&r.bounds[0], &r.peer, &.{ .mode = if (gens.len > 1) .batched_rows else if (tokens.len > 1) .prefill else .decode, .rows = @intCast(tokens.len / gens.len), .tokens = .of(tokens), .slots = .of(gens), .positions = .of(at) }, &out, &.{});
+        try callTensor(&r.bounds[0], &r.peer, &.{ .mode = if (gens.len > 1) .batched_rows else if (tokens.len > 1) .prefill else .decode, .rows = @intCast(tokens.len / gens.len), .tokens = .of(tokens), .slots = .of(gens), .positions = .of(at) }, &out, &.{}, r.xs[0].s);
     }
     /// Every rank's plugin and both workers' own counts have `gen` at `pos`.
     fn expectAt(r: *PrefixRanks, gen: u32, pos: usize) !void {
@@ -3421,7 +3452,7 @@ const HostRanks = struct {
         var at = slotFor(&h.r.xs[0], &h.slot.ctx);
         var out: abi.ForwardOut = .{};
         defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len > 1) .prefill else .decode, .prefill = tokens.len > 1, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len > 1) .prefill else .decode, .prefill = tokens.len > 1, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{}, h.r.xs[0].s);
     }
     fn answers(h: *const HostRanks) [3]f32 {
         return .{ h.models[0].answer, h.models[1].answer, h.models[2].answer };
