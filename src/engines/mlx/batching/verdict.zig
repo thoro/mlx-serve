@@ -828,6 +828,15 @@ test "dist: tensor batch admission and startup require opt-in and pipelines stay
     try testing.expect(xfm.moduleSpecWiring() and plugin_driver.nativeDrafter(xfm) == null);
     peer.tensor_slots = dist.tensorSlots(binding.parsed.caps, 1);
     try testing.expect(peer.tensor_slots == 1 and slotExclusiveDecode(slot));
+
+    // A drafter without batched decode names its one generation and stays single-flight.
+    binding.parsed.caps = .{ .batches_decode = true };
+    try testing.expectEqual(0, dist.liveSlots(&xfm.config, 3));
+    binding.parsed.caps.tensor_drafts = true;
+    try testing.expectEqual(0, dist.liveSlots(&xfm.config, 3));
+    binding.parsed.spec.native_stages = 1;
+    peer.tensor_slots = dist.liveSlots(&xfm.config, 3);
+    try testing.expect(peer.tensor_slots == 1 and slotExclusiveDecode(slot));
 }
 
 test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad-waste splits" {

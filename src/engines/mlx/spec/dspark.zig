@@ -555,7 +555,9 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    // Alone on a tensor group, a greedy request has `step`; a sampled one's split round would gather whole rows of logits.
+    const has_step = !self.dspark_stochastic and plugin_driver.tensorDrafts(self.xfm);
+    if (!is_timing and !is_keyed and !is_typical and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
             if (try contextCopy(self, allocator, budget)) |match| copy_slice = match.draft;
