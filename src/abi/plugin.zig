@@ -195,7 +195,10 @@ pub const Caps = packed struct(u64) {
     /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
     /// has layers or names its writes.
     ablation_layers: bool = false,
-    _: u19 = 0,
+    /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
+    /// rank zero's draft steps in order. The host binds no sidecar drafter there.
+    tensor_drafts: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1696,9 +1699,16 @@ test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and re
 
 test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, and reads tensor_follows_verify unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_follows_verify") + 1, @bitOffsetOf(Caps, "ablation_layers"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "tensor_drafts"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_follows_verify")) - 1);
     try testing.expect(older.experts_stream_prefetch and !older.tensor_follows_verify);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
+    try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
