@@ -1549,6 +1549,10 @@ pub const DistOps = extern struct {
 /// ones on a rank, drafts for one request at a time: it drafts while it decodes alone and joins `Mode.batched_rows` while
 /// it has company. `step_group` refuses a round it does not serve with `.unsupported`, on every rank alike and before any
 /// collective; the host then splits it. A sampled request alone comes as a `step_group` of one, a greedy one as `step`.
+///
+/// With `Caps.ablation`, `Forward.ablation` holds the same table on every rank, in a draft round's `step`, `step_group`
+/// of one and `verify` too; an ablated request joins no group round. The host refuses one on the group of a plugin with
+/// neither `Caps.tensor_batched` nor a `NativeDrafter` there.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
