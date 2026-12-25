@@ -3226,11 +3226,13 @@ const PrefixRanks = struct {
     }
 };
 
-/// `PrefixRanks` over a model that keeps nothing itself: its answer reads every row of the host's KV cache and, in
-/// `recurrent`, a state no cut brings back.
+/// `PrefixRanks` over a model that keeps nothing itself: its answer reads every row of the host's KV cache, or the last
+/// `window` of a ring, and, in `recurrent`, a state no cut brings back.
 const HostRanks = struct {
+    const ring = 64;
     const Model = struct {
         scale: f32,
+        window: u32 = 0,
         answer: f32 = 0,
 
         fn forward(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
@@ -3246,16 +3248,19 @@ const HostRanks = struct {
             const k = mlx.mlx_array_new_data(&rows, &.{ 1, 1, @intCast(f.rows), 1 }, 4, .float32);
             defer _ = mlx.mlx_array_free(k);
             var view: abi.KvView = .{};
-            if (!cache_ops.ops.append(at, 0, .{ .ctx = k.ctx }, .{ .ctx = k.ctx }, 0, .{ .ctx = s.ctx }, &view).isOk()) return error.Append;
+            const row: abi.Array = .{ .ctx = k.ctx };
+            const appended = if (self.window > 0) cache_ops.ops.append_ring(at, 0, row, row, self.window, self.window, ring, .{ .ctx = s.ctx }, &view) else cache_ops.ops.append(at, 0, row, row, 0, .{ .ctx = s.ctx }, &view);
+            if (!appended.isOk()) return error.Append;
             defer cache_ops.ops.release(&view);
             var flat = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(flat);
             try mlx.check(mlx.mlx_contiguous(&flat, .{ .ctx = view.k.ctx }, false, s));
             try mlx.check(mlx.mlx_array_eval(flat));
             const held = mlx.mlx_array_data_float32(flat).?[0..mlx.mlx_array_size(flat)];
-            if (held.len != f.positions.slice()[0] + f.rows) return error.WrongRows;
+            const n = f.positions.slice()[0] + f.rows;
+            if (held.len != if (self.window > 0) @min(n, self.window) else n) return error.WrongRows;
             self.answer = 0;
-            for (held, 1..) |v, i| self.answer += v * @as(f32, @floatFromInt(i % 7));
+            for (held, n - held.len + 1..) |v, i| self.answer += v * @as(f32, @floatFromInt(i % 7));
             const slot: *cache_ops.Slot = @ptrCast(@alignCast(at.?));
             if (slot.ssm.len == 0) return;
             const old: mlx.mlx_array = .{ .ctx = cache_ops.ops.state(at, 0, .ssm).ctx };
@@ -3326,7 +3331,8 @@ const HostRanks = struct {
         const restored = try h.r.request(&h.slot, hc);
         const tail: usize = if (h.recurrent) 31 else 1;
         const last = prompt.len - @min(prompt.len, tail);
-        if (last > restored) try h.step(restored, prompt[restored..last]);
+        var pos = restored;
+        while (pos < last) : (pos = @min(last, pos + 64)) try h.step(pos, prompt[pos..@min(last, pos + 64)]);
         try h.step(@max(last, restored), prompt[@max(last, restored)..]);
         return restored;
     }
@@ -3443,6 +3449,42 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
         try t.expectEqual(answers[0], answers[1]);
         try t.expectEqual(after[0], after[1]);
     };
+}
+
+test "tensor prefix cuts a host model's saved prompt as far as its ring still holds the window, on every rank" {
+    const t = std.testing;
+    const window = 8;
+    var first: [300]u32 = undefined;
+    for (&first, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    // The ring dropped its first 192 rows.
+    for ([_]usize{ 192 + window, 192 + window - 1 }, [_]usize{ 192 + window, 0 }) |shared, kept| {
+        var other: [310]u32 = undefined;
+        for (&other, 0..) |*id, i| id.* = if (i < shared) first[i] else @intCast(300 + i);
+        var answers: [2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, warm| {
+            var h: HostRanks = .{ .recurrent = false };
+            for (&h.models) |*m| m.window = window;
+            try h.init(0);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (warm) {
+                _ = try h.read(&first, &hc);
+                try t.expect(try h.r.commit(&h.slot));
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            const restored = try h.read(&other, &hc);
+            answer.* = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            try t.expectEqual(if (warm) kept else 0, restored);
+            if (!warm) continue;
+            // Cut or not, the saved prompt still serves its own next turn.
+            const again = try h.read(&first, &hc);
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            try t.expectEqual(first.len - 1, again);
+        }
+        try t.expectEqual(answers[0], answers[1]);
+    }
 }
 
 test "tensor prefix lets a host model's one live request step back over drafts that missed" {
