@@ -44,11 +44,11 @@ const Snapshot = struct {
         a.destroy(snap);
     }
 
-    /// KV rows can be dropped off the end. A recurrent state or a ring stands only where it was taken.
+    /// KV rows can be dropped off the end, a ring's while the window behind the cut is still there. A recurrent state
+    /// stands only where it was taken.
     fn holds(snap: *const Snapshot, pos: u64) bool {
         if (pos == snap.ids.len) return true;
-        for (snap.kv.entries) |e| if (e.window != 0) return false;
-        return pos > 0 and pos < snap.ids.len and snap.ssm.len == 0;
+        return pos > 0 and pos < snap.ids.len and pos >= snap.kv.ringFloor() and snap.ssm.len == 0;
     }
 
     fn bytes(snap: *const Snapshot) u64 {
