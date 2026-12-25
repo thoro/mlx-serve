@@ -146,6 +146,12 @@ pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_di
 const GroupShare = struct {
     group: @import("../cluster/distributed.zig").Group,
     avail: []const u64,
+
+    fn bytes(gs: ?GroupShare, dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64) !?u64 {
+        const dist = @import("../cluster/distributed.zig");
+        if (gs) |g| return dist.shareForRanks(g.group, config, whole, g.avail);
+        return dist.hostShare(dir, config, whole);
+    }
 };
 
 fn residentModelDiskBytesCore(
@@ -180,9 +186,13 @@ fn residentModelDiskBytesCore(
             }
         };
     }
+    // Let an exact rank bill read the headers once, before wholeFileBytes would read them for the fallback.
+    if (config.stream_experts_override == null and dist.pluginHasDist(config)) {
+        if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
+    }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
     const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
-    return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
+    return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
 fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
