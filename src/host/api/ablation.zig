@@ -15,6 +15,7 @@ const http_server = @import("../http/server.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const request_model = @import("request_model.zig");
 const AblationSetting = @import("../registry/model_settings.zig").AblationSetting;
+const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
 
 const manifest_format = "mlx-serve-ablation";
 const max_manifest_version = 2;
@@ -284,7 +285,7 @@ fn readRows(a: std.mem.Allocator, bytes: []const u8, name: []const u8, rows: u32
 /// The model a request runs on, as far as a profile cares.
 pub const Served = struct {
     hidden: u32,
-    /// The served plugin declares `Caps.ablation`.
+    /// The served plugin declares `Caps.ablation`, and every rank of its group can hold a request's tables (`ablates`).
     serves: bool,
     /// It declares `Caps.ablation_layers`.
     layers: bool = false,
@@ -404,7 +405,7 @@ pub fn forRequest(conn: *Conn, root: std.json.ObjectMap, lm: *LoadedModel) ?Refu
     const field = root.get("ablation") orelse return forModelSetting(conn, lm);
     const set = if (http_server.g_ablation) |*s| s else null;
     const config = lm.config orelse return bad("this model does not serve ablation").refused;
-    const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
+    const serves = ablates(config);
     // The pack's config is read only for a request that holds the key (`resolve` checks it first).
     const authorized = if (set) |s| if (conn.ablation_key) |k| s.keyMatches(k) else false else false;
     const served: Served = .{
@@ -443,9 +444,15 @@ pub fn resolveSetting(io: std.Io, lm: *LoadedModel, msg_buf: []u8) SettingOutcom
     return settingFor(&entry, if (http_server.g_ablation) |*g| g else null, servedFor(io, lm), msg_buf);
 }
 
+/// Tensor workers without slots keep nothing per request, so they would run an ablated one plain.
+fn ablates(config: *const ModelConfig) bool {
+    const pb = config.plugin orelse return false;
+    return pb.parsed.caps.ablation and config.dist_tensor_slots != 0;
+}
+
 fn servedFor(io: std.Io, lm: *LoadedModel) Served {
     const config = lm.config orelse return .{ .hidden = 0, .serves = false, .config_sha256 = null };
-    const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
+    const serves = ablates(config);
     return .{ .hidden = config.hidden_size, .serves = serves, .layers = serves and config.plugin.?.parsed.caps.ablation_layers, .config_sha256 = if (serves) modelDigest(io, lm) else null };
 }
 
@@ -766,6 +773,16 @@ test "ablation key file: mode, length and trim rules" {
     try testing.expect(std.c.symlink(path_z, link_z) == 0);
     try testing.expectError(error.NotRegular, readKey(a, link));
     try testing.expectError(error.Unreadable, readKey(a, "/nonexistent/key"));
+}
+
+test "ablation serves: a plugin that ablates, except on a tensor group whose workers hold no slots" {
+    var binding: @import("../../engines/mlx/plugin/config.zig").Binding = .{ .table = undefined };
+    var config: ModelConfig = .{ .plugin = &binding };
+    for ([_]bool{ true, true, true, false }, [_]?u32{ null, 1, 0, null }, [_]bool{ true, true, false, false }) |cap, slots, want| {
+        binding.parsed.caps.ablation = cap;
+        config.dist_tensor_slots = slots;
+        try testing.expectEqual(want, ablates(&config));
+    }
 }
 
 test "ablation model digest: hashed once per load, the cached value served after" {
