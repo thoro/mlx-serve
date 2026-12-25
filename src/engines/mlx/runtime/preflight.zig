@@ -287,11 +287,11 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again.
-pub fn availForLoad(registry: *model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+/// would be refused makes it let go first and the figure is read again. A tensor worker has no registry.
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = registry.releaseMediaSets(io);
+        const released = if (registry) |r| r.releaseMediaSets(io) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
