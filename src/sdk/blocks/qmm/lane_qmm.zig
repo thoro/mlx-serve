@@ -27,14 +27,24 @@ pub const HEADER = kernelSource("kernels/common/mpp_tensor_ops.metal");
 // row: lane 2r + h adds half h of row r, and the two halves join low + high.
 const ROW_SUMS = kernelSource("kernels/qmm/lane_qmm_row_sums.metal");
 const ROW_SUM_G = kernelSource("kernels/qmm/lane_qmm_row_sum_g.metal");
+// Past 16 rows every simdgroup would add up the same sums again, so `SUMS` makes them once, in the same order.
+const ROW_SUM_READ = kernelSource("kernels/qmm/lane_qmm_row_sum_read.metal");
+pub const SUMS = kernelSource("kernels/qmm/lane_qmm_sums.metal");
+const EACH_GROUP = "  for (int g = g_begin; g < g_end; g++) {\n";
 
 // 32 output columns a simdgroup; SBt holds (s, b) bf16 pairs group-major [K/GS][N][2].
 // A threadgroup covers 16 x TMR rows from `rb` with one op per group; every row
 // gets the 16-row op's bits.
-pub const NARROW = kernelSource("kernels/qmm/lane_qmm_narrow_head.metal") ++ "\n" ++ ROW_SUMS ++ "  for (int g = g_begin; g < g_end; g++) {\n" ++ ROW_SUM_G ++ kernelSource("kernels/qmm/lane_qmm_narrow_body.metal");
+const NARROW_HEAD = kernelSource("kernels/qmm/lane_qmm_narrow_head.metal") ++ "\n";
+const NARROW_BODY = kernelSource("kernels/qmm/lane_qmm_narrow_body.metal");
+pub const NARROW = NARROW_HEAD ++ ROW_SUMS ++ EACH_GROUP ++ ROW_SUM_G ++ NARROW_BODY;
+pub const NARROW_READ = NARROW_HEAD ++ EACH_GROUP ++ ROW_SUM_READ ++ NARROW_BODY;
 
 // 64 output columns run by two simdgroups together (N % 64 == 0); a pair per K slice.
-pub const COOP = kernelSource("kernels/qmm/lane_qmm_coop_head.metal") ++ "\n" ++ ROW_SUMS ++ "  for (int g = g_begin; g < g_end; g++) {\n" ++ ROW_SUM_G ++ kernelSource("kernels/qmm/lane_qmm_coop_body.metal");
+const COOP_HEAD = kernelSource("kernels/qmm/lane_qmm_coop_head.metal") ++ "\n";
+const COOP_BODY = kernelSource("kernels/qmm/lane_qmm_coop_body.metal");
+pub const COOP = COOP_HEAD ++ ROW_SUMS ++ EACH_GROUP ++ ROW_SUM_G ++ COOP_BODY;
+pub const COOP_READ = COOP_HEAD ++ EACH_GROUP ++ ROW_SUM_READ ++ COOP_BODY;
 
 // MLX's affine `qmm_t_nax` (lib/mlx-src/.../quantized_nax.h, MIT) for a tiled
 // weight: the same BM x 64 x 64 blocks over 2 x 2 simdgroups, the same
@@ -48,7 +58,7 @@ pub const PREFILL = kernelSource("kernels/qmm/lane_qmm_prefill.metal");
 pub const INT8 = kernelSource("kernels/qmm/lane_qmm_int8.metal");
 pub const INT8_HEAD = kernelSource("kernels/qmm/lane_qmm_int8_head.metal");
 pub const INT8_QUANT = kernelSource("kernels/qmm/lane_qmm_int8_quant.metal");
-/// The quantizer runs no tensor ops: the standard library alone.
+/// The quantizer and `SUMS` run no tensor ops: the standard library alone.
 pub const QUANT_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n";
 
 pub fn int8Header() ![:0]const u8 {
@@ -125,13 +135,18 @@ fn coopFor(n: c_int) bool {
     return @rem(n, 64) == 0;
 }
 
-const Kind = enum { narrow, coop, prefill, int8, quant };
+const Kind = enum { narrow, coop, prefill, int8, quant, sums };
 /// `tmr` is the prefill block's BM there; `ntot`/`r0` place a tiled view in its buffer.
 const KernelKey = struct { kind: Kind, tiled: bool, tmr: c_int, k: c_int, n: c_int, gs: c_int, sk: c_int, ntot: c_int = 0, r0: c_int = 0, nt: c_int = 0, bits: c_int = 4 };
 
 /// 16-row blocks a threadgroup's op covers: one up to 16 rows, two past it.
 fn tmrFor(rows: c_int) c_int {
     return if (rows <= 16) 1 else 2;
+}
+
+/// Whether the lane kernel of `tmr` blocks reads its rows' sums from `SUMS`.
+fn readsSums(kind: Kind, tmr: c_int) bool {
+    return (kind == .narrow or kind == .coop) and tmr == 2;
 }
 var kernels: std.AutoHashMapUnmanaged(KernelKey, mlx.mlx_fast_metal_kernel) = .{};
 const PlanKey = struct { kind: Kind, rows: c_int, n: c_int, k: c_int };
@@ -339,8 +354,9 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     const consts = try std.fmt.allocPrint(a, "#define BITS {d}\n#define TILED {d}\n  constexpr int TMR = {d};\n  constexpr int BM = {d};\n  constexpr int K = {d};\n  constexpr int N = {d};\n  constexpr int GS = {d};\n  constexpr int SK = {d};\n  constexpr int NTOT = {d};\n  constexpr int R0 = {d};\n  constexpr int NT = {d};\n  constexpr bool ALIGNED_N = {};\n", .{ key.bits, @intFromBool(key.tiled), key.tmr, key.tmr, key.k, key.n, key.gs, key.sk, key.ntot, key.r0, key.nt, @rem(key.n, 64) == 0 });
     defer a.free(consts);
     const body = switch (key.kind) {
-        .narrow => NARROW,
-        .coop => COOP,
+        .narrow => if (readsSums(key.kind, key.tmr)) NARROW_READ else NARROW,
+        .coop => if (readsSums(key.kind, key.tmr)) COOP_READ else COOP,
+        .sums => SUMS,
         .prefill => PREFILL,
         .int8 => INT8,
         .quant => INT8_QUANT,
@@ -349,25 +365,31 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     defer a.free(source);
     const name = try std.fmt.allocPrintSentinel(a, "msv_lane_qmm_{t}{s}_b{d}_t{d}_k{d}_n{d}_g{d}_s{d}_o{d}_{d}", .{ key.kind, if (key.tiled) "_tiled" else "", key.bits, key.tmr, key.k, key.n, key.gs, key.sk, key.ntot, key.r0 }, 0);
     defer a.free(name);
-    const in_plain = [_][*:0]const u8{ "X", "W", "SBt", "mdims" };
-    const in_tiled = [_][*:0]const u8{ "X", "W", "ST", "BT", "mdims" };
+    const in_plain = [_][*:0]const u8{ "X", "W", "SBt", "mdims", "XS" };
+    const in_tiled = [_][*:0]const u8{ "X", "W", "ST", "BT", "mdims", "XS" };
     const in_int8 = [_][*:0]const u8{ "XQ", "XS", "W", "ST", "BT", "mdims" };
-    const in_quant = [_][*:0]const u8{"X"};
+    const in_x = [_][*:0]const u8{"X"};
+    const sums: usize = @intFromBool(readsSums(key.kind, key.tmr));
     const in_names: []const [*:0]const u8 = switch (key.kind) {
         .int8 => &in_int8,
-        .quant => &in_quant,
-        else => if (key.tiled) &in_tiled else &in_plain,
+        .quant, .sums => &in_x,
+        else => if (key.tiled) in_tiled[0 .. 5 + sums] else in_plain[0 .. 4 + sums],
     };
     const out_y = [_][*:0]const u8{"Y"};
     const out_quant = [_][*:0]const u8{ "XQ", "XS" };
-    const out_names: []const [*:0]const u8 = if (key.kind == .quant) &out_quant else &out_y;
+    const out_sums = [_][*:0]const u8{"XS"};
+    const out_names: []const [*:0]const u8 = switch (key.kind) {
+        .quant => &out_quant,
+        .sums => &out_sums,
+        else => &out_y,
+    };
     const in_vec = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const header: [*:0]const u8 = switch (key.kind) {
         .prefill => (try prefillHeader()).ptr,
-        .quant => QUANT_HEADER,
+        .quant, .sums => QUANT_HEADER,
         .int8 => (try int8Header()).ptr,
         else => HEADER,
     };
@@ -449,11 +471,14 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     defer if (!cached) {
         _ = mlx.mlx_array_free(mdims);
     };
-    var ins: [5]mlx.mlx_array = undefined;
+    var ins: [6]mlx.mlx_array = undefined;
     ins[0] = xc;
     @memcpy(ins[1 .. 1 + weights.len], weights);
     ins[1 + weights.len] = mdims;
-    const in_vec = mlx.mlx_vector_array_new_data(&ins, weights.len + 2);
+    const sums = if (readsSums(key.kind, key.tmr)) try rowSums(xc, key.gs, s) else mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sums);
+    ins[2 + weights.len] = sums;
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, weights.len + 2 + @intFromBool(readsSums(key.kind, key.tmr)));
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
@@ -467,6 +492,21 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_reshape(&y, y2, &shape, xs.len, s));
     return y;
+}
+
+/// The sum of each `gs` values of a row of `x` ([rows, K] bf16, contiguous), fp32 [rows, K / gs].
+pub fn rowSums(x: mlx.mlx_array, gs: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const rows, const k = mlx.getShape(x)[0..2].*;
+    const groups = @divExact(k, gs);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, groups }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, groups, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(groups, 256), 1, 1));
+    var out: [1]mlx.mlx_array = .{mlx.mlx_array_new()};
+    errdefer _ = mlx.mlx_array_free(out[0]);
+    try applyKernel(try kernelFor(.{ .kind = .sums, .tiled = false, .tmr = 0, .k = k, .n = 0, .gs = gs, .sk = 1 }), cfg, &.{x}, &out, s);
+    return out[0];
 }
 
 fn applyKernel(mk: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, outs: []mlx.mlx_array, s: mlx.mlx_stream) !void {

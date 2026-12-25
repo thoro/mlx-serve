@@ -1,6 +1,6 @@
 //! The qmm area's kernel contract: the row-exact affine matvecs (rowqmv: the plain and relu2 rows, the routed experts'
 //! two passes, the dense router), the 2-bit Prism GEMVs (qmv2's one-row, multi-row and MMA kernels, NAX2's narrow
-//! tile, the int8-activation prefill), the MXFP8 GEMV, simd_qmm's five kernels and lane_qmm's three plus its int8 prefill and quantizer. Shapes: rows are
+//! tile, the int8-activation prefill), the MXFP8 GEMV, simd_qmm's five kernels and lane_qmm's three plus its row sums, int8 prefill and quantizer. Shapes: rows are
 //! input rows (routed experts: token rows, TOPK pairs each), n output columns, k the reduction. The weights are
 //! host-built in MLX's packed layout (`host.quantize`); N is cut below the served models' widest projections where
 //! the float64 reference would not fit a Debug test, K is always a served width.
@@ -1136,16 +1136,20 @@ fn laneSource(comptime body: []const u8, comptime bits: u32, comptime tiled: boo
 /// Threadgroup bytes at SK 8: the narrow tile's slice partials (`part`, 7 x 16 x 32 floats) and, at 5 and 6 bits,
 /// the widened codes (`stage_all`, 8 x 32 x 16 words); the 64-column tile's partials (7 x 16 x 64 floats); prefill's
 /// dequantized block (`Ws`, 64 x 72 bf16).
-fn laneLaunch(comptime kind: LaneKind, comptime bits: u32, comptime tiled: bool) metal.Launch {
+fn laneLaunch(comptime c: LaneCfg) metal.Launch {
+    const kind = c.kind;
+    const bits = c.bits;
+    const tiled = c.tiled;
     const plain: []const [*:0]const u8 = &.{ "X", "W", "SBt", "mdims" };
     const split: []const [*:0]const u8 = &.{ "X", "W", "ST", "BT", "mdims" };
+    const read: []const [*:0]const u8 = if (c.many) &.{"XS"} else &.{};
     return .{
-        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", bits }),
-        .inputs = if (tiled) split else plain,
+        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", if (c.many) "_many" else "", bits }),
+        .inputs = (if (tiled) split else plain) ++ read,
         .outputs = &.{"Y"},
         .source = laneSource(switch (kind) {
-            .narrow => lane_qmm.NARROW,
-            .coop => lane_qmm.COOP,
+            .narrow => if (c.many) lane_qmm.NARROW_READ else lane_qmm.NARROW,
+            .coop => if (c.many) lane_qmm.COOP_READ else lane_qmm.COOP,
             .prefill => lane_qmm.PREFILL,
         }, bits, tiled),
         .header = lane_qmm.HEADER,
@@ -1162,8 +1166,9 @@ fn laneLaunch(comptime kind: LaneKind, comptime bits: u32, comptime tiled: bool)
 }
 
 const LaneKind = enum { narrow, coop, prefill };
-/// A tiled weight's view: its first row in the whole buffer and the rows after it (0, 0: the whole weight).
-const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0 };
+/// A tiled weight's view: its first row in the whole buffer and the rows after it (0, 0: the whole weight). `many`: the
+/// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`.
+const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0, many: bool = false };
 
 /// lane_qmm's K slices for an (n, k) weight.
 fn laneSplitK(n: usize, k: usize) usize {
@@ -1184,7 +1189,7 @@ const Lane = struct {
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     w: Affine = undefined,
-    args: [5]mlx.mlx_array = undefined,
+    args: [6]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: LaneCfg) Lane {
         return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
@@ -1216,7 +1221,7 @@ const Lane = struct {
         const coop = if (c.tiled) self.nt(shape) == 64 and n % 64 == 0 else c.bits == 4 and n % 64 == 0;
         const kind: LaneKind = if (!lane_rows) .prefill else if (coop) .coop else .narrow;
         // prefill also runs below 128 rows (gates 1 and 4 take a few rows); the lane kinds only where picked.
-        if (if (c.kind == .prefill) !c.tiled else kind != c.kind) return null;
+        if (if (c.kind == .prefill) !c.tiled else kind != c.kind or c.many != (m > 16)) return null;
         var g: metal.Geometry = undefined;
         if (c.kind == .prefill) {
             const bm: usize = if (m <= 32) 32 else 64;
@@ -1272,6 +1277,11 @@ const Lane = struct {
         self.rig.reset();
         const x = try self.rig.input(.bfloat16, &.{ cInt(shape.rows), cInt(shape.k) }, f.x);
         const mdims = try self.rig.input(.int32, &.{1}, &.{@floatFromInt(shape.rows)});
+        if (c.many) {
+            const xs = try a.alloc(f64, shape.rows * kg);
+            for (xs, 0..) |*v, i| v.* = laneSum(f.x[i * c.gs ..][0..c.gs]);
+            self.args[if (c.tiled) 5 else 4] = try self.rig.input(.float32, &.{ cInt(shape.rows), cInt(kg) }, xs);
+        }
         if (!c.tiled) {
             self.args[0..4].* = .{
                 x,
@@ -1288,7 +1298,7 @@ const Lane = struct {
             tiled[(((j / t) * kg + g) * t + j % t) * wpg + i] = f.q.words[j * kw + g * wpg + i];
         };
         const half = kg / 2 * all * 2;
-        self.args = .{
+        self.args[0..5].* = .{
             x,
             try self.rig.input(.uint32, &.{ cInt(all), cInt(kw) }, tiled),
             try self.rig.input(.bfloat16, &.{ cInt(all), cInt(kg) }, sbt[0..half]),
@@ -1299,7 +1309,7 @@ const Lane = struct {
     }
 
     pub fn run(self: *Lane) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..if (self.cfg.tiled) 5 else 4]);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.launch.inputs.len]);
     }
 
     pub fn count(self: *const Lane) usize {
@@ -1383,6 +1393,87 @@ const Lane = struct {
         const kw = cInt(sh.k * c.bits / 32);
         try mlx.check(mlx.mlx_slice(&view, u[0], &.{ cInt(c.r0), 0 }, 2, &.{ cInt(c.r0 + sh.n), kw }, 2, &.{ 1, 1 }, 2, s));
         const got = (try lane_qmm.tiledQmm(self.args[0], view, s)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(got);
+        return self.rig.bytesOf(&.{got});
+    }
+};
+
+/// One group's sum in f32 as the lane kernels add it: each half front to back, then the two.
+fn laneSum(x: []const f64) f64 {
+    var half: [2]f32 = .{ 0, 0 };
+    for (x, 0..) |v, i| half[i / (x.len / 2)] += @floatCast(v);
+    return half[0] + half[1];
+}
+
+const lane_sums_launch = metal.Launch{ .name = "msv_lane_qmm_sums", .inputs = &.{"X"}, .outputs = &.{"XS"}, .source = lane_qmm.SUMS, .header = lane_qmm.QUANT_HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .min_gen = 17 };
+
+/// `lane_qmm.SUMS`: the sum of each group of `gs` values of a row, that the lane kernels read past 16 rows.
+const LaneSums = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &lane_sums_launch,
+    gs: usize,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    args: [1]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, gs: usize) LaneSums {
+        return .{ .rig = metal.Rig.init(a), .gs = gs };
+    }
+
+    pub fn deinit(self: *LaneSums) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        a.free(self.x);
+    }
+
+    pub fn geometry(self: *const LaneSums, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.k == 0 or shape.k % 64 != 0) return null;
+        const groups = cInt(shape.k / self.gs);
+        var g = metal.Geometry{ .grid = .{ groups, cInt(shape.rows), 1 }, .tg = .{ @min(groups, 256), 1, 1 } };
+        g.out(&.{ cInt(shape.rows), groups }, .float32);
+        g.int("K", shape.k);
+        g.int("GS", self.gs);
+        return g;
+    }
+
+    pub fn prepare(self: *LaneSums, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.x);
+        self.x = &.{};
+        var prng = std.Random.DefaultPrng.init(seed);
+        const n = shape.rows * shape.k;
+        // Varied integers: no order keeps fp16's or bf16's partial sums exact.
+        self.x = if (fill == .stress) try host.ints(a, prng.random(), n, -255, 255) else try host.uniform(a, prng.random(), n, -4, 4, .bfloat16);
+        if (fill == .nonfinite) host.plant(self.x, shape.rows, shape.k);
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.bfloat16, &.{ cInt(shape.rows), cInt(shape.k) }, self.x);
+        return true;
+    }
+
+    pub fn run(self: *LaneSums) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const LaneSums) usize {
+        return self.shape.rows * (self.shape.k / self.gs);
+    }
+
+    pub fn reference(self: *const LaneSums, want: []f64, mag: []f64) !void {
+        for (want, mag, 0..) |*w, *m, i| {
+            const x = self.x[i * self.gs ..][0..self.gs];
+            w.* = host.sum(x);
+            m.* = host.allowance(sumErr(self.gs, host.sumAbs(x)));
+        }
+    }
+
+    pub fn simulate(self: *const LaneSums, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        for (out, 0..) |*o, i| o.* = spec.sumIn(acc, order, self.x[i * self.gs ..][0..self.gs]);
+    }
+
+    fn wrapper(self: *LaneSums) ![]const u8 {
+        const got = try lane_qmm.rowSums(self.args[0], cInt(self.gs), self.rig.stream());
         defer _ = mlx.mlx_array_free(got);
         return self.rig.bytesOf(&.{got});
     }
@@ -2213,24 +2304,36 @@ const sq_registrations = .{
     .{ SqKind.prep, 0, &[_]Shape{ shp(2, 8, 4096), shp(8, 8, 2688) }, [3]spec.Tile{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} } },
 };
 
-/// The row-exact decode on M5 (DFlash verify windows up to 16 rows, any width to 128): Nemotron-H and dense
+/// The row-exact decode on M5 (DFlash verify windows up to 16 rows, `many` past them to 128): Nemotron-H and dense
 /// qwen3_5 widths, the four bit widths, groups of 64 and 32, in MLX's layout and tiled in place (the whole weight and
 /// a view of a joined one); prefill past 128 rows and for views off the tile grid, at shapes where MLX's own qmm does
 /// not split K (its bits are prefill's there).
 const lane_registrations = .{
-    .{ LaneCfg{ .kind = .narrow, .bits = 4 }, &[_]Shape{ shp(128, 72, 1024), shp(1, 136, 4096), shp(16, 264, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 4, .gs = 32 }, &[_]Shape{ shp(128, 72, 1024), shp(1, 136, 4096), shp(16, 264, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 5 }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 264, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 6 }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 264, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 8 }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 264, 2688) } },
-    .{ LaneCfg{ .kind = .coop, .bits = 4 }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
-    .{ LaneCfg{ .kind = .coop, .bits = 4, .gs = 32 }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
-    .{ LaneCfg{ .kind = .coop, .bits = 4, .tiled = true }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4 }, &[_]Shape{ shp(1, 136, 4096), shp(16, 264, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4, .many = true }, &[_]Shape{ shp(128, 72, 1024), shp(17, 72, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4, .gs = 32 }, &[_]Shape{ shp(1, 136, 4096), shp(16, 264, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4, .gs = 32, .many = true }, &[_]Shape{ shp(128, 72, 1024), shp(17, 72, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 5 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 264, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 5, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 6 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 264, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 6, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 264, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4, .gs = 32 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4, .gs = 32, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4, .tiled = true }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .coop, .bits = 4, .tiled = true, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4, .tiled = true, .r0 = 64, .tail = 64 }, &[_]Shape{ shp(16, 256, 1024), shp(1, 256, 4096) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 4, .tiled = true }, &[_]Shape{ shp(128, 96, 1024), shp(1, 160, 4096), shp(16, 96, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 5, .tiled = true }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 6, .tiled = true }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
-    .{ LaneCfg{ .kind = .narrow, .bits = 8, .tiled = true }, &[_]Shape{ shp(128, 128, 1024), shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4, .tiled = true }, &[_]Shape{ shp(1, 160, 4096), shp(16, 96, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 4, .tiled = true, .many = true }, &[_]Shape{ shp(128, 96, 1024), shp(17, 96, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 5, .tiled = true }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 5, .tiled = true, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 6, .tiled = true }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 6, .tiled = true, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8, .tiled = true }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8, .tiled = true, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .narrow, .bits = 8, .tiled = true, .r0 = 32, .tail = 32 }, &[_]Shape{ shp(16, 256, 1024), shp(1, 256, 4096) } },
     .{ LaneCfg{ .kind = .prefill, .bits = 4, .tiled = true }, &[_]Shape{ shp(129, 4096, 1024), shp(300, 2048, 1024) } },
     .{ LaneCfg{ .kind = .prefill, .bits = 5, .tiled = true }, &[_]Shape{ shp(129, 4096, 1024), shp(300, 2048, 1024) } },
@@ -2243,13 +2346,13 @@ const lane_registrations = .{
 /// steel NAX headers) is built at run time.
 var lane_launches = blk: {
     var out: [lane_registrations.len]metal.Launch = undefined;
-    for (lane_registrations, 0..) |r, i| out[i] = laneLaunch(r[0].kind, r[0].bits, r[0].tiled);
+    for (lane_registrations, 0..) |r, i| out[i] = laneLaunch(r[0]);
     break :blk out;
 };
 
 fn laneName(comptime c: LaneCfg) []const u8 {
     const view = if (c.r0 > 0) std.fmt.comptimePrint(", view at row {d}", .{c.r0}) else "";
-    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view });
+    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.many) ", past 16 rows" else "" });
 }
 
 /// Bonsai 2's projections at verify width (NAX2: 6..16 rows) and prompt width (int8: 64 rows up, in 32-row tiles),
@@ -2323,7 +2426,7 @@ pub fn register(set: *kc.Set) !void {
     };
     inline for (lane_registrations, &lane_launches) |r, *l| {
         if (r[0].kind == .prefill) l.header = try lane_qmm.prefillHeader();
-        const tiles: [3]spec.Tile = if (r[0].kind == .prefill) .{ .{}, .{}, .{} } else .{ .{ .size = 16, .step = 1, .min = 1 }, .{}, .{} };
+        const tiles: [3]spec.Tile = if (r[0].kind == .prefill) .{ .{}, .{}, .{} } else .{ if (r[0].many) .{ .size = 32, .step = 1, .min = 17 } else .{ .size = 16, .step = 1, .min = 1 }, .{}, .{} };
         var sp = affineSpec(laneName(r[0]), .bf16, r[1], tiles, if (r[0].kind == .prefill) "MLX quantized_matmul (its NAX qmm, K unsplit)" else null);
         sp.nax = true; // the engine tiles lane weights and reads them only where naxAvailable()
         try set.add(Lane, .init(a, l, r[0]), sp, null);
@@ -2354,6 +2457,11 @@ pub fn register(set: *kc.Set) !void {
     inline for (.{ 4, 8 }, &lane_quant_launches) |bits, *l| {
         try set.add(LaneQuant, .init(a, l, bits), laneQuantSpec(std.fmt.comptimePrint("msv_lane_qmm_quant ({s} K order)", .{if (bits == 4) "4-bit" else "6/8-bit"})), null);
     }
+    inline for (.{ 64, 32 }) |gs| {
+        var sp = affineSpec(std.fmt.comptimePrint("msv_lane_qmm_sums (group {d})", .{gs}), .f32, comptime &.{ shp(128, 1, 1024), shp(17, 1, 4096) }, .{ .{}, .{}, .{} }, null);
+        sp.nax = true;
+        try set.add(LaneSums, .init(a, gs), sp, null);
+    }
 }
 
 // ── tests ──
@@ -2365,12 +2473,12 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 2 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 2 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 }, .{ LaneSums, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.
             if (fam[0] == Sq and t.kind == .prep) continue;
-            if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant) and !device.naxAvailable()) continue;
+            if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant or fam[0] == LaneSums) and !device.naxAvailable()) continue;
             for (k.spec.served) |shape| {
                 try std.testing.expect(try t.prepare(shape, .random, 7));
                 var prep: Sq = if (fam[0] == Sq) switch (t.bits) {
