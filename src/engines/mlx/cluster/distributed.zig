@@ -3433,7 +3433,7 @@ pub const TensorWorker = struct {
             if (st.pos != lane.pos) return error.DistPeerDiverged;
             // The round reads its start off the cache, which a model that owns its state never appended to.
             st.kv.step = st.pos;
-            ctx.* = .{ .cache = &st.kv, .moe_seq_offset = &st.pos, .ssm_entries = st.ssm, .capture_hidden = null, .vision_embeddings = null, .plugin_slot = lane.slot };
+            ctx.* = .{ .cache = &st.kv, .moe_seq_offset = &st.pos, .ssm_entries = st.ssm, .capture_hidden = null, .vision_embeddings = null, .plugin_slot = lane.slot, .ablation = st.ablation };
             try plugin_settle.activate(xfm, ctx);
             c.* = ctx;
             t1.* = lane.token;
@@ -3490,6 +3490,7 @@ pub const TensorWorker = struct {
 
     /// Opens a generation under its ablation. What rank zero cannot send is refused before a table is received.
     fn arm(self: *TensorWorker, link: wire.Link, m: Msg) !void {
+        if (self.n_open != 0) return error.DistPeerDiverged;
         const caps = self.config.caps();
         const gen: u32 = @bitCast(m[1]);
         var w = try tpArmScalars(m) orelse return error.DistBadMessage;
@@ -5618,6 +5619,8 @@ pub const TensorLoopback = struct {
     /// Rank zero's ids while the worker runs the step they belong to, then both ranks' ids as the worker gathered them.
     ids: abi.Array = .{},
     all: mlx.mlx_array = .{},
+    /// An ablation's header and tables, which the worker takes with its own receives.
+    arming: MediaPipe = .{},
 
     const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined };
 
@@ -5686,17 +5689,20 @@ pub const TensorLoopback = struct {
     fn send(ctx: *const anyopaque, m: Msg, _: u32) !void {
         const self = get(ctx);
         self.msg = m;
+        if (m[0] == OP_PLUGIN_TP_ARM) return self.arming.link(0).sendOp(m, 1);
         if (try self.worker.payloadLen(m) == 0) try self.run(&.{});
     }
 
     fn body(ctx: *const anyopaque, a: mlx.mlx_array, _: u32) !void {
         const self = get(ctx);
-        try self.run(mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        if (self.arming.n_ops == 0) return self.run(mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        try self.arming.link(0).sendNow(a, 1);
+        if (self.arming.n_sent == 2) try self.run(&.{});
     }
 
     fn run(self: *TensorLoopback, data: []const i32) !void {
         if (self.worker_error != null) return;
-        self.worker.handle(self.msg, data) catch |e| {
+        (if (self.arming.n_ops != 0) self.arming.deliver(&self.worker) else self.worker.handle(self.msg, data)) catch |e| {
             self.worker_error = e;
             if (!self.apart) return e;
         };
@@ -5938,7 +5944,7 @@ test "tensor prefix one-token suffix preserves prefill and row exact in decode m
 }
 
 /// Rank zero's messages in order. The worker takes them with its own receives, and one no send matches would hang.
-const MediaPipe = struct {
+pub const MediaPipe = struct {
     ops: [8]Msg = undefined,
     n_ops: usize = 0,
     sent: [8]mlx.mlx_array = undefined,
@@ -5949,7 +5955,7 @@ const MediaPipe = struct {
 
     const vt: wire.Link.VTable = .{ .send_op = sendOp, .send_now = send, .recv_op = undefined, .recv_now = recv };
 
-    fn link(p: *MediaPipe, rank: u32) wire.Link {
+    pub fn link(p: *MediaPipe, rank: u32) wire.Link {
         return .{ .vt = &vt, .ctx = p, .rank = rank, .size = 2 };
     }
     fn get(ctx: *const anyopaque) *MediaPipe {
@@ -5977,7 +5983,7 @@ const MediaPipe = struct {
         return x;
     }
     /// The worker runs all rank zero sent, down to the last payload.
-    fn deliver(p: *MediaPipe, worker: *TensorWorker) !void {
+    pub fn deliver(p: *MediaPipe, worker: *TensorWorker) !void {
         for (p.ops[0..p.n_ops]) |m| try worker.take(p.link(1), m);
         try std.testing.expectEqual(p.n_sent, p.received);
         p.* = .{};
@@ -6184,8 +6190,8 @@ test "dist: a tensor worker refuses a step on lazy ids that is no one-row decode
 }
 
 /// One rank of a plugin that keeps, byte for byte, the ablation table its last forward got.
-const AblatedRank = struct {
-    buf: [512]u8 = undefined,
+pub const AblatedRank = struct {
+    buf: [8192]u8 = undefined,
     len: usize = 0,
 
     fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
@@ -6194,7 +6200,7 @@ const AblatedRank = struct {
         out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{@intCast(f.tokens.len)}, 1, .int32).ctx };
         return .ok;
     }
-    fn keep(r: *AblatedRank, table: ?*const abi.Ablation) !void {
+    pub fn keep(r: *AblatedRank, table: ?*const abi.Ablation) !void {
         r.len = 0;
         const a = table orelse return;
         var w: std.Io.Writer = .fixed(&r.buf);
