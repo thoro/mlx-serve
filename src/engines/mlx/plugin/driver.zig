@@ -1294,10 +1294,11 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     return xfm;
 }
 
-/// Whether this rank can take a prompt's state from inside a step. A sliding layer's ring drops the rows a cut back to
-/// that state would need.
+/// Whether this rank can take a prompt's state from inside a step. A recurrent state is filed a backoff before the
+/// prompt's end, and a sliding layer's ring may drop the rows a cut back to it needs. Without one the cut is one row, which
+/// every ring holds (`sliding_ring.tail_slack`).
 fn rankFolds(caps: abi.Caps, config: *const ModelConfig) bool {
-    return caps.folds_prompt_tail and !config.has_sliding_window and transformer_mod.verifyQmmNaxAvailable();
+    return caps.folds_prompt_tail and (!config.has_sliding_window or !config.needsSsmEntries()) and transformer_mod.verifyQmmNaxAvailable();
 }
 
 /// Rank zero's load joins `p`'s workers, whose READY says what each drafts with.
@@ -3732,6 +3733,57 @@ test "tensor prefix loan: a cancelled turn leaves every rank the chat it started
         try t.expectEqual(0, try cold.read(&ids, &none));
         try t.expectEqual(cold.answers(), warm);
         settle.release(&cold.r.xs[0], &cold.slot.ctx);
+    }
+}
+
+// Bar: a pass that takes a prompt's last token along keeps the prompt but for that token, rings too, also where one has
+// dropped rows. The next turn, and the same prompt again, answer as from nothing.
+test "tensor prefix keeps a prompt whose last token a ringed host model read in the pass before it, on every rank" {
+    const t = std.testing;
+    const window = 8;
+    var ids: [420]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    // Every pass but a prompt's last one ends on this grid. The last turn is within the backoff of what is kept.
+    const turns = [_]struct { len: usize, restored: usize, at: usize }{
+        .{ .len = 2, .restored = 0, .at = 1 },      .{ .len = 13, .restored = 1, .at = 12 },
+        .{ .len = 300, .restored = 12, .at = 299 }, .{ .len = 400, .restored = 299, .at = 399 },
+        .{ .len = 400, .restored = 399, .at = 399 }, .{ .len = 420, .restored = 399, .at = 399 },
+    };
+    for ([_]u32{ 0, 2 }) |slots| {
+        var h: HostRanks = .{ .recurrent = false };
+        for (&h.models) |*m| m.window = window;
+        try h.init(slots);
+        defer h.deinit();
+        for (&h.hosts) |*p| p.folds = true;
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+        defer hc.deinit();
+        for (turns) |turn| {
+            const prompt = ids[0..turn.len];
+            try t.expectEqual(turn.restored, try h.open(prompt, &hc));
+            var pos = turn.restored;
+            while (pos < turn.len) {
+                const end = @min(turn.len, pos + HostRanks.ring);
+                // The generator's last pass takes the last token along.
+                const to = if (end + 1 >= turn.len) turn.len else end;
+                try h.step(pos, prompt[pos..to]);
+                pos = to;
+            }
+            h.kv = h.slot.cache;
+            const warm = h.answers();
+            for (&h.hosts) |*p| try t.expectEqual(turn.at, p.live.get(h.slot.ctx.plugin_slot).?.n);
+            _ = try h.r.commit(&h.slot);
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+
+            var cold: HostRanks = .{ .recurrent = false };
+            for (&cold.models) |*m| m.window = window;
+            try cold.init(slots);
+            defer cold.deinit();
+            var none = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 1);
+            defer none.deinit();
+            try t.expectEqual(0, try cold.read(prompt, &none));
+            try t.expectEqual(cold.answers(), warm);
+            settle.release(&cold.r.xs[0], &cold.slot.ctx);
+        }
     }
 }
 

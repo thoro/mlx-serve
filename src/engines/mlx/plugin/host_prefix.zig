@@ -162,7 +162,8 @@ pub fn reach(h: *HostPrefix, slot: u32, at: *const cache_ops.Slot, pos: usize) v
     h.fix(l, at, want, pos) catch h.disarm(l);
 }
 
-/// One step of a model that `folds` past its prompt's target, and the state the model files there.
+/// One step of a model that `folds` past its prompt's target, and the state taken there: a recurrent model files it, KV
+/// rows are cut back to it.
 pub const Fold = struct {
     l: *Live,
     spans: [2]u64,
@@ -184,10 +185,11 @@ pub fn fold(h: *HostPrefix, f: *abi.Forward, into: *Fold) bool {
     if (l.prompt.len <= pos + 1 or l.n != 0) return false;
     // The end of the generator's chunk loop, which reads a restored rest within the backoff as one span.
     const rest = l.prompt.len - 1 - pos;
-    const want = pos + rest - ssmSnapshotBackoff(true, rest, pos != 0);
+    const at: *const cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
+    // Without recurrent layers that loop holds nothing back, and a ring stands where `fix` leaves it.
+    const want = pos + rest - if (at.ssm.len == 0 and hasRing(at)) 0 else ssmSnapshotBackoff(true, rest, pos != 0);
     const end = pos + f.rows;
     if (want == pos or want >= end or end != l.prompt.len) return false;
-    const at: *const cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
     into.* = .{ .l = l, .spans = .{ want, end }, .at = at.* };
     f.prompt_spans = .of(&into.spans);
     // KV rows alone are cut back to the target.
@@ -214,14 +216,27 @@ pub fn keep(h: *HostPrefix, from: *Fold, ok: bool) void {
             return h.disarm(from.l);
         };
         from.l.states = cp.layers;
+    } else if (hasRing(&from.at)) {
+        // The next append may drop a ring's rows, so its state is held from here on. It has rows past the target, which a
+        // restore cuts off while the window behind the cut is there.
+        var kv = ringsOf(from.at.kv) catch return h.disarm(from.l);
+        if (kv.ringFloor() > from.spans[0]) {
+            kv.deinit();
+            return h.disarm(from.l);
+        }
+        from.l.rings = kv;
     }
     from.l.n = @intCast(from.spans[0]);
 }
 
-fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: usize) !void {
-    const ringed = for (at.kv.entries) |e| {
+fn hasRing(at: *const cache_ops.Slot) bool {
+    return for (at.kv.entries) |e| {
         if (e.window != 0) break true;
     } else false;
+}
+
+fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: usize) !void {
+    const ringed = hasRing(at);
     if (ringed) l.rings = try ringsOf(at.kv);
     l.states = try h.allocator.alloc(ssm.SSMCacheEntrySnapshot, at.ssm.len);
     for (l.states, at.ssm) |*d, *e| d.* = ssm.ssmSnapshot(e);
@@ -512,6 +527,43 @@ test "tensor prefix loan: a growing chat is appended to in place" {
         try testing.expectEqual(!copies, r.buffer(1) == before);
         try r.expectRows(1, &chat);
         r.h.release(1);
+    }
+}
+
+// Bar: the token after a pass that took the prompt's last one along is appended in place too, and the state is the prompt's
+// but for that token.
+test "tensor prefix loan: the token behind a folded pass copies nothing" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(90, 1000);
+    for ([_]bool{ false, true }) |copies| {
+        var r = try Rig.init(copies);
+        defer r.deinit();
+        var kept: abi.Handle = null;
+        defer Hooks.free(&r.h, kept);
+        for ([_]usize{ 40, 80 }) |len| {
+            const from = kept;
+            try r.open(1, chat[0..len], from);
+            const pos = r.kv[0].step;
+            var at: cache_ops.Slot = .{ .kv = &r.kv[0] };
+            var step: abi.Forward = undefined;
+            step.slots = .of(&.{1});
+            step.positions = .of(&.{@as(u32, @intCast(pos))});
+            step.caches = .of(&.{at.handle()});
+            step.rows = @intCast(len - pos);
+            var past: Fold = undefined;
+            try testing.expect(r.h.fold(&step, &past));
+            try r.append(1, chat[pos..len]);
+            r.h.keep(&past, true);
+            kept = try r.take(1);
+            if (from != null) Hooks.free(&r.h, from);
+            // Before its first append a cache does not know its rings: a cold prompt read in one pass is kept to the target.
+            try testing.expectEqualSlices(u32, chat[0..if (from == null) target(len) else len - 1], Snapshot.from(kept).ids);
+            const before = r.buffer(1);
+            try r.append(1, chat[len..][0..1]);
+            try testing.expectEqual(!copies, r.buffer(1) == before);
+            try r.expectRows(1, chat[0 .. len + 1]);
+            r.h.release(1);
+        }
     }
 }
 
