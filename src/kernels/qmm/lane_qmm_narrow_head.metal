@@ -15,6 +15,13 @@
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X + (int64_t)rb * K, dextents<int32_t, 2>(K, M - rb));
 #if BITS == 4
   tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tB((device uchar*)W, dextents<int32_t, 2>(K, N));
+#elif BITS == 8 && STAGED
+  static_assert(GS == 64, "a column of a group is four loads");
+  // The op takes its codes from threadgroup memory: 32 columns of a group, 16 bytes a load, lane after lane.
+  threadgroup uint4 stage_all[SK * 128];
+  threadgroup uint4* stage = stage_all + sg * 128;
+  const device uint4* codes = (const device uint4*)W;
+  tensor<threadgroup uint8_t, dextents<int32_t, 2>, tensor_inline> b((threadgroup uint8_t*)stage, dextents<int32_t, 2>(GS, 32));
 #elif BITS == 8 && !TILED
   tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> tB((device uint8_t*)W, dextents<int32_t, 2>(K, N));
 #elif BITS == 8
