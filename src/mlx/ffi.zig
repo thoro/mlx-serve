@@ -1819,6 +1819,9 @@ const LatchState = struct {
     gpu_context_lost: std.atomic.Value(bool) = .init(false),
 };
 pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{}, @This());
+/// MLX errors since the start, which no reader takes back. A cell of its own, not a field of `LatchState`: a cell's symbol
+/// follows its layout, so one more field there would refuse every plugin whose kit lacks it.
+pub const error_count_shared = @import("../sdk/util/shared.zig").Shared(std.atomic.Value(u64), "mlx_error_count", .init(0), @This());
 inline fn latch() *LatchState {
     return latch_shared.get();
 }
@@ -1908,6 +1911,7 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
         log.err("[mlx] GPU context lost: every request is refused until the server restarts\n", .{});
     }
     // First error wins: follow-on noise from a poisoned stream must not hide the cause.
+    _ = error_count_shared.get().fetchAdd(1, .monotonic);
     if (!latch().mlx_error_latched.load(.acquire)) {
         const n = @min(span.len, latch().mlx_error_buf.len);
         @memcpy(latch().mlx_error_buf[0..n], span[0..n]);
@@ -1922,6 +1926,11 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
 /// Install the latching handler. Called once from `main()`.
 pub fn installErrorHandler() void {
     mlx_set_error_handler(latchMlxError, null, null);
+}
+
+/// MLX calls that have failed so far, whoever took the errors.
+pub fn errorCount() u64 {
+    return error_count_shared.get().load(.monotonic);
 }
 
 /// True when an MLX call has failed since the last `takeError`.
@@ -2077,6 +2086,20 @@ test "the latch turns an mlx-c error into a Zig error instead of exiting, once" 
     latchErrorForTest("[matmul] Last dimension of first input must match.");
     try t.expectError(error.MlxFailure, checkError());
     try t.expect(!errorPending());
+}
+
+test "every MLX error is counted, also one the latch did not keep, and reading the latch takes none back" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    _ = takeError(&buf);
+    const before = errorCount();
+    latchErrorForTest("[matmul] Last dimension of first input must match.");
+    latchErrorForTest("[slice_update] Invalid slice sizes.");
+    try t.expectEqual(before + 2, errorCount());
+    try t.expect(takeError(&buf) != null);
+    try t.expectEqual(before + 2, errorCount());
+    // Only the count's own cell holds it: a plugin of a kit without the count still finds the latch's symbol.
+    try t.expect(!@hasField(LatchState, "mlx_errors"));
 }
 
 test "the injected MLX error costs ONE checkError and the engine keeps working after it" {

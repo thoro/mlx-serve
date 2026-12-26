@@ -19,7 +19,7 @@ const plugin_driver = @import("plugin/driver.zig");
 const Transformer = @import("transformer.zig").Transformer;
 
 fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
-    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null;
+    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null or plugin_driver.keepsOnePromptState(xfm);
 }
 
 /// Both contexts name the same plugin slot. Clear them together before either can be destroyed.

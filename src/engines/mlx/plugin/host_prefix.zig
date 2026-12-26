@@ -4,6 +4,7 @@ const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
+const KVCache = @import("../kv/cache.zig").KVCache;
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
 const ssm = @import("../ssm/entry.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
@@ -15,6 +16,10 @@ const HostPrefix = @This();
 allocator: std.mem.Allocator,
 s: mlx.mlx_stream,
 live: std.AutoHashMapUnmanaged(u32, Live) = .empty,
+/// Every state handed out and not yet freed.
+kept: std.ArrayList(*Snapshot) = .empty,
+/// Names the buffers that states which came back from one slot share.
+shares: u64 = 0,
 /// Every rank's model reads a prompt's end in one step and files the state it passes on the way (`Caps.folds_prompt_tail`).
 folds: bool = false,
 
@@ -34,6 +39,16 @@ const Snapshot = struct {
     ids: []u32,
     kv: KVCacheSnapshot,
     ssm: []ssm.SSMCacheEntrySnapshot,
+    /// What it was billed when it was taken.
+    size: u64 = 0,
+    /// The slot that goes on in its KV rows (`KVCacheSnapshot.lend`). They come back when that slot ends or starts over, or
+    /// when another one asks for them.
+    lent: ?u32 = null,
+    share: u64 = 0,
+    /// `mlx.errorCount` when the rows were lent: after one more nothing says what they hold.
+    errors: u64 = 0,
+    /// Its rows did not come back whole.
+    lost: bool = false,
 
     fn from(h: abi.Handle) *Snapshot {
         return @ptrCast(@alignCast(h.?));
@@ -51,6 +66,7 @@ const Snapshot = struct {
     /// KV rows can be dropped off the end; `truncate` refuses a ring whose window is gone there. A recurrent state
     /// stands only where it was taken.
     fn holds(snap: *const Snapshot, pos: u64) bool {
+        if (snap.lost) return false;
         if (pos == snap.ids.len) return true;
         return pos > 0 and pos < snap.ids.len and snap.ssm.len == 0;
     }
@@ -68,6 +84,7 @@ pub fn deinit(h: *HostPrefix) void {
     var it = h.live.valueIterator();
     while (it.next()) |l| h.disarm(l);
     h.live.deinit(h.allocator);
+    h.kept.deinit(h.allocator);
 }
 
 fn disarm(h: *HostPrefix, l: *Live) void {
@@ -85,8 +102,47 @@ pub fn bind(h: *HostPrefix, slot: u32, at: cache_ops.Slot) !void {
 }
 
 pub fn release(h: *HostPrefix, slot: u32) void {
+    h.giveBack(slot);
     var e = h.live.fetchRemove(slot) orelse return;
     h.disarm(&e.value);
+}
+
+/// The caches of `slot` moved.
+pub fn rebind(h: *HostPrefix, slot: u32, at: cache_ops.Slot) void {
+    if (h.live.getPtr(slot)) |l| l.at = at;
+}
+
+/// Every state whose rows `slot` runs in shares them again, before its caches are emptied, freed or shared.
+pub fn giveBack(h: *HostPrefix, slot: u32) void {
+    const l = h.live.getPtr(slot) orelse return;
+    h.shares += 1;
+    for (h.kept.items) |snap| {
+        if (snap.lent != slot) continue;
+        snap.lent = null;
+        snap.share = h.shares;
+        snap.kv.reclaim(l.at.kv, snap.ids.len, h.s) catch {
+            snap.lost = true;
+        };
+        if (snap.errors != mlx.errorCount()) snap.lost = true;
+    }
+}
+
+/// `slot` stands at `pos` in the rows of `snap` and only appends: it and the states in the same buffers that end no
+/// later leave them to the slot. One that ends later keeps its hold, and the slot's first append copies.
+fn lend(h: *HostPrefix, slot: u32, snap: *const Snapshot, pos: usize) void {
+    const l = h.live.getPtr(slot) orelse return;
+    for (h.kept.items) |k| {
+        if (k != snap and (snap.share == 0 or k.share != snap.share)) continue;
+        if (k.lent != null or k.lost or k.ids.len > pos) continue;
+        k.kv.lend(l.at.kv);
+        k.lent = slot;
+        k.errors = mlx.errorCount();
+    }
+    // No owner is left to copy for, or MLX sees that one is.
+    if (snap.lent == slot) for (l.at.kv.entries) |*e| if (e.window == 0 and e.prefix_len == 0) {
+        e.shared_view = false;
+        e.shared_rows = 0;
+    };
 }
 
 /// Where a prompt's state is wanted: as far before its end as the generator holds a recurrent model's checkpoint, since
@@ -166,26 +222,43 @@ fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: us
     const ringed = for (at.kv.entries) |e| {
         if (e.window != 0) break true;
     } else false;
-    if (ringed) l.rings = try at.kv.snapshot();
+    if (ringed) l.rings = try ringsOf(at.kv);
     l.states = try h.allocator.alloc(ssm.SSMCacheEntrySnapshot, at.ssm.len);
     for (l.states, at.ssm) |*d, *e| d.* = ssm.ssmSnapshot(e);
     l.n = if (ringed or at.ssm.len != 0) pos else want;
 }
 
-/// The state of `l`'s prompt, which it gives up. It shares the live KV buffers: the slot's next append copies them.
-fn take(h: *HostPrefix, l: *Live) !*Snapshot {
+/// `kv` as it stands, the layers that keep every row left to it.
+fn ringsOf(kv: *const KVCache) !KVCacheSnapshot {
+    var out = try kv.snapshot();
+    out.lend(kv);
+    return out;
+}
+
+/// The state of `l`'s prompt, which it gives up. Its slot goes on in the KV rows and gives them back (`giveBack`).
+fn take(h: *HostPrefix, slot: u32, l: *Live) !*Snapshot {
     const a = h.allocator;
     const snap = try a.create(Snapshot);
     errdefer a.destroy(snap);
     const ids = try a.dupe(u32, l.prompt[0..l.n]);
     errdefer a.free(ids);
-    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings orelse try l.at.kv.snapshot(), .ssm = l.states };
+    try h.kept.ensureUnusedCapacity(a, 1);
+    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings orelse try ringsOf(l.at.kv), .ssm = l.states };
     l.rings = null;
     l.states = &.{};
+    h.kept.appendAssumeCapacity(snap);
+    // Billed with the rows it gets back.
+    snap.size = snap.bytes() + snap.kv.lentBytes(l.at.kv);
+    snap.lent = slot;
+    snap.errors = mlx.errorCount();
     return snap;
 }
 
-fn install(h: *HostPrefix, at: cache_ops.Slot, snap: *const Snapshot, pos: usize) !void {
+fn install(h: *HostPrefix, slot: u32, snap: *Snapshot, pos: usize) !void {
+    h.giveBack(slot);
+    if (snap.lent) |other| h.giveBack(other);
+    if (snap.lost) return error.RowsGone;
+    const at = h.live.getPtr(slot).?.at;
     if (at.kv.entries.len != snap.kv.entries.len or at.ssm.len != snap.ssm.len) return error.CacheShapeMismatch;
     try at.kv.restore(&snap.kv);
     try at.kv.truncate(pos, h.s);
@@ -193,6 +266,7 @@ fn install(h: *HostPrefix, at: cache_ops.Slot, snap: *const Snapshot, pos: usize
         ssm.ssmFreeSpecCapture(e);
         try ssm.ssmRestore(e, from);
     }
+    h.lend(slot, snap, pos);
 }
 
 fn clear(at: cache_ops.Slot) !void {
@@ -233,16 +307,16 @@ const Hooks = struct {
         const l = h.live.getPtr(slot) orelse return .ok;
         if (l.n == 0) return .ok;
         defer h.disarm(l);
-        out.* = h.take(l) catch return .refuse(.failed, "no memory for the prompt state");
+        out.* = h.take(slot, l) catch return .refuse(.failed, "no memory for the prompt state");
         return .ok;
     }
 
     fn restoreAt(m: *anyopaque, slot: u32, snap: abi.Handle, pos: u64) callconv(.c) Verdict {
         const h = host(m);
         const from = Snapshot.from(snap);
-        const l = h.live.getPtr(slot) orelse return .refuse(.unsupported, "no caches are named for this slot");
+        if (!h.live.contains(slot)) return .refuse(.unsupported, "no caches are named for this slot");
         if (!from.holds(pos)) return .refuse(.unsupported, "a prompt state is restored where it was taken");
-        h.install(l.at, from, pos) catch return .refuse(.unsupported, "the caches did not take the prompt state");
+        h.install(slot, from, pos) catch return .refuse(.unsupported, "the caches did not take the prompt state");
         return .ok;
     }
 
@@ -255,12 +329,15 @@ const Hooks = struct {
         return unsupported();
     }
 
-    fn free(_: *anyopaque, snap: abi.Handle) callconv(.c) void {
-        Snapshot.from(snap).destroy();
+    fn free(m: *anyopaque, snap: abi.Handle) callconv(.c) void {
+        const h = host(m);
+        const gone = Snapshot.from(snap);
+        if (std.mem.findScalar(*Snapshot, h.kept.items, gone)) |i| _ = h.kept.swapRemove(i);
+        gone.destroy();
     }
 
     fn bytes(_: *anyopaque, snap: abi.Handle) callconv(.c) u64 {
-        return Snapshot.from(snap).bytes();
+        return Snapshot.from(snap).size;
     }
 
     fn enabled(_: *anyopaque) callconv(.c) bool {
@@ -284,6 +361,7 @@ const Hooks = struct {
         const l = h.live.getPtr(slot) orelse return .refuse(.unsupported, "no caches are named for this slot");
         h.disarm(l);
         if (restored_at == 0) {
+            h.giveBack(slot);
             clear(l.at) catch return .refuse(.unsupported, "the caches were not reset");
         } else if (l.at.kv.step != restored_at) return .refuse(.unsupported, "the caches do not stand where the prompt resumes");
         // Without a copy of the prompt its state is not taken; it is read all the same.
@@ -322,3 +400,184 @@ pub const hooks: abi.AuxHooks = .{
     .export_arrays = &Hooks.exportArrays,
     .import_arrays = &Hooks.importArrays,
 };
+
+// ── Tests ──
+
+const testing = std.testing;
+
+/// Two slots over one `HostPrefix`: a full layer, and a ring that drops rows.
+const Rig = struct {
+    const ring = 16;
+    h: HostPrefix,
+    kv: [3]KVCache,
+    /// The other arm: every loan ends as soon as it is made, so each append behind it copies.
+    copies: bool,
+
+    fn init(copies: bool) !Rig {
+        var r: Rig = .{ .h = .{ .allocator = testing.allocator, .s = mlx.gpuStream() }, .kv = undefined, .copies = copies };
+        for (&r.kv) |*kv| kv.* = try KVCache.init(testing.allocator, 2);
+        return r;
+    }
+    fn deinit(r: *Rig) void {
+        r.h.deinit();
+        for (&r.kv) |*kv| kv.deinit();
+    }
+    fn settle(r: *Rig, slot: u32) void {
+        if (r.copies) r.h.giveBack(slot);
+    }
+    /// The prompt `ids`, from `snap` where there is one.
+    fn open(r: *Rig, slot: u32, ids: []const u32, snap: abi.Handle) !void {
+        try r.h.bind(slot, .{ .kv = &r.kv[slot - 1] });
+        const n = if (snap) |_| Snapshot.from(snap).ids.len else 0;
+        if (n > 0) try testing.expect(Hooks.restoreAt(&r.h, slot, snap, n).isOk());
+        try testing.expect(Hooks.beginPrompt(&r.h, slot, .of(ids), .{}, n, true).isOk());
+        r.settle(slot);
+    }
+    fn append(r: *Rig, slot: u32, ids: []const u32) !void {
+        const kv = &r.kv[slot - 1];
+        const at: cache_ops.Slot = .{ .kv = kv };
+        r.h.reach(slot, &at, kv.step);
+        var rows: [256]f32 = undefined;
+        for (ids, rows[0..ids.len]) |id, *row| row.* = @floatFromInt(id);
+        const k = mlx.mlx_array_new_data(&rows, &.{ 1, 1, @intCast(ids.len), 1 }, 4, .float32);
+        defer _ = mlx.mlx_array_free(k);
+        const s = r.h.s;
+        var ringed = try kv.updateSliding(1, k, k, s, 0, 8, ring);
+        ringed.deinit();
+        var full = try kv.update(0, k, k, s, 0);
+        full.deinit();
+        for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |a| try mlx.check(mlx.mlx_array_eval(a));
+    }
+    fn take(r: *Rig, slot: u32) !abi.Handle {
+        var snap: abi.Handle = null;
+        try testing.expect(Hooks.snapshot(&r.h, slot, &snap).isOk());
+        try testing.expect(snap != null);
+        r.settle(slot);
+        return snap;
+    }
+    /// The whole prompt `ids` but for its last token, that token, and then its state.
+    fn read(r: *Rig, slot: u32, ids: []const u32, snap: abi.Handle) !abi.Handle {
+        try r.open(slot, ids, snap);
+        try r.append(slot, ids[r.kv[slot - 1].step .. ids.len - 1]);
+        try r.append(slot, ids[ids.len - 1 ..]);
+        return r.take(slot);
+    }
+    fn buffer(r: *Rig, slot: u32) ?[*]const f32 {
+        return mlx.mlx_array_data_float32(r.kv[slot - 1].entries[0].keys);
+    }
+    /// Every row the slot holds is that of `ids`.
+    fn expectRows(r: *Rig, slot: u32, ids: []const u32) !void {
+        const kv = &r.kv[slot - 1];
+        try testing.expectEqual(ids.len, kv.step);
+        for (kv.entries) |e| {
+            try testing.expectEqual(ids.len, e.offset);
+            for ([_]mlx.mlx_array{ e.keys, e.values }) |a| {
+                try mlx.check(mlx.mlx_array_eval(a));
+                const held = mlx.mlx_array_data_float32(a).?;
+                for (ids[e.base..], held[0 .. ids.len - e.base]) |id, v| try testing.expectEqual(@as(f32, @floatFromInt(id)), v);
+            }
+        }
+    }
+};
+
+fn testIds(comptime n: usize, seed: u32) [n]u32 {
+    var out: [n]u32 = undefined;
+    for (&out, 0..) |*id, i| id.* = seed + @as(u32, @intCast(i));
+    return out;
+}
+
+// Bar: a chat that grows stays in one buffer, before and after its prompt is kept; with copies it does not. Same rows.
+test "tensor prefix loan: a growing chat is appended to in place" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(150, 1000);
+    for ([_]bool{ false, true }) |copies| {
+        var r = try Rig.init(copies);
+        defer r.deinit();
+        const first = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, first);
+        const before = r.buffer(1);
+        try r.append(1, chat[40..45]);
+        try testing.expectEqual(!copies, r.buffer(1) == before);
+        try r.expectRows(1, chat[0..45]);
+        r.h.release(1);
+        const second = try r.read(1, chat[0..100], first);
+        defer Hooks.free(&r.h, second);
+        try testing.expectEqual(!copies, r.buffer(1) == before);
+        try r.append(1, chat[100..101]);
+        try testing.expectEqual(!copies, r.buffer(1) == before);
+        r.h.release(1);
+        // The older state ends earlier in the same rows, so it does not hold the next turn up.
+        try r.open(1, chat[0..150], second);
+        try r.append(1, chat[Snapshot.from(second).ids.len..]);
+        try testing.expectEqual(!copies, r.buffer(1) == before);
+        try r.expectRows(1, &chat);
+        r.h.release(1);
+    }
+}
+
+// Bar: whoever else needs the kept rows finds them as they were: a second request while the first answers, another turn
+// from an earlier point, the same request again after a cancel at any place.
+test "tensor prefix loan: a second request, an earlier turn and a cancelled one find the kept rows" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(120, 1000);
+    const other = testIds(60, 5000);
+    for ([_]bool{ false, true }) |copies| {
+        var r = try Rig.init(copies);
+        defer r.deinit();
+        const first = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, first);
+        // A model with a ring keeps the prompt but for its last token.
+        const n = 39;
+        try testing.expectEqual(n, Snapshot.from(first).ids.len);
+        const fork = chat[0..n].* ++ other;
+        // The first request answers on; the second one parts from it, and both append.
+        try r.append(1, chat[40..50]);
+        try r.open(2, &fork, first);
+        try r.append(1, chat[50..60]);
+        try r.append(2, other[0..30]);
+        try r.append(1, chat[60..61]);
+        try r.append(2, other[30..]);
+        try r.expectRows(1, chat[0..61]);
+        try r.expectRows(2, &fork);
+        const forked = try r.take(2);
+        defer Hooks.free(&r.h, forked);
+        r.h.release(1);
+        r.h.release(2);
+        // `forked` holds rows past `first`, which the next turn from `first` must not overwrite.
+        for ([_]usize{ 0, 1, 50 }) |far| {
+            try r.open(1, &chat, first);
+            if (far > 0) try r.append(1, chat[n..][0..far]);
+            r.h.release(1);
+        }
+        const again = fork ++ [_]u32{ 1, 2, 3 };
+        try r.open(1, &again, forked);
+        try r.append(1, again[Snapshot.from(forked).ids.len..]);
+        try r.expectRows(1, &again);
+        r.h.release(1);
+    }
+}
+
+// Bar: an entry evicted while its rows are lent leaves the request alone, and one whose request met an MLX error, or
+// whose slot lost its rows, is refused rather than served.
+test "tensor prefix loan: eviction under a running request, and rows that nothing vouches for" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(80, 1000);
+    var r = try Rig.init(false);
+    defer r.deinit();
+    const first = try r.read(1, chat[0..40], null);
+    try testing.expect(Hooks.bytes(&r.h, first) >= 4 * 2 * 40);
+    Hooks.free(&r.h, first);
+    try r.append(1, chat[40..60]);
+    try r.expectRows(1, chat[0..60]);
+    r.h.release(1);
+    try testing.expectEqual(0, r.h.kept.items.len);
+
+    for ([_]bool{ true, false }) |failed| {
+        const snap = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, snap);
+        if (failed) Snapshot.from(snap).errors -%= 1 else try r.kv[0].truncate(0, r.h.s);
+        r.h.release(1);
+        try r.h.bind(1, .{ .kv = &r.kv[0] });
+        try testing.expect(!Hooks.restoreAt(&r.h, 1, snap, Snapshot.from(snap).ids.len).isOk());
+    }
+}

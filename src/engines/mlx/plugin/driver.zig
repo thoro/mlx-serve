@@ -2594,6 +2594,12 @@ pub fn bindHostPrefix(xfm: *const Transformer, ctx: *const ForwardCtx) !void {
     try h.bind(ctx.plugin_slot, slotFor(xfm, ctx));
 }
 
+/// `ctx`'s slot is about to lose its caches: the prompt states whose rows it runs in take them back.
+pub fn returnHostRows(xfm: *const Transformer, ctx: *const ForwardCtx) void {
+    const h = (xfm.plugin orelse return).host_prefix orelse return;
+    h.giveBack(ctx.plugin_slot);
+}
+
 /// Whether a prompt leaves one state, which `HostPrefix.reach` takes before its end: the prefix cache then never sees the
 /// checkpoints a generation files on its way there.
 pub fn keepsOnePromptState(xfm: *const Transformer) bool {
@@ -3683,6 +3689,50 @@ test "tensor prefix asks for a state inside a step only where rank zero folds, a
     var out: abi.ForwardOut = .{};
     try t.expectError(error.PluginForwardFailed, callTensor(&h.r.bounds[0], null, &.{ .mode = .prefill, .prefill = true, .rows = 80, .tokens = .of(&ids), .slots = .of(&.{h.slot.ctx.plugin_slot}), .positions = .of(&.{0}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{}));
     try t.expectEqual(0, h.hosts[0].live.get(h.slot.ctx.plugin_slot).?.n);
+}
+
+// Bar: a cancelled turn leaves the chat it started from on every rank, though a pair files nothing for it, also when the
+// table of a worker's caches grew under it.
+test "tensor prefix loan: a cancelled turn leaves every rank the chat it started from" {
+    const t = std.testing;
+    var ids: [90]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    for ([_]u32{ 0, 8 }) |window| {
+        var h: HostRanks = .{ .recurrent = false };
+        for (&h.models) |*m| m.window = window;
+        try h.init(32);
+        defer h.deinit();
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+        defer hc.deinit();
+        _ = try h.read(ids[0..50], &hc);
+        try t.expect(try h.r.commit(&h.slot));
+        settle.release(&h.r.xs[0], &h.slot.ctx);
+        const kept = try h.open(&ids, &hc);
+        try t.expect(kept > 0);
+        try h.step(kept, ids[kept..60]);
+        h.kv = h.slot.cache;
+        for (&h.r.live, h.hosts[1..]) |*w, *p| {
+            const id = h.slot.ctx.plugin_slot;
+            for (1..20) |i| _ = try w.state(id + @as(u32, @intCast(i)), 0);
+            try t.expectEqual(&w.states.getPtr(id).?.kv, p.live.get(id).?.at.kv);
+        }
+        settle.release(&h.r.xs[0], &h.slot.ctx);
+        for (&h.hosts) |*p| try t.expectEqual(1, p.kept.items.len);
+        h.r.bounds[0].next_slot += 40;
+        try t.expectEqual(kept, try h.read(&ids, &hc));
+        const warm = h.answers();
+        settle.release(&h.r.xs[0], &h.slot.ctx);
+
+        var cold: HostRanks = .{ .recurrent = false };
+        for (&cold.models) |*m| m.window = window;
+        try cold.init(2);
+        defer cold.deinit();
+        var none = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 1);
+        defer none.deinit();
+        try t.expectEqual(0, try cold.read(&ids, &none));
+        try t.expectEqual(cold.answers(), warm);
+        settle.release(&cold.r.xs[0], &cold.slot.ctx);
+    }
 }
 
 test "tensor prefix restores under a shared ablation that every rank holds first, and an isolated one reads cold" {

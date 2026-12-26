@@ -3284,7 +3284,10 @@ pub const TensorWorker = struct {
 
     fn drop(self: *TensorWorker, gen: u32, st: *State) void {
         if (self.bound.table.release_slot) |release_slot| release_slot(self.bound.model, gen);
-        if (self.bound.host_prefix) |h| h.release(gen);
+        if (self.bound.host_prefix) |h| {
+            h.rebind(gen, st.slot());
+            h.release(gen);
+        }
         for (st.ssm) |*e| Loaded.freeEntry(e);
         self.allocator.free(st.ssm);
         st.kv.deinit();
@@ -3305,6 +3308,11 @@ pub const TensorWorker = struct {
         for (ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
         self.states.putAssumeCapacityNoClobber(gen, .{ .kv = kv, .ssm = ssm });
         if (gen != ForwardCtx.shell_slot) self.newest = gen;
+        // The table may have moved the caches the others run in.
+        if (self.bound.host_prefix) |h| {
+            var it = self.states.iterator();
+            while (it.next()) |e| h.rebind(e.key_ptr.*, e.value_ptr.slot());
+        }
         return self.states.getPtr(gen).?;
     }
 

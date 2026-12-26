@@ -1801,6 +1801,48 @@ pub const KVCacheSnapshot = struct {
         return floor;
     }
 
+    /// Leaves the rows of every layer that keeps them all to `cache`, which holds the same ones and only appends to them,
+    /// so its next write finds no second owner to copy for. A ring drops rows: its layers stay held. `reclaim` ends it.
+    pub fn lend(self: *KVCacheSnapshot, cache: *const KVCache) void {
+        for (self.entries, cache.entries) |*e, *live| {
+            if (!e.initialized or e.window != 0 or e.prefix_len != 0 or !live.initialized or live.prefix_len != 0) continue;
+            inline for (rows_of) |f| {
+                _ = mlx.mlx_array_free(@field(e, f));
+                @field(e, f) = mlx.mlx_array_new();
+            }
+        }
+    }
+
+    /// Bytes of the buffers `lend` left to `cache`.
+    pub fn lentBytes(self: *const KVCacheSnapshot, cache: *const KVCache) u64 {
+        var total: u64 = 0;
+        for (self.entries, cache.entries) |e, live| {
+            if (!e.initialized or e.window != 0 or e.prefix_len != 0 or e.keys.ctx != null) continue;
+            inline for (rows_of) |f| total += arrayBytes(@field(live, f));
+        }
+        return total;
+    }
+
+    /// Shares the first `len` rows of `cache` again where `lend` left them to it. A buffer that grew far past them is not
+    /// kept for them: they are copied out.
+    pub fn reclaim(self: *KVCacheSnapshot, cache: *const KVCache, len: usize, s: mlx.mlx_stream) !void {
+        for (self.entries, cache.entries) |*e, *live| {
+            if (!e.initialized or e.window != 0 or e.prefix_len != 0 or e.keys.ctx != null) continue;
+            if (!live.initialized or live.prefix_len != 0 or live.base != 0 or live.offset < len) return error.RowsGone;
+            const trim = KVCache.sharedOversized(KVCache.bufferCapacity(live.keys), len, len + 1, 0);
+            inline for (rows_of, 0..) |f, i| if (i < 2 or self.config.scheme != .off) {
+                if (trim) {
+                    const own = try trimRowsOwned(@field(live, f), len, s);
+                    _ = mlx.mlx_array_free(@field(e, f));
+                    @field(e, f) = own;
+                } else try mlx.check(mlx.mlx_array_set(&@field(e, f), @field(live, f)));
+            };
+            e.offset = len;
+        }
+    }
+
+    const rows_of = .{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" };
+
     /// Give up every array handle this snapshot holds, leaving it empty but deinit-able. The
     /// second half of restore by move: `KVCache.restore` binds through `mlx_array_set`, so the
     /// snapshot's second reference made `is_donatable()` fail and the first `writeAtOffset`

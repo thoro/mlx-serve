@@ -288,6 +288,7 @@ pub fn resetRestoredSlot(slot: *Slot) void {
 pub fn emptySlotCache(slot: *Slot) void {
     if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
     if (slot.model.transformer) |xf| {
+        @import("plugin/driver.zig").returnHostRows(xf, &slot.ctx);
         slot.cache.truncate(0, xf.s) catch {};
         if (xf.qwen4Trunk()) |t| {
             t.resetQsaPooledRope();
