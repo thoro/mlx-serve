@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const mlx = @import("ffi.zig");
+const env = @import("../env.zig");
+const log = @import("../sdk/util/log.zig");
 const rule = @import("../sdk/media/pool.zig");
 const Shared = @import("../sdk/util/shared.zig").Shared;
 
@@ -79,6 +81,25 @@ pub fn setPersistentRaise(target: usize) bool {
     var t: usize = 0;
     _ = mlx.mlx_set_cache_limit(&t, @max(st.base_cap, effective));
     return true;
+}
+
+/// Lifts the process's cap for a tensor group until this process exits: RAM/16 as by default, but up to 16 GB. A rank's
+/// widest prompt chunks reuse more than 8 GB of freed buffers; what the pool gives up has to be allocated anew.
+/// A wider cap stays, as does any that `MLX_SERVE_CACHE_LIMIT` sets.
+pub fn raiseForTensorGroup(total_ram: u64) void {
+    if (env.get(.MLX_SERVE_CACHE_LIMIT) != null) return;
+    const bytes: usize = @intCast(@min(16 << 30, total_ram / 16));
+    const st = capState();
+    if (!st.base_valid) {
+        const up = Cap.raise(bytes);
+        if (up.moved) log.info("[mem] MLX buffer-pool cap {d} MB for a tensor group (was {d} MB)\n", .{ bytes >> 20, up.prev >> 20 });
+        return;
+    }
+    // A media job or a recurrent group moved the cap and puts `base_cap` back when it ends.
+    if (bytes <= st.base_cap) return;
+    st.base_cap = bytes;
+    var t: usize = 0;
+    if (st.lower_depth == 0) _ = mlx.mlx_set_cache_limit(&t, @max(bytes, st.persistent_raise));
 }
 
 /// The cap a media job runs under: lowered on a small-RAM Mac (`rule.SMALL_RAM_CAP`), else left alone.
@@ -240,6 +261,35 @@ test "memory limit: raise moves it up only, restore puts it back, Metal keeps it
     try testing.expectEqual(@as(usize, 4 << 30), Limit.now());
     lower.restore();
     try testing.expectEqual(@as(usize, 4 << 30), Limit.now());
+}
+
+test "pool cap: a tensor group lifts it by the machine's RAM, up to 16 GB, and a media job's or a recurrent group's end keeps that" {
+    if (env.get(.MLX_SERVE_CACHE_LIMIT) != null) return error.SkipZigTest;
+    const orig = capNow();
+    const orig_state = capState().*;
+    defer {
+        capState().* = orig_state;
+        capSet(orig);
+    }
+    for ([_][3]u64{ .{ 64, 4, 4 }, .{ 128, 8, 8 }, .{ 256, 8, 16 }, .{ 512, 8, 16 }, .{ 256, 32, 32 }, .{ 0, 8, 8 } }) |c| {
+        capState().* = .{};
+        capSet(c[1] * GB);
+        raiseForTensorGroup(c[0] * GB);
+        try testing.expectEqual(@as(usize, c[2] * GB), capNow());
+    }
+    capState().* = .{};
+    capSet(8 << 30);
+    const media = Cap.lower(2 << 30);
+    raiseForTensorGroup(256 * GB);
+    try testing.expectEqual(@as(usize, 2 << 30), capNow());
+    media.restore();
+    try testing.expectEqual(@as(usize, 16 << 30), capNow());
+    capSet(8 << 30);
+    try testing.expect(setPersistentRaise(12 << 30));
+    raiseForTensorGroup(256 * GB);
+    try testing.expectEqual(@as(usize, 16 << 30), capNow());
+    _ = setPersistentRaise(0);
+    try testing.expectEqual(@as(usize, 16 << 30), capNow());
 }
 
 test "pool cap: a lift inside a small-RAM media job leaves the job's cap" {

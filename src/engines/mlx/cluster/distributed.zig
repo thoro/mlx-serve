@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../../mlx/ffi.zig");
+const pool = @import("../../../mlx/pool.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -1789,6 +1790,7 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
 
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8, limit: u32, mtp: bool) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
+    if (self.mode == .tensor) pool.raiseForTensorGroup(status.getTotalMemBytes());
     if (nativeDsv41(config, self.mode)) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipeline(config);
     const can_tensor = self.mode == .tensor and lockstepTensor(config, self.link.size);
@@ -2706,6 +2708,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     try recvBytes(link, name_buf[0..name_len], 0);
     const name = name_buf[0..name_len];
     const id = try pl.takeIdMsg(try recvMsg(link, 0));
+    if (pl.mode == .tensor) pool.raiseForTensorGroup(status.getTotalMemBytes());
     switch (pl.mode) {
         .pipeline => log.info("[dist] worker: {s} layers {d}..{d} of {d} (pipeline)\n", .{ name, pl.span.start, pl.span.end, pl.span.total }),
         .tensor => log.info("[dist] worker rank {d}: {s}, 1/{d} of every expert (tensor)\n", .{ link.rank, name, link.size }),
@@ -4961,6 +4964,41 @@ test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &pp_cfg, 4));
     try std.testing.expectEqual(@as(u64, 800), shareForRanks(g4, &pp_cfg, 800, &.{ 60, 40, 40, 40 }));
     try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&pp_cfg, 4));
+}
+
+test "dist: planning a tensor group lifts rank 0's buffer-pool cap to the machine's share, a pipeline plan leaves it" {
+    if (env.get(.MLX_SERVE_CACHE_LIMIT) != null) return error.SkipZigTest;
+    const t = std.testing;
+    const T = struct {
+        fn supports(_: *const abi.Parsed, _: u32) callconv(.c) bool {
+            return true;
+        }
+        fn cap(bytes: usize) usize {
+            var prev: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&prev, bytes);
+            return prev;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{}" });
+    const table: abi.ModelTable = .{ .name = .of("toy_tp"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined, .dist = &.{ .plan = undefined, .serve = undefined, .supports_tensor = &T.supports } };
+    var binding: plugin_config.Binding = .{ .table = &table };
+    const cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 8, .plugin = &binding };
+    cluster().group = .{ .io = t.io, .allocator = t.allocator, .mode = .tensor, .model = dir, .split = null };
+    defer cluster().group = null;
+    const orig = T.cap(1 << 20);
+    defer _ = T.cap(orig);
+    // A link of one rank: the plan is made and there is no worker to send it to.
+    var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 1 }, .mode = .tensor, .model = dir, .split = null };
+    try plan(&p, &cfg, dir, 1, false);
+    try t.expect(p.planned);
+    try t.expectEqual(@as(usize, @intCast(@min(16 << 30, status.getTotalMemBytes() / 16))), T.cap(1 << 20));
+    p.mode = .pipeline;
+    plan(&p, &cfg, dir, 1, false) catch {};
+    try t.expectEqual(@as(usize, 1 << 20), T.cap(1 << 20));
 }
 
 test "dist preflight: plugin rank bytes on the host before and after planning and on the worker" {
