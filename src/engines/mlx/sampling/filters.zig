@@ -1122,12 +1122,12 @@ test "shortlist top-p holds on rank-3 [B, L, V] blocks" {
 }
 
 test "a group's joined probability block slices row-for-row into the per-row filter" {
-    // Ragged widths, three rows: the axis-bug class ("one row cannot reveal an
+    // Ragged widths, four rows: the axis-bug class ("one row cannot reveal an
     // axis bug"), and the offsets the projection's own walk produces.
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const v: usize = 8192;
-    const widths = [_]u32{ 3, 2, 4 };
+    const widths = [_]u32{ 3, 1, 2, 4 };
     const sampling = SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
 
     var rows: [widths.len]mlx.mlx_array = undefined;

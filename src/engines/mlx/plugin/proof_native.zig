@@ -26,6 +26,7 @@ const Slot = @import("../slot.zig").Slot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const interleave = @import("../prefill_interleave.zig");
+const dspark = @import("../spec/dspark.zig");
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const settle = @import("settle.zig");
@@ -585,6 +586,13 @@ const paired_groups: abi.NativeDrafter = blk: {
     nd.verify_group = &pVerifyGroup;
     nd.finish_group = &pFinishGroup;
     nd.step_group = &pStepGroup;
+    break :blk nd;
+};
+
+/// `paired_groups`, whose every round is a split one.
+const paired_split: abi.NativeDrafter = blk: {
+    var nd = paired_groups;
+    nd.step_group = null;
     break :blk nd;
 };
 
@@ -1490,6 +1498,69 @@ test "plugin native drafter: a tensor pair groups sampled and greedy requests" {
         }
         for (pairs) |x| try p.end(x);
         try testing.expectEqual(0, p.count(.batched));
+    }
+}
+
+// Bar: a group round evaluates once for all its sampled requests, with drafts or without, and each draws what its seed
+// draws alone, while others join, end, pick greedily or run ablated beside the group.
+test "plugin native drafter: a group round evaluates its sampled requests once and keeps each one's draws" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    for ([_]bool{ false, true }) |alike| {
+        var p: Pair = undefined;
+        try p.openWith(.{ 1, 1 }, @splat(&paired_split));
+        defer p.close();
+        // A request alone runs the drafter's rounds too, never the plain pipeline.
+        for (&p.b) |*b| b.xfm.plugin.?.ladder = .{ .plain = 1000, .copies = @splat(std.math.inf(f32)), .drafts = @splat(1), .block = 7 };
+        const rows = try p.ablates(1);
+        defer testing.allocator.free(rows);
+        var want: [48]u32 = undefined;
+        try p.direct(&want);
+        p.paced = true;
+        // Past these the drafter has nothing to offer, and a round is one row.
+        oracle.want = want[0..8];
+        const ablated = 3;
+        var asks = [_]SamplingParams{
+            .{ .temperature = 0.7, .top_p = 0.9, .seed = 11 },
+            .{ .temperature = 1.3, .top_p = 0.6, .seed = 12 },
+            .{ .temperature = 1, .top_k = 9, .seed = 13 },
+            .{ .temperature = 0.9, .seed = 14 },
+            .{ .temperature = 0 },
+        };
+        if (alike) for (asks[1..ablated], 12..) |*x, seed| {
+            x.* = asks[0];
+            x.seed = seed;
+        };
+        const table: ablation_req.Request = .{ .direction = rows, .strength = 1, .key = 9 };
+        var alone: [asks.len][40]u32 = undefined;
+        for (asks, &alone, 0..) |ask, *ids, k| {
+            p.ablation = if (k == ablated) table else null;
+            const x = try p.start(true, ask, &.{});
+            while (x.legacy_gen.?.generated_ids.items.len < ids.len) try p.tick(.main);
+            @memcpy(ids, x.legacy_gen.?.generated_ids.items[0..ids.len]);
+            try p.end(x);
+        }
+        var s: [asks.len]?*Slot = @splat(null);
+        for (0..14) |t| {
+            for (asks, &s, 0..) |ask, *x, k| if (t == @as(usize, if (k == 2) 3 else 0)) {
+                p.ablation = if (k == ablated) table else null;
+                x.* = try p.start(true, ask, &.{});
+            };
+            if (t == 6) {
+                try Pair.expectTokens(&alone[0], s[0].?);
+                try p.end(s[0].?);
+                s[0] = null;
+            }
+            const before = dspark.verdict_evals;
+            try p.tick(.main);
+            // The group's, and the ablated request's own.
+            try testing.expectEqual(2, dspark.verdict_evals - before);
+        }
+        for (s, &alone, 0..) |slot, *ids, k| if (slot) |x| {
+            try Pair.expectTokens(ids, x);
+            try testing.expectEqual(@as(usize, if (k == ablated) 0 else if (k == 2) 11 else 14), x.legacy_gen.?.dspark_group_rounds);
+            try p.end(x);
+        };
     }
 }
 
