@@ -26,6 +26,9 @@
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
+#elif STAGED
+    for (int i = lane; i < 128; i += 32) stage[i] = codes[(size_t(n0 + (i >> 2)) * K + g * GS) / 16 + (i & 3)];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 #elif TILED && BITS == 4
     tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> b(
         (device uchar*)W + (int64_t)((R0 / 32 + threadgroup_position_in_grid.x) * KG + g) * (32 * GS / 2), dextents<int32_t, 2>(GS, 32));
@@ -37,7 +40,7 @@
 #endif
     auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
     op.run(a, b, P);
-#if BITS != 4 && BITS != 8
+#if (BITS != 4 && BITS != 8) || STAGED
     simdgroup_barrier(mem_flags::mem_threadgroup); // the op has read the stage
 #endif
     for (int t = 0; t < TMR; t++) {

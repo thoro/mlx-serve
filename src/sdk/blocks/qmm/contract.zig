@@ -1144,17 +1144,17 @@ fn laneLaunch(comptime c: LaneCfg) metal.Launch {
     const split: []const [*:0]const u8 = &.{ "X", "W", "ST", "BT", "mdims" };
     const read: []const [*:0]const u8 = if (c.many) &.{"XS"} else &.{};
     return .{
-        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", if (c.one_block) "_one_block" else if (c.many) "_many" else "", bits }),
+        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", if (c.staged) "_staged" else if (c.one_block) "_one_block" else if (c.many) "_many" else "", bits }),
         .inputs = (if (tiled) split else plain) ++ read,
         .outputs = &.{"Y"},
         .source = laneSource(switch (kind) {
-            .narrow => if (c.many) lane_qmm.NARROW_READ else lane_qmm.NARROW,
+            .narrow => if (c.staged) "#define STAGED 1\n" ++ lane_qmm.NARROW_READ else if (c.many) lane_qmm.NARROW_READ else lane_qmm.NARROW,
             .coop => if (c.many) lane_qmm.COOP_READ else lane_qmm.COOP,
             .prefill => lane_qmm.PREFILL,
         }, bits, tiled),
         .header = lane_qmm.HEADER,
         .tg_bytes = switch (kind) {
-            .narrow => 7 * 16 * 32 * 4 + if (bits == 5 or bits == 6) 8 * 32 * 16 * 4 else 0,
+            .narrow => 7 * 16 * 32 * 4 + if (bits == 5 or bits == 6 or c.staged) 8 * 32 * 16 * 4 else 0,
             .coop => 7 * 16 * 64 * 4,
             .prefill => 64 * 72 * 2,
         },
@@ -1167,8 +1167,9 @@ fn laneLaunch(comptime c: LaneCfg) metal.Launch {
 
 const LaneKind = enum { narrow, coop, prefill };
 /// A tiled weight's view: its first row in the whole buffer and the rows after it (0, 0: the whole weight). `many`: the
-/// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`. `one_block`: 16 rows an op even so.
-const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0, many: bool = false, one_block: bool = false };
+/// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`. `one_block`: 16 rows an op even so; `staged`: the codes
+/// through threadgroup memory.
+const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0, many: bool = false, one_block: bool = false, staged: bool = false };
 
 /// lane_qmm's K slices for an (n, k) weight.
 fn laneSplitK(n: usize, k: usize) usize {
@@ -2320,6 +2321,7 @@ const lane_registrations = .{
     .{ LaneCfg{ .kind = .narrow, .bits = 8 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 264, 2688) } },
     .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true, .one_block = true }, &[_]Shape{ shp(64, 128, 1024), shp(33, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true, .staged = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4, .gs = 32 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
@@ -2353,7 +2355,7 @@ var lane_launches = blk: {
 
 fn laneName(comptime c: LaneCfg) []const u8 {
     const view = if (c.r0 > 0) std.fmt.comptimePrint(", view at row {d}", .{c.r0}) else "";
-    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.one_block) ", past 16 rows in 16-row ops" else if (c.many) ", past 16 rows" else "" });
+    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.staged) ", past 16 rows, codes staged" else if (c.one_block) ", past 16 rows in 16-row ops" else if (c.many) ", past 16 rows" else "" });
 }
 
 /// Bonsai 2's projections at verify width (NAX2: 6..16 rows) and prompt width (int8: 64 rows up, in 32-row tiles),
