@@ -197,6 +197,10 @@ pub const Link = struct {
         _ = env.setForeign("MLX_RANK", try std.fmt.bufPrintSentinel(&rank_buf, "{d}", .{cfg.rank}, 0));
         _ = env.setForeign("MLX_JACCL_COORDINATOR", try jacclCoordinator(cfg, &coord_buf));
         _ = env.setForeign("MLX_IBV_DEVICES", path);
+        // A pair's bf16 sums: exact last posts, one copy, both cables from 256 KiB (mlx-jaccl-dec-sums.patch; the same words). A value set at launch stays.
+        for ([_][2][:0]const u8{ .{ "JACCL_MESH_REDUCE_TAIL", "1" }, .{ "JACCL_MESH_REDUCE_FEWER_COPIES", "1" }, .{ "JACCL_MESH_MULTI_WIRE_MIN_BYTES", "262144" } }) |d| {
+            if (env.byName(d[0].ptr) == null) _ = env.setForeign(d[0].ptr, d[1].ptr);
+        }
         log.info("[dist] joining as rank {d}/{d} via {s}, coordinator {s}\n", .{ cfg.rank, cfg.size, cfg.device, cfg.coordinator });
         // Rank 0 files each worker's bell, by the rank it names, while the group forms. A worker dials its bell
         // before JACCL, so a rank with no bell has not started: the join names it.
