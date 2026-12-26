@@ -444,6 +444,16 @@ pub fn shouldClearAllocatorCache(step: u32, last_clear: u32, interval: u32) bool
     return step -| last_clear >= interval;
 }
 
+/// Whether a request at `step` clears the pool now. The pool is the process's, so a clear by another request (`clears`
+/// moved past `seen`, null before the first look) restarts this one's interval.
+pub fn poolClearDue(step: u32, last_clear: *u32, seen: *?u32, clears: u32) bool {
+    const others = if (seen.*) |s| s != clears else false;
+    seen.* = clears;
+    if (!others and !shouldClearAllocatorCache(step, last_clear.*, CACHE_CLEAR_INTERVAL)) return false;
+    last_clear.* = step;
+    return !others;
+}
+
 /// PURE: does this request return MLX's allocator pool once, between its last
 /// prefill chunk and its first decode tick?
 ///
@@ -1091,6 +1101,42 @@ test "clear cadence survives variable spec strides" {
         try testing.expect(clears >= 15);
         // A stride can overshoot the interval by at most stride-1 tokens.
         try testing.expect(max_gap <= CACHE_CLEAR_INTERVAL + stride);
+    }
+}
+
+test "requests that decode together share one clear an interval, whoever comes and goes" {
+    const Case = struct { users: usize, tokens: u32, length: u32, clears: u32 };
+    // `users` requests, `tokens` a round each, a new one of `length` in the place of one that ended.
+    for ([_]Case{
+        .{ .users = 1, .tokens = 1, .length = 4000, .clears = 4000 / 256 },
+        .{ .users = 32, .tokens = 1, .length = 4000, .clears = 4000 / 256 },
+        .{ .users = 32, .tokens = 11, .length = 44000, .clears = 4000 / 24 },
+        .{ .users = 32, .tokens = 1, .length = 256, .clears = 4000 / 256 },
+    }) |c| {
+        var step: [32]u32 = undefined;
+        for (&step, 0..) |*s, k| s.* = @intCast(k * 8);
+        var last: [32]u32 = @splat(0);
+        var seen: [32]?u32 = @splat(null);
+        var clears: u32 = 0;
+        var since: u32 = 0;
+        for (0..4000) |_| {
+            since += 1;
+            for (step[0..c.users], last[0..c.users], seen[0..c.users]) |*s, *l, *n| {
+                if (s.* >= c.length) {
+                    s.* = 0;
+                    l.* = 0;
+                    n.* = null;
+                }
+                s.* += c.tokens;
+                if (!poolClearDue(s.*, l, n, clears)) continue;
+                clears += 1;
+                n.* = clears;
+                since = 0;
+            }
+            // An interval, and at most 8 rounds until the next request joins.
+            try testing.expect(since <= CACHE_CLEAR_INTERVAL / c.tokens + 9);
+        }
+        try testing.expect(clears > 0 and clears <= c.clears + 1);
     }
 }
 

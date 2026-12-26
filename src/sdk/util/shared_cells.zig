@@ -10,6 +10,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "cluster_relay", "engines/mlx/cluster/overlap.zig" },
     .{ "cluster_state", "engines/mlx/cluster/distributed.zig" },
     .{ "decode_attn_quant_cli", "sdk/blocks/attention/decode_attn_quant.zig" },
+    .{ "decode_pool_clears", "engines/mlx/generate/generator.zig" },
     .{ "decode_profile", "engines/mlx/diag/profile.zig" },
     .{ "dit_row_split_share", "sdk/blocks/dit/row_split.zig" },
     .{ "dsv41_cluster", "plugins/deepseek_v41/deepseek_v41.zig" },

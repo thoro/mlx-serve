@@ -567,6 +567,7 @@ test "speech failures leave unrelated speakers running in the same tick" {
     var xfm: Transformer = undefined;
     xfm.allocator = testing.allocator;
     xfm.s = .{ .ctx = null };
+    xfm.plugin = null;
     var sch: Scheduler = undefined;
     sch.io = testing.io;
     sch.force_batched = false;

@@ -582,7 +582,10 @@ test "speech consumes each grouped text choice once and ends on the stop token" 
     var dummy: u8 = 0;
     var st: State = .{ .a = testing.allocator, .hooks = &FakeCodec.hooks, .model = &dummy, .machine = Machine.init(facts, 7, null), .how = .{}, .order = &.{}, .mask = .{ .ctx = null } };
     defer st.text_window.deinit(st.a);
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.plugin = null;
     var gen: Generator = undefined;
+    gen.xfm = &xfm;
     gen.step = 0;
     gen.completion_tokens = 0;
     gen.last_cache_clear_step = 0;

@@ -2,6 +2,7 @@
 //! in the generate/, spec/, grammar/ and sampling/ files and are aliased here.
 const depth_bounds = @import("../spec/mtp_depth_bounds.zig");
 const plugin_settle = @import("../plugin/settle.zig");
+const tensorPeer = @import("../plugin/driver.zig").tensorPeer;
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const keyed_sample = @import("../sampling/keyed_sample.zig");
@@ -58,6 +59,10 @@ const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
 const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillEnd;
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
+const poolClearDue = @import("prefill_chunk.zig").poolClearDue;
+
+/// Pool clears of `advanceStep` by the requests of a tensor group. Decoding happens on one thread.
+pub const poolClears_shared = @import("../../../sdk/util/shared.zig").Shared(u32, "decode_pool_clears", 0, @This());
 
 pub const Generator = struct {
     pub const specTreeFor = @import("../spec/tree.zig").specTreeFor;
@@ -78,6 +83,8 @@ pub const Generator = struct {
     /// `step` at the last `mlx_clear_cache()`. Advanced only by `advanceStep`,
     /// which is the ONE place `step` may move.
     last_cache_clear_step: u32 = 0,
+    /// `poolClears_shared` when this request last looked.
+    pool_clears_seen: ?u32 = null,
     max_tokens: u32,
     sampling: SamplingParams,
     /// Answer-phase temperature saved at init so `sampling.temperature` can switch at think boundaries.
@@ -593,10 +600,22 @@ pub const Generator = struct {
     pub fn advanceStep(self: *Generator, n: u32) void {
         self.completion_tokens += n;
         self.step += n;
+        if (tensorPeer(self.xfm) != null) return self.clearGroupPool();
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
             if (!finish_mod.keepsWarmPool(self.xfm)) _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
+    }
+
+    /// The requests of a tensor group share one clear an interval. On one Mac each keeps its own: gemma-4-e4b decodes 9 %
+    /// slower at 8 users with a shared one.
+    fn clearGroupPool(self: *Generator) void {
+        const clears = poolClears_shared.get();
+        if (!poolClearDue(self.step, &self.last_cache_clear_step, &self.pool_clears_seen, clears.*)) return;
+        if (finish_mod.keepsWarmPool(self.xfm)) return;
+        _ = mlx.mlx_clear_cache();
+        clears.* +%= 1;
+        self.pool_clears_seen = clears.*;
     }
     pub const hasPrePayloadConstraint = @import("../grammar/constraint.zig").hasPrePayloadConstraint;
     pub const takeConstraintSpan = @import("../grammar/constraint.zig").takeConstraintSpan;

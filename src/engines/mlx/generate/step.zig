@@ -837,8 +837,44 @@ const FakeStep = struct {
         gen.has_pending_token = false;
         gen.forwarded_stop = .{ 0, 0 };
         gen.forwarded_stop_len = 0;
+        gen.pool_clears_seen = null;
     }
 };
+
+test "Generator.advanceStep: a pool clear by one request restarts the interval of the others in its tensor group, and of no other" {
+    const testing = std.testing;
+    const clears = @import("generator.zig").poolClears_shared.get();
+    var peer: @import("../cluster/distributed.zig").Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+    var both: [2]FakeStep = undefined;
+    // Without a group each request clears after 256 tokens of its own, whatever another does.
+    for ([_]bool{ false, true }) |group| {
+        for (&both) |*fs| {
+            fs.init();
+            if (group) fs.bound.dist_peer = &peer;
+            fs.gen.step = 0;
+            fs.gen.completion_tokens = 0;
+            fs.gen.last_cache_clear_step = 0;
+        }
+        const a = &both[0].gen;
+        const b = &both[1].gen;
+        const before = clears.*;
+        a.advanceStep(100);
+        for (0..156) |_| {
+            a.advanceStep(1);
+            b.advanceStep(1);
+        }
+        try testing.expectEqual(@as(u32, 256), a.last_cache_clear_step);
+        try testing.expectEqual(@as(u32, if (group) 156 else 0), b.last_cache_clear_step);
+        b.advanceStep(99);
+        try testing.expectEqual(@as(u32, if (group) 156 else 0), b.last_cache_clear_step);
+        b.advanceStep(1);
+        try testing.expectEqual(@as(u32, if (group) 156 else 256), b.last_cache_clear_step);
+        // Alone again, `b` clears every 256 tokens.
+        b.advanceStep(156);
+        try testing.expectEqual(@as(u32, if (group) 156 + 256 else 256), b.last_cache_clear_step);
+        try testing.expectEqual(@as(u32, if (group) 2 else 0), clears.* -% before);
+    }
+}
 
 test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending_logits is live" {
     const testing = std.testing;
