@@ -34,6 +34,8 @@
 
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
 
+- **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
+
 - **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
 
 - **Loading a model while a request to another one ends is safe again**: the other model could be unloaded to make room before its ended request was cleaned up, and the cleanup then read freed memory.

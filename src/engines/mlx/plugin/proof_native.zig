@@ -28,6 +28,7 @@ const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const dspark = @import("../spec/dspark.zig");
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 
 const testing = std.testing;
@@ -218,7 +219,7 @@ const sampled_table: abi.ModelTable = blk: {
 };
 
 /// What a group drafter saw and left open: whether the host settles its rounds, and where each slot's verify started.
-var group_seen: struct { settles: bool = false, p0: [4]u64 = @splat(0) } = .{};
+var group_seen: struct { settles: bool = false, p0: [8]u64 = @splat(0) } = .{};
 
 /// `step_group`: each lane's greedy round as `dStep` runs it, every verified row left in that slot's cache.
 fn gStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
@@ -252,6 +253,33 @@ const grouped_hooks: abi.SpecHooks = .{ .native_drafter = &grouped, .trunk_weigh
 const grouped_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &grouped_hooks;
+    break :blk t;
+};
+
+fn lawVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const v = sVerify(m, f, out);
+    if (v.isOk()) pointLaw(f, out);
+    return v;
+}
+
+fn lawVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const v = gVerifyGroup(m, fs, outs, n);
+    if (v.isOk()) for (fs[0..n], outs[0..n]) |*f, *o| pointLaw(f, o);
+    return v;
+}
+
+/// `grouped`, whose every group round is a split one: the host draws for its sampled requests.
+const split: abi.NativeDrafter = blk: {
+    var d = grouped;
+    d.verify = &lawVerify;
+    d.verify_group = &lawVerifyGroup;
+    d.step_group = null;
+    break :blk d;
+};
+const split_hooks: abi.SpecHooks = .{ .native_drafter = &split, .trunk_weight = llama.table.spec.?.trunk_weight };
+const split_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &split_hooks;
     break :blk t;
 };
 
@@ -1138,6 +1166,93 @@ test "plugin native drafter: every rank of a tensor group drafts for one request
             (try driver.nativeVerify(x, ctxs[0], want[0], .{ .cap = 1 })).free();
             _ = try driver.nativeFinish(x, ctxs[0], 0);
             for (ctxs) |ctx| try p.expectInStep(ctx);
+        }
+    }
+}
+
+// Bar: a group round evaluates once for all its sampled requests, with drafts or without, and each draws what its seed
+// draws alone, while others join, end or pick greedily beside it.
+test "plugin native drafter: a group round evaluates its sampled requests once and keeps each one's draws" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    // Past these the drafter has nothing to offer, and a round is one row.
+    var want: [8]u32 = undefined;
+    try groupModel(&b, &want);
+    defer oracle = .{};
+    b.xfm.plugin.?.table = &split_table;
+    // A request alone runs the drafter's rounds too, never the plain pipeline.
+    b.xfm.plugin.?.ladder = .{ .plain = 1000, .copies = @splat(std.math.inf(f32)), .drafts = @splat(1), .block = 7 };
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 4;
+    trunk = .{ .x = &b.xfm };
+    open_verify = .{ .drafts = 3 };
+    var model: LoadedModel = undefined;
+    model.engine = null;
+    model.prefix_cache = null;
+    model.mtp = null;
+    model.transformer = &b.xfm;
+    model.config = &b.xfm.config;
+    var sch: Scheduler = undefined;
+    sch.io = std.Io.Threaded.global_single_threaded.io();
+    sch.allocator = testing.allocator;
+    sch.metrics = null;
+    sch.force_batched = false;
+    sch.no_batched_decode = false;
+    sch.decode_tick = null;
+    sch.inflight_generated_tokens = .init(0);
+    const Run = struct {
+        fn start(m: *LoadedModel, sampling: SamplingParams) !*Slot {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+            const s = try Slot.init(testing.allocator, io, m.config.?, .{ .model = m, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = 64, .enable_mtp = true }, .dense);
+            errdefer s.deinit();
+            var tok: Tokenizer = undefined; // never read by the Generator
+            s.legacy_gen = try Generator.initWithOptions(io, testing.allocator, m.transformer.?, &tok, &prompt, 64, sampling, &.{}, .{ .mtp_enabled = true, .ctx = s.ctx });
+            s.state = .decoding;
+            return s;
+        }
+    };
+    for ([_]bool{ false, true }) |alike| {
+        var asks = [_]SamplingParams{
+            .{ .temperature = 0.7, .top_p = 0.9, .seed = 11 },
+            .{ .temperature = 1.3, .top_p = 0.6, .seed = 12 },
+            .{ .temperature = 1, .top_k = 9, .seed = 13 },
+            .{ .temperature = 0 },
+        };
+        if (alike) for (asks[1..3], 12..) |*x, seed| {
+            x.* = asks[0];
+            x.seed = seed;
+        };
+        var alone: [asks.len][32]u32 = undefined;
+        for (asks, &alone) |ask, *ids| {
+            const x = try Run.start(&model, ask);
+            defer x.deinit();
+            var one = [_]*Slot{x};
+            while (x.legacy_gen.?.generated_ids.items.len < ids.len) try runDecodeTick(&sch, &one);
+            @memcpy(ids, x.legacy_gen.?.generated_ids.items[0..ids.len]);
+        }
+        // The third joins after three rounds, the first ends after six.
+        var s: [asks.len]*Slot = undefined;
+        for (asks, &s) |ask, *x| x.* = try Run.start(&model, ask);
+        defer for (s) |x| x.deinit();
+        for (0..12) |t| {
+            var active: [asks.len]*Slot = undefined;
+            var n: usize = 0;
+            for (s, 0..) |x, k| if ((k != 2 or t >= 3) and (k != 0 or t < 6)) {
+                active[n] = x;
+                n += 1;
+            };
+            const before = dspark.verdict_evals;
+            try runDecodeTick(&sch, active[0..n]);
+            try testing.expectEqual(1, dspark.verdict_evals - before);
+        }
+        for (s, &alone, [_]u64{ 6, 12, 9, 12 }) |x, *ids, ran| {
+            const got = x.legacy_gen.?.generated_ids.items;
+            try testing.expectEqualSlices(u32, ids[0..got.len], got);
+            try testing.expectEqual(ran, x.legacy_gen.?.dspark_group_rounds);
         }
     }
 }
