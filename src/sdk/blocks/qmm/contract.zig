@@ -1144,7 +1144,7 @@ fn laneLaunch(comptime c: LaneCfg) metal.Launch {
     const split: []const [*:0]const u8 = &.{ "X", "W", "ST", "BT", "mdims" };
     const read: []const [*:0]const u8 = if (c.many) &.{"XS"} else &.{};
     return .{
-        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", if (c.many) "_many" else "", bits }),
+        .name = std.fmt.comptimePrint("msv_lane_qmm_{t}{s}{s}_b{d}", .{ kind, if (tiled) "_tiled" else "", if (c.one_block) "_one_block" else if (c.many) "_many" else "", bits }),
         .inputs = (if (tiled) split else plain) ++ read,
         .outputs = &.{"Y"},
         .source = laneSource(switch (kind) {
@@ -1167,8 +1167,8 @@ fn laneLaunch(comptime c: LaneCfg) metal.Launch {
 
 const LaneKind = enum { narrow, coop, prefill };
 /// A tiled weight's view: its first row in the whole buffer and the rows after it (0, 0: the whole weight). `many`: the
-/// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`.
-const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0, many: bool = false };
+/// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`. `one_block`: 16 rows an op even so.
+const LaneCfg = struct { kind: LaneKind, bits: u32, gs: usize = 64, tiled: bool = false, r0: usize = 0, tail: usize = 0, many: bool = false, one_block: bool = false };
 
 /// lane_qmm's K slices for an (n, k) weight.
 fn laneSplitK(n: usize, k: usize) usize {
@@ -1239,7 +1239,7 @@ const Lane = struct {
         } else {
             const sk = laneSplitK(n, k);
             const width: usize = if (c.kind == .coop) 64 else 32;
-            const tmr: usize = if (m <= 16) 1 else 2;
+            const tmr: usize = if (m <= 16 or c.one_block) 1 else 2;
             g = .{ .grid = .{ cInt((n + width - 1) / width * width * sk), cInt((m + 16 * tmr - 1) / (16 * tmr)), 1 }, .tg = .{ cInt(width * sk), 1, 1 } };
             g.out(&.{ cInt(m), cInt(n) }, .bfloat16);
             g.int("TMR", tmr);
@@ -2319,6 +2319,7 @@ const lane_registrations = .{
     .{ LaneCfg{ .kind = .narrow, .bits = 6, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .narrow, .bits = 8 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 264, 2688) } },
     .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
+    .{ LaneCfg{ .kind = .narrow, .bits = 8, .many = true, .one_block = true }, &[_]Shape{ shp(64, 128, 1024), shp(33, 128, 1024) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4, .many = true }, &[_]Shape{ shp(128, 128, 1024), shp(17, 128, 1024) } },
     .{ LaneCfg{ .kind = .coop, .bits = 4, .gs = 32 }, &[_]Shape{ shp(1, 512, 4096), shp(16, 256, 2688) } },
@@ -2352,7 +2353,7 @@ var lane_launches = blk: {
 
 fn laneName(comptime c: LaneCfg) []const u8 {
     const view = if (c.r0 > 0) std.fmt.comptimePrint(", view at row {d}", .{c.r0}) else "";
-    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.many) ", past 16 rows" else "" });
+    return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.one_block) ", past 16 rows in 16-row ops" else if (c.many) ", past 16 rows" else "" });
 }
 
 /// Bonsai 2's projections at verify width (NAX2: 6..16 rows) and prompt width (int8: 64 rows up, in 32-row tiles),
@@ -2426,7 +2427,7 @@ pub fn register(set: *kc.Set) !void {
     };
     inline for (lane_registrations, &lane_launches) |r, *l| {
         if (r[0].kind == .prefill) l.header = try lane_qmm.prefillHeader();
-        const tiles: [3]spec.Tile = if (r[0].kind == .prefill) .{ .{}, .{}, .{} } else .{ if (r[0].many) .{ .size = 32, .step = 1, .min = 17 } else .{ .size = 16, .step = 1, .min = 1 }, .{}, .{} };
+        const tiles: [3]spec.Tile = if (r[0].kind == .prefill) .{ .{}, .{}, .{} } else .{ if (r[0].many) .{ .size = if (r[0].one_block) 16 else 32, .step = 1, .min = 17 } else .{ .size = 16, .step = 1, .min = 1 }, .{}, .{} };
         var sp = affineSpec(laneName(r[0]), .bf16, r[1], tiles, if (r[0].kind == .prefill) "MLX quantized_matmul (its NAX qmm, K unsplit)" else null);
         sp.nax = true; // the engine tiles lane weights and reads them only where naxAvailable()
         try set.add(Lane, .init(a, l, r[0]), sp, null);
