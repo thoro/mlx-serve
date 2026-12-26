@@ -18,6 +18,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const steel = @import("mlx_steel_sources");
 const log = @import("../../util/log.zig");
+const gpuCoreCount = @import("../../util/system.zig").gpuCoreCount;
 
 pub const MAX_ROWS = 128;
 
@@ -136,20 +137,30 @@ fn coopFor(n: c_int) bool {
 }
 
 const Kind = enum { narrow, coop, prefill, int8, quant, sums };
-/// `tmr` is the prefill block's BM there; `ntot`/`r0` place a tiled view in its buffer.
-const KernelKey = struct { kind: Kind, tiled: bool, tmr: c_int, k: c_int, n: c_int, gs: c_int, sk: c_int, ntot: c_int = 0, r0: c_int = 0, nt: c_int = 0, bits: c_int = 4 };
+/// `tmr` is the prefill block's BM there, `sums` what `readsSums` says; `ntot`/`r0` place a tiled view in its buffer.
+const KernelKey = struct { kind: Kind, tiled: bool, tmr: c_int, k: c_int, n: c_int, gs: c_int, sk: c_int, ntot: c_int = 0, r0: c_int = 0, nt: c_int = 0, bits: c_int = 4, sums: bool = false };
 
-/// 16-row blocks a threadgroup's op covers: one up to 16 rows, two past it.
-fn tmrFor(rows: c_int) c_int {
-    return if (rows <= 16) 1 else 2;
+/// Where an op past 16 rows still covers one block: a narrow weight's 32-row
+/// ops make too few threadgroups for this many GPU cores. Measured on M5 Ultra
+/// (80 cores), 8 bits, untiled. The words are the same either way.
+const OneBlock = struct { cores: u32, bits: c_int, max_n: c_int, min_rows: c_int, max_rows: c_int };
+const one_block = [_]OneBlock{.{ .cores = 80, .bits = 8, .max_n = 1536, .min_rows = 33, .max_rows = 64 }};
+
+/// 16-row blocks a threadgroup's op covers: one up to 16 rows, two past it, but for `one_block`.
+fn tmrFor(cores: u32, bits: c_int, tiled_: bool, n: c_int, rows: c_int) c_int {
+    if (rows <= 16) return 1;
+    if (!tiled_) for (one_block) |c| {
+        if (c.cores == cores and c.bits == bits and n <= c.max_n and rows >= c.min_rows and rows <= c.max_rows) return 1;
+    };
+    return 2;
 }
 
-/// Whether the lane kernel of `tmr` blocks reads its rows' sums from `SUMS`.
-fn readsSums(kind: Kind, tmr: c_int) bool {
-    return (kind == .narrow or kind == .coop) and tmr == 2;
+/// Whether a lane kernel reads its rows' sums from `SUMS`.
+fn readsSums(kind: Kind, rows: c_int) bool {
+    return (kind == .narrow or kind == .coop) and rows > 16;
 }
 var kernels: std.AutoHashMapUnmanaged(KernelKey, mlx.mlx_fast_metal_kernel) = .{};
-const PlanKey = struct { kind: Kind, rows: c_int, n: c_int, k: c_int };
+const PlanKey = struct { kind: Kind, tmr: c_int, rows: c_int, n: c_int, k: c_int };
 /// Launch plans and row counts at lane widths (rows <= MAX_ROWS). A
 /// prompt-width call builds its own and frees it: a long session's chunk
 /// tails take every row count there is.
@@ -354,8 +365,8 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     const consts = try std.fmt.allocPrint(a, "#define BITS {d}\n#define TILED {d}\n  constexpr int TMR = {d};\n  constexpr int BM = {d};\n  constexpr int K = {d};\n  constexpr int N = {d};\n  constexpr int GS = {d};\n  constexpr int SK = {d};\n  constexpr int NTOT = {d};\n  constexpr int R0 = {d};\n  constexpr int NT = {d};\n  constexpr bool ALIGNED_N = {};\n", .{ key.bits, @intFromBool(key.tiled), key.tmr, key.tmr, key.k, key.n, key.gs, key.sk, key.ntot, key.r0, key.nt, @rem(key.n, 64) == 0 });
     defer a.free(consts);
     const body = switch (key.kind) {
-        .narrow => if (readsSums(key.kind, key.tmr)) NARROW_READ else NARROW,
-        .coop => if (readsSums(key.kind, key.tmr)) COOP_READ else COOP,
+        .narrow => if (key.sums) NARROW_READ else NARROW,
+        .coop => if (key.sums) COOP_READ else COOP,
         .sums => SUMS,
         .prefill => PREFILL,
         .int8 => INT8,
@@ -363,13 +374,13 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     };
     const source = try std.mem.concatWithSentinel(a, u8, &.{ consts, body }, 0);
     defer a.free(source);
-    const name = try std.fmt.allocPrintSentinel(a, "msv_lane_qmm_{t}{s}_b{d}_t{d}_k{d}_n{d}_g{d}_s{d}_o{d}_{d}", .{ key.kind, if (key.tiled) "_tiled" else "", key.bits, key.tmr, key.k, key.n, key.gs, key.sk, key.ntot, key.r0 }, 0);
+    const name = try std.fmt.allocPrintSentinel(a, "msv_lane_qmm_{t}{s}{s}_b{d}_t{d}_k{d}_n{d}_g{d}_s{d}_o{d}_{d}", .{ key.kind, if (key.tiled) "_tiled" else "", if (key.sums) "_sums" else "", key.bits, key.tmr, key.k, key.n, key.gs, key.sk, key.ntot, key.r0 }, 0);
     defer a.free(name);
     const in_plain = [_][*:0]const u8{ "X", "W", "SBt", "mdims", "XS" };
     const in_tiled = [_][*:0]const u8{ "X", "W", "ST", "BT", "mdims", "XS" };
     const in_int8 = [_][*:0]const u8{ "XQ", "XS", "W", "ST", "BT", "mdims" };
     const in_x = [_][*:0]const u8{"X"};
-    const sums: usize = @intFromBool(readsSums(key.kind, key.tmr));
+    const sums: usize = @intFromBool(key.sums);
     const in_names: []const [*:0]const u8 = switch (key.kind) {
         .int8 => &in_int8,
         .quant, .sums => &in_x,
@@ -418,7 +429,7 @@ fn buildPlan(key: PlanKey) !mlx.mlx_fast_metal_kernel_config {
     } else {
         const sk = splitK(key.n, key.k);
         const width: c_int = if (key.kind == .coop) 64 else 32;
-        const block = 16 * tmrFor(key.rows);
+        const block = 16 * key.tmr;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(key.n + width - 1, width) * width * sk, @divTrunc(key.rows + block - 1, block), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, width * sk, 1, 1));
     }
@@ -462,7 +473,7 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     try mlx.check(mlx.mlx_contiguous(&xc, x2, false, s));
     const mk = try kernelFor(key);
     const cached = rows <= MAX_ROWS;
-    const pkey: PlanKey = .{ .kind = key.kind, .rows = rows, .n = key.n, .k = key.k };
+    const pkey: PlanKey = .{ .kind = key.kind, .tmr = key.tmr, .rows = rows, .n = key.n, .k = key.k };
     const mcfg = if (cached) try planFor(pkey) else try buildPlan(pkey);
     defer if (!cached) {
         _ = mlx.mlx_fast_metal_kernel_config_free(mcfg);
@@ -475,10 +486,10 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     ins[0] = xc;
     @memcpy(ins[1 .. 1 + weights.len], weights);
     ins[1 + weights.len] = mdims;
-    const sums = if (readsSums(key.kind, key.tmr)) try rowSums(xc, key.gs, s) else mlx.mlx_array_new();
+    const sums = if (key.sums) try rowSums(xc, key.gs, s) else mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sums);
     ins[2 + weights.len] = sums;
-    const in_vec = mlx.mlx_vector_array_new_data(&ins, weights.len + 2 + @intFromBool(readsSums(key.kind, key.tmr)));
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, weights.len + 2 + @intFromBool(key.sums));
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
@@ -602,7 +613,7 @@ pub fn tiledQmm(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx
         if (try int8Prefill(t, rows, x, xs, n, k, s)) |y| return y;
     }
     const key: KernelKey = if (lane)
-        .{ .kind = if (coop) .coop else .narrow, .tiled = true, .tmr = tmrFor(rows), .k = k, .n = n, .gs = 64, .sk = splitK(n, k), .ntot = t.ntot, .r0 = t.r0, .bits = t.bits }
+        .{ .kind = if (coop) .coop else .narrow, .tiled = true, .tmr = tmrFor(gpuCoreCount(), t.bits, true, n, rows), .k = k, .n = n, .gs = 64, .sk = splitK(n, k), .ntot = t.ntot, .r0 = t.r0, .bits = t.bits, .sums = readsSums(.narrow, rows) }
     else
         .{ .kind = .prefill, .tiled = true, .tmr = prefillBm(rows), .k = k, .n = n, .gs = 64, .sk = 1, .ntot = t.ntot, .r0 = t.r0, .nt = t.nt, .bits = t.bits };
     return try run(key, rows, x, xs, &.{ t.w, t.st, t.bt }, s);
@@ -627,7 +638,7 @@ pub fn qmm(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
     // Wider codes are widened per group into bytes, 32 columns at a time.
     const coop = bits == 4 and coopFor(n);
     const sbt = try packedFor(sc, bi, s);
-    return try run(.{ .kind = if (coop) .coop else .narrow, .tiled = false, .tmr = tmrFor(rows), .k = k, .n = n, .gs = gs, .sk = splitK(n, k), .bits = @intCast(bits) }, rows, x, xs, &.{ w, sbt }, s);
+    return try run(.{ .kind = if (coop) .coop else .narrow, .tiled = false, .tmr = tmrFor(gpuCoreCount(), @intCast(bits), false, n, rows), .k = k, .n = n, .gs = gs, .sk = splitK(n, k), .bits = @intCast(bits), .sums = readsSums(.narrow, rows) }, rows, x, xs, &.{ w, sbt }, s);
 }
 
 const testing = std.testing;
@@ -677,6 +688,17 @@ test "lane_qmm: prompt-width calls on a tiled weight leave the plan caches at th
     try testing.expectEqual(sizes[1], mdims_cache.count());
 }
 
+test "lane_qmm: one 16-row block an op past 16 rows only where it was measured" {
+    try testing.expectEqual(1, tmrFor(80, 8, false, 1536, 33));
+    try testing.expectEqual(1, tmrFor(80, 8, false, 576, 64));
+    for ([_]c_int{ 17, 32, 65, 128 }) |rows| try testing.expectEqual(2, tmrFor(80, 8, false, 1536, rows));
+    try testing.expectEqual(2, tmrFor(80, 8, false, 2048, 64));
+    try testing.expectEqual(2, tmrFor(80, 8, true, 1536, 64));
+    try testing.expectEqual(2, tmrFor(80, 4, false, 1536, 64));
+    for ([_]u32{ 0, 40, 60 }) |cores| try testing.expectEqual(2, tmrFor(cores, 8, false, 1536, 64));
+    for ([_]u32{ 0, 80 }) |cores| try testing.expectEqual(1, tmrFor(cores, 8, true, 8192, 16));
+}
+
 test "lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one" {
     if (!@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -722,6 +744,16 @@ test "lane_qmm: every row of an R-row call equals its one-row call bit for bit u
         // Everything read in MLX's layout is evaluated before the buffers change.
         try mlx.check(mlx.mlx_array_eval(truth));
         try mlx.check(mlx.mlx_array_eval(plain));
+        // The untiled kernel's row blocks: any count gives the full call's words.
+        for ([_]c_int{ 15, 16, 17, 32, 33, 47, 48, 49, 64, 65 }) |r| {
+            const xr = try rowsOf(x, 0, r, s);
+            defer _ = mlx.mlx_array_free(xr);
+            const part = (try qmm(xr, w, sc, bi, bits, gs, s)).?;
+            defer _ = mlx.mlx_array_free(part);
+            const want = try rowsOf(plain, 0, r, s);
+            defer _ = mlx.mlx_array_free(want);
+            try testing.expect(try bitEqual(part, want, s));
+        }
         _ = try tileInPlace(0, w, sc, bi, bits, gs, &.{}, s);
         const all = (try qmm(x, w, sc, bi, bits, gs, s)).?;
         defer _ = mlx.mlx_array_free(all);
