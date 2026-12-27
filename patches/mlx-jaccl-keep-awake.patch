@@ -1,0 +1,1024 @@
+JACCL keep awake (mlx-serve, off unless JACCL_KEEP_AWAKE=US, 1 to 500): behind some 40 us without traffic the next post
+on a Thunderbolt cable waits about 4 us for the device. With the variable set on both ranks of a pair, the thread that
+ran a small sum (below 256 KiB) sends a 64 B message while it spins in Fence::wait for the GPU, US microseconds behind
+the sum and every US from then on, for at most 1 ms behind the last small sum. A big transfer ends it. The messages have
+a queue pair of their own on the first cable, so the sums' queues, messages and words stay what they are. Every message
+tells how many receives its sender has posted, and a rank sends only while the peer has one left. A rank that cannot make
+the queue pair says so, and both go on as before. mlx/spin_hook.h carries the call from the sum to the fence, for that
+thread only. Applies behind mlx-jaccl-dec-sums.patch and mlx-metal-fence-one-launch.patch.
+
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index 97fbd33..8398584 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "mlx/backend/metal/device.h"
+ #include "mlx/scheduler.h"
++#include "mlx/spin_hook.h"
+ #include "mlx/utils.h"
+ 
+ namespace mlx::core {
+@@ -78,8 +79,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   if (stream.device == Device::cpu) {
+     scheduler::enqueue(stream, [fence_ = fence_, value]() mutable {
+       auto& f = *static_cast<FenceImpl*>(fence_.get());
+-      while (f.cpu_value()[0] < value) {
+-      }
++      spin_until([&] { return f.cpu_value()[0] >= value; });
+     });
+     return;
+   }
+diff --git a/mlx/distributed/jaccl/jaccl.cpp b/mlx/distributed/jaccl/jaccl.cpp
+index 99a4ac3..bf044e1 100644
+--- a/mlx/distributed/jaccl/jaccl.cpp
++++ b/mlx/distributed/jaccl/jaccl.cpp
+@@ -4,6 +4,7 @@
+ #include "mlx/backend/cpu/encoder.h"
+ #include "mlx/distributed/distributed_impl.h"
+ #include "mlx/dtype_utils.h"
++#include "mlx/spin_hook.h"
+ 
+ #include <jaccl/group.h>
+ #include <jaccl/jaccl.h>
+@@ -88,6 +89,12 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
+       group_->all_sum(in_ptr, out_ptr, n_bytes, dtype);
++      if (group_->keeps_awake()) {
++        spin_hook() = [last = std::weak_ptr(group_)] {
++          auto group = last.lock();
++          return group && group->touch();
++        };
++      }
+     });
+   }
+ 
+diff --git a/mlx/distributed/jaccl/lib/jaccl/group.h b/mlx/distributed/jaccl/lib/jaccl/group.h
+index 603765a..ba1f409 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/group.h
++++ b/mlx/distributed/jaccl/lib/jaccl/group.h
+@@ -41,6 +41,21 @@ class Group {
+   virtual void send(const void* input, size_t n_bytes, int dst) = 0;
+   virtual void recv(void* output, size_t n_bytes, int src) = 0;
+   virtual void barrier() = 0;
++
++  /** Whether touch() can have anything to do behind a small sum. */
++  virtual bool keeps_awake() const {
++    return false;
++  }
++
++  /**
++   * To be called again and again by the thread of the last sum while it waits
++   * for something else: keeps the link from falling asleep before the next
++   * one. Mostly just a look at the clock. False: nothing to do until this
++   * thread has run another sum.
++   */
++  virtual bool touch() {
++    return false;
++  }
+ };
+ 
+ /**
+diff --git a/mlx/distributed/jaccl/lib/jaccl/keep_awake.h b/mlx/distributed/jaccl/lib/jaccl/keep_awake.h
+new file mode 100644
+index 0000000..fc58466
+--- /dev/null
++++ b/mlx/distributed/jaccl/lib/jaccl/keep_awake.h
+@@ -0,0 +1,159 @@
++// Copyright © 2026 Apple Inc.
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <exception>
++#include <thread>
++
++#include "jaccl/rdma.h"
++
++namespace jaccl {
++
++/**
++ * Keeps a pair's first cable awake between two small sums.
++ *
++ * Behind some 40 us without traffic the next post waits about 4 us for the
++ * device. The thread of the last sum calls touch() while it waits for the GPU,
++ * and that sends a small message, on a queue pair of its own, so that no sum
++ * can meet one. Every message says how many receives its sender has posted
++ * since the start. A rank sends only while the peer has one left, so a peer
++ * that is late or has stopped ends it.
++ */
++class KeepAwake {
++ public:
++  static constexpr size_t BYTES = 64;
++  // Counted in frames these are 128 KB: with the 3840 KB a wide collective
++  // posts they stay below TB5_MAX_POSTED_RECV_BYTES.
++  static constexpr int RECEIVES = MAX_RECV_WR;
++  // From here on a transfer is big and ends the touching.
++  static constexpr size_t BIG_BYTES = 256 * 1024;
++  static constexpr int64_t AWAKE_FOR = 1'000'000; // ns
++
++  // Throws if the device has no queue pair or no memory region left.
++  KeepAwake(const Connection& wire, std::chrono::microseconds period)
++      : send_buffer_(FRAME_SIZE),
++        recv_buffer_(FRAME_SIZE),
++        wire_(wire),
++        conn_(wire.sibling()),
++        period_(std::chrono::nanoseconds(period).count()) {
++    conn_.create_completion_queue(MAX_SEND_WR + RECEIVES);
++    conn_.create_queue_pair();
++    send_buffer_.register_to_protection_domain(conn_.protection_domain);
++    recv_buffer_.register_to_protection_domain(conn_.protection_domain);
++    *send_buffer_.data<uint64_t>() = 0;
++    *recv_buffer_.data<uint64_t>() = RECEIVES;
++    conn_.queue_pair_init();
++    conn_.info();
++  }
++
++  KeepAwake(const KeepAwake&) = delete;
++  KeepAwake& operator=(const KeepAwake&) = delete;
++
++  const Destination& info() {
++    return conn_.info();
++  }
++
++  // The peer may send once both ranks have said that this went well.
++  bool connect(const Destination& peer) {
++    try {
++      conn_.queue_pair_rtr(peer);
++      conn_.queue_pair_rts();
++      for (int i = 0; i < RECEIVES; i++) {
++        post_receive();
++      }
++      return true;
++    } catch (const std::exception& e) {
++      std::fprintf(stderr, "[jaccl] keep awake: %s\n", e.what());
++      return false;
++    }
++  }
++
++  // A small sum has ended on this thread.
++  void summed() {
++    const int64_t now = clock();
++    next_ = now + period_;
++    last_sum_ = now;
++    thread_ = std::this_thread::get_id();
++  }
++
++  // No touch until the next small sum.
++  void rest() {
++    last_sum_ = 0;
++  }
++
++  bool touch() {
++    if (conn_.failed() || thread_.load() != std::this_thread::get_id()) {
++      return false;
++    }
++    const int64_t now = clock();
++    if (now - last_sum_ >= AWAKE_FOR || wire_.failed()) {
++      return false;
++    }
++    if (now < next_) {
++      return true;
++    }
++    next_ = now + period_;
++    try {
++      // First the completions: a lost cable shows there, before a post.
++      ibv_wc wc[16];
++      const int n = conn_.poll(16, wc);
++      for (int i = 0; i < n; i++) {
++        if (wc[i].wr_id == RECV_WR) {
++          post_receive();
++        } else {
++          open_--;
++        }
++      }
++      // Messages arrive in order and the number only grows, so what stands
++      // here is true whichever of them wrote it last.
++      const uint64_t room =
++          __atomic_load_n(recv_buffer_.data<uint64_t>(), __ATOMIC_ACQUIRE);
++      if (open_ == MAX_SEND_WR || mine_ == room) {
++        return true;
++      }
++      __atomic_store_n(
++          send_buffer_.data<uint64_t>(), posted_, __ATOMIC_RELEASE);
++      conn_.post_send(send_buffer_, BYTES, SEND_WR);
++      open_++;
++      mine_++;
++    } catch (const std::exception& e) {
++      // Behind an error conn_ stays failed. The sums find out by themselves.
++      std::fprintf(stderr, "[jaccl] keep awake: stopped, %s\n", e.what());
++      return false;
++    }
++    return true;
++  }
++
++ private:
++  static int64_t clock() {
++    return std::chrono::nanoseconds(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  }
++
++  void post_receive() {
++    conn_.post_recv(recv_buffer_, BYTES, RECV_WR);
++    posted_++;
++  }
++
++  // The memory outlives the queue pair, which is destroyed first.
++  SharedBuffer send_buffer_;
++  SharedBuffer recv_buffer_;
++  const Connection& wire_;
++  Connection conn_;
++  int64_t period_;
++
++  // What a touch changes; only the thread of the last small sum touches.
++  std::atomic<std::thread::id> thread_{};
++  std::atomic<int64_t> last_sum_{0};
++  std::atomic<int64_t> next_{0};
++  int open_{0};
++  uint64_t mine_{0};
++  uint64_t posted_{0};
++};
++
++} // namespace jaccl
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+index 0c42d2f..19591ae 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+@@ -12,6 +12,10 @@
+ 
+ namespace jaccl {
+ 
++namespace {
++int64_t env_number(const char* name, int64_t fallback, int64_t min, int64_t max);
++} // namespace
++
+ MeshGroup::MeshGroup(
+     int rank,
+     const std::vector<std::vector<std::string>>& device_names,
+@@ -68,6 +72,7 @@ MeshGroup::~MeshGroup() {
+       conn.destroy_queues();
+     }
+   }
++  awake_.reset();
+   meshes_.clear();
+   scatter_buffers_.clear();
+   buffers_.clear();
+@@ -98,6 +103,16 @@ void MeshGroup::initialize() {
+     }
+   }
+ 
++  const int64_t period = env_number("JACCL_KEEP_AWAKE", 0, 0, 500);
++  if (period > 0 && size_ == 2) {
++    try {
++      awake_ = std::make_unique<KeepAwake>(
++          connections_[0][1 - rank_], std::chrono::microseconds(period));
++    } catch (const std::exception& e) {
++      std::fprintf(stderr, "[jaccl] keep awake: %s\n", e.what());
++    }
++  }
++
+   // Gather the information to be exchanged, this also serves as a barrier
+   // so that all peers have initialized their connections before attempting
+   // to transition to RTS.
+@@ -107,6 +122,10 @@ void MeshGroup::initialize() {
+       info.emplace_back(conn.info());
+     }
+   }
++  if (awake_) {
++    // Behind the others, where a rank without one does not look.
++    info.emplace_back(awake_->info());
++  }
+   auto all_infos = side_channel_.all_gather(info);
+ 
+   // Transition queue pairs to RTS
+@@ -120,6 +139,34 @@ void MeshGroup::initialize() {
+       connections_[w][peer].queue_pair_rts();
+     }
+   }
++
++  if (awake_) {
++    // A rank without one takes no part in the second exchange.
++    const auto& theirs = all_infos[1 - rank_];
++    int ok = 0;
++    if (theirs.size() > static_cast<size_t>(n_wires_ * size_)) {
++      ok = awake_->connect(theirs.back());
++      ok = side_channel_.all_gather(ok)[1 - rank_] && ok;
++    }
++    if (!ok) {
++      awake_.reset();
++    }
++  }
++  if (period > 0) {
++    if (awake_) {
++      std::fprintf(
++          stderr,
++          "[jaccl] keep awake: %zu B every %lld us while a thread waits "
++          "between small sums, on a queue pair of its own\n",
++          KeepAwake::BYTES,
++          static_cast<long long>(period));
++    } else {
++      std::fprintf(
++          stderr,
++          "[jaccl] keep awake: OFF, it needs a pair and a queue pair on each "
++          "rank; everything else is as without it\n");
++    }
++  }
+ }
+ 
+ void MeshGroup::allocate_buffers() {
+@@ -196,6 +243,9 @@ void MeshGroup::all_sum(
+     using T = JACCL_GET_TYPE(type_tag);
+     all_reduce<T>(input, output, n_bytes, SumOp<T>{});
+   });
++  if (awake_ && n_bytes < KeepAwake::BIG_BYTES) {
++    awake_->summed();
++  }
+ }
+ 
+ void MeshGroup::all_max(
+@@ -266,6 +316,9 @@ void MeshGroup::barrier() {
+ template <typename Fn>
+ void MeshGroup::split_wires(size_t n_bytes, int64_t total, Fn&& fn,
+                             size_t threshold, size_t limit) {
++  if (awake_ && n_bytes >= KeepAwake::BIG_BYTES) {
++    awake_->rest();
++  }
+   // Sums from the limit up to the compiled threshold stay on one cable.
+   bool split = n_bytes >= threshold &&
+       (n_bytes < limit || n_bytes >= MESH_MULTI_WIRE_MIN_BYTES);
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+index fa9a5ca..845574d 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "jaccl/group.h"
++#include "jaccl/keep_awake.h"
+ #include "jaccl/mesh_impl.h"
+ #include "jaccl/rdma.h"
+ #include "jaccl/threadpool.h"
+@@ -53,6 +54,14 @@ class MeshGroup : public Group {
+ 
+   void barrier() override;
+ 
++  bool keeps_awake() const override {
++    return awake_ != nullptr;
++  }
++
++  bool touch() override {
++    return awake_ && awake_->touch();
++  }
++
+  private:
+   template <typename T, typename ReduceOp>
+   void all_reduce(
+@@ -94,6 +103,8 @@ class MeshGroup : public Group {
+   std::vector<std::vector<SharedBuffer>> scatter_buffers_;
+   ThreadPool pool_;
+   std::vector<MeshImpl> meshes_;
++  // Only with JACCL_KEEP_AWAKE, on a pair, and if both ranks have one.
++  std::unique_ptr<KeepAwake> awake_;
+ };
+ 
+ } // namespace jaccl
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+index 4924d43..7c60a49 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+@@ -85,7 +85,9 @@ SharedBuffer::SharedBuffer(SharedBuffer&& b) : data_(nullptr), num_bytes_(0) {
+ 
+ SharedBuffer::~SharedBuffer() {
+   for (auto& [pd, mr] : memory_regions_) {
+-    ibv().dereg_mr(mr);
++    if (mr != nullptr) {
++      ibv().dereg_mr(mr);
++    }
+   }
+   if (data_ != nullptr) {
+     std::free(data_);
+@@ -124,6 +126,7 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
+   std::swap(completion_queue, c.completion_queue);
+   std::swap(queue_pair, c.queue_pair);
+   std::swap(src, c.src);
++  std::swap(owns_device_, c.owns_device_);
+   std::swap(failure_, c.failure_);
+   std::swap(empty_polls_, c.empty_polls_);
+   std::swap(stall_start_, c.stall_start_);
+@@ -143,6 +146,9 @@ void Connection::destroy_queues() {
+ 
+ Connection::~Connection() {
+   destroy_queues();
++  if (!owns_device_) {
++    return;
++  }
+   if (protection_domain != nullptr) {
+     ibv().dealloc_pd(protection_domain);
+   }
+@@ -151,6 +157,13 @@ Connection::~Connection() {
+   }
+ }
+ 
++Connection Connection::sibling() const {
++  Connection c(ctx);
++  c.protection_domain = protection_domain;
++  c.owns_device_ = false;
++  return c;
++}
++
+ void Connection::check_stalled() const {
+   throw_if_failed();
+   auto now = std::chrono::steady_clock::now();
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.h b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+index 3edcd75..7482fcf 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.h
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+@@ -209,6 +209,14 @@ struct Connection {
+   void create_completion_queue(int num_entries);
+   void create_queue_pair();
+ 
++  // A connection without queues on this one's device and protection domain,
++  // which it must not outlive. It fails by itself.
++  Connection sibling() const;
++
++  bool failed() const {
++    return failure_->failed.load(std::memory_order_acquire);
++  }
++
+   const Destination& info();
+   void queue_pair_init();
+   void queue_pair_rtr(const Destination& dst);
+@@ -361,6 +369,7 @@ struct Connection {
+   void check_stall_end() const;
+   void check_queue_pair() const;
+ 
++  bool owns_device_{true};
+   std::shared_ptr<FailureState> failure_ = std::make_shared<FailureState>();
+   mutable uint64_t empty_polls_{0};
+   mutable std::chrono::steady_clock::time_point stall_start_{};
+diff --git a/mlx/spin_hook.h b/mlx/spin_hook.h
+new file mode 100644
+index 0000000..24f9046
+--- /dev/null
++++ b/mlx/spin_hook.h
+@@ -0,0 +1,33 @@
++// Copyright © 2026 Apple Inc.
++
++#pragma once
++
++#include <cstdint>
++#include <functional>
++
++namespace mlx::core {
++
++/**
++ * What this thread runs while it spins for another device, left behind by an
++ * earlier task of the same thread. Gone once it returns false.
++ */
++inline std::function<bool()>& spin_hook() {
++  thread_local std::function<bool()> hook;
++  return hook;
++}
++
++/**
++ * Spins until `done`. The hook, which looks at the clock, gets one look in 64,
++ * so that `done` is seen at once.
++ */
++template <typename Done>
++void spin_until(Done&& done) {
++  auto& hook = spin_hook();
++  for (uint32_t n = 1; !done(); n++) {
++    if (n % 64 == 0 && hook && !hook()) {
++      hook = nullptr;
++    }
++  }
++}
++
++} // namespace mlx::core
+diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
+index e10a9da..bc3d16b 100644
+--- a/tests/jaccl_tests.cpp
++++ b/tests/jaccl_tests.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <barrier>
+ #include <bit>
+ #include <cstdlib>
+ #include <atomic>
+@@ -26,13 +27,17 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <unistd.h>
+ #include <jaccl/jaccl.h>
++#include <jaccl/keep_awake.h>
+ #include <jaccl/mesh_impl.h>
+ #include <jaccl/rdma.h>
+ #include <jaccl/reduction_ops.h>
+ #include <jaccl/threadpool.h>
+ #include <jaccl/types.h>
+ 
++#include "mlx/spin_hook.h"
++
+ #if defined(__APPLE__)
+ #include <pthread.h>
+ #include <pthread/qos.h>
+@@ -255,6 +260,19 @@ class FakeRDMAFabric {
+   std::atomic<int> unaligned_posts{};
+   std::atomic<bool> delay_send_cqe{false};
+   std::atomic<bool> asymmetric_delay{false};
++  // With delay_send_cqe: no send completes while this is set.
++  std::atomic<bool> hold_send_cqe{false};
++  // By device: what it has, what it may have, the queue pairs it connected.
++  struct Device {
++    std::atomic<int> qps{0}, mrs{0}, connected{0};
++    std::atomic<int> max_qps{1000}, max_mrs{1000}, max_connected{1000};
++  };
++  std::array<Device, 16> device{};
++  // Messages of KeepAwake::BYTES, and those that found no receive waiting.
++  std::atomic<int> touches{0};
++  // A message to keep the cable awake is refused.
++  std::atomic<bool> fail_touches{false};
++  std::atomic<int> touches_without_receive{0};
+ 
+  private:
+   struct AllGatherSlot {
+@@ -290,6 +308,11 @@ class FakeRDMAFabric {
+     return ctx;
+   }
+ 
++  static Device& device_of(ibv_context* ctx) {
++    return instance_->device.at(
++        std::atoi(ctx->device->name + sizeof("fake_rdma_") - 1));
++  }
++
+   static int close_device(ibv_context* ctx) {
+     delete ctx;
+     return 0;
+@@ -334,6 +357,11 @@ class FakeRDMAFabric {
+ 
+   static ibv_qp* create_qp(ibv_pd* pd, ibv_qp_init_attr* init_attr) {
+     auto* self = instance_;
++    if (device_of(pd->context).qps == device_of(pd->context).max_qps) {
++      errno = EBUSY;
++      return nullptr;
++    }
++    device_of(pd->context).qps++;
+     std::lock_guard lock(self->mutex_);
+     auto fqp = std::make_unique<FakeQP>();
+     uint32_t qpn = self->next_qpn_++;
+@@ -355,6 +383,7 @@ class FakeRDMAFabric {
+ 
+   static int destroy_qp(ibv_qp* qp) {
+     auto* self = instance_;
++    device_of(qp->context).qps--;
+     std::lock_guard lock(self->mutex_);
+     self->pd_qps_[qp->pd]--;
+     self->qps_.erase(qp->qp_num);
+@@ -390,6 +419,13 @@ class FakeRDMAFabric {
+ 
+   static int modify_qp(ibv_qp* qp, ibv_qp_attr* attr, int attr_mask) {
+     auto* fqp = fake_qp(qp);
++    if (attr->qp_state == IBV_QPS_RTR) {
++      auto& d = device_of(qp->context);
++      if (d.connected == d.max_connected) {
++        return EINVAL;
++      }
++      d.connected++;
++    }
+     if (attr_mask & IBV_QP_STATE) {
+       fqp->qp.state = attr->qp_state;
+       fqp->kernel_state.store(attr->qp_state);
+@@ -402,6 +438,10 @@ class FakeRDMAFabric {
+ 
+   static ibv_mr* reg_mr(ibv_pd* pd, void* addr, size_t length, int) {
+     auto* self = instance_;
++    if (device_of(pd->context).mrs == device_of(pd->context).max_mrs) {
++      return nullptr;
++    }
++    device_of(pd->context).mrs++;
+     auto* mr = new ibv_mr{};
+     mr->context = pd->context;
+     mr->pd = pd;
+@@ -419,6 +459,7 @@ class FakeRDMAFabric {
+ 
+   static int dereg_mr(ibv_mr* mr) {
+     auto* self = instance_;
++    device_of(mr->context).mrs--;
+     {
+       std::lock_guard lock(self->mutex_);
+       if (self->pd_qps_[mr->pd] > 0) {
+@@ -528,6 +569,10 @@ class FakeRDMAFabric {
+         peer->mmio_unmapped.load()) {
+       return 0;
+     }
++    if (self->fail_touches.load() &&
++        wr->sg_list[0].length == jaccl::KeepAwake::BYTES) {
++      return EINVAL;
++    }
+ 
+     if (self->asymmetric_delay.load() && (fqp->qp.qp_num & 1)) {
+       std::this_thread::sleep_for(std::chrono::microseconds(250));
+@@ -537,13 +582,20 @@ class FakeRDMAFabric {
+     std::ranges::transform(
+         WorkRequests(wr),
+         std::back_inserter(peer->pending_sends),
+-        [fqp](const ibv_send_wr& cur) {
++        [fqp, peer](const ibv_send_wr& cur) {
+           if (cur.sg_list[0].length % 64 != 0) {
+             instance_->unaligned_posts.fetch_add(1);
+           }
+           int device = std::atoi(fqp->qp.context->device->name + sizeof("fake_rdma_") - 1);
+           instance_->sent_bytes.at(device).fetch_add(cur.sg_list[0].length);
+           auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
++          if (cur.sg_list[0].length == jaccl::KeepAwake::BYTES) {
++            instance_->touches.fetch_add(1);
++            // One is appended a call: what waits already are older messages.
++            if (peer->recv_queue.empty() || !peer->pending_sends.empty()) {
++              instance_->touches_without_receive.fetch_add(1);
++            }
++          }
+           return PendingSend{
+               cur.wr_id,
+               {src, src + cur.sg_list[0].length},
+@@ -600,7 +652,8 @@ class FakeRDMAFabric {
+       completions.erase(completions.begin(), completions.begin() + n);
+       return static_cast<int>(n);
+     }
+-    if (!fcq->delayed_sends.empty() && num_entries > 0) {
++    if (!fcq->delayed_sends.empty() && num_entries > 0 &&
++        !self->hold_send_cqe.load()) {
+       wc[0] = fcq->delayed_sends.front();
+       fcq->delayed_sends.pop_front();
+       return 1;
+@@ -1340,3 +1393,363 @@ TEST_CASE("JACCL decode pair replay") {
+   CHECK_EQ(fabric.size_mismatches.load(), 0);
+ 
+ }
++
++namespace {
++
++using jaccl::KeepAwake;
++
++// Two ranks and two cables, made with JACCL_KEEP_AWAKE set.
++struct AwakePair {
++  using B = jaccl::bfloat16_t;
++  FakeRDMAFabric fabric;
++  Groups g;
++
++  explicit AwakePair(
++      const char* period = "10",
++      std::function<void(FakeRDMAFabric&)> setup = {}) {
++    if (setup) {
++      setup(fabric);
++    }
++    setenv("JACCL_KEEP_AWAKE", period, 1);
++    g = make_groups(
++        fabric,
++        {{{}, {"fake_rdma_0", "fake_rdma_1"}},
++         {{"fake_rdma_2", "fake_rdma_3"}, {}}},
++        false);
++    unsetenv("JACCL_KEEP_AWAKE");
++  }
++
++  std::shared_ptr<jaccl::Group>& group(int rank) {
++    return rank == 0 ? g.first : g.second;
++  }
++  int sent() const {
++    return fabric.touches;
++  }
++
++  // As MLX's adapter does it: the sum, then the hook for the next wait.
++  void sum(int rank, B* x, size_t n) {
++    auto& own = group(rank);
++    own->all_sum(x, x, n * sizeof(B), jaccl::BFloat16);
++    if (own->keeps_awake()) {
++      mlx::core::spin_hook() = [last = std::weak_ptr(own)] {
++        auto group = last.lock();
++        return group && group->touch();
++      };
++    }
++  }
++
++  // As the fence waits for the GPU.
++  static void wait(std::chrono::microseconds time) {
++    auto end = std::chrono::steady_clock::now() + time;
++    mlx::core::spin_until(
++        [end] { return std::chrono::steady_clock::now() >= end; });
++  }
++
++  // `alone`: a rank gave its queue pair up while the group went on, so its
++  // two regions went before the group's queue pair, which never knew them.
++  void check_clean(bool alone = false) {
++    CHECK_EQ(fabric.touches_without_receive.load(), 0);
++    CHECK_EQ(fabric.size_mismatches.load(), 0);
++    CHECK_EQ(fabric.mmio_faults.load(), 0);
++    g = {};
++    CHECK_EQ(fabric.active_qps.load(), 0);
++    CHECK_EQ(fabric.active_cqs.load(), 0);
++    CHECK_EQ(fabric.active_mrs.load(), 0);
++    CHECK_LE(fabric.dereg_while_qp_alive.load(), alone ? 4 : 0);
++    CHECK_EQ(fabric.dealloc_pd_while_mr_alive.load(), 0);
++  }
++};
++
++using std::chrono::microseconds;
++
++} // namespace
++
++TEST_CASE("JACCL keep awake: words and order beside the messages") {
++  AwakePair p;
++  using B = AwakePair::B;
++  // One queue pair and two regions more, on the first cable only.
++  CHECK_EQ(p.fabric.device[0].qps.load(), 2);
++  CHECK_EQ(p.fabric.device[1].qps.load(), 1);
++  CHECK_EQ(
++      p.fabric.device[0].mrs.load(), p.fabric.device[1].mrs.load() + 2);
++  CHECK_EQ(p.fabric.device[1].mrs.load(), 64);
++  CHECK(p.group(0)->keeps_awake());
++  constexpr int rounds = 400;
++  constexpr std::array<size_t, 5> counts{5120, 3072, 1, 20480, 200000};
++  auto word = [](int rank, int round, size_t i) {
++    return float((round * 7 + i * (rank + 1)) % 64);
++  };
++  std::atomic<int> wrong{0};
++  for (bool delayed : {false, true}) {
++    p.fabric.delay_send_cqe = delayed;
++    run_ranks(2, [&](int r) {
++      for (int k = 0; k < rounds; k++) {
++        std::vector<B> x(k % 20 == 19 ? counts[4] : counts[k % 4], 0.f);
++        for (size_t i = 0; i < x.size(); i++) {
++          x[i] = word(r, k, i);
++        }
++        p.sum(r, x.data(), x.size());
++        for (size_t i = 0; i < x.size(); i++) {
++          wrong += float(x[i]) != word(0, k, i) + word(1, k, i);
++        }
++        if (k % 50 == 7) {
++          // Another call between two sums, as long as a message.
++          std::vector<char> in(64, char(1 + r)), out(128, 0);
++          p.group(r)->all_gather(in.data(), out.data(), 64);
++          wrong += out[0] != 1 || out[63] != 1 || out[64] != 2 || out[127] != 2;
++        }
++        AwakePair::wait(microseconds(k % 3 * 60));
++      }
++    });
++  }
++  CHECK_EQ(wrong.load(), 0);
++  // More than the receives a rank began with, so they were posted again.
++  CHECK_GT(p.sent(), 6 * KeepAwake::RECEIVES);
++  p.check_clean();
++}
++
++TEST_CASE("JACCL keep awake: unset or 0 changes nothing") {
++  for (const char* period : {"0", ""}) {
++    AwakePair p(*period ? period : "0");
++    CHECK_EQ(p.fabric.active_qps.load(), 4);
++    CHECK_FALSE(p.group(0)->keeps_awake());
++    run_ranks(2, [&](int r) {
++      std::vector<AwakePair::B> x(5120, 1.f);
++      p.sum(r, x.data(), x.size());
++      CHECK_FALSE(bool(mlx::core::spin_hook()));
++      CHECK_FALSE(p.group(r)->touch());
++    });
++    p.check_clean();
++  }
++}
++
++TEST_CASE("JACCL keep awake: the peer stops touching and begins again") {
++  AwakePair p;
++  std::atomic<int> before{0};
++  run_ranks(2, [&](int r) {
++    std::vector<AwakePair::B> x(5120, 1.f);
++    // Rank 1 sums as ever, but never spins.
++    for (int k = 0; k < 20; k++) {
++      p.sum(r, x.data(), x.size());
++      if (r == 0) {
++        AwakePair::wait(microseconds(200));
++      }
++    }
++    if (r == 0) {
++      before = p.sent();
++    }
++    // Then both do.
++    for (int k = 0; k < 40; k++) {
++      p.sum(r, x.data(), x.size());
++      AwakePair::wait(microseconds(200));
++    }
++  });
++  CHECK_GT(before.load(), 0);
++  CHECK_LE(before.load(), KeepAwake::RECEIVES);
++  CHECK_GT(p.sent(), 3 * KeepAwake::RECEIVES);
++  // Then rank 1 stops, having told what it posted.
++  std::barrier both(2);
++  run_ranks(2, [&](int r) {
++    std::vector<AwakePair::B> x(5120, 1.f);
++    both.arrive_and_wait();
++    if (r == 0) {
++      before = p.sent();
++    }
++    both.arrive_and_wait();
++    for (int k = 0; k < 20; k++) {
++      p.sum(r, x.data(), x.size());
++      if (r == 0) {
++        AwakePair::wait(microseconds(200));
++      }
++    }
++  });
++  CHECK_LE(p.sent() - before.load(), KeepAwake::RECEIVES);
++  p.check_clean();
++}
++
++TEST_CASE("JACCL keep awake: an error of its own leaves the sums alone") {
++  AwakePair p;
++  // What it says on stderr, to count the lines.
++  std::fflush(stderr);
++  std::FILE* said = std::tmpfile();
++  const int real = dup(2);
++  dup2(fileno(said), 2);
++  p.fabric.fail_touches = true;
++  std::atomic<int> wrong{0};
++  run_ranks(2, [&](int r) {
++    for (int k = 0; k < 10; k++) {
++      std::vector<AwakePair::B> x(5120, 1.f);
++      p.sum(r, x.data(), x.size());
++      wrong += float(x[0]) != 2.f || float(x[5119]) != 2.f;
++      AwakePair::wait(microseconds(100));
++      wrong += bool(mlx::core::spin_hook());
++    }
++  });
++  std::fflush(stderr);
++  dup2(real, 2);
++  close(real);
++  std::rewind(said);
++  int lines = 0;
++  for (int c; (c = std::fgetc(said)) != EOF;) {
++    lines += c == '\n';
++  }
++  std::fclose(said);
++  CHECK_EQ(wrong.load(), 0);
++  CHECK_EQ(p.sent(), 0);
++  CHECK_EQ(lines, 2);
++  p.check_clean();
++}
++
++TEST_CASE("JACCL keep awake: nothing later than 1 ms behind the last sum") {
++  AwakePair p;
++  run_ranks(2, [&](int r) {
++    std::vector<AwakePair::B> x(5120, 1.f);
++    p.sum(r, x.data(), x.size());
++    CHECK(bool(mlx::core::spin_hook()));
++    AwakePair::wait(microseconds(1500));
++    CHECK_FALSE(bool(mlx::core::spin_hook()));
++    int sent = p.sent();
++    p.group(1 - r)->rank();
++    p.sum(r, x.data(), x.size());
++    std::this_thread::sleep_for(std::chrono::milliseconds(3));
++    // Idle: the next look ends it without a message.
++    CHECK_FALSE(p.group(r)->touch());
++    CHECK_LE(sent, 2 * 100);
++  });
++  CHECK_GT(p.sent(), 0);
++  CHECK_LE(p.sent(), 2 * 100);
++  p.check_clean();
++}
++
++TEST_CASE("JACCL keep awake: a big transfer ends it") {
++  // A sum on two cables, a gather, a wide sum.
++  for (int big = 0; big < 3; big++) {
++    AwakePair p;
++    run_ranks(2, [&](int r) {
++      std::vector<AwakePair::B> x(5120, 1.f);
++      const size_t n =
++          big == 2 ? WIDE_MIN_BYTES + 4096 : size_t(KeepAwake::BIG_BYTES);
++      std::vector<char> y(2 * n, 1), z(2 * n);
++      for (int k = 0; k < 5; k++) {
++        p.sum(r, x.data(), x.size());
++        if (big == 1) {
++          p.group(r)->all_gather(y.data(), z.data(), n);
++        } else {
++          p.group(r)->all_sum(y.data(), z.data(), n, jaccl::Int8);
++        }
++        AwakePair::wait(microseconds(200));
++        CHECK_FALSE(bool(mlx::core::spin_hook()));
++      }
++    });
++    CHECK_EQ(p.sent(), 0);
++    p.check_clean();
++  }
++}
++
++TEST_CASE("JACCL keep awake: only the thread that sums") {
++  AwakePair p;
++  run_ranks(2, [&](int r) {
++    std::vector<AwakePair::B> x(5120, 1.f);
++    p.sum(r, x.data(), x.size());
++    AwakePair::wait(microseconds(30));
++    std::thread([&] { CHECK_FALSE(p.group(r)->touch()); }).join();
++  });
++  p.check_clean();
++}
++
++TEST_CASE("JACCL keep awake: one rank cannot, both go on without") {
++  // No queue pair left, no region left, the queue pair cannot be connected.
++  for (int what = 0; what < 3; what++) {
++    for (int first : {0, 2}) {
++      AwakePair p("10", [&](FakeRDMAFabric& f) {
++        auto& d = f.device[first];
++        (what == 0 ? d.max_qps : what == 1 ? d.max_mrs : d.max_connected) =
++            what == 1 ? 65 : 1;
++      });
++      CAPTURE(what);
++      CHECK_FALSE(p.group(0)->keeps_awake());
++      CHECK_FALSE(p.group(1)->keeps_awake());
++      CHECK_EQ(p.fabric.active_qps.load(), 4);
++      std::atomic<int> wrong{0};
++      run_ranks(2, [&](int r) {
++        for (int k = 0; k < 5; k++) {
++          std::vector<AwakePair::B> x(5120, 1.f);
++          p.sum(r, x.data(), x.size());
++          wrong += float(x[0]) != 2.f || float(x[5119]) != 2.f;
++          AwakePair::wait(microseconds(50));
++        }
++      });
++      CHECK_EQ(wrong.load(), 0);
++      CHECK_EQ(p.sent(), 0);
++      p.check_clean(true);
++    }
++  }
++}
++
++TEST_CASE("JACCL keep awake: a lost cable stops it and throws in no wait") {
++  for (auto mode :
++       {UnplugMode::RxDescriptorError, UnplugMode::SilentKernelError}) {
++    AwakePair p;
++    std::array<std::string, 2> error;
++    std::barrier both(2);
++    run_ranks(2, [&](int r) {
++      std::vector<AwakePair::B> x(5120, 1.f);
++      p.sum(r, x.data(), x.size());
++      both.arrive_and_wait();
++      if (r == 0) {
++        p.fabric.unplug_on_poll(mode);
++      }
++      both.arrive_and_wait();
++      // The unplugged queue may have ended by the clock already: another round
++      // would post on the group's queue, so look by hand.
++      AwakePair::wait(microseconds(1500));
++      CHECK_FALSE(bool(mlx::core::spin_hook()));
++      // The group finds the cable by itself, as without the messages.
++      try {
++        p.sum(r, x.data(), x.size());
++      } catch (const std::runtime_error& e) {
++        error[r] = e.what();
++      }
++      CHECK_FALSE(p.group(r)->touch());
++    });
++    CHECK_FALSE(error[0].empty());
++    CHECK_FALSE(error[1].empty());
++    // With receives that fail no post meets the dead queue. Where the device
++    // says nothing the first one does, and it is the last.
++    CHECK_LE(
++        p.fabric.mmio_faults.load(),
++        mode == UnplugMode::RxDescriptorError ? 0 : 2);
++    p.g = {};
++    CHECK_EQ(p.fabric.active_qps.load(), 0);
++  }
++}
++
++TEST_CASE("JACCL keep awake: a group goes while messages are open") {
++  AwakePair p;
++  p.fabric.delay_send_cqe = true;
++  std::barrier both(2);
++  run_ranks(2, [&](int r) {
++    std::vector<AwakePair::B> x(5120, 1.f);
++    p.sum(r, x.data(), x.size());
++    both.arrive_and_wait();
++    p.fabric.hold_send_cqe = true;
++    AwakePair::wait(microseconds(100));
++    CHECK(bool(mlx::core::spin_hook()));
++    both.arrive_and_wait();
++    if (r == 1) {
++      // Rank 0 may still touch: its peer's queue is gone.
++      p.group(1).reset();
++    }
++    // The hook of a group that is gone ends itself, whatever the clock says.
++    if (r == 1) {
++      CHECK_FALSE(mlx::core::spin_hook()());
++    }
++    AwakePair::wait(microseconds(200));
++  });
++  CHECK_GT(p.sent(), 0);
++  CHECK_EQ(p.fabric.touches_without_receive.load(), 0);
++  p.g = {};
++  CHECK_EQ(p.fabric.active_qps.load(), 0);
++  CHECK_EQ(p.fabric.active_mrs.load(), 0);
++  CHECK_EQ(p.fabric.dereg_while_qp_alive.load(), 0);
++}
