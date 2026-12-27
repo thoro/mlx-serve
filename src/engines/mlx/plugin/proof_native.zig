@@ -731,6 +731,38 @@ test "plugin native drafter: no rounds before the load's timing request, whose l
     try testing.expectEqual(l.plain, gen.dspark_pol.?.rounds.?.ladder.plain);
 }
 
+// Bar: the load's timing request is sampled (`warm_requests.ROUNDS`) and turns greedy for its last cells. Those price a greedy
+// request's plain steps, so they run on the path such a request takes: the model's own step where it has one.
+test "plugin native drafter: the load's greedy cells time the model's own plain step" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    b.xfm.plugin.?.table = &plain_rounds_table;
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 8;
+    const a = testing.allocator;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    try b.xfm.resetCache();
+    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &b.xfm, &tok, &prompt, 2048, .{ .temperature = 0.0 }, &.{}, .{ .mtp_enabled = true });
+    defer gen.deinit(a);
+    gen.answer_temperature = 1; // as the load asks; the test drafter has no sampled rounds
+    gen.timeRounds();
+    trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
+    var own: u64 = 0;
+    while (true) {
+        const gap = gen.dspark_pol.?.timing.?.greedyGap();
+        const before = plain_rounds_run;
+        const res = (try gen.nextDspark(a)) orelse break;
+        a.free(res.tokens);
+        if (gap) own += plain_rounds_run - before;
+    }
+    // Two plain tokens in each of the two greedy cells.
+    try testing.expectEqual(@as(u64, 4), own);
+}
+
 // Bar: a timing request that ends partway keeps the cells it priced on the model, and the next request resumes the
 // sweep where it stopped — so a drafter too slow to time inside one request still gets its ladder (#1583). A resume
 // that moves nothing marks the drafter off instead of asking forever.

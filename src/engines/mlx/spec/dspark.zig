@@ -144,6 +144,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             if (t.greedyGap()) {
                 self.dspark_stochastic = false;
                 self.sampling.temperature = 0;
+                self.answer_temperature = 0; // `plain_step.serves` reads this one
             }
             if (probe.drain and (self.has_pending_logits or self.has_pending_token)) return try drainDsparkPipeline(self, allocator);
         }
