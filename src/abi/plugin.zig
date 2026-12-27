@@ -1567,7 +1567,7 @@ pub const DistOps = extern struct {
 /// a round it does not serve with `.unsupported`, on every rank alike and before any collective. Any other failure ends the
 /// group. A plugin without group hooks gets `step`, or `verify` and `finish`, while a request decodes alone, and
 /// `Mode.batched_rows` beside others. The group decodes plain if a rank has no drafter, other stages, another block, other
-/// hooks or another `group_width`.
+/// hooks or another `group_width`. A sampled request alone comes as a `step_group` of one, a greedy one as `step`.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

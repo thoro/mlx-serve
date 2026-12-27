@@ -2299,6 +2299,12 @@ pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec
     return .{ .delta = delta, .eps = eps };
 }
 
+/// Whether the native drafter runs on every rank of a tensor group.
+pub fn tensorDrafts(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    return boundPeer(b) != null and nativeDrafter(xfm) != null;
+}
+
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
