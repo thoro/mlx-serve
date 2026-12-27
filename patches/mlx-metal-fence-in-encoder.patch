@@ -1,0 +1,93 @@
+mlx_metal_fence_in_encoder (mlx-serve, off unless MLX_METAL_FENCE_IN_ENCODER=1): the GPU's wait for the CPU stays in the
+encoder of its neighbours. MLX ends the compute encoder before and behind each fence_wait, two changes of encoder a
+hand-over. With the switch a barrier stands before the spin, so all earlier kernels finish first, and the array it
+waits for is recorded as its output, so the first kernel that reads it gets a barrier too. An encoder with such a spin
+starts after all earlier encoders, as the spin's own encoder does without the switch.
+
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74a..be71d74 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -468,6 +468,11 @@ void CommandEncoder::barrier() {
+   get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+ }
+ 
++void CommandEncoder::spin_wait_follows() {
++  needs_barrier_ = true;
++  spins_ = true;
++}
++
+ void CommandEncoder::end_encoding(bool wait_in_flight) {
+   // Each command encoder has a unique fence. We also store a map of
+   // all previous outputs of command encoders to their corresponding fence.
+@@ -508,7 +513,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+     // A spin wait must start after all earlier encoders, as it might block
+     // earlier operations to be finished.
+     // See https://github.com/ml-explore/mlx/pull/4689
+-    if (wait_in_flight) {
++    if (wait_in_flight || spins_) {
+       for (auto& [_, fence] : prev_ce_outputs_) {
+         if (waiting_on.insert(fence).second) {
+           encoder_->waitForFence(fence.get());
+@@ -540,6 +545,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+   encoder_->endEncoding();
+   encoder_.reset();
+   needs_barrier_ = false;
++  spins_ = false;
+   concurrent_ = false;
+   prev_inputs_.clear();
+   next_inputs_.clear();
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index c0ff6a3..0e3bb56 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -95,6 +95,9 @@ class MLX_API CommandEncoder {
+   }
+ 
+   void barrier();
++  // The next kernel spins on the CPU: it starts after all kernels encoded so
++  // far, also those of earlier encoders.
++  void spin_wait_follows();
+   void end_encoding(bool wait_in_flight = false);
+   void wait_event(Event event, uint64_t value);
+   void signal_event(Event event, uint64_t value);
+@@ -141,6 +144,7 @@ class MLX_API CommandEncoder {
+   NS::SharedPtr<MTL::ComputeCommandEncoder> encoder_;
+   NS::SharedPtr<MTL::Fence> fence_;
+   bool needs_barrier_{false};
++  bool spins_{false};
+   bool concurrent_{false};
+   std::vector<array> temporaries_;
+   std::unordered_set<MTL::Resource*> prev_inputs_;
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index 3c133e5..7338206 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -66,7 +66,15 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   auto& d = metal::device(stream.device);
+   auto& compute_encoder = metal::get_command_encoder(stream);
+ 
+-  compute_encoder.end_encoding();
++  // A change of encoder costs the GPU more than the wait itself. In place, a
++  // barrier before the spin lets all earlier kernels finish first, and x as
++  // its output puts a barrier before the first kernel that reads x.
++  static const bool in_place = config::get("MLX_METAL_FENCE_IN_ENCODER", 0);
++  if (in_place) {
++    compute_encoder.spin_wait_follows();
++  } else {
++    compute_encoder.end_encoding();
++  }
+ 
+   // Register outputs to ensure that no kernels which depends on the
+   // output starts before this one is done
+@@ -79,7 +87,9 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   compute_encoder.set_buffer(f.buffer(), 0);
+   compute_encoder.set_bytes(value, 1);
+   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+-  compute_encoder.end_encoding(true);
++  if (!in_place) {
++    compute_encoder.end_encoding(true);
++  }
+ 
+   compute_encoder.get_command_buffer()->addCompletedHandler(
+       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
