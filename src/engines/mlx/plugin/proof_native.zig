@@ -20,6 +20,7 @@ const llama = @import("../../../plugins/llama/plugin.zig");
 const proof = @import("proof.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const plain_step = @import("../generate/plain_step.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -646,6 +647,11 @@ const group_drafter: abi.NativeDrafter = blk: {
     nd.step_group = &rStepGroup;
     break :blk nd;
 };
+const plain_drafter: abi.NativeDrafter = blk: {
+    var nd = group_drafter;
+    nd.plain_rounds = &yes;
+    break :blk nd;
+};
 const narrow_drafter: abi.NativeDrafter = blk: {
     var nd = group_drafter;
     nd.group_width = &twoWide;
@@ -1185,6 +1191,200 @@ test "plugin native drafter: a drafter that runs plain steps gets the plain tick
         try testing.expect(plain > 0);
         // The budget's last token is a round of its own; the serial pipeline has it in flight already.
         try testing.expectEqual(if (runs) plain + 1 else 0, plain_rounds_run);
+    }
+}
+
+/// Requests with drafts off on one served model, ticked as the scheduler ticks them.
+const Off = struct {
+    b: proof.Served = undefined,
+    model: LoadedModel = undefined,
+    sch: Scheduler = undefined,
+    const seed = 14; // a reply of ten different tokens in twelve
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+
+    fn open(o: *Off) !void {
+        try o.b.open(.{ .quantized = true }, seed);
+        o.b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+        o.model.engine = null;
+        o.model.prefix_cache = null;
+        o.model.mtp = null;
+        o.model.tokenizer = null;
+        o.model.transformer = &o.b.xfm;
+        o.model.config = &o.b.xfm.config;
+        o.sch.io = std.Io.Threaded.global_single_threaded.io();
+        o.sch.allocator = testing.allocator;
+        o.sch.metrics = null;
+        o.sch.hot_prefix_cache = null;
+        o.sch.queue_mu = .init;
+        o.sch.digest_mu = .init;
+        o.sch.hot_cache_digests = &.{};
+        o.sch.pending = .empty;
+        o.sch.decoding = .empty;
+        o.sch.force_batched = false;
+        o.sch.no_batched_decode = false;
+        o.sch.decode_tick = null;
+        o.sch.inflight_generated_tokens = .init(0);
+        oracle = .{};
+        plain_rounds_run = 0;
+    }
+
+    fn tick(o: *Off, slots: []const *Slot) !void {
+        var live: [2]*Slot = undefined;
+        @memcpy(live[0..slots.len], slots);
+        try runDecodeTick(&o.sch, live[0..slots.len]);
+    }
+
+    /// Where the reply first says its last new token: a stop that ends it there and no sooner.
+    fn stopAt(want: []const u32) !usize {
+        var at: usize = 0;
+        for (want[0 .. want.len - 6], 0..) |t, i| if (std.mem.indexOfScalar(u32, want[0..i], t) == null) {
+            at = i;
+        };
+        errdefer std.debug.print("reply {any}\n", .{want});
+        try testing.expect(at > 1);
+        return at;
+    }
+
+    fn start(o: *Off, sampling: SamplingParams, logprobs_n: u32, eos: []const u32) !*Slot {
+        const a = testing.allocator;
+        const s = try Slot.init(a, o.sch.io, &o.b.cfg, .{ .model = &o.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = eos, .max_tokens = 12, .logprobs_n = logprobs_n, .enable_mtp = false }, .dense);
+        errdefer s.deinit();
+        var tok: Tokenizer = undefined; // never read by the Generator
+        s.legacy_gen = try Generator.initWithOptions(o.sch.io, a, &o.b.xfm, &tok, &prompt, 12, sampling, eos, .{ .mtp_enabled = false, .logprobs_n = logprobs_n, .ctx = s.ctx });
+        s.legacy_gen.?.logprobs_n = logprobs_n;
+        s.state = .decoding;
+        trunk = .{ .x = &o.b.xfm, .ctx = &s.legacy_gen.?.ctx };
+        return s;
+    }
+};
+
+// Bar: a greedy request with drafts off runs its plain steps as the model's own and drafts nothing; one that asks for
+// more than the model's pick stays serial. Either way it says, ends and keeps what it did before, also where the host
+// forces tokens or holds a tool's name.
+test "plugin native drafter: a request with drafts off takes the model's own plain steps, word for word" {
+    var o: Off = .{};
+    try o.open();
+    defer o.b.close();
+    const x = &o.b.xfm;
+    var want: [12]u32 = undefined;
+    try decode(x, false, false, want.len, &.{}, &want);
+    const at_stop = try Off.stopAt(&want);
+    const arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var bytes: [256]?[]const u8 = @splat(null);
+    bytes[want[5] ^ 1] = "a";
+    var tb = try @import("../../../sdk/grammar/token_mask.zig").TokenBytes.init(arena, &bytes, 2);
+    defer tb.deinit();
+    var cjk: [256]bool = @splat(false);
+    cjk[want[3]] = true;
+    x.suppress_mask_cjk = mlx.mlx_array_new_data(&cjk, &.{cjk.len}, 1, .bool_);
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    const Case = struct { sampling: SamplingParams = greedy, logprobs: u32 = 0, stop: bool = false, think: bool = false, name: bool = false, delta: i32 = 0, runs: u64 = 0 };
+    for ([_]Case{
+        // The first tick publishes what the prompt's pass left, the last token needs no step.
+        .{ .runs = 10 },
+        .{ .stop = true, .runs = at_stop - 1 },
+        .{ .think = true, .runs = 7 },
+        .{ .name = true, .runs = 10 },
+        .{ .logprobs = 2 },
+        .{ .sampling = .{ .temperature = 0, .repeat_penalty = 1.5 } },
+        .{ .sampling = .{ .temperature = 0, .presence_penalty = 1 } },
+        .{ .sampling = .{ .temperature = 0, .frequency_penalty = 1 } },
+        .{ .sampling = .{ .temperature = 0.8, .seed = 7 } },
+        .{ .sampling = .{ .temperature = 0.8, .top_k = 1, .seed = 7 } },
+        .{ .sampling = .{ .temperature = 0, .suppress_cjk = true } },
+        .{ .delta = 3 },
+    }, 0..) |c, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        var said: [2][12]u32 = undefined;
+        var n: [2]usize = undefined;
+        for ([_]*const abi.ModelTable{ &no_plain_rounds_table, &plain_rounds_table }, 0..) |table, k| {
+            x.plugin.?.table = table;
+            plain_rounds_run = 0;
+            var ask = c.sampling;
+            var bound: @typeInfo(@TypeOf(ask.think_bound.?)).pointer.child = .{ .budget = 3, .opener_id = 250, .closer_id = 41, .forced = &.{ 40, 41 }, .in_think = true };
+            if (c.think) ask.think_bound = &bound;
+            var window = try @typeInfo(@TypeOf(ask.tool_window.?)).pointer.child.init(tb.arena.allocator(), want[4], &.{"a"}, &tb);
+            if (c.name) ask.tool_window = &window;
+            const s = try o.start(ask, c.logprobs, if (c.stop) want[at_stop..][0..1] else &.{});
+            defer s.deinit();
+            const gen = &s.legacy_gen.?;
+            if (c.delta != 0) {
+                gen.ctx.mrope_pos = &.{};
+                gen.ctx.mrope_delta = c.delta;
+            }
+            while (s.state == .decoding) try o.tick(&.{s});
+            try testing.expect(s.error_code == null);
+            n[k] = gen.generated_ids.items.len;
+            @memcpy(said[k][0..n[k]], gen.generated_ids.items);
+            try testing.expectEqualStrings(if (c.stop) "stop" else "length", s.finish_reason);
+            try testing.expectEqual(n[k], s.completion_tokens);
+            try testing.expectEqual(if (k == 1) c.runs else 0, plain_rounds_run);
+            try testing.expectEqual(@as(u64, 0), gen.dspark_attempted);
+            // The rows left for the prefix cache are the prompt's and the reply's, without the stop.
+            if (k == 1 and c.runs > 0) try testing.expectEqual(Off.prompt.len + n[k] - gen.unforwarded_tail, gen.ctx.cache.step);
+        }
+        try testing.expectEqualSlices(u32, said[0][0..n[0]], said[1][0..n[1]]);
+        if (c.name) try testing.expectEqualSlices(u32, &want, &said[1]);
+    }
+}
+
+// Bar: a second request joins one that runs the model's own plain steps: both share the group's steps and the first goes
+// back to its own, word for word; one whose last pick was its stop ends there instead of saying it.
+test "plugin native drafter: a request on the model's own plain steps joins a group and leaves it" {
+    var o: Off = .{};
+    try o.open();
+    defer o.b.close();
+    var want: [12]u32 = undefined;
+    try decode(&o.b.xfm, false, false, want.len, &.{}, &want);
+    o.b.xfm.plugin.?.table = &plain_rounds_table;
+    const at = try Off.stopAt(&want);
+    for ([_]bool{ false, true }) |stops| {
+        const eos: []const u32 = if (stops) want[at..][0..1] else &.{};
+        const s = try o.start(.{ .temperature = 0 }, 0, eos);
+        defer s.deinit();
+        for (0..at) |_| try o.tick(&.{s});
+        const gen = &s.legacy_gen.?;
+        try testing.expect(gen.heldPlain() and plain_step.serves(gen));
+        // A reply sampled once its thinking ends, or under a grammar, is not the model's to pick.
+        gen.answer_temperature = 0.6;
+        try testing.expect(!plain_step.serves(gen));
+        gen.answer_temperature = 0;
+        gen.sampling.constraint = @ptrFromInt(8);
+        try testing.expect(!plain_step.serves(gen));
+        gen.sampling.constraint = null;
+        const t = try o.start(.{ .temperature = 0 }, 0, eos);
+        defer t.deinit();
+        const alone = plain_rounds_run;
+        for (0..3) |_| if (s.state == .decoding) try o.tick(&.{ s, t });
+        try testing.expectEqual(alone, plain_rounds_run);
+        try testing.expectEqual(!stops, s.state == .decoding);
+        for ([_]*Slot{ s, t }) |x| while (x.state == .decoding) try o.tick(&.{x});
+        for ([_]*Slot{ s, t }) |x| try testing.expectEqualSlices(u32, want[0..if (stops) at else want.len], x.legacy_gen.?.generated_ids.items);
+        if (!stops) try testing.expect(plain_rounds_run > alone);
+    }
+}
+
+// Bar: on a pair both ranks run a drafts-off request's plain steps as rounds, and share a group's steps while another
+// request is there: the same words as on the serial path.
+test "plugin native drafter: a pair runs a drafts-off request's plain steps on both ranks" {
+    var want: [20]u32 = undefined;
+    for ([_]*const abi.NativeDrafter{ &group_drafter, &plain_drafter }) |nd| {
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = nd })));
+        defer p.close();
+        const own = nd == &plain_drafter;
+        if (!own) try p.alone(false, .{ .temperature = 0 }, &want);
+        const s = try p.start(false, .{ .temperature = 0 });
+        for (0..5) |_| try p.tick();
+        const t = try p.start(false, .{ .temperature = 0 });
+        for (0..5) |_| try p.tick();
+        try p.end(t);
+        for (0..5) |_| try p.tick();
+        const got = s.legacy_gen.?.generated_ids.items;
+        try testing.expectEqualSlices(u32, want[0..got.len], got);
+        try testing.expectEqual(own, p.count(.step) > 0);
+        try testing.expect(p.count(.batched) > 0);
+        try p.end(s);
     }
 }
 

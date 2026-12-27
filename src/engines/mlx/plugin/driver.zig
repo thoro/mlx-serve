@@ -2041,6 +2041,7 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
 pub fn nativePlainRounds(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_rounds") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_rounds"))) return false;
+    if (nativeStages(xfm) == 0) return false;
     return if (nd.plain_rounds) |f| f(xfm.plugin.?.model) else false;
 }
 

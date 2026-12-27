@@ -138,6 +138,10 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 finishSlot(sch, slot, gen.finish_reason);
                 continue;
             }
+        } else if (gen.sampling.constraint == null and generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+            // A round picked the stop as its last token: the slot ends before the group forwards it.
+            finishSlot(sch, slot, "stop");
+            continue;
         }
         live[live_n] = slot;
         live_n += 1;
