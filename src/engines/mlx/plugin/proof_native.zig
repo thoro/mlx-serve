@@ -193,6 +193,40 @@ const every_round_table: abi.ModelTable = blk: {
     break :blk t;
 };
 
+/// The rounds without drafts `plainStep` ran.
+var plain_rounds_run: u64 = 0;
+
+/// `dStep`, which runs the engine's plain steps too.
+fn plainStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    if (f.accept_cap > 0 or f.draft_ids.len > 0) return dStep(m, f, out);
+    const drafts = oracle;
+    defer oracle = drafts;
+    oracle.want = &.{};
+    plain_rounds_run += 1;
+    return dStep(m, f, out);
+}
+
+fn yes(_: *anyopaque) callconv(.c) bool {
+    return true;
+}
+
+fn no(_: *anyopaque) callconv(.c) bool {
+    return false;
+}
+
+fn plainTable(comptime runs: *const fn (*anyopaque) callconv(.c) bool) abi.ModelTable {
+    const T = struct {
+        const nd: abi.NativeDrafter = .{ .step = &plainStep, .plain_rounds = runs };
+        const hooks: abi.SpecHooks = .{ .native_drafter = &nd, .trunk_weight = llama.table.spec.?.trunk_weight };
+    };
+    var t = llama.table;
+    t.spec = &T.hooks;
+    return t;
+}
+
+const plain_rounds_table = plainTable(&yes);
+const no_plain_rounds_table = plainTable(&no);
+
 /// A sampled drafter's open verify: where it started and how many drafts it verified.
 var open_verify: struct { p0: u64 = 0, drafts: u32 = 0 } = .{};
 
@@ -1126,6 +1160,31 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
         const plain = try decodeRounds(&b.xfm, &got);
         try testing.expectEqualSlices(u32, &want, &got);
         if (every) try testing.expectEqual(@as(u64, 0), plain) else try testing.expect(plain > 0);
+    }
+}
+
+// Bar: a drafter that runs plain steps itself (`NativeDrafter.plain_rounds`) gets each of a greedy request's plain ticks as
+// a `step` without drafts, one that says no gets none, and both decode the plain stream.
+test "plugin native drafter: a drafter that runs plain steps gets the plain ticks as rounds without drafts" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [12]u32 = undefined;
+    try decode(&b.xfm, false, false, want.len, &.{}, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    for ([_]bool{ true, false }) |runs| {
+        b.xfm.plugin.?.table = if (runs) &plain_rounds_table else &no_plain_rounds_table;
+        plain_rounds_run = 0;
+        var got: [12]u32 = undefined;
+        const plain = try decodeRounds(&b.xfm, &got);
+        try testing.expectEqualSlices(u32, &want, &got);
+        try testing.expect(plain > 0);
+        // The budget's last token is a round of its own; the serial pipeline has it in flight already.
+        try testing.expectEqual(if (runs) plain + 1 else 0, plain_rounds_run);
     }
 }
 

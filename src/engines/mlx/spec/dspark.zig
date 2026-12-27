@@ -140,7 +140,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 return null;
             }
         }
-        if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
+        if (try staysPlain(self, pol, allocator)) return try plainTick(self, allocator);
         pol.plain_watch = null;
         if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
     } else if (self.has_pending_logits or self.has_pending_token) {
@@ -534,7 +534,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens), abi.max_round_tokens - 1);
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);
-    if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
+    if (plan.kind == .plain and self.dflashCanPipeline()) return plainTick(self, allocator);
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
     const ask: plugin_driver.RoundAsk = .{
@@ -671,6 +671,20 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
     return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n);
 }
 
+/// A plain step between a DSpark request's rounds: the served model's own where it runs one (`NativeDrafter.plain_rounds`,
+/// greedy), else a tick of the serial pipeline.
+fn plainTick(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    if (self.dspark_stochastic or !plugin_driver.nativePlainRounds(self.xfm)) return self.dsparkPlainPipelined(allocator);
+    if (self.has_pending_logits or self.has_pending_token) return try drainDsparkPipeline(self, allocator);
+    if (try self.checkStop()) return null;
+    try plugin_settle.activate(self.xfm, &self.ctx);
+    const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, .{ .cap = 0, .stops = self.dsparkStops() });
+    const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
+    self.dspark_plain += 1;
+    if (self.dspark_pol.?.rounds) |*ctl| ctl.acc.idle();
+    return try commitRound(self, allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
+}
+
 /// A round the drafting backoff skipped: one tick of the serial pipeline. Consecutive ticks time the plain step.
 pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     const tok = (try self.next(allocator)) orelse return null;
@@ -763,7 +777,14 @@ pub fn dsparkVerifyDrafts(
 }
 
 /// A draft round's bookkeeping; the module stands at `position`.
-pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_in: dsv4_mod.DsparkRound, position: usize) !?DrafterStepResult {
+pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round: dsv4_mod.DsparkRound, position: usize) !?DrafterStepResult {
+    self.dspark_attempted += 1;
+    self.dspark_accepted_tokens += round.accepted;
+    return try commitRound(self, allocator, round, position);
+}
+
+/// `commitDsparkRound` for a round that need not have drafted.
+fn commitRound(self: *Generator, allocator: std.mem.Allocator, round_in: dsv4_mod.DsparkRound, position: usize) !DrafterStepResult {
     var round = round_in;
     errdefer round.deinit(allocator);
     // The round advanced the module state — mirror it on the shell
@@ -771,8 +792,6 @@ pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_i
     // check keying on step==0) sees a consistent position. Generator.step
     // itself moves through advanceStep below (the clear-cadence clock).
     self.ctx.cache.step = position;
-    self.dspark_attempted += 1;
-    self.dspark_accepted_tokens += round.accepted;
     try self.generated_ids.appendSlice(allocator, round.tokens);
     self.advanceStep(@intCast(round.tokens.len));
     self.next_token_id = round.next_token;

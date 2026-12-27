@@ -1354,6 +1354,11 @@ pub const NativeDrafter = extern struct {
     /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
     /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.
     default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
+    /// Whether a `step` with `accept_cap` 0 and no `draft_ids` is the model's own plain step, its pick included. The engine
+    /// then runs a greedy request's plain steps between rounds through `step`, not through `forward` and its own sampler: the
+    /// model waits for the GPU once a step and may begin the next one before the host has read the pick. Null or false =
+    /// `forward`. Read it only when `size` reaches it.
+    plain_rounds: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
 };
 
 /// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
