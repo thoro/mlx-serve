@@ -15,11 +15,16 @@ const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const pldOneHotRow = @import("spec_sampling.zig").pldOneHotRow;
 const sampleFromProbs = @import("spec_sampling.zig").sampleFromProbs;
 var unseeded_draw_ctr = std.atomic.Value(u64).init(1);
+/// For tests: the draws behind this one count on from it, without the clock.
+pub var unseeded_from: ?u64 = null;
 
 fn nextUnseededKeys() [2]u32 {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())));
-    const ctr = unseeded_draw_ctr.fetchAdd(1, .monotonic);
+    const ns: u64 = if (unseeded_from != null) 0 else @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())));
+    const ctr = if (unseeded_from) |*n| blk: {
+        n.* += 1;
+        break :blk n.*;
+    } else unseeded_draw_ctr.fetchAdd(1, .monotonic);
     var z = (ns ^ (ctr *% 0x9E3779B97F4A7C15)) +% 0x9E3779B97F4A7C15;
     z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
     z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;

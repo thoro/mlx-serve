@@ -2029,6 +2029,8 @@ pub const RoundAsk = struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    /// A sampled request's plain step (`Forward.sampler`).
+    sampler: ?*const abi.Sampler = null,
 };
 
 /// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
@@ -2043,6 +2045,14 @@ pub fn nativePlainRounds(xfm: *const Transformer) bool {
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_rounds") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_rounds"))) return false;
     if (nativeStages(xfm) == 0) return false;
     return if (nd.plain_rounds) |f| f(xfm.plugin.?.model) else false;
+}
+
+/// Whether it runs a sampled request's plain steps too, with the host's sampler (`NativeDrafter.plain_sampled`).
+pub fn nativePlainSampled(xfm: *const Transformer) bool {
+    if (!nativePlainRounds(xfm)) return false;
+    const nd = nativeDrafter(xfm).?;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "plain_sampled") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_sampled"))) return false;
+    return if (nd.plain_sampled) |f| f(xfm.plugin.?.model) else false;
 }
 
 /// One native drafter round from the committed token `t1` (`NativeDrafter.step`); the model's state,
@@ -2077,9 +2087,10 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
         .settles_round = true,
+        .sampler = ask.sampler,
     };
     var out: abi.ForwardOut = .{};
-    if (peer) |p| try distributed.broadcastPluginTpDraft(p, .step, &.{f});
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, if (f.sampler == null) .step else .sampled, &.{f});
     errdefer if (peer) |p| p.breakTensorLink();
     intree.enter(ctx);
     const v = nd.step(b.model, &f, &out);

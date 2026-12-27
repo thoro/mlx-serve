@@ -940,6 +940,13 @@ pub const Forward = extern struct {
     /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
     /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
     glp: bool align(8) = false,
+    /// A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its
+    /// argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it.
+    sampler: ?*const Sampler = null,
+
+    pub fn samplerOf(f: *const Forward) ?*const Sampler {
+        return if (f.size >= @offsetOf(Forward, "sampler") + @sizeOf(?*const Sampler)) f.sampler else null;
+    }
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -948,6 +955,18 @@ pub const Forward = extern struct {
     pub fn steered(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
     }
+};
+
+/// The host's sampler for one plain step: the request's mask, temperature, filters and random numbers.
+pub const Sampler = extern struct {
+    size: u32 = @sizeOf(Sampler),
+    ctx: *anyopaque,
+    /// Builds the draw from the step's logits, the whole vocabulary's `[1, vocab]` or `[1, 1, vocab]` as
+    /// `forward` returns them, not masked; `id` is one u32, the caller's to free. It only builds a graph and never waits for the GPU.
+    /// Call it in every step, on every rank of a tensor group; a step that runs again calls it again and, with a seed, gets the same
+    /// draw. Only rank 0 draws there: every rank, rank 0 too, goes on from
+    /// the id that rank 0's call gave, which the plugin sends the others in its graph.
+    pick: *const fn (ctx: *anyopaque, logits: Array, id: *Array) callconv(.c) Verdict,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -1359,6 +1378,9 @@ pub const NativeDrafter = extern struct {
     /// and its own sampler: the model waits for the GPU once a step and may begin the next one before the host has read the
     /// pick. Null or false = `forward`. Read it only when `size` reaches it.
     plain_rounds: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
+    /// With `plain_rounds`: whether such a `step` also runs a sampled request's plain steps, whose pick it takes from
+    /// `Forward.sampler`. Null or false = they go through `forward`. Read it only when `size` reaches it.
+    plain_sampled: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
 };
 
 /// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its

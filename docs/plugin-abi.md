@@ -661,6 +661,17 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
 | `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
+| `sampler` | `?*const Sampler` | `null` | A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it. |
+
+### `Sampler` (extern struct)
+
+The host's sampler for one plain step: the request's mask, temperature, filters and random numbers.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Sampler)` |  |
+| `ctx` | `*anyopaque` |  |  |
+| `pick` | `*const fn (ctx: *anyopaque, logits: Array, id: *Array) callconv(.c) Verdict` |  | Builds the draw from the step's logits, the whole vocabulary's `[1, vocab]` or `[1, 1, vocab]` as `forward` returns them, not masked; `id` is one u32, the caller's to free. It only builds a graph and never waits for the GPU. Call it in every step, on every rank of a tensor group; a step that runs again calls it again and, with a seed, gets the same draw. Only rank 0 draws there: every rank, rank 0 too, goes on from the id that rank 0's call gave, which the plugin sends the others in its graph. |
 
 ### `Ablation` (extern struct)
 
@@ -950,6 +961,7 @@ A drafter the model carries in its own forward (DSpark); stages and block are `S
 | `every_round` | `bool` | `false` | The model drafts every round: the engine gives it no round policy. Each round runs the drafter's block (cut to the token budget), with no plain ticks and no ladder (`Forward.round_ms` is empty). The load's timing request times no rounds for it, so the model's ladder stays unmeasured. Its requests never join a group round of several slots (`verify_group`, or `step_group` with `n` above 1): each runs its own round every tick. False = the rounds the load's ladder prices. Read it only when `size` reaches it. |
 | `default_typical` | `?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool` | `null` | The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it. |
 | `plain_rounds` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | Whether a `step` with `accept_cap` 0 and no `draft_ids` is the model's own plain step, its pick included. The engine then runs a greedy request's plain steps, between rounds or with drafts off, through `step`, not through `forward` and its own sampler: the model waits for the GPU once a step and may begin the next one before the host has read the pick. Null or false = `forward`. Read it only when `size` reaches it. |
+| `plain_sampled` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | With `plain_rounds`: whether such a `step` also runs a sampled request's plain steps, whose pick it takes from `Forward.sampler`. Null or false = they go through `forward`. Read it only when `size` reaches it. |
 
 ### `PassHooks` (extern struct)
 

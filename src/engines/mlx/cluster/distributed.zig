@@ -3266,8 +3266,23 @@ pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
 }
 
 /// How a round runs on every rank: `NativeDrafter.step` for one request, `step_group`, or a `verify` (of several,
-/// `verify_group`) that stays open until rank 0's counts arrive.
-pub const DraftKind = enum(i32) { step, group, verify };
+/// `verify_group`) that stays open until rank 0's counts arrive. `sampled`: a `step` with a `Forward.sampler`.
+pub const DraftKind = enum(i32) { step, group, verify, sampled };
+
+/// A worker's `Forward.sampler`: rank 0 draws. It gives the unlikeliest token, so a worker that goes on from its own id
+/// parts at the commit. It reads the logits, so the gather that made them runs on this rank too.
+fn pickNothing(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Verdict {
+    const xfm: *const Transformer = @ptrCast(@alignCast(ctx));
+    var least = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(least);
+    var out = mlx.mlx_array_new();
+    if (mlx.mlx_negative(&least, .{ .ctx = logits.ctx }, xfm.s) != 0 or mlx.mlx_argmax_axis(&out, least, -1, false, xfm.s) != 0) {
+        _ = mlx.mlx_array_free(out);
+        return .refuse(.failed, "a worker's pick");
+    }
+    id.* = .{ .ctx = out.ctx };
+    return .ok;
+}
 
 /// One request's inputs to a round; its stop ids, copied drafts and round times follow.
 const DraftLane = extern struct {
@@ -3551,6 +3566,10 @@ pub const TensorWorker = struct {
         }
         switch (kind) {
             .step => rounds[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]),
+            .sampled => {
+                asks[0].sampler = &.{ .ctx = xfm, .pick = &pickNothing };
+                rounds[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]);
+            },
             .group => plugin_driver.nativeStepGroup(xfm, ctxs[0..n], t1s[0..n], asks[0..n], rounds) catch |e| {
                 // Refused on rank zero too, which sends another kind of round next.
                 return if (e == error.PluginStepGroupUnsupported) {} else e;
