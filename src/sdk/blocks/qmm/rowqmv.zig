@@ -30,7 +30,8 @@ pub const RING_SOURCE = blk: {
 };
 
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
+/// `RING_SOURCE`, built at its first launch. Public so that a test can put a faulty one here.
+pub var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool, ndim: usize = 2 };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
