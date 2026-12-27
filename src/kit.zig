@@ -171,6 +171,7 @@ pub const testing = struct {
 /// on mlx-c. They are versioned with the kit: build against one kit version and pin it, a newer kit may rename or
 /// change them. They run on the same MLX the server loads (the plugin's mlx-c calls resolve against it at load).
 pub const blocks = struct {
+    pub const fence_inside = @import("sdk/blocks/fence_inside.zig");
     pub const norms = struct {
         pub const add_norm = @import("sdk/blocks/norms/add_norm.zig");
         pub const group_norm = @import("sdk/blocks/norms/group_norm.zig");

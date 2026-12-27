@@ -238,6 +238,7 @@ test {
     _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("sdk/quant/nvfp4/modelopt_pack.zig");
     _ = @import("sdk/quant/formats.zig");
+    _ = @import("sdk/blocks/fence_inside.zig");
     _ = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
     _ = @import("sdk/blocks/attention/dec_attn.zig");
     _ = @import("sdk/blocks/conv/gated_conv_step.zig");

@@ -5,6 +5,7 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const fence_inside = @import("../fence_inside.zig");
 
 pub const MAX_ROWS: c_int = 8;
 const SGS: c_int = 4;
@@ -15,12 +16,33 @@ const SGS: c_int = 4;
 pub const HEADER = @import("../../quant/fp4.zig").SCALE_HEADER ++ kernelSource("kernels/qmm/mxfp8_qmv_header.metal");
 pub const QMV_HEADER = HEADER;
 
+pub const SOURCE = kernelSource("kernels/qmm/mxfp8_qmv.metal");
+/// `SOURCE` for one row, its values and their order unchanged: a threadgroup's four values go out as two whole words, and the
+/// last group rings for the CPU where `y` crosses to it.
+pub const RING_SOURCE = blk: {
+    @setEvalBranchQuota(100_000);
+    const from = "for (int m = 0; m < M; ++m) {\n  const float v = simd_sum(acc[m]);";
+    const at = std.mem.indexOf(u8, SOURCE, from).?;
+    break :blk SOURCE[0..at] ++ kernelSource("kernels/qmm/mxfp8_qmv_ring.metal");
+};
+
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
 
 /// y [.., N] = x [.., K] . W^T, or null outside the kernel (caller keeps MLX's matmul).
 /// `w` [N, K/4] u32 e4m3 words, `sc` [N, K/32] e8m0.
 pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, false, s);
+}
+
+/// `linear` of one row on `RING_SOURCE`, the same words: for a product that goes straight to the CPU, such as a sum's part.
+/// Null too where N is no multiple of 4 or this MLX has no such kernels.
+pub fn ringing(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, true, s);
+}
+
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rings: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     // Measured on M4 (g16) and the M5 Ultra (g17); other generations keep MLX's kernel until someone measures them.
     const g = @import("../../../mlx/device.zig").deviceGeneration();
@@ -38,17 +60,23 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
     var rows: c_int = 1;
     for (xsh[0 .. xsh.len - 1]) |d| rows *= d;
     if (rows < 1 or rows > MAX_ROWS) return null;
+    if (rings and (rows != 1 or @rem(N, SGS) != 0 or fence_inside.counts() == null)) return null;
 
-    if (kernel == null) {
+    const slot = if (rings) &ring_kernel else &kernel;
+    if (slot.* == null) {
+        if (rings) try fence_inside.check(RING_SOURCE, .{ .rings = &.{"y"} });
         const ins = [_][*:0]const u8{ "x", "w_q", "scales" };
         const outs = [_][*:0]const u8{"y"};
         const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const k = mlx.mlx_fast_metal_kernel_new("mlxserve_mxfp8_qmv", in_vec, out_vec, kernelSource("kernels/qmm/mxfp8_qmv.metal"), QMV_HEADER, true, false);
+        const k = if (rings)
+            mlx.mlx_fast_metal_kernel_new("mlxserve_mxfp8_qmv_ring", in_vec, out_vec, RING_SOURCE, fence_inside.HEADER ++ QMV_HEADER, true, false)
+        else
+            mlx.mlx_fast_metal_kernel_new("mlxserve_mxfp8_qmv", in_vec, out_vec, SOURCE, QMV_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
-        kernel = k;
+        slot.* = k;
     }
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -65,7 +93,7 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
     defer _ = mlx.mlx_vector_array_free(v);
     var o = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, kernel.?, v, c, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, slot.*.?, v, c, s));
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, o, 0));
@@ -98,6 +126,44 @@ test "mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K 
     defer xfm.device_gen_override = null;
     // 320: a tensor-parallel rank's half of a 640-wide expert.
     for ([_][2]c_int{ .{ 640, 2560 }, .{ 2560, 640 }, .{ 320, 2560 }, .{ 2560, 320 } }) |nk| try mxfp8Case(nk[0], nk[1]);
+}
+
+test "mxfp8 qmv: the form that rings has the words of the plain one, also where nothing crosses" {
+    try fence_inside.check(RING_SOURCE, .{ .rings = &.{"y"} });
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const xfm = @import("../../../mlx/device.zig");
+    xfm.device_gen_override = .{ .gen = 17, .phone = false };
+    defer xfm.device_gen_override = null;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x8E5);
+    for ([_][2]c_int{ .{ 640, 2560 }, .{ 5120, 512 }, .{ 4, 1024 }, .{ 4096, 4096 } }) |nk| {
+        const wf = try randBf16(prng.random(), &nk, s);
+        defer _ = mlx.mlx_array_free(wf);
+        var t = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(t);
+        try mlx.check(mlx.mlx_quantize(&t, wf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        try mlx.check(mlx.mlx_vector_array_get(&q, t, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, t, 1));
+        const x = try randBf16(prng.random(), &.{ 1, nk[1] }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const want = (try linear(x, q, sc, s)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(want);
+        const got = (try ringing(x, q, sc, s)) orelse return error.KernelDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, got, want, false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try testing.expect(same);
+        const two = try randBf16(prng.random(), &.{ 2, nk[1] }, s);
+        defer _ = mlx.mlx_array_free(two);
+        try testing.expectEqual(null, try ringing(two, q, sc, s));
+    }
 }
 
 test "mxfp8 qmv: only the measured GPU generations (M4, M5) take the kernel" {

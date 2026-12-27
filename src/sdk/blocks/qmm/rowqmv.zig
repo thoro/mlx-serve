@@ -4,6 +4,7 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const fence_inside = @import("../fence_inside.zig");
 
 pub const MAX_ROWS = 16;
 /// Output rows a simdgroup.
@@ -20,16 +21,29 @@ pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
 /// row count is a launch dimension only.
 pub const QMV_SOURCE = kernelSource("kernels/qmm/rowqmv_qmv.metal");
 
+/// `QMV_SOURCE` for one row, two simdgroups a threadgroup and no relu2: the group's eight values go out as whole words, and
+/// the last group rings for the CPU where `y` crosses to it.
+pub const RING_SOURCE = blk: {
+    @setEvalBranchQuota(100_000);
+    const at = std.mem.indexOf(u8, QMV_SOURCE, "if (lane == 0)\n").?;
+    break :blk QMV_SOURCE[0..at] ++ kernelSource("kernels/qmm/rowqmv_ring.metal");
+};
+
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool };
+var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool, ndim: usize = 2 };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    return newKernelWith(name, inputs, outputs, source, HEADER);
+}
+
+fn newKernelWith(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     const in_vec = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outputs.ptr, outputs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     return k;
 }
@@ -38,8 +52,10 @@ fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     if (cfg_cache.get(key)) |c| return c;
     const config = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const out_shape = [_]c_int{ key.rows, key.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, .bfloat16));
+    var out_shape: [8]c_int = @splat(1);
+    out_shape[key.ndim - 2] = key.rows;
+    out_shape[key.ndim - 1] = key.n;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, key.ndim, .bfloat16));
     const rps: c_int = if (key.narrow) 1 else RPS;
     const blocks: c_int = if (key.rows <= 8) 2 else 1;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, rps), 1));
@@ -80,16 +96,24 @@ pub fn qmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
 
 /// `qmv` with mlx-lm's relu2 on the bf16 output (`relu2`): bf16(max(bf16(acc), 0)^2).
 pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, relu2, false, s);
+    return launch(x, w, sc, bi, bits, group_size, relu2, .plain, s);
 }
 
 /// Spread the output over four times as many simdgroups without changing the dot order.
 /// Only whole passes match the stock one-row reduction.
 pub fn solo(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, false, true, s);
+    return launch(x, w, sc, bi, bits, group_size, false, .narrow, s);
 }
 
-fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `qmv` of one row on `RING_SOURCE`, the same words, in `x`'s shape without a launch or a view behind it: for a product that
+/// goes straight to the CPU, such as a sum's part. Null too where this MLX has no such kernels.
+pub fn ringing(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, false, .ring, s);
+}
+
+const Form = enum { plain, narrow, ring };
+
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, form: Form, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
@@ -100,16 +124,24 @@ fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_arr
     var rows: c_int = 1;
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     if (rows < 1 or rows > MAX_ROWS) return null;
-    if (narrow and (rows != 1 or @rem(k, 512) != 0)) return null;
+    if (form == .narrow and (rows != 1 or @rem(k, 512) != 0)) return null;
+    if (form == .ring and (rows != 1 or xs.len < 2 or fence_inside.counts() == null)) return null;
     const n = ws[0];
 
-    if (qmv_kernel == null) qmv_kernel = try newKernel("msv_rowqmv", &.{ "x", "w", "scales", "biases" }, &.{"y"}, QMV_SOURCE);
+    const slot = if (form == .ring) &ring_kernel else &qmv_kernel;
+    if (slot.* == null) {
+        const ins = [_][*:0]const u8{ "x", "w", "scales", "biases" };
+        if (form == .ring) {
+            try fence_inside.check(RING_SOURCE, .{ .rings = &.{"y"} });
+            slot.* = try newKernelWith("msv_rowqmv_ring", &ins, &.{"y"}, RING_SOURCE, fence_inside.HEADER ++ HEADER);
+        } else slot.* = try newKernel("msv_rowqmv", &ins, &.{"y"}, QMV_SOURCE);
+    }
     const inputs = [_]mlx.mlx_array{ x, w, sc, bi };
     const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow }), s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, slot.*.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = form == .narrow, .ndim = if (form == .ring) xs.len else 2 }), s));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
@@ -412,6 +444,19 @@ test "rowqmv.qmv: a one-row call is bit-equal to stock quantized_matmul at 4, 6 
         defer _ = mlx.mlx_array_free(want);
         try mlx.check(mlx.mlx_quantized_matmul(&want, x, q.w, q.sc, q.bi, true, mlx.mlx_optional_int.some(sh.gs), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
         try expectBitEqual(got, want, s);
+        // The form that rings, also in a wider shape.
+        for ([_]usize{ 2, 3 }) |nd| {
+            var x3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x3);
+            try mlx.check(mlx.mlx_reshape(&x3, x, &[_]c_int{ 1, 1, sh.k }, 3, s));
+            const rung = (try ringing(if (nd == 3) x3 else x, q.w, q.sc, q.bi, bits, @intCast(sh.gs), s)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(rung);
+            try testing.expectEqual(nd, mlx.getShape(rung).len);
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_reshape(&flat, rung, &[_]c_int{ 1, sh.n }, 2, s));
+            try expectBitEqual(flat, want, s);
+        }
     };
 }
 

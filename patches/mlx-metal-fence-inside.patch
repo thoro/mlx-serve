@@ -1,0 +1,524 @@
+A custom Metal kernel may take over the fence of an array that crosses between the GPU and a CPU stream inside one eval, in
+place of the launch MLX puts before or behind it. The kernel says so in its text, nothing else switches it on:
+
+- `X_fence_wait` for an input X that a CPU stream makes: the kernel gets `const device uint* X_fence_wait`, the word to wait
+  for, and `const constant uint& X_fence_wait_value`. MLX leaves its `fence_wait` out; all earlier kernels still finish first.
+- `Y_fence_ring` for an output Y: `device uint* Y_fence_ring`, word 0 for the value and word 64 a zeroed counter, and
+  `const constant uint& Y_fence_ring_value`. MLX leaves its update out. Each such array has a fence of its own: two kernels
+  without a barrier between them end in any order, and one's value must not release the other's array.
+
+Value 0: this array does not cross here (or the fence is not in fast mode, or X would be copied first); the kernel does
+nothing and MLX orders its launches as before. Every other reader of the array keeps its own wait or barrier.
+`mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung)` counts the arrays that crossed so. Applies behind
+mlx-metal-fence-one-launch.patch.
+
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 8d80ce1..228cfc4 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -1,6 +1,7 @@
+ // Copyright © 2024 Apple Inc.
+ 
+ #include <fmt/format.h>
++#include <cctype>
+ #include <iostream>
+ #include <sstream>
+ 
+@@ -50,6 +51,19 @@ Stream resolve_metal_kernel_stream(StreamOrDevice s) {
+   return Stream(-1, Device::gpu);
+ }
+ 
++// Whether `text` names `word`, not as a part of a longer name.
++bool names(const std::string& text, const std::string& word) {
++  auto in_name = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
++  for (size_t at = 0; (at = text.find(word, at)) != std::string::npos; at++) {
++    const size_t end = at + word.size();
++    if ((at == 0 || !in_name(text[at - 1])) &&
++        (end == text.size() || !in_name(text[end]))) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ std::string write_signature(
+     std::string func_name,
+     const std::string& header,
+@@ -59,9 +73,32 @@ std::string write_signature(
+     const std::vector<std::string>& output_names,
+     const std::vector<Dtype>& output_dtypes,
+     const std::vector<std::pair<std::string, TemplateArg>>& template_args,
+-    const std::vector<std::string>& attributes,
++    std::vector<std::string> attributes,
+     const std::vector<std::tuple<bool, bool, bool>>& shape_infos,
+-    bool atomic_outputs) {
++    bool atomic_outputs,
++    const std::vector<int>& fence_waits,
++    const std::vector<int>& fence_rings) {
++  // The fences' buffers come behind all others, as CustomKernel::eval_gpu sets
++  // them: the word to look at or to write, and the value, 0 for nothing to do.
++  int fence_index = output_names.size();
++  for (int i = 0; i < inputs.size(); i++) {
++    const auto& [shape, strides, ndim] = shape_infos[i];
++    fence_index += 1 + (inputs[i].ndim() > 0 ? shape + strides + ndim : 0);
++  }
++  auto fence_arg = [&](const std::string& name, const char* type) {
++    attributes.push_back(
++        std::string("  ") + type + " uint* " + name + " [[buffer(" +
++        std::to_string(fence_index++) + ")]]");
++    attributes.push_back(
++        "  const constant uint& " + name + "_value [[buffer(" +
++        std::to_string(fence_index++) + ")]]");
++  };
++  for (int i : fence_waits) {
++    fence_arg(input_names[i] + "_fence_wait", "const device");
++  }
++  for (int i : fence_rings) {
++    fence_arg(output_names[i] + "_fence_ring", "device");
++  }
+   std::string kernel_source;
+   kernel_source.reserve(header.size() + source.size() + 16384);
+   kernel_source += header;
+@@ -252,6 +289,17 @@ CustomKernelFunction metal_kernel(
+     std::get<2>(shape_info) = source.find(n + "_ndim") != std::string::npos;
+     shape_infos.push_back(shape_info);
+   }
++  std::vector<int> fence_waits, fence_rings;
++  for (int i = 0; i < input_names.size(); i++) {
++    if (names(source, input_names[i] + "_fence_wait")) {
++      fence_waits.push_back(i);
++    }
++  }
++  for (int i = 0; i < output_names.size(); i++) {
++    if (names(source, output_names[i] + "_fence_ring")) {
++      fence_rings.push_back(i);
++    }
++  }
+   const std::vector<std::pair<std::string, std::string>> metal_attributes = {
+       {"dispatch_quadgroups_per_threadgroup", "uint"},
+       {"dispatch_simdgroups_per_threadgroup", "uint"},
+@@ -343,7 +391,9 @@ CustomKernelFunction metal_kernel(
+           template_args,
+           attributes,
+           shape_infos,
+-          atomic_outputs);
++          atomic_outputs,
++          fence_waits,
++          fence_rings);
+ 
+       if (!template_args.empty()) {
+         std::string template_def = kernel_name + write_template(template_args);
+@@ -381,7 +431,9 @@ CustomKernelFunction metal_kernel(
+             std::vector<ScalarArg>{},
+             false,
+             0,
+-            compile_options.serialize()),
++            compile_options.serialize(),
++            fence_waits,
++            fence_rings),
+         std::move(inputs));
+   };
+ }
+diff --git a/mlx/backend/cuda/custom_kernel.cpp b/mlx/backend/cuda/custom_kernel.cpp
+index c7c5658..4ee4abc 100644
+--- a/mlx/backend/cuda/custom_kernel.cpp
++++ b/mlx/backend/cuda/custom_kernel.cpp
+@@ -256,6 +256,13 @@ std::vector<array> precompiled_cuda_kernel(
+       inputs);
+ }
+ 
++bool CustomKernel::wait_inside(int, const array&, const Fence&, uint32_t) {
++  return false;
++}
++bool CustomKernel::ring_inside(int, Fence&, uint32_t&) {
++  return false;
++}
++
+ void CustomKernel::eval_gpu(
+     const std::vector<array>& inputs,
+     std::vector<array>& outputs) {
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 06162a9..1d9f78e 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -6,10 +6,54 @@
+ #include "mlx/backend/metal/utils.h"
+ #include "mlx/fast_primitives.h"
+ 
++#include <algorithm>
++#include <atomic>
++#include <utility>
++
+ #include <fmt/format.h>
+ 
+ namespace mlx::core::fast {
+ 
++namespace {
++
++std::atomic<uint64_t> waited_inside{0};
++std::atomic<uint64_t> rung_inside{0};
++
++} // namespace
++
++bool CustomKernel::wait_inside(
++    int input,
++    const array& x,
++    const Fence& f,
++    uint32_t value) {
++  // A copy of x would be made before the kernel waits.
++  if (std::find(fence_waits_.begin(), fence_waits_.end(), input) ==
++          fence_waits_.end() ||
++      !f.words() || (ensure_row_contiguous_ && !x.flags().row_contiguous)) {
++    return false;
++  }
++  held_waits_.push_back({input, f, value});
++  return true;
++}
++
++bool CustomKernel::ring_inside(int output, Fence& f, uint32_t& value) {
++  if (std::find(fence_rings_.begin(), fence_rings_.end(), output) ==
++      fence_rings_.end()) {
++    return false;
++  }
++  // A fence of its own: kernels without a barrier between them end in any
++  // order, and a later one's value in a shared fence would also release the
++  // arrays of the earlier ones.
++  Fence own(stream());
++  if (!own.words()) {
++    return false;
++  }
++  f = own;
++  value = 1;
++  held_rings_.push_back({output, own, value});
++  return true;
++}
++
+ void CustomKernel::eval_gpu(
+     const std::vector<array>& inputs,
+     std::vector<array>& outputs) {
+@@ -19,6 +63,9 @@ void CustomKernel::eval_gpu(
+ 
+   auto& s = stream();
+ 
++  auto held_waits = std::exchange(held_waits_, {});
++  auto held_rings = std::exchange(held_rings_, {});
++
+   std::vector<array> copies;
+ 
+   for (auto& out : outputs) {
+@@ -53,6 +100,10 @@ void CustomKernel::eval_gpu(
+       lib_name, compile_options_, [this] { return metal::utils() + source_; });
+   auto kernel = d.get_kernel(name_, lib);
+   auto& compute_encoder = metal::get_command_encoder(s);
++  if (!held_waits.empty()) {
++    // As before MLX's own wait: all earlier kernels finish first.
++    compute_encoder.spin_wait_follows();
++  }
+   compute_encoder.set_compute_pipeline_state(kernel);
+   int index = 0;
+   for (int i = 0; i < checked_inputs.size(); i++) {
+@@ -81,6 +132,37 @@ void CustomKernel::eval_gpu(
+     index++;
+   }
+ 
++  // The fences of the arrays that cross. For the others the value is 0, and
++  // the array's own buffer stands in for a fence that the kernel leaves alone.
++  auto held = [](const std::vector<Held>& all, int i) -> const Held* {
++    for (auto& h : all) {
++      if (h.index == i) {
++        return &h;
++      }
++    }
++    return nullptr;
++  };
++  for (int i : fence_waits_) {
++    auto h = held(held_waits, i);
++    if (h) {
++      compute_encoder.set_buffer(
++          static_cast<const MTL::Buffer*>(h->fence.words()), index++);
++    } else {
++      compute_encoder.set_input_array(checked_inputs[i], index++);
++    }
++    compute_encoder.set_bytes(h ? h->value : 0u, index++);
++  }
++  for (int i : fence_rings_) {
++    auto h = held(held_rings, i);
++    if (h) {
++      compute_encoder.set_buffer(
++          static_cast<const MTL::Buffer*>(h->fence.words()), index++);
++    } else {
++      compute_encoder.set_output_array(outputs[i], index++);
++    }
++    compute_encoder.set_bytes(h ? h->value : 0u, index++);
++  }
++
+   const auto [tx, ty, tz] = threadgroup_;
+   auto tg_size = tx * ty * tz;
+   auto max_tg_size = kernel->maxTotalThreadsPerThreadgroup();
+@@ -99,6 +181,22 @@ void CustomKernel::eval_gpu(
+   compute_encoder.dispatch_threads(grid_dims, group_dims);
+ 
+   compute_encoder.add_temporaries(std::move(copies));
++
++  waited_inside += held_waits.size();
++  rung_inside += held_rings.size();
++  if (!held_waits.empty() || !held_rings.empty()) {
++    compute_encoder.get_command_buffer()->addCompletedHandler(
++        [waits = std::move(held_waits),
++         rings = std::move(held_rings)](MTL::CommandBuffer*) {});
++  }
+ }
+ 
+ } // namespace mlx::core::fast
++
++// How many arrays crossed with their kernel waiting or ringing itself since the
++// process began. An MLX without this name has no such kernels.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung) {
++  *waited = mlx::core::fast::waited_inside.load();
++  *rung = mlx::core::fast::rung_inside.load();
++}
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index 8398584..368fcdc 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -43,8 +43,10 @@ struct FenceImpl {
+     if (!use_fast) {
+       event = std::make_unique<Event>(stream);
+     } else {
+-      fence.emplace(allocator::malloc(sizeof(uint32_t)));
++      fence.emplace(
++          allocator::malloc((Fence::count_word + 1) * sizeof(uint32_t)));
+       cpu_value()[0] = 0;
++      cpu_value()[Fence::count_word] = 0;
+     }
+   }
+ 
+@@ -66,6 +68,11 @@ Fence::Fence(Stream stream) {
+   fence_ = std::make_shared<FenceImpl>(stream);
+ }
+ 
++const void* Fence::words() const {
++  auto f = static_cast<FenceImpl*>(fence_.get());
++  return f && f->use_fast ? f->buffer() : nullptr;
++}
++
+ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   auto& f = *static_cast<FenceImpl*>(fence_.get());
+ 
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 5ff33d9..0d7c266 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -207,6 +207,12 @@ NO_GPU_MULTI(GatedDeltaUpdateVJP)
+ NO_GPU_MULTI(ConvertFP8)
+ NO_GPU_MULTI(Quantize)
+ NO_GPU_MULTI(CustomKernel)
++bool CustomKernel::wait_inside(int, const array&, const Fence&, uint32_t) {
++  return false;
++}
++bool CustomKernel::ring_inside(int, Fence&, uint32_t&) {
++  return false;
++}
+ } // namespace fast
+ 
+ namespace distributed {
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 7c2b1bf..ef7f4c6 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -4,6 +4,7 @@
+ #include <variant>
+ 
+ #include "mlx/backend/common/custom_kernel.h"
++#include "mlx/fence.h"
+ #include "mlx/primitives.h"
+ 
+ namespace mlx::core::fast {
+@@ -519,7 +520,9 @@ class CustomKernel : public Primitive {
+       std::vector<ScalarArg> scalar_arguments,
+       bool is_precompiled,
+       int shared_memory,
+-      CompileOptions::Data compile_options = {})
++      CompileOptions::Data compile_options = {},
++      std::vector<int> fence_waits = {},
++      std::vector<int> fence_rings = {})
+       : Primitive(stream),
+         name_(std::move(name)),
+         source_(std::move(source)),
+@@ -532,13 +535,28 @@ class CustomKernel : public Primitive {
+         scalar_arguments_(std::move(scalar_arguments)),
+         is_precompiled_(is_precompiled),
+         shared_memory_(shared_memory),
+-        compile_options_(compile_options) {}
++        compile_options_(compile_options),
++        fence_waits_(std::move(fence_waits)),
++        fence_rings_(std::move(fence_rings)) {}
+ 
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {
+     throw std::runtime_error("Custom kernels only run on GPU.");
+   }
+ 
++  /* A Metal kernel whose text names `<input>_fence_wait` waits itself for that
++   * input, one that names `<output>_fence_ring` signals that output itself.
++   * eval calls these right before eval_gpu, for an array that another device
++   * makes or reads. True: the kernel does it, no launch of the fence's is
++   * needed. `ring_inside` fills in the fence to wait for and its value.
++   */
++  bool wait_inside(int input, const array& x, const Fence& f, uint32_t value);
++  bool ring_inside(int output, Fence& f, uint32_t& value);
++  void drop_fences() {
++    held_waits_.clear();
++    held_rings_.clear();
++  }
++
+   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override;
+ 
+@@ -556,10 +574,17 @@ class CustomKernel : public Primitive {
+         scalar_arguments_,
+         is_precompiled_,
+         shared_memory_,
+-        compile_options_);
++        compile_options_,
++        fence_waits_,
++        fence_rings_);
+   }
+ 
+  private:
++  struct Held {
++    int index;
++    Fence fence;
++    uint32_t value;
++  };
+   std::string name_;
+   std::string source_;
+   size_t source_hash_;
+@@ -572,6 +597,12 @@ class CustomKernel : public Primitive {
+   bool is_precompiled_;
+   int shared_memory_;
+   CompileOptions::Data compile_options_;
++  // Indices of the inputs and outputs whose fences the text handles.
++  std::vector<int> fence_waits_;
++  std::vector<int> fence_rings_;
++  // What this evaluation gives the kernel; empty before and after it.
++  std::vector<Held> held_waits_;
++  std::vector<Held> held_rings_;
+ };
+ 
+ } // namespace mlx::core::fast
+diff --git a/mlx/fence.h b/mlx/fence.h
+index fd6bc11..7028b21 100644
+--- a/mlx/fence.h
++++ b/mlx/fence.h
+@@ -1,5 +1,7 @@
+ // Copyright © 2024 Apple Inc.
+ 
++#pragma once
++
+ #include <cstdint>
+ 
+ #include "mlx/array.h"
+@@ -34,6 +36,13 @@ class Fence {
+     return *static_cast<T*>(fence_.get());
+   }
+ 
++  /* The fence's memory for a kernel that signals or waits itself, null where
++   * the GPU only knows events. Word 0 is the value, word `count_word` a zeroed
++   * counter. Metal only. The caller keeps the fence until the kernel is done.
++   */
++  const void* words() const;
++  static constexpr int count_word = 64;
++
+  private:
+   std::shared_ptr<void> fence_;
+ };
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 6486b05..59e6653 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "mlx/backend/cpu/eval.h"
+ #include "mlx/backend/gpu/eval.h"
++#include "mlx/fast_primitives.h"
+ #include "mlx/fence.h"
+ #include "mlx/memory.h"
+ #include "mlx/ops.h"
+@@ -152,6 +153,9 @@ array eval_impl(std::vector<array> outputs, bool async) {
+     int stream_index;
+     bool cross_device;
+     uint32_t value{0};
++    // The array's own fence, where its kernel signals it itself.
++    std::optional<Fence> own{};
++    bool cpu_made{false};
+   };
+   std::unordered_map<uintptr_t, FenceInfo> needs_fence;
+ 
+@@ -213,6 +217,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
+             if (!inserted) {
+               it->second.cross_device |= device_switch;
+             }
++            it->second.cpu_made = in.primitive().device() == Device::cpu;
+           }
+         }
+ 
+@@ -320,13 +325,26 @@ array eval_impl(std::vector<array> outputs, bool async) {
+         }
+       }
+ 
+-      for (auto& in : arr.inputs()) {
++      // A kernel that waits or signals inside its own launch
++      fast::CustomKernel* kernel = nullptr;
++      if (stream.device == Device::gpu &&
++          typeid(arr.primitive()) == typeid(fast::CustomKernel)) {
++        kernel = static_cast<fast::CustomKernel*>(&arr.primitive());
++        kernel->drop_fences(); // of an evaluation that failed
++      }
++
++      for (int i = 0; i < arr.inputs().size(); i++) {
++        auto& in = arr.inputs()[i];
+         if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
+           // Use fence to wait within a single eval
+           // Get the input array's stream fence and wait on the
+           // output arrays stream
+           auto& info = it->second;
+-          fences.at(info.stream_index).wait(stream, in, info.value);
++          auto& fence = info.own ? *info.own : fences.at(info.stream_index);
++          if (!kernel || !info.cpu_made ||
++              !kernel->wait_inside(i, in, fence, info.value)) {
++            fence.wait(stream, in, info.value);
++          }
+         } else if (in.event().valid()) {
+           if (in.event().is_signaled()) {
+             in.detach_event();
+@@ -337,6 +355,18 @@ array eval_impl(std::vector<array> outputs, bool async) {
+         }
+       }
+ 
++      if (kernel) {
++        auto outputs = arr.outputs();
++        for (int i = 0; i < outputs.size(); i++) {
++          auto it = needs_fence.find(outputs[i].id());
++          Fence own;
++          if (it != needs_fence.end() && it->second.cross_device &&
++              kernel->ring_inside(i, own, it->second.value)) {
++            it->second.own = std::move(own);
++          }
++        }
++      }
++
+       if (arr.primitive().device() == Device::gpu) {
+         gpu::eval(arr);
+       } else {
+@@ -357,7 +387,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
+ 
+       auto maybe_update_fence =
+           [&fences, &needs_fence, stream](const array& a) {
+-            if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
++            if (auto nf = needs_fence.find(a.id());
++                nf != needs_fence.end() && !nf->second.own) {
+               auto it = fences.find(stream.index);
+               if (it == fences.end()) {
+                 it = fences.emplace(stream.index, Fence{stream}).first;

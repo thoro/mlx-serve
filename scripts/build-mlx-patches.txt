@@ -12,3 +12,4 @@ lib/mlx-src patches/mlx-metal-sdpa-padding.patch
 lib/mlx-src patches/mlx-metal-fence-in-encoder.patch
 lib/mlx-src patches/mlx-metal-fence-one-launch.patch
 lib/mlx-src patches/mlx-jaccl-keep-awake.patch
+lib/mlx-src patches/mlx-metal-fence-inside.patch
