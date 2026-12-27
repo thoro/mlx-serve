@@ -80,7 +80,10 @@ NCPU="$(sysctl -n hw.ncpu)"
 # patch may build on an earlier one's file; local edits anywhere else in the submodule are kept.
 for i in ${PATCH_FILES[@]+"${!PATCH_FILES[@]}"}; do
   src="${PATCH_DIRS[$i]}" patch="${PATCH_FILES[$i]}"
-  git -C "$src" checkout -- $(git -C "$src" apply --numstat -p1 "$patch" | cut -f3)
+  # A file the patch adds is not git's to put back: remove what an earlier build left.
+  for f in $(git -C "$src" apply --numstat -p1 "$patch" | cut -f3); do
+    if git -C "$src" cat-file -e "HEAD:$f" 2>/dev/null; then git -C "$src" checkout -- "$f"; else rm -f "$src/$f"; fi
+  done
 done
 for i in ${PATCH_FILES[@]+"${!PATCH_FILES[@]}"}; do
   git -C "${PATCH_DIRS[$i]}" apply -p1 "${PATCH_FILES[$i]}"
