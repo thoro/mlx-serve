@@ -1,4 +1,4 @@
-mlx_metal_fence_one_launch (mlx-serve, off unless MLX_METAL_FENCE_ONE_LAUNCH=WORDS): an array of at most that many
+mlx_metal_fence_one_launch (mlx-serve, MLX_METAL_FENCE_ONE_LAUNCH=WORDS, 5120 unless set, 0 never): an array of at most that many
 words of 4 bytes that the GPU hands to the CPU is made visible and signaled in one launch of one threadgroup, in place
 of input_coherent, a barrier and fence_update. Every thread rewrites its words through the system-coherent pointer and
 fences, then the group's barrier, then one thread raises the timestamp. mlx_metal_fence_one_launch(int words) sets it in
@@ -39,7 +39,7 @@ index 5904e9b..97fbd33 100644
 +// one launch; 0: never. Read at each update.
 +std::atomic<uint32_t>& one_launch_words() {
 +  static std::atomic<uint32_t> words(
-+      std::max(0, config::get("MLX_METAL_FENCE_ONE_LAUNCH", 0)));
++      std::max(0, config::get("MLX_METAL_FENCE_ONE_LAUNCH", 5120)));
 +  return words;
 +}
 +
