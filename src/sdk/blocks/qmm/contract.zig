@@ -479,10 +479,7 @@ const Router = struct {
         return g;
     }
 
-    pub fn prepare(self: *Router, requested: Shape, fill: spec.Fill, seed: u64) !bool {
-        // The nonfinite gate requests five rows. The solo path has one, so plant by expert instead.
-        var shape = requested;
-        if (self.solo) shape.rows = 1;
+    pub fn prepare(self: *Router, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
@@ -493,6 +490,7 @@ const Router = struct {
         self.w = try host.uniform(a, rng, shape.n * shape.k, -0.05, 0.05, .bfloat16);
         switch (fill) {
             .random => {},
+            // The solo path has one row, so plant by expert instead.
             .nonfinite => if (self.solo) host.plant(self.w, shape.n, shape.k) else host.plant(self.x, shape.rows, shape.k),
             .stress => {
                 const codes = try a.alloc(u32, shape.n * shape.k);
@@ -1165,6 +1163,16 @@ fn laneLaunch(comptime c: LaneCfg) metal.Launch {
     };
 }
 
+/// `laneLaunch(c)` with a fault planted: `from` in its source reads `to`.
+fn laneFault(comptime c: LaneCfg, comptime from: []const u8, comptime to: []const u8) metal.Launch {
+    @setEvalBranchQuota(1_000_000);
+    var l = laneLaunch(c);
+    const at = std.mem.indexOf(u8, l.source, from).?;
+    l.name = "control_" ++ l.name;
+    l.source = l.source[0..at] ++ to ++ l.source[at + from.len ..];
+    return l;
+}
+
 const LaneKind = enum { narrow, coop, prefill };
 /// A tiled weight's view: its first row in the whole buffer and the rows after it (0, 0: the whole weight). `many`: the
 /// lane kernels past 16 rows, which read each row's group sums from `lane_qmm.SUMS`. `one_block`: 16 rows an op even so; `staged`: the codes
@@ -1267,6 +1275,8 @@ const Lane = struct {
         const all = self.ntot(shape);
         self.w = try fillAffine(a, &prng, fill, shape.rows, all, shape.k, c.bits, c.gs, .bfloat16, false, false);
         const f = self.w;
+        // Past 16 rows the last rows hold them too: another 16-row block than the first's.
+        if (c.many and fill == .nonfinite) host.plant(f.x[(shape.rows - 4) * shape.k ..], 4, shape.k);
         const kg = shape.k / c.gs;
         const kw = shape.k * c.bits / 32;
         // (scale, bias) pairs group-major over the whole weight.
@@ -2353,6 +2363,25 @@ var lane_launches = blk: {
     break :blk out;
 };
 
+/// Faults past 16 rows that no ordinary value shows, each at its gate: an infinity or a NaN in `SUMS`'s buffer read as
+/// zero; a row that also reads, times zero, the sums of the row 16 above it; the group terms added in fp16.
+const lane_read = "XS[size_t(xm) * KG + g]";
+const lane_add = "fma(s[f][j], P[t * NF * 8 + i], fma(bb[f][j], r ? xs1 : xs0, C[t][i]))";
+const lane_controls = .{
+    .{ "control lane_qmm losing a sum that is not finite", spec.Gate.nonfinite, LaneCfg{ .kind = .coop, .bits = 4, .tiled = true, .many = true }, lane_read, "((as_type<uint>(" ++ lane_read ++ ") & 0x7f800000u) == 0x7f800000u ? 0.0f : " ++ lane_read ++ ")" },
+    .{ "control lane_qmm reading a wrong row's sums too", spec.Gate.nonfinite, LaneCfg{ .kind = .narrow, .bits = 8, .many = true, .staged = true }, lane_read, lane_read ++ " + 0.0f * XS[size_t(xm - t * 16) * KG + g]" },
+    .{ "control lane_qmm adding its groups in fp16", spec.Gate.sums, LaneCfg{ .kind = .narrow, .bits = 8, .many = true, .one_block = true }, lane_add, "float(half(" ++ lane_add ++ "))" },
+};
+
+const lane_control_launches = blk: {
+    var out: [lane_controls.len]metal.Launch = undefined;
+    for (lane_controls, 0..) |r, i| out[i] = laneFault(r[2], r[3], r[4]);
+    break :blk out;
+};
+
+/// Gates 1 and 4 past 16 rows: one row into the second 16-row block, and two whole 32-row ops.
+const many_rows = [_]usize{ 17, 64 };
+
 fn laneName(comptime c: LaneCfg) []const u8 {
     const view = if (c.r0 > 0) std.fmt.comptimePrint(", view at row {d}", .{c.r0}) else "";
     return std.fmt.comptimePrint("msv_lane_qmm_{t} ({d}-bit, group {d}{s}{s}{s})", .{ c.kind, c.bits, c.gs, if (c.tiled) ", tiled" else "", view, if (c.staged) ", past 16 rows, codes staged" else if (c.one_block) ", past 16 rows in 16-row ops" else if (c.many) ", past 16 rows" else "" });
@@ -2432,6 +2461,7 @@ pub fn register(set: *kc.Set) !void {
         const tiles: [3]spec.Tile = if (r[0].kind == .prefill) .{ .{}, .{}, .{} } else .{ if (r[0].many) .{ .size = if (r[0].one_block) 16 else 32, .step = 1, .min = 17 } else .{ .size = 16, .step = 1, .min = 1 }, .{}, .{} };
         var sp = affineSpec(laneName(r[0]), .bf16, r[1], tiles, if (r[0].kind == .prefill) "MLX quantized_matmul (its NAX qmm, K unsplit)" else null);
         sp.nax = true; // the engine tiles lane weights and reads them only where naxAvailable()
+        if (r[0].many) sp.gate_rows = &many_rows;
         try set.add(Lane, .init(a, l, r[0]), sp, null);
     }
     inline for (.{ .{ "nax2_qmm_m16 f16 (2-bit, group 128)", .float16 }, .{ "nax2_qmm_m16 bf16 (2-bit, group 128)", .bfloat16 } }) |r| {
@@ -2448,7 +2478,9 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Router, .init(a), affineSpec("msv_rowqmv_router bf16", .bf16, comptime &.{ shp(1, 128, 2688), shp(16, 128, 2688) }, .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} }, null), null);
     var solo_router = Router.init(a);
     solo_router.solo = true;
-    try set.add(Router, solo_router, affineSpec("msv_rowqmv_router solo bf16", .bf16, comptime &.{shp(1, 256, 2048)}, .{ .{}, .{}, .{} }, null), null);
+    var solo_spec = affineSpec("msv_rowqmv_router solo bf16", .bf16, comptime &.{shp(1, 256, 2048)}, .{ .{}, .{}, .{} }, null);
+    solo_spec.gate_rows = &.{1};
+    try set.add(Router, solo_router, solo_spec, null);
     try set.add(Iq, .init(a, false), iqSpec("msv_int8_quant f16", 128), null);
     try set.add(Iq, .init(a, true), iqSpec("msv_int8_rotate_quant f16", 1024), null);
     inline for (.{ 4, 6, 8 }, &lane_int8_launches) |bits, *l| {
@@ -2464,6 +2496,12 @@ pub fn register(set: *kc.Set) !void {
         var sp = affineSpec(std.fmt.comptimePrint("msv_lane_qmm_sums (group {d})", .{gs}), .f32, comptime &.{ shp(128, 1, 1024), shp(17, 1, 4096) }, .{ .{}, .{}, .{} }, null);
         sp.nax = true;
         try set.add(LaneSums, .init(a, gs), sp, null);
+    }
+    inline for (lane_controls, &lane_control_launches) |r, *l| {
+        var sp = affineSpec(r[0], .bf16, comptime &.{shp(64, 128, 1024)}, .{ .{}, .{}, .{} }, null);
+        sp.nax = true;
+        sp.gate_rows = &many_rows;
+        try set.add(Lane, .init(a, l, r[2]), sp, r[1]);
     }
 }
 
