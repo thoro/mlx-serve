@@ -1,8 +1,8 @@
-mlx_metal_fence_one_launch (mlx-serve, MLX_METAL_FENCE_ONE_LAUNCH=WORDS, 5120 unless set, 0 never): an array of at most that many
+MLX_METAL_FENCE_ONE_LAUNCH=WORDS (mlx-serve, 5120 unless set, 0 never): an array of at most that many
 words of 4 bytes that the GPU hands to the CPU is made visible and signaled in one launch of one threadgroup, in place
 of input_coherent, a barrier and fence_update. Every thread rewrites its words through the system-coherent pointer and
-fences, then the group's barrier, then one thread raises the timestamp. mlx_metal_fence_one_launch(int words) sets it in
-a running process. Applies behind mlx-metal-fence-in-encoder.patch.
+fences, then the group's barrier, then one thread raises the timestamp.
+Applies behind mlx-metal-fence-in-encoder.patch.
 
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
 index 0e3bb56..261b6a8 100644
@@ -20,7 +20,7 @@ index 0e3bb56..261b6a8 100644
    void wait_event(Event event, uint64_t value);
    void signal_event(Event event, uint64_t value);
 diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
-index 5904e9b..97fbd33 100644
+index d993b9d..66ef3bd 100644
 --- a/mlx/backend/metal/fence.cpp
 +++ b/mlx/backend/metal/fence.cpp
 @@ -1,6 +1,7 @@
@@ -28,31 +28,31 @@ index 5904e9b..97fbd33 100644
  #include "mlx/fence.h"
  
 +#include <algorithm>
- #include <atomic>
  #include <optional>
  
-@@ -19,6 +20,14 @@ std::atomic<bool>& fence_in_encoder() {
+ #include "mlx/backend/metal/device.h"
+@@ -17,6 +18,14 @@ bool fence_in_encoder() {
    return on;
  }
  
 +// The largest array, in words of 4 bytes, that is made visible and signaled in
-+// one launch; 0: never. Read at each update.
-+std::atomic<uint32_t>& one_launch_words() {
-+  static std::atomic<uint32_t> words(
-+      std::max(0, config::get("MLX_METAL_FENCE_ONE_LAUNCH", 5120)));
++// one launch; 0: never.
++uint32_t one_launch_words() {
++  static const uint32_t words =
++      std::max(0, config::get("MLX_METAL_FENCE_ONE_LAUNCH", 5120));
 +  return words;
 +}
 +
  } // namespace
  
  struct FenceImpl {
-@@ -129,10 +138,25 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
+@@ -127,10 +136,25 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
    auto& compute_encoder = metal::get_command_encoder(stream);
  
    // Launch input visibility kernels
 +  uint32_t nthreads = (x.data_size() * x.itemsize() + sizeof(uint32_t) - 1) /
 +      sizeof(uint32_t);
-+  const uint32_t most = one_launch_words().load();
++  const uint32_t most = one_launch_words();
 +  if (cross_device && most > 0 && nthreads <= most) {
 +    auto kernel = d.get_kernel("input_coherent_update");
 +    MTL::Size group_dims = MTL::Size(1024, 1, 1);
@@ -74,16 +74,6 @@ index 5904e9b..97fbd33 100644
      MTL::Size group_dims = MTL::Size(1024, 1, 1);
      MTL::Size grid_dims = MTL::Size((nthreads + 1024 - 1) / 1024, 1, 1);
      compute_encoder.set_compute_pipeline_state(kernel);
-@@ -166,3 +190,9 @@ extern "C" __attribute__((visibility("default"))) int
- mlx_metal_fence_in_encoder(int on) {
-   return mlx::core::fence_in_encoder().exchange(on != 0);
- }
-+
-+// The same for MLX_METAL_FENCE_ONE_LAUNCH, in words of 4 bytes.
-+extern "C" __attribute__((visibility("default"))) int
-+mlx_metal_fence_one_launch(int words) {
-+  return mlx::core::one_launch_words().exchange(std::max(0, words));
-+}
 diff --git a/mlx/backend/metal/kernels/fence.metal b/mlx/backend/metal/kernels/fence.metal
 index cd5f901..ef9ffec 100644
 --- a/mlx/backend/metal/kernels/fence.metal
