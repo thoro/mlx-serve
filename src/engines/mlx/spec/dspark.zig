@@ -134,11 +134,18 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             // Tick to tick: what the round before this one took, with all it left queued.
             if (pol.timing_watch) |*w| t.took(@as(f32, @floatFromInt(w.read())) / @as(f32, std.time.ns_per_ms));
             pol.timing_watch = io_util.Stopwatch.init(self.timer.io);
-            if (t.next() == null) {
+            const probe = t.next() orelse {
                 self.done = true;
                 self.finish_reason = "stop";
                 return null;
+            };
+            // End the synthetic load request on the greedy path. A plugin can start its next draft
+            // inside step(), while a split verify/finish may leave nothing queued.
+            if (t.greedyGap()) {
+                self.dspark_stochastic = false;
+                self.sampling.temperature = 0;
             }
+            if (probe.drain and (self.has_pending_logits or self.has_pending_token)) return try drainDsparkPipeline(self, allocator);
         }
         if (try staysPlain(self, pol, allocator)) return try plainTick(self, allocator);
         pol.plain_watch = null;
@@ -206,6 +213,7 @@ pub fn keepLadder(self: *Generator) void {
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;
     log.info("[rounds] plain step {d:.1} ms; a round by its drafts: copied {s}; drafted {s}\n", .{ l.plain, joinMs(&copies, &l.copies), joinMs(&drafts, l.drafts[0 .. l.block + 1]) });
+    log.info("[rounds] plain between rounds: greedy {d:.2} sampled {d:.2} ms/token\n", .{ l.after_greedy, l.after_sampled });
 }
 
 fn joinMs(buf: []u8, ms: []const f32) []const u8 {
@@ -273,9 +281,15 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
     if (plan.kind == .copy and verified > 0) self.noteCopy(verified, accepted);
     const ctl = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| c else return) else return;
     switch (plan.kind) {
-        .copy => ctl.copy.observe(plan.suffix, verified, accepted),
+        .copy => {
+            ctl.copy.observe(plan.suffix, verified, accepted);
+            ctl.acc.last_full = null;
+        },
         // A block its drafter was not sure enough of to verify a draft is a miss.
-        .draft => ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1)),
+        .draft => {
+            ctl.sampled = self.dspark_stochastic;
+            ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1));
+        },
         .plain => ctl.acc.idle(),
     }
 }
@@ -541,26 +555,26 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     if (plan.kind == .plain and self.dflashCanPipeline()) return plainTick(self, allocator);
     // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
+    const timing = if (self.dspark_pol) |*p| (if (p.timing) |*t| t else null) else null;
     const ask: plugin_driver.RoundAsk = .{
-        .cap = if (plan.kind == .draft and !self.dspark_stochastic) @min(nativeBlock(self), budget) else plan.drafts,
+        .cap = if (plan.kind == .draft and !self.dspark_stochastic and timing == null) @min(nativeBlock(self), budget) else plan.drafts,
         .stops = self.dsparkStops(),
         .copy = plan.copy,
         .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{},
     };
-    // Fused GPU-side draft tree + accept path for solo greedy & sampled requests (bypassed for load timing and keyed serial).
-    const is_timing = if (self.dspark_pol) |*p| p.timing != null else false;
+    // Measure fixed widths with split verify, but take the request's usual path for the gap and its reference.
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
     // Alone on a tensor group, a greedy request has `step`; a sampled one's split round would gather whole rows of logits.
     const has_step = !self.dspark_stochastic and plugin_driver.tensorDrafts(self.xfm);
-    if (!is_timing and !is_keyed and !is_typical and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    if ((timing == null or timing.?.inGap()) and !is_keyed and !is_typical and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
-        if (copy_slice.len == 0) {
+        if (copy_slice.len == 0 and timing == null) {
             if (try contextCopy(self, allocator, budget)) |match| copy_slice = match.draft;
         }
         var fused_ask: plugin_driver.RoundAsk = .{
-            .cap = budget,
+            .cap = if (timing != null) plan.drafts else budget,
             .stops = self.dsparkStops(),
             .copy = copy_slice,
             .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{},

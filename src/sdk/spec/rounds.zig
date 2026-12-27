@@ -148,11 +148,7 @@ pub const Acceptance = struct {
     tries: [MAX_DRAFTS]f32 = @splat(0),
     all_hit: f32 = 0,
     all_tries: f32 = 0,
-    /// The same counts conditioned on the last block verified IN FULL: a
-    /// full block leaves the drafter's context cleaner, so the per-place
-    /// rate differs by the last round's outcome (the oMLX 0.8.6 depth
-    /// controller's split; greedy outputs are unaffected either way - the
-    /// counts only size the next verify width).
+    /// The same counts when the preceding block was kept whole.
     hit_full: [MAX_DRAFTS]f32 = @splat(0),
     tries_full: [MAX_DRAFTS]f32 = @splat(0),
     all_hit_full: f32 = 0,
@@ -179,9 +175,9 @@ pub const Acceptance = struct {
     }
 
     /// A round that verified `drafts` drafts and kept the first `accepted`: it tested them and the first one refused.
-    /// `full` splits the counts by outcome: a block kept whole teaches the
-    /// full chain, a refused one the refused chain.
-    pub fn observe(self: *Acceptance, drafts: u32, accepted: u32, full: bool) void {
+    /// Teach the chain that predicted this block. Its outcome selects the chain for the next one.
+    pub fn observe(self: *Acceptance, drafts: u32, accepted: u32, kept_all: bool) void {
+        const full = self.last_full orelse false;
         const hit = if (full) &self.hit_full else &self.hit;
         const tries = if (full) &self.tries_full else &self.tries;
         const all_hit = if (full) &self.all_hit_full else &self.all_hit;
@@ -194,7 +190,7 @@ pub const Acceptance = struct {
         }
         all_hit.* = all_hit.* * ROUND_KEEP + @as(f32, @floatFromInt(kept));
         all_tries.* = all_tries.* * ROUND_KEEP + @as(f32, @floatFromInt(tested));
-        self.last_full = full;
+        self.last_full = kept_all;
     }
 
     /// A plain step.
@@ -217,6 +213,9 @@ pub const Acceptance = struct {
 pub const Ladder = struct {
     /// A plain step of the serial pipeline.
     plain: f32,
+    /// Per token for the first two plain tokens between drafted rounds.
+    after_greedy: f32 = 0,
+    after_sampled: f32 = 0,
     /// A round that verifies drafts it was handed, by their count (0 = none: a plain step run as a round).
     copies: [MAX_ROWS]f32,
     /// A round whose drafter drafts, by the drafts it verifies (0 = it drafted and verified none).
@@ -224,11 +223,16 @@ pub const Ladder = struct {
     /// The most drafts the drafter makes.
     block: u32,
 
-    /// `l` at the costs `text` gives (`MLX_SERVE_DIAG=spec-ladder=`), null where it is no `plain:copied:drafted`.
+    /// Fixed costs (`MLX_SERVE_DIAG=spec-ladder=`): plain[/greedy[/sampled]]:copied:drafted.
+    /// A single plain price fixes all three, so a replay never depends on measured transition costs.
     pub fn priced(l: *const Ladder, text: []const u8) ?Ladder {
         var out = l.*;
         var parts = std.mem.splitScalar(u8, text, ':');
-        out.plain = ms(parts.first()) orelse return null;
+        var plain = std.mem.splitScalar(u8, parts.first(), '/');
+        out.plain = ms(plain.first()) orelse return null;
+        out.after_greedy = if (plain.next()) |x| ms(x) orelse return null else out.plain;
+        out.after_sampled = if (plain.next()) |x| ms(x) orelse return null else out.after_greedy;
+        if (plain.next() != null) return null;
         for ([_]*[MAX_ROWS]f32{ &out.copies, &out.drafts }) |to| {
             var each = std.mem.splitScalar(u8, parts.next() orelse return null, '/');
             var last: ?f32 = null;
@@ -267,12 +271,26 @@ pub const Ladder = struct {
 /// The rounds a load runs to time a `Ladder`, and what they took. Each cell runs `REPS` rounds after one that settles
 /// what the cell before it left queued, and keeps the least: a first launch compiles, a neighbour's work stalls one.
 /// A plain step rides a pipeline whose ticks trade time with each other, so it is timed as the mean of a cell's
-/// ticks, the least of `PLAIN_CELLS` cells.
+/// ticks, the least of `RUN_CELLS` cells.
 pub const Timing = struct {
     pub const REPS: u32 = 4;
-    pub const PLAIN_CELLS: u32 = 2;
+    const RUN_CELLS: u32 = 2;
+    pub const PLAIN_CELLS: u32 = 3 * RUN_CELLS; // steady, between sampled rounds, between greedy rounds
     pub const Kind = enum { plain, copy, draft };
-    pub const Round = struct { kind: Kind, drafts: u32 };
+    pub const Round = struct { kind: Kind, drafts: u32, drain: bool = false };
+
+    // Two consecutive one-draft rounds (settle, reference), two plain tokens, then the same round again.
+    // Include the restart: work queued by one tick can finish in another.
+    const Gap = struct {
+        reference: f32 = std.math.inf(f32),
+        total: f32 = std.math.inf(f32),
+
+        fn price(g: Gap, plain: f32, one: f32) f32 {
+            if (!std.math.isFinite(g.total) or !std.math.isFinite(g.reference)) return plain;
+            // Bound a noisy transition by the premium of one drafted round over a plain token.
+            return @max(plain, @min((g.total - g.reference) / 2, (plain + one) / 2));
+        }
+    };
 
     block: u32,
     cell: u32 = 0,
@@ -280,17 +298,29 @@ pub const Timing = struct {
     /// The plain cell's ticks so far.
     ticks: f32 = 0,
     plain: f32 = std.math.inf(f32),
+    greedy: Gap = .{},
+    sampled: Gap = .{},
     copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
     drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
 
     pub fn cells(t: *const Timing) u32 {
-        return PLAIN_CELLS + MAX_ROWS + t.block;
+        return (if (t.block == 0) RUN_CELLS else PLAIN_CELLS) + MAX_ROWS + t.block;
+    }
+
+    pub fn greedyGap(t: *const Timing) bool {
+        return t.block != 0 and t.cell >= t.cells() - RUN_CELLS;
+    }
+
+    pub fn inGap(t: *const Timing) bool {
+        return t.cell >= RUN_CELLS + MAX_ROWS + t.block;
     }
 
     fn at(t: *const Timing) Round {
-        if (t.cell < PLAIN_CELLS) return .{ .kind = .plain, .drafts = 0 };
-        if (t.cell < PLAIN_CELLS + MAX_ROWS) return .{ .kind = .copy, .drafts = t.cell - PLAIN_CELLS };
-        return .{ .kind = .draft, .drafts = t.cell + 1 - PLAIN_CELLS - MAX_ROWS };
+        if (t.cell < RUN_CELLS) return .{ .kind = .plain, .drafts = 0 };
+        if (t.cell < RUN_CELLS + MAX_ROWS) return .{ .kind = .copy, .drafts = t.cell - RUN_CELLS };
+        if (!t.inGap()) return .{ .kind = .draft, .drafts = t.cell + 1 - RUN_CELLS - MAX_ROWS };
+        if (t.rep == 2 or t.rep == 3) return .{ .kind = .plain, .drafts = 0, .drain = t.rep == 3 };
+        return .{ .kind = .draft, .drafts = 1 };
     }
 
     /// The round to run now; null once every cell is timed.
@@ -301,7 +331,12 @@ pub const Timing = struct {
     /// The round `next` named ended `ms` after the round before it did.
     pub fn took(t: *Timing, ms: f32) void {
         const r = t.next() orelse return;
-        if (t.rep > 0) switch (r.kind) {
+        if (t.inGap()) {
+            const gap = if (t.greedyGap()) &t.greedy else &t.sampled;
+            if (t.rep == 1 and ms > 0) gap.reference = @min(gap.reference, ms);
+            if (t.rep >= 2) t.ticks += if (ms > 0) ms else std.math.inf(f32);
+            if (t.rep == REPS) gap.total = @min(gap.total, t.ticks);
+        } else if (t.rep > 0) switch (r.kind) {
             .plain => t.ticks += ms,
             .copy => if (std.math.isFinite(ms) and ms > 0) {
                 t.copies[r.drafts] = @min(t.copies[r.drafts], ms);
@@ -329,6 +364,8 @@ pub const Timing = struct {
         l.drafts[0] = t.copies[0] + @max(drafter, 0);
         for ([_]f32{ l.plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
         for (l.drafts[1 .. t.block + 1]) |ms| if (!std.math.isFinite(ms)) return null;
+        l.after_greedy = t.greedy.price(l.plain, l.drafts[1]);
+        l.after_sampled = t.sampled.price(l.plain, l.drafts[1]);
         return l;
     }
 };
@@ -338,20 +375,30 @@ pub const Controller = struct {
     ladder: Ladder,
     acc: Acceptance,
     copy: CopyStats = .{},
+    sampled: bool = false,
 
     pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
+
+    fn plainCost(c: *const Controller) f32 {
+        if (c.acc.last_full == null) return c.ladder.plain;
+        return @max(c.ladder.plain, if (c.sampled) c.ladder.after_sampled else c.ladder.after_greedy);
+    }
 
     /// The drafted round that pays most, of at most `cap` drafts; one row = a plain step pays more.
     pub fn drafted(c: *const Controller, cap: u32) Choice {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(cap, c.ladder.block, MAX_DRAFTS);
         c.acc.fill(p[0..n]);
-        return chooseRows(p[0..n], &c.ladder.draftCosts());
+        var costs = c.ladder.draftCosts();
+        costs[1] = c.plainCost();
+        return chooseRows(p[0..n], &costs);
     }
 
     /// The copy round that pays most, of a copy `len` tokens long that agreed `suffix` tokens back.
     pub fn copied(c: *const Controller, suffix: u32, len: u32) Choice {
-        return copyChoice(&c.copy, suffix, len, &c.ladder.copyCosts());
+        var costs = c.ladder.copyCosts();
+        costs[1] = c.plainCost();
+        return copyChoice(&c.copy, suffix, len, &costs);
     }
 
     /// The round to run: a copy (`copy_len` > 0 tokens that agreed `suffix` back), the drafter's block of at most
@@ -555,63 +602,15 @@ test "Timing: block == 0 yields a finite ladder with drafts[0] == copies[0]" {
     try testing.expectEqual(@as(f32, 15), l.drafts[0]);
 }
 
-test "Acceptance: the counts split by the last round outcome (full vs refused)" {
-    // oMLX 0.8.6 depth.py: a block verified IN FULL leaves the drafter
-    // context cleaner than one that refused a draft, so the per-place rate
-    // differs by outcome. A fresh Acceptance reads the refused chain, so
-    // cold start is the old behaviour exactly.
-    var a: Acceptance = .{ .prior = 0.7 };
-    var p: [4]f32 = undefined;
-    a.fill(&p);
-    for (p) |x| try testing.expectApproxEqAbs(@as(f32, 0.7), x, 1e-6);
-    // Full blocks lift only the full chain; refused blocks pull only the
-    // refused chain down; the read follows the last outcome.
-    for (0..40) |_| a.observe(4, 4, true);
-    var full_p: [4]f32 = undefined;
-    a.fill(&full_p);
-    for (0..40) |_| a.observe(4, 0, false);
-    a.fill(&p);
-    try testing.expect(full_p[0] > p[0]);
-    // The same refused rounds on a fresh Acceptance reproduce the refused
-    // read: the full-block history sits in the other chain.
-    var b: Acceptance = .{ .prior = 0.7 };
-    for (0..40) |_| b.observe(4, 0, false);
-    var bp: [4]f32 = undefined;
-    b.fill(&bp);
-    for (p, bp) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
-    // And the refused chain keeps the old numbers bit-for-bit: the
-    // full-block rounds never touched it.
-    var c: Acceptance = .{ .prior = 0.7 };
-    for (0..40) |_| c.observe(4, 0, false);
-    for (0..40) |_| c.observe(4, 4, true);
-    c.last_full = null;
-    var cp: [4]f32 = undefined;
-    c.fill(&cp);
-    for (bp, cp) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
-}
-
-test "Controller: a refused-then-full stretch moves the verify width, not just the counts" {
-    // The behaviour the split is for: under a partial-acceptance regime
-    // (mostly refused blocks, occasional full landings) the round after a
-    // full block sizes from the full chain - wider than a single chain,
-    // which has the place-3 refusals mixed into its keep-rate.
-    var split: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
-    var merged: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
-    for (0..80) |i| {
-        const full = @mod(i, 10) == 9;
-        split.acc.observe(7, if (full) 7 else 3, full);
-        // The same history on one chain: every round lands together.
-        merged.acc.observe(7, if (full) 7 else 3, false);
+test "Controller: alternating hits and misses predict the opposite outcome" {
+    var c: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    for (0..40) |_| {
+        c.acc.observe(7, 7, true);
+        c.acc.observe(7, 0, false);
     }
-    const wide = split.drafted(15);
-    const narrow = merged.drafted(15);
-    try testing.expect(wide.rows > narrow.rows);
-    // The read tracks the last outcome: one refused round sizes the next
-    // round from the refused chain, no wider than the merged history's.
-    split.acc.observe(7, 3, false);
-    const refused = split.drafted(15);
-    try testing.expect(refused.rows < wide.rows);
-    try testing.expect(refused.rows <= narrow.rows);
+    try testing.expectEqual(@as(u32, 8), c.drafted(7).rows);
+    c.acc.observe(7, 7, true);
+    try testing.expectEqual(@as(u32, 1), c.drafted(7).rows);
 }
 
 test "Ladder: priced takes the costs of a text, the last one for all after it, and no other text" {
@@ -624,4 +623,71 @@ test "Ladder: priced takes the costs of a text, the last one for all after it, a
     for ([_][]const u8{ "", "1", "1:2", "1:2:3:4", "1::3", "0:2:3", "1:2:x", "1:2:3/" }) |t| try std.testing.expectEqual(null, l.priced(t));
     // Dear drafts leave the plain step.
     try std.testing.expectEqual(1, chooseRows(&@as([5]f32, @splat(0.99)), &l.priced("12.8:99:99").?.draftCosts()).rows);
+    const pinned = l.priced("10/12/11:14:17").?;
+    try testing.expectEqual(@as(f32, 12), pinned.after_greedy);
+    try testing.expectEqual(@as(f32, 11), pinned.after_sampled);
+    try testing.expectEqual(@as(f32, 10), pinned.priced("10:14:17").?.after_greedy);
+    try testing.expect(l.priced("10/12/11/11:14:17") == null);
+}
+
+test "Acceptance: the next block learns from the outcome that preceded it" {
+    var a: Acceptance = .{ .prior = 0.7 };
+    a.observe(2, 2, true);
+    try testing.expectEqual(@as(f32, 0), a.all_tries_full);
+    try testing.expectEqual(@as(f32, 2), a.all_hit);
+    a.observe(2, 0, false);
+    try testing.expectEqual(@as(f32, 1), a.all_tries_full);
+    try testing.expectEqual(@as(f32, 0), a.all_hit_full);
+    a.observe(2, 2, true);
+    a.idle();
+    const before = a.all_tries_full;
+    a.observe(2, 2, true);
+    try testing.expectEqual(before, a.all_tries_full);
+}
+
+test "Controller: entering a short plain run costs more than continuing it" {
+    var t: Timing = .{ .block = 1 };
+    var previous: Timing.Kind = .plain;
+    while (t.next()) |r| {
+        t.took(switch (r.kind) {
+            .draft => 17,
+            .copy => 14,
+            .plain => if (previous == .draft) 17 else 10,
+        });
+        previous = r.kind;
+    }
+    var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.5 } };
+    try testing.expectEqual(Timing.Kind.plain, c.choose(1, 0, 0).kind);
+    c.acc.observe(1, 0, false);
+    try testing.expectEqual(Timing.Kind.draft, c.choose(1, 0, 0).kind);
+    c.acc.idle();
+    try testing.expectEqual(Timing.Kind.plain, c.choose(1, 0, 0).kind);
+}
+
+test "Timing: two plain tokens include the drain and the cost of restarting each mode" {
+    var t: Timing = .{ .block = 1 };
+    while (t.next()) |r| {
+        if (!t.inGap()) {
+            t.took(if (r.kind == .plain) 10 else 18);
+            continue;
+        }
+        try testing.expectEqual(t.rep == 3, r.drain);
+        try testing.expectEqual(t.rep == 2 or t.rep == 3, r.kind == .plain);
+        const reference: f32 = if (t.greedyGap()) 16 else 18;
+        t.took(switch (t.rep) {
+            0 => 900,
+            1 => reference,
+            2 => 3,
+            3 => if (t.cell % 2 == 0) 900 else 17,
+            else => reference + (if (t.greedyGap()) @as(f32, 4) else 2),
+        });
+    }
+    var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.7, .last_full = true } };
+    try testing.expectEqual(@as(f32, 12), c.drafted(0).ms);
+    c.sampled = true;
+    try testing.expectEqual(@as(f32, 11), c.drafted(0).ms);
+    t.sampled.reference = std.math.inf(f32);
+    t.greedy.total = 900;
+    try testing.expectEqual(@as(f32, 10), t.ladder().?.after_sampled);
+    try testing.expectEqual(@as(f32, 14), t.ladder().?.after_greedy);
 }
