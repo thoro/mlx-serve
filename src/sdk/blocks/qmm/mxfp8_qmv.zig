@@ -27,7 +27,8 @@ pub const RING_SOURCE = blk: {
 };
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
-var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
+/// `RING_SOURCE`, built at its first launch. Public so that a test can put a faulty one here.
+pub var ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
 
 /// y [.., N] = x [.., K] . W^T, or null outside the kernel (caller keeps MLX's matmul).
