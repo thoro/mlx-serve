@@ -323,12 +323,14 @@ pub const Link = struct {
 /// writes one byte before each control message to a worker and the worker sleeps on it before receiving
 /// one: JACCL waits by polling the link in a loop, which held a core at 100% while a worker idled. A worker
 /// names its rank in the first byte it writes. A `pipe_byte` alone is a DeepSeek-V4.1 tensor pipe step: no message
-/// follows it (`OP_DSV41_TP_PIPE`).
+/// follows it (`OP_DSV41_TP_PIPE`). Behind a `step_byte` the message itself follows here, not on the link.
 const Bell = struct {
     fd: std.c.fd_t = none,
 
     const msg_byte: u8 = 1;
     const pipe_byte: u8 = 2;
+    /// A plugin's step comes whole behind this byte, header and body, past the sums the plugin has queued on the link.
+    const step_byte: u8 = 3;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -423,6 +425,19 @@ const Bell = struct {
         return b.ringWith(pipe_byte);
     }
 
+    fn step(b: Bell, m: Msg, body: []const i32) !void {
+        const head = [_]u8{step_byte} ++ @as([@sizeOf(Msg)]u8, @bitCast(m));
+        const rest = std.mem.sliceAsBytes(body);
+        var one: [1024]u8 = undefined;
+        if (head.len + rest.len > one.len) {
+            try b.writeAll(&head);
+            return b.writeAll(rest);
+        }
+        @memcpy(one[0..head.len], &head);
+        @memcpy(one[head.len..][0..rest.len], rest);
+        try b.writeAll(one[0 .. head.len + rest.len]);
+    }
+
     fn ringWith(b: Bell, byte: u8) !void {
         if (!b.open()) return;
         if (std.c.write(b.fd, &[_]u8{byte}, 1) != 1) return error.DistPeerGone;
@@ -447,12 +462,13 @@ const Bell = struct {
     }
 
     /// Blocks until the peer is gone (closed or errored: true) or this side closed the fd (false). It only peeks, so
-    /// the rings stay for `wait`.
+    /// the rings stay for `wait`. Unread rings do not hide a peer that is gone.
     fn untilGone(b: Bell) bool {
         var fds = [_]std.posix.pollfd{.{ .fd = b.fd, .events = std.posix.POLL.IN, .revents = 0 }};
         while (true) {
             _ = std.posix.poll(&fds, -1) catch return false;
             if (fds[0].revents & std.posix.POLL.NVAL != 0) return false;
+            if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) return true;
             var x: [1]u8 = undefined;
             const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
             if (n < 0) switch (std.c._errno().*) {
@@ -677,7 +693,29 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
-    if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    if (link.rank != 0) switch (try link.bells[0].wait()) {
+        Bell.pipe_byte => return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 },
+        Bell.step_byte => return error.DistBadMessage, // only a plugin's worker takes one (`recvStep`)
+        else => {},
+    };
+    return recvLinkMsg(link, src);
+}
+
+/// A plugin worker's next message, and whether it came on the bell: its body then follows there.
+fn recvStep(link: *const Link) !struct { m: Msg, on_bell: bool } {
+    const bell = link.bells[0];
+    switch (try bell.wait()) {
+        Bell.pipe_byte => return error.DistBadMessage,
+        Bell.step_byte => {
+            var m: Msg = undefined;
+            try bell.readAll(std.mem.asBytes(&m));
+            return .{ .m = m, .on_bell = true };
+        },
+        else => return .{ .m = try recvLinkMsg(link, 0), .on_bell = false },
+    }
+}
+
+fn recvLinkMsg(link: *const Link, src: u32) !Msg {
     // Rank 0 waiting on a worker (its READY after a load) counts as a receive: when that worker has left,
     // `watchWorker` ends the wait instead of holding the server until a request's receive begins.
     if (link.rank == 0) _ = cluster().recvs.fetchAdd(1, .acq_rel);
@@ -1981,8 +2019,7 @@ fn dsv41TpPipe(gen: u64, n: usize) anyerror!bool {
     return true;
 }
 
-/// Rank 0 hands plain decode steps over by bell alone when every worker has its bell. Workers follow whatever their
-/// bell says.
+/// Rank 0 hands steps over by bell alone when every worker has its bell. Workers follow whatever their bell says.
 fn tpPipeWanted(link: *const Link) bool {
     return bellMask(&link.bells, link.size) == allBells(link.size);
 }
@@ -3017,7 +3054,19 @@ fn sendPayloads(link: wire.Link, m: Msg, payloads: [2]mlx.mlx_array) !void {
     }
 }
 
+/// Whether `m` went to every worker on the bells. The link runs one operation at a time, in order: a message sent there, and
+/// the host with it, waits for every sum that the layers begun ahead have queued.
+fn sentOnBells(link: wire.Link, m: Msg, body: []const i32) !bool {
+    if (link.vt != &WireOps.vt) return false;
+    const l = WireOps.of(link.ctx);
+    if (!tpPipeWanted(l)) return false;
+    cluster().tp_live = null;
+    for (l.bells[1..l.size]) |b| try b.step(m, body);
+    return true;
+}
+
 pub fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32, media: mlx.mlx_array) !void {
+    if (media.ctx == null and try sentOnBells(link, m, body)) return;
     const a = if (body.len == 0) mlx.mlx_array{} else mlx.mlx_array_new_data(body.ptr, &.{@intCast(body.len)}, 1, .int32);
     defer if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
@@ -3341,6 +3390,14 @@ pub const TensorWorker = struct {
         const dtype: usize = @intCast((m[7] >> 2) & 3);
         if (!c.caps().tensor_media or m[7] & 1 == 0 or dtype == 0 or k == 0 or m[7] >> 4 != k) return error.DistPeerDiverged;
         return .{ .shape = .{ 1, @intCast(k), @intCast(c.hidden_size) }, .dtype = media_dtypes[dtype - 1] };
+    }
+
+    /// `take` for a step that came on the bell. It has no media rows.
+    fn takeBell(self: *TensorWorker, bell: Bell, m: Msg) !void {
+        const body = try self.allocator.alloc(i32, @intCast(try self.payloadLen(m)));
+        defer self.allocator.free(body);
+        try bell.readAll(std.mem.sliceAsBytes(body));
+        try self.handle(m, body);
     }
 
     /// Receives what follows the header `m` and runs it.
@@ -3707,14 +3764,15 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     defer worker.deinit();
     var forwards: u64 = 0;
     while (true) {
-        const m = try recvMsg(link, 0);
+        const got = try recvStep(link);
+        const m = got.m;
         if (m[0] == OP_STOP) break;
         if (m[0] == OP_RELEASE) return true;
         if (m[0] == OP_PLUGIN_PREFIX) {
             try sendMsg(link, try servePrefix(link, &worker, m), 0);
             continue;
         }
-        try worker.take(wireOf(link), m);
+        if (got.on_bell) try worker.takeBell(link.bells[0], m) else try worker.take(wireOf(link), m);
         if (m[0] == OP_PLUGIN_TP or m[0] == OP_PLUGIN_TP_BATCH) {
             forwards += 1;
             if (forwards % 256 == 0 or (m[0] == OP_PLUGIN_TP and m[1] > 1)) {
@@ -4545,6 +4603,69 @@ test "the worker's watcher leaves the rings to wait and ends when rank 0's bell 
     _ = std.c.close(host.fd);
     t.join();
     try std.testing.expect(gone.load(.acquire));
+}
+
+test "the worker's watcher sees that rank 0 left while a ring lies unread" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var sv: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const worker: Bell = .{ .fd = sv[1] };
+    defer _ = std.c.close(worker.fd);
+    try (Bell{ .fd = sv[0] }).ring();
+    _ = std.c.close(sv[0]);
+    const Watch = struct {
+        fn run(b: Bell, gone: *std.atomic.Value(bool)) void {
+            gone.store(b.untilGone(), .release);
+        }
+    };
+    var gone = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Watch.run, .{ worker, &gone });
+    var waited: u32 = 0;
+    while (waited < 2000 and !gone.load(.acquire)) : (waited += 20) crt.sleepMs(20);
+    const seen = gone.load(.acquire);
+    // The ring is still there; once it is read, a watcher that missed the end leaves too.
+    try t.expectEqual(Bell.msg_byte, try worker.wait());
+    th.join();
+    try t.expect(seen);
+}
+
+test "a plugin's step comes whole on the bell, in order with the rings, and on the link where a worker has no bell" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var sv: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    var host: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    var worker: Link = .{ .group = undefined, .rank = 1, .size = 2 };
+    worker.bells[0] = .{ .fd = sv[1] };
+    const m: Msg = .{ OP_PLUGIN_TP_DRAFT, 1, 0, 3, 0, 0, 0, -7 };
+    try t.expect(!try sentOnBells(wireOf(&host), m, &.{}));
+    host.bells[1] = .{ .fd = sv[0] };
+    var long: [900]i32 = undefined;
+    for (&long, 0..) |*x, i| x.* = @intCast(i);
+    try sendPluginStep(wireOf(&host), m, &.{ 4, -5, 6 }, .{});
+    try sendPluginStep(wireOf(&host), m, &long, .{});
+    try sendPluginStep(wireOf(&host), .{ OP_PLUGIN_TP_COMMIT, 9, 0, 0, 0, 0, 0, 0 }, &.{}, .{});
+    try host.bells[1].ring();
+    const got = try recvStep(&worker);
+    try t.expect(got.on_bell);
+    try t.expectEqual(m, got.m);
+    var body: [3]i32 = undefined;
+    try worker.bells[0].readAll(std.mem.sliceAsBytes(&body));
+    try t.expectEqual([_]i32{ 4, -5, 6 }, body);
+    _ = try recvStep(&worker);
+    var all: [900]i32 = undefined;
+    try worker.bells[0].readAll(std.mem.sliceAsBytes(&all));
+    try t.expectEqualSlices(i32, &long, &all);
+    // A worker that takes no steps refuses one instead of waiting on the link for a message that never comes.
+    try t.expectError(error.DistBadMessage, recvMsg(&worker, 0));
+    var rest: Msg = undefined;
+    try worker.bells[0].readAll(std.mem.asBytes(&rest));
+    try t.expectEqual(OP_PLUGIN_TP_COMMIT, rest[0]);
+    try t.expectEqual(Bell.msg_byte, try worker.bells[0].wait());
 }
 
 test "an idle bell notices a peer that vanished within a minute, on both ends" {
