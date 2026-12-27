@@ -182,7 +182,7 @@ pub fn timeRounds(self: *Generator) void {
 pub fn keepLadder(self: *Generator) void {
     const t = if (self.dspark_pol) |*pol| (if (pol.timing) |*x| x else return) else return;
     const p = self.xfm.plugin.?;
-    const l = t.ladder() orelse {
+    const measured = t.ladder() orelse {
         if (p.timing) |*prev| {
             // `prev` is the sweep as the resume adopted it (timeRounds zeroes
             // its rep): an equal cell with no round priced since is a drafter
@@ -198,6 +198,10 @@ pub fn keepLadder(self: *Generator) void {
     };
     p.timing = null;
     p.ladder_asked = true;
+    const l = if (env.span(.SPEC_LADDER)) |text| measured.priced(text) orelse blk: {
+        log.warn("[rounds] spec-ladder is not plain:copied:drafted: the load's own costs stand\n", .{});
+        break :blk measured;
+    } else measured;
     self.xfm.plugin.?.ladder = l;
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;

@@ -224,6 +224,28 @@ pub const Ladder = struct {
     /// The most drafts the drafter makes.
     block: u32,
 
+    /// `l` at the costs `text` gives (`MLX_SERVE_DIAG=spec-ladder=`), null where it is no `plain:copied:drafted`.
+    pub fn priced(l: *const Ladder, text: []const u8) ?Ladder {
+        var out = l.*;
+        var parts = std.mem.splitScalar(u8, text, ':');
+        out.plain = ms(parts.first()) orelse return null;
+        for ([_]*[MAX_ROWS]f32{ &out.copies, &out.drafts }) |to| {
+            var each = std.mem.splitScalar(u8, parts.next() orelse return null, '/');
+            var last: ?f32 = null;
+            for (to) |*x| {
+                if (each.next()) |t| last = ms(t) orelse return null;
+                x.* = last.?;
+            }
+            if (each.next() != null) return null;
+        }
+        return if (parts.next() == null) out else null;
+    }
+
+    fn ms(text: []const u8) ?f32 {
+        const x = std.fmt.parseFloat(f32, text) catch return null;
+        return if (x > 0 and std.math.isFinite(x)) x else null;
+    }
+
     /// The costs a copy round is chosen on: a plain step, then the round by its rows.
     pub fn copyCosts(l: *const Ladder) Costs {
         return l.costs(&l.copies, MAX_DRAFTS);
@@ -590,4 +612,16 @@ test "Controller: a refused-then-full stretch moves the verify width, not just t
     const refused = split.drafted(15);
     try testing.expect(refused.rows < wide.rows);
     try testing.expect(refused.rows <= narrow.rows);
+}
+
+test "Ladder: priced takes the costs of a text, the last one for all after it, and no other text" {
+    const l: Ladder = .{ .plain = 1, .copies = @splat(2), .drafts = @splat(3), .block = 5 };
+    const got = l.priced("12.8:13.2/15:15.9/18.2/20.6").?;
+    try std.testing.expectEqual(12.8, got.plain);
+    try std.testing.expectEqual(5, got.block);
+    try std.testing.expectEqualSlices(f32, &.{ 13.2, 15, 15, 15 }, got.copies[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 15.9, 18.2, 20.6, 20.6 }, got.drafts[0..4]);
+    for ([_][]const u8{ "", "1", "1:2", "1:2:3:4", "1::3", "0:2:3", "1:2:x", "1:2:3/" }) |t| try std.testing.expectEqual(null, l.priced(t));
+    // Dear drafts leave the plain step.
+    try std.testing.expectEqual(1, chooseRows(&@as([5]f32, @splat(0.99)), &l.priced("12.8:99:99").?.draftCosts()).rows);
 }
