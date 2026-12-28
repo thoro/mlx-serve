@@ -375,6 +375,26 @@ const sampled_table: abi.ModelTable = blk: {
     break :blk t;
 };
 
+/// The most drafts each split round was asked for.
+var caps_asked: [64]u32 = undefined;
+var caps_seen: usize = 0;
+
+/// `sVerify` of a drafter that draws as many drafts as it is asked for and cuts none, as a sampled block is drawn.
+fn wholeVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    open_verify.drafts = f.accept_cap;
+    if (caps_seen < caps_asked.len) caps_asked[caps_seen] = f.accept_cap;
+    caps_seen += 1;
+    return sVerify(m, f, out);
+}
+
+const whole: abi.NativeDrafter = .{ .step = &dStep, .verify = &wholeVerify, .finish = &sFinish };
+const whole_hooks: abi.SpecHooks = .{ .native_drafter = &whole, .trunk_weight = llama.table.spec.?.trunk_weight };
+const whole_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &whole_hooks;
+    break :blk t;
+};
+
 /// What a group drafter saw and left open: whether the host settles its rounds, and where each slot's verify started.
 var group_seen: struct { settles: bool = false, p0: [8]u64 = @splat(0) } = .{};
 
@@ -2267,6 +2287,47 @@ test "plugin native drafter: a model's own draws of sampled rounds are the host'
     var unlike: usize = 0;
     for (said[@backingInt(Way.wrong)][0..3], said[@backingInt(Way.split)][0..3]) |got, want| unlike += @intFromBool(!std.mem.eql(u32, &got[0], &want[0]));
     try testing.expectEqual(3, unlike);
+}
+
+// Bar: the request that is left when its company ends weighs its rounds as a lone one again, from its next tick on.
+test "plugin native drafter: lone rule: a request whose company has left weighs its rounds alone" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{})));
+    defer p.close();
+    const s = try p.start(true, .{ .temperature = 0 });
+    const t = try p.start(true, .{ .temperature = 0 });
+    const ctl = &s.legacy_gen.?.dspark_pol.?.rounds.?;
+    for (0..2) |_| try p.tick();
+    try testing.expect(ctl.shared);
+    try p.end(t);
+    try p.tick();
+    try testing.expect(!ctl.shared);
+}
+
+// Bar: a split sampled round, whose drafter cuts nothing, gets narrower for a lone request whose drafts keep missing.
+test "plugin native drafter: lone rule: the counts size a drawn block that no drafter cuts" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [48]u32 = undefined;
+    try decode(&b.xfm, false, false, want.len, &.{}, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    b.xfm.plugin.?.table = &whole_table;
+    b.xfm.plugin.?.ladder = cheapLadder();
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 4;
+    caps_seen = 0;
+    var got: [40]u32 = undefined;
+    _ = try decodeRounds(&b.xfm, .{ .temperature = 1.5, .seed = 3 }, &got);
+    const caps = caps_asked[0..@min(caps_seen, 8)];
+    errdefer std.debug.print("asked for {any}\n", .{caps});
+    try testing.expectEqual(3, caps[0]);
+    try testing.expect(std.mem.indexOfScalar(u32, caps, 1) != null);
 }
 
 /// `watched` for rounds the tab is made to choose: `d` drafts, `p` the plain step of all. After each the model has read what the
