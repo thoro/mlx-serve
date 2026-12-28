@@ -2342,7 +2342,7 @@ test "plugin native drafter: a model of its own draws and plain steps stands at 
         var want: [24]u32 = undefined;
         try p.alone(false, .{ .temperature = 0 }, &want);
         oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
-        const at = for (want[4..], 4..) |id, i| {
+        const at = for (want[6..], 6..) |id, i| {
             if (std.mem.indexOfScalar(u32, want[0..i], id) == null) break i;
         } else return error.NoStop;
         p.stops = want[at..][0..1];
@@ -2351,6 +2351,8 @@ test "plugin native drafter: a model of its own draws and plain steps stands at 
         // The answer's end is looked at here, before a finish lets the model's state go.
         for (p.sch.decoding.items) |x| @memset(x.eos_token_ids, Ranks.masked);
         const gen = &s.legacy_gen.?;
+        // The first round behind a join asks the drafter; at most four tokens.
+        if (how.len > 0) try driven(&p, "d");
         for (0..want.len) |_| {
             if (try gen.checkStop()) break;
             if (how.len > 0) try driven(&p, how) else try p.tick();
