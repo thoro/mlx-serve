@@ -779,7 +779,14 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
         }
     }
-    if (self.dspark_stochastic) return nativeSampledRound(self, allocator, plan, ask);
+    if (self.dspark_stochastic) {
+        // A drawn block is as wide as it is asked for: no drafter cuts it by what it drew, so the counts do before.
+        var sized = ask;
+        if (plan.kind == .draft and timing == null) if (self.dspark_pol) |*pol| if (pol.rounds) |*ctl| {
+            sized.cap = @max(ctl.drafted(plan.drafts).rows - 1, 1);
+        };
+        return nativeSampledRound(self, allocator, plan, sized);
+    }
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
