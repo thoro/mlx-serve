@@ -2518,20 +2518,21 @@ fn waitForWorker(io: std.Io, cfg: Config) void {
     };
     cluster().joined.store(true, .release);
     log.info("[dist] {d} workers joined; they load their parts with {s}\n", .{ link.size - 1, std.fs.path.basename(cluster().group.?.model) });
-    watchLink(0);
+    watchLink(true, 0);
     watchWorker(link);
 }
 
 /// Ends this process once a kernel here has given up waiting for the link (`fence_inside.gaveUp`): the peer is alive but stuck, or the cable
 /// stands still, which no bell tells. The other Mac learns of it as of any end, by the bell that closes, or gives up by itself.
-fn watchLink(rank: u32) void {
+fn watchLink(comptime coordinator: bool, rank: u32) void {
     if (fence_inside.counts() == null) return;
     const watch = struct {
         fn run(r: u32) void {
             while (!fence_inside.gaveUp()) crt.sleepMs(100);
             if (cluster().stopping.load(.acquire)) return;
             log.err("[dist] the link stood still: a launch on rank {d} waited over a second for a sum of the Macs; this process ends\n", .{r});
-            if (r == 0) leaveGroup("DistLinkStalled") else std.process.exit(1);
+            // The worker is compiled in a unit of its own, which has no scheduler to end requests in.
+            if (coordinator) leaveGroup("DistLinkStalled") else std.process.exit(1);
         }
     }.run;
     if (std.Thread.spawn(.{ .stack_size = 1 << 18 }, watch, .{rank})) |t| t.detach() else |err| log.warn("[dist] nobody watches for a link that stands still ({s})\n", .{@errorName(err)});
@@ -2724,7 +2725,7 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
     // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
     if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
-    watchLink(link.rank);
+    watchLink(false, link.rank);
     // The host rings when it reads the hello, which it does when it first loads the model.
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
