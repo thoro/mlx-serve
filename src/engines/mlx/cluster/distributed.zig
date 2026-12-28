@@ -1372,7 +1372,7 @@ pub fn propsJson(allocator: std.mem.Allocator) ![]u8 {
     const g = cluster().group orelse return allocator.dupe(u8, "");
     var mb: [64]u8 = undefined;
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":false,\"worker_ready\":false,\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"missing_ranks\":\"{s}\",\"lost_rank\":{d}}}", .{
-        @tagName(g.mode),                                   std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
+        @tagName(g.mode),                                               std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
         missingRanks(cluster().bells_seen.load(.acquire), g.size, &mb), cluster().lost_rank.load(.acquire),
     });
 }
@@ -1416,9 +1416,9 @@ fn clusterJson(allocator: std.mem.Allocator, p: *const Peer) ![]u8 {
     const w = p.worker();
     const w1 = workerSpan(p, 1);
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":{},\"worker_ready\":{},\"layers\":{d},\"here\":[{d},{d}],\"worker\":[{d},{d}],\"expert_shards\":{d},\"worker_free_mib\":{d},\"worker_total_mib\":{d},\"exchanges\":{d},\"worker_name\":{f},\"worker_speed\":{d:.2},\"link_gbps\":{d:.1},\"last_job\":{f},\"split_rows\":[{d},{d}],\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"lost_rank\":{d},\"workers\":[{s}]}}", .{
-        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,              sp.total,                  sp.start,                          sp.end,
-        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib,    p.exchanges,               std.json.fmt(p.workerName(), .{}), speed,
-        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),     worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
+        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,           sp.total,                   sp.start,                          sp.end,
+        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib, p.exchanges,                std.json.fmt(p.workerName(), .{}), speed,
+        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),  worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
         workers.written(),
     });
 }
@@ -1937,7 +1937,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2184,7 +2184,7 @@ fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerr
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
+    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @backingInt(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
 /// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
@@ -2304,7 +2304,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -3250,7 +3250,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
 pub fn draftWord(xfm: *const Transformer) i32 {
     const stages = if (draftsNatively(&xfm.config)) plugin_driver.nativeStages(xfm) else 0;
     if (stages == 0) return 0;
-    const Word = packed struct(i32) { stages: u8, block: u8, split: bool, whole_groups: bool, width: u8, _: u6 = 0 };
+    const Word = packed struct(i32) { stages: u8, block: u8, split: bool, whole_groups: bool, width: u8, plain_groups: bool, _: u5 = 0 };
     const groups = plugin_driver.nativeGroups(xfm);
     return @bitCast(Word{
         .stages = @truncate(stages),
@@ -3259,6 +3259,7 @@ pub fn draftWord(xfm: *const Transformer) i32 {
         .whole_groups = groups and plugin_driver.nativeStepGroupAvail(xfm),
         // A rank with a smaller group would refuse a round the others have begun.
         .width = if (groups) @intCast(plugin_driver.nativeGroupWidth(xfm)) else 0,
+        .plain_groups = plugin_driver.nativePlainGroup(xfm) > 0,
     });
 }
 
@@ -3275,10 +3276,10 @@ pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
 }
 
 /// How a round runs on every rank: `NativeDrafter.step` for one request, `step_group`, or a `verify` (of several,
-/// `verify_group`) that stays open until rank 0's counts arrive. `sampled`: a `step` with a `Forward.sampler`.
-pub const DraftKind = enum(i32) { step, group, verify, sampled };
+/// `verify_group`) that stays open until rank 0's counts arrive. `sampled`, `group_sampled`: with a `Forward.sampler`.
+pub const DraftKind = enum(i32) { step, group, verify, sampled, group_sampled };
 
-/// A worker's `Forward.sampler`: rank 0 draws. It gives the unlikeliest token, so a worker that goes on from its own id
+/// A worker's `Forward.sampler`: rank 0 draws. It gives each row's unlikeliest token, so a worker that goes on from its own id
 /// parts at the commit. It reads the logits, so the gather that made them runs on this rank too.
 fn pickNothing(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Verdict {
     const xfm: *const Transformer = @ptrCast(@alignCast(ctx));
@@ -3307,6 +3308,7 @@ const DraftLane = extern struct {
     top_k: u32,
     top_p: f32,
     min_p: f32,
+    last: u32,
 
     const words = @sizeOf(DraftLane) / @sizeOf(i32);
 };
@@ -3333,6 +3335,7 @@ pub fn broadcastPluginTpDraft(self: *Peer, kind: DraftKind, fs: []const abi.Forw
             .top_k = f.top_k,
             .top_p = f.top_p,
             .min_p = f.min_p,
+            .last = @intFromBool(f.last),
         };
         try body.appendSlice(a, @as(*const [DraftLane.words]i32, @ptrCast(&lane)));
         inline for (.{ f.stop_ids, f.draft_ids, f.round_ms }) |xs| try body.appendSlice(a, @ptrCast(xs.slice()));
@@ -3568,18 +3571,22 @@ pub const TensorWorker = struct {
             try plugin_settle.activate(xfm, ctx);
             c.* = ctx;
             t1.* = lane.token;
-            ask.* = .{ .cap = lane.cap, .law = .{ .temperature = lane.temperature, .seed = @bitCast(lane.seed) }, .top_k = lane.top_k, .top_p = lane.top_p, .min_p = lane.min_p };
+            ask.* = .{ .cap = lane.cap, .law = .{ .temperature = lane.temperature, .seed = @bitCast(lane.seed) }, .top_k = lane.top_k, .top_p = lane.top_p, .min_p = lane.min_p, .last = lane.last != 0 };
             ask.stops = @ptrCast(try takeWords(&rest, lane.stops));
             ask.copy = @ptrCast(try takeWords(&rest, lane.copy));
             ask.round_ms = @ptrCast(try takeWords(&rest, lane.ms));
         }
+        const sampler: abi.Sampler = .{ .ctx = xfm, .pick = &pickNothing };
         switch (kind) {
-            .step => rounds[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]),
-            .sampled => {
-                asks[0].sampler = &.{ .ctx = xfm, .pick = &pickNothing };
-                rounds[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]);
+            .sampled => asks[0].sampler = &sampler,
+            .group_sampled => for (asks[0..n]) |*ask| {
+                ask.sampler = &sampler;
             },
-            .group => plugin_driver.nativeStepGroup(xfm, ctxs[0..n], t1s[0..n], asks[0..n], rounds) catch |e| {
+            else => {},
+        }
+        switch (kind) {
+            .step, .sampled => rounds[0] = try plugin_driver.nativeRound(xfm, ctxs[0], t1s[0], asks[0]),
+            .group, .group_sampled => plugin_driver.nativeStepGroup(xfm, ctxs[0..n], t1s[0..n], asks[0..n], rounds) catch |e| {
                 // Refused on rank zero too, which sends another kind of round next.
                 return if (e == error.PluginStepGroupUnsupported) {} else e;
             },

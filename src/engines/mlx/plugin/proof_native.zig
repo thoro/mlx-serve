@@ -262,6 +262,78 @@ fn plainTable(comptime runs: *const fn (*anyopaque) callconv(.c) bool, comptime 
     return t;
 }
 
+/// The group steps the host asked for with its sampler, the greedy ones, and by request which of the last one's were its last.
+var group_steps: struct { sampled: u64 = 0, greedy: u64 = 0, last: u64 = 0, refuses: bool = false } = .{};
+
+/// One plain step of several requests: a forward each, one pick over all rows. `drawn`: what rank 0 draws, row by row.
+fn groupedStep(m: *anyopaque, fs: []const abi.Forward, outs: []abi.ForwardOut, drawn: ?[]const SamplingParams) !void {
+    var g = ops.Graph.init(testing.allocator, trunk.x.s);
+    defer g.deinit();
+    var rows: [4]mlx.mlx_array = undefined;
+    for (fs, rows[0..fs.len]) |*f, *row| {
+        if (f.accept_cap != 0 or f.draft_ids.len != 0 or f.samplerOf() != fs[0].samplerOf()) return error.NotOneGroup;
+        const f2: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = f.tokens, .slots = f.slots, .positions = f.positions, .caches = f.caches, .cache_ops = f.cache_ops };
+        var o2: abi.ForwardOut = .{};
+        if (!llama.table.forward(m, &f2, &o2).isOk()) return error.ForwardRefused;
+        row.* = try g.reshape(try g.adopt(.{ .ctx = o2.logits.ctx }), &.{ 1, -1 });
+        group_steps.last += @intFromBool(f.endsHere());
+    }
+    const logits = try g.concat(rows[0..fs.len], 0);
+    const pick = if (fs[0].samplerOf()) |x| blk: {
+        group_steps.sampled += 1;
+        var id: abi.Array = .{};
+        for (0..if (asks_twice) 2 else 1) |_| {
+            if (!x.pick(x.ctx, .{ .ctx = logits.ctx }, &id).isOk()) return error.PickRefused;
+            _ = try g.adopt(.{ .ctx = id.ctx });
+        }
+        if (mlx.arrayIsAvailable(logits) or mlx.arrayIsAvailable(.{ .ctx = id.ctx })) return error.PickWaited;
+        if (drawn) |params| {
+            for (params, rows[0..fs.len]) |sp, *row| row.* = try g.reshape(try g.adopt(lazy.sampleTokenLazy(try g.reshape(row.*, &.{ 1, 1, -1 }), sp, g.s)), &.{1});
+            break :blk try g.astype(try g.concat(rows[0..fs.len], 0), .int32);
+        }
+        break :blk try g.astype(.{ .ctx = id.ctx }, .int32);
+    } else blk: {
+        group_steps.greedy += 1;
+        break :blk try g.astype(try g.argmax(logits, -1, false), .int32);
+    };
+    if (mlx.mlx_array_size(pick) != fs.len) return error.NotOnePickEach;
+    try mlx.check(mlx.mlx_array_eval(pick));
+    const ids = mlx.mlx_array_data_int32(pick) orelse return error.NoData;
+    for (fs, outs, ids[0..fs.len]) |*f, *out, id| {
+        out.round = .{ .n = 1, .rows = 1, .next_token = @intCast(id), .position = f.positions.slice()[0] + 1 };
+        out.round.tokens[0] = f.tokens.slice()[0];
+    }
+}
+
+fn plainGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    if (group_steps.refuses) return .refuse(.unsupported, "test filter");
+    groupedStep(m, fs[0..n], outs[0..n], null) catch |e| return .named(.failed, @errorName(e));
+    return .ok;
+}
+
+fn four(_: *anyopaque) callconv(.c) u32 {
+    return 4;
+}
+
+/// `size`: how much of the drafter's table the plugin says it knows.
+fn groupTable(comptime width: *const fn (*anyopaque) callconv(.c) u32, comptime size: u32) abi.ModelTable {
+    const T = struct {
+        const nd: abi.NativeDrafter = .{ .size = size, .step = &plainStep, .step_group = &plainGroup, .plain_rounds = &yes, .plain_sampled = &yes, .plain_group = width };
+        const hooks: abi.SpecHooks = .{ .native_drafter = &nd, .trunk_weight = llama.table.spec.?.trunk_weight };
+    };
+    var t = llama.table;
+    t.spec = &T.hooks;
+    return t;
+}
+
+const plain_group_table = groupTable(&four, @sizeOf(abi.NativeDrafter));
+const lone_group_table = groupTable(&onlyOne, @sizeOf(abi.NativeDrafter));
+const old_group_table = groupTable(&four, @offsetOf(abi.NativeDrafter, "plain_group"));
+
+fn onlyOne(_: *anyopaque) callconv(.c) u32 {
+    return 1;
+}
+
 const plain_rounds_table = plainTable(&yes, @sizeOf(abi.NativeDrafter));
 const no_plain_rounds_table = plainTable(&no, @sizeOf(abi.NativeDrafter));
 const greedy_plain_rounds_table = plainTable(&yes, @offsetOf(abi.NativeDrafter, "plain_sampled"));
@@ -499,7 +571,7 @@ const Ranks = struct {
         var h = std.hash.Wyhash.init(arg);
         for (fs) |*f| {
             inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |x| h.update(std.mem.sliceAsBytes(x.slice()));
-            inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p }) |v| h.update(std.mem.asBytes(&v));
+            inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p, f.last }) |v| h.update(std.mem.asBytes(&v));
             h.update(&.{@intFromBool(f.samplerOf() != null)});
             if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
         }
@@ -657,9 +729,21 @@ fn rFinish(m: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.
     return sFinish(m, accepted, out);
 }
 
+/// The requests of the last group round, in its order.
+var group_order: [4]u32 = @splat(0);
+
 fn rStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const rank = ranks.note(m, .step_group, fs[0..n], n) catch return calls_differ;
+    for (fs[0..n], group_order[0..n]) |*f, *id| id.* = f.slots.slice()[0];
     if (ranks.declines) return .refuse(.unsupported, "test filter");
+    if (fs[0].samplerOf() != null) {
+        var drawn: [4]SamplingParams = undefined;
+        for (fs[0..n], drawn[0..n]) |*f, *sp| sp.* = for (ranks.sch.decoding.items) |s| {
+            if (s.legacy_gen.?.ctx.plugin_slot == f.slots.slice()[0]) break s.legacy_gen.?.sampling;
+        } else unreachable;
+        groupedStep(m, fs[0..n], outs[0..n], if (rank == 0 or ranks.strays == rank) null else drawn[0..n]) catch |e| return .named(.failed, @errorName(e));
+        return .ok;
+    }
     var asked: [4]abi.Forward = undefined;
     @memcpy(asked[0..n], fs[0..n]);
     if (ranks.strays == rank) asked[n - 1].accept_cap = 0;
@@ -695,6 +779,11 @@ const plain_drafter: abi.NativeDrafter = blk: {
     var nd = group_drafter;
     nd.plain_rounds = &yes;
     nd.plain_sampled = &yes;
+    break :blk nd;
+};
+const plain_group_drafter: abi.NativeDrafter = blk: {
+    var nd = plain_drafter;
+    nd.plain_group = &four;
     break :blk nd;
 };
 const narrow_drafter: abi.NativeDrafter = blk: {
@@ -1584,6 +1673,126 @@ test "plugin native drafter: a sampled request on the model's own plain steps jo
         try testing.expectEqual(table == &plain_rounds_table, sampled_run > 0);
     }
     try testing.expectEqualSlices(u32, &got[0], &got[1]);
+}
+
+// Bar: requests that decode plain side by side come as one step of the model's own, greedy or through the host's one
+// sampler, and each says what it says alone, whoever joins, stops or ends beside it. A request whose budget ends is named
+// at its last step. One request with a wish of its own, a drafter that takes fewer, an older one or a refusal: the
+// batched forward, the same words.
+test "plugin native drafter: a group takes the model's own plain steps, draw for draw" {
+    var o: Off = .{};
+    try o.open();
+    defer o.b.close();
+    const x = &o.b.xfm;
+    defer group_steps = .{};
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    const seeded: SamplingParams = .{ .temperature = 0.8, .top_k = 40, .seed = 7 };
+    const Case = struct { asks: [2]SamplingParams, table: *const abi.ModelTable = &plain_group_table, arm: enum { greedy, sampled, batched }, refuses: bool = false, stops: bool = false, twice: bool = false };
+    for ([_]Case{
+        .{ .asks = .{ greedy, greedy }, .arm = .greedy },
+        .{ .asks = .{ greedy, greedy }, .arm = .greedy, .stops = true },
+        .{ .asks = .{ seeded, .{ .temperature = 0.8, .top_k = 40, .seed = 8 } }, .arm = .sampled },
+        .{ .asks = .{ seeded, .{ .temperature = 1.2, .top_p = 0.9, .seed = 8 } }, .arm = .sampled },
+        .{ .asks = .{ seeded, .{ .temperature = 0.9, .min_p = 0.05, .seed = 9 } }, .arm = .sampled, .twice = true },
+        .{ .asks = .{ greedy, seeded }, .arm = .sampled },
+        .{ .asks = .{ seeded, greedy }, .arm = .sampled, .stops = true },
+        .{ .asks = .{ seeded, .{ .temperature = 0.8, .presence_penalty = 1, .seed = 8 } }, .arm = .batched },
+        .{ .asks = .{ greedy, greedy }, .arm = .batched, .table = &lone_group_table },
+        .{ .asks = .{ greedy, greedy }, .arm = .batched, .table = &old_group_table },
+        .{ .asks = .{ seeded, greedy }, .arm = .batched, .refuses = true },
+        .{ .asks = .{ seeded, greedy }, .arm = .batched, .table = &plain_rounds_table },
+    }, 0..) |c, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        var buf: [2][12]u32 = undefined;
+        var want: [2][]u32 = undefined;
+        for (c.asks, &want, &buf) |ask, *w, *b| w.* = (try saidAlone(&o, &no_plain_rounds_table, ask, 0, &.{}, b))[0];
+        var eos: [1]u32 = undefined;
+        if (c.stops) {
+            const end = try Off.stopAt(want[0]);
+            eos[0] = want[0][end];
+            for (&want) |*w| w.* = w.*[0 .. std.mem.indexOfScalar(u32, w.*, eos[0]) orelse w.len];
+        }
+        x.plugin.?.table = c.table;
+        group_steps = .{ .refuses = c.refuses };
+        asks_twice = c.twice;
+        defer asks_twice = false;
+        const s = try o.start(c.asks[0], 0, if (c.stops) &eos else &.{});
+        defer s.deinit();
+        for (0..3) |_| try o.tick(&.{s});
+        try testing.expectEqual(@as(u64, 0), group_steps.sampled + group_steps.greedy);
+        const t = try o.start(c.asks[1], 0, if (c.stops) &eos else &.{});
+        defer t.deinit();
+        while (s.state == .decoding and t.state == .decoding) try o.tick(&.{ s, t });
+        for ([_]*Slot{ s, t }, want) |r, w| {
+            while (r.state == .decoding) try o.tick(&.{r});
+            try testing.expect(r.error_code == null);
+            try testing.expectEqualSlices(u32, w, r.legacy_gen.?.generated_ids.items);
+            try testing.expectEqualStrings(if (w.len < 12) "stop" else "length", r.finish_reason);
+        }
+        try testing.expectEqual(c.arm == .greedy, group_steps.greedy > 0);
+        try testing.expectEqual(c.arm == .sampled, group_steps.sampled > 0);
+        // Only the first request ends in the group, by its budget.
+        if (c.arm != .batched and !c.stops) try testing.expectEqual(@as(u64, 1), group_steps.last);
+    }
+}
+
+// Bar: the requests that stay keep their order in the group when one leaves, so what a model began for them is theirs.
+test "plugin native drafter: a group keeps its order when one leaves" {
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
+    defer p.close();
+    var s: [4]*Slot = undefined;
+    for (&s) |*r| r.* = try p.start(false, .{ .temperature = 0 });
+    for (0..3) |_| try p.tick();
+    try p.end(s[1]);
+    const before = p.count(.step_group);
+    for (0..3) |_| try p.tick();
+    try testing.expectEqual(before + 3, p.count(.step_group));
+    try testing.expectEqualSlices(u32, &.{ slotOf(s[0]), slotOf(s[2]), slotOf(s[3]) }, group_order[0..3]);
+}
+
+fn slotOf(s: *const Slot) u32 {
+    return s.legacy_gen.?.ctx.plugin_slot;
+}
+
+// Bar: a pair runs a group's plain steps on both ranks, from rank 0's draws, with no batched forward beside them: the
+// words of the batched path. A refusal on both ranks alike takes the batched path. A worker that goes on from its own
+// pick is noticed.
+test "plugin native drafter: a pair runs a group's plain steps on both ranks" {
+    var want: [2][20]u32 = undefined;
+    for ([_][2]SamplingParams{ @splat(.{ .temperature = 0 }), .{ .{ .temperature = 0.9, .top_k = 40, .top_p = 0.95, .seed = 11 }, .{ .temperature = 0.7, .seed = 12 } } }) |asks| {
+        for ([_]enum { batched, own, declines }{ .batched, .own, .declines }) |how| {
+            var p: Ranks = undefined;
+            try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = if (how == .batched) &plain_drafter else &plain_group_drafter })));
+            defer p.close();
+            p.declines = how == .declines;
+            if (how == .batched) for (asks, &want) |ask, *w| try p.alone(false, ask, w);
+            const seen = p.count(.batched);
+            const s = try p.start(false, asks[0]);
+            for (0..3) |_| try p.tick();
+            const t = try p.start(false, asks[1]);
+            for (0..8) |_| try p.tick();
+            for ([_]*Slot{ s, t }, &want) |r, *w| {
+                const got = r.legacy_gen.?.generated_ids.items;
+                try testing.expect(got.len >= 7);
+                try testing.expectEqualSlices(u32, w[0..got.len], got);
+            }
+            try testing.expectEqual(how != .own, p.count(.batched) > seen);
+            try testing.expectEqual(how != .batched, p.count(.step_group) > 0);
+            try p.end(s);
+            for (0..3) |_| try p.tick();
+            const got = t.legacy_gen.?.generated_ids.items;
+            try testing.expectEqualSlices(u32, want[1][0..got.len], got);
+            try p.end(t);
+        }
+    }
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
+    defer p.close();
+    p.strays = 1;
+    for (0..2) |_| _ = try p.start(false, .{ .temperature = 0.9, .seed = 11 });
+    for (0..3) |_| runDecodeTick(&p.sch, p.sch.decoding.items) catch break;
+    try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
 }
 
 // Bar: a worker that goes on from its own pick, not from rank 0's, is noticed at the first step.

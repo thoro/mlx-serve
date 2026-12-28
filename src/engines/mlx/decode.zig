@@ -235,9 +235,9 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     }
 
     // Group batchable slots by model pointer (in-place partition by sort).
-    // The order of slots within a model doesn't matter for batched decode;
-    // we only need contiguous runs per model.
-    std.sort.pdq(*Slot, batchable_buf[0..batchable_n], {}, struct {
+    // Stable: the requests that stay keep their order when one leaves, so a step a model began for them early
+    // (`NativeDrafter.plain_group`) finds the same rows.
+    std.sort.insertion(*Slot, batchable_buf[0..batchable_n], {}, struct {
         fn lt(_: void, a: *Slot, b: *Slot) bool {
             return @intFromPtr(a.model) < @intFromPtr(b.model);
         }

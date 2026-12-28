@@ -60,6 +60,7 @@ const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
 const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillEnd;
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
 const poolClearDue = @import("prefill_chunk.zig").poolClearDue;
+const poolStays = @import("prefill_chunk.zig").poolStays;
 
 /// Pool clears of `advanceStep` by the requests of a tensor group. Decoding happens on one thread.
 pub const poolClears_shared = @import("../../../sdk/util/shared.zig").Shared(u32, "decode_pool_clears", 0, @This());
@@ -616,7 +617,8 @@ pub const Generator = struct {
         const clears = poolClears_shared.get();
         if (!poolClearDue(self.step, &self.last_cache_clear_step, &self.pool_clears_seen, clears.*)) return;
         if (finish_mod.keepsWarmPool(self.xfm)) return;
-        _ = mlx.mlx_clear_cache();
+        // One look an interval: a pool that stays counts as a clear.
+        if (!poolStays(&self.xfm.config)) _ = mlx.mlx_clear_cache();
         clears.* +%= 1;
         self.pool_clears_seen = clears.*;
     }
@@ -1228,4 +1230,3 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
 }
-

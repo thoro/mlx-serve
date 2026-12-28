@@ -5,6 +5,7 @@ const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const testing = std.testing;
+const system = @import("../../../sdk/util/system.zig");
 const generate_mod = @import("../generate.zig");
 const WIDE_PREFILL_CHUNK = @import("../generate.zig").WIDE_PREFILL_CHUNK;
 const PrefillCli = @import("../generate.zig").PrefillCli;
@@ -13,7 +14,6 @@ const checkpoint = @import("../ssm/checkpoint.zig");
 const glm5_bill = @import("../admission/glm5_bill.zig");
 const getEffectiveContextLength = @import("../admission/context.zig").getEffectiveContextLength;
 const verify_rows_max = @import("init.zig").verify_rows_max;
-
 
 /// THIS model's greedy tail: its `mtp_greedy_tail` outranks `--mtp-greedy-tail`.
 pub fn mtpGreedyTailFor(override: ?bool) bool {
@@ -454,6 +454,20 @@ pub fn poolClearDue(step: u32, last_clear: *u32, seen: *?u32, clears: u32) bool 
     return !others;
 }
 
+/// Whether the group's pool stays at a look of the decode loop: it holds what the next round allocates again, and
+/// filling it anew costs that round tens of ms. `MLX_SERVE_GROUP_POOL_KEEP_MB` is the most it may hold; 0 = never.
+pub fn poolStays(config: *const model_mod.ModelConfig) bool {
+    const keep = env.int(.MLX_SERVE_GROUP_POOL_KEEP_MB, u64, 0) << 20;
+    if (keep == 0) return false;
+    return poolStaysFor(keep, system.memoryNow().pool, @import("../admission/prefill_chunk.zig").prefillHeadroomNow(config, 0));
+}
+
+/// PURE: `headroom` is what live arrays may still take, the pool's bytes among it. The pool stays while it is at most a
+/// quarter of that: long chats that fill the memory get it back long before they need it.
+pub fn poolStaysFor(keep: u64, held: u64, headroom: u64) bool {
+    return held <= keep and held <= headroom / 4;
+}
+
 /// PURE: does this request return MLX's allocator pool once, between its last
 /// prefill chunk and its first decode tick?
 ///
@@ -531,7 +545,6 @@ pub fn wholePromptCheckpointBound(n: usize, base_stride: usize, dense_low_grid: 
 }
 
 // ── tests ──
-
 
 test "decodeShareCapped: the share cap narrows an explicit and an env width" {
     const saved_override = generate_mod.prefillCli().override;
@@ -1102,6 +1115,30 @@ test "clear cadence survives variable spec strides" {
         // A stride can overshoot the interval by at most stride-1 tokens.
         try testing.expect(max_gap <= CACHE_CLEAR_INTERVAL + stride);
     }
+}
+
+test "a group's pool stays under its limit and while long chats leave the room" {
+    const GB: u64 = 1 << 30;
+    try testing.expect(poolStaysFor(12 * GB, 12 * GB, 100 * GB));
+    try testing.expect(!poolStaysFor(12 * GB, 12 * GB + 1, 100 * GB));
+    // The live arrays grew: the same pool goes back.
+    try testing.expect(poolStaysFor(16 * GB, 12 * GB, 48 * GB));
+    try testing.expect(!poolStaysFor(16 * GB, 12 * GB, 48 * GB - 4));
+    try testing.expect(!poolStaysFor(16 * GB, 12 * GB, 0));
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().* = .{ .static_ceiling = 100 * GB, .device_working_set = 100 * GB, .wired_limit_mb = 0, .machine_free = .{ .idle = 50 * GB, .request = 50 * GB }, .mlx = .{ .active = 40 * GB, .pool = 10 * GB } };
+    const cfg = model_mod.ModelConfig{};
+    for ([_]struct { ?[*:0]const u8, bool }{ .{ null, false }, .{ "0", false }, .{ "9000", false }, .{ "12288", true } }) |c| {
+        const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, c[0]);
+        defer o.restore();
+        try testing.expectEqual(c[1], poolStays(&cfg));
+    }
+    // 85 GB live: the 10 GB pool is most of what is left.
+    const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, "12288");
+    defer o.restore();
+    system.memoryOverrides().mlx = .{ .active = 85 * GB, .pool = 10 * GB };
+    try testing.expect(!poolStays(&cfg));
 }
 
 test "requests that decode together share one clear an interval, whoever comes and goes" {

@@ -17,6 +17,7 @@ const finishSlot = @import("../finish.zig").finishSlot;
 const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
+const plain_step = @import("../generate/plain_step.zig");
 const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
 const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
@@ -196,7 +197,12 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         for (rows) |a| _ = mlx.mlx_array_free(a);
         allocator.free(rows);
     };
-    const logits_arr = if (use_gdn)
+    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
+    // The model's own steps move each slot's position themselves.
+    const own_steps = !use_gdn and !want_hidden and !observe_plain and try plain_step.group(batch, next_tokens, sample_ids[0..live_n]);
+    const logits_arr: []mlx.mlx_array = if (own_steps)
+        &.{}
+    else if (use_gdn)
         try xfm_ptr.forwardMoeBatchedDecode(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null)
     else
         try xfm_ptr.forwardBatchedDecode(next_tokens, ctxs, rope_offsets);
@@ -220,7 +226,9 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // The batched forward advances only its scratch offset; each slot's own
     // position moves here so a slot leaving the batch resumes serial from
     // the right place (qwen4's QSA reads it for kv length + tail rule).
-    for (batch) |slot| slot.moe_seq_offset += 1;
+    if (!own_steps) for (batch) |slot| {
+        slot.moe_seq_offset += 1;
+    };
 
     // `gen.sampling`, not `slot.sampling`: the Generator's copy passed
     // the initWithOptions chokepoint and carries the model's
@@ -228,8 +236,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // request params.
     var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
     var sample_rows: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
-    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
-    std.debug.assert(live_n == logits_arr.len);
+    std.debug.assert(own_steps or live_n == logits_arr.len);
     std.debug.assert(live_n <= sample_params.len);
     // The fed token joins the history before its successor's draw, as in serial `next()` and
     // `drainPipelineForBatch`: a penalty counts it, so a penalized row draws its solo token.
@@ -263,18 +270,18 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         _ = mlx.mlx_async_eval(vec);
         break;
     };
-    for (batch, 0..) |slot, i| {
-        const gen = &slot.legacy_gen.?;
-        sample_params[i] = gen.sampling;
-        var row = logits_arr[i];
-        if (gen.sampling.constraint != null) {
-            row = try gen.constrainedRowLogits(allocator, row);
-            masked[masked_n] = row;
-            masked_n += 1;
+    if (!own_steps) {
+        for (batch, 0..) |slot, i| {
+            const gen = &slot.legacy_gen.?;
+            sample_params[i] = gen.sampling;
+            var row = logits_arr[i];
+            if (gen.sampling.constraint != null) {
+                row = try gen.constrainedRowLogits(allocator, row);
+                masked[masked_n] = row;
+                masked_n += 1;
+            }
+            sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], row) else row;
         }
-        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], row) else row;
-    }
-    if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
         for (batch, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
     }

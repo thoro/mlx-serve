@@ -942,7 +942,18 @@ pub const Forward = extern struct {
     glp: bool align(8) = false,
     /// A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its
     /// argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it.
+    ///
+    /// In a plain group (`NativeDrafter.plain_group`) every request's `Forward` names the same sampler, which draws for all
+    /// of them in one call: see `Sampler.pick`.
     sampler: ?*const Sampler = null,
+    /// A plain group: no step follows from this request's pick (its token budget ends with this step, or it was cancelled),
+    /// so a model that begins the next step early leaves the request out of it. Unset promises nothing: a stop token shows
+    /// only in the pick. Read it through `endsHere`: an older host's `Forward` ends before it.
+    last: bool align(8) = false,
+
+    pub fn endsHere(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
+    }
 
     pub fn samplerOf(f: *const Forward) ?*const Sampler {
         return if (f.size >= @offsetOf(Forward, "sampler") + @sizeOf(?*const Sampler)) f.sampler else null;
@@ -966,6 +977,8 @@ pub const Sampler = extern struct {
     /// Call it in every step, on every rank of a tensor group; a step that runs again calls it again and, with a seed, gets the same
     /// draw. Only rank 0 draws there: every rank, rank 0 too, goes on from
     /// the id that rank 0's call gave, which the plugin sends the others in its graph.
+    ///
+    /// In a plain group of n requests the logits are `[n, vocab]`, row k the k-th request's, and `id` is `[n]`.
     pick: *const fn (ctx: *anyopaque, logits: Array, id: *Array) callconv(.c) Verdict,
 };
 
@@ -1381,6 +1394,14 @@ pub const NativeDrafter = extern struct {
     /// With `plain_rounds`: whether such a `step` also runs a sampled request's plain steps, whose pick it takes from
     /// `Forward.sampler`. Null or false = they go through `forward`. Read it only when `size` reaches it.
     plain_sampled: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
+    /// The most requests whose plain steps the model runs at once as its own, their picks included. Up to that many
+    /// requests that decode plain side by side then come as one `step_group` in which every `accept_cap` is 0 and no
+    /// `draft_ids` are set, not as `Mode.batched_rows`: the model waits for the GPU once for all of them and may begin the
+    /// next step before the host has read the picks. Their picks come from `Forward.sampler`, one for the group; without it
+    /// the model picks greedily under `f.suppress_mask`. The next group may hold other requests, other tokens or another
+    /// order: only what was begun for the same ones counts. `.unsupported` = this group comes as `Mode.batched_rows`.
+    /// Null or 0 = always. Read it only when `size` reaches it.
+    plain_group: ?*const fn (m: *anyopaque) callconv(.c) u32 = null,
 };
 
 /// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its

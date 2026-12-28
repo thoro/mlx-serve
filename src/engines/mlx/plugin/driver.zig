@@ -2031,6 +2031,8 @@ pub const RoundAsk = struct {
     min_p: f32 = 0.0,
     /// A sampled request's plain step (`Forward.sampler`).
     sampler: ?*const abi.Sampler = null,
+    /// No step follows from the pick (`Forward.last`).
+    last: bool = false,
 };
 
 /// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
@@ -2053,6 +2055,14 @@ pub fn nativePlainSampled(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm).?;
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_sampled") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_sampled"))) return false;
     return if (nd.plain_sampled) |f| f(xfm.plugin.?.model) else false;
+}
+
+/// The most requests whose plain steps the served model runs at once as its own (`NativeDrafter.plain_group`); 0 = none.
+pub fn nativePlainGroup(xfm: *const Transformer) u32 {
+    const nd = nativeDrafter(xfm) orelse return 0;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "plain_group") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_group"))) return 0;
+    if (nd.step_group == null or nativeStages(xfm) == 0) return 0;
+    return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), max_native_group) else 0;
 }
 
 /// One native drafter round from the committed token `t1` (`NativeDrafter.step`); the model's state,
@@ -2383,10 +2393,12 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .top_p = ask.top_p,
             .min_p = ask.min_p,
             .settles_round = true,
+            .sampler = ask.sampler,
+            .last = ask.last,
         };
     }
     const peer = boundPeer(b);
-    if (peer) |p| try distributed.broadcastPluginTpDraft(p, .group, fs[0..n]);
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, if (fs[0].sampler == null) .group else .group_sampled, fs[0..n]);
     if (n == 1) intree.enter(ctxs[0]);
     const v = step_group(b.model, &fs, &outs, @intCast(n));
     if (n == 1) intree.leave();
@@ -3764,8 +3776,8 @@ test "tensor prefix keeps a prompt whose last token a ringed host model read in 
     for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
     // Every pass but a prompt's last one ends on this grid. The last turn is within the backoff of what is kept.
     const turns = [_]struct { len: usize, restored: usize, at: usize }{
-        .{ .len = 2, .restored = 0, .at = 1 },      .{ .len = 13, .restored = 1, .at = 12 },
-        .{ .len = 300, .restored = 12, .at = 299 }, .{ .len = 400, .restored = 299, .at = 399 },
+        .{ .len = 2, .restored = 0, .at = 1 },       .{ .len = 13, .restored = 1, .at = 12 },
+        .{ .len = 300, .restored = 12, .at = 299 },  .{ .len = 400, .restored = 299, .at = 399 },
         .{ .len = 400, .restored = 399, .at = 399 }, .{ .len = 420, .restored = 399, .at = 399 },
     };
     for ([_]u32{ 0, 2 }) |slots| {
