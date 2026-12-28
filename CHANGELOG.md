@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
+- **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again, and a warm-up that a busy server cut short is owed at the next load.
 
 - **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
 

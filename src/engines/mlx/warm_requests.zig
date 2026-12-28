@@ -421,8 +421,8 @@ pub fn tick(sch: *Scheduler) void {
                 return;
             }
             if (w.rounds) log.warn("[rounds] the server stayed busy before the round timing made progress; a later idle window starts it over\n", .{});
-            if (w.step < w.verify_rows + w.requests) log.warn("The warm-up gave way to requests; the first prompts compile what is left.\n", .{});
-            return end(sch, w, true);
+            if (w.step < w.verify_rows + w.requests) log.warn("The warm-up gave way to requests; the first prompts compile what is left, and the next load serves it again.\n", .{});
+            return end(sch, w, marks(w, true));
         }
         if (!idle) return;
         return start(sch, w);
@@ -451,9 +451,15 @@ pub fn tick(sch: *Scheduler) void {
                 log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how});
             } else
                 log.warn("Warm request {d} of {d} {s}; the first prompts compile what is left.\n", .{ w.step - w.verify_rows + 1, w.requests, how });
-            end(sch, w, true);
+            end(sch, w, marks(w, why == .timed_out and gave_way));
         },
     }
+}
+
+/// Whether an ending `w` leaves its build marked. Not one that `gave_way` to real requests with steps left: the next
+/// load owes it again, or they would never run. One that failed would fail at each load.
+fn marks(w: *const Idle, gave_way: bool) bool {
+    return !gave_way or w.step >= w.verify_rows + w.requests;
 }
 
 /// Start the next step of `w`: nothing of its own is in flight and nothing else is asked of the server.
@@ -504,7 +510,8 @@ fn endRequest(sch: *Scheduler, w: *Idle) void {
     sch.queue_mu.unlock(sch.io);
 }
 
-/// A warm-up is over: served (`mark` it, so no later load owes it) or cut short by its model leaving.
+/// A warm-up is over: served, or failed as it would again (`mark` it, so no later load owes it), or cut short by its
+/// model leaving or by real requests.
 fn end(sch: *Scheduler, w: *Idle, mark: bool) void {
     endRequest(sch, w);
     if (w.twin) |*t| t.deinit();
@@ -792,7 +799,9 @@ test "a warm-up the server never leaves idle gives way after WAITED_ON_NS and en
         if (f.sch.warm_queue.items.len == 1) {
             // The second one: a step while idle, then busy again.
             try testing.expectEqual(base + 1, startup_work.pending());
+            // The first owed nothing more, so its build is marked.
             try testing.expect(served(f.marker));
+            crt.unlink(f.marker.ptr);
             f.sch.in_flight = 0;
             tick(&f.sch);
             try testing.expectEqual(@as(u32, 1), f.sch.warm_queue.items[0].step);
@@ -800,6 +809,8 @@ test "a warm-up the server never leaves idle gives way after WAITED_ON_NS and en
     }
     try testing.expectEqual(base, startup_work.pending());
     try testing.expectEqual(@as(usize, 0), f.sch.warm_queue.items.len);
+    // The second had a width left: the next load owes the warm-up again.
+    try testing.expect(!served(f.marker));
 }
 
 test "forget: a model being unloaded takes its warm-up with it, unmarked, wherever it stands in the queue" {
