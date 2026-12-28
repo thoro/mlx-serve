@@ -751,16 +751,17 @@ test "plugin native drafter: the load's greedy cells time the model's own plain 
     gen.answer_temperature = 1; // as the load asks; the test drafter has no sampled rounds
     gen.timeRounds();
     trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
-    var own: u64 = 0;
+    var own: [2]u64 = @splat(0);
     while (true) {
-        const gap = gen.dspark_pol.?.timing.?.greedyGap();
         const before = plain_rounds_run;
         const res = (try gen.nextDspark(a)) orelse break;
         a.free(res.tokens);
-        if (gap) own += plain_rounds_run - before;
+        // A step's time is taken at the start of the next one, so its cell is still the current one.
+        const timing = &gen.dspark_pol.?.timing.?;
+        if (timing.greedyPart()) own[@intFromBool(!timing.inGap())] += plain_rounds_run - before;
     }
-    // Two plain tokens in each of the two greedy cells.
-    try testing.expectEqual(@as(u64, 4), own);
+    // Two plain tokens in each of the two cells between rounds, and all of the two that run nothing else.
+    try testing.expectEqual([2]u64{ 4, 2 * (rounds.Timing.REPS + 1) }, own);
 }
 
 // Bar: a timing request that ends partway keeps the cells it priced on the model, and the next request resumes the

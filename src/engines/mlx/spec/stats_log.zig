@@ -67,7 +67,7 @@ pub fn logSpecStats(self: *const Generator) void {
         );
         if (self.dspark_pol) |pol| if (pol.rounds) |ctl| log.info(
             "  [spec-stats] dspark rounds: plain_ticks={d} plain_ms={d:.2} acc={d:.2} acc_pos={s} rows_hist={s}\n",
-            .{ self.dspark_plain, ctl.ladder.plain, ctl.acc.overall(), self.dspark_stats.formatAcc(&acc_buf), self.dspark_stats.formatRows(&rows_buf) },
+            .{ self.dspark_plain, ctl.ladder.steady(ctl.sampled), ctl.acc.overall(), self.dspark_stats.formatAcc(&acc_buf), self.dspark_stats.formatRows(&rows_buf) },
         ) else log.info(
             "  [spec-stats] dspark policy: plain_ticks={d} skipped={d} probes={d} plain_ms={d:.2} acc_pos={s} rows_hist={s}\n",
             .{ self.dspark_plain, pol.drafting.skipped, pol.drafting.probes, pol.plain.ms, self.dspark_stats.formatAcc(&acc_buf), self.dspark_stats.formatRows(&rows_buf) },

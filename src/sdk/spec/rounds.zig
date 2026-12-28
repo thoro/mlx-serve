@@ -211,8 +211,10 @@ pub const Acceptance = struct {
 
 /// What a model's rounds cost on this machine, in ms: timed once at load (`Timing`), never inside a request.
 pub const Ladder = struct {
-    /// A plain step of the serial pipeline.
+    /// A plain step of the serial pipeline, as a sampled request runs it.
     plain: f32,
+    /// A greedy request's, which the model may have a step of its own for. Null: as `plain`.
+    plain_greedy: ?f32 = null,
     /// Per token for the first two plain tokens between drafted rounds.
     after_greedy: f32 = 0,
     after_sampled: f32 = 0,
@@ -224,12 +226,13 @@ pub const Ladder = struct {
     block: u32,
 
     /// Fixed costs (`MLX_SERVE_DIAG=spec-ladder=`): plain[/greedy[/sampled]]:copied:drafted.
-    /// A single plain price fixes all three, so a replay never depends on measured transition costs.
+    /// A single plain price fixes every plain step's, so a replay never depends on measured transition costs.
     pub fn priced(l: *const Ladder, text: []const u8) ?Ladder {
         var out = l.*;
         var parts = std.mem.splitScalar(u8, text, ':');
         var plain = std.mem.splitScalar(u8, parts.first(), '/');
         out.plain = ms(plain.first()) orelse return null;
+        out.plain_greedy = null;
         out.after_greedy = if (plain.next()) |x| ms(x) orelse return null else out.plain;
         out.after_sampled = if (plain.next()) |x| ms(x) orelse return null else out.after_greedy;
         if (plain.next() != null) return null;
@@ -260,6 +263,11 @@ pub const Ladder = struct {
         return l.costs(&l.drafts, l.block);
     }
 
+    /// A plain step among plain steps.
+    pub fn steady(l: *const Ladder, sampled: bool) f32 {
+        return if (sampled) l.plain else l.plain_greedy orelse l.plain;
+    }
+
     fn costs(l: *const Ladder, by_drafts: *const [MAX_ROWS]f32, most: u32) Costs {
         var out: Costs = @splat(std.math.inf(f32));
         out[1] = l.plain;
@@ -271,11 +279,11 @@ pub const Ladder = struct {
 /// The rounds a load runs to time a `Ladder`, and what they took. Each cell runs `REPS` rounds after one that settles
 /// what the cell before it left queued, and keeps the least: a first launch compiles, a neighbour's work stalls one.
 /// A plain step rides a pipeline whose ticks trade time with each other, so it is timed as the mean of a cell's
-/// ticks, the least of `RUN_CELLS` cells.
+/// ticks, the least of `RUN_CELLS` cells. The first ones run as a sampled request does, the last as a greedy one (`greedyPart`).
 pub const Timing = struct {
     pub const REPS: u32 = 4;
     const RUN_CELLS: u32 = 2;
-    pub const PLAIN_CELLS: u32 = 3 * RUN_CELLS; // steady, between sampled rounds, between greedy rounds
+    pub const PLAIN_CELLS: u32 = 4 * RUN_CELLS; // steady, between sampled rounds, between greedy rounds, steady greedy
     pub const Kind = enum { plain, copy, draft };
     pub const Round = struct { kind: Kind, drafts: u32, drain: bool = false };
 
@@ -298,6 +306,7 @@ pub const Timing = struct {
     /// The plain cell's ticks so far.
     ticks: f32 = 0,
     plain: f32 = std.math.inf(f32),
+    plain_greedy: f32 = std.math.inf(f32),
     greedy: Gap = .{},
     sampled: Gap = .{},
     copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
@@ -307,16 +316,21 @@ pub const Timing = struct {
         return (if (t.block == 0) RUN_CELLS else PLAIN_CELLS) + MAX_ROWS + t.block;
     }
 
-    pub fn greedyGap(t: *const Timing) bool {
+    /// The cells of the end, which a greedy request runs.
+    pub fn greedyPart(t: *const Timing) bool {
+        return t.block != 0 and t.cell >= t.cells() - 2 * RUN_CELLS;
+    }
+
+    fn greedyRun(t: *const Timing) bool {
         return t.block != 0 and t.cell >= t.cells() - RUN_CELLS;
     }
 
     pub fn inGap(t: *const Timing) bool {
-        return t.cell >= RUN_CELLS + MAX_ROWS + t.block;
+        return t.cell >= RUN_CELLS + MAX_ROWS + t.block and !t.greedyRun();
     }
 
     fn at(t: *const Timing) Round {
-        if (t.cell < RUN_CELLS) return .{ .kind = .plain, .drafts = 0 };
+        if (t.cell < RUN_CELLS or t.greedyRun()) return .{ .kind = .plain, .drafts = 0 };
         if (t.cell < RUN_CELLS + MAX_ROWS) return .{ .kind = .copy, .drafts = t.cell - RUN_CELLS };
         if (!t.inGap()) return .{ .kind = .draft, .drafts = t.cell + 1 - RUN_CELLS - MAX_ROWS };
         if (t.rep == 2 or t.rep == 3) return .{ .kind = .plain, .drafts = 0, .drain = t.rep == 3 };
@@ -332,7 +346,7 @@ pub const Timing = struct {
     pub fn took(t: *Timing, ms: f32) void {
         const r = t.next() orelse return;
         if (t.inGap()) {
-            const gap = if (t.greedyGap()) &t.greedy else &t.sampled;
+            const gap = if (t.greedyPart()) &t.greedy else &t.sampled;
             if (t.rep == 1 and ms > 0) gap.reference = @min(gap.reference, ms);
             if (t.rep >= 2) t.ticks += if (ms > 0) ms else std.math.inf(f32);
             if (t.rep == REPS) gap.total = @min(gap.total, t.ticks);
@@ -347,7 +361,8 @@ pub const Timing = struct {
         };
         t.rep += 1;
         if (t.rep > REPS) {
-            if (r.kind == .plain and std.math.isFinite(t.ticks) and t.ticks > 0) t.plain = @min(t.plain, t.ticks / REPS);
+            const steady = if (t.greedyRun()) &t.plain_greedy else &t.plain;
+            if (r.kind == .plain and std.math.isFinite(t.ticks) and t.ticks > 0) steady.* = @min(steady.*, t.ticks / REPS);
             t.ticks = 0;
             t.rep = 0;
             t.cell += 1;
@@ -364,7 +379,8 @@ pub const Timing = struct {
         l.drafts[0] = t.copies[0] + @max(drafter, 0);
         for ([_]f32{ l.plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
         for (l.drafts[1 .. t.block + 1]) |ms| if (!std.math.isFinite(ms)) return null;
-        l.after_greedy = t.greedy.price(l.plain, l.drafts[1]);
+        if (std.math.isFinite(t.plain_greedy)) l.plain_greedy = t.plain_greedy;
+        l.after_greedy = t.greedy.price(l.steady(false), l.drafts[1]);
         l.after_sampled = t.sampled.price(l.plain, l.drafts[1]);
         return l;
     }
@@ -380,8 +396,9 @@ pub const Controller = struct {
     pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
 
     fn plainCost(c: *const Controller) f32 {
-        if (c.acc.last_full == null) return c.ladder.plain;
-        return @max(c.ladder.plain, if (c.sampled) c.ladder.after_sampled else c.ladder.after_greedy);
+        const steady = c.ladder.steady(c.sampled);
+        if (c.acc.last_full == null) return steady;
+        return @max(steady, if (c.sampled) c.ladder.after_sampled else c.ladder.after_greedy);
     }
 
     /// The drafted round that pays most, of at most `cap` drafts; one row = a plain step pays more.
@@ -673,13 +690,13 @@ test "Timing: two plain tokens include the drain and the cost of restarting each
         }
         try testing.expectEqual(t.rep == 3, r.drain);
         try testing.expectEqual(t.rep == 2 or t.rep == 3, r.kind == .plain);
-        const reference: f32 = if (t.greedyGap()) 16 else 18;
+        const reference: f32 = if (t.greedyPart()) 16 else 18;
         t.took(switch (t.rep) {
             0 => 900,
             1 => reference,
             2 => 3,
             3 => if (t.cell % 2 == 0) 900 else 17,
-            else => reference + (if (t.greedyGap()) @as(f32, 4) else 2),
+            else => reference + (if (t.greedyPart()) @as(f32, 4) else 2),
         });
     }
     var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.7, .last_full = true } };
@@ -690,4 +707,25 @@ test "Timing: two plain tokens include the drain and the cost of restarting each
     t.greedy.total = 900;
     try testing.expectEqual(@as(f32, 10), t.ladder().?.after_sampled);
     try testing.expectEqual(@as(f32, 14), t.ladder().?.after_greedy);
+}
+
+test "Controller: a greedy request's plain step costs what the model's own took, also where the serial pipeline is slower" {
+    var t: Timing = .{ .block = 1 };
+    while (t.next()) |r| t.took(switch (r.kind) {
+        .draft => 17,
+        .copy => 14,
+        // The serial pipeline takes 10 ms, the model's own plain step 6.
+        .plain => if (t.greedyPart()) 6 else 10,
+    });
+    var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.5 } };
+    // A draft that lands every second time: 17 / 1.5 = 11.3 ms a token. Plain steps at 6 ms are nearly twice as fast.
+    for (0..2) |_| {
+        try testing.expectEqual(@as(f32, 6), c.drafted(1).ms);
+        try testing.expectEqual(@as(u32, 1), c.drafted(1).rows);
+        c.acc.observe(1, 0, false);
+    }
+    c.sampled = true;
+    try testing.expectEqual(@as(f32, 10), c.drafted(0).ms);
+    // One fixed price is every plain step's.
+    try testing.expectEqual(@as(f32, 9), c.ladder.priced("9:14:17").?.steady(false));
 }

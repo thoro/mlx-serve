@@ -141,7 +141,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             };
             // End the synthetic load request on the greedy path. A plugin can start its next draft
             // inside step(), while a split verify/finish may leave nothing queued.
-            if (t.greedyGap()) {
+            if (t.greedyPart()) {
                 self.dspark_stochastic = false;
                 self.sampling.temperature = 0;
                 self.answer_temperature = 0; // `plain_step.serves` reads this one
@@ -214,7 +214,7 @@ pub fn keepLadder(self: *Generator) void {
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;
     log.info("[rounds] plain step {d:.1} ms; a round by its drafts: copied {s}; drafted {s}\n", .{ l.plain, joinMs(&copies, &l.copies), joinMs(&drafts, l.drafts[0 .. l.block + 1]) });
-    log.info("[rounds] plain between rounds: greedy {d:.2} sampled {d:.2} ms/token\n", .{ l.after_greedy, l.after_sampled });
+    log.info("[rounds] plain between rounds: greedy {d:.2} sampled {d:.2} ms/token; in a row: greedy {d:.2} sampled {d:.2}\n", .{ l.after_greedy, l.after_sampled, l.steady(false), l.steady(true) });
 }
 
 fn joinMs(buf: []u8, ms: []const f32) []const u8 {
