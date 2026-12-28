@@ -387,11 +387,11 @@ fn wholeVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callc
     return sVerify(m, f, out);
 }
 
-const whole: abi.NativeDrafter = .{ .step = &dStep, .verify = &wholeVerify, .finish = &sFinish };
-const whole_hooks: abi.SpecHooks = .{ .native_drafter = &whole, .trunk_weight = llama.table.spec.?.trunk_weight };
-const whole_table: abi.ModelTable = blk: {
+const uncut: abi.NativeDrafter = .{ .step = &dStep, .verify = &wholeVerify, .finish = &sFinish };
+const uncut_hooks: abi.SpecHooks = .{ .native_drafter = &uncut, .trunk_weight = llama.table.spec.?.trunk_weight };
+const uncut_table: abi.ModelTable = blk: {
     var t = llama.table;
-    t.spec = &whole_hooks;
+    t.spec = &uncut_hooks;
     break :blk t;
 };
 
@@ -2317,7 +2317,7 @@ test "plugin native drafter: lone rule: the counts size a drawn block that no dr
     try decode(&b.xfm, false, false, want.len, &.{}, &want);
     oracle = .{ .want = &want, .prompt_len = 6 };
     defer oracle = .{};
-    b.xfm.plugin.?.table = &whole_table;
+    b.xfm.plugin.?.table = &uncut_table;
     b.xfm.plugin.?.ladder = cheapLadder();
     b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
     b.xfm.config.plugin.?.parsed.spec.native_block = 4;
