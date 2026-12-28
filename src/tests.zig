@@ -265,6 +265,7 @@ test {
     _ = @import("sdk/spec/pld_index.zig");
     _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
+    _ = @import("sdk/spec/company.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
     _ = @import("host/registry/load_progress.zig");

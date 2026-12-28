@@ -1400,6 +1400,8 @@ pub const NativeDrafter = extern struct {
     /// next step before the host has read the picks. Their picks come from `Forward.sampler`, one for the group; without it
     /// the model picks greedily under `f.suppress_mask`. The next group may hold other requests, other tokens or another
     /// order: only what was begun for the same ones counts. `.unsupported` = this group comes as `Mode.batched_rows`.
+    /// Requests with drafts on come this way too while drafting does not pay for its time; `Forward.last` then names the
+    /// last plain step before the drafter is asked again.
     /// Null or 0 = always. Read it only when `size` reaches it.
     plain_group: ?*const fn (m: *anyopaque) callconv(.c) u32 = null,
 };

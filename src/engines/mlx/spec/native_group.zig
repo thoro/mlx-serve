@@ -33,7 +33,8 @@ pub fn slotGroupable(slot: *const Slot) bool {
 /// The decode tick's grouped slots: one group round per model, at most its drafter's `group_width` slots at a time; a
 /// slot alone ticks solo.
 pub fn runNativeGroups(sch: *Scheduler, slots: []*Slot) !void {
-    std.sort.pdq(*Slot, slots, {}, struct {
+    // Stable: what a model began for a group holds for its order.
+    std.sort.insertion(*Slot, slots, {}, struct {
         fn lt(_: void, a: *Slot, b: *Slot) bool {
             return @intFromPtr(a.model) < @intFromPtr(b.model);
         }
@@ -90,7 +91,7 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     if (n == 0) return;
     if (n == 1) return runSingleDecodeTick(sch, live[0]);
     var results: [MAX_SLOTS]DrafterStepResult = undefined;
-    try dspark.nativeGroupRound(gens[0..n], allocs[0..n], results[0..n]);
+    try dspark.sharedRound(live[0..n], gens[0..n], allocs[0..n], results[0..n]);
     for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
         publishSpeculativeBlock(sch, slot, gen, r.tokens);

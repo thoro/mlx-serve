@@ -11,6 +11,9 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
 const dflash_policy = @import("dflash/policy.zig");
 const spec_rounds = @import("../../../sdk/spec/rounds.zig");
+const Company = @import("../../../sdk/spec/company.zig").Company;
+const plain_step = @import("../generate/plain_step.zig");
+const Slot = @import("../slot.zig").Slot;
 const DflashPol = @import("dflash.zig").DflashPol;
 const Transformer = transformer_mod.Transformer;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -334,11 +337,81 @@ pub fn groupReady(self: *Generator) !bool {
     return !(try self.checkStop());
 }
 
+/// Who weighs the rounds of these requests: null where the model has no plain step of its own for all of them
+/// (`plain_step.group`), so each goes by its own counts.
+pub fn companyOf(gens: []const *Generator) ?*Company {
+    const xfm = gens[0].xfm;
+    if (gens.len > plugin_driver.nativePlainGroup(xfm)) return null;
+    const c = &xfm.plugin.?.company;
+    for (gens) |gen| {
+        const pol = if (gen.dspark_pol) |*p| p else return null;
+        if (pol.rounds == null or !plain_step.servesInGroup(gen)) return null;
+    }
+    for (gens) |gen| {
+        const pol = &gen.dspark_pol.?;
+        if (!pol.shared) c.joined();
+        pol.shared = true;
+    }
+    return c;
+}
+
+/// The next round of requests that share theirs (`slots[k]` runs `gens[k]`): drafts for all while they pay for the time
+/// they add, else the model's own plain step of all, which it may begin early. A copy of the context is verified either way.
+pub fn sharedRound(slots: []const *Slot, gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult) !void {
+    const c = companyOf(gens) orelse {
+        _ = try nativeGroupRound(gens, allocs, out, .counts);
+        return;
+    };
+    const n = gens.len;
+    const drafts = c.drafts(n);
+    const watch = io_util.Stopwatch.init(gens[0].timer.io);
+    if (!drafts) {
+        const copies = for (gens, allocs) |gen, alloc| {
+            if (try copyAhead(gen, alloc)) break true;
+        } else false;
+        if (copies and try nativeGroupRound(gens, allocs, out, .copies) != .nothing) {
+            c.drafted = true;
+            return;
+        }
+        if (try plainTogether(slots, gens, allocs, out, c.draftsNext(n))) return c.stepped(n, msSince(&watch));
+        c.refused = true;
+    }
+    switch (try nativeGroupRound(gens, allocs, out, .drafts)) {
+        .drafted => |kept| c.ran(n, kept, msSince(&watch)),
+        .copied, .nothing => c.drafted = true,
+    }
+}
+
+/// `plain_step.group` as a round: each request commits its one token.
+fn plainTogether(slots: []const *Slot, gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult, drafts_next: bool) !bool {
+    var t1s: [plugin_driver.max_native_group]u32 = undefined;
+    var next: [plugin_driver.max_native_group]i32 = undefined;
+    for (gens, t1s[0..gens.len]) |gen, *t| t.* = gen.next_token_id;
+    if (!try plain_step.group(slots, t1s[0..gens.len], next[0..gens.len], drafts_next)) return false;
+    for (gens, allocs, next[0..gens.len], out) |gen, alloc, id, *res| {
+        const tokens = try alloc.dupe(u32, &.{gen.next_token_id});
+        errdefer alloc.free(tokens);
+        noteNative(gen, .{ .kind = .plain }, 0, 0);
+        gen.dspark_plain += 1;
+        gen.dspark_group_plain += 1;
+        gen.dspark_group_rounds += 1;
+        res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = 0, .next_token = @intCast(id) }, gen.ctx.cache.step)).?;
+    }
+    return true;
+}
+
+/// Who drafts in a group round: each request as its own counts say, all of them, or nobody but a copy of the context.
+const Drafting = enum { counts, drafts, copies };
+
+/// What a group round did: `drafted` = the drafts kept of all, `copied` = one or more verified a copy, so its time says
+/// nothing about the drafter, `nothing` = `.copies` found none and no round ran.
+const Did = union(enum) { nothing, copied, drafted: u32 };
+
 /// One round for each of `gens` (two or more slots of one served-drafter model, each `groupReady`): the slots draft and their
 /// blocks are verified as one forward, every accept is started on the GPU together (a sampled slot's under its own sampling,
 /// the greedy slots' as one argmax over their rows), and each slot commits what it kept. `out[k]` is `gens[k]`'s committed
 /// block, its tokens owned through `allocs[k]`.
-pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult) !void {
+pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult, who: Drafting) !Did {
     const max = plugin_driver.max_native_group;
     const m = gens.len;
     std.debug.assert(m >= 2 and m <= max);
@@ -347,10 +420,19 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var ctxs: [max]*ForwardCtx = undefined;
     var t1s: [max]u32 = undefined;
     var asks: [max]plugin_driver.RoundAsk = undefined;
-    for (gens, allocs, 0..) |gen, alloc, i| {
+    var budgets: [max]u32 = undefined;
+    var copied = false;
+    for (gens, allocs, plans[0..m], budgets[0..m], garbage[0..m]) |gen, alloc, *plan, *budget, *g| {
+        budget.* = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
+        plan.* = try nativePlan(gen, alloc, budget.*, g);
+        copied = copied or plan.kind == .copy;
+        // The drafter cuts its block, sure of each draft or not.
+        if (plan.kind != .copy and who != .counts) plan.* = if (who == .drafts) .{ .kind = .draft, .drafts = @min(nativeBlock(gen), budget.*) } else .{ .kind = .plain };
+    }
+    if (who == .copies and !copied) return .nothing;
+    var kept: u32 = 0;
+    for (gens, budgets[0..m], 0..) |gen, budget, i| {
         try plugin_settle.activate(gen.xfm, &gen.ctx);
-        const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
-        plans[i] = try nativePlan(gen, alloc, budget, &garbage[i]);
         // A slot the controller sends plain rides the group on its one row.
         if (plans[i].kind == .plain) plans[i].drafts = 0;
         const ladder: ?*const spec_rounds.Ladder = if (gen.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
@@ -370,18 +452,20 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
         var copy_slices: [max][]const u32 = @splat(&.{});
-        for (gens, allocs, 0..) |gen, alloc, i| {
-            const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
-            step_asks[i].cap = budget;
+        for (gens, allocs, budgets[0..m], 0..) |gen, alloc, budget, i| {
+            // The plugin drafts for whoever has a cap and no copy.
+            const rides = who == .copies and plans[i].kind == .plain;
+            step_asks[i].cap = if (rides) 0 else budget;
             step_asks[i].top_k = if (gen.dspark_stochastic) gen.sampling.top_k else 0;
             step_asks[i].top_p = if (gen.dspark_stochastic) gen.sampling.top_p else 1.0;
             step_asks[i].min_p = if (gen.dspark_stochastic) (gen.sampling.min_p orelse 0.0) else 0.0;
             if (gen.dspark_stochastic and step_asks[i].law == null) {
                 step_asks[i].law = .{ .temperature = gen.sampling.temperature, .seed = gen.prng.random().int(u64) };
             }
-            if (step_asks[i].copy.len == 0) {
+            if (step_asks[i].copy.len == 0 and !rides) {
                 if (try contextCopy(gen, alloc, budget)) |match| copy_slices[i] = match.draft;
                 step_asks[i].copy = copy_slices[i];
+                copied = copied or copy_slices[i].len > 0;
             }
         }
         var rounds_out: [max]abi.Round = undefined;
@@ -397,10 +481,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 const tokens = try alloc.dupe(u32, r.tokens[0..r.n]);
                 errdefer alloc.free(tokens);
                 noteNative(gen, plans[k], r.rows -| 1, r.accepted);
+                kept += r.accepted;
                 gen.dspark_group_rounds += 1;
                 res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position))).?;
             }
-            return;
+            return if (copied) .copied else .{ .drafted = kept };
         }
     }
     const vocab = xfm.config.vocab_size;
@@ -503,9 +588,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const tokens = try alloc.dupe(u32, ids[0 .. 1 + verdicts[k].accepted]);
         errdefer alloc.free(tokens);
         noteNative(gen, plans[k], v.round.rows -| 1, drawn[k].accepted);
+        kept += drawn[k].accepted;
         gen.dspark_group_rounds += 1;
         res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = verdicts[k].accepted, .next_token = verdicts[k].next_token }, @intCast(ctxs[k].cache.step))).?;
     }
+    return if (copied) .copied else .{ .drafted = kept };
 }
 
 /// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows

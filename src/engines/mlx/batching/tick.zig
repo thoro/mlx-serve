@@ -199,7 +199,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     };
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
     // The model's own steps move each slot's position themselves.
-    const own_steps = !use_gdn and !want_hidden and !observe_plain and try plain_step.group(batch, next_tokens, sample_ids[0..live_n]);
+    const own_steps = !use_gdn and !want_hidden and !observe_plain and try plain_step.group(batch, next_tokens, sample_ids[0..live_n], false);
     const logits_arr: []mlx.mlx_array = if (own_steps)
         &.{}
     else if (use_gdn)

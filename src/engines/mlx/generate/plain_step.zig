@@ -46,7 +46,7 @@ fn modelsMask(gen: *const Generator) bool {
 }
 
 /// Whether the request can take a group's step: it wants nothing but the pick of its next token.
-fn servesInGroup(gen: *const Generator) bool {
+pub fn servesInGroup(gen: *const Generator) bool {
     return gen.logprobs_n == 0 and !gen.sampling.penalized() and gen.sampling.constraint == null and gen.speech == null and
         gen.ctx.mrope_pos == null and gen.ctx.ablation == null and gen.ctx.adapter_id == 0 and !gen.ctx.glp and modelsMask(gen);
 }
@@ -86,8 +86,9 @@ fn drawEach(d: *const GroupDraw, logits: mlx.mlx_array) !mlx.mlx_array {
 }
 
 /// One step of every request in `slots` as the model's own, from the tokens `t1s`; `out` gets their next tokens. False,
-/// with nothing done, where the model or one of the requests does not take it.
-pub fn group(slots: []const *Slot, t1s: []const u32, out: []i32) !bool {
+/// with nothing done, where the model or one of the requests does not take it. `drafts_next`: a drafted round follows, so
+/// no step is to be begun behind this one.
+pub fn group(slots: []const *Slot, t1s: []const u32, out: []i32, drafts_next: bool) !bool {
     const xfm = slots[0].legacy_gen.?.xfm;
     const n = slots.len;
     if (n > plugin_driver.nativePlainGroup(xfm)) return false;
@@ -112,7 +113,7 @@ pub fn group(slots: []const *Slot, t1s: []const u32, out: []i32) !bool {
             .cap = 0,
             .stops = gen.dsparkStops(),
             .sampler = if (greedy) null else &sampler,
-            .last = gen.step + 1 >= gen.max_tokens or gen.completion_tokens + 1 >= slot.max_tokens or slot.cancelled.load(.acquire),
+            .last = drafts_next or gen.step + 1 >= gen.max_tokens or gen.completion_tokens + 1 >= slot.max_tokens or slot.cancelled.load(.acquire),
         };
     }
     plugin_driver.nativeStepGroup(xfm, ctxs[0..n], t1s, asks[0..n], rounds[0..n]) catch |e| return if (e == error.PluginStepGroupUnsupported) false else e;

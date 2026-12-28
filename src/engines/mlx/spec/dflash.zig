@@ -100,6 +100,8 @@ pub const DflashPol = struct {
     /// Set on the request a load times its ladder with: the rounds it runs, and when the last one ended.
     timing: ?spec_rounds.Timing = null,
     timing_watch: ?io_util.Stopwatch = null,
+    /// It has shared a round of a served drafter (`company.Company.joined`).
+    shared: bool = false,
 };
 
 /// DFlash block-drafter step. ONE assistant forward proposes

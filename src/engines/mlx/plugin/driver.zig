@@ -49,6 +49,7 @@ const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
 const entry_mod = @import("../ssm/entry.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
+const company = @import("../../../sdk/spec/company.zig");
 const lora_stack = @import("../../../sdk/weights/lora.zig");
 
 const Transformer = transformer_mod.Transformer;
@@ -80,6 +81,8 @@ pub const Bound = struct {
     /// The cells an interrupted timing request left priced: the next idle request resumes the sweep from them.
     timing: ?rounds.Timing = null,
     ladder_asked: bool = false,
+    /// Whether the requests that share this model's rounds draft, by what their rounds took (`native_group`).
+    company: company.Company = .{},
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),
     tensor_live: u32 = 0,

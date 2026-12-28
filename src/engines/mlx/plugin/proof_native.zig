@@ -161,10 +161,17 @@ fn dStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
 }
 
 /// A greedy round that keeps the drafts the verify rows' argmax agrees with and leaves every verified row in the cache.
+/// Whether a round that may keep nothing drafts all the same.
+var uncapped_drafts = true;
+
 fn draftingRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const pos = f.positions.slice()[0];
     var ids: [4]u32 = undefined;
-    var k = oracleDrafts(f.tokens.slice()[0], pos, &ids);
+    // A copy of the context is verified in place of its drafts.
+    const copy = f.draft_ids.slice();
+    var k: u32 = oracleDrafts(f.tokens.slice()[0], pos, &ids);
+    if (copy.len > 0 or (f.accept_cap == 0 and !uncapped_drafts)) k = @intCast(@min(copy.len, ids.len - 1));
+    if (copy.len > 0) @memcpy(ids[1..][0..k], copy[0..k]);
     // A whole round verifies no stop id (`Forward.stop_ids`).
     k = @intCast(std.mem.indexOfAny(u32, ids[1 .. 1 + k], f.stop_ids.slice()) orelse k);
     var g = ops.Graph.init(testing.allocator, trunk.x.s);
@@ -484,6 +491,8 @@ const Ranks = struct {
     strays: ?usize = null,
     /// `step_group` refuses every round.
     declines: bool = false,
+    /// It refuses the ones that may keep a draft: those are verified and finished in two calls.
+    splits: bool = false,
     model: LoadedModel = undefined,
     sch: Scheduler = undefined,
 
@@ -729,13 +738,20 @@ fn rFinish(m: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.
     return sFinish(m, accepted, out);
 }
 
-/// The requests of the last group round, in its order.
+/// The requests of the last group round, in its order, and whether no step was to follow for any of them.
 var group_order: [4]u32 = @splat(0);
+var group_ends: bool = false;
 
 fn rStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const rank = ranks.note(m, .step_group, fs[0..n], n) catch return calls_differ;
     for (fs[0..n], group_order[0..n]) |*f, *id| id.* = f.slots.slice()[0];
-    if (ranks.declines) return .refuse(.unsupported, "test filter");
+    group_ends = for (fs[0..n]) |*f| {
+        if (!f.endsHere()) break false;
+    } else true;
+    const drafts = for (fs[0..n]) |*f| {
+        if (f.accept_cap > 0 or f.draft_ids.len > 0) break true;
+    } else false;
+    if (ranks.declines or (ranks.splits and drafts)) return .refuse(.unsupported, "test filter");
     if (fs[0].samplerOf() != null) {
         var drawn: [4]SamplingParams = undefined;
         for (fs[0..n], drawn[0..n]) |*f, *sp| sp.* = for (ranks.sch.decoding.items) |s| {
@@ -747,6 +763,8 @@ fn rStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, 
     var asked: [4]abi.Forward = undefined;
     @memcpy(asked[0..n], fs[0..n]);
     if (ranks.strays == rank) asked[n - 1].accept_cap = 0;
+    uncapped_drafts = false;
+    defer uncapped_drafts = true;
     return gStepGroup(m, &asked, outs, n);
 }
 
@@ -1793,6 +1811,147 @@ test "plugin native drafter: a pair runs a group's plain steps on both ranks" {
     for (0..2) |_| _ = try p.start(false, .{ .temperature = 0.9, .seed = 11 });
     for (0..3) |_| runDecodeTick(&p.sch, p.sch.decoding.items) catch break;
     try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
+}
+
+/// The calls the requests' last ticks made, one letter each: `p` a plain step of all, `P` one that names itself the last
+/// before drafts, `d` a drafted round, `c` a round in which only a copy is verified, `b` the batched forward.
+var rounds_seen: [96]u8 = undefined;
+
+fn watched(p: *Ranks, ticks: usize) ![]const u8 {
+    for (rounds_seen[0..ticks]) |*r| {
+        const steps, const verifies, const batched = .{ p.count(.step_group), p.count(.verify_group), p.count(.batched) };
+        var plain: u64 = 0;
+        var copies: u64 = 0;
+        for (p.sch.decoding.items) |s| {
+            plain += s.legacy_gen.?.dspark_group_plain;
+            copies += s.legacy_gen.?.dspark_copies;
+        }
+        try p.tick();
+        for (p.sch.decoding.items) |s| {
+            plain -%= s.legacy_gen.?.dspark_group_plain;
+            copies -%= s.legacy_gen.?.dspark_copies;
+        }
+        r.* = if (p.count(.batched) > batched) 'b' else if (plain != 0) (if (group_ends) 'P' else 'p') else if (copies != 0) 'c' else 'd';
+        try testing.expect(r.* == 'b' or p.count(.step_group) + p.count(.verify_group) > steps + verifies);
+    }
+    return rounds_seen[0..ticks];
+}
+
+// Bar: requests with drafts on that share their rounds take the model's own plain step of all, greedy or with a
+// temperature, wherever drafts do not pay for the time they add: until that step's price is known, and while they rest.
+// They draft where it pays, look again after a rest whose last step says so, and say the words of the plain stream. A
+// model that refuses the step drafts as before; one that has none never comes here.
+test "plugin native drafter: requests that share rounds take the group's plain step while drafts do not pay" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    const hot: SamplingParams = .{ .temperature = 1, .top_p = 1e-6, .seed = 5 };
+    const rest = "pppppppppppppppP";
+    for ([_]struct { asks: [2]SamplingParams, step_ms: f32 = 0, declines: bool = false, splits: bool = false, drafter: *const abi.NativeDrafter = &plain_group_drafter, want: []const u8 }{
+        // A plain step that takes no time: the drafts lose, though the first round keeps all of them.
+        .{ .asks = .{ greedy, greedy }, .step_ms = 1e-3, .want = "dd" ++ rest ++ "d" ++ "pppp" },
+        .{ .asks = .{ hot, hot }, .step_ms = 1e-3, .want = "dd" ++ rest ++ "d" ++ "pppp" },
+        .{ .asks = .{ greedy, hot }, .step_ms = 1e-3, .want = "dd" ++ rest ++ "d" ++ "pppp" },
+        // One that takes an hour: every draft pays.
+        .{ .asks = .{ greedy, hot }, .step_ms = 3.6e6, .want = "dddddddd" },
+        // Also where the model verifies a drafted round and finishes it in two calls, and each one's own prices say plain.
+        .{ .asks = .{ hot, hot }, .step_ms = 3.6e6, .splits = true, .want = "dddddddd" },
+        .{ .asks = .{ hot, hot }, .step_ms = 1e-3, .splits = true, .want = "dd" ++ rest ++ "d" },
+        // Its price is not known.
+        .{ .asks = .{ hot, greedy }, .want = "pppPd" },
+        .{ .asks = .{ greedy, greedy }, .step_ms = 1e-3, .drafter = &plain_drafter, .want = "dddddddd" },
+        .{ .asks = .{ hot, greedy }, .declines = true, .want = "dddddddd" },
+    }, 0..) |c, at| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ at, rounds_seen[0..c.want.len] });
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = c.drafter })));
+        defer p.close();
+        var want: [48]u32 = undefined;
+        try p.alone(false, greedy, &want);
+        // Past these the drafter has nothing to offer.
+        oracle = .{ .want = want[0..5], .prompt_len = Ranks.prompt.len };
+        p.declines = c.declines;
+        p.splits = c.splits;
+        if (c.splits) p.b[0].xfm.plugin.?.ladder = .{ .plain = 1, .copies = @splat(1000), .drafts = @splat(1000), .block = 7 };
+        const prices = &p.b[0].xfm.plugin.?.company.prices;
+        if (c.step_ms > 0) for (0..4) |_| prices.took(2, c.step_ms);
+        for (c.asks) |ask| _ = try p.start(true, ask);
+        try testing.expectEqualStrings(c.want, try watched(&p, c.want.len));
+        for (p.sch.decoding.items) |s| {
+            const got = s.legacy_gen.?.generated_ids.items;
+            try testing.expectEqualSlices(u32, want[0..got.len], got);
+            try testing.expectEqual(c.want.len, s.legacy_gen.?.dspark_group_rounds);
+            if (c.splits) try testing.expect(s.legacy_gen.?.dspark_accepted_tokens > 0);
+        }
+    }
+}
+
+// Bar: a request that asks for more than the pick keeps its group on its counts; a third one that joins a rest ends it.
+test "plugin native drafter: a request that joins ends the rest, one the plain step cannot serve keeps out of it" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
+    defer p.close();
+    const c = &p.b[0].xfm.plugin.?.company;
+    for (2..4) |n| for (0..4) |_| c.prices.took(n, 1e-3);
+    for (0..2) |_| _ = try p.start(true, .{ .temperature = 0 });
+    try testing.expectEqualStrings("dppp", try watched(&p, 4));
+    const t = try p.start(true, .{ .temperature = 0.9, .seed = 3 });
+    try testing.expectEqualStrings("dppp", try watched(&p, 4));
+    t.legacy_gen.?.ctx.adapter_id = 1;
+    try testing.expectEqual(null, dspark.companyOf(&.{ &p.sch.decoding.items[0].legacy_gen.?, &t.legacy_gen.? }));
+    t.legacy_gen.?.ctx.adapter_id = 0;
+    try testing.expect(dspark.companyOf(&.{ &p.sch.decoding.items[0].legacy_gen.?, &t.legacy_gen.? }) != null);
+}
+
+// Bar: while the drafter rests, a copy of the context is still verified, and whoever has none rides on one row undrafted.
+test "plugin native drafter: a copy of the context is verified while the drafter rests" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
+    defer p.close();
+    p.b[0].xfm.plugin.?.ladder.?.copies = @splat(1);
+    const c = &p.b[0].xfm.plugin.?.company;
+    for (0..4) |_| c.prices.took(2, 1e-3);
+    var want: [48]u32 = undefined;
+    try p.alone(false, .{ .temperature = 0 }, &want);
+    // The greedy request repeats an answer its index holds, the other one says something new.
+    const s = try p.start(true, .{ .temperature = 0 });
+    const idx = try s.legacy_gen.?.mtpLookupIndex(testing.allocator);
+    try idx.extend(&want);
+    try idx.extend(&Ranks.prompt);
+    const t = try p.start(true, .{ .temperature = 1.5, .seed = 3 });
+    try testing.expectEqualStrings("dpp", try watched(&p, 3));
+    // The drafter would offer this to both.
+    oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
+    defer oracle = .{};
+    const rows = &t.legacy_gen.?.dspark_stats.rows;
+    const drafted = rows.*;
+    var copies: u32 = 0;
+    for (0..40) |_| {
+        // Stays at rest: a copy says nothing about the drafter.
+        c.tab = .{ .won = -2, .pay = 1.0 / 48.0, .resting = true };
+        const won = c.tab.won;
+        const what = (try watched(&p, 1))[0];
+        try testing.expect(what == 'c' or what == 'p');
+        if (what == 'c') {
+            copies += 1;
+            try testing.expectEqual(won, c.tab.won);
+        }
+        if (s.legacy_gen.?.generated_ids.items.len > 28) break;
+    }
+    const got = s.legacy_gen.?.generated_ids.items;
+    try testing.expectEqualSlices(u32, want[0..got.len], got);
+    try testing.expect(copies > 0 and s.legacy_gen.?.dspark_copy_accepted > 0);
+    // Whoever had no copy read one row a round.
+    try testing.expectEqualSlices(@TypeOf(rows[0]), drafted[2..], rows[2..]);
+    // Nor does a drafted round say anything about the drafter when one of its blocks is a copy.
+    c.tab = .{};
+    c.prices.ms[2] = 3.6e6;
+    try testing.expectEqualStrings("c", try watched(&p, 1));
+    try testing.expectEqual(0, c.tab.won);
 }
 
 // Bar: a worker that goes on from its own pick, not from rank 0's, is noticed at the first step.
