@@ -2013,8 +2013,8 @@ test "native rounds: a lone request rests after rounds that lost, one beside oth
         const ctl = &gen.dspark_pol.?.rounds.?;
         while (ctl.choose(7, 0, 0).kind == .plain and steps.* < 1000) : (steps.* += 1) noteNative(&gen, .{ .kind = .plain }, 0, 0);
     }
-    try testing.expect(rests[0] > 200 and rests[0] < 300);
-    try testing.expect(rests[1] < 40);
+    try testing.expect(rests[0] > 25 and rests[0] < 40);
+    try testing.expect(rests[1] < 20);
 }
 
 test "nextDspark: a round with no policy after a forced commit publishes the pending token and samples t1 first" {
