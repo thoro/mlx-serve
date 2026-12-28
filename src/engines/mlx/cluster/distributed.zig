@@ -3250,7 +3250,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
 pub fn draftWord(xfm: *const Transformer) i32 {
     const stages = if (draftsNatively(&xfm.config)) plugin_driver.nativeStages(xfm) else 0;
     if (stages == 0) return 0;
-    const Word = packed struct(i32) { stages: u8, block: u8, split: bool, whole_groups: bool, width: u8, plain_groups: bool, _: u5 = 0 };
+    const Word = packed struct(i32) { stages: u8, block: u8, split: bool, whole_groups: bool, width: u8, plain_groups: bool, drawn_rounds: bool, _: u4 = 0 };
     const groups = plugin_driver.nativeGroups(xfm);
     return @bitCast(Word{
         .stages = @truncate(stages),
@@ -3260,6 +3260,7 @@ pub fn draftWord(xfm: *const Transformer) i32 {
         // A rank with a smaller group would refuse a round the others have begun.
         .width = if (groups) @intCast(plugin_driver.nativeGroupWidth(xfm)) else 0,
         .plain_groups = plugin_driver.nativePlainGroup(xfm) > 0,
+        .drawn_rounds = plugin_driver.nativeSampledRounds(xfm),
     });
 }
 
