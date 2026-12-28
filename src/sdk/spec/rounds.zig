@@ -268,6 +268,11 @@ pub const Ladder = struct {
         return if (sampled) l.plain else l.plain_greedy orelse l.plain;
     }
 
+    /// The ms a pass of one row saves against the line of the wider ones: a round that others share never runs as one row.
+    pub fn loneRow(l: *const Ladder) f32 {
+        return @max(0, l.copies[1] - (l.copies[4] - l.copies[1]) / 3 - l.copies[0]);
+    }
+
     fn costs(l: *const Ladder, by_drafts: *const [MAX_ROWS]f32, most: u32) Costs {
         var out: Costs = @splat(std.math.inf(f32));
         out[1] = l.plain;
@@ -464,9 +469,10 @@ pub const Controller = struct {
     }
 
     fn plainCost(c: *const Controller) f32 {
-        const steady = c.ladder.steady(c.sampled);
+        const beside = if (c.shared) c.ladder.loneRow() else 0;
+        const steady = c.ladder.steady(c.sampled) + beside;
         if (c.acc.last_full == null) return steady;
-        return @max(steady, if (c.sampled) c.ladder.after_sampled else c.ladder.after_greedy);
+        return @max(steady, beside + if (c.sampled) c.ladder.after_sampled else c.ladder.after_greedy);
     }
 
     /// The drafted round that pays most, of at most `cap` drafts; one row = a plain step pays more.
@@ -616,8 +622,8 @@ test "Controller: a row that costs as much as a step is not bought, a wide copy 
     for (0..20) |_| c.copy.observe(40, 15, 15);
     try testing.expectEqual(@as(u32, 8), c.choose(7, 40, 15).drafts);
     // A slow machine: a verified row costs most of a plain step, so only a sure draft is worth one.
-    const slow: Controller = .{ .ladder = testLadder(9, 8, 3), .acc = .{ .prior = 0.7 }, .shared = true };
-    try testing.expectEqual(Timing.Kind.plain, slow.choose(7, 0, 0).kind);
+    const slow: Controller = .{ .ladder = testLadder(9, 8, 3), .acc = .{ .prior = 0.7 } };
+    try testing.expectEqual(@as(u32, 1), slow.drafted(7).rows);
 }
 
 fn approx(a: f32, b: f32) !void {
@@ -915,6 +921,19 @@ test "Controller: a request that shares its rounds leaves a block's rows to its 
     const r = c.choose(5, 0, 0);
     try testing.expectEqual(Timing.Kind.draft, r.kind);
     try testing.expectEqual(@as(u32, 5), r.drafts);
+}
+
+test "Controller: beside others a plain step is not as cheap as a lone row, so drafts pay from the same odds as before" {
+    const l = testLadder(4.5, 1.3, 3);
+    const cheap = l.priced("8.4:9.1/12.5/13.8/15/16.4/16.7:12.2/15.6/16.8/18.3/19.7/20.6").?;
+    try testing.expectApproxEqAbs(@as(f32, 2.1), cheap.loneRow(), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 0), l.priced("10:10/11/12/13/14:13/14").?.loneRow(), 0.01);
+    var c: Controller = .{ .ladder = cheap, .acc = .{ .prior = 0.5 } };
+    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
+    c.shared = true;
+    try testing.expect(c.drafted(5).rows > 1);
+    c.acc.prior = 0.35;
+    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
 }
 
 test "Controller: a request that shares its rounds chooses by its counts alone" {
