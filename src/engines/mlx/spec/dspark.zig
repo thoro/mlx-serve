@@ -252,8 +252,8 @@ fn nativeBlock(self: *const Generator) u32 {
 }
 
 /// What a native round runs: a copy of the context (`copy`, which agreed `suffix` tokens back), the drafter's block
-/// of at most `drafts`, or a plain step.
-const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0 };
+/// of at most `drafts`, or a plain step. `rival`: the copy that lost to the block.
+const NativePlan = struct { kind: spec_rounds.Timing.Kind, drafts: u32 = 0, copy: []const u32 = &.{}, suffix: u32 = 0, rival: []const u32 = &.{} };
 
 /// The round after `t1`, of at most `budget` drafts: the one the request's controller prices highest, the one the
 /// load's timing runs next, or (no policy) the drafter's block.
@@ -275,12 +275,13 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
     const r = ctl.choose(block, plan.suffix, @intCast(plan.copy.len));
     plan.kind = r.kind;
     plan.drafts = r.drafts;
+    if (r.kind == .draft) plan.rival = plan.copy;
     plan.copy = if (r.kind == .copy) plan.copy[0..r.drafts] else &.{};
     return plan;
 }
 
-/// What the round `plan` verified and kept teaches the request's counts.
-fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) void {
+/// What the round `plan` verified and kept teaches the request's counts. It said `words` after its first token, then `next`.
+fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32, words: []const u32, next: u32) void {
     self.dspark_stats.record(verified, accepted);
     if (plan.kind == .copy and verified > 0) self.noteCopy(verified, accepted);
     const ctl = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| c else return) else return;
@@ -293,6 +294,13 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
         .draft => {
             ctl.sampled = self.dspark_stochastic;
             ctl.observe(verified, accepted);
+            // Judged by what the round said: a copy that is only ever outbid would keep its prior for the whole reply.
+            const n = @min(plan.rival.len, words.len + 1);
+            if (n > 0) {
+                var same: u32 = 0;
+                while (same < n and plan.rival[same] == if (same < words.len) words[same] else next) same += 1;
+                ctl.copy.observe(plan.suffix, @intCast(n), same);
+            }
         },
         .plain => ctl.idle(),
     }
@@ -320,7 +328,7 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     const position = try plugin_driver.nativeFinish(self.xfm, &self.ctx, verdict.accepted);
     const tokens = try allocator.dupe(u32, ids[0 .. 1 + verdict.accepted]);
     errdefer allocator.free(tokens);
-    noteNative(self, plan, v.round.rows -| 1, drawn.accepted);
+    noteNative(self, plan, v.round.rows -| 1, drawn.accepted, ids[1..][0..verdict.accepted], verdict.next_token);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = verdict.accepted, .next_token = verdict.next_token }, @intCast(position));
 }
 
@@ -431,7 +439,7 @@ fn plainTogether(slots: []const *Slot, gens: []const *Generator, allocs: []const
     for (gens, allocs, next[0..gens.len], out) |gen, alloc, id, *res| {
         const tokens = try alloc.dupe(u32, &.{gen.next_token_id});
         errdefer alloc.free(tokens);
-        noteNative(gen, .{ .kind = .plain }, 0, 0);
+        noteNative(gen, .{ .kind = .plain }, 0, 0, &.{}, @intCast(id));
         gen.dspark_plain += 1;
         gen.dspark_group_plain += 1;
         gen.dspark_group_rounds += 1;
@@ -649,7 +657,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const ids = v.round.tokens[0..v.round.n];
         const tokens = try alloc.dupe(u32, ids[0 .. 1 + verdicts[k].accepted]);
         errdefer alloc.free(tokens);
-        noteNative(gen, plans[k], v.round.rows -| 1, drawn[k].accepted);
+        noteNative(gen, plans[k], v.round.rows -| 1, drawn[k].accepted, tokens[1..], verdicts[k].next_token);
         kept += drawn[k].accepted;
         gen.dspark_group_rounds += 1;
         res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = verdicts[k].accepted, .next_token = verdicts[k].next_token }, @intCast(ctxs[k].cache.step))).?;
@@ -663,7 +671,7 @@ fn commitGroup(gens: []const *Generator, allocs: []const std.mem.Allocator, plan
     for (gens, allocs, plans, rounds, out) |gen, alloc, plan, r, *res| {
         const tokens = try alloc.dupe(u32, r.tokens[0..r.n]);
         errdefer alloc.free(tokens);
-        noteNative(gen, plan, r.rows -| 1, r.accepted);
+        noteNative(gen, plan, r.rows -| 1, r.accepted, tokens[1..], r.next_token);
         kept += r.accepted;
         gen.dspark_group_rounds += 1;
         res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position))).?;
@@ -741,7 +749,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             self.prng.s = draw.rng;
             const tokens = try allocator.dupe(u32, r[0].tokens[0..r[0].n]);
             errdefer allocator.free(tokens);
-            noteNative(self, plan, r[0].rows -| 1, r[0].accepted);
+            noteNative(self, plan, r[0].rows -| 1, r[0].accepted, tokens[1..], r[0].next_token);
             return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r[0].accepted, .next_token = r[0].next_token }, @intCast(r[0].position));
         } else |e| if (e != error.PluginStepGroupUnsupported) return e;
         before.restore(self);
@@ -775,7 +783,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             const r = r_out[0];
             const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
             errdefer allocator.free(tokens);
-            noteNative(self, plan, r.rows -| 1, r.accepted);
+            noteNative(self, plan, r.rows -| 1, r.accepted, tokens[1..], r.next_token);
             return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
         }
     }
@@ -790,7 +798,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
-    noteNative(self, plan, r.rows -| 1, r.accepted);
+    noteNative(self, plan, r.rows -| 1, r.accepted, tokens[1..], r.next_token);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
 }
 
@@ -2188,12 +2196,33 @@ test "native rounds: a lone request rests after rounds that lost, one beside oth
         gen.dspark_stats = .{};
         gen.dspark_pol = .{ .rounds = .{ .ladder = ladder, .acc = .{ .prior = 0.9 } } };
         shareRounds(&gen, shared);
-        for (0..8) |_| noteNative(&gen, .{ .kind = .draft, .drafts = 4 }, 4, 0);
+        for (0..8) |_| noteNative(&gen, .{ .kind = .draft, .drafts = 4 }, 4, 0, &.{}, 0);
         const ctl = &gen.dspark_pol.?.rounds.?;
-        while (ctl.choose(7, 0, 0).kind == .plain and steps.* < 1000) : (steps.* += 1) noteNative(&gen, .{ .kind = .plain }, 0, 0);
+        while (ctl.choose(7, 0, 0).kind == .plain and steps.* < 1000) : (steps.* += 1) noteNative(&gen, .{ .kind = .plain }, 0, 0, &.{}, 0);
     }
     try testing.expect(rests[0] > 25 and rests[0] < 40);
     try testing.expect(rests[1] < 20);
+}
+
+test "native rounds: a copy that good drafts outbid is judged by what they say, and tried once it agrees" {
+    // A block that lands costs less a token than a copy at its prior, and more than one that lands.
+    var ladder: spec_rounds.Ladder = .{ .plain = 8.4, .copies = @splat(25.8), .drafts = @splat(22.4), .block = 7 };
+    for (ladder.copies[1..8]) |*ms| ms.* = 18.2;
+    const words = [_]u32{ 11, 12, 13, 14, 15, 16, 17 };
+    const agrees = words ++ [_]u32{ 18, 19 };
+    const differs = [_]u32{ 11, 12, 99, 14, 15, 16, 17, 18, 19 };
+    for ([_][]const u32{ &.{}, &differs, &agrees }, [_]spec_rounds.Timing.Kind{ .draft, .draft, .copy }) |rival, kind| {
+        var gen: Generator = undefined;
+        gen.dspark_stochastic = false;
+        gen.dspark_stats = .{};
+        gen.dspark_pol = .{ .rounds = .{ .ladder = ladder, .acc = .{ .prior = 0.9 } } };
+        const ctl = &gen.dspark_pol.?.rounds.?;
+        const before = ctl.copy.probability(40);
+        for (0..12) |_| noteNative(&gen, .{ .kind = .draft, .drafts = 7, .suffix = 40, .rival = rival }, 7, 7, &words, 18);
+        try testing.expectEqual(kind, ctl.choose(7, 40, 15).kind);
+        const now = ctl.copy.probability(40);
+        try testing.expect(if (rival.len == 0) now == before else (now > before) == (kind == .copy));
+    }
 }
 
 test "nextDspark: a round with no policy after a forced commit publishes the pending token and samples t1 first" {
