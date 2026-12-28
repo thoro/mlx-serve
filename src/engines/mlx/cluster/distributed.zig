@@ -35,6 +35,7 @@ const plugin_settle = @import("../plugin/settle.zig");
 const fit_key = @import("../plugin/fit_key.zig");
 const tensor_prefix = @import("tensor_prefix.zig");
 const tensor_head = @import("tensor_head.zig");
+const pulse = @import("pulse.zig");
 
 pub const Mode = enum {
     /// Each rank owns a contiguous range of layers; the hidden stream hops at the seams.
@@ -170,6 +171,8 @@ pub const Link = struct {
     size: u32,
     /// Rank 0: the bell to each worker, by rank (entry 0 unused). A worker: its bell to rank 0, entry 0.
     bells: [max_ranks]Bell = @splat(.{}),
+    /// Beside each bell, by the same places: the connection of the heartbeat (`pulse.zig`).
+    pulses: [max_ranks]Bell = @splat(.{}),
 
     /// Joins the group. Blocks until every rank has connected to the coordinator.
     pub fn open(io: std.Io, cfg: Config) !Link {
@@ -217,6 +220,10 @@ pub const Link = struct {
         errdefer if (to_host.open()) {
             _ = std.c.close(to_host.fd);
         };
+        var beats: Bell = if (to_host.open()) Bell.connect(coord, cfg.rank | Bell.pulse_bit) else .{};
+        errdefer if (beats.open()) {
+            _ = std.c.close(beats.fd);
+        };
         if (cfg.size > 2 and cfg.rank != 0 and !to_host.open()) {
             log.err("[dist] rank {d}: no bell connection to rank 0 at {s} (port + 1)\n", .{ cfg.rank, cfg.coordinator });
             return error.DistNoBell;
@@ -239,12 +246,17 @@ pub const Link = struct {
         if (link.rank != 0) {
             // A worker started while rank 0 was down failed its first dial, and JACCL's own retries then met rank 0:
             // rank 0 still files bells for 10 s after the group forms.
-            if (!to_host.open()) to_host = Bell.connect(coord, cfg.rank);
+            if (!to_host.open()) {
+                to_host = Bell.connect(coord, cfg.rank);
+                if (to_host.open()) beats = Bell.connect(coord, cfg.rank | Bell.pulse_bit);
+            }
             link.bells[0] = to_host;
+            link.pulses[0] = beats;
             if (!to_host.open()) log.warn("[dist] no bell connection: this worker waits on the RDMA link, one core busy\n", .{});
         } else if (acceptor) |t| {
             // Every worker dialed its bell before the group formed; a late one gets 10 s.
             _ = rv.waitAll(10_000);
+            rv.waitPulses(1000);
             rv.stop.store(true, .release);
             t.join();
             acceptor = null;
@@ -265,7 +277,7 @@ pub const Link = struct {
     }
 
     pub fn deinit(self: *Link) void {
-        for (&self.bells) |*b| if (b.open()) {
+        for ([_]*[max_ranks]Bell{ &self.bells, &self.pulses }) |all| for (all) |*b| if (b.open()) {
             _ = std.c.close(b.fd);
             b.* = .{};
         };
@@ -332,6 +344,8 @@ const Bell = struct {
     const pipe_byte: u8 = 2;
     /// A plugin's step comes whole behind this byte, header and body, past the sums the plugin has queued on the link.
     const step_byte: u8 = 3;
+    /// Beside the rank a worker names: this connection is its heartbeat's. An older rank 0 closes it as a rank it does not have.
+    const pulse_bit: u32 = 0x80;
 
     /// No connection. `fd_t` is a HANDLE on Windows, where a cluster never forms.
     const none: std.c.fd_t = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
@@ -490,6 +504,7 @@ const Rendezvous = struct {
     listener: std.c.fd_t,
     size: u32,
     bells: [max_ranks]Bell = @splat(.{}),
+    pulses: [max_ranks]Bell = @splat(.{}),
     mu: std.atomic.Mutex = .unlocked,
     stop: std.atomic.Value(bool) = .init(false),
 
@@ -500,15 +515,17 @@ const Rendezvous = struct {
     fn run(self: *Rendezvous) void {
         while (!self.stop.load(.acquire)) {
             const got = Bell.acceptRank(self.listener, 100) orelse continue;
-            if (got.rank == 0 or got.rank >= self.size) {
-                log.warn("[dist] a bell named rank {d} of a {d}-Mac group; closed\n", .{ got.rank, self.size });
+            const rank = got.rank & ~Bell.pulse_bit;
+            if (rank == 0 or rank >= self.size) {
+                log.warn("[dist] a bell named rank {d} of a {d}-Mac group; closed\n", .{ rank, self.size });
                 _ = std.c.close(got.bell.fd);
                 continue;
             }
             self.lock();
             defer self.mu.unlock();
-            if (self.bells[got.rank].open()) _ = std.c.close(self.bells[got.rank].fd);
-            self.bells[got.rank] = got.bell;
+            const place = if (got.rank == rank) &self.bells[rank] else &self.pulses[rank];
+            if (place.open()) _ = std.c.close(place.fd);
+            place.* = got.bell;
             cluster().bells_seen.store(bellMask(&self.bells, self.size), .release);
         }
     }
@@ -530,16 +547,30 @@ const Rendezvous = struct {
         return true;
     }
 
+    /// Until each bell that came has its heartbeat beside it, at most `ms`: a worker dials the two one after the other.
+    fn waitPulses(self: *Rendezvous, ms: u32) void {
+        var waited: u32 = 0;
+        while (waited < ms) : (waited += 20) {
+            self.lock();
+            const all = bellMask(&self.bells, self.size) & ~bellMask(&self.pulses, self.size) == 0;
+            self.mu.unlock();
+            if (all) return;
+            crt.sleepMs(20);
+        }
+    }
+
     /// The bells, now `link`'s.
     fn handOver(self: *Rendezvous, link: *Link) void {
         self.lock();
         defer self.mu.unlock();
         link.bells = self.bells;
+        link.pulses = self.pulses;
         self.bells = @splat(.{});
+        self.pulses = @splat(.{});
     }
 
     fn close(self: *Rendezvous) void {
-        for (&self.bells) |*b| if (b.open()) {
+        for ([_]*[max_ranks]Bell{ &self.bells, &self.pulses }) |all| for (all) |*b| if (b.open()) {
             _ = std.c.close(b.fd);
             b.* = .{};
         };
@@ -2519,24 +2550,38 @@ fn waitForWorker(io: std.Io, cfg: Config) void {
     };
     cluster().joined.store(true, .release);
     log.info("[dist] {d} workers joined; they load their parts with {s}\n", .{ link.size - 1, std.fs.path.basename(cluster().group.?.model) });
-    watchLink(true, 0);
+    watchLink(true, link);
     watchWorker(link);
 }
 
-/// Ends this process once a kernel here has given up waiting for the link (`fence_inside.gaveUp`): the peer is alive but stuck, or the cable
-/// stands still, which no bell tells. The other Mac learns of it as of any end, by the bell that closes, or gives up by itself.
-fn watchLink(comptime coordinator: bool, rank: u32) void {
+/// Ends this process once a wait for the link is given up (`fence_inside.gaveUp`): by a kernel, or here because a peer is not heard
+/// any more while an exchange hangs (`pulse.zig`). The peer is alive but stuck, or the cable stands still, which no bell tells.
+/// The other Mac learns of it as of any end, by the bell that closes, or gives up by itself.
+fn watchLink(comptime coordinator: bool, link: *const Link) void {
     if (fence_inside.counts() == null) return;
     const watch = struct {
-        fn run(r: u32) void {
-            while (!fence_inside.gaveUp()) crt.sleepMs(100);
+        fn run(r: u32, beats: pulse.Pulse) void {
+            var p = beats;
+            const stands = pulse.watch(&p);
             if (cluster().stopping.load(.acquire)) return;
-            log.err("[dist] the link stood still: a launch on rank {d} waited {f} for a sum of the two Macs and gave up. Nothing behind it is used or sent; this process ends, and the other Mac's with it\n", .{ r, fence_inside.Limit{} });
+            const end = "Nothing behind it is used or sent; this process ends, and the other Mac's with it";
+            if (stands) |s| {
+                log.err("[dist] the link stood still: rank {d} was not heard for {d} ms with an exchange under way, so rank {d} gave up its waits. " ++ end ++ "\n", .{ s.rank, s.ms, r });
+            } else if (fence_inside.cause() == .stopped) {
+                log.err("[dist] the link stood still: rank {d}'s own process was stopped for {d} ms while a launch waited for it, and the launch gave up. " ++ end ++ "\n", .{ r, p.slept });
+            } else if (p.hung) |ms| {
+                log.err("[dist] the link stood still: a launch on rank {d} gave up its wait for a sum of the two Macs after {f}, {d} ms into the exchange. " ++ end ++ "\n", .{ r, fence_inside.Limit{}, ms });
+            } else {
+                log.err("[dist] the link stood still: a launch on rank {d} gave up its wait for a sum of the two Macs after {f}, with no exchange under way. " ++ end ++ "\n", .{ r, fence_inside.Limit{} });
+            }
             // The worker is compiled in a unit of its own, which has no scheduler to end requests in.
             if (coordinator) leaveGroup("DistLinkStalled") else std.process.exit(1);
         }
     }.run;
-    if (std.Thread.spawn(.{ .stack_size = 1 << 18 }, watch, .{rank})) |t| t.detach() else |err| log.warn("[dist] nobody watches for a link that stands still ({s})\n", .{@errorName(err)});
+    var beats: pulse.Pulse = .{};
+    for (link.pulses, 0..) |b, k| if (b.open()) beats.add(b.fd, @intCast(k));
+    if (beats.n + 1 < if (coordinator) link.size else 2) log.warn("[dist] no heartbeat from every other Mac: one that stands still is noticed only by the kernels that wait\n", .{});
+    if (std.Thread.spawn(.{ .stack_size = 1 << 18 }, watch, .{ link.rank, beats })) |t| t.detach() else |err| log.warn("[dist] nobody watches for a link that stands still ({s})\n", .{@errorName(err)});
 }
 
 /// Rank 0 without its group: the requests in flight end by `name`, then the process, for the app (or a supervisor) to pair again.
@@ -2726,7 +2771,7 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
     // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
     if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
-    watchLink(false, link.rank);
+    watchLink(false, &link);
     // The host rings when it reads the hello, which it does when it first loads the model.
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
@@ -4869,6 +4914,10 @@ test "dist N-rank: rank 0 files each worker's bell under the rank it names, and 
     const w1b = Bell.connect(coord, 1);
     defer _ = std.c.close(w1b.fd);
     _ = std.c.close(w1.fd);
+    // A heartbeat's connection is filed beside the bell and counts as none.
+    const beats = Bell.connect(coord, 2 | Bell.pulse_bit);
+    defer _ = std.c.close(beats.fd);
+    try std.testing.expect(rv.waitAll(300) == false);
     const w2 = Bell.connect(coord, 2);
     defer _ = std.c.close(w2.fd);
     try std.testing.expect(rv.waitAll(3000));
@@ -4881,6 +4930,10 @@ test "dist N-rank: rank 0 files each worker's bell under the rank it names, and 
     defer for (1..4) |k| {
         _ = std.c.close(link.bells[k].fd);
     };
+    try std.testing.expectEqual(@as(u32, 0b0100), bellMask(&link.pulses, 4));
+    defer _ = std.c.close(link.pulses[2].fd);
+    try beats.ring();
+    try std.testing.expectEqual(Bell.msg_byte, try link.pulses[2].wait());
     try link.bells[1].ring();
     try std.testing.expectEqual(Bell.msg_byte, try w1b.wait());
     try link.bells[3].pipe();

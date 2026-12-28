@@ -40,19 +40,23 @@ inline void mlxserve_waited(device uint* wait, uint value, device uint* late, ui
 }
 // One thread a group, then `threadgroup_barrier(mem_device)` and `mlxserve_fence_system()` in every thread. After `late[64]` looks
 // (0: never) it gives up and says so in `late[0]`, for good: all other waits end then too, their values are void, and the CPU, which
-// looks there before it sends or reads anything, stops. Both words are looked at only in every 1,024th look at a value not there.
+// looks there before it sends or reads anything, stops. So it does when the host's beat, `late[65]`, stays the same for `late[66]`
+// looks: this process is stopped (0: nobody beats). All these words are looked at only in every 1,024th look at a value not there.
 inline void mlxserve_wait(device uint* wait, uint value, device uint* late) {
   if (value == 0) return;
   volatile coherent(system) device uint* late_words = (volatile coherent(system) device uint*)late;
-  uint n = 1;
+  uint n = 1, beat = 0, since = 0;
   for (;; ++n) {
     mlxserve_fence_system();
     if (*(const volatile coherent(system) device uint*)wait >= value) break;
     if ((n & 1023u) != 0) continue;
     if (late_words[0] != 0) return;
+    const uint now = late_words[65];
+    if (now == 0 || now != beat) beat = now, since = n;
     const uint limit = late_words[64];
-    if (limit == 0 || n < limit) continue;
-    late_words[0] = 1;
+    const bool stopped = n - since >= late_words[66] && now != 0;
+    if (!stopped && (limit == 0 || n < limit)) continue;
+    late_words[0] = stopped ? 3 : 1;
     break;
   }
   // Behind the look that saw the value: what the CPU wrote before it comes first for the whole group, not for this thread alone.

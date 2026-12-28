@@ -1,0 +1,366 @@
+A wait of the GPU for the CPU's stream ends when the value cannot come any more, whichever launch waits. Before, only the
+kernels of mlx-metal-fence-inside.patch had a limit; MLX's own `fence_wait` looked at nothing but its value.
+
+- `fence_wait` becomes `fence_wait_late` (a new name: a metallib without it fails at the first wait). It has no limit of its
+  own, so a slow drive never trips it. In every 1,024th look it also reads the words that all waiting kernels share, and
+  ends without the value once word 0 is set.
+- Word 0 says why: 1 a kernel's limit, 2 the host (`mlx_metal_fence_inside_give_up()`), 3 a kernel saw that this process
+  stopped: `mlx_metal_fence_inside_beat(uint32_t looks)`, called again and again by a thread of its own, raises word 65; if that
+  stays the same for `looks` looks (word 66), nobody is left who could write the value or word 0. Without calls: never.
+  `mlx_metal_fence_inside_cause()` reads it.
+- Nothing behind such a wait is handed out: `array::is_available` is false from then on, and `array::wait` checks before it
+  marks an array as available. A receive checks too, as all other exchanges do.
+- `mlx_jaccl_exchanges(uint64_t* begun, uint64_t* ended)`: one is under way while the two differ.
+
+Applies behind mlx-metal-fence-inside.patch.
+
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index deba198..d751b3e 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -128,6 +128,10 @@ void array::detach() {
+ }
+ 
+ bool array::is_available() const {
++  // Behind a wait that was given up nothing is handed out, see Fence.
++  if (Fence::given_up()) {
++    return false;
++  }
+   if (status() == Status::available) {
+     return true;
+   } else if (
+@@ -144,11 +148,12 @@ void array::wait() {
+   if (!is_available()) {
+     if (event().valid()) {
+       event().wait();
++      Fence::check_given_up();
+       detach_event();
+     }
++    Fence::check_given_up();
+     set_status(Status::available);
+   }
+-  Fence::check_given_up();
+ }
+ 
+ void array::eval() {
+diff --git a/mlx/backend/cuda/fence.cpp b/mlx/backend/cuda/fence.cpp
+index 80a4df4..2d1aa1a 100644
+--- a/mlx/backend/cuda/fence.cpp
++++ b/mlx/backend/cuda/fence.cpp
+@@ -65,5 +65,8 @@ uint32_t Fence::update(Stream s, const array& a, bool cross_device) {
+ }
+ 
+ void Fence::check_given_up() {}
++bool Fence::given_up() {
++  return false;
++}
+ 
+ } // namespace mlx::core
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 33800c3..d98a520 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -21,13 +21,18 @@ namespace {
+ std::atomic<uint64_t> waited_inside{0};
+ std::atomic<uint64_t> rung_inside{0};
+ 
+-// Words that all waiting kernels share. Word 0: one has given up, for good.
++// Words that all waiting kernels share. Word 0: one has given up, for good; 1:
++// at its limit, 2: the host said so, 3: this process had stopped (no beat).
+ // Word `limit_word`: after so many looks one gives up, 0 for never. Kernels
+ // look at both only while they wait. From `long_word`: the most looks that one
+ // needed, and how many took over 10, 100 and 500 ms; only a kernel that needed
+ // more than 1,024 looks writes there.
+ std::atomic<std::atomic_uint*> late_words{nullptr};
+ constexpr int limit_word = 64;
++// Raised by a thread of the host while it runs, 0 where none does; and how many
++// looks at an unchanged one mean that the whole process stands.
++constexpr int beat_word = 65;
++constexpr int beat_limit_word = 66;
+ constexpr int long_word = 128;
+ constexpr int long_words = 4;
+ // No limit for the first arrays: a process may still compile kernels while the
+@@ -43,6 +48,8 @@ const MTL::Buffer* late_buffer() {
+         static_cast<MTL::Buffer*>(d->buffer().ptr())->contents());
+     words[0] = 0;
+     words[limit_word] = 0;
++    words[beat_word] = 0;
++    words[beat_limit_word] = 0;
+     for (int i = 0; i < long_words; i++) {
+       words[long_word + i] = 0;
+     }
+@@ -244,9 +251,17 @@ void CustomKernel::eval_gpu(
+ 
+ namespace mlx::core {
+ 
+-void Fence::check_given_up() {
++const void* Fence::late_words() {
++  return fast::late_buffer();
++}
++
++bool Fence::given_up() {
+   auto* words = fast::late_words.load();
+-  if (words && words[0] != 0) {
++  return words && words[0] != 0;
++}
++
++void Fence::check_given_up() {
++  if (given_up()) {
+     throw std::runtime_error(
+         "[fence] A kernel waited too long for the CPU's stream and gave up: "
+         "the link to the other process stands still. All values behind it are "
+@@ -267,8 +282,39 @@ mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung) {
+ // Whether a waiting kernel has given up, see Fence::check_given_up.
+ extern "C" __attribute__((visibility("default"))) bool
+ mlx_metal_fence_inside_given_up() {
++  return mlx::core::Fence::given_up();
++}
++
++// Why: 0 none has, 1 a kernel's limit, 2 mlx_metal_fence_inside_give_up, 3 a
++// kernel saw that this process had stopped.
++extern "C" __attribute__((visibility("default"))) uint32_t
++mlx_metal_fence_inside_cause() {
+   auto* words = mlx::core::fast::late_words.load();
+-  return words && words[0] != 0;
++  return words ? words[0].load() : 0;
++}
++
++// The host knows that a value will not come: every kernel that waits ends, and
++// everything behind it fails as if a kernel had given up.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_fence_inside_give_up() {
++  mlx::core::fast::late_buffer();
++  uint32_t none = 0;
++  mlx::core::fast::late_words.load()[0].compare_exchange_strong(none, 2);
++}
++
++// To be called every 100 ms or so by a thread that does nothing else, for as
++// long as the process lives: a kernel that waits while the calls stop for
++// `looks` looks gives up. 0: it never does.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_fence_inside_beat(uint32_t looks) {
++  mlx::core::fast::late_buffer();
++  auto* words = mlx::core::fast::late_words.load();
++  words[mlx::core::fast::beat_limit_word] = looks;
++  if (looks == 0) {
++    words[mlx::core::fast::beat_word] = 0;
++  } else if (++words[mlx::core::fast::beat_word] == 0) {
++    words[mlx::core::fast::beat_word] = 1;
++  }
+ }
+ 
+ // The longest waits since the last call: the most looks a kernel needed, 0 for
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index 4c03b70..22a2311 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -106,12 +106,14 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   // output starts before this one is done
+   compute_encoder.register_output_array(x);
+ 
+-  auto kernel = d.get_kernel("fence_wait");
++  auto kernel = d.get_kernel("fence_wait_late");
+   MTL::Size kernel_dims = MTL::Size(1, 1, 1);
+   compute_encoder.set_compute_pipeline_state(kernel);
+ 
+   compute_encoder.set_buffer(f.buffer(), 0);
+   compute_encoder.set_bytes(value, 1);
++  compute_encoder.set_buffer(
++      static_cast<const MTL::Buffer*>(Fence::late_words()), 2);
+   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+   if (!in_place) {
+     compute_encoder.end_encoding(true);
+diff --git a/mlx/backend/metal/kernels/fence.metal b/mlx/backend/metal/kernels/fence.metal
+index ef9ffec..4b21d5e 100644
+--- a/mlx/backend/metal/kernels/fence.metal
++++ b/mlx/backend/metal/kernels/fence.metal
+@@ -66,11 +66,18 @@ constexpr constant metal::thread_scope thread_scope_system =
+   }
+ }
+ 
+-// single thread kernel to spin wait for timestamp value
+-[[kernel]] void fence_wait(
++// single thread kernel to spin wait for timestamp value. Every 1,024th look also
++// goes to the words of `late` (Fence::late_words): it ends without the value once
++// word 0 is set, and sets it itself when the process that should write the value
++// has stopped, which shows in a beat (word 65) that stays the same for word 66
++// looks. A process that beats may take any time.
++[[kernel]] void fence_wait_late(
+     volatile coherent(system) device uint* timestamp [[buffer(0)]],
+-    constant uint& value [[buffer(1)]]) {
+-  while (1) {
++    constant uint& value [[buffer(1)]],
++    volatile coherent(system) device uint* late [[buffer(2)]]) {
++  uint beat = 0;
++  uint since = 0;
++  for (uint n = 1;; n++) {
+     metal::atomic_thread_fence(
+         metal::mem_flags::mem_device,
+         metal::memory_order_seq_cst,
+@@ -78,5 +85,23 @@ constexpr constant metal::thread_scope thread_scope_system =
+     if (timestamp[0] >= value) {
+       break;
+     }
++    if ((n & 1023u) != 0) {
++      continue;
++    }
++    if (late[0] != 0) {
++      break;
++    }
++    const uint now = late[65];
++    if (now == 0 || now != beat) {
++      beat = now;
++      since = n;
++    } else if (n - since >= late[66]) {
++      late[0] = 3;
++      metal::atomic_thread_fence(
++          metal::mem_flags::mem_device,
++          metal::memory_order_seq_cst,
++          metal::thread_scope_system);
++      break;
++    }
+   }
+ }
+diff --git a/mlx/backend/no_gpu/fence.cpp b/mlx/backend/no_gpu/fence.cpp
+index 7d9212a..07add28 100644
+--- a/mlx/backend/no_gpu/fence.cpp
++++ b/mlx/backend/no_gpu/fence.cpp
+@@ -31,5 +31,8 @@ uint32_t Fence::update(Stream s, const array&, bool) {
+ }
+ 
+ void Fence::check_given_up() {}
++bool Fence::given_up() {
++  return false;
++}
+ 
+ } // namespace mlx::core
+diff --git a/mlx/distributed/jaccl/jaccl.cpp b/mlx/distributed/jaccl/jaccl.cpp
+index 300d1d0..9306070 100644
+--- a/mlx/distributed/jaccl/jaccl.cpp
++++ b/mlx/distributed/jaccl/jaccl.cpp
+@@ -10,6 +10,7 @@
+ #include <jaccl/group.h>
+ #include <jaccl/jaccl.h>
+ 
++#include <atomic>
+ #include <optional>
+ #include <sstream>
+ 
+@@ -57,6 +58,23 @@ int dtype_to_jaccl_dtype(Dtype dt) {
+   }
+ }
+ 
++std::atomic<uint64_t> exchanges_begun{0};
++std::atomic<uint64_t> exchanges_ended{0};
++
++// Around each exchange with another process, on the thread that runs it. None
++// begins once a kernel has given up its wait: what it would send is void.
++struct Exchange {
++  Exchange() {
++    Fence::check_given_up();
++    exchanges_begun++;
++  }
++  ~Exchange() {
++    exchanges_ended++;
++  }
++  Exchange(const Exchange&) = delete;
++  Exchange& operator=(const Exchange&) = delete;
++};
++
+ /**
+  * Adapter that wraps a standalone jaccl::Group to implement
+  * MLX's distributed::detail::GroupImpl interface.
+@@ -89,7 +107,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->all_sum(in_ptr, out_ptr, n_bytes, dtype);
+       if (group_->keeps_awake()) {
+         spin_hook() = [last = std::weak_ptr(group_)] {
+@@ -109,7 +127,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->all_max(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
+@@ -123,7 +141,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->all_min(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
+@@ -136,7 +154,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->all_gather(in_ptr, out_ptr, n_bytes);
+     });
+   }
+@@ -147,7 +165,7 @@ class JACCLGroup : public GroupImpl {
+     auto& encoder = cpu::get_command_encoder(stream);
+     encoder.set_input_array(input);
+     encoder.dispatch([data, n_bytes, dst, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->send(data, n_bytes, dst);
+     });
+   }
+@@ -157,8 +175,10 @@ class JACCLGroup : public GroupImpl {
+     size_t n_bytes = out.nbytes();
+     auto& encoder = cpu::get_command_encoder(stream);
+     encoder.set_output_array(out);
+-    encoder.dispatch(
+-        [data, n_bytes, src, this]() { group_->recv(data, n_bytes, src); });
++    encoder.dispatch([data, n_bytes, src, this]() {
++      Exchange exchange;
++      group_->recv(data, n_bytes, src);
++    });
+   }
+ 
+   void sum_scatter(const array& input, array& output, Stream stream) override {
+@@ -170,7 +190,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
+-      Fence::check_given_up();
++      Exchange exchange;
+       group_->sum_scatter(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
+@@ -206,3 +226,11 @@ std::shared_ptr<GroupImpl> init(bool strict, AllGatherFactory factory) {
+ }
+ 
+ } // namespace mlx::core::distributed::jaccl
++
++// Exchanges with other processes that began and that ended, also by an error:
++// one is under way while the two differ.
++extern "C" __attribute__((visibility("default"))) void
++mlx_jaccl_exchanges(uint64_t* begun, uint64_t* ended) {
++  *ended = mlx::core::distributed::jaccl::exchanges_ended.load();
++  *begun = mlx::core::distributed::jaccl::exchanges_begun.load();
++}
+diff --git a/mlx/fence.h b/mlx/fence.h
+index 97cc9b4..251e47a 100644
+--- a/mlx/fence.h
++++ b/mlx/fence.h
+@@ -48,6 +48,10 @@ class Fence {
+    * sent any more. It stays so until the process ends.
+    */
+   static void check_given_up();
++  static bool given_up();
++
++  /* The words that every waiting kernel looks at (Metal only). */
++  static const void* late_words();
+ 
+  private:
+   std::shared_ptr<void> fence_;

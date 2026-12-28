@@ -4,6 +4,7 @@
 //! A text that names a fence and does not serve it would hang the pair or read too early: build every such kernel behind `check`.
 const std = @import("std");
 const kernelSource = @import("../../mlx/kernels.zig").source;
+const crt = @import("../util/crt.zig");
 const mlx = @import("../../mlx/ffi.zig");
 
 /// Goes before the kernel's own header.
@@ -37,14 +38,55 @@ pub fn gaveUp() bool {
     return f();
 }
 
-/// What a wait that gives up has lasted, for a log line with `{f}`. The patch's own number, unless the variable sets another. The first
-/// 2,000 waits of a process have no limit: its peer may still compile its kernels, which takes seconds, and Metal ends a launch that
-/// stands for about 5 s anyway, so that no useful limit fits between.
+/// Why a wait was given up: by a kernel at its limit, by the host (`giveUp`), or by a kernel that saw this process stopped (`beat`).
+pub const Cause = enum(u32) { none = 0, limit = 1, host = 2, stopped = 3, _ };
+
+pub fn cause() Cause {
+    const f = fromMlx(fn () callconv(.c) u32, "mlx_metal_fence_inside_cause") orelse return .none;
+    return @fromBackingInt(f());
+}
+
+/// The host knows that a value will not come: every kernel that waits for the CPU ends, MLX's own (`fence_wait_late`) as well, and what is
+/// behind them fails as behind a kernel's own limit.
+pub fn giveUp() void {
+    if (fromMlx(fn () callconv(.c) void, "mlx_metal_fence_inside_give_up")) |f| f();
+}
+
+/// This process runs. Once called it has to be called again within the limit, by a thread that does nothing else: a kernel that waits takes a
+/// beat that stands still for a process that is stopped, and gives up. MLX's own waits have no other limit, so a slow drive never trips one.
+pub fn beat() void {
+    beatFor(Limit.looks());
+}
+
+/// `beat` with a limit in looks. 0: nobody beats, and no kernel looks for it.
+fn beatFor(looks: u32) void {
+    if (fromMlx(fn (u32) callconv(.c) void, "mlx_metal_fence_inside_beat")) |f| f(looks);
+}
+
+/// How many exchanges with other processes began and ended: one is under way while the two differ.
+pub fn exchanges() [2]u64 {
+    const f = fromMlx(fn (*u64, *u64) callconv(.c) void, "mlx_jaccl_exchanges") orelse return .{ 0, 0 };
+    var n: [2]u64 = undefined;
+    f(&n[0], &n[1]);
+    return n;
+}
+
+/// How many looks a wait may take, for a log line with `{f}`. The patch's own number, unless the variable sets another. The first
+/// 2,000 waits of a process have no limit of their own: its peer may still compile its kernels, which takes seconds. They end when the
+/// peer is not heard any more (`giveUp`) or this process is stopped (`beat`).
 pub const Limit = struct {
-    pub fn format(_: Limit, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn looks() u32 {
         const set = std.c.getenv("MLX_METAL_FENCE_INSIDE_LOOKS");
-        const looks = if (set) |t| std.fmt.parseInt(u32, std.mem.span(t), 10) catch 6_500_000 else 6_500_000;
-        try w.print("{d} looks, about {d:.1} s", .{ looks, (Longest{ .looks = looks, .over = @splat(0) }).ms() / 1e3 });
+        return if (set) |t| std.fmt.parseInt(u32, std.mem.span(t), 10) catch 6_500_000 else 6_500_000;
+    }
+
+    /// How long the host lets a silent peer hold an exchange: the looks at 0.41 us. A kernel may look faster and end sooner. 0: never.
+    pub fn ms() i64 {
+        return @intFromFloat((Longest{ .looks = looks(), .over = @splat(0) }).ms());
+    }
+
+    pub fn format(_: Limit, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{d} looks", .{looks()});
     }
 };
 
@@ -152,7 +194,7 @@ const testing = std.testing;
 test "fence inside: the limit's words name the patch's number" {
     if (std.c.getenv("MLX_METAL_FENCE_INSIDE_LOOKS") != null) return error.SkipZigTest;
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("6500000 looks, about 2.7 s", try std.fmt.bufPrint(&buf, "{f}", .{Limit{}}));
+    try testing.expectEqualStrings("6500000 looks", try std.fmt.bufPrint(&buf, "{f}", .{Limit{}}));
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
@@ -500,4 +542,184 @@ test "fence inside: a long wait is counted once; a kernel whose sum does not com
         _ = mlx.takeError(&text);
         try mlx.check(mlx.mlx_synchronize(cpu));
     }
+}
+
+/// A sum on the CPU's stream that comes late by itself: whatever a test plants, no launch that waits for it stands longer than that.
+const Late = struct {
+    held: Held = .{},
+    cpu: mlx.mlx_stream,
+    zeros: mlx.mlx_array,
+    /// Of one sort.
+    one_ns: i64,
+    wait: mlx.mlx_fast_metal_kernel,
+
+    const n = 5120;
+
+    fn init() !Late {
+        _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+        if (counts() == null) return error.MlxWithoutThePatch;
+        var l: Late = .{ .cpu = mlx.mlx_default_cpu_stream_new(), .zeros = mlx.mlx_array_new(), .one_ns = 0, .wait = try Kernels.make("fence_inside_late_sum", &.{ "x", "z" }, &.{"y"}, wait_text) };
+        try mlx.check(mlx.mlx_zeros(&l.zeros, &[_]c_int{1 << 22}, 1, .uint16, l.cpu));
+        try evalAll(&.{l.zeros});
+        const t0 = nanos();
+        try evalAll(&.{try l.sorted(2)});
+        l.one_ns = @max(1, @divTrunc(nanos() - t0, 2));
+        return l;
+    }
+
+    fn deinit(l: *Late) void {
+        _ = mlx.mlx_synchronize(l.cpu);
+        beatFor(0);
+        limit(0) catch {};
+        l.held.free();
+        _ = mlx.mlx_array_free(l.zeros);
+        _ = mlx.mlx_fast_metal_kernel_free(l.wait);
+        _ = mlx.mlx_stream_free(l.cpu);
+    }
+
+    fn sorted(l: *Late, k: usize) !mlx.mlx_array {
+        var x = l.zeros;
+        for (0..k) |_| {
+            var y = mlx.mlx_array_new();
+            const rc = mlx_sort(&y, x, l.cpu);
+            x = try l.held.keep(y);
+            try mlx.check(rc);
+        }
+        return x;
+    }
+
+    /// `x`, handed over by the CPU after `ms`.
+    fn sum(l: *Late, x: mlx.mlx_array, ms: i64) !mlx.mlx_array {
+        const k: usize = @intCast(std.math.clamp(@divTrunc(ms * std.time.ns_per_ms, l.one_ns) + 1, 1, 300));
+        var tail = mlx.mlx_array_new();
+        const rc = mlx.mlx_slice(&tail, try l.sorted(k), &[_]c_int{0}, 1, &[_]c_int{n}, 1, &[_]c_int{1}, 1, l.cpu);
+        _ = try l.held.keep(tail);
+        try mlx.check(rc);
+        var y = mlx.mlx_array_new();
+        const rc_sum = mlx.mlx_add(&y, x, tail, l.cpu);
+        _ = try l.held.keep(y);
+        try mlx.check(rc_sum);
+        return y;
+    }
+
+    const Reader = enum { mlx, inside };
+
+    /// A launch that waits for `x`: behind MLX's own wait, or itself.
+    fn read(l: *Late, x: mlx.mlx_array, z: mlx.mlx_array, r: Reader) !mlx.mlx_array {
+        if (r == .inside) return l.held.keep(try Kernels.run(l.wait, &.{ x, z }, n, n, 256, 0));
+        var y = mlx.mlx_array_new();
+        const rc = mlx.mlx_add(&y, x, z, mlx.gpuStream());
+        _ = try l.held.keep(y);
+        try mlx.check(rc);
+        return y;
+    }
+
+    fn data(l: *Late) !mlx.mlx_array {
+        var v: [n]u16 = undefined;
+        for (&v, 0..) |*e, i| e.* = @truncate(i *% 40503);
+        return l.held.keep(mlx.mlx_array_new_data(&v, &[_]c_int{n}, 1, .uint16));
+    }
+
+    /// The evaluation fails long before the sum comes, for `why`, and nothing of it or behind it is handed out.
+    fn ends(l: *Late, y: mlx.mlx_array, x: mlx.mlx_array, why: Cause, what: []const u8) !void {
+        const from = nanos();
+        const failed = evalAll(&.{y});
+        const took = @divTrunc(nanos() - from, std.time.ns_per_ms);
+        std.debug.print("fence inside: {s}: ended after {d} ms\n", .{ what, took });
+        try testing.expectError(error.MlxError, failed);
+        var text: [512]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, mlx.takeError(&text) orelse "", "gave up") != null);
+        try testing.expectEqual(why, cause());
+        try testing.expect(took < 750);
+        var there = true;
+        try mlx.check(mlx._mlx_array_is_available(&there, y));
+        try testing.expect(!there);
+        const other = try l.read(x, x, .mlx);
+        try testing.expectError(error.MlxError, evalAll(&.{other}));
+        _ = mlx.takeError(&text);
+        // The GPU itself is free again: all launches of the broken evaluation end, which this waits for.
+        try mlx.check(mlx.mlx_synchronize(mlx.gpuStream()));
+        const free = @divTrunc(nanos() - from, std.time.ns_per_ms);
+        try testing.expect(free < 850);
+        try mlx.check(mlx.mlx_synchronize(l.cpu));
+    }
+};
+
+fn skips() bool {
+    return !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu();
+}
+
+test "fence inside: the host ends a wait that has no limit, MLX's own and a kernel's, and nothing behind it is handed out" {
+    if (skips()) return error.SkipZigTest;
+    var l = try Late.init();
+    defer l.deinit();
+    const x = try l.data();
+    for ([_]Late.Reader{ .mlx, .inside }) |r| {
+        try limit(0);
+        const y = try l.read(try l.sum(x, 1000), x, r);
+        const host = try std.Thread.spawn(.{}, struct {
+            fn run() void {
+                crt.sleepMs(300);
+                giveUp();
+            }
+        }.run, .{});
+        defer host.join();
+        try l.ends(y, x, .host, if (r == .mlx) "MLX's wait, the host's word" else "a kernel's wait, the host's word");
+    }
+}
+
+test "fence inside: a value that comes late is right behind MLX's own wait, whatever the kernels' limit, while the process beats" {
+    if (skips()) return error.SkipZigTest;
+    var l = try Late.init();
+    defer l.deinit();
+    const x = try l.data();
+    try limit(50_000); // 20 ms, for kernels that wait themselves
+    var stop: std.atomic.Value(bool) = .init(false);
+    const beats = try std.Thread.spawn(.{}, struct {
+        fn run(s: *std.atomic.Value(bool)) void {
+            while (!s.load(.acquire)) {
+                beatFor(500_000); // 200 ms without a beat
+                crt.sleepMs(20);
+            }
+        }
+    }.run, .{&stop});
+    defer {
+        stop.store(true, .release);
+        beats.join();
+    }
+    const y = try l.read(try l.sum(x, 600), x, .mlx);
+    const from = nanos();
+    try evalAll(&.{y});
+    const took = @divTrunc(nanos() - from, std.time.ns_per_ms);
+    std.debug.print("fence inside: MLX's wait took {d} ms and the value came\n", .{took});
+    try testing.expect(took > 300);
+    try testing.expect(!gaveUp());
+    for (try words(y), 0..) |v, i| try testing.expectEqual(@as(u16, @truncate(2 *% (i *% 40503))), v);
+}
+
+test "fence inside: a wait ends when this process beats no more, MLX's own and a kernel's without a limit" {
+    if (skips()) return error.SkipZigTest;
+    var l = try Late.init();
+    defer l.deinit();
+    const x = try l.data();
+    for ([_]Late.Reader{ .mlx, .inside }) |r| {
+        try limit(0);
+        const y = try l.read(try l.sum(x, 1000), x, r);
+        beatFor(500_000);
+        try l.ends(y, x, .stopped, if (r == .mlx) "MLX's wait, no beat" else "a kernel's wait, no beat");
+        beatFor(0);
+    }
+}
+
+test "fence inside: the limit of one launch ends MLX's wait in another" {
+    if (skips()) return error.SkipZigTest;
+    var l = try Late.init();
+    defer l.deinit();
+    const x = try l.data();
+    const first = try l.sum(x, 500);
+    const inside = try l.read(first, x, .inside);
+    // Its value comes behind the first one's: MLX's wait would stand for another 500 ms.
+    const y = try l.read(try l.sum(first, 500), inside, .mlx);
+    try limit(50_000);
+    try l.ends(y, x, .limit, "MLX's wait behind another launch's limit");
 }
