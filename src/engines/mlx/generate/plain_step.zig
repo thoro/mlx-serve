@@ -40,7 +40,7 @@ fn pickOf(gen: *const Generator) ?enum { greedy, sampled } {
 }
 
 /// Whether the request draws under the model's own mask and no other.
-fn modelsMask(gen: *const Generator) bool {
+pub fn modelsMask(gen: *const Generator) bool {
     const mask = if (gen.sampling.suppress_mask) |m| m.ctx else null;
     return mask == if (gen.xfm.suppress_mask) |m| m.ctx else null;
 }
