@@ -2211,12 +2211,17 @@ test "plugin native drafter: a model's own draws of sampled rounds are the host'
         // Past these a round is one row.
         oracle = .{ .want = want[0..9], .prompt_len = Ranks.prompt.len };
         for (asks, words) |ask, *ids| try p.alone(true, ask, &ids[0]);
+        // The load's mask once more, as a request's own.
+        var mask: [256]bool = @splat(false);
+        mask[Ranks.masked] = true;
+        const own = mlx.mlx_array_new_data(&mask, &.{mask.len}, 1, .bool_);
+        defer _ = mlx.mlx_array_free(own);
         // The third joins after two rounds.
         var s: [asks.len]*Slot = undefined;
         for (asks, &s, 0..) |ask, *x, k| if (k != 2) {
             x.* = try p.start(true, ask);
             // A request with a mask of its own is not the model's to draw.
-            if (way == .own_mask) x.*.legacy_gen.?.sampling.suppress_mask = null;
+            if (way == .own_mask) x.*.legacy_gen.?.sampling.suppress_mask = own;
         };
         for (0..2) |_| try p.tick();
         s[2] = try p.start(true, asks[2]);
@@ -2231,7 +2236,7 @@ test "plugin native drafter: a model's own draws of sampled rounds are the host'
             try testing.expectEqual(before, drawn_run);
         }
     }
-    for ([_]Way{ .drawn, .declined }) |way| for (said[@backingInt(way)], said[@backingInt(Way.split)]) |got, want| for (got, want) |x, y| try testing.expectEqualSlices(u32, &y, &x);
+    for ([_]Way{ .drawn, .declined, .own_mask }) |way| for (said[@backingInt(way)], said[@backingInt(Way.split)]) |got, want| for (got, want) |x, y| try testing.expectEqualSlices(u32, &y, &x);
     var unlike: usize = 0;
     for (said[@backingInt(Way.wrong)][0..3], said[@backingInt(Way.split)][0..3]) |got, want| unlike += @intFromBool(!std.mem.eql(u32, &got[0], &want[0]));
     try testing.expectEqual(3, unlike);
