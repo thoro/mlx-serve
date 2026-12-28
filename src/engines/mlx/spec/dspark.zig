@@ -476,8 +476,8 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         // A slot the controller sends plain rides the group on its one row.
         if (plans[i].kind == .plain) plans[i].drafts = 0;
         const ladder: ?*const spec_rounds.Ladder = if (gen.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
-        // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter (`nativeRound`).
-        const cap = if (plans[i].kind == .draft and !gen.dspark_stochastic) @min(nativeBlock(gen), budget) else plans[i].drafts;
+        // A block goes out whole and the drafter cuts it, sampled or not (`nativeRound`).
+        const cap = if (plans[i].kind == .draft) @min(nativeBlock(gen), budget) else plans[i].drafts;
         var ask: plugin_driver.RoundAsk = .{ .cap = cap, .stops = gen.dsparkStops(), .copy = plans[i].copy, .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{} };
         if (plans[i].kind == .draft and gen.dspark_stochastic) ask.law = .{ .temperature = gen.sampling.temperature, .seed = gen.prng.random().int(u64) };
         ctxs[i] = &gen.ctx;

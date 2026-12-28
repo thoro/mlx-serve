@@ -486,8 +486,8 @@ pub const Controller = struct {
         return copyChoice(&c.copy, suffix, len, &costs);
     }
 
-    /// Whether the drafter is asked for the next round. A lone request's asks it unless the rounds rest: the drafter knows
-    /// its block, so it and not the counts decides what the round reads.
+    /// Whether the drafter is asked for the next round: a lone request's asks it unless the rounds rest, one that shares its
+    /// round where the counts buy a row. The drafter knows its block, so it and not the counts decides what the round reads.
     pub fn asks(c: *const Controller, cap: u32) bool {
         if (c.shared) return c.drafted(cap).rows > 1;
         return !c.tab.resting and @min(cap, c.ladder.block) > 0;
@@ -501,7 +501,7 @@ pub const Controller = struct {
         const k = c.copied(suffix, copy_len);
         if (k.rows > 1 and (d.rows == 1 or k.rate() >= d.rate())) return .{ .kind = .copy, .drafts = k.rows - 1 };
         if (!c.asks(cap)) return .{ .kind = .plain };
-        return .{ .kind = .draft, .drafts = if (c.shared) d.rows - 1 else @min(cap, c.ladder.block) };
+        return .{ .kind = .draft, .drafts = @min(cap, c.ladder.block) };
     }
 };
 
@@ -905,6 +905,16 @@ test "Controller: a lone request leaves the choice of a block's rows to its draf
     try testing.expectEqual(Timing.Kind.draft, r.kind);
     try testing.expectEqual(@as(u32, 5), r.drafts);
     try testing.expectEqual(Timing.Kind.plain, c.choose(0, 0, 0).kind);
+}
+
+test "Controller: a request that shares its rounds leaves a block's rows to its drafter once the counts buy one" {
+    var c: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 }, .shared = true };
+    for (0..6) |_| c.observe(5, 2);
+    const rows = c.drafted(5).rows;
+    try testing.expect(rows > 1 and rows < 6);
+    const r = c.choose(5, 0, 0);
+    try testing.expectEqual(Timing.Kind.draft, r.kind);
+    try testing.expectEqual(@as(u32, 5), r.drafts);
 }
 
 test "Controller: a request that shares its rounds chooses by its counts alone" {
