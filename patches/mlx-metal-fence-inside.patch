@@ -3,17 +3,43 @@ place of the launch MLX puts before or behind it. The kernel says so in its text
 
 - `X_fence_wait` for an input X that a CPU stream makes: the kernel gets `const device uint* X_fence_wait`, the word to wait
   for, and `const constant uint& X_fence_wait_value`. MLX leaves its `fence_wait` out; all earlier kernels still finish first.
+  `device uint* X_fence_wait_late` is one buffer for all: after as many looks as its word 64 says (0: no limit) a kernel gives
+  up and sets word 0. Then all evaluations fail and JACCL sends nothing any more (`Fence::check_given_up`): values behind such
+  a wait are void. `MLX_METAL_FENCE_INSIDE_LOOKS` sets the limit, 3,700,000 looks, about 1.5 s at the 0.41 us a look takes on
+  an M5. The first 2,000 arrays have none: the other process may still compile its kernels.
 - `Y_fence_ring` for an output Y: `device uint* Y_fence_ring`, word 0 for the value and word 64 a zeroed counter, and
   `const constant uint& Y_fence_ring_value`. MLX leaves its update out. Each such array has a fence of its own: two kernels
   without a barrier between them end in any order, and one's value must not release the other's array.
 
 Value 0: this array does not cross here (or the fence is not in fast mode, or X would be copied first); the kernel does
 nothing and MLX orders its launches as before. Every other reader of the array keeps its own wait or barrier.
-`mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung)` counts the arrays that crossed so. Applies behind
+`mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung)` counts the arrays that crossed so,
+`bool mlx_metal_fence_inside_given_up()` says whether a kernel gave up, `mlx_metal_fence_inside_limit(uint32_t looks)` sets the
+limit and takes that back, for tests. Applies behind
 mlx-metal-fence-one-launch.patch.
 
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index cf49a0f..deba198 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -3,6 +3,7 @@
+ #include <unordered_map>
+ 
+ #include "mlx/array.h"
++#include "mlx/fence.h"
+ #include "mlx/ops.h"
+ #include "mlx/primitives.h"
+ #include "mlx/transforms.h"
+@@ -147,6 +148,7 @@ void array::wait() {
+     }
+     set_status(Status::available);
+   }
++  Fence::check_given_up();
+ }
+ 
+ void array::eval() {
 diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
-index 8d80ce1..228cfc4 100644
+index 8d80ce1..fd4580c 100644
 --- a/mlx/backend/common/custom_kernel.cpp
 +++ b/mlx/backend/common/custom_kernel.cpp
 @@ -1,6 +1,7 @@
@@ -44,7 +70,7 @@ index 8d80ce1..228cfc4 100644
  std::string write_signature(
      std::string func_name,
      const std::string& header,
-@@ -59,9 +73,32 @@ std::string write_signature(
+@@ -59,9 +73,35 @@ std::string write_signature(
      const std::vector<std::string>& output_names,
      const std::vector<Dtype>& output_dtypes,
      const std::vector<std::pair<std::string, TemplateArg>>& template_args,
@@ -72,6 +98,9 @@ index 8d80ce1..228cfc4 100644
 +  };
 +  for (int i : fence_waits) {
 +    fence_arg(input_names[i] + "_fence_wait", "const device");
++    attributes.push_back(
++        "  device uint* " + input_names[i] + "_fence_wait_late [[buffer(" +
++        std::to_string(fence_index++) + ")]]");
 +  }
 +  for (int i : fence_rings) {
 +    fence_arg(output_names[i] + "_fence_ring", "device");
@@ -79,7 +108,7 @@ index 8d80ce1..228cfc4 100644
    std::string kernel_source;
    kernel_source.reserve(header.size() + source.size() + 16384);
    kernel_source += header;
-@@ -252,6 +289,17 @@ CustomKernelFunction metal_kernel(
+@@ -252,6 +292,17 @@ CustomKernelFunction metal_kernel(
      std::get<2>(shape_info) = source.find(n + "_ndim") != std::string::npos;
      shape_infos.push_back(shape_info);
    }
@@ -97,7 +126,7 @@ index 8d80ce1..228cfc4 100644
    const std::vector<std::pair<std::string, std::string>> metal_attributes = {
        {"dispatch_quadgroups_per_threadgroup", "uint"},
        {"dispatch_simdgroups_per_threadgroup", "uint"},
-@@ -343,7 +391,9 @@ CustomKernelFunction metal_kernel(
+@@ -343,7 +394,9 @@ CustomKernelFunction metal_kernel(
            template_args,
            attributes,
            shape_infos,
@@ -108,7 +137,7 @@ index 8d80ce1..228cfc4 100644
  
        if (!template_args.empty()) {
          std::string template_def = kernel_name + write_template(template_args);
-@@ -381,7 +431,9 @@ CustomKernelFunction metal_kernel(
+@@ -381,7 +434,9 @@ CustomKernelFunction metal_kernel(
              std::vector<ScalarArg>{},
              false,
              0,
@@ -137,18 +166,32 @@ index c7c5658..4ee4abc 100644
  void CustomKernel::eval_gpu(
      const std::vector<array>& inputs,
      std::vector<array>& outputs) {
+diff --git a/mlx/backend/cuda/fence.cpp b/mlx/backend/cuda/fence.cpp
+index 1b29044..80a4df4 100644
+--- a/mlx/backend/cuda/fence.cpp
++++ b/mlx/backend/cuda/fence.cpp
+@@ -64,4 +64,6 @@ uint32_t Fence::update(Stream s, const array& a, bool cross_device) {
+   return f.count;
+ }
+ 
++void Fence::check_given_up() {}
++
+ } // namespace mlx::core
 diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
-index 06162a9..1d9f78e 100644
+index 06162a9..bbaf12a 100644
 --- a/mlx/backend/metal/custom_kernel.cpp
 +++ b/mlx/backend/metal/custom_kernel.cpp
-@@ -6,10 +6,54 @@
+@@ -5,11 +5,89 @@
+ #include "mlx/backend/metal/jit/includes.h"
  #include "mlx/backend/metal/utils.h"
  #include "mlx/fast_primitives.h"
- 
++#include "mlx/fence.h"
++#include "mlx/utils.h"
++
 +#include <algorithm>
 +#include <atomic>
 +#include <utility>
-+
+ 
  #include <fmt/format.h>
  
  namespace mlx::core::fast {
@@ -157,6 +200,38 @@ index 06162a9..1d9f78e 100644
 +
 +std::atomic<uint64_t> waited_inside{0};
 +std::atomic<uint64_t> rung_inside{0};
++
++// Two words that all waiting kernels share. Word 0: one has given up, for good.
++// Word `limit_word`: after so many looks one gives up, 0 for never. Kernels
++// look at both only while they wait.
++std::atomic<std::atomic_uint*> late_words{nullptr};
++constexpr int limit_word = 64;
++// No limit for the first arrays: a process may still compile kernels while the
++// other one waits for it.
++constexpr uint64_t first_waits = 2000;
++
++const MTL::Buffer* late_buffer() {
++  // Kept to the end of the process, as kernels may still run then.
++  static auto* data = [] {
++    auto* d = new allocator::Data(
++        allocator::malloc((limit_word + 1) * sizeof(uint32_t)));
++    auto* words = static_cast<std::atomic_uint*>(
++        static_cast<MTL::Buffer*>(d->buffer().ptr())->contents());
++    words[0] = 0;
++    words[limit_word] = 0;
++    late_words = words;
++    return d;
++  }();
++  return static_cast<const MTL::Buffer*>(data->buffer().ptr());
++}
++
++// A look takes 0.41 us on an M5, alone or beside other work, 0.25
++// to 0.51 at the ends: 1.5 s, 0.9 to 1.9.
++uint32_t usual_limit() {
++  static const uint32_t looks =
++      std::max(0, config::get("MLX_METAL_FENCE_INSIDE_LOOKS", 3'700'000));
++  return looks;
++}
 +
 +} // namespace
 +
@@ -196,7 +271,7 @@ index 06162a9..1d9f78e 100644
  void CustomKernel::eval_gpu(
      const std::vector<array>& inputs,
      std::vector<array>& outputs) {
-@@ -19,6 +63,9 @@ void CustomKernel::eval_gpu(
+@@ -19,6 +97,9 @@ void CustomKernel::eval_gpu(
  
    auto& s = stream();
  
@@ -206,7 +281,7 @@ index 06162a9..1d9f78e 100644
    std::vector<array> copies;
  
    for (auto& out : outputs) {
-@@ -53,6 +100,10 @@ void CustomKernel::eval_gpu(
+@@ -53,6 +134,10 @@ void CustomKernel::eval_gpu(
        lib_name, compile_options_, [this] { return metal::utils() + source_; });
    auto kernel = d.get_kernel(name_, lib);
    auto& compute_encoder = metal::get_command_encoder(s);
@@ -217,7 +292,7 @@ index 06162a9..1d9f78e 100644
    compute_encoder.set_compute_pipeline_state(kernel);
    int index = 0;
    for (int i = 0; i < checked_inputs.size(); i++) {
-@@ -81,6 +132,37 @@ void CustomKernel::eval_gpu(
+@@ -81,6 +166,38 @@ void CustomKernel::eval_gpu(
      index++;
    }
  
@@ -240,6 +315,7 @@ index 06162a9..1d9f78e 100644
 +      compute_encoder.set_input_array(checked_inputs[i], index++);
 +    }
 +    compute_encoder.set_bytes(h ? h->value : 0u, index++);
++    compute_encoder.set_buffer(late_buffer(), index++);
 +  }
 +  for (int i : fence_rings_) {
 +    auto h = held(held_rings, i);
@@ -255,12 +331,17 @@ index 06162a9..1d9f78e 100644
    const auto [tx, ty, tz] = threadgroup_;
    auto tg_size = tx * ty * tz;
    auto max_tg_size = kernel->maxTotalThreadsPerThreadgroup();
-@@ -99,6 +181,22 @@ void CustomKernel::eval_gpu(
+@@ -99,6 +216,58 @@ void CustomKernel::eval_gpu(
    compute_encoder.dispatch_threads(grid_dims, group_dims);
  
    compute_encoder.add_temporaries(std::move(copies));
 +
-+  waited_inside += held_waits.size();
++  if (!held_waits.empty()) {
++    const auto before = waited_inside.fetch_add(held_waits.size());
++    if (before < first_waits && before + held_waits.size() >= first_waits) {
++      late_words.load()[limit_word] = usual_limit();
++    }
++  }
 +  rung_inside += held_rings.size();
 +  if (!held_waits.empty() || !held_rings.empty()) {
 +    compute_encoder.get_command_buffer()->addCompletedHandler(
@@ -271,6 +352,20 @@ index 06162a9..1d9f78e 100644
  
  } // namespace mlx::core::fast
 +
++namespace mlx::core {
++
++void Fence::check_given_up() {
++  auto* words = fast::late_words.load();
++  if (words && words[0] != 0) {
++    throw std::runtime_error(
++        "[fence] A kernel waited too long for the CPU's stream and gave up: "
++        "the link to the other process stands still. All values behind it are "
++        "void.");
++  }
++}
++
++} // namespace mlx::core
++
 +// How many arrays crossed with their kernel waiting or ringing itself since the
 +// process began. An MLX without this name has no such kernels.
 +extern "C" __attribute__((visibility("default"))) void
@@ -278,11 +373,28 @@ index 06162a9..1d9f78e 100644
 +  *waited = mlx::core::fast::waited_inside.load();
 +  *rung = mlx::core::fast::rung_inside.load();
 +}
++
++// Whether a waiting kernel has given up, see Fence::check_given_up.
++extern "C" __attribute__((visibility("default"))) bool
++mlx_metal_fence_inside_given_up() {
++  auto* words = mlx::core::fast::late_words.load();
++  return words && words[0] != 0;
++}
++
++// For tests: from now on kernels give up after `looks`, 0 for never, and none
++// has yet.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_fence_inside_limit(uint32_t looks) {
++  mlx::core::fast::late_buffer();
++  auto* words = mlx::core::fast::late_words.load();
++  words[mlx::core::fast::limit_word] = looks;
++  words[0] = 0;
++}
 diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
-index 8398584..368fcdc 100644
+index 19c2855..4c03b70 100644
 --- a/mlx/backend/metal/fence.cpp
 +++ b/mlx/backend/metal/fence.cpp
-@@ -43,8 +43,10 @@ struct FenceImpl {
+@@ -41,8 +41,10 @@ struct FenceImpl {
      if (!use_fast) {
        event = std::make_unique<Event>(stream);
      } else {
@@ -294,7 +406,7 @@ index 8398584..368fcdc 100644
      }
    }
  
-@@ -66,6 +68,11 @@ Fence::Fence(Stream stream) {
+@@ -64,6 +66,11 @@ Fence::Fence(Stream stream) {
    fence_ = std::make_shared<FenceImpl>(stream);
  }
  
@@ -306,6 +418,17 @@ index 8398584..368fcdc 100644
  void Fence::wait(Stream stream, const array& x, uint32_t value) {
    auto& f = *static_cast<FenceImpl*>(fence_.get());
  
+diff --git a/mlx/backend/no_gpu/fence.cpp b/mlx/backend/no_gpu/fence.cpp
+index 2e02703..7d9212a 100644
+--- a/mlx/backend/no_gpu/fence.cpp
++++ b/mlx/backend/no_gpu/fence.cpp
+@@ -30,4 +30,6 @@ uint32_t Fence::update(Stream s, const array&, bool) {
+   return f.count;
+ }
+ 
++void Fence::check_given_up() {}
++
+ } // namespace mlx::core
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
 index 5ff33d9..0d7c266 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
@@ -323,6 +446,71 @@ index 5ff33d9..0d7c266 100644
  } // namespace fast
  
  namespace distributed {
+diff --git a/mlx/distributed/jaccl/jaccl.cpp b/mlx/distributed/jaccl/jaccl.cpp
+index bf044e1..300d1d0 100644
+--- a/mlx/distributed/jaccl/jaccl.cpp
++++ b/mlx/distributed/jaccl/jaccl.cpp
+@@ -4,6 +4,7 @@
+ #include "mlx/backend/cpu/encoder.h"
+ #include "mlx/distributed/distributed_impl.h"
+ #include "mlx/dtype_utils.h"
++#include "mlx/fence.h"
+ #include "mlx/spin_hook.h"
+ 
+ #include <jaccl/group.h>
+@@ -88,6 +89,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
++      Fence::check_given_up();
+       group_->all_sum(in_ptr, out_ptr, n_bytes, dtype);
+       if (group_->keeps_awake()) {
+         spin_hook() = [last = std::weak_ptr(group_)] {
+@@ -107,6 +109,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
++      Fence::check_given_up();
+       group_->all_max(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
+@@ -120,6 +123,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
++      Fence::check_given_up();
+       group_->all_min(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
+@@ -132,6 +136,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, this]() {
++      Fence::check_given_up();
+       group_->all_gather(in_ptr, out_ptr, n_bytes);
+     });
+   }
+@@ -141,8 +146,10 @@ class JACCLGroup : public GroupImpl {
+     size_t n_bytes = input.nbytes();
+     auto& encoder = cpu::get_command_encoder(stream);
+     encoder.set_input_array(input);
+-    encoder.dispatch(
+-        [data, n_bytes, dst, this]() { group_->send(data, n_bytes, dst); });
++    encoder.dispatch([data, n_bytes, dst, this]() {
++      Fence::check_given_up();
++      group_->send(data, n_bytes, dst);
++    });
+   }
+ 
+   void recv(array& out, int src, Stream stream) override {
+@@ -163,6 +170,7 @@ class JACCLGroup : public GroupImpl {
+     encoder.set_input_array(input);
+     encoder.set_output_array(output);
+     encoder.dispatch([in_ptr, out_ptr, n_bytes, dtype, this]() {
++      Fence::check_given_up();
+       group_->sum_scatter(in_ptr, out_ptr, n_bytes, dtype);
+     });
+   }
 diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
 index 7c2b1bf..ef7f4c6 100644
 --- a/mlx/fast_primitives.h
@@ -409,7 +597,7 @@ index 7c2b1bf..ef7f4c6 100644
  
  } // namespace mlx::core::fast
 diff --git a/mlx/fence.h b/mlx/fence.h
-index fd6bc11..7028b21 100644
+index fd6bc11..97cc9b4 100644
 --- a/mlx/fence.h
 +++ b/mlx/fence.h
 @@ -1,5 +1,7 @@
@@ -420,7 +608,7 @@ index fd6bc11..7028b21 100644
  #include <cstdint>
  
  #include "mlx/array.h"
-@@ -34,6 +36,13 @@ class Fence {
+@@ -34,6 +36,19 @@ class Fence {
      return *static_cast<T*>(fence_.get());
    }
  
@@ -430,6 +618,12 @@ index fd6bc11..7028b21 100644
 +   */
 +  const void* words() const;
 +  static constexpr int count_word = 64;
++
++  /* Throws once a kernel that waits itself has given up (Metal only): its
++   * values and all that follow from them are void, so nothing may be read or
++   * sent any more. It stays so until the process ends.
++   */
++  static void check_given_up();
 +
   private:
    std::shared_ptr<void> fence_;

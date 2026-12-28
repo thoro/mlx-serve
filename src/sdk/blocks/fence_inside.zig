@@ -18,11 +18,29 @@ pub fn counts() ?[2]u64 {
     };
     if (!S.looked) {
         S.looked = true;
-        if (std.c.dlopen(null, .{ .LAZY = true })) |self| S.f = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_fence_inside_counts")));
+        S.f = fromMlx(fn (*u64, *u64) callconv(.c) void, "mlx_metal_fence_inside_counts");
     }
     var n: [2]u64 = undefined;
     (S.f orelse return null)(&n[0], &n[1]);
     return n;
+}
+
+fn fromMlx(comptime F: type, name: [*:0]const u8) ?*const F {
+    const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+    return @ptrCast(@alignCast(std.c.dlsym(self, name)));
+}
+
+/// Whether a kernel that waits has given up, after about 1.5 s: the link stands still. For good: from then on MLX sends nothing over the
+/// link and every evaluation fails, so the process can only end. From any thread; it looks its name up, so not once a token.
+pub fn gaveUp() bool {
+    const f = fromMlx(fn () callconv(.c) bool, "mlx_metal_fence_inside_given_up") orelse return false;
+    return f();
+}
+
+/// For tests: kernels give up after `looks` of about 0.4 us, 0 for never, and none has yet.
+pub fn limit(looks: u32) error{MlxWithoutThePatch}!void {
+    const f = fromMlx(fn (u32) callconv(.c) void, "mlx_metal_fence_inside_limit") orelse return error.MlxWithoutThePatch;
+    f(looks);
 }
 
 pub const Fences = struct {
@@ -45,7 +63,7 @@ pub fn check(text: []const u8, f: Fences) error{FenceTextMismatch}!void {
         if (last > at) return error.FenceTextMismatch;
     }
     for (f.waits) |x| {
-        const call = std.fmt.bufPrint(&buf, "mlxserve_wait({s}_fence_wait, {s}_fence_wait_value)", .{ x, x }) catch return error.FenceTextMismatch;
+        const call = std.fmt.bufPrint(&buf, "mlxserve_wait({s}_fence_wait, {s}_fence_wait_value, {s}_fence_wait_late)", .{ x, x, x }) catch return error.FenceTextMismatch;
         const at = only(text, call) orelse return error.FenceTextMismatch;
         const get = std.fmt.bufPrint(&buf, "mlxserve_wait_get({s}, ", .{x}) catch return error.FenceTextMismatch;
         const first = nextCode(text, get, 0) orelse return error.FenceTextMismatch;
@@ -93,6 +111,7 @@ fn inComment(text: []const u8, at: usize) bool {
 
 const testing = std.testing;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+extern "c" fn mlx_sort(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) c_int;
 
 const ring_text =
     \\const uint g = threadgroup_position_in_grid.x;
@@ -105,7 +124,7 @@ const ring_text =
     \\mlxserve_ring(y_fence_ring, y_fence_ring_value, threadgroups_per_grid.x);
 ;
 const wait_text =
-    \\if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value);
+    \\if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);
     \\threadgroup_barrier(metal::mem_flags::mem_device);
     \\mlxserve_fence_system();
     \\const uint i = thread_position_in_grid.x;
@@ -127,7 +146,7 @@ test "fence inside: a text serves the fences it is said to serve, or is refused"
         .{ "y[0] = a;\nmlxserve_ring(y_fence_ring, y_fence_ring_value, 1);", .{ .rings = &.{"y"} } }, // not through the caches
         .{ wait_text, .{} },
         .{ "const ushort e = mlxserve_wait_get(x, 0);\n" ++ wait_text, .{ .waits = &.{"x"} } }, // read before the wait
-        .{ "mlxserve_wait(x_fence_wait, x_fence_wait_value);\ny[0] = mlxserve_wait_get(x, 0);", .{ .waits = &.{"x"} } }, // no barrier
+        .{ "mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);\ny[0] = mlxserve_wait_get(x, 0);", .{ .waits = &.{"x"} } }, // no barrier
     };
     for (bad) |b| try testing.expectError(error.FenceTextMismatch, check(b[0], b[1]));
 }
@@ -238,4 +257,183 @@ test "fence inside: values that cross to the CPU and back are right, whoever els
     const now = counts().?;
     try testing.expectEqual(rounds, now[0] - before[0]);
     try testing.expectEqual(2 * rounds, now[1] - before[1]);
+}
+
+const Held = struct {
+    list: std.ArrayList(mlx.mlx_array) = .empty,
+
+    fn keep(h: *Held, x: mlx.mlx_array) !mlx.mlx_array {
+        errdefer _ = mlx.mlx_array_free(x);
+        try h.list.append(testing.allocator, x);
+        return x;
+    }
+
+    fn free(h: *Held) void {
+        for (h.list.items) |x| _ = mlx.mlx_array_free(x);
+        h.list.deinit(testing.allocator);
+    }
+};
+
+fn evalAll(xs: []const mlx.mlx_array) !void {
+    const v = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_eval(v));
+}
+
+fn words(x: mlx.mlx_array) ![]const u16 {
+    return (mlx.mlx_array_data_uint16(x) orelse return error.NoData)[0..mlx.mlx_array_size(x)];
+}
+
+fn nanos() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
+/// The first four values are the place of the maker's own memory.
+const place_ring_text =
+    \\const uint g = threadgroup_position_in_grid.x;
+    \\if (thread_index_in_threadgroup != 0) return;
+    \\const ulong at = reinterpret_cast<ulong>(y);
+    \\vec<ushort, 4> v = vec<ushort, 4>(x[4 * g], x[4 * g + 1], x[4 * g + 2], x[4 * g + 3]) + ushort(SPIN);
+    \\if (g == 0) v = vec<ushort, 4>(at & 0xffff, (at >> 16) & 0xffff, (at >> 32) & 0xffff, at >> 48);
+    \\mlxserve_ring_put(y + 4 * g, v.x, v.y);
+    \\mlxserve_ring_put(y + 4 * g + 2, v.z, v.w);
+    \\mlxserve_ring(y_fence_ring, y_fence_ring_value, threadgroups_per_grid.x);
+;
+/// Zeros in the first four where the sum lies in that memory.
+const place_wait_text =
+    \\if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);
+    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\mlxserve_fence_system();
+    \\const uint i = thread_position_in_grid.x;
+    \\const ulong at = reinterpret_cast<ulong>(x);
+    \\ushort v = mlxserve_wait_get(x, i);
+    \\if (i < 4) v = ushort(v - z[0] - ushort((at >> (16 * i)) & 0xffff));
+    \\y[i] = v;
+;
+
+test "fence inside: the CPU may write its sum over the maker's own values, as soon as the maker rang" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+    const before = counts() orelse return error.MlxWithoutThePatch;
+    const n = 5120;
+    const rounds = 40;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ring = try Kernels.make("fence_inside_place_ring", &.{"x"}, &.{"y"}, place_ring_text);
+    defer _ = mlx.mlx_fast_metal_kernel_free(ring);
+    const wait = try Kernels.make("fence_inside_place_wait", &.{ "x", "z" }, &.{"y"}, place_wait_text);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wait);
+    for ([_]bool{ true, false }) |handle| {
+        var held: Held = .{};
+        defer held.free();
+        var want: [n]u16 = undefined;
+        for (&want, 0..) |*v, i| v.* = @truncate(i *% 40503);
+        var x = try held.keep(mlx.mlx_array_new_data(&want, &[_]c_int{n}, 1, .uint16));
+        var tops: [rounds]mlx.mlx_array = undefined;
+        for (&tops, 0..) |*top, r| {
+            const c: u16 = @intCast(r * 251 + 1);
+            const add = try held.keep(mlx.mlx_array_new_data(&[_]u16{c}, &[_]c_int{1}, 1, .uint16));
+            const part = try Kernels.run(ring, &.{x}, n, n / 4 * 32, 32, 3);
+            var sum = mlx.mlx_array_new();
+            const rc = mlx.mlx_add(&sum, part, add, cpu);
+            // Without a handle MLX adds in place, as it does for the ranks' sums.
+            if (handle) _ = try held.keep(part) else _ = mlx.mlx_array_free(part);
+            _ = try held.keep(sum);
+            try mlx.check(rc);
+            top.* = try held.keep(try Kernels.run(wait, &.{ sum, add }, n, n, 256, 0));
+            x = top.*;
+        }
+        try evalAll(&tops);
+        var in_place: usize = 0;
+        for (tops, 0..) |top, r| {
+            const got = try words(top);
+            for (want[4..]) |*v| v.* +%= @intCast(3 + r * 251 + 1);
+            try testing.expectEqualSlices(u16, want[4..], got[4..]);
+            in_place += @intFromBool(std.mem.allEqual(u16, got[0..4], 0));
+        }
+        std.debug.print("fence inside: {d} of {d} sums over the maker's values, {s} handle held\n", .{ in_place, rounds, if (handle) "a" else "no" });
+        try testing.expectEqual(if (handle) @as(usize, 0) else rounds, in_place);
+    }
+    const now = counts().?;
+    try testing.expectEqual([2]u64{ 2 * rounds, 2 * rounds }, [2]u64{ now[0] - before[0], now[1] - before[1] });
+}
+
+test "fence inside: a kernel whose sum does not come gives up, no value behind it is handed out, and nothing else is evaluated" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+    if (counts() == null) return error.MlxWithoutThePatch;
+    const n = 5120;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ring = try Kernels.make("fence_inside_late_ring", &.{"x"}, &.{"y"}, ring_text);
+    defer _ = mlx.mlx_fast_metal_kernel_free(ring);
+    const wait = try Kernels.make("fence_inside_late_wait", &.{ "x", "z" }, &.{"y"}, wait_text);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wait);
+    var held: Held = .{};
+    defer held.free();
+    var zeros = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{1 << 22}, 1, .uint16, cpu));
+    _ = try held.keep(zeros);
+    try evalAll(&.{zeros});
+    // Work that keeps the CPU's stream from the sum for 200 ms: sorts, as many as that takes here.
+    const sorts = struct {
+        fn of(h: *Held, s: mlx.mlx_stream, from: mlx.mlx_array, k: usize) !mlx.mlx_array {
+            var x = from;
+            for (0..k) |_| {
+                var y = mlx.mlx_array_new();
+                const rc = mlx_sort(&y, x, s);
+                x = try h.keep(y);
+                try mlx.check(rc);
+            }
+            return x;
+        }
+    }.of;
+    const t0 = nanos();
+    try evalAll(&.{try sorts(&held, cpu, zeros, 2)});
+    const one = @divTrunc(nanos() - t0, 2);
+    const slow_ns = 200 * std.time.ns_per_ms;
+    const many: usize = @intCast(std.math.clamp(@divTrunc(slow_ns, @max(one, 1)) + 1, 1, 60));
+    defer limit(0) catch {};
+    // The kernels are compiled first, with a sum that comes at once; the last is the good one again.
+    for ([_]usize{ 0, many, 0 }) |k| {
+        try limit(50_000);
+        const sevens: [n]u16 = @splat(7);
+        const x = try held.keep(mlx.mlx_array_new_data(&sevens, &[_]c_int{n}, 1, .uint16));
+        const part = try held.keep(try Kernels.run(ring, &.{x}, n, n / 4 * 32, 32, 1));
+        var tail = mlx.mlx_array_new();
+        const rc = mlx.mlx_slice(&tail, try sorts(&held, cpu, zeros, k), &[_]c_int{0}, 1, &[_]c_int{n}, 1, &[_]c_int{1}, 1, cpu);
+        _ = try held.keep(tail);
+        try mlx.check(rc);
+        var sum = mlx.mlx_array_new();
+        const rc_sum = mlx.mlx_add(&sum, part, tail, cpu);
+        _ = try held.keep(sum);
+        try mlx.check(rc_sum);
+        const y = try held.keep(try Kernels.run(wait, &.{ sum, part }, n, n, 256, 0));
+        const from = nanos();
+        if (k == 0) {
+            try evalAll(&.{y});
+            try testing.expect(!gaveUp());
+            for (try words(y)) |v| try testing.expectEqual(5 * made(7, 1), v);
+            continue;
+        }
+        const failed = evalAll(&.{y});
+        const took = nanos() - from;
+        std.debug.print("fence inside: gave up after {d} ms, the sum takes {d} ms\n", .{ @divTrunc(took, std.time.ns_per_ms), @divTrunc(one * @as(i64, @intCast(k)), std.time.ns_per_ms) });
+        try testing.expectError(error.MlxError, failed);
+        var text: [512]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, mlx.takeError(&text) orelse "", "gave up") != null);
+        try testing.expect(gaveUp());
+        // It was the limit that ended it, not the sum.
+        try testing.expect(took < slow_ns * 3 / 4);
+        // Nor does anything else come through, whatever it reads.
+        var other = mlx.mlx_array_new();
+        const rc_other = mlx.mlx_add(&other, x, x, mlx.gpuStream());
+        _ = try held.keep(other);
+        try mlx.check(rc_other);
+        try testing.expectError(error.MlxError, evalAll(&.{other}));
+        _ = mlx.takeError(&text);
+        try mlx.check(mlx.mlx_synchronize(cpu));
+    }
 }

@@ -9,6 +9,7 @@ const mlx_engine = @import("../engines/mlx.zig");
 const plugin_loader = @import("../plugins/loader.zig");
 const err_name = @import("../../sdk/util/err_name.zig");
 const instr = @import("../metrics/metrics.zig");
+const fence_inside = @import("../../sdk/blocks/fence_inside.zig");
 const testing = std.testing;
 const http_server = @import("server.zig");
 
@@ -39,6 +40,8 @@ pub fn slotFailure(slot: *Stream) anyerror {
         return error.PromptPastServedContext;
     }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
+    // Before the others: a pass that fails behind such a wait, and a worker that leaves for it, have this cause.
+    if (slot.errorNameIs("DistLinkStalled") or fence_inside.gaveUp()) return error.DistLinkStalled;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
     return error.GenerationFailed;
 }
@@ -146,6 +149,13 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "overloaded_error",
             .message = "the cluster's worker Mac left during this request; the server restarts to pair again",
+        },
+        error.DistLinkStalled => .{
+            .status_line = "503 Service Unavailable",
+            .code = 503,
+            .openai_type = "server_error",
+            .anthropic_type = "overloaded_error",
+            .message = "the link between the cluster's Macs stood still during this request; the server restarts to pair again",
         },
         error.Shutdown => .{
             .status_line = "503 Service Unavailable",
@@ -572,6 +582,7 @@ test "mapGenerationError: after a lost GPU context any failure is the named 503"
     defer mlx.resetGpuContextLostForTest();
     var buf: [192]u8 = undefined;
     try t.expectEqual(@as(u32, 503), mapGenerationError(error.DistWorkerLeft, &buf).code);
+    try t.expectEqual(@as(u32, 503), mapGenerationError(error.DistLinkStalled, &buf).code);
     try t.expectEqual(@as(u32, 500), mapGenerationError(error.GenerationFailed, &buf).code);
     mlx.latchErrorForTest("cudaGraphLaunch(graph_exec, stream_) failed: an illegal memory access was encountered");
     _ = mlx.takeError(&stale);

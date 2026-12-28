@@ -28,6 +28,7 @@ const abi = @import("../../../abi/plugin.zig");
 const ablation_req = @import("../../../sdk/request/ablation.zig");
 const max_strength = ablation_req.max_strength;
 const cache_ops = @import("../kv/cache_ops.zig");
+const fence_inside = @import("../../../sdk/blocks/fence_inside.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
@@ -2517,7 +2518,32 @@ fn waitForWorker(io: std.Io, cfg: Config) void {
     };
     cluster().joined.store(true, .release);
     log.info("[dist] {d} workers joined; they load their parts with {s}\n", .{ link.size - 1, std.fs.path.basename(cluster().group.?.model) });
+    watchLink(0);
     watchWorker(link);
+}
+
+/// Ends this process once a kernel here has given up waiting for the link (`fence_inside.gaveUp`): the peer is alive but stuck, or the cable
+/// stands still, which no bell tells. The other Mac learns of it as of any end, by the bell that closes, or gives up by itself.
+fn watchLink(rank: u32) void {
+    if (fence_inside.counts() == null) return;
+    const watch = struct {
+        fn run(r: u32) void {
+            while (!fence_inside.gaveUp()) crt.sleepMs(100);
+            if (cluster().stopping.load(.acquire)) return;
+            log.err("[dist] the link stood still: a launch on rank {d} waited over a second for a sum of the Macs; this process ends\n", .{r});
+            if (r == 0) leaveGroup("DistLinkStalled") else std.process.exit(1);
+        }
+    }.run;
+    if (std.Thread.spawn(.{ .stack_size = 1 << 18 }, watch, .{rank})) |t| t.detach() else |err| log.warn("[dist] nobody watches for a link that stands still ({s})\n", .{@errorName(err)});
+}
+
+/// Rank 0 without its group: the requests in flight end by `name`, then the process, for the app (or a supervisor) to pair again.
+fn leaveGroup(name: []const u8) noreturn {
+    worker_gone.store(true, .release);
+    cluster().joined.store(false, .release);
+    if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("server_root").mlx_scheduler.failInFlight(sch, name);
+    crt.sleepMs(2000);
+    std.process.exit(1);
 }
 
 /// Waits on every worker's bell until one closes, and returns its rank (0: no bell to watch). After its answer a
@@ -2564,9 +2590,7 @@ fn watchWorker(link: *const Link) void {
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
     if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
     log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
-    if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("server_root").mlx_scheduler.failInFlight(sch, "DistWorkerLeft");
-    crt.sleepMs(2000);
-    std.process.exit(1);
+    leaveGroup("DistWorkerLeft");
 }
 
 /// Right after the worker joins, over the bell connection (no MLX off the inference thread):
@@ -2700,6 +2724,7 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
     // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
     if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
+    watchLink(link.rank);
     // The host rings when it reads the hello, which it does when it first loads the model.
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
