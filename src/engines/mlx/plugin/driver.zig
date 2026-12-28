@@ -2036,6 +2036,8 @@ pub const RoundAsk = struct {
     sampler: ?*const abi.Sampler = null,
     /// No step follows from the pick (`Forward.last`).
     last: bool = false,
+    /// A sampled request's round by the host's numbers (`Forward.draw`).
+    draw: ?*abi.RoundDraw = null,
 };
 
 /// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
@@ -2066,6 +2068,14 @@ pub fn nativePlainGroup(xfm: *const Transformer) u32 {
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_group") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_group"))) return 0;
     if (nd.step_group == null or nativeStages(xfm) == 0) return 0;
     return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), max_native_group) else 0;
+}
+
+/// Whether it runs sampled requests' rounds whole by the host's own numbers (`NativeDrafter.sampled_rounds`).
+pub fn nativeSampledRounds(xfm: *const Transformer) bool {
+    if (!nativeStepGroupAvail(xfm)) return false;
+    const nd = nativeDrafter(xfm).?;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "sampled_rounds") + @sizeOf(@FieldType(abi.NativeDrafter, "sampled_rounds"))) return false;
+    return if (nd.sampled_rounds) |f| f(xfm.plugin.?.model) else false;
 }
 
 /// One native drafter round from the committed token `t1` (`NativeDrafter.step`); the model's state,
@@ -2398,6 +2408,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .settles_round = true,
             .sampler = ask.sampler,
             .last = ask.last,
+            .draw = ask.draw,
         };
     }
     const peer = boundPeer(b);

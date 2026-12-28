@@ -331,6 +331,39 @@ pub fn shareRounds(self: *Generator, shared: bool) void {
     };
 }
 
+/// `ask` as the served plugin draws it itself (`NativeDrafter.sampled_rounds`), by the numbers that this file's accept would take: it then
+/// says the same words. `laws`: the seeds that the other ways to this round draw from the request's numbers before its accept.
+fn drawnAsk(self: *Generator, ask: plugin_driver.RoundAsk, draw: *abi.RoundDraw, laws: u32, by_word: bool) plugin_driver.RoundAsk {
+    const rng = self.prng.random();
+    for (0..laws) |_| _ = rng.int(u64);
+    const sp = self.nextDraw();
+    // Without a seed MLX's own key counts on; any other is as good.
+    const seed = if (sp.seed) |x| x +% sp.draw *% 0x9E3779B97F4A7C15 else rng.int(u64);
+    draw.* = .{ .by_word = by_word, .key = .{ @truncate(seed >> 32), @truncate(seed) }, .rng = self.prng.s };
+    var out = ask;
+    out.law = .{ .temperature = sp.temperature, .seed = 0 };
+    out.top_k = sp.top_k;
+    out.top_p = sp.top_p;
+    out.min_p = sp.min_p orelse 0;
+    out.draw = draw;
+    return out;
+}
+
+/// What a round that the plugin declines gives back.
+const Numbers = struct {
+    prng: @FieldType(Generator, "prng"),
+    draw: @FieldType(SamplingParams, "draw"),
+
+    fn of(gen: *const Generator) Numbers {
+        return .{ .prng = gen.prng, .draw = gen.sampling.draw };
+    }
+
+    fn restore(n: Numbers, gen: *Generator) void {
+        gen.prng = n.prng;
+        gen.sampling.draw = n.draw;
+    }
+};
+
 /// Whether `self`'s next round can run in a group round of a served drafter: a request at the spec invariant that is no
 /// timing request and has nothing pending (a slot the controller sends plain rides the group on its one row). Anything
 /// else ticks solo.
@@ -455,6 +488,31 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round.
     var typical = false;
     for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
+    var any_sampled = false;
+    for (gens) |gen| any_sampled = any_sampled or gen.dspark_stochastic;
+    if (any_sampled and !typical and plugin_driver.nativeSampledRounds(xfm)) {
+        var own_asks = asks;
+        var draws: [max]abi.RoundDraw = undefined;
+        var before: [max]Numbers = undefined;
+        for (gens, plans[0..m], own_asks[0..m], draws[0..m], before[0..m]) |gen, plan, *ask, *draw, *b| {
+            b.* = .of(gen);
+            // The way below draws a seed for a sampled request whose drafts have none.
+            if (gen.dspark_stochastic) ask.* = drawnAsk(gen, ask.*, draw, @intFromBool(plan.kind != .draft), false);
+        }
+        var rounds_out: [max]abi.Round = undefined;
+        const ran = if (plugin_driver.nativeStepGroup(xfm, ctxs[0..m], t1s[0..m], own_asks[0..m], rounds_out[0..m])) true else |e| switch (e) {
+            error.PluginStepGroupUnsupported => false,
+            else => return e,
+        };
+        if (ran) {
+            for (gens, draws[0..m]) |gen, draw| if (gen.dspark_stochastic) {
+                gen.prng.s = draw.rng;
+            };
+            kept = try commitGroup(gens, allocs, plans[0..m], rounds_out[0..m], out);
+            return if (copied) .copied else .{ .drafted = kept };
+        }
+        for (gens, before[0..m]) |gen, b| b.restore(gen);
+    }
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
     if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
@@ -484,14 +542,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             break :blk true;
         };
         if (used_fused) {
-            for (gens, allocs, rounds_out[0..m], out, 0..) |gen, alloc, r, *res, k| {
-                const tokens = try alloc.dupe(u32, r.tokens[0..r.n]);
-                errdefer alloc.free(tokens);
-                noteNative(gen, plans[k], r.rows -| 1, r.accepted);
-                kept += r.accepted;
-                gen.dspark_group_rounds += 1;
-                res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position))).?;
-            }
+            kept = try commitGroup(gens, allocs, plans[0..m], rounds_out[0..m], out);
             return if (copied) .copied else .{ .drafted = kept };
         }
     }
@@ -602,6 +653,20 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     return if (copied) .copied else .{ .drafted = kept };
 }
 
+/// Commits to each of `gens` the round that the plugin ran whole; the drafts kept of all.
+fn commitGroup(gens: []const *Generator, allocs: []const std.mem.Allocator, plans: []const NativePlan, rounds: []const abi.Round, out: []DrafterStepResult) !u32 {
+    var kept: u32 = 0;
+    for (gens, allocs, plans, rounds, out) |gen, alloc, plan, r, *res| {
+        const tokens = try alloc.dupe(u32, r.tokens[0..r.n]);
+        errdefer alloc.free(tokens);
+        noteNative(gen, plan, r.rows -| 1, r.accepted);
+        kept += r.accepted;
+        gen.dspark_group_rounds += 1;
+        res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position))).?;
+    }
+    return kept;
+}
+
 /// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows
 /// `ids[k]`), and the pick after them.
 pub fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
@@ -661,6 +726,22 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
+    if (self.dspark_stochastic and !is_keyed and !is_typical and plugin_driver.nativeSampledRounds(self.xfm)) {
+        const before: Numbers = .of(self);
+        // The fused round below is asked first and declines, for a seed of its own.
+        const asks_first = timing == null or timing.?.inGap();
+        var draw: abi.RoundDraw = undefined;
+        const own = drawnAsk(self, ask, &draw, @as(u32, @intFromBool(asks_first)) + @intFromBool(plan.kind == .draft), mlx.streamIsGpu(self.xfm.s) and !mlx.virtualGpu());
+        var r: [1]abi.Round = undefined;
+        if (plugin_driver.nativeStepGroup(self.xfm, &.{&self.ctx}, &.{self.next_token_id}, &.{own}, &r)) {
+            self.prng.s = draw.rng;
+            const tokens = try allocator.dupe(u32, r[0].tokens[0..r[0].n]);
+            errdefer allocator.free(tokens);
+            noteNative(self, plan, r[0].rows -| 1, r[0].accepted);
+            return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r[0].accepted, .next_token = r[0].next_token }, @intCast(r[0].position));
+        } else |e| if (e != error.PluginStepGroupUnsupported) return e;
+        before.restore(self);
+    }
     // Alone on a tensor group, a greedy request has `step`; a sampled one's split round would gather whole rows of logits.
     const has_step = !self.dspark_stochastic and plugin_driver.tensorDrafts(self.xfm);
     if ((timing == null or timing.?.inGap()) and !is_keyed and !is_typical and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {

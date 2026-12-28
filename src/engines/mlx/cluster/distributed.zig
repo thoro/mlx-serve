@@ -3309,6 +3309,10 @@ const DraftLane = extern struct {
     top_p: f32,
     min_p: f32,
     last: u32,
+    /// `Forward.draw`: 0 = none, 1, or 2 = by word.
+    draw: u32,
+    key: [2]u32,
+    rng: [8]u32,
 
     const words = @sizeOf(DraftLane) / @sizeOf(i32);
 };
@@ -3336,6 +3340,9 @@ pub fn broadcastPluginTpDraft(self: *Peer, kind: DraftKind, fs: []const abi.Forw
             .top_p = f.top_p,
             .min_p = f.min_p,
             .last = @intFromBool(f.last),
+            .draw = if (f.drawOf()) |d| 1 + @as(u32, @intFromBool(d.by_word)) else 0,
+            .key = if (f.drawOf()) |d| d.key else @splat(0),
+            .rng = if (f.drawOf()) |d| @bitCast(d.rng) else @splat(0),
         };
         try body.appendSlice(a, @as(*const [DraftLane.words]i32, @ptrCast(&lane)));
         inline for (.{ f.stop_ids, f.draft_ids, f.round_ms }) |xs| try body.appendSlice(a, @ptrCast(xs.slice()));
@@ -3563,8 +3570,9 @@ pub const TensorWorker = struct {
         var ctxs: [max]*ForwardCtx = undefined;
         var t1s: [max]u32 = undefined;
         var asks: [max]plugin_driver.RoundAsk = undefined;
+        var draws: [max]abi.RoundDraw = undefined;
         var rest = body;
-        for (self.draft_ctx[0..n], ctxs[0..n], t1s[0..n], asks[0..n]) |*ctx, *c, *t1, *ask| {
+        for (self.draft_ctx[0..n], ctxs[0..n], t1s[0..n], asks[0..n], draws[0..n]) |*ctx, *c, *t1, *ask, *draw| {
             const lane: *const DraftLane = @ptrCast((try takeWords(&rest, DraftLane.words)).ptr);
             const st = self.states.getPtr(lane.slot) orelse return error.DistBadMessage;
             if (st.pos != lane.pos) return error.DistPeerDiverged;
@@ -3575,6 +3583,10 @@ pub const TensorWorker = struct {
             c.* = ctx;
             t1.* = lane.token;
             ask.* = .{ .cap = lane.cap, .law = .{ .temperature = lane.temperature, .seed = @bitCast(lane.seed) }, .top_k = lane.top_k, .top_p = lane.top_p, .min_p = lane.min_p, .last = lane.last != 0 };
+            if (lane.draw > 0) {
+                draw.* = .{ .by_word = lane.draw > 1, .key = lane.key, .rng = @bitCast(lane.rng) };
+                ask.draw = draw;
+            }
             ask.stops = @ptrCast(try takeWords(&rest, lane.stops));
             ask.copy = @ptrCast(try takeWords(&rest, lane.copy));
             ask.round_ms = @ptrCast(try takeWords(&rest, lane.ms));

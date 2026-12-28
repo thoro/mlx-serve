@@ -955,8 +955,17 @@ pub const Forward = extern struct {
         return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
     }
 
+    /// A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the numbers the host's own accept
+    /// of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is
+    /// greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`.
+    draw: ?*RoundDraw = null,
+
     pub fn samplerOf(f: *const Forward) ?*const Sampler {
         return if (f.size >= @offsetOf(Forward, "sampler") + @sizeOf(?*const Sampler)) f.sampler else null;
+    }
+
+    pub fn drawOf(f: *const Forward) ?*RoundDraw {
+        return if (f.size >= @offsetOf(Forward, "draw") + @sizeOf(?*RoundDraw)) f.draw else null;
     }
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
@@ -980,6 +989,24 @@ pub const Sampler = extern struct {
     ///
     /// In a plain group of n requests the logits are `[n, vocab]`, row k the k-th request's, and `id` is `[n]`.
     pick: *const fn (ctx: *anyopaque, logits: Array, id: *Array) callconv(.c) Verdict,
+};
+
+/// The random numbers of one request's round, the same on every rank. The drafts count as certain ones: draft k stays with the
+/// probability p that its row's filtered law gives it, and the row behind the last one kept gives the next token.
+///
+/// `by_word`, for a round of 2 to 16 rows (t1 and its drafts): six u32 a row are drawn from `rng`, in the rows' order. Row r says the
+/// word i of the largest `log p(i) + g(i)`, g the Gumbel noise of a hash of i and the row's last two numbers
+/// (`kernels/sampling/gumbel_reject_header.metal`), and a draft stays while it is what its row says.
+/// Otherwise: g is MLX's Gumbel noise over `[rows, vocab]` from `key`; draft k stays while a float drawn from `rng` lies under its p, one
+/// float a draft up to the first that does not stay, whose row says the largest word but the draft.
+/// A round of one row draws by neither: with w = p over the largest p, its word is the last i whose sum of w over the ids below i is at
+/// most u times the whole sum, u MLX's uniform number `[1, 1]` from `key`.
+pub const RoundDraw = extern struct {
+    size: u32 = @sizeOf(RoundDraw),
+    by_word: bool,
+    key: [2]u32,
+    /// The state of the request's `std.Random.DefaultPrng` (Xoshiro256++). The model leaves here what the round has drawn it to.
+    rng: [4]u64,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -1404,6 +1431,9 @@ pub const NativeDrafter = extern struct {
     /// last plain step before the drafter is asked again.
     /// Null or 0 = always. Read it only when `size` reaches it.
     plain_group: ?*const fn (m: *anyopaque) callconv(.c) u32 = null,
+    /// Whether `step_group` runs sampled requests by the host's own numbers (`Forward.draw`), one alone too. The words are then
+    /// those of `verify` and the host's accept. Null or false = they come without `draw`. Read it only when `size` reaches it.
+    sampled_rounds: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
 };
 
 /// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
