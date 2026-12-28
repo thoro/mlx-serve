@@ -34,6 +34,9 @@ const settle = @import("settle.zig");
 const dspark = @import("../spec/dspark.zig");
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const lazy = @import("../sampling/lazy.zig");
+const gumbel = @import("../sampling/gumbel_reject.zig");
+const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
+const mtpBatchedAcceptGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedAcceptGraph;
 
 const testing = std.testing;
 
@@ -809,6 +812,92 @@ const narrow_drafter: abi.NativeDrafter = blk: {
     nd.group_width = &twoWide;
     break :blk nd;
 };
+
+/// Without a law of the drafts, as a model's whose drafts are its likeliest tokens.
+fn bareVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    return bareVerifyGroup(m, @ptrCast(f), @ptrCast(out), 1);
+}
+
+fn bareVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .verify_group, fs[0..n], n) catch return calls_differ;
+    const v = gVerifyGroup(m, fs, outs, n);
+    ranks.keep(rank, outs[0..n]);
+    return v;
+}
+
+/// The rounds `drawnGroup` ran with a request that draws, and what a test plants in their numbers.
+var drawn_run: u64 = 0;
+var wrong_draw = false;
+
+/// `step_group` of a model that draws its sampled requests' rounds by the host's numbers.
+fn drawnGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    _ = ranks.note(m, .step_group, fs[0..n], n) catch return calls_differ;
+    for (fs[0..n]) |*f| if (f.draft_temperature > 0 and f.drawOf() == null) return .refuse(.unsupported, "a sampled round without its numbers");
+    if (n == 1 and fs[0].drawOf() == null) return .refuse(.unsupported, "one greedy request");
+    if (ranks.declines) return .refuse(.unsupported, "test filter");
+    for (fs[0..n], outs[0..n]) |*f, *out| (if (f.drawOf() != null) drawnRound(m, f, out) else draftingRound(m, f, out)) catch |e| return .named(.failed, @errorName(e));
+    drawn_run += 1;
+    return .ok;
+}
+
+fn drawnRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const d = f.drawOf().?;
+    const v = sVerify(m, f, out);
+    if (!v.isOk()) return error.VerifyRefused;
+    var g = ops.Graph.init(testing.allocator, trunk.x.s);
+    defer g.deinit();
+    const rows = out.round.rows;
+    const logits = try g.adopt(.{ .ctx = out.logits.ctx });
+    out.logits = .{};
+    const vocab = mlx.getShape(logits)[mlx.getShape(logits).len - 1];
+    if (wrong_draw) d.key[1] ^= 1;
+    const sp: SamplingParams = .{ .temperature = f.draft_temperature, .top_k = f.top_k, .top_p = f.top_p, .min_p = if (f.min_p > 0) f.min_p else null, .seed = @as(u64, d.key[0]) << 32 | d.key[1], .suppress_mask = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null };
+    var prng: std.Random.DefaultPrng = .{ .s = d.rng };
+    defer d.rng = prng.s;
+    const ids = out.round.tokens[0..rows];
+    var kept: u32 = 0;
+    const x = try g.reshape(logits, &.{ 1, @intCast(rows), vocab });
+    if (d.by_word and rows > 1) {
+        var keys: [gumbel.MAX_ROWS][6]u32 = undefined;
+        for (keys[0..rows]) |*k| for (k) |*w| {
+            w.* = prng.random().int(u32);
+        };
+        const open = if (sp.suppress_mask) |b| try g.where(b, try g.scalar(-std.math.inf(f32), .float32), x) else x;
+        var drafts: [gumbel.MAX_ROWS]u32 = @splat(0);
+        @memcpy(drafts[0 .. rows - 1], ids[1..]);
+        const said = try g.adopt(try gumbel.reject(open, null, drafts[0..rows], 0, sp, keys[0..rows], g.s));
+        try ops.eval(said);
+        const data = mlx.mlx_array_data_uint32(said) orelse return error.NoData;
+        while (kept + 1 < rows and data[2 * kept] != 0) kept += 1;
+        out.round.next_token = data[2 * kept + 1];
+    } else {
+        const probs = try g.adopt(try probsAllPositions(x, sp, g.s));
+        if (rows == 1) {
+            const id = try g.astype(try g.call(mlx.mlx_random_categorical, .{ try g.log(probs), -1, try g.adopt(lazy.seedKey(sp)) }), .int32);
+            try ops.eval(id);
+            out.round.next_token = @intCast((mlx.mlx_array_data_int32(id) orelse return error.NoData)[0]);
+        } else {
+            var drafts: [4]mlx.mlx_array = undefined;
+            for (ids[1..], drafts[0 .. rows - 1]) |id, *a| a.* = try g.fromSlice(i32, &.{@intCast(id)}, &.{1});
+            var graph = try mtpBatchedAcceptGraph(probs, drafts[0 .. rows - 1], null, rows - 1, sp, g.s);
+            defer graph.deinit();
+            try ops.evalMany(&.{ graph.accept_p, graph.corr_samples });
+            const p = mlx.mlx_array_data_float32(graph.accept_p) orelse return error.NoData;
+            while (kept + 1 < rows and prng.random().float(f32) < p[kept]) kept += 1;
+            out.round.next_token = @intCast((mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.NoData)[kept]);
+        }
+    }
+    out.round.accepted = kept;
+    out.round.n = 1 + kept;
+    out.round.position += 1 + kept;
+}
+
+/// `sampled_rounds` with the table cut to `size`.
+fn drawnDrafter(size: u32) abi.NativeDrafter {
+    return .{ .size = size, .step = &rStep, .verify = &bareVerify, .finish = &rFinish, .verify_group = &bareVerifyGroup, .finish_group = &rFinishGroup, .step_group = &drawnGroup, .sampled_rounds = &yes };
+}
+const drawn_drafter = drawnDrafter(@sizeOf(abi.NativeDrafter));
+const undrawn_drafter = drawnDrafter(@offsetOf(abi.NativeDrafter, "sampled_rounds"));
 
 // ── tests ──
 
@@ -2098,6 +2187,54 @@ test "plugin native drafter: every rank of a tensor group drafts for one request
             for (ctxs) |ctx| try p.expectInStep(ctx);
         }
     }
+}
+
+// Bar: a model that draws its sampled requests' rounds by the host's numbers (`Forward.draw`) says what the host's accept says, on every rank,
+// alone and in a group that a request joins and another leaves, without a seed's help from the round; a refused one gives its numbers back.
+test "plugin native drafter: a model's own draws of sampled rounds are the host's, word for word" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const n = 20;
+    const asks = [_]SamplingParams{ .{ .temperature = 0.7, .top_p = 0.9, .seed = 11 }, .{ .temperature = 1.3, .min_p = 0.02, .seed = 12 }, .{ .temperature = 1, .top_k = 9, .seed = 13 }, .{ .temperature = 0 } };
+    const Way = enum { split, drawn, declined, wrong, own_mask };
+    var said: [@typeInfo(Way).@"enum".field_names.len][asks.len][2][n]u32 = undefined;
+    for (std.enums.values(Way), &said) |way, *words| {
+        var p: Ranks = undefined;
+        try p.open(@as([2]Ranks.Load, @splat(.{ .drafter = if (way == .split) &undrawn_drafter else &drawn_drafter }))[0..2]);
+        defer p.close();
+        p.declines = way == .declined;
+        wrong_draw = way == .wrong;
+        defer wrong_draw = false;
+        drawn_run = 0;
+        var want: [n]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        // Past these a round is one row.
+        oracle = .{ .want = want[0..9], .prompt_len = Ranks.prompt.len };
+        for (asks, words) |ask, *ids| try p.alone(true, ask, &ids[0]);
+        // The third joins after two rounds.
+        var s: [asks.len]*Slot = undefined;
+        for (asks, &s, 0..) |ask, *x, k| if (k != 2) {
+            x.* = try p.start(true, ask);
+            // A request with a mask of its own is not the model's to draw.
+            if (way == .own_mask) x.*.legacy_gen.?.sampling.suppress_mask = null;
+        };
+        for (0..2) |_| try p.tick();
+        s[2] = try p.start(true, asks[2]);
+        while (for (s) |x| {
+            if (x.legacy_gen.?.generated_ids.items.len < n) break true;
+        } else false) try p.tick();
+        for (s, words) |x, *ids| @memcpy(&ids[1], x.legacy_gen.?.generated_ids.items[0..n]);
+        try testing.expectEqual(way == .drawn or way == .wrong or way == .own_mask, drawn_run > 0);
+        if (way == .own_mask) {
+            const before = drawn_run;
+            for (0..3) |_| try p.tick();
+            try testing.expectEqual(before, drawn_run);
+        }
+    }
+    for ([_]Way{ .drawn, .declined }) |way| for (said[@backingInt(way)], said[@backingInt(Way.split)]) |got, want| for (got, want) |x, y| try testing.expectEqualSlices(u32, &y, &x);
+    var unlike: usize = 0;
+    for (said[@backingInt(Way.wrong)][0..3], said[@backingInt(Way.split)][0..3]) |got, want| unlike += @intFromBool(!std.mem.eql(u32, &got[0], &want[0]));
+    try testing.expectEqual(3, unlike);
 }
 
 // Bar: a group round evaluates once for all its sampled requests, with drafts or without, and each draws what its seed

@@ -349,6 +349,13 @@ fn drawnAsk(self: *Generator, ask: plugin_driver.RoundAsk, draw: *abi.RoundDraw,
     return out;
 }
 
+/// Whether the served plugin may draw `gen`'s round: it masks with the load's mask, so a request with its own takes the split round.
+fn drawable(gen: *const Generator) bool {
+    const own = gen.sampling.suppress_mask orelse mlx.mlx_array{ .ctx = null };
+    const all = gen.xfm.suppress_mask orelse mlx.mlx_array{ .ctx = null };
+    return own.ctx == all.ctx;
+}
+
 /// What a round that the plugin declines gives back.
 const Numbers = struct {
     prng: @FieldType(Generator, "prng"),
@@ -489,8 +496,12 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var typical = false;
     for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
     var any_sampled = false;
-    for (gens) |gen| any_sampled = any_sampled or gen.dspark_stochastic;
-    if (any_sampled and !typical and plugin_driver.nativeSampledRounds(xfm)) {
+    var all_drawable = true;
+    for (gens) |gen| if (gen.dspark_stochastic) {
+        any_sampled = true;
+        all_drawable = all_drawable and drawable(gen);
+    };
+    if (any_sampled and all_drawable and !typical and plugin_driver.nativeSampledRounds(xfm)) {
         var own_asks = asks;
         var draws: [max]abi.RoundDraw = undefined;
         var before: [max]Numbers = undefined;
@@ -726,7 +737,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (self.dspark_stochastic and !is_keyed and !is_typical and plugin_driver.nativeSampledRounds(self.xfm)) {
+    if (self.dspark_stochastic and !is_keyed and !is_typical and drawable(self) and plugin_driver.nativeSampledRounds(self.xfm)) {
         const before: Numbers = .of(self);
         // The fused round below is asked first and declines, for a seed of its own.
         const asks_first = timing == null or timing.?.inGap();
