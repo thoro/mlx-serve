@@ -487,6 +487,8 @@ const Ranks = struct {
     calls: [4]std.ArrayList(struct { kind: Kind, asked: u64, ablated: bool }) = @splat(.empty),
     /// What `start` runs a request under.
     ablation: ?ablation_req.Request = null,
+    /// The ids that end its answer.
+    stops: []const u32 = &.{masked},
     /// What a verify returned for each request, until its finish: every rank must have evaluated it by then.
     logits: [4][4]mlx.mlx_array = @splat(@splat(.{ .ctx = null })),
     /// Rank zero's call that fails, and the worker whose next group round keeps less for its last request.
@@ -585,6 +587,7 @@ const Ranks = struct {
             inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |x| h.update(std.mem.sliceAsBytes(x.slice()));
             inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p, f.last }) |v| h.update(std.mem.asBytes(&v));
             h.update(&.{@intFromBool(f.samplerOf() != null)});
+            if (f.drawOf()) |d| inline for (.{ d.by_word, d.key, d.rng }) |v| h.update(std.mem.asBytes(&v));
             if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
         }
         var ablated = false;
@@ -634,10 +637,10 @@ const Ranks = struct {
 
     fn start(p: *Ranks, native: bool, sampling: SamplingParams) !*Slot {
         const a = testing.allocator;
-        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = &.{masked}, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
+        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = p.stops, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
         errdefer s.deinit();
         var tok: Tokenizer = undefined; // never read by the Generator
-        s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, &.{masked}, .{ .mtp_enabled = native, .ctx = s.ctx });
+        s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, p.stops, .{ .mtp_enabled = native, .ctx = s.ctx });
         s.state = .decoding;
         try p.sch.decoding.append(a, s);
         return s;
@@ -828,13 +831,15 @@ fn bareVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
 /// The rounds `drawnGroup` ran with a request that draws, and what a test plants in their numbers.
 var drawn_run: u64 = 0;
 var wrong_draw = false;
+/// Commits a stop id among its drafts.
+var keeps_stop = false;
 
 /// `step_group` of a model that draws its sampled requests' rounds by the host's numbers.
 fn drawnGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     _ = ranks.note(m, .step_group, fs[0..n], n) catch return calls_differ;
     for (fs[0..n]) |*f| if (f.draft_temperature > 0 and f.drawOf() == null) return .refuse(.unsupported, "a sampled round without its numbers");
     if (n == 1 and fs[0].drawOf() == null) return .refuse(.unsupported, "one greedy request");
-    if (ranks.declines) return .refuse(.unsupported, "test filter");
+    if (ranks.declines or ranks.splits) return .refuse(.unsupported, "test filter");
     for (fs[0..n], outs[0..n]) |*f, *out| (if (f.drawOf() != null) drawnRound(m, f, out) else draftingRound(m, f, out)) catch |e| return .named(.failed, @errorName(e));
     drawn_run += 1;
     return .ok;
@@ -887,9 +892,11 @@ fn drawnRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !void 
             out.round.next_token = @intCast((mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.NoData)[kept]);
         }
     }
-    out.round.accepted = kept;
-    out.round.n = 1 + kept;
-    out.round.position += 1 + kept;
+    const said = if (keeps_stop) dspark.Verdict{ .accepted = kept, .next_token = out.round.next_token } else dspark.stopPending(.{ .accepted = kept, .next_token = out.round.next_token }, ids, f.stop_ids.slice());
+    out.round.accepted = said.accepted;
+    out.round.next_token = said.next_token;
+    out.round.n = 1 + said.accepted;
+    out.round.position += 1 + said.accepted;
 }
 
 /// `sampled_rounds` with the table cut to `size`.
@@ -898,6 +905,26 @@ fn drawnDrafter(size: u32) abi.NativeDrafter {
 }
 const drawn_drafter = drawnDrafter(@sizeOf(abi.NativeDrafter));
 const undrawn_drafter = drawnDrafter(@offsetOf(abi.NativeDrafter, "sampled_rounds"));
+
+/// `drawnGroup` of a model that takes a group's plain steps too.
+fn drawnOrPlain(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    if (fs[0].samplerOf() != null) return rStepGroup(m, fs, outs, n);
+    uncapped_drafts = false;
+    defer uncapped_drafts = true;
+    return drawnGroup(m, fs, outs, n);
+}
+
+/// A model with both: its own plain step of a group, and with `draws` its own draws of sampled rounds.
+fn bothDrafter(draws: bool) abi.NativeDrafter {
+    var nd = if (draws) drawn_drafter else undrawn_drafter;
+    nd.step_group = &drawnOrPlain;
+    nd.plain_rounds = &yes;
+    nd.plain_sampled = &yes;
+    nd.plain_group = &four;
+    return nd;
+}
+const both_drafter = bothDrafter(true);
+const both_undrawn_drafter = bothDrafter(false);
 
 // ── tests ──
 
@@ -2242,6 +2269,100 @@ test "plugin native drafter: a model's own draws of sampled rounds are the host'
     try testing.expectEqual(3, unlike);
 }
 
+/// `watched` for rounds the tab is made to choose: `d` drafts, `p` the plain step of all. After each the model has read what the
+/// request has said, but for the tail it owes: from there the end of an answer is kept (`commitModuleDecodeEnd`).
+fn driven(p: *Ranks, script: []const u8) !void {
+    const c = &p.b[0].xfm.plugin.?.company;
+    const n = p.sch.decoding.items.len;
+    for (script, 0..) |what, at| {
+        errdefer std.debug.print("round {d} of {s}: {s}\n", .{ at, script, rounds_seen[0..1] });
+        c.prices.seen[n] = 4;
+        c.prices.ms[n] = if (what == 'd') 3.6e6 else 1e-3;
+        c.tab = if (what == 'd') .{} else .{ .won = -2, .pay = 1.0 / 48.0, .resting = true };
+        try testing.expectEqualStrings(&.{what}, try watched(p, 1));
+        for (p.sch.decoding.items) |s| try expectReadWhatItSaid(&s.legacy_gen.?);
+    }
+}
+
+fn expectReadWhatItSaid(gen: *const Generator) !void {
+    try testing.expectEqual(Ranks.prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail + gen.forwarded_stop_len, gen.ctx.moe_seq_offset.*);
+}
+
+// Bar: where rounds the model draws itself take turns with its plain step of all, one request joins and one leaves, each says the
+// words of the host's own accept on every rank, also when the model refuses every drawn round.
+test "plugin native drafter: a model's own draws and its plain step of a group take turns, word for word" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const asks = [_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 0.7, .top_p = 0.9, .seed = 11 }, .{ .temperature = 1.3, .min_p = 0.02, .seed = 12 } };
+    const Way = enum { split, drawn, refused, wrong };
+    var said: [@typeInfo(Way).@"enum".field_names.len][asks.len][64]u32 = @splat(@splat(@splat(0)));
+    for (std.enums.values(Way), &said) |way, *words| {
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = if (way == .split) &both_undrawn_drafter else &both_drafter })));
+        defer p.close();
+        p.splits = way == .refused;
+        wrong_draw = way == .wrong;
+        defer wrong_draw = false;
+        var want: [48]u32 = undefined;
+        try p.alone(false, asks[0], &want);
+        // Past these a round is one row.
+        oracle = .{ .want = want[0..9], .prompt_len = Ranks.prompt.len };
+        drawn_run = 0;
+        var s: [asks.len]*Slot = undefined;
+        for (asks[0..2], s[0..2]) |ask, *x| x.* = try p.start(true, ask);
+        try driven(&p, "dpdpp");
+        s[2] = try p.start(true, asks[2]);
+        try driven(&p, "dppdp");
+        const first = s[0].legacy_gen.?.generated_ids.items;
+        try testing.expectEqualSlices(u32, want[0..first.len], first);
+        try p.end(s[0]);
+        try driven(&p, "pdpdd");
+        for (s[1..], words[1..]) |x, *ids| {
+            const got = x.legacy_gen.?.generated_ids.items;
+            @memcpy(ids[0..got.len], got);
+        }
+        try testing.expectEqual(way == .drawn or way == .wrong, drawn_run > 0);
+    }
+    for ([_]Way{ .drawn, .refused }) |way| for (said[@backingInt(way)], said[@backingInt(Way.split)]) |got, want| try testing.expectEqualSlices(u32, &want, &got);
+    for (said[@backingInt(Way.wrong)][1..], said[@backingInt(Way.split)][1..]) |got, want| try testing.expect(!std.mem.eql(u32, &got, &want));
+}
+
+// Bar: an answer that ends in a round the model draws, in a plain step of all, or in its own step alone leaves the model where the
+// answer ended or on its stop token, on every rank: only there is its end kept.
+test "plugin native drafter: a model of its own draws and plain steps stands at the end of an answer" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const likeliest: SamplingParams = .{ .temperature = 1, .top_p = 1e-6, .seed = 5 };
+    defer keeps_stop = false;
+    for ([_][]const u8{ "d", "p", "", "d" }, 0..) |how, k| {
+        keeps_stop = k == 3;
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &both_drafter })));
+        defer p.close();
+        var want: [24]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
+        const at = for (want[4..], 4..) |id, i| {
+            if (std.mem.indexOfScalar(u32, want[0..i], id) == null) break i;
+        } else return error.NoStop;
+        p.stops = want[at..][0..1];
+        const s = try p.start(how.len > 0, likeliest);
+        if (how.len > 0) _ = try p.start(true, likeliest);
+        // The answer's end is looked at here, before a finish lets the model's state go.
+        for (p.sch.decoding.items) |x| @memset(x.eos_token_ids, Ranks.masked);
+        const gen = &s.legacy_gen.?;
+        for (0..want.len) |_| {
+            if (try gen.checkStop()) break;
+            if (how.len > 0) try driven(&p, how) else try p.tick();
+        }
+        try testing.expectEqual(!keeps_stop, std.mem.eql(u32, want[0..at], gen.generated_ids.items));
+        if (keeps_stop) continue;
+        try testing.expect(gen.forwarded_stop_len < gen.forwarded_stop.len);
+        try expectReadWhatItSaid(gen);
+        try p.expectInStep(&gen.ctx);
+    }
+}
+
 // Bar: a group round evaluates once for all its sampled requests, with drafts or without, and each draws what its seed
 // draws alone, while others join, end or pick greedily beside it.
 test "plugin native drafter: a group round evaluates its sampled requests once and keeps each one's draws" {
@@ -2331,11 +2452,11 @@ test "plugin native drafter: a group round evaluates its sampled requests once a
 
 // Bar: one worker of three whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.
 test "plugin native drafter: a tensor group whose ranks do not draft alike decodes plain" {
-    for ([_]Ranks.Load{ .{ .stages = 0 }, .{ .stages = 2 }, .{ .block = 5 }, .{ .drafter = &single_drafter }, .{ .drafter = &split_drafter }, .{ .drafter = &narrow_drafter }, .{} }, 0..) |other, k| {
+    for ([_]Ranks.Load{ .{ .stages = 0 }, .{ .stages = 2 }, .{ .block = 5 }, .{ .drafter = &single_drafter }, .{ .drafter = &split_drafter }, .{ .drafter = &narrow_drafter }, .{ .drafter = &plain_group_drafter }, .{ .drafter = &drawn_drafter }, .{} }, 0..) |other, k| {
         var p: Ranks = undefined;
         try p.open(&.{ .{}, .{}, other, .{} });
         defer p.close();
-        try testing.expectEqual(k == 6, driver.nativeDrafter(&p.b[0].xfm) != null);
+        try testing.expectEqual(k == 8, driver.nativeDrafter(&p.b[0].xfm) != null);
     }
 }
 
