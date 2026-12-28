@@ -30,7 +30,7 @@ fn fromMlx(comptime F: type, name: [*:0]const u8) ?*const F {
     return @ptrCast(@alignCast(std.c.dlsym(self, name)));
 }
 
-/// Whether a kernel that waits has given up, after about 1.5 s: the link stands still. For good: from then on MLX sends nothing over the
+/// Whether a kernel that waits has given up, after some seconds: the link stands still. For good: from then on MLX sends nothing over the
 /// link and every evaluation fails, so the process can only end. From any thread; it looks its name up, so not once a token.
 pub fn gaveUp() bool {
     const f = fromMlx(fn () callconv(.c) bool, "mlx_metal_fence_inside_given_up") orelse return false;

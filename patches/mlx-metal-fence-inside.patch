@@ -5,7 +5,7 @@ place of the launch MLX puts before or behind it. The kernel says so in its text
   for and word 64 zeroed for its own use, and `const constant uint& X_fence_wait_value`. MLX leaves its `fence_wait` out; all earlier kernels still finish first.
   `device uint* X_fence_wait_late` is one buffer for all: after as many looks as its word 64 says (0: no limit) a kernel gives
   up and sets word 0. Then all evaluations fail and JACCL sends nothing any more (`Fence::check_given_up`): values behind such
-  a wait are void. `MLX_METAL_FENCE_INSIDE_LOOKS` sets the limit, 3,700,000 looks, about 1.5 s at the 0.41 us a look takes on
+  a wait are void. `MLX_METAL_FENCE_INSIDE_LOOKS` sets the limit, 6,500,000 looks, about 2.7 s at the 0.41 us a look takes on
   an M5. The first 2,000 arrays have none: the other process may still compile its kernels. From word 128 kernels that needed
   over 1,024 looks keep the most looks and how many took over 10, 100 and 500 ms.
 - `Y_fence_ring` for an output Y: `device uint* Y_fence_ring`, word 0 for the value and word 64 a zeroed counter, and
@@ -179,10 +179,10 @@ index 1b29044..80a4df4 100644
 +
  } // namespace mlx::core
 diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
-index 06162a9..5bb481d 100644
+index 06162a9..33800c3 100644
 --- a/mlx/backend/metal/custom_kernel.cpp
 +++ b/mlx/backend/metal/custom_kernel.cpp
-@@ -5,11 +5,96 @@
+@@ -5,11 +5,98 @@
  #include "mlx/backend/metal/jit/includes.h"
  #include "mlx/backend/metal/utils.h"
  #include "mlx/fast_primitives.h"
@@ -234,10 +234,12 @@ index 06162a9..5bb481d 100644
 +}
 +
 +// A look takes 0.41 us on an M5, alone or beside other work, 0.25
-+// to 0.51 at the ends: 1.5 s, 0.9 to 1.9.
++// to 0.51 at the ends: 2.7 s, 1.6 to 3.3. Longer than the other process may
++// rightly need, a disk's read of up to 1 s and other work on its GPU, and
++// shorter than the 5 s or so after which Metal ends a command buffer.
 +uint32_t usual_limit() {
 +  static const uint32_t looks =
-+      std::max(0, config::get("MLX_METAL_FENCE_INSIDE_LOOKS", 3'700'000));
++      std::max(0, config::get("MLX_METAL_FENCE_INSIDE_LOOKS", 6'500'000));
 +  return looks;
 +}
 +
@@ -279,7 +281,7 @@ index 06162a9..5bb481d 100644
  void CustomKernel::eval_gpu(
      const std::vector<array>& inputs,
      std::vector<array>& outputs) {
-@@ -19,6 +104,9 @@ void CustomKernel::eval_gpu(
+@@ -19,6 +106,9 @@ void CustomKernel::eval_gpu(
  
    auto& s = stream();
  
@@ -289,7 +291,7 @@ index 06162a9..5bb481d 100644
    std::vector<array> copies;
  
    for (auto& out : outputs) {
-@@ -53,6 +141,10 @@ void CustomKernel::eval_gpu(
+@@ -53,6 +143,10 @@ void CustomKernel::eval_gpu(
        lib_name, compile_options_, [this] { return metal::utils() + source_; });
    auto kernel = d.get_kernel(name_, lib);
    auto& compute_encoder = metal::get_command_encoder(s);
@@ -300,7 +302,7 @@ index 06162a9..5bb481d 100644
    compute_encoder.set_compute_pipeline_state(kernel);
    int index = 0;
    for (int i = 0; i < checked_inputs.size(); i++) {
-@@ -81,6 +173,38 @@ void CustomKernel::eval_gpu(
+@@ -81,6 +175,38 @@ void CustomKernel::eval_gpu(
      index++;
    }
  
@@ -339,7 +341,7 @@ index 06162a9..5bb481d 100644
    const auto [tx, ty, tz] = threadgroup_;
    auto tg_size = tx * ty * tz;
    auto max_tg_size = kernel->maxTotalThreadsPerThreadgroup();
-@@ -99,6 +223,70 @@ void CustomKernel::eval_gpu(
+@@ -99,6 +225,70 @@ void CustomKernel::eval_gpu(
    compute_encoder.dispatch_threads(grid_dims, group_dims);
  
    compute_encoder.add_temporaries(std::move(copies));
