@@ -386,27 +386,31 @@ pub const Timing = struct {
     }
 };
 
-/// What a lone request's drafted rounds have won against plain steps, by the ladder's prices. Plain steps fade
-/// `Acceptance` back to its prior, so by the counts alone a text that does not suit drafts would pay for the same
-/// lesson again every few tokens: rounds that lost time wait until plain steps have paid for it.
+/// What a lone request's drafted rounds have won against plain steps, by the ladder's prices. While it rests the request
+/// runs plain steps, until they have paid for what the rounds lost; then the drafter looks at the text again. A drafter
+/// that knows a bad text reads no draft, so a look costs its own pass and not a round of refused rows.
 const Tab = struct {
     /// Plain steps' worth of time won that later losses may use up, so a bad stretch does not end a good text's rounds.
-    const CREDIT: f32 = 10;
-    /// The most a request's first rounds may lose, in plain steps, where its counts would go on: a drafter reads other
-    /// widths than they chose.
-    const FIRST: f32 = 6;
-    /// The share of its time a plain step pays off: about what looking for drafts may cost where they never land.
-    const PAY: f32 = 1.0 / 64.0;
-    /// The most that is paid off, in plain steps: a text that changes is looked at again after `DEBT / PAY` of them.
+    const CREDIT: f32 = 6;
+    /// The most a request's first rounds may lose, in plain steps: a new text gets more than one look.
+    const FIRST: f32 = 4;
+    /// The share of its time a plain step pays off: at first, and at least, after looks that all lost.
+    const PAY: f32 = 1.0 / 8.0;
+    const LEAST: f32 = 1.0 / 96.0;
+    /// The most that is paid off, in plain steps, so every rest ends.
     const DEBT: f32 = 4;
+    /// Plain steps' worth of time won that make the next rest a short one again.
+    const GOOD: f32 = 3;
 
     won: f32 = 0,
+    pay: f32 = PAY,
     resting: bool = false,
     /// Rounds have been given up once: from then on the first loss ends them.
     tried: bool = false,
 
     fn round(t: *Tab, gain: f32, step: f32) void {
         t.won = @min(t.won + gain, CREDIT * step);
+        if (t.won > GOOD * step) t.pay = PAY;
         if (t.won < if (t.tried) 0 else -FIRST * step) t.resting = true;
     }
 
@@ -414,11 +418,14 @@ const Tab = struct {
     fn idle(t: *Tab, step: f32, turn: ?f32) void {
         if (turn) |ms| {
             t.won -= ms;
-            if (t.won < 0) t.* = .{ .won = t.won, .resting = true, .tried = true };
+            if (t.won < 0) {
+                t.resting = true;
+                t.tried = true;
+            }
         }
         if (!t.resting) return;
-        t.won = @max(t.won, -DEBT * step) + PAY * step;
-        if (t.won >= 0) t.* = .{ .tried = true };
+        t.won = @max(t.won, -DEBT * step) + t.pay * step;
+        if (t.won >= 0) t.* = .{ .tried = true, .pay = @max(LEAST, t.pay / 2) };
     }
 };
 
@@ -429,6 +436,8 @@ pub const Controller = struct {
     copy: CopyStats = .{},
     sampled: bool = false,
     tab: Tab = .{},
+    /// The last drafted round read no draft: the drafter did not believe in its own.
+    declined: bool = false,
     /// Other requests share its rounds: their price is not the ladder's, and a slot that rests would keep out of them.
     shared: bool = false,
 
@@ -437,6 +446,7 @@ pub const Controller = struct {
     /// A drafted round verified `drafts` drafts and kept `accepted`.
     pub fn observe(c: *Controller, drafts: u32, accepted: u32) void {
         c.acc.observe(@max(drafts, 1), accepted, accepted == @max(drafts, 1));
+        c.declined = drafts == 0;
         if (c.shared) return;
         const step = c.ladder.steady(c.sampled);
         const tokens: f32 = @floatFromInt(1 + accepted);
@@ -446,8 +456,10 @@ pub const Controller = struct {
     /// A plain step ran.
     pub fn idle(c: *Controller) void {
         const step = c.ladder.steady(c.sampled);
-        // The ladder spreads a turn over the two plain tokens it was timed with.
-        if (!c.shared) c.tab.idle(step, if (c.acc.last_full == null) null else 2 * (c.plainCost() - step));
+        // The ladder spreads a turn over the two plain tokens it was timed with. A round that read no draft was a plain
+        // step already, and no drafter is under way behind it.
+        const turn = 2 * (c.plainCost() - step);
+        if (!c.shared) c.tab.idle(step, if (c.acc.last_full == null) null else if (c.declined) 0 else turn);
         c.acc.idle();
     }
 
@@ -474,6 +486,13 @@ pub const Controller = struct {
         return copyChoice(&c.copy, suffix, len, &costs);
     }
 
+    /// Whether the drafter is asked for the next round. A lone request's asks it unless the rounds rest: the drafter knows
+    /// its block, so it and not the counts decides what the round reads.
+    pub fn asks(c: *const Controller, cap: u32) bool {
+        if (c.shared) return c.drafted(cap).rows > 1;
+        return !c.tab.resting and @min(cap, c.ladder.block) > 0;
+    }
+
     /// The round to run: a copy (`copy_len` > 0 tokens that agreed `suffix` back), the drafter's block of at most
     /// `cap`, or a plain step, by expected tokens per ms: the copy on a tie with the block (it drafts nothing), a
     /// plain step when neither buys a row.
@@ -481,8 +500,8 @@ pub const Controller = struct {
         const d = c.drafted(cap);
         const k = c.copied(suffix, copy_len);
         if (k.rows > 1 and (d.rows == 1 or k.rate() >= d.rate())) return .{ .kind = .copy, .drafts = k.rows - 1 };
-        if (d.rows > 1) return .{ .kind = .draft, .drafts = d.rows - 1 };
-        return .{ .kind = .plain };
+        if (!c.asks(cap)) return .{ .kind = .plain };
+        return .{ .kind = .draft, .drafts = if (c.shared) d.rows - 1 else @min(cap, c.ladder.block) };
     }
 };
 
@@ -569,8 +588,8 @@ test "Timing: no ladder until every cell is timed, none from a cell that never w
 }
 
 test "Controller: plain when no round pays, the drafter's block while it lands, a copy when it pays more" {
-    // A round costs 4.5 ms over a plain step and 1.3 ms a row; the drafter adds 3 ms.
-    var c: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
+    // A round costs 4.5 ms over a plain step and 1.3 ms a row; the drafter adds 3 ms. Beside others the counts choose.
+    var c: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 }, .shared = true };
     const first = c.choose(7, 0, 0);
     try testing.expectEqual(Timing.Kind.draft, first.kind);
     try testing.expect(first.drafts >= 3);
@@ -597,7 +616,7 @@ test "Controller: a row that costs as much as a step is not bought, a wide copy 
     for (0..20) |_| c.copy.observe(40, 15, 15);
     try testing.expectEqual(@as(u32, 8), c.choose(7, 40, 15).drafts);
     // A slow machine: a verified row costs most of a plain step, so only a sure draft is worth one.
-    const slow: Controller = .{ .ladder = testLadder(9, 8, 3), .acc = .{ .prior = 0.7 } };
+    const slow: Controller = .{ .ladder = testLadder(9, 8, 3), .acc = .{ .prior = 0.7 }, .shared = true };
     try testing.expectEqual(Timing.Kind.plain, slow.choose(7, 0, 0).kind);
 }
 
@@ -729,7 +748,7 @@ test "Controller: entering a short plain run costs more than continuing it" {
         });
         previous = r.kind;
     }
-    var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.5 } };
+    var c: Controller = .{ .ladder = t.ladder().?, .acc = .{ .prior = 0.5 }, .shared = true };
     try testing.expectEqual(Timing.Kind.plain, c.choose(1, 0, 0).kind);
     c.acc.observe(1, 0, false);
     try testing.expectEqual(Timing.Kind.draft, c.choose(1, 0, 0).kind);
@@ -843,19 +862,56 @@ test "Controller: time won pays for a few bad rounds, so a text that suits draft
     try testing.expect(steps < 16);
 }
 
+/// Plain steps until the drafter is asked again.
+fn rest(c: *Controller) u32 {
+    var steps: u32 = 0;
+    while (c.choose(7, 0, 0).kind == .plain and steps < 1000) : (steps += 1) c.idle();
+    return steps;
+}
+
 test "Controller: the longest rest ends, however much the rounds before it lost" {
     var c = lone();
-    c.sampled = true;
-    for (0..60) |_| c.observe(7, 0);
-    var steps: u32 = 0;
-    while (c.tab.resting and steps < 1000) : (steps += 1) c.idle();
-    try testing.expect(steps > 200 and steps <= 257);
+    for (0..12) |_| {
+        for (0..60) |_| c.observe(7, 0);
+        const steps = rest(&c);
+        try testing.expect(steps > 0 and steps <= 385);
+    }
     try testing.expect(!c.tab.resting);
+}
+
+test "Controller: looks that read no draft come at growing distances, and near again once rounds have paid" {
+    var c = lone();
+    while (!c.tab.resting) c.observe(0, 0);
+    const first = rest(&c);
+    try testing.expect(first < 64);
+    var last: u32 = 0;
+    for (0..8) |_| {
+        c.observe(0, 0);
+        const steps = rest(&c);
+        try testing.expect(steps >= last);
+        last = steps;
+    }
+    try testing.expect(last > 24);
+    for (0..6) |_| c.observe(4, 4);
+    while (!c.tab.resting) c.observe(0, 0);
+    try testing.expect(rest(&c) < 16);
+}
+
+test "Controller: a lone request leaves the choice of a block's rows to its drafter, also after refused ones" {
+    var c = lone();
+    c.acc.observe(4, 0, false);
+    c.acc.observe(4, 0, false);
+    const r = c.choose(5, 0, 0);
+    try testing.expectEqual(Timing.Kind.draft, r.kind);
+    try testing.expectEqual(@as(u32, 5), r.drafts);
+    try testing.expectEqual(Timing.Kind.plain, c.choose(0, 0, 0).kind);
 }
 
 test "Controller: a request that shares its rounds chooses by its counts alone" {
     var c = lone();
     _ = played(&c, 600, proseThenCode);
+    while (!c.tab.resting) c.observe(4, 0);
+    c.tab.pay = Tab.LEAST;
     var steps: u32 = 0;
     while (c.choose(7, 0, 0).kind == .plain and steps < 200) : (steps += 1) c.idle();
     const rested = steps;

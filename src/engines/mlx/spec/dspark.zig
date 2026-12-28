@@ -168,7 +168,7 @@ fn staysPlain(self: *Generator, pol: *DflashPol, allocator: std.mem.Allocator) !
     if (pol.timing) |*t| return t.next().?.kind == .plain;
     const ctl = if (pol.rounds) |*c| c else return true;
     if (try copyAhead(self, allocator)) return false;
-    return ctl.drafted(nativeBlock(self)).rows == 1;
+    return !ctl.asks(nativeBlock(self));
 }
 
 /// Makes this request the one its model's load times the ladder with: it runs `rounds.Timing`'s rounds and ends.
@@ -561,7 +561,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);
     if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
-    // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
+    // The drafter cuts the block, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
     const timing = if (self.dspark_pol) |*p| (if (p.timing) |*t| t else null) else null;
     const ask: plugin_driver.RoundAsk = .{
