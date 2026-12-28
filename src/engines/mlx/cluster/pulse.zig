@@ -9,6 +9,15 @@ const fence_inside = @import("../../../sdk/blocks/fence_inside.zig");
 
 pub const every_ms = 100;
 
+/// How long a peer may be silent while a model loads: a Mac short of memory, or a gap on the link, can hold its beat back for
+/// seconds, and no launch stands in a load's exchanges.
+const load_ms = 10_000;
+
+/// The silence that ends a wait, 0 for never: `serving_ms`, and at least `load_ms` in a load.
+fn patience(loading: bool, serving_ms: i64) i64 {
+    return if (loading and serving_ms > 0) @max(serving_ms, load_ms) else serving_ms;
+}
+
 pub const Pulse = struct {
     peers: [8]Peer = undefined,
     n: usize = 0,
@@ -91,10 +100,13 @@ fn swap(peer: *Pulse.Peer, now: i64) void {
 }
 
 /// Until a wait is given up, by a kernel or here because a peer stands. Returns that peer, null if it was a kernel.
-pub fn watch(p: *Pulse) ?Pulse.Stands {
+/// `loading`: the group's model loads, from its plan until every rank is ready.
+pub fn watch(p: *Pulse, loading: *const std.atomic.Value(bool)) ?Pulse.Stands {
     while (true) {
         fence_inside.beat();
-        const stands = p.tick(crt.monotonicMs(), fence_inside.exchanges(), fence_inside.Limit.ms());
+        // Before the exchanges: a load that ends in between has ended its long exchange too.
+        const limit_ms = patience(loading.load(.acquire), fence_inside.Limit.ms());
+        const stands = p.tick(crt.monotonicMs(), fence_inside.exchanges(), limit_ms);
         if (stands != null) fence_inside.giveUp();
         if (fence_inside.gaveUp()) return if (fence_inside.cause() == .host) stands else null;
         crt.sleepMs(every_ms);
@@ -164,6 +176,36 @@ test "pulse: silence alone is nothing: no exchange, one after the other, no limi
     open = false;
     host.peers[0].gone = true;
     try t.expectEqual(null, host.tick(from + 15_000, .{ 200, 199 }, lim));
+}
+
+test "pulse: two ranks in a load outlast a beat that stays away for 5 s, a dead one still ends it, and once ready the limit is the serving one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const two = try Two.init();
+    defer two.deinit();
+    var ranks: [2]Pulse = .{ .{}, .{} };
+    for (&ranks, two.fds, [_]u32{ 1, 0 }) |*r, fd, peer| r.add(fd, peer);
+    const load = patience(true, lim);
+    var now: i64 = 0;
+    // Rank 0 waits for READY all the time; rank 1 beats, is silent for 5 s, and beats again.
+    while (now < 30_000) : (now += every_ms) {
+        if (now < 10_000 or now >= 15_000) _ = ranks[1].tick(now, .{ 0, 0 }, load);
+        try t.expectEqual(null, ranks[0].tick(now, .{ 1, 0 }, load));
+    }
+    // It dies. Its last beat was at 29,900.
+    const last = now - every_ms;
+    while (now < last + load) : (now += every_ms) try t.expectEqual(null, ranks[0].tick(now, .{ 1, 0 }, load));
+    try t.expectEqual(Pulse.Stands{ .rank = 1, .ms = load }, ranks[0].tick(now, .{ 1, 0 }, load).?);
+    // Ready after a gap of 5 s: the load's exchange has ended, and the next one has the serving limit from its own start.
+    _ = ranks[1].tick(now, .{ 0, 0 }, lim);
+    try t.expectEqual(null, ranks[0].tick(now, .{ 1, 0 }, load));
+    const next = now + 5000;
+    try t.expectEqual(null, ranks[0].tick(next, .{ 2, 1 }, patience(false, lim)));
+    try t.expectEqual(null, ranks[0].tick(next + lim - every_ms, .{ 2, 1 }, patience(false, lim)));
+    try t.expect(ranks[0].tick(next + lim, .{ 2, 1 }, patience(false, lim)) != null);
+}
+
+test "pulse: a load lengthens the limit, never shortens a longer one, and leaves one that is off alone" {
+    try t.expectEqual([4]i64{ 2700, 10_000, 60_000, 0 }, .{ patience(false, 2700), patience(true, 2700), patience(true, 60_000), patience(true, 0) });
 }
 
 test "pulse: this process was stopped itself: what came meanwhile is heard before anyone is judged" {

@@ -726,6 +726,7 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
+    if (link.rank != 0) cluster().loading.store(false, .release);
     if (link.rank != 0) switch (try link.bells[0].wait()) {
         Bell.pipe_byte => return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 },
         Bell.step_byte => return error.DistBadMessage, // only a plugin's worker takes one (`recvStep`)
@@ -736,6 +737,7 @@ fn recvMsg(link: *const Link, src: u32) !Msg {
 
 /// A plugin worker's next message, and whether it came on the bell: its body then follows there.
 fn recvStep(link: *const Link) !struct { m: Msg, on_bell: bool } {
+    cluster().loading.store(false, .release);
     const bell = link.bells[0];
     switch (try bell.wait()) {
         Bell.pipe_byte => return error.DistBadMessage,
@@ -866,6 +868,7 @@ const Plan = struct {
         const g = cluster().group.?;
         const id = try modelIdentity(g.io, g.allocator, model_dir);
         const name = std.fs.path.basename(model_dir);
+        cluster().loading.store(true, .release);
         for (1..link.size) |k| try p.sendOne(link, @intCast(k), name, id);
         return id;
     }
@@ -875,6 +878,7 @@ const Plan = struct {
         const g = cluster().group.?;
         const id = try modelIdentity(g.io, g.allocator, model_dir);
         const name = std.fs.path.basename(model_dir);
+        cluster().loading.store(true, .release);
         for (1..link.size) |k| {
             var kp = p;
             kp.span = spans[k];
@@ -1211,6 +1215,7 @@ pub const Peer = struct {
     /// Every worker's READY, in rank order.
     pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
+        defer cluster().loading.store(false, .release);
         for (1..self.link.size) |k| {
             const m = try recvMsg(&self.link, @intCast(k));
             if (m[0] != MAGIC or m[1] != 0) {
@@ -1310,6 +1315,9 @@ const ClusterState = struct {
     worker_us: std.atomic.Value(u32) = .init(0),
     /// Receives from the worker in progress on the inference thread (`queuedRecv`).
     recvs: std.atomic.Value(u32) = .init(0),
+    /// This rank's part of a load is under way, which lets a peer be silent for longer (`pulse.watch`). Rank 0: from the plan
+    /// until it has read every READY. A worker: from the plan until it waits for its next message.
+    loading: std.atomic.Value(bool) = .init(false),
 };
 pub const cluster_shared = @import("../../../sdk/util/shared.zig").Shared(ClusterState, "cluster_state", .{}, @This());
 inline fn cluster() *ClusterState {
@@ -2562,7 +2570,7 @@ fn watchLink(comptime coordinator: bool, link: *const Link) void {
     const watch = struct {
         fn run(r: u32, beats: pulse.Pulse) void {
             var p = beats;
-            const stands = pulse.watch(&p);
+            const stands = pulse.watch(&p, &cluster().loading);
             if (cluster().stopping.load(.acquire)) return;
             const end = "Nothing behind it is used or sent; this process ends, and the other Mac's with it";
             if (stands) |s| {
@@ -2827,6 +2835,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     try recvBytes(link, name_buf[0..name_len], 0);
     const name = name_buf[0..name_len];
     const id = try pl.takeIdMsg(try recvMsg(link, 0));
+    cluster().loading.store(true, .release);
     if (pl.mode == .tensor) pool.raiseForTensorGroup(status.getTotalMemBytes());
     switch (pl.mode) {
         .pipeline => log.info("[dist] worker: {s} layers {d}..{d} of {d} (pipeline)\n", .{ name, pl.span.start, pl.span.end, pl.span.total }),
@@ -4783,8 +4792,10 @@ test "a plugin's step comes whole on the bell, in order with the rings, and on t
     try sendPluginStep(wireOf(&host), m, &long, .{});
     try sendPluginStep(wireOf(&host), .{ OP_PLUGIN_TP_COMMIT, 9, 0, 0, 0, 0, 0, 0 }, &.{}, .{});
     try host.bells[1].ring();
+    // A worker that waits for its next message has loaded.
+    cluster().loading.store(true, .release);
     const got = try recvStep(&worker);
-    try t.expect(got.on_bell);
+    try t.expect(got.on_bell and !cluster().loading.load(.acquire));
     try t.expectEqual(m, got.m);
     var body: [3]i32 = undefined;
     try worker.bells[0].readAll(std.mem.sliceAsBytes(&body));
@@ -5331,6 +5342,10 @@ test "dist: planning a tensor group lifts rank 0's buffer-pool cap to the machin
     var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 1 }, .mode = .tensor, .model = dir, .split = null };
     try plan(&p, &cfg, dir, 1, false);
     try t.expect(p.planned);
+    // Its load lets a peer be silent for longer until every READY is in.
+    try t.expect(cluster().loading.load(.acquire));
+    try p.awaitReady();
+    try t.expect(p.ready and !cluster().loading.load(.acquire));
     try t.expectEqual(@as(usize, @intCast(@min(16 << 30, status.getTotalMemBytes() / 16))), T.cap(1 << 20));
     p.mode = .pipeline;
     plan(&p, &cfg, dir, 1, false) catch {};
