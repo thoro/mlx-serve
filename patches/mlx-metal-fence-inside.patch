@@ -1,12 +1,13 @@
 A custom Metal kernel may take over the fence of an array that crosses between the GPU and a CPU stream inside one eval, in
 place of the launch MLX puts before or behind it. The kernel says so in its text, nothing else switches it on:
 
-- `X_fence_wait` for an input X that a CPU stream makes: the kernel gets `const device uint* X_fence_wait`, the word to wait
-  for, and `const constant uint& X_fence_wait_value`. MLX leaves its `fence_wait` out; all earlier kernels still finish first.
+- `X_fence_wait` for an input X that a CPU stream makes: the kernel gets `device uint* X_fence_wait`, word 0 the one to wait
+  for and word 64 zeroed for its own use, and `const constant uint& X_fence_wait_value`. MLX leaves its `fence_wait` out; all earlier kernels still finish first.
   `device uint* X_fence_wait_late` is one buffer for all: after as many looks as its word 64 says (0: no limit) a kernel gives
   up and sets word 0. Then all evaluations fail and JACCL sends nothing any more (`Fence::check_given_up`): values behind such
   a wait are void. `MLX_METAL_FENCE_INSIDE_LOOKS` sets the limit, 3,700,000 looks, about 1.5 s at the 0.41 us a look takes on
-  an M5. The first 2,000 arrays have none: the other process may still compile its kernels.
+  an M5. The first 2,000 arrays have none: the other process may still compile its kernels. From word 128 kernels that needed
+  over 1,024 looks keep the most looks and how many took over 10, 100 and 500 ms.
 - `Y_fence_ring` for an output Y: `device uint* Y_fence_ring`, word 0 for the value and word 64 a zeroed counter, and
   `const constant uint& Y_fence_ring_value`. MLX leaves its update out. Each such array has a fence of its own: two kernels
   without a barrier between them end in any order, and one's value must not release the other's array.
@@ -15,8 +16,8 @@ Value 0: this array does not cross here (or the fence is not in fast mode, or X 
 nothing and MLX orders its launches as before. Every other reader of the array keeps its own wait or barrier.
 `mlx_metal_fence_inside_counts(uint64_t* waited, uint64_t* rung)` counts the arrays that crossed so,
 `bool mlx_metal_fence_inside_given_up()` says whether a kernel gave up, `mlx_metal_fence_inside_limit(uint32_t looks)` sets the
-limit and takes that back, for tests. Applies behind
-mlx-metal-fence-one-launch.patch.
+limit and takes that back, for tests, `mlx_metal_fence_inside_longest(uint32_t* four)` hands out the longest waits since its
+last call. Applies behind mlx-metal-fence-one-launch.patch.
 
 diff --git a/mlx/array.cpp b/mlx/array.cpp
 index cf49a0f..deba198 100644
@@ -39,7 +40,7 @@ index cf49a0f..deba198 100644
  
  void array::eval() {
 diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
-index 8d80ce1..fd4580c 100644
+index 8d80ce1..9ef3b18 100644
 --- a/mlx/backend/common/custom_kernel.cpp
 +++ b/mlx/backend/common/custom_kernel.cpp
 @@ -1,6 +1,7 @@
@@ -97,7 +98,7 @@ index 8d80ce1..fd4580c 100644
 +        std::to_string(fence_index++) + ")]]");
 +  };
 +  for (int i : fence_waits) {
-+    fence_arg(input_names[i] + "_fence_wait", "const device");
++    fence_arg(input_names[i] + "_fence_wait", "device");
 +    attributes.push_back(
 +        "  device uint* " + input_names[i] + "_fence_wait_late [[buffer(" +
 +        std::to_string(fence_index++) + ")]]");
@@ -178,10 +179,10 @@ index 1b29044..80a4df4 100644
 +
  } // namespace mlx::core
 diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
-index 06162a9..bbaf12a 100644
+index 06162a9..5bb481d 100644
 --- a/mlx/backend/metal/custom_kernel.cpp
 +++ b/mlx/backend/metal/custom_kernel.cpp
-@@ -5,11 +5,89 @@
+@@ -5,11 +5,96 @@
  #include "mlx/backend/metal/jit/includes.h"
  #include "mlx/backend/metal/utils.h"
  #include "mlx/fast_primitives.h"
@@ -201,11 +202,15 @@ index 06162a9..bbaf12a 100644
 +std::atomic<uint64_t> waited_inside{0};
 +std::atomic<uint64_t> rung_inside{0};
 +
-+// Two words that all waiting kernels share. Word 0: one has given up, for good.
++// Words that all waiting kernels share. Word 0: one has given up, for good.
 +// Word `limit_word`: after so many looks one gives up, 0 for never. Kernels
-+// look at both only while they wait.
++// look at both only while they wait. From `long_word`: the most looks that one
++// needed, and how many took over 10, 100 and 500 ms; only a kernel that needed
++// more than 1,024 looks writes there.
 +std::atomic<std::atomic_uint*> late_words{nullptr};
 +constexpr int limit_word = 64;
++constexpr int long_word = 128;
++constexpr int long_words = 4;
 +// No limit for the first arrays: a process may still compile kernels while the
 +// other one waits for it.
 +constexpr uint64_t first_waits = 2000;
@@ -214,11 +219,14 @@ index 06162a9..bbaf12a 100644
 +  // Kept to the end of the process, as kernels may still run then.
 +  static auto* data = [] {
 +    auto* d = new allocator::Data(
-+        allocator::malloc((limit_word + 1) * sizeof(uint32_t)));
++        allocator::malloc((long_word + long_words) * sizeof(uint32_t)));
 +    auto* words = static_cast<std::atomic_uint*>(
 +        static_cast<MTL::Buffer*>(d->buffer().ptr())->contents());
 +    words[0] = 0;
 +    words[limit_word] = 0;
++    for (int i = 0; i < long_words; i++) {
++      words[long_word + i] = 0;
++    }
 +    late_words = words;
 +    return d;
 +  }();
@@ -271,7 +279,7 @@ index 06162a9..bbaf12a 100644
  void CustomKernel::eval_gpu(
      const std::vector<array>& inputs,
      std::vector<array>& outputs) {
-@@ -19,6 +97,9 @@ void CustomKernel::eval_gpu(
+@@ -19,6 +104,9 @@ void CustomKernel::eval_gpu(
  
    auto& s = stream();
  
@@ -281,7 +289,7 @@ index 06162a9..bbaf12a 100644
    std::vector<array> copies;
  
    for (auto& out : outputs) {
-@@ -53,6 +134,10 @@ void CustomKernel::eval_gpu(
+@@ -53,6 +141,10 @@ void CustomKernel::eval_gpu(
        lib_name, compile_options_, [this] { return metal::utils() + source_; });
    auto kernel = d.get_kernel(name_, lib);
    auto& compute_encoder = metal::get_command_encoder(s);
@@ -292,7 +300,7 @@ index 06162a9..bbaf12a 100644
    compute_encoder.set_compute_pipeline_state(kernel);
    int index = 0;
    for (int i = 0; i < checked_inputs.size(); i++) {
-@@ -81,6 +166,38 @@ void CustomKernel::eval_gpu(
+@@ -81,6 +173,38 @@ void CustomKernel::eval_gpu(
      index++;
    }
  
@@ -331,7 +339,7 @@ index 06162a9..bbaf12a 100644
    const auto [tx, ty, tz] = threadgroup_;
    auto tg_size = tx * ty * tz;
    auto max_tg_size = kernel->maxTotalThreadsPerThreadgroup();
-@@ -99,6 +216,58 @@ void CustomKernel::eval_gpu(
+@@ -99,6 +223,70 @@ void CustomKernel::eval_gpu(
    compute_encoder.dispatch_threads(grid_dims, group_dims);
  
    compute_encoder.add_temporaries(std::move(copies));
@@ -379,6 +387,18 @@ index 06162a9..bbaf12a 100644
 +mlx_metal_fence_inside_given_up() {
 +  auto* words = mlx::core::fast::late_words.load();
 +  return words && words[0] != 0;
++}
++
++// The longest waits since the last call: the most looks a kernel needed, 0 for
++// none over 1,024, and how many kernels took over 10, 100 and 500 ms. One that
++// ends during the call may be left out.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_fence_inside_longest(uint32_t* four) {
++  auto* words = mlx::core::fast::late_words.load();
++  for (int i = 0; i < mlx::core::fast::long_words; i++) {
++    four[i] =
++        words ? words[mlx::core::fast::long_word + i].exchange(0) : 0;
++  }
 +}
 +
 +// For tests: from now on kernels give up after `looks`, 0 for never, and none

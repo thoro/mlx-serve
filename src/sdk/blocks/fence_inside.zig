@@ -37,6 +37,33 @@ pub fn gaveUp() bool {
     return f();
 }
 
+/// The longest waits of kernels, see `longest`.
+pub const Longest = struct {
+    /// The most looks one needed. 0: none needed more than 1,024.
+    looks: u32,
+    /// How many took over 10, 100 and 500 ms.
+    over: [3]u32,
+
+    /// `looks` in time, at the 0.41 us one takes on an M5; the ends of what was measured are 0.25 and 0.51.
+    pub fn ms(l: Longest) f64 {
+        return @as(f64, @floatFromInt(l.looks)) * 0.41e-3;
+    }
+
+    /// For a log line, with `{f}`.
+    pub fn format(l: Longest, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (l.looks == 0) try w.writeAll("longest wait under 1024 looks (0.4 ms)") else try w.print("longest wait {d} looks ({d:.1} ms)", .{ l.looks, l.ms() });
+        try w.print(", over 10/100/500 ms: {d}/{d}/{d}", .{ l.over[0], l.over[1], l.over[2] });
+    }
+};
+
+/// The longest waits since the last call, by whomever: the numbers begin anew. Null: this MLX does not keep them.
+pub fn longest() ?Longest {
+    const f = fromMlx(fn (*[4]u32) callconv(.c) void, "mlx_metal_fence_inside_longest") orelse return null;
+    var n: [4]u32 = undefined;
+    f(&n);
+    return .{ .looks = n[0], .over = n[1..4].* };
+}
+
 /// For tests: kernels give up after `looks` of about 0.4 us, 0 for never, and none has yet.
 pub fn limit(looks: u32) error{MlxWithoutThePatch}!void {
     const f = fromMlx(fn (u32) callconv(.c) void, "mlx_metal_fence_inside_limit") orelse return error.MlxWithoutThePatch;
@@ -149,6 +176,12 @@ test "fence inside: a text serves the fences it is said to serve, or is refused"
         .{ "mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);\ny[0] = mlxserve_wait_get(x, 0);", .{ .waits = &.{"x"} } }, // no barrier
     };
     for (bad) |b| try testing.expectError(error.FenceTextMismatch, check(b[0], b[1]));
+}
+
+test "fence inside: the longest wait in words" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("longest wait under 1024 looks (0.4 ms), over 10/100/500 ms: 0/0/0", try std.fmt.bufPrint(&buf, "{f}", .{Longest{ .looks = 0, .over = @splat(0) }}));
+    try testing.expectEqualStrings("longest wait 500000 looks (205.0 ms), over 10/100/500 ms: 7/2/0", try std.fmt.bufPrint(&buf, "{f}", .{Longest{ .looks = 500_000, .over = .{ 7, 2, 0 } }}));
 }
 
 const Kernels = struct {
@@ -360,7 +393,7 @@ test "fence inside: the CPU may write its sum over the maker's own values, as so
     try testing.expectEqual([2]u64{ 2 * rounds, 2 * rounds }, [2]u64{ now[0] - before[0], now[1] - before[1] });
 }
 
-test "fence inside: a kernel whose sum does not come gives up, no value behind it is handed out, and nothing else is evaluated" {
+test "fence inside: a long wait is counted once; a kernel whose sum does not come gives up, no value behind it is handed out, and nothing else is evaluated" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
     if (counts() == null) return error.MlxWithoutThePatch;
@@ -396,9 +429,9 @@ test "fence inside: a kernel whose sum does not come gives up, no value behind i
     const slow_ns = 200 * std.time.ns_per_ms;
     const many: usize = @intCast(std.math.clamp(@divTrunc(slow_ns, @max(one, 1)) + 1, 1, 60));
     defer limit(0) catch {};
-    // The kernels are compiled first, with a sum that comes at once; the last is the good one again.
-    for ([_]usize{ 0, many, 0 }) |k| {
-        try limit(50_000);
+    // The kernels are compiled first, with a sum that comes at once; then the slow one without a limit and with it; the last is the good one again.
+    for ([_]usize{ 0, many, many, 0 }, [_]u32{ 50_000, 0, 50_000, 50_000 }) |k, looks| {
+        try limit(looks);
         const sevens: [n]u16 = @splat(7);
         const x = try held.keep(mlx.mlx_array_new_data(&sevens, &[_]c_int{n}, 1, .uint16));
         const part = try held.keep(try Kernels.run(ring, &.{x}, n, n / 4 * 32, 32, 1));
@@ -411,10 +444,19 @@ test "fence inside: a kernel whose sum does not come gives up, no value behind i
         _ = try held.keep(sum);
         try mlx.check(rc_sum);
         const y = try held.keep(try Kernels.run(wait, &.{ sum, part }, n, n, 256, 0));
+        _ = longest() orelse return error.MlxWithoutThePatch;
         const from = nanos();
-        if (k == 0) {
+        if (looks == 0 or k == 0) {
             try evalAll(&.{y});
             try testing.expect(!gaveUp());
+            if (k != 0) {
+                const l = longest().?;
+                std.debug.print("fence inside: the longest wait {d} looks, {d:.0} ms, in {d} ms\n", .{ l.looks, l.ms(), @divTrunc(nanos() - from, std.time.ns_per_ms) });
+                // Twenty groups wait, one launch is counted.
+                try testing.expect(l.looks >= 24_400);
+                try testing.expectEqual([2]u32{ 1, 0 }, [2]u32{ l.over[0], l.over[2] });
+                try testing.expectEqual(Longest{ .looks = 0, .over = @splat(0) }, longest().?);
+            }
             for (try words(y)) |v| try testing.expectEqual(5 * made(7, 1), v);
             continue;
         }
@@ -425,6 +467,10 @@ test "fence inside: a kernel whose sum does not come gives up, no value behind i
         var text: [512]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, mlx.takeError(&text) orelse "", "gave up") != null);
         try testing.expect(gaveUp());
+        // The wait that was given up is among them.
+        const l = longest().?;
+        try testing.expect(l.looks >= looks and l.looks < 2 * looks);
+        try testing.expectEqual([3]u32{ 1, 0, 0 }, l.over);
         // It was the limit that ended it, not the sum.
         try testing.expect(took < slow_ns * 3 / 4);
         // Nor does anything else come through, whatever it reads.

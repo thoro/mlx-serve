@@ -27,13 +27,25 @@ inline void mlxserve_ring(device uint* ring, uint value, uint groups) {
   *(volatile coherent(system) device uint*)ring = value;
   mlxserve_fence_system();
 }
+// A wait of over 1,024 looks, by one thread a group: the most looks in `late[128]`. The first group of a launch to end behind 10 ms, at
+// 0.41 us a look, counts the launch in `late[129]`, behind 100 in `late[130]` and 500 in `late[131]`; `wait[64]` holds the last one's value.
+inline void mlxserve_waited(device uint* wait, uint value, device uint* late, uint looks) {
+  device metal::atomic_uint* longest = (device metal::atomic_uint*)(late + 128);
+  metal::atomic_fetch_max_explicit(longest, looks, metal::memory_order_relaxed);
+  if (looks < 24400u) return;
+  if (metal::atomic_fetch_max_explicit((device metal::atomic_uint*)(wait + 64), value, metal::memory_order_relaxed) >= value) return;
+  metal::atomic_fetch_add_explicit(longest + 1, 1u, metal::memory_order_relaxed);
+  if (looks >= 244000u) metal::atomic_fetch_add_explicit(longest + 2, 1u, metal::memory_order_relaxed);
+  if (looks >= 1220000u) metal::atomic_fetch_add_explicit(longest + 3, 1u, metal::memory_order_relaxed);
+}
 // One thread a group, then `threadgroup_barrier(mem_device)` and `mlxserve_fence_system()` in every thread. After `late[64]` looks
 // (0: never) it gives up and says so in `late[0]`, for good: all other waits end then too, their values are void, and the CPU, which
 // looks there before it sends or reads anything, stops. Both words are looked at only in every 1,024th look at a value not there.
-inline void mlxserve_wait(const device uint* wait, uint value, device uint* late) {
+inline void mlxserve_wait(device uint* wait, uint value, device uint* late) {
   if (value == 0) return;
   volatile coherent(system) device uint* late_words = (volatile coherent(system) device uint*)late;
-  for (uint n = 1;; ++n) {
+  uint n = 1;
+  for (;; ++n) {
     mlxserve_fence_system();
     if (*(const volatile coherent(system) device uint*)wait >= value) break;
     if ((n & 1023u) != 0) continue;
@@ -41,11 +53,11 @@ inline void mlxserve_wait(const device uint* wait, uint value, device uint* late
     const uint limit = late_words[64];
     if (limit == 0 || n < limit) continue;
     late_words[0] = 1;
-    mlxserve_fence_system();
-    return;
+    break;
   }
   // Behind the look that saw the value: what the CPU wrote before it comes first for the whole group, not for this thread alone.
   mlxserve_fence_system();
+  if (n > 1024u) mlxserve_waited(wait, value, late, n);
 }
 // Element `i` behind the wait, past the caches: nothing of the launch may read `x` in any other way.
 template <typename T>
