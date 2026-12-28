@@ -37,6 +37,17 @@ pub fn gaveUp() bool {
     return f();
 }
 
+/// What a wait that gives up has lasted, for a log line with `{f}`. The patch's own number, unless the variable sets another. The first
+/// 2,000 waits of a process have no limit: its peer may still compile its kernels, which takes seconds, and Metal ends a launch that
+/// stands for about 5 s anyway, so that no useful limit fits between.
+pub const Limit = struct {
+    pub fn format(_: Limit, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const set = std.c.getenv("MLX_METAL_FENCE_INSIDE_LOOKS");
+        const looks = if (set) |t| std.fmt.parseInt(u32, std.mem.span(t), 10) catch 6_500_000 else 6_500_000;
+        try w.print("{d} looks, about {d:.1} s", .{ looks, (Longest{ .looks = looks, .over = @splat(0) }).ms() / 1e3 });
+    }
+};
+
 /// The longest waits of kernels, see `longest`.
 pub const Longest = struct {
     /// The most looks one needed. 0: none needed more than 1,024.
@@ -137,6 +148,13 @@ fn inComment(text: []const u8, at: usize) bool {
 // ── tests ──
 
 const testing = std.testing;
+
+test "fence inside: the limit's words name the patch's number" {
+    if (std.c.getenv("MLX_METAL_FENCE_INSIDE_LOOKS") != null) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("6500000 looks, about 2.7 s", try std.fmt.bufPrint(&buf, "{f}", .{Limit{}}));
+}
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
 extern "c" fn mlx_sort(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) c_int;
 

@@ -403,6 +403,7 @@ const Bell = struct {
         var off: usize = 0;
         while (off < bytes.len) {
             const n = std.c.write(b.fd, bytes.ptr + off, bytes.len - off);
+            if (n < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             if (n <= 0) return error.DistPeerGone;
             off += @intCast(n);
         }
@@ -2530,7 +2531,7 @@ fn watchLink(comptime coordinator: bool, rank: u32) void {
         fn run(r: u32) void {
             while (!fence_inside.gaveUp()) crt.sleepMs(100);
             if (cluster().stopping.load(.acquire)) return;
-            log.err("[dist] the link stood still: a launch on rank {d} waited over a second for a sum of the Macs; this process ends\n", .{r});
+            log.err("[dist] the link stood still: a launch on rank {d} waited {f} for a sum of the two Macs and gave up. Nothing behind it is used or sent; this process ends, and the other Mac's with it\n", .{ r, fence_inside.Limit{} });
             // The worker is compiled in a unit of its own, which has no scheduler to end requests in.
             if (coordinator) leaveGroup("DistLinkStalled") else std.process.exit(1);
         }
@@ -4605,6 +4606,48 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(host.fd);
     try std.testing.expectError(error.DistPeerGone, worker.wait());
     _ = std.c.close(worker.fd);
+}
+
+test "a signal in the middle of a long message does not end the bell" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var sv: [2]std.c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const Hand = struct {
+        var hits = std.atomic.Value(u32).init(0);
+        fn on(_: std.posix.SIG) callconv(.c) void {
+            _ = hits.fetchAdd(1, .monotonic);
+        }
+        fn send(b: Bell, bytes: []const u8, ok: *std.atomic.Value(bool)) void {
+            defer _ = std.c.close(b.fd);
+            b.writeAll(bytes) catch return;
+            ok.store(true, .release);
+        }
+    };
+    // No SA_RESTART: a write that has sent nothing yet comes back with EINTR.
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = Hand.on }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.USR1, &act, &old);
+    defer std.posix.sigaction(.USR1, &old, null);
+    const bytes = try t.allocator.alloc(u8, 8 << 20);
+    defer t.allocator.free(bytes);
+    for (bytes, 0..) |*x, i| x.* = @truncate(i *% 31);
+    var ok = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Hand.send, .{ Bell{ .fd = sv[0] }, bytes, &ok });
+    // The socket is full by now and nobody reads.
+    for (0..10) |_| {
+        crt.sleepMs(10);
+        _ = std.c.pthread_kill(th.getHandle(), .USR1);
+    }
+    const got = try t.allocator.alloc(u8, bytes.len);
+    defer t.allocator.free(got);
+    const read = (Bell{ .fd = sv[1] }).readAll(got);
+    th.join();
+    _ = std.c.close(sv[1]);
+    try t.expect(Hand.hits.load(.monotonic) > 1);
+    try read;
+    try t.expect(ok.load(.acquire));
+    try t.expectEqualSlices(u8, bytes, got);
 }
 
 test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {
