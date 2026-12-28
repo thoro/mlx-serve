@@ -33,6 +33,8 @@ inline void mlxserve_wait(const device uint* wait, uint value) {
   if (value == 0) return;
   do mlxserve_fence_system();
   while (*(const volatile coherent(system) device uint*)wait < value);
+  // Behind the look that saw the value: what the CPU wrote before it comes first for the whole group, not for this thread alone.
+  mlxserve_fence_system();
 }
 // Element `i` behind the wait, past the caches: nothing of the launch may read `x` in any other way.
 template <typename T>
