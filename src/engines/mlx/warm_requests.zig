@@ -115,6 +115,8 @@ pub const Subject = struct {
     /// The widest block a speculative round verifies (`warmup.zig`).
     verify_rows: u32,
     kv_bits: u32,
+    /// The outside plugins that bring kernels to it (`fit_key.kernelPlugins`).
+    plugins: u64 = 0,
 };
 
 extern "c" fn confstr(name: c_int, buf: ?[*]u8, len: usize) usize;
@@ -128,8 +130,8 @@ fn cacheDir(buf: []u8) ?[]const u8 {
     return if (n > 1 and n <= buf.len) buf[0 .. n - 1] else null;
 }
 
-/// The marker of one build having served one plan to one subject under one OS build, in `dir` (which ends in a
-/// slash).
+/// The marker of one build having served one plan to one subject, its plugins' libraries included, under one OS
+/// build, in `dir` (which ends in a slash).
 pub fn markerPath(buf: []u8, dir: []const u8, build: []const u8, os: []const u8, s: Subject, kind: Kind) ?[:0]const u8 {
     var h = std.hash.Fnv1a_64.init();
     for ([_][]const u8{ build, os, s.model_path, s.model_type }) |part| {
@@ -137,6 +139,7 @@ pub fn markerPath(buf: []u8, dir: []const u8, build: []const u8, os: []const u8,
         h.update("\x00");
     }
     h.update(std.mem.asBytes(&[_]u32{ s.verify_rows, s.kv_bits, FULL.len, LONGEST }));
+    h.update(std.mem.asBytes(&s.plugins));
     return std.fmt.bufPrintSentinel(buf, "{s}mlx-serve-warm/{x:0>16}.{s}", .{ dir, h.final(), @tagName(kind) }, 0) catch null;
 }
 
@@ -604,9 +607,9 @@ test "the warm ladder stops at the served context the record holds, not a third 
     try testing.expect(holds(&cfg, .{ .base = 0, .len = 4000, .gen = 96 }));
 }
 
-test "markerPath: one marker a build, an OS build and a subject" {
+test "markerPath: one marker a build, an OS build, a subject and its plugins" {
     const s: Subject = .{ .model_path = "/models/a", .model_type = "qwen3_5", .verify_rows = 17, .kv_bits = 0 };
-    var bufs: [6][256]u8 = undefined;
+    var bufs: [7][256]u8 = undefined;
     const base = markerPath(&bufs[0], "/cache/", "build-1", "27A1", s, .full).?;
     try testing.expect(std.mem.startsWith(u8, base, "/cache/mlx-serve-warm/"));
     try testing.expectEqualStrings(base, markerPath(&bufs[1], "/cache/", "build-1", "27A1", s, .full).?);
@@ -616,6 +619,10 @@ test "markerPath: one marker a build, an OS build and a subject" {
     other = s;
     other.verify_rows = 9;
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[3], "/cache/", "build-1", "27A1", other, .full).?));
+    // Another build of a plugin brings other kernels to the same pack.
+    other = s;
+    other.plugins = 1;
+    try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[6], "/cache/", "build-1", "27A1", other, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[4], "/cache/", "build-2", "27A1", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27B2", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27A1", s, .minimal).?));

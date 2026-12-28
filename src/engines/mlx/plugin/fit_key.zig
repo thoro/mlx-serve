@@ -54,6 +54,17 @@ pub fn pluginWord(table: *const anyopaque) i32 {
     return if (pluginOf(table)) |p| word(&.{ p.name(), p.version() }) else 0;
 }
 
+/// The libraries of `loaded` that may bring kernels to a model of `table` (null: one of the server's own), in one number:
+/// the model's plugin, and every plugin that is no model's, whatever it does. The order does not count; 0 without any.
+pub fn kernelPlugins(loaded: []const loader.Plugin, table: ?*const anyopaque) u64 {
+    var out: u64 = 0;
+    for (loaded) |p| {
+        if (p.manifest.kind == .model and p.manifest.table != table) continue;
+        out ^= std.hash.Fnv1a_64.hash(&p.sha256);
+    }
+    return out;
+}
+
 /// The key for `config`'s pack at `dir` (whose folder is `root`), in `a`.
 pub fn hostKey(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, config: *const ModelConfig, dir: *const common.PackDir) ![]u8 {
     var parts: [4]std.Io.Writer.Allocating = .{ .init(a), .init(a), .init(a), .init(a) };
@@ -90,6 +101,27 @@ fn readConfig(a: std.mem.Allocator, dir: *const common.PackDir) ![]u8 {
 }
 
 const testing = std.testing;
+
+test "kernelPlugins: another library of the model's own plugin or of one that is no model's counts, another model's does not" {
+    const Manifest = std.meta.Child(@FieldType(loader.Plugin, "manifest"));
+    var tables: [3]u8 = undefined;
+    var manifests: [3]Manifest = undefined;
+    for (&manifests, &tables, [_]@FieldType(Manifest, "kind"){ .model, .model, .quant }) |*m, *t, kind| {
+        m.kind = kind;
+        m.table = t;
+    }
+    var ps: [3]loader.Plugin = undefined;
+    for (&ps, &manifests, "012") |*p, *m, c| p.* = .{ .path = "", .manifest = m, .sha256 = @splat(c) };
+    const own = kernelPlugins(&ps, &tables[0]);
+    for ([_]bool{ true, false, true }, 0..) |counts, i| {
+        var other = ps;
+        other[i].sha256 = @splat('9');
+        try testing.expectEqual(counts, kernelPlugins(&other, &tables[0]) != own);
+    }
+    std.mem.swap(loader.Plugin, &ps[0], &ps[2]);
+    try testing.expectEqual(own, kernelPlugins(&ps, &tables[0]));
+    try testing.expectEqual(0, kernelPlugins(&.{}, null));
+}
 
 test "fit key: a release build keys on version, commit, MLX stamp, mode and KV bits; a dev build on its build id" {
     var buf: [256]u8 = undefined;

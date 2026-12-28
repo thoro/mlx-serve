@@ -16,6 +16,8 @@ const vision_mod = @import("vision_encoder.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const pack_identity = @import("cache/pack_identity.zig");
 const warm_requests = @import("warm_requests.zig");
+const fit_key = @import("plugin/fit_key.zig");
+const outside_plugins = @import("../../host/plugins/loader.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
@@ -818,6 +820,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .model_type = params.config.model_type,
             .verify_rows = verify_rows,
             .kv_bits = if (kv_quant_config.isSym8()) 9 else kv_quant_config.bits,
+            .plugins = fit_key.kernelPlugins(outside_plugins.loaded(), if (params.config.plugin) |b| b.table else null),
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
         const warmup_had_error = mlx.errorPending();

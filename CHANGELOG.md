@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
+
 - **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
 
 - **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
