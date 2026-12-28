@@ -171,7 +171,7 @@ fn staysPlain(self: *Generator, pol: *DflashPol, allocator: std.mem.Allocator) !
     if (pol.timing) |*t| return t.next().?.kind == .plain;
     const ctl = if (pol.rounds) |*c| c else return true;
     if (try copyAhead(self, allocator)) return false;
-    return ctl.drafted(nativeBlock(self)).rows == 1;
+    return !ctl.asks(nativeBlock(self));
 }
 
 /// Makes this request the one its model's load times the ladder with: it runs `rounds.Timing`'s rounds and ends.
@@ -292,9 +292,9 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
         // A block its drafter was not sure enough of to verify a draft is a miss.
         .draft => {
             ctl.sampled = self.dspark_stochastic;
-            ctl.acc.observe(@max(verified, 1), accepted, accepted == @max(verified, 1));
+            ctl.observe(verified, accepted);
         },
-        .plain => ctl.acc.idle(),
+        .plain => ctl.idle(),
     }
 }
 
@@ -322,6 +322,13 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     errdefer allocator.free(tokens);
     noteNative(self, plan, v.round.rows -| 1, drawn.accepted);
     return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = verdict.accepted, .next_token = verdict.next_token }, @intCast(position));
+}
+
+/// Says whether `self` runs beside others of its model: only a lone request weighs its rounds by what they won.
+pub fn shareRounds(self: *Generator, shared: bool) void {
+    if (self.dspark_pol) |*pol| if (pol.rounds) |*ctl| {
+        ctl.shared = shared;
+    };
 }
 
 /// Whether `self`'s next round can run in a group round of a served drafter: a request at the spec invariant that is no
@@ -641,7 +648,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     var garbage: [spec_rounds.MAX_DRAFTS]u32 = undefined;
     const plan = try nativePlan(self, allocator, budget, &garbage);
     if (plan.kind == .plain and self.dflashCanPipeline()) return self.dsparkPlainPipelined(allocator);
-    // A sampled block is as wide as the counts chose; a greedy one is cut by the drafter, sure of each draft or not.
+    // The drafter cuts the block, sure of each draft or not.
     const ladder: ?*const spec_rounds.Ladder = if (self.dspark_pol) |*pol| (if (pol.rounds) |*c| &c.ladder else null) else null;
     const timing = if (self.dspark_pol) |*p| (if (p.timing) |*t| t else null) else null;
     const ask: plugin_driver.RoundAsk = .{
@@ -783,7 +790,7 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
     self.dspark_plain += 1;
     const pol = &self.dspark_pol.?;
     // A served drafter's plain steps fade its counts; a module's time the plain step.
-    if (pol.rounds) |*ctl| ctl.acc.idle();
+    if (pol.rounds) |*ctl| ctl.idle();
     if (plugin_driver.nativeDrafter(self.xfm) == null) {
         if (pol.plain_watch) |*w| samplePlainMs(self, msSince(w));
         pol.plain_watch = io_util.Stopwatch.init(self.timer.io);
@@ -2077,6 +2084,24 @@ test "dspark plain-to-draft drain on pending EOS records forwarded_stop_len=1" {
     try testing.expect(gen.done);
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+test "native rounds: a lone request rests after rounds that lost, one beside others goes by its counts" {
+    var ladder: spec_rounds.Ladder = .{ .plain = 10, .copies = @splat(15), .drafts = @splat(23), .block = 7 };
+    ladder.after_greedy = 12;
+    var rests: [2]u32 = @splat(0);
+    for (&rests, [_]bool{ false, true }) |*steps, shared| {
+        var gen: Generator = undefined;
+        gen.dspark_stochastic = false;
+        gen.dspark_stats = .{};
+        gen.dspark_pol = .{ .rounds = .{ .ladder = ladder, .acc = .{ .prior = 0.9 } } };
+        shareRounds(&gen, shared);
+        for (0..8) |_| noteNative(&gen, .{ .kind = .draft, .drafts = 4 }, 4, 0);
+        const ctl = &gen.dspark_pol.?.rounds.?;
+        while (ctl.choose(7, 0, 0).kind == .plain and steps.* < 1000) : (steps.* += 1) noteNative(&gen, .{ .kind = .plain }, 0, 0);
+    }
+    try testing.expect(rests[0] > 25 and rests[0] < 40);
+    try testing.expect(rests[1] < 20);
 }
 
 test "nextDspark: a round with no policy after a forced commit publishes the pending token and samples t1 first" {
