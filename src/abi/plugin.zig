@@ -950,15 +950,14 @@ pub const Forward = extern struct {
     /// so a model that begins the next step early leaves the request out of it. Unset promises nothing: a stop token shows
     /// only in the pick. Read it through `endsHere`: an older host's `Forward` ends before it.
     last: bool align(8) = false,
-
-    pub fn endsHere(f: *const Forward) bool {
-        return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
-    }
-
     /// A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the numbers the host's own accept
     /// of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is
     /// greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`.
     draw: ?*RoundDraw = null,
+
+    pub fn endsHere(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
+    }
 
     pub fn samplerOf(f: *const Forward) ?*const Sampler {
         return if (f.size >= @offsetOf(Forward, "sampler") + @sizeOf(?*const Sampler)) f.sampler else null;
