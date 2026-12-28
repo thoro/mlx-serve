@@ -102,7 +102,7 @@ pub const Worker = struct {
         // A module's prompt is taken before its last token, the host's where `HostPrefix.reach` took it.
         const whole = w.xfm.plugin.?.host_prefix == null;
         if (w.xfm.plugin.?.host_prefix) |h| h.bind(gen, st.slot()) catch return null;
-        if (st.prompt.items.len <= n or (whole and st.prompt.items.len != n + 1) or st.pos <= n) return null;
+        if (st.prompt.items.len <= n or (whole and st.prompt.items.len != n + 1) or (st.pos <= n and !st.ended)) return null;
         const snap = driver.auxSnapshot(w.xfm, gen) orelse return null;
         var retained = false;
         defer if (!retained) driver.auxFree(w.xfm, snap);
@@ -113,7 +113,8 @@ pub const Worker = struct {
         if (!driver.auxPrefixKey(w.xfm, info.ids.slice(), null, &actual).isOk() or actual != key) return null;
         const bytes = driver.auxBytes(w.xfm, snap);
         if (bytes == 0 or bytes > std.math.maxInt(i63) or mlx.errorPending()) return null;
-        if (bytes > room) {
+        // Rank zero evicts by its own budget, so the end of an answer leaves this rank room for a prompt of its size.
+        if (bytes > if (st.ended) room / 2 else room) {
             const mb = 1024.0 * 1024.0;
             log.info("  [hot-cache] this worker kept no copy of a {d}-token prompt: it needs {d:.2} MB and has room for {d:.2} MB\n", .{ n, @as(f64, @floatFromInt(bytes)) / mb, @as(f64, @floatFromInt(room)) / mb });
             return null;
@@ -142,6 +143,8 @@ pub const Worker = struct {
                 for (st.prompt.items, ids) |*t, v| t.* = std.math.cast(u32, v) orelse return error.DistBadMessage;
                 if (w.xfm.plugin.?.host_prefix) |h| try h.bind(gen, st.slot());
                 const v = driver.auxBeginPrompt(w.xfm, gen, st.prompt.items, null, n, m[6] == 1);
+                st.ended = n > st.began;
+                st.began = n;
                 if (v.isOk() and !mlx.errorPending()) st.pos = n else ack[7] = 1;
             },
             .store => {
@@ -156,6 +159,7 @@ pub const Worker = struct {
                 const snap = w.held.get(id);
                 if (snap != null and driver.auxRestoreAt(w.xfm, gen, snap.?, n).isOk() and !mlx.errorPending()) {
                     st.pos = n;
+                    st.began = n;
                 } else ack[7] = 1;
             },
             .drop => if (w.held.fetchRemove(id)) |e| driver.auxFree(w.xfm, e.value),

@@ -3416,6 +3416,9 @@ pub const TensorWorker = struct {
         pos: usize = 0,
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
+        /// Where that prompt began, and whether the state had run there: the end of an answer.
+        began: usize = 0,
+        ended: bool = false,
         /// The request's ablation (`arm`); its tables are the worker's own.
         ablation: ?ablation_req.Request = null,
 

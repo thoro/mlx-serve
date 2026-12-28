@@ -3089,9 +3089,17 @@ const AuxFake = struct {
     ids: [3]u32 = .{ 4, 8, 15 },
     key: u64 = 71,
     resident: u64 = 4096,
+    /// What the slot holds at the end of an answer, and whether the last prompt began there.
+    turn: []const u32 = &.{},
+    on_turn: bool = false,
+    /// The snapshot at that turn's end fails and latches an MLX error.
+    fail_turn: bool = false,
 
     fn get(m: *anyopaque) *AuxFake {
         return @ptrCast(@alignCast(m));
+    }
+    fn held(f: *AuxFake) []const u32 {
+        return if (f.on_turn) f.turn else &f.ids;
     }
     fn enabled(m: *anyopaque) callconv(.c) bool {
         const f = get(m);
@@ -3103,6 +3111,10 @@ const AuxFake = struct {
         f.calls += 1;
         f.slot = slot;
         if (f.fail_snapshot) return abi.Verdict.refuse(.failed, "fake snapshot failed");
+        if (f.fail_turn and f.on_turn) {
+            mlx.latchErrorForTest("fake turn snapshot");
+            return abi.Verdict.refuse(.failed, "fake snapshot failed");
+        }
         out.* = if (f.captured) m else null;
         f.captured = false;
         return .ok;
@@ -3111,14 +3123,14 @@ const AuxFake = struct {
         const f = get(m);
         f.calls += 1;
         if (snap != m) return abi.Verdict.refuse(.failed, "foreign snapshot");
-        out.* = .{ .n = f.ids.len, .ids = .of(&f.ids), .prefix_key = f.key };
+        out.* = .{ .n = f.held().len, .ids = .of(f.held()), .prefix_key = f.key };
         return .ok;
     }
     fn prefixKey(m: *anyopaque, ids: abi.Span(u32), media: abi.Array, out: *u64) callconv(.c) abi.Verdict {
         const f = get(m);
         f.calls += 1;
         f.media = media.ctx;
-        if (!std.mem.eql(u32, ids.slice(), &f.ids)) return abi.Verdict.refuse(.failed, "unexpected prefix");
+        if (!std.mem.eql(u32, ids.slice(), f.held())) return abi.Verdict.refuse(.failed, "unexpected prefix");
         out.* = f.key;
         return .ok;
     }
@@ -3132,6 +3144,13 @@ const AuxFake = struct {
         // A warm start stands where its restore put it.
         if (restored_at == 0) f.at[slot % f.at.len] = 0;
         if (f.fail_warm and restored_at != 0) return abi.Verdict.refuse(.failed, "fake setup failed");
+        f.on_turn = restored_at > f.ids.len;
+        if (f.on_turn) {
+            if (restored_at != f.turn.len or f.at[slot % f.at.len] != restored_at or !std.mem.eql(u32, prompt.slice()[0..f.turn.len], f.turn))
+                return abi.Verdict.refuse(.failed, "the slot stands elsewhere");
+            f.captured = capture;
+            return .ok;
+        }
         if (prompt.len != 4 or prompt.slice()[3] != 16) return abi.Verdict.refuse(.failed, "unexpected prompt");
         return .ok;
     }
@@ -3141,7 +3160,7 @@ const AuxFake = struct {
         f.restores += 1;
         f.slot = slot;
         if (f.fail_restore) return abi.Verdict.refuse(.failed, "fake restore failed");
-        if (snap != m or pos != f.ids.len) return abi.Verdict.refuse(.failed, "invalid restore");
+        if (snap != m or (pos != f.ids.len and pos != f.turn.len)) return abi.Verdict.refuse(.failed, "invalid restore");
         f.at[slot % f.at.len] = pos;
         return .ok;
     }
@@ -3309,6 +3328,8 @@ const PrefixRanks = struct {
     ack: ?wire.Msg = null,
     corrupt: bool = false,
     prompt: []const u32 = &ids,
+    /// How the request that `keep` settles ended.
+    end: struct { answer: []const u32 = &.{}, stop: []const u32 = &.{}, cancelled: bool = false, pad_only: bool = false } = .{},
     /// What `request` runs under, and its tables on the way to a worker.
     ablation: ?ablation_req.Request = null,
     arming: distributed.MediaPipe = .{},
@@ -3395,10 +3416,15 @@ const PrefixRanks = struct {
         var gen: @import("../generate.zig").Generator = undefined;
         gen.ctx.plugin_slot = slot.ctx.plugin_slot;
         gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(std.testing.allocator);
+        try gen.generated_ids.appendSlice(std.testing.allocator, r.end.answer);
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = @intCast(r.end.stop.len);
+        @memcpy(gen.forwarded_stop[0..r.end.stop.len], r.end.stop);
         slot.legacy_gen = gen;
         slot.error_code = null;
-        slot.was_pad_only = false;
-        slot.cancelled = .init(false);
+        slot.was_pad_only = r.end.pad_only;
+        slot.cancelled = .init(r.end.cancelled);
         slot.cache_key = 0;
         slot.session = 0;
         const before = slot.prefix_cache.?.entries.items.len;
@@ -4316,6 +4342,67 @@ test "tensor prefix restores one generation on every rank between another's step
     settle.release(&r.xs[0], &a.ctx);
     for (&r.live, &r.held) |*w, *h| try t.expect(w.states.count() == 0 and h.held.count() == 1);
     try t.expect(r.bounds[0].tensor_live == 0 and r.peer.ready);
+}
+
+// Bar: the next turn restores behind the answer on every rank, or on none, and no other request notices.
+test "tensor prefix keeps the end of an answer on every rank, or on none" {
+    const t = std.testing;
+    const commit_mod = @import("../commit.zig");
+    const answer = PrefixRanks.ids ++ [_]u32{ 23, 42 };
+    const Case = enum { kept, stop, lookahead, past, refused, tight, failed, cancelled, padding };
+    for ([_]u32{ 0, 2 }) |slots| for (std.enums.values(Case)) |case| {
+        // What the model has read: the stop token and a guess behind it, or a draft no commit took back.
+        const read: []const u32 = switch (case) {
+            .stop => &(answer ++ [_]u32{2}),
+            .lookahead => &(answer ++ [_]u32{ 2, 50 }),
+            .past => &(answer ++ [_]u32{60}),
+            else => &answer,
+        };
+        var r: PrefixRanks = undefined;
+        try r.init(slots);
+        defer r.deinit();
+        for (&r.models) |*m| m.turn = read;
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+        defer hc.deinit();
+        var a: PrefixRanks.Slot = undefined;
+        try t.expectEqual(0, try r.request(&a, &hc));
+        try r.step(&.{1}, &.{0}, &.{ 4, 8, 15 });
+        try r.step(&.{1}, &.{3}, &.{16});
+        try t.expect(try r.keep(&a, commit_mod.commitPromptBoundary));
+        for (read[4..], 4..) |token, at| try r.step(&.{1}, &.{@intCast(at)}, &.{token});
+
+        r.end = .{
+            .answer = answer[4..],
+            .stop = if (case == .stop or case == .lookahead) read[answer.len..] else &.{},
+            .cancelled = case == .cancelled,
+            .pad_only = case == .padding,
+        };
+        r.models[2].fail_warm = case == .refused;
+        r.models[0].fail_turn = case == .failed;
+        r.room[1] = 2 * r.models[2].resident - @intFromBool(case == .tight);
+        const keeps = case == .kept or case == .stop;
+        try t.expectEqual(keeps, try r.commit(&a));
+        settle.release(&r.xs[0], &a.ctx);
+        try t.expect(r.peer.ready and !mlx.errorPending());
+        for (&r.models) |*m| m.fail_warm = false;
+        if (!keeps) {
+            try t.expectEqual(1, hc.entries.items.len);
+            // The prompt still serves the next turn.
+            for (&r.models) |*m| m.on_turn = false;
+            r.prompt = &PrefixRanks.ids;
+            try t.expectEqual(3, try r.request(&a, &hc));
+            settle.release(&r.xs[0], &a.ctx);
+            continue;
+        }
+        var next: [8]u32 = undefined;
+        @memcpy(next[0..read.len], read);
+        next[read.len] = 99;
+        r.prompt = next[0 .. read.len + 1];
+        try t.expectEqual(read.len, try r.request(&a, &hc));
+        try r.expectAt(a.ctx.plugin_slot, read.len);
+        try r.step(&.{a.ctx.plugin_slot}, &.{@intCast(read.len)}, &.{99});
+        settle.release(&r.xs[0], &a.ctx);
+    };
 }
 
 test "tensor prefix a worker has no room for is named in both logs" {
