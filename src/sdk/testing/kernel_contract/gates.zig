@@ -142,10 +142,40 @@ fn small(s: c.Spec, lo: usize, hi: usize) c.Shape {
     return x;
 }
 
+/// The `i`-th shape gate 1 or 4 runs, null past the last: 5 to 8 rows of the first served shape, up to 4 of the one
+/// with the longest sums, or each of `gate_rows`.
+pub fn asked(s: c.Spec, at: Gate, i: usize) ?c.Shape {
+    if (i >= @max(1, s.gate_rows.len)) return null;
+    var x = small(s, 5, 8);
+    if (at == .sums) {
+        x = s.served[0];
+        for (s.served) |y| if (y.k > x.k) {
+            x = y;
+        };
+        x.rows = @min(x.rows, 4);
+    }
+    if (s.gate_rows.len > 0) x.rows = s.gate_rows[i];
+    return x;
+}
+
+/// Gate 1 or 4 at each shape `asked` names, to the first that does not pass.
+fn each(comptime gate: anytype, at: Gate, a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
+    var i: usize = 0;
+    while (asked(k.spec, at, i)) |shape| : (i += 1) {
+        const v = try gate(a, k, shape, seed);
+        if (v == .fail and !quiet) std.debug.print("  at {d}x{d}x{d}\n", .{ shape.rows, shape.n, shape.k });
+        if (v != .pass) return v;
+    }
+    return .pass;
+}
+
 /// Gate 1: NaN and both infinities at known inputs; every output's class equals the float64 reference's.
 pub fn nonfinite(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
+    return each(nonfiniteAt, .nonfinite, a, k, seed);
+}
+
+fn nonfiniteAt(a: std.mem.Allocator, k: Kernel, at: c.Shape, seed: u64) !Verdict {
     const name = k.spec.name;
-    const at = small(k.spec, 5, 8);
     if (!try k.vt.prepare(k.ctx, at, .nonfinite, seed)) return say(.fail, .nonfinite, name, "refused a served shape", .{});
     // Submit the first launch before computing the reference. MLX retains its pipeline for later gates.
     const rig = k.vt.rig(k.ctx);
@@ -327,14 +357,13 @@ fn misses(got: []const f64, want: []const f64, allow: []const f64) f64 {
 
 /// Gate 4: sums built so fp32 is exact in any order; fp16 and bf16 sums proven to miss first, then the kernel run.
 pub fn sums(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
+    return each(sumsAt, .sums, a, k, seed);
+}
+
+fn sumsAt(a: std.mem.Allocator, k: Kernel, shape: c.Shape, seed: u64) !Verdict {
     const s = k.spec;
     if (s.accum != .f32) return say(.na, .sums, s.name, "declares {t} sums", .{s.accum});
     const sim = k.vt.simulate orelse return say(.fail, .sums, s.name, "declares fp32 sums but its test simulates none", .{});
-    var shape = s.served[0];
-    for (s.served) |x| if (x.k > shape.k) {
-        shape = x;
-    };
-    shape.rows = @min(shape.rows, 4);
     if (!try k.vt.prepare(k.ctx, shape, .stress, seed)) return say(.fail, .sums, s.name, "refused a served shape", .{});
     const n = k.vt.count(k.ctx);
     const buf = try a.alloc(f64, 4 * n);

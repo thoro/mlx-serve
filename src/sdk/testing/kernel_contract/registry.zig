@@ -90,6 +90,22 @@ pub fn gate5(a: std.mem.Allocator, k: gates.Kernel, out: *std.ArrayList(u8)) !us
 
 // ── tests ──
 
+test "kernel contract: no registered kernel refuses a shape gates 1 and 4 run it at" {
+    const a = std.testing.allocator;
+    var set = try build(a);
+    defer set.deinit();
+    var bad: usize = 0;
+    for (set.kernels.items) |k| if (k.vt.geometry) |geometry| for ([_]spec.Gate{ .nonfinite, .sums }) |g| {
+        if (g == .sums and k.spec.accum != .f32) continue;
+        var i: usize = 0;
+        while (gates.asked(k.spec, g, i)) |x| : (i += 1) if (geometry(k.ctx, x) == null) {
+            std.debug.print("{t} {s}: refuses {d}x{d}x{d}; name rows it serves in `gate_rows`\n", .{ g, k.spec.name, x.rows, x.n, x.k });
+            bad += 1;
+        };
+    };
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
 test "kernel contract gate 5: every registered launch fits every chip, every limits control is caught" {
     const a = std.testing.allocator;
     var set = try build(a);

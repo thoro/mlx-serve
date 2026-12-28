@@ -32,7 +32,8 @@ becomes `pub` (one word). The to-do list is `.bb/reports/kernel-registry-todo.ts
    - `check(gate)` for a stated NaN rule (top-k, argmax, sampling); `deinit()`.
 3. A `spec.Spec`: accumulator, `depth`, `ops`, `mids`, output element, `replaces`, `nan`, `tiles` (per dimension: tile,
    step, least size), `served` shapes (what the engine calls it at), `sums` (the fp16/bf16 margins gate 4 must prove;
-   0 with a `why` where the output's rounding hides them), `known`.
+   0 with a `why` where the output's rounding hides them), `known`,
+   `gate_rows` (the rows of gates 1 and 4, for a kernel that refuses the 4 to 8 they take).
 4. A test in the area's contract that the declared launch equals the shipped wrapper's output bytes at a served
    shape (the drift guard; see the norms one).
 

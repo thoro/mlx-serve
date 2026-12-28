@@ -117,6 +117,8 @@ pub const Spec = struct {
     tiles: [3]Tile = .{ .{}, .{}, .{} },
     /// Shapes the engine calls it at: the shapes gate runs each, and the largest bounds the edges.
     served: []const Shape,
+    /// The row counts gates 1 and 4 run at, for a kernel that refuses a few rows; empty: a few rows of a served shape.
+    gate_rows: []const usize = &.{},
     sums: Sums = .{},
     known: ?Known = null,
     /// It runs on the tensor units: the engine calls it only where `naxAvailable()`, so elsewhere it is not gated.
