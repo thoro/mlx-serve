@@ -322,6 +322,8 @@ pub const ModuleMatch = struct {
     /// Past 0, the entry outruns the prompt or leaves it: the most of it the prompt shares, restored through a cut the
     /// plugin makes of its snapshot (`restoreModuleCut`). `n` is that many tokens until the plugin says where it cut.
     cut: usize = 0,
+    /// The entry is one request's whole prompt: no answer's end, nor a start that prompts share.
+    prompt_end: bool = false,
 };
 
 /// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
@@ -359,8 +361,6 @@ pub const ModulePayload = struct {
     answering: bool = false,
     /// The start of several prompts (`holdSharedStart`), no rung of the ones that extend it.
     shared: bool = false,
-    /// A prompt that adds a few tokens to a saved one (`isAside`), or the end of its short answer: it leaves early.
-    aside: bool = false,
 };
 
 const ModuleRequest = struct { binding: ModuleBinding, media_rows: ?Array, cuts: bool = true };
@@ -1734,7 +1734,8 @@ pub const HotPrefixCache = struct {
         var best: ?ModuleMatch = null;
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
-            best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = e.module.?.prefix_key, .cut = m.cut };
+            const held = e.module.?;
+            best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = held.prefix_key, .cut = m.cut, .prompt_end = m.cut == 0 and held.tail_from == 0 and !held.shared };
         }
         const d = if (self.disk) |*dd| dd else return best;
         var candidates = std.ArrayList(kv_disk_cache.DiskTier.ModuleCandidate).empty;
@@ -3100,9 +3101,8 @@ pub const HotPrefixCache = struct {
         // A prompt whose request still answers counts as in use, whichever kind of entry needs the room.
         for (self.entries.items) |*e| if (e.module) |m| if (m.answering) self.touch(e);
         const own = if (tail_from > 0) self.ownBoundary(binding, ids, eff_media, has_tools, quant_config, tail_from) else null;
-        const aside = if (own) |e| e.module.?.aside and ids.len - e.tokens.len <= asideTokens(ids.len) else tail_from == 0 and self.isAside(binding, ids, eff_media, has_tools, quant_config);
-        const room = if (tail_from > 0) self.makeTailRoom(aux_bytes, cache_key, if (own) |e| e.last_used else null, binding.peer != null) else blk: {
-            if (!aside) self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
+        const room = if (tail_from > 0) self.makeTailRoom(aux_bytes, cache_key, own, binding.peer != null) else blk: {
+            self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
             defer self.incoming_tip = null;
             // An over-budget state takes the whole budget: everything else goes first, so only it overshoots.
             break :blk self.makeModuleRoom(if (over) self.max_kv_bytes else aux_bytes, cache_key, arc_incoming);
@@ -3125,7 +3125,7 @@ pub const HotPrefixCache = struct {
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0, .shared = is_start, .aside = aside },
+            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0, .shared = is_start },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -3192,7 +3192,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// Whether entry `i` is a rung: a longer resident prompt boundary of its conversation extends it, or the tip
-    /// a commit is making room for does (`incoming_tip`). A decode-end entry makes no rung, nor does one `aside`.
+    /// a commit is making room for does (`incoming_tip`). A decode-end entry makes no rung.
     /// Computed from what is resident, never stored, so a tip that leaves by any path (thinning, a
     /// failed restore, the stale or idle passes) turns its rungs back into ordinary entries.
     fn isModuleRung(self: *const HotPrefixCache, i: usize) bool {
@@ -3204,7 +3204,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*o, j| {
             if (j == i or o.tokens.len <= e.tokens.len) continue;
             const m = o.module orelse continue;
-            if (m.tail_from == 0 and !m.aside and moduleRungOf(e, m.binding, o.tokens, o.media, o.has_tools, o.quant_config)) return true;
+            if (m.tail_from == 0 and moduleRungOf(e, m.binding, o.tokens, o.media, o.has_tools, o.quant_config)) return true;
         }
         return false;
     }
@@ -3379,38 +3379,20 @@ pub const HotPrefixCache = struct {
     /// Whether entry `i` is the newest prompt of a conversation that is not idle.
     fn isLiveTip(self: *const HotPrefixCache, i: usize) bool {
         const e = &self.entries.items[i];
-        if (e.module) |m| if (m.tail_from > 0 or m.aside) return false;
+        if (e.module) |m| if (m.tail_from > 0) return false;
         const idle = self.stale_after_ms > 0 and crt.monotonicMs() - e.touched_ms > self.stale_after_ms;
         return !idle and !self.isModuleRung(i);
     }
 
-    /// The prompt boundary a decode-end entry of `ids` goes on from, `tail_from` the prompt's length.
-    fn ownBoundary(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, tail_from: usize) ?*const Entry {
+    /// `last_used` of the prompt boundary a decode-end entry of `ids` goes on from, `tail_from` the prompt's length.
+    fn ownBoundary(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, tail_from: usize) ?u64 {
         var best: ?*const Entry = null;
         for (self.entries.items) |*e| {
             const m = e.module orelse continue;
             if (m.tail_from > 0 or e.tokens.len >= tail_from or !moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
             if (best == null or e.tokens.len > best.?.tokens.len) best = e;
         }
-        return best;
-    }
-
-    /// The most tokens a prompt of `len` adds to a saved one and is still `aside`: reading them again is cheap.
-    fn asideTokens(len: usize) usize {
-        return @min(256, len / 16);
-    }
-
-    /// Whether the prompt `ids` only adds a few tokens to a saved one, as a request does that asks something beside a
-    /// conversation (Claude Code's progress summaries) and that nobody goes on from. A conversation that does go on in
-    /// such small steps loses no more than they hold.
-    fn isAside(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) bool {
-        if (binding.peer == null or !env.notOff(.MLX_SERVE_PREFIX_CACHE_ASIDE)) return false;
-        for (self.entries.items) |*e| {
-            const m = e.module orelse continue;
-            if (m.tail_from > 0 or m.aside or e.tokens.len >= ids.len or ids.len - e.tokens.len > asideTokens(ids.len)) continue;
-            if (moduleRungOf(e, binding, ids, media, has_tools, quant_config)) return true;
-        }
-        return false;
+        return if (best) |e| e.last_used else null;
     }
 
     /// Free bytes down to `limit` without losing in-flight SSD module exports when
@@ -5733,7 +5715,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, j| {
             const m = e.module orelse continue;
             if (m.tail_from == 0 or e.stays() or e.awaited > 0 or e.last_used == protect) continue;
-            if (self.ownBoundary(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, m.tail_from) != boundary) continue;
+            if (self.ownBoundary(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, m.tail_from) != boundary.last_used) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = j;
         }
         return best;
@@ -5756,14 +5738,13 @@ pub const HotPrefixCache = struct {
             }
             if (best != null) return best;
         }
-        // A rung, or a prompt aside, goes before any conversation's tip, so every live conversation keeps its newest
-        // checkpoint while such remain.
+        // A rung goes before any conversation's tip, so every live conversation keeps its newest
+        // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
             if (e.stays() or e.awaited > 0) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
-            const aside = if (e.module) |m| m.aside else false;
-            if (e.last_used >= best_used or !(aside or self.isModuleRung(i))) continue;
+            if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
             if (e.last_used < best_used) {
                 best_used = e.last_used;
                 best = i;

@@ -7,7 +7,7 @@
 - **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
 - **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
 - **Claude Code's progress summaries no longer read a subagent's whole chat again** on several Macs with a plugin that saves its own state, once the plugin supports it.
-- **What is asked beside a chat no longer pushes chats out of a full prompt cache** on several Macs: the state such a request leaves goes first.
+- **What is asked beside a chat no longer pushes chats out of a full prompt cache** on several Macs: such a request is not saved.
 - **Ablation works on plugin models under `--dist tensor`**, layered profiles included: every Mac runs the request's ablation, and a plugin that cannot is refused by name.
 
 ## v27.1.1 — Splash, voices and a safer server

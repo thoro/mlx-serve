@@ -55,20 +55,35 @@ const intree = @import("plugin/intree.zig");
 
 /// The tokens at a prompt's end that a message added to it does not repeat: the head of the reply, the token before it,
 /// which joins with the text that follows, and one to spare.
-pub const REPLY_HEAD: usize = 4;
+const REPLY_HEAD: usize = 4;
+/// The most tokens a question asked beside a conversation adds to it.
+const BESIDE_MAX: usize = 256;
 
-/// Where the state of `prompt`, of which `n` tokens are held, is saved. A plugin that restores a saved state only whole
-/// has it taken before `REPLY_HEAD`, so that a request which adds a message to an unanswered prompt goes on from it.
-fn savedAt(binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) usize {
-    const early = prompt.len -| REPLY_HEAD;
-    if (early > 0 and early >= n and plugin_driver.auxCapturesAt(binding.xfm) and env.notOff(.MLX_SERVE_SAVE_BEFORE_REPLY)) return early;
-    return prompt.len - 1;
+/// Whether prompts are saved before `REPLY_HEAD`: by a plugin that restores a saved state only whole, so that a request
+/// which adds a message to an unanswered prompt goes on from it.
+fn savesEarly(binding: prefix_cache_mod.ModuleBinding) bool {
+    return plugin_driver.auxCapturesAt(binding.xfm) and env.notOff(.MLX_SERVE_SAVE_BEFORE_REPLY);
 }
 
-/// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
-fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) !void {
+/// Where the state of `prompt`, of which `n` tokens are held, is saved.
+fn savedAt(binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) usize {
+    const early = prompt.len -| REPLY_HEAD;
+    return if (early > 0 and early >= n and savesEarly(binding)) early else prompt.len - 1;
+}
+
+/// Whether `prompt` adds a question to an unanswered prompt whose first `n` tokens are saved (Claude Code's progress
+/// summaries). The next turn repeats the head of the reply there, as it stands at its own end too: one token of the two
+/// at least, a template may close the reasoning of an old reply at once.
+fn asksBeside(prompt: []const u32, n: usize) bool {
+    if (prompt.len < n + REPLY_HEAD or prompt.len > n + BESIDE_MAX) return false;
+    return prompt[n + 2] != prompt[prompt.len - 2] and prompt[n + 3] != prompt[prompt.len - 1];
+}
+
+/// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens. Without
+/// `keep` nothing is saved of it, nor of its answer.
+fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize, keep: bool) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
-    const capture = if (slot.prefix_cache) |hc|
+    const capture = if (!keep) false else if (slot.prefix_cache) |hc|
         hc.ram_enabled and hc.max_entries > 0 and (binding.peer == null or slot.tensorPrefixEligible())
     else
         false;
@@ -103,18 +118,21 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     slot.cached_tokens = 0;
     slot.restored_entry = 0;
     const had_error = mlx.errorPending();
-    beginModulePrompt(slot, binding, slot.full_prompt, n) catch |err| {
+    // Nobody goes on from a question asked beside a conversation, and its state would take a conversation's place. Behind
+    // an answer's end nothing tells it from a short turn.
+    const beside = if (selected) |match| n > 0 and match.prompt_end and savesEarly(binding) and asksBeside(slot.full_prompt, n) else false;
+    beginModulePrompt(slot, binding, slot.full_prompt, n, !beside) catch |err| {
         if (n == 0) return err;
         if (binding.peer) |p| if (p.failed) return err;
         const passing = kv_disk_cache.restoreFailurePassing(err, had_error);
         mlx.dropLatchedErrorUnless(had_error);
         if (selected) |match| if (match.source == .disk and !passing) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         n = 0;
-        try beginModulePrompt(slot, binding, slot.full_prompt, 0);
+        try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
     };
     if (n > 0) if (selected) |match| {
         if (match.source == .ram) slot.restored_entry = match.entry_id;
-        log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else "" });
+        log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else if (beside) " (asked beside it, not saved)" else "" });
     };
     return n;
 }
@@ -182,7 +200,7 @@ fn readWhole(slot: *Slot, ids: []const u32) !void {
 pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize, chunks: Generator.InitOptions) !usize {
     const xfm = slot.model.transformer.?;
     const ids = slot.full_prompt[0 .. cut + 1];
-    try beginModulePrompt(slot, binding, ids, from);
+    try beginModulePrompt(slot, binding, ids, from, true);
     if (xfm.plugin.?.host_prefix != null) {
         // In the chunks of any prompt, with the other requests' turns between them.
         var read = try Generator.initWithOptions(sch.io, slot.allocator, xfm, slot.model.tokenizer.?, ids[from..], 1, .{ .temperature = 0 }, &.{}, chunks);
@@ -209,7 +227,7 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ at, slot.full_prompt.len });
     };
     const had_error = mlx.errorPending();
-    beginModulePrompt(slot, binding, slot.full_prompt, at) catch |err| {
+    beginModulePrompt(slot, binding, slot.full_prompt, at, true) catch |err| {
         if (at == 0) return err;
         if (binding.peer) |p| if (p.failed) return err;
         mlx.dropLatchedErrorUnless(had_error);
@@ -223,7 +241,7 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         plugin_settle.release(xfm, &slot.ctx);
         _ = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
         try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
-        try beginModulePrompt(slot, binding, slot.full_prompt, 0);
+        try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
         return 0;
     };
     return at;
@@ -706,7 +724,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
                     log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
-                    try beginModulePrompt(slot, binding, slot.full_prompt, 0);
+                    try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
                     hot_matched = 0;
                     prefill_tokens = slot.full_prompt;
                     slot.restored_entry = 0;
@@ -1078,13 +1096,20 @@ const SharedFake = struct {
         f.prompt = prompt.slice();
         f.n = @intCast(pos);
         f.capture_at = at;
+        // At an answer's end nothing runs any more.
+        if (f.ready) |old| free(f, old);
+        f.ready = if (at == pos) make(f.prompt[0..f.n]) else null;
         return .ok;
     }
     fn forward(m: *anyopaque, f: *const plugin_abi.Forward, _: *plugin_abi.ForwardOut) callconv(.c) plugin_abi.Verdict {
         const self = get(m);
         const ids = f.tokens.slice();
-        if (f.positions.slice()[0] != self.n or !std.mem.eql(u32, ids, self.prompt[self.n..])) return .refuse(.failed, "wrong rows");
-        if (self.capture_at) |at| self.ready = make(self.prompt[0..at]);
+        // Past the prompt it writes the answer.
+        if (f.positions.slice()[0] != self.n or (self.n < self.prompt.len and !std.mem.eql(u32, ids, self.prompt[self.n..]))) return .refuse(.failed, "wrong rows");
+        if (self.capture_at) |at| if (self.n < at) {
+            self.ready = make(self.prompt[0..at]);
+        };
+        self.capture_at = null;
         self.n += ids.len;
         self.read += ids.len;
         return .ok;
@@ -1219,6 +1244,12 @@ const SharedPair = struct {
         slot.cache_key = 0;
         slot.session = 0;
         slot.module_start = null;
+        slot.module_boundary = null;
+        slot.legacy_gen = null;
+        slot.error_code = null;
+        slot.cancelled = .init(false);
+        slot.was_pad_only = false;
+        slot.ssm_entries = null;
         slot.max_tokens = 16;
         slot.enable_mtp = false;
         slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
@@ -1237,7 +1268,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
     for ([_]enum { saved, full, waiting, hiccup, whole, tight }{ .saved, .full, .waiting, .hiccup, .whole, .tight }) |case| {
         const over = case == .whole or case == .hiccup;
         var pair: SharedPair = undefined;
-        try pair.open(&SharedFake.cache_hooks);
+        try pair.open(&SharedFake.cache_hooks_at);
         defer pair.close();
         const ranks = &pair.ranks;
         const rank = &pair.rank;
@@ -1334,7 +1365,8 @@ test "a request that adds a message to an unanswered prompt goes on from it on b
             if (sharedCut(&sch, &slot, binding, at)) |cut| at = try readSharedStart(&sch, &slot, binding, at, cut, .{});
             try readWhole(&slot, prompt[at..]);
             slot.module_boundary = commitModuleBoundary(&slot, prompt, slot.ctx.plugin_slot, binding, &hc);
-            try testing.expect(slot.module_boundary != null and slot.module_boundary.?.entry_id != 0);
+            // The message added to the turn is not saved where it went on from it.
+            try testing.expectEqual(want != 144, slot.module_boundary != null and slot.module_boundary.?.entry_id != 0);
             for (pair.ranks) |r| try testing.expectEqual(want, r.read);
             try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
         }
@@ -1342,46 +1374,101 @@ test "a request that adds a message to an unanswered prompt goes on from it on b
     }
 }
 
-test "a request that asks something beside a conversation leaves a full cache before any conversation's prompt" {
+/// One request of a conversation: its text up to `turn`, or in place of the last three tokens a question of `beside`. It
+/// goes on from the first `held` tokens.
+const Ask = struct { chat: u32, turn: usize, beside: usize = 0, answer: usize = 0, held: usize = 0, closed: bool = false };
+
+/// Serves `asks` one after the other on both ranks with a cache of `max` states. All are saved but what is asked beside a
+/// saved prompt.
+fn serveAsks(max: u32, asks: []const Ask) !void {
+    const commit = @import("commit.zig");
     const a = testing.allocator;
-    const len = 9005;
-    for ([_]bool{ true, false }) |on| {
-        const lever = env.override(.MLX_SERVE_PREFIX_CACHE_ASIDE, if (on) "1" else "0");
-        defer lever.restore();
-        var pair: SharedPair = undefined;
-        try pair.open(&SharedFake.cache_hooks_at);
-        defer pair.close();
-        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
-        var hc = prefix_cache_mod.HotPrefixCache.init(a, 3);
-        defer hc.deinit();
-        var sch = @import("commit.zig").cacheScheduler(a);
-        defer sch.pending.deinit(a);
-        // Two conversations, then in a cache of three what is asked beside the first, twice, a third conversation and
-        // the next turn of the first.
-        const Read = struct { chat: u32, len: usize = len, own: usize = 0, held: usize = 0 };
-        for ([_]Read{
-            .{ .chat = 1 },
-            .{ .chat = 2 },
-            .{ .chat = 1, .len = len + 140, .own = 143, .held = len - 4 },
-            .{ .chat = 1, .len = len + 141, .own = 144, .held = len - 4 },
-            .{ .chat = 3 },
-            .{ .chat = 1, .len = len + 5000, .held = len - 4 },
-        }, 0..) |read, k| {
-            const ids = try a.alloc(u32, read.len);
-            defer a.free(ids);
-            for (ids, 0..) |*id, i| id.* = @intCast(i + 100_000 * (if (i < read.len - read.own) read.chat else 10 + k));
-            var slot: Slot = undefined;
-            try pair.request(&slot, &hc, ids);
-            defer slot.cache.deinit();
-            const at = try restoreModulePrompt(&sch, &slot, binding);
-            // Without the rule the second question pushes the turn it was asked beside out of the cache.
-            if (!on and k == 5) return testing.expect(at != read.held);
-            try testing.expectEqual(read.held, at);
-            try readWhole(&slot, ids[at..]);
-            _ = commitModuleBoundary(&slot, ids, slot.ctx.plugin_slot, binding, &hc).?;
-            try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
+    var pair: SharedPair = undefined;
+    try pair.open(&SharedFake.cache_hooks_at);
+    defer pair.close();
+    const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
+    var hc = prefix_cache_mod.HotPrefixCache.init(a, max);
+    defer hc.deinit();
+    var sch = commit.cacheScheduler(a);
+    defer sch.pending.deinit(a);
+    for (asks, 0..) |ask, k| {
+        const text = try a.alloc(u32, ask.turn + ask.beside + ask.answer);
+        defer a.free(text);
+        const len = text.len - ask.answer;
+        const own = if (ask.beside > 0) ask.turn - 3 else text.len;
+        for (text, 0..) |*id, i| id.* = @intCast(i + 100_000 * (if (i < own) ask.chat else 10 + k));
+        // The head of every reply, `closed` in the old ones where the template drops their reasoning.
+        for (asks[0..k]) |old| if (old.chat == ask.chat and old.beside == 0 and old.turn <= own) {
+            text[old.turn - 2 ..][0..2].* = .{ 1, if (ask.closed) 3 else 2 };
+        };
+        text[len - 2 ..][0..2].* = .{ 1, 2 };
+        var slot: Slot = undefined;
+        try pair.request(&slot, &hc, text[0..len]);
+        defer slot.cache.deinit();
+        defer plugin_settle.release(&pair.xfm, &slot.ctx);
+        for (&pair.ranks) |*r| r.read = 0;
+        const at = try restoreModulePrompt(&sch, &slot, binding);
+        try testing.expectEqual(ask.held, at);
+        try testing.expectEqual(null, sharedCut(&sch, &slot, binding, at));
+        try readWhole(&slot, text[at..len]);
+        for (pair.ranks) |r| try testing.expectEqual(len - at, r.read);
+        const held = hc.entryCount();
+        slot.legacy_gen = @as(Generator, undefined);
+        const gen = &slot.legacy_gen.?;
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(a);
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        gen.ctx.plugin_slot = slot.ctx.plugin_slot;
+        commit.commitPromptBoundary(&sch, &slot);
+        if (ask.answer > 0) {
+            try gen.generated_ids.appendSlice(a, text[len..]);
+            try readWhole(&slot, text[len..]);
         }
+        commit.settleSlotCache(&sch, &slot, true);
+        const saved = if (slot.module_boundary) |b| b.entry_id != 0 else false;
+        try testing.expectEqual(ask.beside == 0 or ask.beside > BESIDE_MAX, saved);
+        if (!saved) try testing.expectEqual(held, hc.entryCount());
+        try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
     }
+    try testing.expect(!pair.peer.failed);
+}
+
+test "a request that asks something beside a conversation goes on from it and takes no place in a full cache" {
+    try serveAsks(3, &.{
+        .{ .chat = 1, .turn = 9005 },
+        .{ .chat = 2, .turn = 9005 },
+        .{ .chat = 3, .turn = 9005 },
+        .{ .chat = 1, .turn = 9005, .beside = 140, .answer = 9, .held = 9001 },
+        .{ .chat = 1, .turn = 9005, .beside = 141, .answer = 9, .held = 9001 },
+        .{ .chat = 2, .turn = 14005, .held = 9001 },
+        .{ .chat = 3, .turn = 14005, .held = 9001 },
+        .{ .chat = 1, .turn = 14005, .held = 9001 },
+        // Not a question: too long for one.
+        .{ .chat = 1, .turn = 14005, .beside = 5000, .held = 14001 },
+    });
+}
+
+test "a conversation that goes on in small steps keeps its state in a full cache" {
+    // The others take the room of its older turns, not of its newest.
+    const others = [_]Ask{ .{ .chat = 3, .turn = 9005 }, .{ .chat = 4, .turn = 9005 }, .{ .chat = 5, .turn = 9005 } };
+    for ([_]bool{ false, true }) |closed| try serveAsks(4, &([_]Ask{
+        .{ .chat = 1, .turn = 9005 },
+        .{ .chat = 2, .turn = 9005 },
+        .{ .chat = 1, .turn = 9105, .held = 9001, .closed = closed },
+        .{ .chat = 2, .turn = 14005, .held = 9001 },
+        .{ .chat = 1, .turn = 9205, .held = 9101, .closed = closed },
+    } ++ others ++ [_]Ask{.{ .chat = 1, .turn = 9305, .held = 9201, .closed = closed }}));
+}
+
+test "a short turn behind an answer's end is saved with its answer, a question beside it is not" {
+    try serveAsks(8, &.{
+        .{ .chat = 1, .turn = 9005, .answer = 50 },
+        .{ .chat = 1, .turn = 9155, .answer = 40, .held = 9055 },
+        .{ .chat = 1, .turn = 9155, .beside = 140, .answer = 9, .held = 9151 },
+        .{ .chat = 1, .turn = 9300, .answer = 30, .held = 9195 },
+        .{ .chat = 1, .turn = 9430, .held = 9330 },
+    });
 }
 
 test "a prompt takes the room of another model's old prompts, the oldest first, and the guard and the prefill agree" {
