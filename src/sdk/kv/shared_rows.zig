@@ -400,14 +400,30 @@ const Lab = struct {
         return n;
     }
 
-    /// What MLX holds beside what it held before. The stream's own thread lets a step's inputs go just behind the step.
-    fn expectHeld(l: *const Lab, want: u64) !void {
+    /// What buffers of these sizes take from Metal: MLX rounds one over a page up to whole pages.
+    fn paged(sizes: []const u64) u64 {
+        const page = 16384;
+        var n: u64 = 0;
+        for (sizes) |x| n += if (x > page) std.mem.alignForward(u64, x, page) else x;
+        return n;
+    }
+
+    /// Whether `held` is buffers of these sizes and nothing else, in whole pages or, off Metal, to the byte.
+    fn fits(held: u64, sizes: []const u64) bool {
+        var n: u64 = 0;
+        for (sizes) |x| n += x;
+        return held == paged(sizes) or held == n;
+    }
+
+    /// MLX holds these buffers beside what it held before. The stream's own thread lets a step's inputs go just behind the step.
+    fn expectHeld(l: *const Lab, sizes: []const u64) !void {
         for (0..200) |_| {
             _ = mlx.mlx_synchronize(l.s);
-            if (active() - l.base == want) return;
+            if (fits(active() - l.base, sizes)) return;
             @import("../util/crt.zig").sleepMs(1);
         }
-        try testing.expectEqual(want, active() - l.base);
+        std.debug.print("buffers of {any} bytes, {d} in whole pages, and MLX holds {d}\n", .{ sizes, paged(sizes), active() - l.base });
+        return error.TestUnexpectedMemory;
     }
 
     fn rows() Rows {
@@ -421,11 +437,11 @@ const Lab = struct {
     }
 
     fn add(l: *const Lab, r: *Rows, ids: []const f32) !void {
-        const all = try testing.allocator.alloc([width]f32, ids.len);
+        const all = try testing.allocator.alloc(f32, ids.len * r.width);
         defer testing.allocator.free(all);
-        for (all, ids) |*to, x| to.* = @splat(x);
+        for (ids, 0..) |x, i| @memset(all[i * r.width ..][0..r.width], x);
         // A first write that fills the buffer becomes it.
-        const own = mlx.mlx_array_new_data(all.ptr, &.{ @intCast(ids.len), width }, 2, .float32);
+        const own = mlx.mlx_array_new_data(all.ptr, &.{ @intCast(ids.len), @intCast(r.width) }, 2, .float32);
         defer _ = mlx.mlx_array_free(own);
         try r.append(own, l.s);
     }
@@ -434,7 +450,7 @@ const Lab = struct {
     fn junk(l: *const Lab, r: *Rows) !void {
         var zeros = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(zeros);
-        try mlx.check(mlx.mlx_zeros(&zeros, &.{ @intCast(r.at.?.of.capacity()), width }, 2, .float32, l.s));
+        try mlx.check(mlx.mlx_zeros(&zeros, &.{ @intCast(r.at.?.of.capacity()), @intCast(r.width) }, 2, .float32, l.s));
         try mlx.check(mlx.mlx_array_eval(zeros));
         r.at.?.of.replace(zeros);
     }
@@ -468,8 +484,8 @@ const Lab = struct {
         defer _ = mlx.mlx_array_free(c);
         try mlx.check(mlx.mlx_contiguous(&c, v, false, l.s));
         try mlx.check(mlx.mlx_array_eval(c));
-        const got = mlx.mlx_array_data_float32(c).?[0 .. ids.len * width];
-        for (ids, 0..) |x, i| for (got[i * width ..][0..width]) |y| try testing.expectEqual(x, y);
+        const got = mlx.mlx_array_data_float32(c).?[0 .. ids.len * r.width];
+        for (ids, 0..) |x, i| for (got[i * r.width ..][0..r.width]) |y| if (x != y) return testing.expectEqual(x, y);
     }
 
     fn expectFrom(l: *const Lab, r: *const Rows, from: usize) !void {
@@ -490,32 +506,32 @@ test "shared rows: MLX holds a chat's rows once for all its states, twice while 
     // The answer goes on behind the kept prompt, past the buffer's end too.
     for (0..30) |k| try l.fill(&live, 4000 + 50 * k, 50);
     var answer = try live.hold(.kept);
-    try l.expectHeld(live.bytes());
+    try l.expectHeld(&.{live.bytes()});
     try testing.expect(live.bytes() <= 5500 * row * 5 / 4);
     try testing.expectEqual([3]u64{ live.bytes(), 0, 0 }, [_]u64{ live.billed(), prompt.billed(), answer.billed() });
     live.deinit();
     try testing.expectEqual(0, prompt.billed());
-    try l.expectHeld(answer.billed());
+    try l.expectHeld(&.{answer.billed()});
     // The next turn goes on in place.
     var turn = try answer.hold(.live);
     try l.fill(&turn, 5500, 10);
-    try l.expectHeld(answer.bytes());
+    try l.expectHeld(&.{answer.bytes()});
     // A question beside the prompt needs its own.
     var aside = try prompt.hold(.live);
     try l.fill(&aside, 90000, 200);
-    try l.expectHeld(answer.bytes() + aside.bytes());
-    try l.expectHeld(turn.billed() + aside.billed() + prompt.billed() + answer.billed());
+    try l.expectHeld(&.{ answer.bytes(), aside.bytes() });
+    try l.expectHeld(&.{ turn.billed(), aside.billed(), prompt.billed(), answer.billed() });
     try l.expectFrom(&prompt, 0);
     try l.expectFrom(&answer, 0);
     try l.expectFrom(&turn, 0);
     aside.deinit();
-    try l.expectHeld(answer.bytes());
+    try l.expectHeld(&.{answer.bytes()});
     turn.deinit();
     prompt.deinit();
-    try l.expectHeld(answer.billed());
+    try l.expectHeld(&.{answer.billed()});
     try l.expectFrom(&answer, 0);
     answer.deinit();
-    try l.expectHeld(0);
+    try l.expectHeld(&.{});
 }
 
 test "shared rows: apart, each state's rows are copied at the next write" {
@@ -527,7 +543,7 @@ test "shared rows: apart, each state's rows are copied at the next write" {
     var kept = try live.apart(.kept);
     defer kept.deinit();
     try l.fill(&live, 4000, 1);
-    try l.expectHeld(live.billed() + kept.billed());
+    try l.expectHeld(&.{ live.billed(), kept.billed() });
     try testing.expect(kept.billed() >= 4000 * Lab.width * 4 and live.billed() >= kept.billed());
     try l.expectFrom(&kept, 0);
 }
@@ -543,13 +559,13 @@ test "shared rows: states left in a buffer move into the copy that holds their r
     // The next turn goes on from the prompt, its answer rendered otherwise.
     var turn = try prompt.hold(.live);
     try l.fill(&turn, 3000, 7000);
-    try l.expectHeld(old.bytes() + turn.bytes());
+    try l.expectHeld(&.{ old.bytes(), turn.bytes() });
     old.deinit();
-    try l.expectHeld(turn.bytes());
+    try l.expectHeld(&.{turn.bytes()});
     try testing.expectEqual(prompt.array().ctx, turn.array().ctx);
     turn.deinit();
     try testing.expectEqual(3000 * Lab.width * 4, prompt.billed());
-    try l.expectHeld(prompt.billed());
+    try l.expectHeld(&.{prompt.billed()});
     try l.expectFrom(&prompt, 0);
 }
 
@@ -610,25 +626,26 @@ const Chats = struct {
     rare: u8,
     /// Few holders share buffers more often, many make longer ones.
     most: usize,
+    width: usize,
     all: std.ArrayList(One) = .empty,
     next: f32 = 1,
 
-    fn anyOrder(seed: u64, steps: usize) !void {
+    /// `every`: the rows are looked at behind so many steps, which computes all that waits. At 1 no step waits for another.
+    fn anyOrder(seed: u64, steps: usize, width: usize, every: usize) !void {
         var prng: std.Random.DefaultPrng = .init(seed);
         const rare = [_]u8{ 2, 8, 32, 128 };
-        var c: Chats = .{ .l = try .init(), .rnd = prng.random(), .rare = rare[seed % rare.len], .most = 4 + 4 * (seed / rare.len % 3) };
+        var c: Chats = .{ .l = try .init(), .rnd = prng.random(), .rare = rare[seed % rare.len], .most = 4 + 4 * (seed / rare.len % 3), .width = width };
         defer c.l.deinit();
         defer mlx.dropLatchedErrorUnless(false);
         defer c.all.deinit(testing.allocator);
         for (0..steps) |step| {
-            errdefer std.debug.print("shared rows: seed {d}, step {d}, {d} holders\n", .{ seed, step, c.all.items.len });
+            errdefer std.debug.print("shared rows: seed {d}, step {d}, {d} holders of {d} numbers a row\n", .{ seed, step, c.all.items.len, width });
             try c.one();
-            if (step % 5 == 0) try c.check();
+            if (step % every == 0) try c.check();
         }
         try c.run();
-        try c.check();
         for (c.all.items) |*o| o.end();
-        try c.l.expectHeld(0);
+        try c.l.expectHeld(&.{});
     }
 
     fn one(c: *Chats) !void {
@@ -636,7 +653,7 @@ const Chats = struct {
         const what = rnd.uintLessThan(u8, 24);
         const n = c.all.items.len;
         if (n == 0 or (what == 0 and n < c.most))
-            return c.all.append(testing.allocator, .{ .r = Lab.rows(), .live = true, .errors = mlx.errorCount() });
+            return c.all.append(testing.allocator, .{ .r = .{ .width = c.width, .dtype = .float32 }, .live = true, .errors = mlx.errorCount() });
         const k = rnd.uintLessThan(usize, n);
         const o = &c.all.items[k];
         const some = 1 + rnd.uintLessThan(usize, if (rnd.uintLessThan(u8, 6) == 0) 400 else 90);
@@ -704,12 +721,13 @@ const Chats = struct {
         if (c.rnd.boolean()) try mlx.check(mlx.mlx_array_eval(o.r.array()));
     }
 
-    /// Every step runs to its end. What is billed is what MLX holds then.
+    /// Every step runs to its end. Each holder has its rows then, and what is billed is what MLX holds.
     fn run(c: *Chats) !void {
-        var billed: u64 = 0;
         for (c.all.items) |*o| if (o.r.at != null) try mlx.check(mlx.mlx_array_eval(o.r.array()));
-        for (c.all.items) |*o| billed += o.r.billed();
-        try c.l.expectHeld(billed);
+        try c.check();
+        var billed: [max]u64 = undefined;
+        for (c.all.items, billed[0..c.all.items.len]) |*o, *n| n.* = o.r.billed();
+        try c.l.expectHeld(billed[0..c.all.items.len]);
     }
 
     /// The steps not computed yet fail, and leave nothing right in the buffers they write: a longer one or a copy is
@@ -754,7 +772,22 @@ const Chats = struct {
 
 test "shared rows: any order of writes, rollbacks, forks, ends and failed steps leaves every holder its own rows, each buffer billed once" {
     // 25: a state moved into a copy whose step had failed.
-    for ([_]u64{ 1, 2, 3, 4, 5, 25 }) |seed| try Chats.anyOrder(seed, 400);
+    for ([_]u64{ 1, 2, 3, 4, 5, 25 }) |seed| {
+        try Chats.anyOrder(seed, 400, Lab.width, 5);
+        // Most buffers under a page, and all of many pages.
+        try Chats.anyOrder(seed, 400, 8, 1);
+        try Chats.anyOrder(seed, 400, 512, 1);
+    }
+}
+
+test "shared rows: held memory is compared in whole pages, and a buffer or a block of rows too many is seen" {
+    // Two buffers of 3,750 and 10,000 rows, as Metal holds them and to the byte.
+    const two = [_]u64{ 960_000, 2_560_000 };
+    for ([_]u64{ 3_538_944, 3_520_000 }) |held| {
+        try testing.expect(Lab.fits(held, &two));
+        for ([_]u64{ 64 * Lab.width * 4, two[0], two[1] }) |more| try testing.expect(!Lab.fits(held + more, &two));
+        try testing.expect(!Lab.fits(held, two[0..1]));
+    }
 }
 
 test "shared rows: a state does not move into a copy whose step failed" {
@@ -1039,7 +1072,7 @@ test "rows-once review: the bill holds at every moment, also while a copy is mad
     var kept = try live.hold(.kept);
     defer kept.deinit();
     try l.fill(&live, 2000, 8000);
-    try l.expectHeld(live.billed());
+    try l.expectHeld(&.{live.billed()});
     const base = Lab.active();
     var busy: Busy = try .start(&l);
     defer busy.end();
@@ -1049,7 +1082,7 @@ test "rows-once review: the bill holds at every moment, also while a copy is mad
     const held = Lab.active() - beside - l.base;
     try testing.expect(kept.array().ctx != before);
     std.debug.print("a chat left a short state: billed {d} rows, held {d} rows ({d} before)\n", .{ kept.billed() / row, held / row, (base - l.base) / row });
-    try testing.expect(held <= kept.billed());
+    try testing.expect(held <= Lab.paged(&.{kept.billed()}));
 }
 
 test "shared rows: while a longer buffer is made, the bill has the short one too" {
@@ -1201,7 +1234,7 @@ test "rows-once review: any order of lazy writes, views, rollbacks, forks and en
             o.r.deinit();
             o.ids.deinit(a);
         }
-        try l.expectHeld(0);
+        try l.expectHeld(&.{});
     }
 }
 
@@ -1215,7 +1248,7 @@ test "rows-once review: what a step past the buffer's end holds, and which steps
     var kept = try live.hold(.kept);
     defer kept.deinit();
     defer live.deinit();
-    try l.expectHeld(live.bytes());
+    try l.expectHeld(&.{live.bytes()});
     var base: usize = Lab.active();
     const was = base - l.base;
     var peak: usize = 0;
@@ -1231,8 +1264,9 @@ test "rows-once review: what a step past the buffer's end holds, and which steps
         const ns = timer.read();
         _ = mlx.mlx_get_peak_memory(&peak);
         std.debug.print("step {s}: held {d} rows before, peak {d}, buffer {d} rows, in place {}, {d} us\n", .{ name, (base - l.base) / row, (peak - l.base) / row, live.bytes() / row, place == mlx.mlx_array_data_float32(live.array()), ns / 1000 });
-        if (i == 0) try testing.expect(peak - l.base <= was + live.bytes() + 64 * row);
-        if (i == 1) try testing.expect(peak - base <= 64 * row);
+        // Beside the buffers, a few rows for the step's own.
+        if (i == 0) try testing.expect(peak - l.base <= was + Lab.paged(&.{live.bytes()}) + 8 * row);
+        if (i == 1) try testing.expect(peak - base <= 8 * row);
     }
 }
 
@@ -1246,7 +1280,9 @@ test "rows-once review: a long chat's growth on the GPU, and writes behind work 
     defer _ = mlx.mlx_set_cache_limit(&was, was);
     _ = mlx.mlx_clear_cache();
     // DeepSeek-V4.1 on one of two Macs: three layers with a row every second token and one with a row a token, bf16.
-    for (if (cpu) &[_]usize{8192} else &[_]usize{ 1 << 19, 1 << 20 }) |tokens| {
+    const tokens: usize = if (cpu) 8192 else 1 << 19;
+    for ([_]bool{ false, true }) |reader| {
+        const base = Lab.active();
         var all: [8]Rows = undefined;
         for (&all, 0..) |*r, i| r.* = .{ .width = if (i % 2 == 0) 512 else 128, .dtype = .bfloat16 };
         defer for (&all) |*r| r.deinit();
@@ -1264,7 +1300,8 @@ test "rows-once review: a long chat's growth on the GPU, and writes behind work 
         }
         _ = mlx.mlx_synchronize(s);
         const used = Lab.active();
-        // One step ahead of the GPU, as decode runs. Each step reads every row, as the index does.
+        // Each step reads every row, as the index does. With `reader` the next one is built while it runs, as a lone plain
+        // step can be; without, behind its end, as a round with drafts is.
         var last: A = .{ .ctx = null };
         defer if (last.ctx != null) {
             _ = mlx.mlx_array_free(last);
@@ -1294,9 +1331,13 @@ test "rows-once review: a long chat's growth on the GPU, and writes behind work 
             try reviewSubmit(out[0..n]);
             if (last.ctx != null) try mlx.check(mlx.mlx_array_eval(last));
             _ = mlx.mlx_array_set(&last, out[n - 1]);
-            if (k == 0) {
+            if (k == 0 or !reader) {
                 try mlx.check(mlx.mlx_array_eval(last));
                 _ = mlx.mlx_synchronize(s);
+                // MLX lets a launch's inputs go just behind its end.
+                @import("../util/crt.zig").sleepMs(1);
+            }
+            if (k == 0) {
                 cross = timer.read();
                 _ = mlx.mlx_get_peak_memory(&peak[0]);
                 _ = mlx.mlx_reset_peak_memory();
@@ -1305,10 +1346,12 @@ test "rows-once review: a long chat's growth on the GPU, and writes behind work 
         }
         _ = mlx.mlx_synchronize(s);
         const each = timer.read() / steps;
+        @import("../util/crt.zig").sleepMs(1);
         _ = mlx.mlx_get_peak_memory(&peak[1]);
-        const now = Lab.active();
-        std.debug.print("{d} tokens: {d} MB of rows, the step past the end {d} us and {d} MB at most, each step behind it {d} us and {d} MB at most over {d} MB\n", .{ tokens, used / 1_000_000, cross / 1000, peak[0] / 1_000_000, each / 1000, peak[1] / 1_000_000, now / 1_000_000 });
-        // The CPU backend holds a step's inputs until it ran, so a write behind it copies there. On the GPU no step may copy a buffer: the smallest is a 25th of all.
-        if (!cpu) try testing.expect(peak[1] - now < now / 32);
+        var held: u64 = 0;
+        for (&all) |*r| held += Lab.paged(&.{r.bytes()});
+        std.debug.print("{d} tokens, {s}: {d} MB of rows, the step past the end {d} us and {d} MB at most, each step behind it {d} us and {d} MB at most over {d} MB\n", .{ tokens, if (reader) "a reader under way at each append" else "none under way, 1 ms of rest a step", used / 1_000_000, cross / 1000, peak[0] / 1_000_000, each / 1000, peak[1] / 1_000_000, held / 1_000_000 });
+        // The smallest buffer is a 25th of all. MLX copies one that a launch still reads, and must copy none that nobody reads.
+        try testing.expectEqual(reader, peak[1] - base >= held + held / 32);
     }
 }
