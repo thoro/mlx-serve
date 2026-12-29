@@ -13,6 +13,7 @@ const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const settleSlotCache = @import("../commit.zig").settleSlotCache;
 const releasePromise = @import("../admission/pending.zig").releasePromise;
 const finish_mod = @import("../finish.zig");
+const trimGroupPool = @import("../generate/prefill_chunk.zig").trimGroupPool;
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
 const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
@@ -183,8 +184,11 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         }
     }
     var cleanup_xfms: [MAX_BATCH_GROUP]?*const Transformer = undefined;
+    // A picture to read, or a request that memory ended, needs the pool's bytes more than the next round does.
+    var needs_pool = vision_n > 0;
     for (cleanup_batch[0..cleanup_n], 0..) |s, i| {
         cleanup_xfms[i] = s.model.transformer;
+        needs_pool = needs_pool or s.errorIsMemory();
         // `complete()` can take a slot off `decoding` before the cull that gives its promise back.
         releasePromise(sch, s);
         // Decode-phase cancel: `complete()` pulled this slot straight
@@ -224,7 +228,10 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             warm_ssm_pool = warm_ssm_pool or finish_mod.keepsWarmPool(xfm);
         }
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) _ = mlx.mlx_clear_cache();
+        if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) {
+            const group = if (needs_pool) null else finish_mod.writingGroup(sch);
+            if (group) |xfm| trimGroupPool(&xfm.config) else _ = mlx.mlx_clear_cache();
+        }
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
@@ -305,5 +312,81 @@ test "a request that is over gives back its own memory promise and no other" {
         try testing.expect(drainSideQueues(sch));
         try testing.expect(!slotHoldsForMemory(sch, next));
         try testing.expectEqual(20 * GB, sch.promise_ledger.promised);
+    }
+}
+
+test "an end leaves a tensor group's pool to those who still write, and the last one out returns it" {
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    const complete = @import("../scheduler.zig").complete;
+    const pool = @import("../../../mlx/pool.zig");
+    const env = @import("../../../env.zig");
+    const Peer = @import("../cluster/distributed.zig").Peer;
+    const abi = @import("../../../abi/plugin.zig");
+    const Other = enum { writes, nobody, cancelled, finished, failed };
+    const End = enum { stop, client_left, out_of_memory };
+    const Case = struct { other: Other = .writes, end: End = .stop, group: bool = true, keep: ?[*:0]const u8 = null, free_mb: u64 = 160, left: usize };
+    const Toy = struct {
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, _: *abi.Bill) callconv(.c) void {}
+    };
+    const calm = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, "/no/such/file");
+    defer calm.restore();
+    for ([_]Case{
+        .{ .left = 32 },
+        .{ .end = .client_left, .left = 32 },
+        // Its room is a quarter of what is free, or its own limit.
+        .{ .free_mb = 68, .left = 16 },
+        .{ .keep = "9", .left = 8 },
+        .{ .keep = "0", .left = 0 },
+        .{ .end = .out_of_memory, .left = 0 },
+        .{ .group = false, .left = 0 },
+        .{ .other = .nobody, .left = 0 },
+        .{ .other = .cancelled, .left = 0 },
+        .{ .other = .finished, .left = 0 },
+        .{ .other = .failed, .left = 0 },
+    }) |c| {
+        errdefer std.debug.print("other {t}, end {t}, group {}, free {d} MB\n", .{ c.other, c.end, c.group, c.free_mb });
+        const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, c.keep);
+        defer o.restore();
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        const sch = &t.sch;
+        sch.allocator = testing.allocator;
+        sch.queue_cond = .init;
+        sch.submit_cond = .init;
+        sch.in_flight = 2;
+        var xfm = try @import("../modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], mlx.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        const table: abi.ModelTable = .{ .name = .of("toy_tp"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = &Toy.bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = undefined };
+        var served: @import("../plugin/config.zig").Binding = .{ .table = &table };
+        var peer: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+        var bound: @import("../plugin/driver.zig").Bound = .{ .table = &table, .model = undefined, .dist_peer = if (c.group) &peer else null };
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        const ended = try t.request(0, &.{1});
+        try sch.decoding.append(testing.allocator, ended);
+        if (c.other != .nobody) {
+            const other = try t.request(0, &.{2});
+            try sch.decoding.append(testing.allocator, other);
+            switch (c.other) {
+                .cancelled => other.cancelled.store(true, .release),
+                .finished => other.finished = true,
+                .failed => other.markError("MlxFailure"),
+                else => {},
+            }
+        }
+        switch (c.end) {
+            .stop => ended.finished = true,
+            .client_left => {},
+            .out_of_memory => ended.markError("OutOfMemory"),
+        }
+        complete(sch, ended);
+        try pool.fillForTest();
+        t.leaveFree(c.free_mb << 20);
+        xfm.config.plugin = &served;
+        xfm.plugin = &bound;
+        defer xfm.plugin = null;
+        try testing.expect(drainSideQueues(sch));
+        try testing.expectEqual(c.left, pool.heldMbForTest());
     }
 }

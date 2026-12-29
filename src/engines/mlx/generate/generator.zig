@@ -60,7 +60,7 @@ const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
 const clearsPoolAtPrefillEnd = @import("prefill_chunk.zig").clearsPoolAtPrefillEnd;
 const shouldClearAllocatorCache = @import("prefill_chunk.zig").shouldClearAllocatorCache;
 const poolClearDue = @import("prefill_chunk.zig").poolClearDue;
-const poolStays = @import("prefill_chunk.zig").poolStays;
+const trimGroupPool = @import("prefill_chunk.zig").trimGroupPool;
 
 /// Pool clears of `advanceStep` by the requests of a tensor group. Decoding happens on one thread.
 pub const poolClears_shared = @import("../../../sdk/util/shared.zig").Shared(u32, "decode_pool_clears", 0, @This());
@@ -618,7 +618,7 @@ pub const Generator = struct {
         if (!poolClearDue(self.step, &self.last_cache_clear_step, &self.pool_clears_seen, clears.*)) return;
         if (finish_mod.keepsWarmPool(self.xfm)) return;
         // One look an interval: a pool that stays counts as a clear.
-        if (!poolStays(&self.xfm.config)) _ = mlx.mlx_clear_cache();
+        trimGroupPool(&self.xfm.config);
         clears.* +%= 1;
         self.pool_clears_seen = clears.*;
     }

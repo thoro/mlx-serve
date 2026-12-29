@@ -1,6 +1,9 @@
 //! Prefill chunking: chunk width, tail merge, SSM checkpoint cadence, vision chunking and allocator-cache clears.
 const std = @import("std");
 const env = @import("../../../env.zig");
+const mlx = @import("../../../mlx/ffi.zig");
+const pool = @import("../../../mlx/pool.zig");
+const media_progress = @import("../../../sdk/media/progress.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
@@ -454,18 +457,31 @@ pub fn poolClearDue(step: u32, last_clear: *u32, seen: *?u32, clears: u32) bool 
     return !others;
 }
 
-/// Whether the group's pool stays at a look of the decode loop: it holds what the next round allocates again, and
-/// filling it anew costs that round tens of ms. `MLX_SERVE_GROUP_POOL_KEEP_MB` is the most it may hold; 0 = never.
-pub fn poolStays(config: *const model_mod.ModelConfig) bool {
-    const keep = env.int(.MLX_SERVE_GROUP_POOL_KEEP_MB, u64, 0) << 20;
-    if (keep == 0) return false;
-    return poolStaysFor(keep, system.memoryNow().pool, @import("../admission/prefill_chunk.zig").prefillHeadroomNow(config, 0));
+/// Gives back what a tensor group's pool holds over its room, at a look of the decode loop and when a request ends while
+/// others write. The pool holds what the next round allocates again: emptying it stops the host for about 3 ms a GB, and
+/// every request of the group waits.
+pub fn trimGroupPool(config: *const model_mod.ModelConfig) void {
+    const room = groupPoolRoom(config);
+    if (room == 0) {
+        _ = mlx.mlx_clear_cache();
+    } else if (system.memoryNow().pool > room) {
+        pool.trim(room);
+    }
 }
 
-/// PURE: `headroom` is what live arrays may still take, the pool's bytes among it. The pool stays while it is at most a
-/// quarter of that: long chats that fill the memory get it back long before they need it.
-pub fn poolStaysFor(keep: u64, held: u64, headroom: u64) bool {
-    return held <= keep and held <= headroom / 4;
+/// The most the group's pool keeps now; 0 = nothing: under memory pressure, while a media job runs or holds the pool's
+/// cap down, and with `MLX_SERVE_GROUP_POOL_KEEP_MB=0`. MLX itself holds the pool under its cap.
+pub fn groupPoolRoom(config: *const model_mod.ModelConfig) u64 {
+    const keep = env.int(.MLX_SERVE_GROUP_POOL_KEEP_MB, u64, std.math.maxInt(u64)) *| (1 << 20);
+    if (keep == 0 or pool.isLowered() or media_progress.genYield().* != null) return 0;
+    if (system.underMemoryPressure(system.pressureOverrideLevel() orelse system.memoryPressureLevel())) return 0;
+    return poolRoomFor(keep, @import("../admission/prefill_chunk.zig").prefillHeadroomNow(config, 0));
+}
+
+/// PURE: `headroom` is what live arrays may still take, the pool's bytes among it. The pool keeps at most a quarter of
+/// that: long chats that fill the memory get it back long before they need it.
+pub fn poolRoomFor(keep: u64, headroom: u64) u64 {
+    return @min(keep, headroom / 4);
 }
 
 /// PURE: does this request return MLX's allocator pool once, between its last
@@ -1117,28 +1133,44 @@ test "clear cadence survives variable spec strides" {
     }
 }
 
-test "a group's pool stays under its limit and while long chats leave the room" {
+test "a group's pool keeps its limit and a quarter of the room, and nothing under pressure, beside a media job or when switched off" {
     const GB: u64 = 1 << 30;
-    try testing.expect(poolStaysFor(12 * GB, 12 * GB, 100 * GB));
-    try testing.expect(!poolStaysFor(12 * GB, 12 * GB + 1, 100 * GB));
-    // The live arrays grew: the same pool goes back.
-    try testing.expect(poolStaysFor(16 * GB, 12 * GB, 48 * GB));
-    try testing.expect(!poolStaysFor(16 * GB, 12 * GB, 48 * GB - 4));
-    try testing.expect(!poolStaysFor(16 * GB, 12 * GB, 0));
+    try testing.expectEqual(12 * GB, poolRoomFor(12 * GB, 100 * GB));
+    // The live arrays grew: the pool gives back what is over a quarter of the rest.
+    try testing.expectEqual(12 * GB, poolRoomFor(16 * GB, 48 * GB));
+    try testing.expectEqual(0, poolRoomFor(16 * GB, 0));
     const saved = system.memoryOverrides().*;
     defer system.memoryOverrides().* = saved;
     system.memoryOverrides().* = .{ .static_ceiling = 100 * GB, .device_working_set = 100 * GB, .wired_limit_mb = 0, .machine_free = .{ .idle = 50 * GB, .request = 50 * GB }, .mlx = .{ .active = 40 * GB, .pool = 10 * GB } };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [600]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &buf);
+    const path = try std.fmt.bufPrintSentinel(buf[n..], "/level", .{}, 0);
+    // No file yet: a machine without a reading.
+    const level = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, buf[0 .. n + path.len :0].ptr);
+    defer level.restore();
     const cfg = model_mod.ModelConfig{};
-    for ([_]struct { ?[*:0]const u8, bool }{ .{ null, false }, .{ "0", false }, .{ "9000", false }, .{ "12288", true } }) |c| {
+    for ([_]struct { ?[*:0]const u8, u64 }{ .{ null, 15 * GB }, .{ "0", 0 }, .{ "00000", 0 }, .{ "9216", 9 * GB }, .{ "16384", 15 * GB }, .{ "99999999999999999", 15 * GB } }) |c| {
         const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, c[0]);
         defer o.restore();
-        try testing.expectEqual(c[1], poolStays(&cfg));
+        try testing.expectEqual(c[1], groupPoolRoom(&cfg));
     }
-    // 85 GB live: the 10 GB pool is most of what is left.
-    const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, "12288");
+    const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, null);
     defer o.restore();
-    system.memoryOverrides().mlx = .{ .active = 85 * GB, .pool = 10 * GB };
-    try testing.expect(!poolStays(&cfg));
+    {
+        const media = pool.Cap.lower(GB);
+        defer media.restore();
+        try testing.expectEqual(0, groupPoolRoom(&cfg));
+    }
+    const job: media_progress.Yield = .{ .ctx = undefined, .step = undefined, .serve_until = undefined, .wake = undefined };
+    media_progress.genYield().* = &job;
+    try testing.expectEqual(0, groupPoolRoom(&cfg));
+    media_progress.genYield().* = null;
+    for ([_]struct { []const u8, u64 }{ .{ "normal", 15 * GB }, .{ "warning", 0 }, .{ "critical", 0 } }) |c| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "level", .data = c[0] });
+        try testing.expectEqual(c[1], groupPoolRoom(&cfg));
+    }
 }
 
 test "requests that decode together share one clear an interval, whoever comes and goes" {

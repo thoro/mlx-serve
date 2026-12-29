@@ -283,6 +283,19 @@ pub fn returnsPoolOnCleanup(warm_ssm_pool: bool) bool {
     return !warm_ssm_pool;
 }
 
+/// The tensor group that still writes when ended slots are freed: its next round allocates what the pool holds, so the
+/// pool is trimmed and not emptied. Null when nobody writes on a group; one Mac returns its pool at every end.
+pub fn writingGroup(sch: *Scheduler) ?*const Transformer {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for (sch.decoding.items) |s| {
+        if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
+        const xfm = s.model.transformer orelse continue;
+        if (plugin_driver.tensorPeer(xfm) != null) return xfm;
+    }
+    return null;
+}
+
 /// Decode handover returns the prefill pool unconditionally for models without a warm SSM
 /// pool; a warm SSM pool defers only short prompts (`< SHORT_PREFILL_POOL_KEEP_TOKENS`)
 /// or handovers while another request is already decoding.

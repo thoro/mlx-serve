@@ -18,7 +18,6 @@ const computeLogprobs = @import("../sampling/logprobs.zig").computeLogprobs;
 const sampleToken = @import("../sampling/sampler.zig").sampleToken;
 const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
 
-
 /// Returns the next token ID, or null when generation is finished.
 ///
 /// Pipeline architecture (matches mlx-lm's generator pattern):
@@ -844,6 +843,38 @@ const FakeStep = struct {
         gen.pool_clears_seen = null;
     }
 };
+
+test "Generator.advanceStep: the clock of a tensor group trims the pool to its room, one Mac's empties it" {
+    const testing = std.testing;
+    const pool = @import("../../../mlx/pool.zig");
+    var models: @import("../cache/budget.zig").TwoModels = .{};
+    try models.init(0);
+    defer models.deinit();
+    const calm = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, "/no/such/file");
+    defer calm.restore();
+    var peer: @import("../cluster/distributed.zig").Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+    for ([_]struct { group: bool, keep: ?[*:0]const u8, free_mb: u64, left: usize }{
+        .{ .group = true, .keep = null, .free_mb = 160, .left = 32 },
+        .{ .group = true, .keep = null, .free_mb = 68, .left = 16 },
+        .{ .group = true, .keep = "0", .free_mb = 160, .left = 0 },
+        .{ .group = false, .keep = null, .free_mb = 160, .left = 0 },
+    }) |c| {
+        const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, c.keep);
+        defer o.restore();
+        var fs: FakeStep = undefined;
+        fs.init();
+        if (c.group) fs.bound.dist_peer = &peer;
+        fs.gen.step = 0;
+        fs.gen.completion_tokens = 0;
+        fs.gen.last_cache_clear_step = 0;
+        try pool.fillForTest();
+        models.leaveFree(c.free_mb << 20);
+        fs.gen.advanceStep(255);
+        try testing.expectEqual(32, pool.heldMbForTest());
+        fs.gen.advanceStep(1);
+        try testing.expectEqual(c.left, pool.heldMbForTest());
+    }
+}
 
 test "Generator.advanceStep: a pool clear by one request restarts the interval of the others in its tensor group, and of no other" {
     const testing = std.testing;

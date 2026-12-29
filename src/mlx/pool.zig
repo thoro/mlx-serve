@@ -102,6 +102,16 @@ pub fn raiseForTensorGroup(total_ram: u64) void {
     if (st.lower_depth == 0) _ = mlx.mlx_set_cache_limit(&t, @max(bytes, st.persistent_raise));
 }
 
+/// Gives back what the pool holds over `bytes`, the longest unused buffers first (all of them when that is 9/10 of it).
+/// MLX trims to its cap at an allocation, so the cap goes down for one of a few bytes.
+pub fn trim(bytes: u64) void {
+    var cap: usize = 0;
+    if (mlx.mlx_set_cache_limit(&cap, @intCast(bytes)) != 0) return;
+    _ = mlx.mlx_array_free(mlx.mlx_array_new_int(0));
+    var t: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&t, cap);
+}
+
 /// The cap a media job runs under: lowered on a small-RAM Mac (`rule.SMALL_RAM_CAP`), else left alone.
 pub fn forMediaJob(total_ram: u64) Cap {
     return if (rule.smallRam(total_ram)) Cap.lower(rule.SMALL_RAM_CAP) else .{};
@@ -328,6 +338,40 @@ test "pool cap: restoring a raised cap returns its buffers to the OS" {
     _ = mlx.mlx_get_cache_memory(&cached);
     try testing.expectEqual(@as(usize, 0), cached);
     try testing.expectEqual(@as(usize, 0), capNow());
+}
+
+/// Four freed buffers of 8 MiB, alone in the pool. Skips where MLX has no pool.
+pub fn fillForTest() !void {
+    try mlx.check(mlx.mlx_clear_cache());
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var x: [4]mlx.mlx_array = @splat(.{});
+    for (&x) |*a| {
+        try mlx.check(mlx.mlx_ones(a, &[_]c_int{2 << 20}, 1, .float32, cpu));
+        try mlx.check(mlx.mlx_array_eval(a.*));
+    }
+    for (x) |a| _ = mlx.mlx_array_free(a);
+    if (heldMbForTest() == 0) return error.SkipZigTest;
+    try testing.expectEqual(32, heldMbForTest());
+}
+
+/// What the pool holds, in whole MiB.
+pub fn heldMbForTest() usize {
+    var n: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&n);
+    return (n + (1 << 19)) >> 20;
+}
+
+test "pool cap: a trim gives back what is over its limit and leaves the cap" {
+    const orig = capNow();
+    defer capSet(orig);
+    capSet(1 << 30);
+    try fillForTest();
+    trim(40 << 20);
+    try testing.expectEqual(32, heldMbForTest());
+    trim(17 << 20);
+    try testing.expectEqual(16, heldMbForTest());
+    try testing.expectEqual(1 << 30, capNow());
 }
 
 test "pool cap: persistent SSM raise respects an active media-job lower and restores cleanly" {
