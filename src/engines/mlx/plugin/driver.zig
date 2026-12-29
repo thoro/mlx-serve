@@ -1883,6 +1883,32 @@ fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out
     return shaped;
 }
 
+/// `Forward.company`: the scheduler's round of the others, and the word to the workers of a group that it is over.
+const Company = struct {
+    ctx: *const ForwardCtx,
+    peer: ?*distributed.Peer,
+    table: abi.Company = undefined,
+
+    /// Set on `f` where it can host a round: a prompt's rows without media, on one machine or a tensor group.
+    fn offer(c: *Company, f: *abi.Forward) void {
+        const others = c.ctx.company orelse return;
+        if (others.decoding == 0 or f.mode != .prefill or f.media.ctx != null) return;
+        if (c.peer) |p| if (p.mode != .tensor) return;
+        c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round };
+        f.company = &c.table;
+    }
+
+    fn round(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
+        const c: *Company = @ptrCast(@alignCast(ctx.?));
+        const others = c.ctx.company.?;
+        others.round(others.ctx);
+        // The round's own forwards took the place of this one.
+        intree.enter(c.ctx);
+        if (c.peer) |p| distributed.broadcastPluginTpOver(p) catch |e| return .named(.failed, @errorName(e));
+        return .ok;
+    }
+};
+
 /// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
 /// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
 pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
@@ -1903,6 +1929,8 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_free(row.angles);
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
+    var hosted: Company = .{ .ctx = ctx, .peer = b.dist_peer };
+    hosted.offer(&row.f);
     var out: abi.ForwardOut = .{ .captured = &row.captured };
     if (b.dist_peer) |peer| {
         intree.enter(ctx);

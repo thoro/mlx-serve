@@ -236,6 +236,8 @@ pub const InitOptions = struct {
     /// chunk-forward instead of its whole duration. Null = the prefill
     /// runs atomically.
     interleave_hook: ?InterleaveHook = null,
+    /// The requests that decode as this prefill starts, handed to a plugin that chunks the whole prompt itself (`abi.Forward.company`).
+    company: ?@import("../forward_ctx.zig").Company = null,
     /// True when another request is already decoding as this prefill starts; layer-major whole-prompt prefill stays
     /// on the engine chunk loop so concurrent replies keep their chunk-boundary decode turns.
     has_company: bool = false,

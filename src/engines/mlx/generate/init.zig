@@ -907,8 +907,10 @@ pub fn initWithOptions(
     if (final_start == 0 and tail_len > 1 and folded_at == 0) {
         if (options.prefill_expected) |e| e.store(@intCast(tail_len), .monotonic);
         ctx.prefill_progress = options.prefill_progress;
+        ctx.company = options.company;
     }
     defer ctx.prefill_progress = null;
+    defer ctx.company = null;
     // It is handed the spans the chunk loop would have run and the checkpoint positions the loop's list would keep, and
     // files its checkpoints onto that list through `CacheOps.checkpoint`.
     var whole_plan: ?WholePromptPlan = null;

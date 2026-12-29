@@ -753,9 +753,11 @@ pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// and key, then its write and read tables `[max(rows, 1), hidden]`.
 pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids), then
-/// a prompt step's media rows (`mediaFlags`).
+/// a prompt step's media rows (`mediaFlags`). In tok0's place a step of several rows names the requests that decode beside it (`Forward.company`).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
 pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
+/// The round inside a prompt's step (`Forward.company`) has ended: the workers go on with that step.
+pub const OP_PLUGIN_TP_OVER = wire.op("plugin_tp_over");
 pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
 pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
@@ -3389,13 +3391,19 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         if (self.namesSlots()) try self.select(ids[0]);
         const rows = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
         const pos = f.positions.slice()[0];
-        const tok0: i32 = if (rows == 1) @intCast(tokens[0]) else 0;
+        const tok0: i32 = @intCast(if (rows == 1) tokens[0] else if (f.companyOf()) |c| c.decoding else 0);
         try sendPluginStep(self.split_link, .{
             OP_PLUGIN_TP,        rows, @intCast(pos & 0x7fffffff), @intCast(pos >> 31),
             @backingInt(f.mode), tok0, @backingInt(f.logits),      flags,
         }, if (rows == 1) &.{} else @ptrCast(tokens), media);
     }
     self.exchanges += 1;
+}
+
+pub fn broadcastPluginTpOver(self: *Peer) !void {
+    if (!self.ready) return error.DistWorkerLoadFailed;
+    errdefer self.breakTensorLink();
+    try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_OVER, 0, 0, 0, 0, 0, 0, 0 }, &.{}, .{});
 }
 
 /// What a tensor rank drafts with, for its READY; 0 = nothing. The group drafts only if every rank says the same.
@@ -3569,6 +3577,16 @@ pub const TensorWorker = struct {
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
     /// The media rows of the step in hand.
     media: mlx.mlx_array = .{},
+    /// Where rank zero's steps inside a prompt's step come from (`Forward.company`).
+    steps: ?Steps = null,
+    /// Such a step runs: the steps inside it continue the generations that are open.
+    hosts: bool = false,
+
+    pub const Steps = struct {
+        ctx: *const anyopaque,
+        /// Takes and runs the next one; false at `OP_PLUGIN_TP_OVER`.
+        next: *const fn (ctx: *const anyopaque, w: *TensorWorker) anyerror!bool,
+    };
 
     pub const State = struct {
         kv: KVCache,
@@ -3610,7 +3628,7 @@ pub const TensorWorker = struct {
     /// New generations start with a singleton prompt or its restore. A delayed step cannot reopen a freed generation.
     pub fn state(self: *TensorWorker, gen: u32, pos: u32) !*State {
         if (self.states.getPtr(gen)) |st| return st;
-        if (gen == 0 or pos != 0 or self.states.count() >= @max(self.limit, 1)) return error.DistBadMessage;
+        if (self.hosts or gen == 0 or pos != 0 or self.states.count() >= @max(self.limit, 1)) return error.DistBadMessage;
         if (gen != ForwardCtx.shell_slot and @as(i32, @bitCast(gen -% self.newest)) <= 0) return error.DistBadMessage;
         const a = self.allocator;
         try self.states.ensureUnusedCapacity(a, 1);
@@ -3852,6 +3870,7 @@ pub const TensorWorker = struct {
         self.verified = if (mode == .verify) rows else 0;
         const end = @as(usize, pos) + rows;
         const tok = [_]u32{@intCast(m[5])};
+        const company: abi.Company = .{ .decoding = @intCast(m[5]), .ctx = self, .round = &hostRound };
         try self.call(&.{
             .mode = mode,
             .logits = logits,
@@ -3866,8 +3885,20 @@ pub const TensorWorker = struct {
             .caches = .of(&.{slot.handle()}),
             .cache_ops = &cache_ops.ops,
             .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
+            .company = if (rows > 1 and m[5] > 0) &company else null,
         });
         off.* = end;
+    }
+
+    /// `Company.round` on a worker: rank zero's steps up to the end of its round.
+    fn hostRound(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
+        const self: *TensorWorker = @ptrCast(@alignCast(ctx.?));
+        const steps = self.steps orelse return .refuse(.failed, "no steps inside a prompt's here");
+        const outer = self.hosts;
+        self.hosts = true;
+        defer self.hosts = outer;
+        while (steps.next(steps.ctx, self) catch |e| return .named(.failed, @errorName(e))) {}
+        return if (self.n_open == 0) .ok else .refuse(.failed, "a round inside a prompt's step is still open");
     }
 
     /// Takes the recurrent layers back `dropped` rows. Only a verify files the states that allows.
@@ -3935,6 +3966,21 @@ pub const TensorWorker = struct {
         out.hidden = .{};
     }
 };
+
+/// Runs rank zero's step or answers for a prompt state.
+fn serveStep(link: *const Link, worker: *TensorWorker, m: Msg, on_bell: bool) !void {
+    if (m[0] == OP_PLUGIN_PREFIX) return sendMsg(link, try servePrefix(link, worker, m), 0);
+    if (on_bell) try worker.takeBell(link.bells[0], m) else try worker.take(wireOf(link), m);
+}
+
+/// `TensorWorker.Steps.next` off the link.
+fn stepInside(ctx: *const anyopaque, worker: *TensorWorker) anyerror!bool {
+    const link: *const Link = @ptrCast(@alignCast(ctx));
+    const got = try recvStep(link);
+    if (got.m[0] == OP_PLUGIN_TP_OVER) return false;
+    try serveStep(link, worker, got.m, got.on_bell);
+    return true;
+}
 
 fn servePrefix(link: *const Link, worker: *TensorWorker, m: Msg) !Msg {
     const p = worker.prefix orelse return error.DistBadMessage;
@@ -4036,6 +4082,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .prefix = if (keeps != 0) &prefix else null,
         .xfm = &xfm,
         .head = if (head) |*h| h else null,
+        .steps = .{ .ctx = link, .next = &stepInside },
     };
     defer worker.deinit();
     var forwards: u64 = 0;
@@ -4044,11 +4091,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         const m = got.m;
         if (m[0] == OP_STOP) break;
         if (m[0] == OP_RELEASE) return true;
-        if (m[0] == OP_PLUGIN_PREFIX) {
-            try sendMsg(link, try servePrefix(link, &worker, m), 0);
-            continue;
-        }
-        if (got.on_bell) try worker.takeBell(link.bells[0], m) else try worker.take(wireOf(link), m);
+        try serveStep(link, &worker, m, got.on_bell);
         if (m[0] == OP_PLUGIN_TP or m[0] == OP_PLUGIN_TP_BATCH) {
             forwards += 1;
             if (forwards % 256 == 0 or (m[0] == OP_PLUGIN_TP and m[1] > 1)) {
@@ -6537,7 +6580,7 @@ test "tensor prefix one-token suffix preserves prefill and row exact in decode m
 
 /// Rank zero's messages in order. The worker takes them with its own receives, and one no send matches would hang.
 pub const MediaPipe = struct {
-    ops: [8]Msg = undefined,
+    ops: [16]Msg = undefined,
     n_ops: usize = 0,
     sent: [8]mlx.mlx_array = undefined,
     n_sent: usize = 0,
@@ -6677,6 +6720,141 @@ test "dist: a prompt step brings each tensor rank the media rows of its own plac
         try pipe.deliver(&worker);
         try t.expectEqual(0, worker.states.count());
     }
+}
+
+/// One rank of a plugin that asks for the round of its company in the middle of a prompt, and notes what it runs.
+const HostingRank = struct {
+    text: [96]u8 = undefined,
+    len: usize = 0,
+
+    fn note(r: *HostingRank, comptime fmt: []const u8, args: anytype) void {
+        r.len += (std.fmt.bufPrint(r.text[r.len..], fmt, args) catch unreachable).len;
+    }
+    fn said(r: *HostingRank) []const u8 {
+        defer r.len = 0;
+        return r.text[0..r.len];
+    }
+    fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        const r: *HostingRank = @ptrCast(@alignCast(ctx));
+        r.note("{d}@{d}", .{ f.rows, f.positions.slice()[0] });
+        if (f.companyOf()) |c| {
+            r.note("+{d}(", .{c.decoding});
+            const v = c.round(c.ctx);
+            if (!v.isOk()) return v;
+            r.note(")", .{});
+        }
+        out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{@intCast(f.tokens.len)}, 1, .int32).ctx };
+        return .ok;
+    }
+};
+
+test "dist: a prompt's step hosts a round of the others on every tensor rank, and only there" {
+    const t = std.testing;
+    var table: abi.ModelTable = undefined;
+    table.forward = &HostingRank.forward;
+    table.release_slot = null;
+    table.name = .of("fixture");
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    const s = mlx.mlx_default_cpu_stream_new();
+    var xfm = try @import("../modules/shell.zig").moduleShell(t.allocator, .{ .plugin = &binding, .num_hidden_layers = 0, .hidden_size = 2 }, s);
+    defer xfm.deinit();
+    var ranks: [2]HostingRank = @splat(.{});
+    var pipe: MediaPipe = .{};
+    const Steps = struct {
+        pipe: *MediaPipe,
+        at: usize = 0,
+
+        fn next(ctx: *const anyopaque, w: *TensorWorker) anyerror!bool {
+            const q: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            if (q.at == q.pipe.n_ops) return error.WouldHang;
+            const m = q.pipe.ops[q.at];
+            q.at += 1;
+            if (m[0] == OP_PLUGIN_TP_OVER) return false;
+            try w.take(q.pipe.link(1), m);
+            return true;
+        }
+    };
+    var steps: Steps = .{ .pipe = &pipe };
+    const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
+    var worker: TensorWorker = .{ .allocator = t.allocator, .config = &xfm.config, .bound = &worker_bound, .s = s, .base = .{ .kv = &xfm.cache }, .limit = 3, .steps = .{ .ctx = &steps, .next = &Steps.next } };
+    defer worker.deinit();
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 3, .split_link = pipe.link(0) };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &host };
+    xfm.plugin = &bound;
+    defer xfm.plugin = null;
+
+    var caches: [3]KVCache = undefined;
+    var ctxs: [3]ForwardCtx = undefined;
+    var pos: [3]usize = @splat(0);
+    for (&caches, &ctxs, &pos) |*c, *x, *p| {
+        c.* = try KVCache.init(t.allocator, 0);
+        x.* = .{ .cache = c, .moe_seq_offset = p, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
+    }
+    defer for (&caches) |*c| c.deinit();
+    const Round = struct {
+        xfm: *Transformer,
+        bound: *plugin_driver.Bound,
+        ctxs: []ForwardCtx,
+        fails: ?anyerror = null,
+
+        fn step(r: *@This(), ctx: *ForwardCtx, n: usize) !void {
+            const row: [4]i32 = @splat(5);
+            const ids = mlx.mlx_array_new_data(&row, &.{ 1, @intCast(n) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(ids);
+            ctx.prefill = n > 1;
+            _ = mlx.mlx_array_free(try plugin_driver.forward(r.xfm, r.bound, ctx, ids));
+        }
+        fn run(ctx: *anyopaque) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            for (r.ctxs) |*c| r.step(c, 1) catch |e| {
+                r.fails = e;
+            };
+        }
+    };
+    var others: Round = .{ .xfm = &xfm, .bound = &bound, .ctxs = ctxs[0..2] };
+    const Order = struct {
+        /// The worker runs all rank zero sent, in its order.
+        fn deliver(q: *Steps, w: *TensorWorker) !void {
+            while (try Steps.next(q, w)) if (q.at == q.pipe.n_ops) break;
+            try t.expectEqual(q.pipe.n_ops, q.at);
+            try t.expectEqual(q.pipe.n_sent, q.pipe.received);
+            q.pipe.* = .{};
+            q.at = 0;
+        }
+    };
+    for (ctxs[0..2]) |*c| try others.step(c, 2);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("2@02@0", r.said());
+
+    // Nobody is said to decode, then two are: their steps run inside, and the prompt goes on behind them. A step of one row hosts nobody.
+    try others.step(&ctxs[2], 3);
+    ctxs[2].company = .{ .decoding = 2, .ctx = &others, .round = &Round.run };
+    try others.step(&ctxs[2], 4);
+    try others.step(&ctxs[2], 1);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("3@04@3+2(1@21@2)1@7", r.said());
+    try t.expect(others.fails == null and !worker.hosts);
+    for ([_]usize{ 3, 3, 8 }, &pos, &ctxs) |want, have, *c| {
+        try t.expectEqual(want, have);
+        try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
+    }
+
+    // A worker that never hears the end fails the step, as does one that is told to open another generation inside it.
+    try others.step(&ctxs[2], 2);
+    pipe.n_ops -= 1;
+    try t.expectError(error.PluginForwardFailed, Order.deliver(&steps, &worker));
+    for (&ranks) |*r| _ = r.said();
+    pipe = .{};
+    steps.at = 0;
+    worker.limit = 4;
+    worker.hosts = true;
+    try t.expectError(error.DistBadMessage, worker.state(99, 0));
+    // A worker without a source of steps refuses to host.
+    worker.hosts = false;
+    worker.steps = null;
+    try t.expect(!TensorWorker.hostRound(&worker).isOk());
+    pipe.ops[0] = .{ OP_PLUGIN_TP_OVER, 0, 0, 0, 0, 0, 0, 0 };
+    try t.expectError(error.DistBadMessage, worker.take(pipe.link(1), pipe.ops[0]));
 }
 
 test "dist: a tensor worker refuses a media header that disagrees with its own step before it receives" {
