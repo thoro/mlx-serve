@@ -993,7 +993,9 @@ const Busy = struct {
         return b;
     }
 
+    /// Waits for the work: the next test's base must not hold its buffers.
     fn end(b: *Busy) void {
+        _ = mlx.mlx_array_eval(b.y);
         for ([_]A{ b.x, b.y }) |x| _ = mlx.mlx_array_free(x);
     }
 };
