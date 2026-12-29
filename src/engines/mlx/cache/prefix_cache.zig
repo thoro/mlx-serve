@@ -326,11 +326,12 @@ pub const ModuleMatch = struct {
     prompt_end: bool = false,
 };
 
-/// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
-pub fn sharedStart(other: []const u32, ids: []const u32) usize {
+/// The start `ids` shares with another prompt; nothing where the state saved of `ids` itself, its first `at` tokens, serves
+/// the other.
+pub fn sharedStart(other: []const u32, ids: []const u32, at: usize) usize {
     // The other prompt needs a token past the start to run.
     const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
-    return if (n + 1 >= ids.len) 0 else n;
+    return if (n >= at) 0 else n;
 }
 
 /// What restoring through a cut costs, in prompt tokens: the plugin rebuilds what the cut dropped (DeepSeek-V4.1
@@ -1715,14 +1716,14 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
-    /// The longest start the text prompt `ids` shares with an entry, whether or not anything restores there.
-    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+    /// The longest `sharedStart` of the text prompt `ids` with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, at: usize, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
         var best: usize = 0;
         for (self.entries.items) |*e| {
             const m = e.module orelse continue;
             if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
             if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
-            best = @max(best, sharedStart(e.tokens, ids));
+            best = @max(best, sharedStart(e.tokens, ids, at));
         }
         return best;
     }

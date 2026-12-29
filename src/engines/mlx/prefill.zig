@@ -155,14 +155,15 @@ pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleB
     if (binding.peer == null or !startsServe(slot, binding) or !slot.tensorPrefixEligible()) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0 or hc.whole_prompts) return null;
-    var shared = hc.sharedModuleStart(binding, slot.full_prompt, slot.has_tools, slot.cache.config);
+    const at = savedAt(binding, slot.full_prompt, restored);
+    var shared = hc.sharedModuleStart(binding, slot.full_prompt, at, slot.has_tools, slot.cache.config);
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |queued| for (queued) |s| {
             if (s == slot or s.model != slot.model or s.cache_variant != slot.cache_variant or s.has_tools != slot.has_tools) continue;
             if (s.skip_prefix_cache or s.media.len > 0 or s.vision_embeddings != null or !std.meta.eql(s.cache.config, slot.cache.config)) continue;
-            shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt));
+            shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt, at));
         };
     }
     // The host saves this prompt that far itself.
@@ -1313,9 +1314,15 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             try testing.expectEqual(hc.entryCount(), rank.held.held.count());
         }
         try testing.expectEqual(held, hc.entryCount());
-        // A cut one token short of a prompt's last would leave no boundary to save.
+        // Its own state, saved before the reply's head, serves the others. Saved before its last token, a cut one token
+        // short of that would leave no boundary to save.
         slots[0].full_prompt = prompts[0][0..8962];
-        try testing.expectEqual(@as(?usize, if (case == .whole or case == .tight) null else 8704), sharedCut(&sch, &slots[0], binding, 0));
+        try testing.expectEqual(null, sharedCut(&sch, &slots[0], binding, 0));
+        {
+            const lever = env.override(.MLX_SERVE_SAVE_BEFORE_REPLY, "0");
+            defer lever.restore();
+            try testing.expectEqual(@as(?usize, if (case == .whole or case == .tight) null else 8704), sharedCut(&sch, &slots[0], binding, 0));
+        }
         if (case == .full) continue;
         // An answer of padding alone takes back what its request saved.
         const cutter = &slots[if (case == .waiting) 0 else 1];
@@ -1376,10 +1383,32 @@ test "a request that adds a message to an unanswered prompt goes on from it on b
 
 /// One request of a conversation: its text up to `turn`, or in place of the last three tokens a question of `beside`. It
 /// goes on from the first `held` tokens.
-const Ask = struct { chat: u32, turn: usize, beside: usize = 0, answer: usize = 0, held: usize = 0, closed: bool = false };
+const Ask = struct {
+    chat: u32,
+    turn: usize,
+    beside: usize = 0,
+    answer: usize = 0,
+    held: usize = 0,
+    closed: bool = false,
 
-/// Serves `asks` one after the other on both ranks with a cache of `max` states. All are saved but what is asked beside a
-/// saved prompt.
+    /// The prompt of the last of `asks`, and its answer.
+    fn text(a: std.mem.Allocator, asks: []const Ask) ![]u32 {
+        const ask = asks[asks.len - 1];
+        const ids = try a.alloc(u32, ask.turn + ask.beside + ask.answer);
+        const len = ids.len - ask.answer;
+        const own = if (ask.beside > 0) ask.turn - 3 else ids.len;
+        for (ids, 0..) |*id, i| id.* = @intCast(i + 100_000 * (if (i < own) ask.chat else 10 + asks.len));
+        // The head of every reply, `closed` in the old ones where the template drops their reasoning.
+        for (asks[0 .. asks.len - 1]) |old| if (old.chat == ask.chat and old.beside == 0 and old.turn <= own) {
+            ids[old.turn - 2 ..][0..2].* = .{ 1, if (ask.closed) 3 else 2 };
+        };
+        ids[len - 2 ..][0..2].* = .{ 1, 2 };
+        return ids;
+    }
+};
+
+/// Serves `asks` on both ranks with a cache of `max` states, each while the next one waits. None needs a start of its own.
+/// All are saved but what is asked beside a saved prompt.
 fn serveAsks(max: u32, asks: []const Ask) !void {
     const commit = @import("commit.zig");
     const a = testing.allocator;
@@ -1392,16 +1421,9 @@ fn serveAsks(max: u32, asks: []const Ask) !void {
     var sch = commit.cacheScheduler(a);
     defer sch.pending.deinit(a);
     for (asks, 0..) |ask, k| {
-        const text = try a.alloc(u32, ask.turn + ask.beside + ask.answer);
+        const text = try Ask.text(a, asks[0 .. k + 1]);
         defer a.free(text);
         const len = text.len - ask.answer;
-        const own = if (ask.beside > 0) ask.turn - 3 else text.len;
-        for (text, 0..) |*id, i| id.* = @intCast(i + 100_000 * (if (i < own) ask.chat else 10 + k));
-        // The head of every reply, `closed` in the old ones where the template drops their reasoning.
-        for (asks[0..k]) |old| if (old.chat == ask.chat and old.beside == 0 and old.turn <= own) {
-            text[old.turn - 2 ..][0..2].* = .{ 1, if (ask.closed) 3 else 2 };
-        };
-        text[len - 2 ..][0..2].* = .{ 1, 2 };
         var slot: Slot = undefined;
         try pair.request(&slot, &hc, text[0..len]);
         defer slot.cache.deinit();
@@ -1409,7 +1431,16 @@ fn serveAsks(max: u32, asks: []const Ask) !void {
         for (&pair.ranks) |*r| r.read = 0;
         const at = try restoreModulePrompt(&sch, &slot, binding);
         try testing.expectEqual(ask.held, at);
-        try testing.expectEqual(null, sharedCut(&sch, &slot, binding, at));
+        if (k + 1 < asks.len) {
+            const next = try Ask.text(a, asks[0 .. k + 2]);
+            defer a.free(next);
+            var waits: Slot = undefined;
+            try pair.request(&waits, &hc, next[0 .. next.len - asks[k + 1].answer]);
+            defer waits.cache.deinit();
+            try sch.pending.append(a, &waits);
+            defer sch.pending.clearRetainingCapacity();
+            try testing.expectEqual(null, sharedCut(&sch, &slot, binding, at));
+        }
         try readWhole(&slot, text[at..len]);
         for (pair.ranks) |r| try testing.expectEqual(len - at, r.read);
         const held = hc.entryCount();
@@ -1427,7 +1458,7 @@ fn serveAsks(max: u32, asks: []const Ask) !void {
         }
         commit.settleSlotCache(&sch, &slot, true);
         const saved = if (slot.module_boundary) |b| b.entry_id != 0 else false;
-        try testing.expectEqual(ask.beside == 0 or ask.beside > BESIDE_MAX, saved);
+        try testing.expectEqual(ask.beside == 0 or ask.beside > BESIDE_MAX or ask.held == 0, saved);
         if (!saved) try testing.expectEqual(held, hc.entryCount());
         try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
     }
@@ -1459,6 +1490,16 @@ test "a conversation that goes on in small steps keeps its state in a full cache
         .{ .chat = 2, .turn = 14005, .held = 9001 },
         .{ .chat = 1, .turn = 9205, .held = 9101, .closed = closed },
     } ++ others ++ [_]Ask{.{ .chat = 1, .turn = 9305, .held = 9201, .closed = closed }}));
+}
+
+test "a turn is read in one piece where a question beside it waits or was asked before it" {
+    try serveAsks(8, &.{
+        .{ .chat = 1, .turn = 9005, .beside = 140 },
+        .{ .chat = 2, .turn = 9005 },
+        .{ .chat = 1, .turn = 9005 },
+        .{ .chat = 1, .turn = 14005, .held = 9001 },
+        .{ .chat = 1, .turn = 14005, .beside = 140, .held = 14001 },
+    });
 }
 
 test "a short turn behind an answer's end is saved with its answer, a question beside it is not" {
