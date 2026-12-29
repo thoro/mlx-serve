@@ -2796,6 +2796,13 @@ pub fn auxBytes(xfm: *const Transformer, snap: abi.Handle) u64 {
     return b.hooks.bytes(b.model, snap);
 }
 
+/// What `snap` adds to the states kept now (`AuxHooks.held_bytes`); null where the plugin's states share nothing.
+pub fn auxHeldBytes(xfm: *const Transformer, snap: abi.Handle) ?u64 {
+    const b = auxBinding(xfm) orelse return null;
+    if (snap == null or b.hooks.size < @offsetOf(abi.AuxHooks, "held_bytes") + @sizeOf(@FieldType(abi.AuxHooks, "held_bytes"))) return null;
+    return (b.hooks.held_bytes orelse return null)(b.model, snap);
+}
+
 pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
     const b = auxBinding(xfm) orelse return;
     if (snap == null) return;
@@ -3129,6 +3136,10 @@ const AuxFake = struct {
     ids: [3]u32 = .{ 4, 8, 15 },
     key: u64 = 71,
     resident: u64 = 4096,
+    /// Of those, what its snapshots share with states already here.
+    shared: u64 = 0,
+    /// Snapshots taken from now on are eight times as large.
+    large: bool = false,
     /// What the slot holds at the end of an answer, and whether the last prompt began there.
     turn: []const u32 = &.{},
     on_turn: bool = false,
@@ -3137,6 +3148,17 @@ const AuxFake = struct {
 
     fn get(m: *anyopaque) *AuxFake {
         return @ptrCast(@alignCast(m));
+    }
+    /// Its own address, or the byte behind it for a large one.
+    fn handle(f: *AuxFake) abi.Handle {
+        return @ptrFromInt(@intFromPtr(f) + @intFromBool(f.large));
+    }
+    fn owns(f: *AuxFake, snap: abi.Handle) bool {
+        return @intFromPtr(snap) -% @intFromPtr(f) < 2;
+    }
+    fn sizeOf(f: *AuxFake, snap: abi.Handle) u64 {
+        std.debug.assert(f.owns(snap));
+        return if (@intFromPtr(snap) == @intFromPtr(f)) f.resident else 8 * f.resident;
     }
     fn held(f: *AuxFake) []const u32 {
         return if (f.on_turn) f.turn else &f.ids;
@@ -3155,14 +3177,14 @@ const AuxFake = struct {
             mlx.latchErrorForTest("fake turn snapshot");
             return abi.Verdict.refuse(.failed, "fake snapshot failed");
         }
-        out.* = if (f.captured) m else null;
+        out.* = if (f.captured) f.handle() else null;
         f.captured = false;
         return .ok;
     }
     fn describe(m: *anyopaque, snap: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) abi.Verdict {
         const f = get(m);
         f.calls += 1;
-        if (snap != m) return abi.Verdict.refuse(.failed, "foreign snapshot");
+        if (!f.owns(snap)) return abi.Verdict.refuse(.failed, "foreign snapshot");
         out.* = .{ .n = f.held().len, .ids = .of(f.held()), .prefix_key = f.key };
         return .ok;
     }
@@ -3200,7 +3222,7 @@ const AuxFake = struct {
         f.restores += 1;
         f.slot = slot;
         if (f.fail_restore) return abi.Verdict.refuse(.failed, "fake restore failed");
-        if (snap != m or (pos != f.ids.len and pos != f.turn.len)) return abi.Verdict.refuse(.failed, "invalid restore");
+        if (!f.owns(snap) or (pos != f.ids.len and pos != f.turn.len)) return abi.Verdict.refuse(.failed, "invalid restore");
         f.at[slot % f.at.len] = pos;
         return .ok;
     }
@@ -3220,13 +3242,16 @@ const AuxFake = struct {
     }
     fn bytes(m: *anyopaque, snap: abi.Handle) callconv(.c) u64 {
         const f = get(m);
-        std.debug.assert(snap == m);
         f.calls += 1;
-        return f.resident;
+        return f.sizeOf(snap);
+    }
+    fn heldBytes(m: *anyopaque, snap: abi.Handle) callconv(.c) u64 {
+        const f = get(m);
+        return f.sizeOf(snap) - f.shared;
     }
     fn free(m: *anyopaque, snap: abi.Handle) callconv(.c) void {
         const f = get(m);
-        std.debug.assert(snap == m);
+        std.debug.assert(f.owns(snap));
         f.calls += 1;
         f.frees += 1;
     }
@@ -3243,7 +3268,7 @@ const AuxFake = struct {
         const f = get(m);
         f.calls += 1;
         if (!f.disk) return abi.Verdict.refuse(.unsupported, "fake disk export unavailable");
-        if (snap != m) return abi.Verdict.refuse(.failed, "foreign snapshot");
+        if (!f.owns(snap)) return abi.Verdict.refuse(.failed, "foreign snapshot");
         if (out.tensor_cap < 1 or out.names_cap < 4 or out.header_cap < 5)
             return abi.Verdict.refuse(.too_large, "fake export storage too small");
         @memcpy(out.names.?[0..4], "rows");
@@ -3281,6 +3306,7 @@ const AuxFake = struct {
         .handoff = undefined,
         .free = &free,
         .bytes = &bytes,
+        .held_bytes = &heldBytes,
         .enabled = &enabled,
         .describe = &describe,
         .prefix_key = &prefixKey,
@@ -4416,7 +4442,7 @@ test "tensor prefix keeps the end of an answer on every rank, or on none" {
     const t = std.testing;
     const commit_mod = @import("../commit.zig");
     const answer = PrefixRanks.ids ++ [_]u32{ 23, 42 };
-    const Case = enum { kept, stop, lookahead, past, refused, tight, failed, cancelled, padding };
+    const Case = enum { kept, stop, lookahead, past, refused, tight, shared, failed, cancelled, padding };
     for ([_]u32{ 0, 2 }) |slots| for (std.enums.values(Case)) |case| {
         // What the model has read: the stop token and a guess behind it, or a draft no commit took back.
         const read: []const u32 = switch (case) {
@@ -4446,8 +4472,10 @@ test "tensor prefix keeps the end of an answer on every rank, or on none" {
         };
         r.models[2].fail_warm = case == .refused;
         r.models[0].fail_turn = case == .failed;
-        r.room[1] = 2 * r.models[2].resident - @intFromBool(case == .tight);
-        const keeps = case == .kept or case == .stop;
+        // A worker needs room only for what the state does not share with others.
+        if (case == .shared) r.models[2].shared = 1024;
+        r.room[1] = 2 * (r.models[2].resident - r.models[2].shared) - @intFromBool(case == .tight);
+        const keeps = case == .kept or case == .stop or case == .shared;
         try t.expectEqual(keeps, try r.commit(&a));
         settle.release(&r.xs[0], &a.ctx);
         try t.expect(r.peer.ready and !mlx.errorPending());
@@ -4513,7 +4541,7 @@ test "tensor prefix a prompt no rank can make room for costs no chat its answer"
         for (1..4) |chat| {
             var a: PrefixRanks.Slot = undefined;
             if (chat == 3) {
-                for (&r.models) |*m| m.resident = 8 * unit;
+                for (&r.models) |*m| m.large = true;
                 // The two answers hold one unit each: enough only in the case rank zero's budget declines.
                 r.room[1] = if (over_budget) 6 * unit else 5 * unit;
             }

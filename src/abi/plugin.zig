@@ -1273,8 +1273,8 @@ pub const AuxExport = extern struct {
 /// Every call runs on the inference thread, except `free` at process teardown, which runs on the thread tearing the
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
-    /// The smallest table a host accepts: the required members. `import_plan_details`, `settings_key` and
-    /// `begin_prompt_at` are optional tails, absent from a table that ends before them.
+    /// The smallest table a host accepts: the required members. `import_plan_details`, `settings_key`,
+    /// `begin_prompt_at` and `held_bytes` are optional tails, absent from a table that ends before them.
     pub const min_size = @offsetOf(AuxHooks, "import_plan_details");
 
     size: u32 = @sizeOf(AuxHooks),
@@ -1319,6 +1319,10 @@ pub const AuxHooks = extern struct {
     /// `prompt.len - 1`: the state of that many tokens. For a plugin that restores a snapshot only whole, so that a
     /// prompt which repeats all but another's last tokens still finds one. Null: captures at `prompt.len - 1` alone.
     begin_prompt_at: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array, restored_at: u64, capture_at: u64) callconv(.c) Verdict = null,
+    /// What `snap` adds to the memory of the states kept now, for a plugin whose states share buffers: a shared one counts
+    /// in one of them, and in none while a slot runs in it (`CacheHooks.state_bytes` counts it then). It moves as states
+    /// come, go and are restored, so the host asks again. Null: `bytes`.
+    held_bytes: ?*const fn (m: *anyopaque, snap: Handle) callconv(.c) u64 = null,
 };
 
 pub const CacheHooks = extern struct {

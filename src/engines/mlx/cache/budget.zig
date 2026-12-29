@@ -183,6 +183,8 @@ pub fn moveHotCacheViewOff(sch: *Scheduler, leaving: *LoadedModel) void {
 }
 
 pub fn publishHotCacheResidency(sch: *Scheduler) void {
+    var buf: [64]ModelCache = undefined;
+    for (readyCaches(sch, null, &buf)) |c| c.hc.rebill();
     const bytes: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
     sch.resident_hot_cache_bytes.store(bytes, .monotonic);
     const reclaimable: u64 = if (sch.hot_prefix_cache) |hc| hc.reclaimableBytes() else 0;
@@ -347,6 +349,7 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot) u64 {
     if (missing == 0) return 0;
     var buf: [64]ModelCache = undefined;
     const caches = readyCaches(sch, if (keep) |s| s.prefix_cache else null, &buf);
+    for (caches) |c| c.hc.rebill();
     markInUse(sch, caches, keep);
     defer for (caches) |c| c.hc.clearHolds();
     var leaving: u64 = 0;

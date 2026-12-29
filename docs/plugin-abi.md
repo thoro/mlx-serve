@@ -925,6 +925,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `import_plan_details` | `?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict` | `null` |  |
 | `settings_key` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing. |
 | `begin_prompt_at` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array, restored_at: u64, capture_at: u64) callconv(.c) Verdict` | `null` | `begin_prompt` with the capture armed at `capture_at`, which is at least 1 and from `restored_at` to `prompt.len - 1`: the state of that many tokens. For a plugin that restores a snapshot only whole, so that a prompt which repeats all but another's last tokens still finds one. Null: captures at `prompt.len - 1` alone. |
+| `held_bytes` | `?*const fn (m: *anyopaque, snap: Handle) callconv(.c) u64` | `null` | What `snap` adds to the memory of the states kept now, for a plugin whose states share buffers: a shared one counts in one of them, and in none while a slot runs in it (`CacheHooks.state_bytes` counts it then). It moves as states come, go and are restored, so the host asks again. Null: `bytes`. |
 
 ### `CacheHooks` (extern struct)
 

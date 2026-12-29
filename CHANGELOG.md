@@ -8,6 +8,7 @@
 - **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
 - **Claude Code's progress summaries no longer read a subagent's whole chat again** on several Macs with a plugin that saves its own state, once the plugin supports it.
 - **What is asked beside a chat no longer pushes chats out of a full prompt cache** on several Macs: such a request is not saved.
+- **An outside plugin that keeps its own state can hold a chat's rows once** for all its saved states and the request that goes on from them (`shared_rows` in the kit), and the prompt cache counts them once (`AuxHooks.held_bytes`).
 - **Ablation works on plugin models under `--dist tensor`**, layered profiles included: every Mac runs the request's ablation, and a plugin that cannot is refused by name.
 
 ## v27.1.1 — Splash, voices and a safer server

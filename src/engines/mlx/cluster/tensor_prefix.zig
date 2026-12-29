@@ -115,8 +115,8 @@ pub const Worker = struct {
     /// The most rows this rank has run in one step.
     width: u32 = 1,
 
-    /// `answer`: its bytes when it is the end of an answer, which rank zero can give up for a prompt.
-    const Copy = struct { snap: abi.Handle, answer: u64 = 0 };
+    /// `answer`: the end of an answer, which rank zero can give up for a prompt.
+    const Copy = struct { snap: abi.Handle, answer: bool = false };
 
     pub fn deinit(w: *Worker) void {
         var it = w.held.valueIterator();
@@ -137,18 +137,25 @@ pub const Worker = struct {
             info.n != n or info.prefix_key != key or !std.mem.eql(u32, info.ids.slice(), st.prompt.items[0..n])) return null;
         var actual: u64 = 0;
         if (!driver.auxPrefixKey(w.xfm, info.ids.slice(), null, &actual).isOk() or actual != key) return null;
-        const bytes = driver.auxBytes(w.xfm, snap);
+        const bytes = w.bytesOf(snap);
         if (bytes == 0 or bytes > std.math.maxInt(i63) or mlx.errorPending()) return null;
-        w.held.putNoClobber(w.allocator, id, .{ .snap = snap, .answer = if (st.ended) bytes else 0 }) catch return null;
+        w.held.putNoClobber(w.allocator, id, .{ .snap = snap, .answer = st.ended }) catch return null;
         retained = true;
         return bytes;
+    }
+
+    /// What a copy takes beside those already here.
+    fn bytesOf(w: *const Worker, snap: abi.Handle) u64 {
+        return driver.auxHeldBytes(w.xfm, snap) orelse driver.auxBytes(w.xfm, snap);
     }
 
     /// The most the answers can give back: one may share buffers with its prompt.
     fn answerBytes(w: *const Worker) u64 {
         var sum: u64 = 0;
         var it = w.held.valueIterator();
-        while (it.next()) |copy| sum +|= copy.answer;
+        while (it.next()) |copy| if (copy.answer) {
+            sum +|= w.bytesOf(copy.snap);
+        };
         return sum;
     }
 
@@ -178,7 +185,7 @@ pub const Worker = struct {
             .store => {
                 if (id == 0 or n == 0) return error.DistBadMessage;
                 const st = live.states.getPtr(gen);
-                const held = if (w.held.get(id)) |copy| driver.auxBytes(w.xfm, copy.snap) else if (st) |own| w.save(gen, own, id, n, word(m[5], m[6])) else null;
+                const held = if (w.held.get(id)) |copy| w.bytesOf(copy.snap) else if (st) |own| w.save(gen, own, id, n, word(m[5], m[6])) else null;
                 if (held) |bytes| {
                     ack[5..7].* = halves(bytes);
                     // Rank zero evicts by its own budget, so the end of an answer leaves this rank room for a prompt of its size.

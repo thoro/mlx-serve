@@ -35,6 +35,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 - **A module's own previous tip is a rung while a commit makes room** (`incoming_tip`), else the count cap takes another conversation's latest state. Decode-end tails go before prompt boundaries (`makeTailRoom`, `dropSupersededTails`).
 - **A question asked beside a saved prompt is not saved, nor its answer** (`asksBeside`: at most 256 tokens on, no reply head there), else each progress summary takes a conversation's place. Only behind a prompt's end (`ModuleMatch.prompt_end`): behind an answer a short turn looks the same. Guard: `a request that asks something beside a conversation`.
 - **State at or after media is keyed per ITEM on its pixels** (`Entry.media`, `mediaSharedBound`): a match stops at the first item that differs. Guard: `tests/test_vision_prefix_cache.sh`.
+- **Rows that a module's states share are billed once** (`AuxHooks.held_bytes`, `sdk/kv/shared_rows.zig`): to a slot that runs in them, else to one kept state. A bill moves as states come and go, so `rebill` runs before room is made or published and after each eviction. Guard: `rows a chat's states share are billed once`.
 
 ## SSD tier
 
