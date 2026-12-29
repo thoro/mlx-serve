@@ -814,7 +814,9 @@ const FakeStep = struct {
     fn init(self: *FakeStep) void {
         self.binding = .{ .table = &table, .parsed = .{} };
         self.bound = .{ .table = &table, .model = undefined, .dist_peer = null };
-        self.xfm = undefined;
+        // Set bits, not `undefined`: a field nobody sets fails every run of every build, not the one whose stack held some.
+        @memset(std.mem.asBytes(&self.xfm), 0xff);
+        self.xfm.ssm_group = .{};
         inline for (@import("../dispatch.zig").module_owned_state_fields) |f| @field(self.xfm, f) = null;
         self.xfm.ssm_entries = null;
         self.xfm.moe_seq_offset = 0;
