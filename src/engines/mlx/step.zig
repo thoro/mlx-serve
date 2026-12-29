@@ -4,7 +4,6 @@ const std = @import("std");
 const err_name = @import("../../sdk/util/err_name.zig");
 const transformer_mod = @import("transformer.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
-const metrics_mod = @import("../../host/metrics/metrics.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
@@ -46,6 +45,7 @@ const MAX_BATCH_ROWS = @import("batched/layered.zig").MAX_BATCH_ROWS;
 const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
 const warm_requests = @import("warm_requests.zig");
+const live_rows = @import("live_rows.zig");
 const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
 
 /// Caller holds queue_mu. Recheck arrivals under the lock before the short, wakeable retry wait.
@@ -107,6 +107,10 @@ pub const AdmitOutcome = enum {
 /// publish and move into `decoding`. The caller holds the slot's `in_pass`.
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
+    if (outcome == .held or outcome == .tail_too_large) {
+        slot.prefill_from_ns = 0;
+        slot.prefill_tokens = null;
+    }
     // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
     if (outcome != .decoding) releasePromise(sch, slot);
     return outcome;
@@ -604,26 +608,40 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     return if (ran) .ran else .idle;
 }
 
+/// `publishLiveKvResidency` from inside `slot`'s prefill.
+pub fn publishPrefilling(sch: *Scheduler, slot: *Slot) void {
+    const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    publishLiveKvResidency(sch, slot, module_bytes);
+}
+
 /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).
 /// `prefilling` is the slot mid-prefill, which is not in `decoding` yet.
 /// Read `module_bytes` before taking `queue_mu`; publication does not access the registry.
 pub fn publishLiveKvResidency(sch: *Scheduler, prefilling: ?*Slot, module_bytes: u64) void {
     const observe = sch.metrics != null;
+    // The live count of tokens read is the outer prefill's while a request admitted at its boundary runs.
+    const counted = if (observe) sch.boundary_outer orelse prefilling else null;
     sch.live_session_count = 0;
     var bytes = module_bytes;
     if (prefilling) |p| {
         const b = slotStateBytes(p);
         bytes += b;
-        if (observe) recordLiveSession(sch, p, .prefill, b);
+        if (observe) live_rows.add(sch, p, .prefill, b, p == counted);
     }
+    // A prefill that runs inside this one, or beside it in one group, leaves the others their rows.
+    if (observe) for (sch.prefilling[sch.prefilling_from..sch.n_prefilling]) |s| {
+        if (s != prefilling and s.prefill_from_ns > 0 and s.first_token_ns == 0) live_rows.add(sch, s, .prefill, slotStateBytes(s), s == counted);
+    };
     for (sch.decoding.items) |s| {
         const b = slotStateBytes(s);
         bytes += b;
-        if (observe) recordLiveSession(sch, s, .decode, b);
+        if (observe) live_rows.add(sch, s, .decode, b, false);
     }
     // A shed or queued slot keeps its KV beside the decode list: bill it or the
-    // published residency under-reads what the process holds. Queued slots are
-    // bytes only, never sessions; a finished cleanup slot is billed as hot cache.
+    // published residency under-reads what the process holds. A queued slot's row is
+    // `live_rows.list`'s; a finished cleanup slot is billed as hot cache.
     for ([_][]*Slot{ sch.pending.items, sch.offloaded.items }) |queued| {
         for (queued) |s| {
             if (s == prefilling) continue; // already priced above
@@ -639,16 +657,6 @@ pub fn publishLiveKvResidency(sch: *Scheduler, prefilling: ?*Slot, module_bytes:
     sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(sch.decoding.items), .monotonic);
 }
 
-fn recordLiveSession(sch: *Scheduler, s: *const Slot, phase: metrics_mod.Session.Phase, state_bytes: u64) void {
-    if (sch.live_session_count == sch.live_sessions.len) return;
-    const prompt: u32 = if (phase == .prefill) @intCast(s.full_prompt.len) else s.prompt_tokens;
-    sch.live_sessions[sch.live_session_count] = .init(s.model.id, phase, prompt + s.completion_tokens, s.cached_tokens, s.completion_tokens, state_bytes);
-    sch.live_sessions[sch.live_session_count].entry_id = s.restored_entry;
-    sch.live_sessions[sch.live_session_count].request_id = s.request_id;
-    sch.live_sessions[sch.live_session_count].client = s.client;
-    sch.live_session_count += 1;
-}
-
 pub fn slotStateBytes(s: *const Slot) u64 {
     var bytes = s.cache.residentBytes();
     if (s.ssm_entries) |ents| for (ents) |*e| {
@@ -659,6 +667,9 @@ pub fn slotStateBytes(s: *const Slot) u64 {
 }
 
 // ── tests ──
+
+const metrics_mod = @import("../../host/metrics/metrics.zig");
+const Session = metrics_mod.Session;
 
 fn slotHoldingKvBytes(bytes: usize) !Slot {
     // A slot whose cache owns exactly `bytes` of KV, nothing else counted.
@@ -791,10 +802,16 @@ test "a failed solo prefill leaves no MLX error for the next decode" {
     const Fault = struct {
         called: bool = false,
         delayed: bool,
+        sch: *Scheduler,
+        /// The request's row while its prompt runs.
+        rows: [2]Session = undefined,
+        n_rows: usize = 0,
 
         fn forward(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
-            const fault: *@This() = @ptrCast(m);
+            const fault: *@This() = @ptrCast(@alignCast(m));
             fault.called = f.prefill;
+            var unlisted: u64 = 0;
+            fault.n_rows = live_rows.list(fault.sch, &fault.rows, &unlisted);
             const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
             if (fault.delayed) ffi.armLatchingFaultWithForTest(1, oom) else ffi.latchErrorForTest(oom);
             return .refuse(.failed, "solo forward failed");
@@ -826,7 +843,9 @@ test "a failed solo prefill leaves no MLX error for the next decode" {
         t.cfg[0] = .{ .model_type = "solo_fault", .num_hidden_layers = 1, .plugin = &binding, .served = &served };
         var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], ffi.mlx_default_cpu_stream_new());
         defer xfm.deinit();
-        var fault: Fault = .{ .delayed = delayed };
+        var fault: Fault = .{ .delayed = delayed, .sch = &t.sch };
+        var m = metrics_mod.Metrics.init();
+        live_rows.metricsOnForTest(&t.sch, &m);
         var bound: @import("plugin/driver.zig").Bound = .{ .table = &table, .model = &fault };
         xfm.plugin = &bound;
         defer xfm.plugin = null;
@@ -849,8 +868,14 @@ test "a failed solo prefill leaves no MLX error for the next decode" {
         try testing.expectEqual(AdmitOutcome.tail_too_large, prefillAdmitted(&t.sch, slot));
         try testing.expectError(error.MlxFailure, ffi.checkErrorDecode());
         slot.boundary_max_tail = null;
+        // Back in the queue, it waits.
+        try testing.expectEqual(@as(u64, 0), slot.prefill_from_ns);
         try testing.expectEqual(AdmitOutcome.errored, prefillAdmitted(&t.sch, slot));
         try testing.expect(fault.called);
+        try testing.expectEqual(@as(usize, 1), fault.n_rows);
+        try testing.expectEqual(Session.Phase.prefill, fault.rows[0].phase);
+        try testing.expectEqual(@as(?u32, 3), fault.rows[0].prefill_tokens);
+        try testing.expect(fault.rows[0].waited_ns > 0 and fault.rows[0].prefill_ns > 0);
         if (delayed) try testing.expect(ffi.latchingFaultFiredForTest());
         try ffi.checkErrorDecode();
         try testing.expectEqualStrings("OutOfMemory", slot.error_code orelse return error.MissingSlotError);

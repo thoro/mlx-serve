@@ -28,7 +28,7 @@ const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const prefillAdmitted = @import("step.zig").prefillAdmitted;
 const AdmitOutcome = @import("step.zig").AdmitOutcome;
 const admissiblePending = @import("step.zig").admissiblePending;
-const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const publishPrefilling = @import("step.zig").publishPrefilling;
 const scheduler_mod = @import("server_root").mlx_scheduler;
 
 /// Allocate the slot's KVCache state (already done in Slot.init), construct
@@ -600,12 +600,7 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     const r = runOwedDecodeTicks(share, chunk_ns +| nested_ns, first_ns, &owed, admitThenTick);
     ic.ticks += r.ticks;
     ic.decode_ns +|= r.spent_ns +| nested_ns;
-    const module_bytes = @import("cache/budget.zig").moduleStateBytes(ic.sch);
-    {
-        ic.sch.queue_mu.lockUncancelable(ic.sch.io);
-        defer ic.sch.queue_mu.unlock(ic.sch.io);
-        publishLiveKvResidency(ic.sch, ic.slot, module_bytes);
-    }
+    publishPrefilling(ic.sch, ic.slot);
     // Last, so the job's time is not read as the next chunk's.
     media_runner.runQueuedGenAtBoundary(ic.sch);
     media_runner.runQueuedVisionAtBoundary(ic.sch);

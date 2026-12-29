@@ -10,6 +10,7 @@ const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const settleSlotCache = @import("commit.zig").settleSlotCache;
+const live_rows = @import("live_rows.zig");
 const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
@@ -128,10 +129,20 @@ pub fn finishOutcome(reason: []const u8, latched: ?[]const u8) metrics_mod.Outco
 /// Outcome of a slot seen by the cleanup drain without `finishSlot` having recorded it, read only
 /// from state the inference thread set. `cancelled` is never consulted: `Scheduler.complete` sets it
 /// on every completion, normal ones included.
-fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
+pub fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
     if (slot.error_code != null) return .failed;
     if (slot.finished) return finishOutcome(slot.finish_reason, null);
     return .cancelled;
+}
+
+/// A reply that was cancelled where it ended at a stop string is a completed one.
+pub fn toldOutcome(slot: anytype, outcome: metrics_mod.Outcome) metrics_mod.Outcome {
+    return if (outcome == .cancelled and slot.stop_matched.load(.acquire)) .success else outcome;
+}
+
+/// Refused before its first forward.
+pub fn wasRejected(slot: anytype) bool {
+    return if (slot.error_code) |name| std.mem.eql(u8, name, "PrefillDoesNotFit") else false;
 }
 
 /// Count a slot's outcome once. The first path to reach a slot wins.
@@ -145,7 +156,7 @@ fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcom
     if (slot.metrics_recorded) return false;
     slot.metrics_recorded = true;
     return m.recordRequest(
-        if (outcome == .cancelled and slot.stop_matched.load(.acquire)) .success else outcome,
+        toldOutcome(slot, outcome),
         slot.first_token_ns,
         slot.prefill_ns,
         slot.decode_ns,
@@ -172,11 +183,11 @@ pub fn moveSlotTokens(metrics: ?*metrics_mod.Metrics, inflight: *std.atomic.Valu
 pub fn recordSlotCleanup(metrics: ?*metrics_mod.Metrics, slot: anytype) void {
     const m = metrics orelse return;
     if (slot.metrics_recorded) return;
-    if (slot.error_code) |name| if (std.mem.eql(u8, name, "PrefillDoesNotFit")) {
+    if (wasRejected(slot)) {
         slot.metrics_recorded = true;
         m.recordRejected();
         return;
-    };
+    }
     recordSlotEnd(m, slot, cleanupOutcome(slot));
 }
 
@@ -242,7 +253,9 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // captured exactly at prefill completion); recordRequest derives
     // e2e = first_token_ns + decode_ns.
     if (sch.decode_tick) |tick| slot.decode_ns +|= tick.read();
-    recordSlotFinish(sch.metrics, &sch.inflight_generated_tokens, slot, finishOutcome(reason, latched));
+    const outcome = finishOutcome(reason, latched);
+    live_rows.end(sch, slot, outcome);
+    recordSlotFinish(sch.metrics, &sch.inflight_generated_tokens, slot, outcome);
     publishSlotTerminator(slot, reason, latched);
     if (hc_opt) |hc| {
         if (stream_opt) |s| {

@@ -93,6 +93,14 @@ untold() {
     curl -fsS "$BASE/metrics.json" | python3 -c 'import json, sys; m = json.load(sys.stdin); print(m["counters"]["generation_tokens_decoded_total"] - sum(m["decode_steps"].values()) - sum(m["draft_tokens_kept"].values()))'
 }
 
+# How the request that ended last did, by its row in the feed.
+last_ended() {
+    curl -fsS "$BASE/metrics.json" | python3 -c '
+import json, sys
+r = min(json.load(sys.stdin)["ended"], key=lambda r: r["ended_ms_ago"])
+print(r["phase"] if r["prefill_ms"] + r["decode_ms"] > 0 else "no times")'
+}
+
 BASELINE=$(settled)
 echo "baseline (success cancelled failed rejected): $BASELINE"
 read -r S0 C0 F0 R0 <<< "$BASELINE"
@@ -109,6 +117,7 @@ D1=$(decoded)
 check "decoded counter grew by completion_tokens ($D0 -> $D1, usage $USAGE)" \
     "$([ -n "$D0" ] && [ -n "$D1" ] && [ "$USAGE" -gt 0 ] && [ "$((D1 - D0))" = "$USAGE" ] && echo 1 || echo 0)"
 check "success +1" "$([ "$S1" = "$((S0 + 1))" ] && echo 1 || echo 0)"
+check "its row says success, and its times" "$([ "$(last_ended)" = success ] && echo 1 || echo 0)"
 check "cancelled, failed, rejected unchanged" \
     "$([ "$C1" = "$C0" ] && [ "$F1" = "$F0" ] && [ "$R1" = "$R0" ] && echo 1 || echo 0)"
 
@@ -124,6 +133,7 @@ D2=$(decoded)
 check "tokens from the dropped stream remain counted ($D1 -> $D2)" \
     "$([ "$D2" -gt "$D1" ] && echo 1 || echo 0)"
 check "cancelled +1" "$([ "$C2" = "$((C1 + 1))" ] && echo 1 || echo 0)"
+check "its row says cancelled, and its times" "$([ "$(last_ended)" = cancelled ] && echo 1 || echo 0)"
 check "decode steps and kept drafts add up to the decoded counter" "$([ "$(untold)" = 0 ] && echo 1 || echo 0)"
 check "success, failed, rejected unchanged" \
     "$([ "$S2" = "$S1" ] && [ "$F2" = "$F1" ] && [ "$R2" = "$R1" ] && echo 1 || echo 0)"

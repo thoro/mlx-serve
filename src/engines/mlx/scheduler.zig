@@ -161,6 +161,7 @@ test {
     _ = @import("commit.zig");
     _ = @import("decode.zig");
     _ = @import("finish.zig");
+    _ = @import("live_rows.zig");
     _ = @import("load.zig");
     _ = @import("logit_features.zig");
     _ = @import("media_encode.zig");

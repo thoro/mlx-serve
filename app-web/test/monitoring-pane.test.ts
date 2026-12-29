@@ -60,15 +60,97 @@ describe("Monitoring pane", () => {
     expect(ui.q("#bar-prefill meter")!.hasAttribute("hidden")).toBe(true);
   });
 
-  it("lists sessions with a context meter and shows hostile model names as text", async () => {
+  it("keeps the chats in the cache apart, closed, with their count and size, a hostile model name as text", async () => {
     const ui = await monitoring();
-    const rows = ui.qa("#monitor-sessions tbody tr");
-    expect(rows.map((r) => [...r.children].map(text))).toEqual([
-      ["<img src=x onerror=alert(1)>", "In cache", "50", "50", "—", "—"],
-      ["m/chat", "Decoding", "100 / 400 · 25%", "—", "12", "1 GiB"],
-    ]);
-    expect(ui.q("#monitor-sessions img")).toBeNull();
-    expect(rows[1]!.querySelector("meter")?.getAttribute("value")).toBe("25");
+    const kept = [1, 2].map((i) => ({ request_id: 0, model: "<img src=x onerror=alert(1)>", phase: "cached", context_tokens: 100, context_length: 400, state_bytes: i * 1024 ** 3 }));
+    ui.app.monitor.accept(feed(4, { sessions: kept }));
+    flushSync();
+    expect(ui.q("#monitor-kept")!.hasAttribute("open")).toBe(false);
+    expect(text(ui.q("#monitor-kept summary"))).toBe("Kept chats · 2 · 3 GiB");
+    const rows = ui.qa("#monitor-kept tbody tr");
+    expect(rows.map((r) => [...r.children].map(text))[0]).toEqual(["<img src=x onerror=alert(1)>", "100 / 400 · 25%", "1 GiB"]);
+    expect(ui.q("#monitor-kept img")).toBeNull();
+    expect(rows[0]!.querySelector("meter")?.getAttribute("value")).toBe("25");
+  });
+
+  describe("the requests", () => {
+    const request = (id: number, phase: string, waited_ms: number, prefill_ms: number, decode_ms: number, extra = {}) =>
+      ({ request_id: id, model: "m/chat", client: "codex", phase, waited_ms, prefill_ms, decode_ms, context_tokens: 40100, context_length: 400000, cached_tokens: 0, generated_tokens: 0, ...extra });
+    const look = (ui: Awaited<ReturnType<typeof mountApp>>, seconds: number, extra: Partial<Feed>) => {
+      vi.setSystemTime(START + seconds * 1000);
+      ui.app.monitor.accept(feed(seconds, extra));
+      flushSync();
+      return ui.qa("#monitor-live tbody tr").map((r) => [...r.children].map(text));
+    };
+    const start = async () => {
+      const ui = await monitoring();
+      vi.setSystemTime(START + 60000);
+      ui.app.monitor.accept(feed(60, { sessions: [] }));
+      return ui;
+    };
+    const bar = (ui: Awaited<ReturnType<typeof mountApp>>, row: number) => {
+      const el = ui.qa("#monitor-live .request-bar")[row]!;
+      return [el.getAttribute("aria-label"), ...[...el.children].map((i) => i.className.replace("state-", ""))];
+    };
+
+    it("follows one from waiting to done in one row, a reading of 0.3 s included", async () => {
+      const ui = await start();
+      const older = (decode_ms: number) => request(7, "decode", 0, 400, decode_ms, { generated_tokens: 100 });
+      const place = (rows: string[][]) => rows.map((r) => r[0]);
+      let rows = look(ui, 61, { sessions: [older(5000), request(8, "waiting", 200, 0, 0, { prefill_tokens: null })] });
+      expect(rows[0]).toEqual(["#8 codex", "Waiting", "", "0.2 s", "—", "—", "40,100 in all", "—", "—", "11%"]);
+      expect(bar(ui, 0)).toEqual(["waiting 0.2 s", "waiting"]);
+      expect(place(rows)).toEqual(["#8 codex", "#7 codex"]);
+
+      rows = look(ui, 61.3, { sessions: [request(8, "prefill", 300, 200, 0, { prefill_tokens: 12000, prefill_tokens_done: 8192, cached_tokens: 28100 }), older(5300)] });
+      expect(rows[0]).toEqual(["#8 codex", "Reading 68%", "", "0.3 s", "0.2 s", "—", "8,192 of 12,000 / 28,100", "—", "—", "11%"]);
+      expect(place(rows)).toEqual(["#8 codex", "#7 codex"]);
+
+      rows = look(ui, 63, { sessions: [older(7000), request(8, "decode", 300, 300, 1600, { prefill_tokens: 12000, prefill_tokens_done: 12000, cached_tokens: 28100, generated_tokens: 50 })] });
+      expect(rows[0]).toEqual(["#8 codex", "Writing", "", "0.3 s", "0.3 s", "1.6 s", "12,000 / 28,100", "50", "31", "11%"]);
+      expect(bar(ui, 0)).toEqual(["waited 0.3 s, read 0.3 s, writing 1.6 s", "waiting", "reading", "writing"]);
+      expect(text(ui.q("#monitor-doing"))).toBe("0 waiting, 0 reading, 2 writing");
+
+      const done = (ended_ms_ago: number) => ({ sessions: [older(8000)], ended: [request(8, "success", 300, 300, 2100, { generated_tokens: 60, ended_ms_ago })] });
+      rows = look(ui, 64, done(500));
+      expect(rows[0]!.slice(0, 6)).toEqual(["#8 codex", "Done", "", "0.3 s", "0.3 s", "2.1 s"]);
+      expect(place(rows)).toEqual(["#8 codex", "#7 codex"]);
+      expect(ui.qa("#monitor-live tbody tr").map((r) => r.classList.contains("ended"))).toEqual([true, false]);
+      expect(place(look(ui, 93, done(29500)))).toEqual(["#8 codex", "#7 codex"]);
+      expect(place(look(ui, 94, done(30500)))).toEqual(["#7 codex"]);
+      expect(ui.qa("#monitor-requests tbody tr").map((r) => [...r.children].map(text)).filter((r) => r[0] === "#8").map((r) => [r[2], r[4], ...r.slice(5, 9)])).toEqual([["codex", "Done", "0.3 s", "0.3 s", "2.1 s", "2.7 s"]]);
+    });
+
+    it("says by a word how one ended, also when the page cannot know", async () => {
+      const ui = await start();
+      const ended = ["cancelled", "failed", "rejected"].map((phase, i) => request(11 + i, phase, 100, 0, 0, { ended_ms_ago: 100 }));
+      look(ui, 61, { sessions: [request(10, "decode", 0, 100, 900)] });
+      expect(look(ui, 62, { sessions: [], ended }).map((r) => r[1])).toEqual(["Refused", "Failed", "Cancelled", "No longer observed"]);
+    });
+
+    it("lists every one the server tells of, counts them, and says how many it left out", async () => {
+      const ui = await start();
+      const sessions = Array.from({ length: 64 }, (_, i) => request(100 + i, i < 40 ? "decode" : "waiting", 100, i < 40 ? 100 : 0, i < 40 ? 1000 : 0));
+      const { gauges } = feed(61);
+      expect(look(ui, 61, { sessions, gauges: { ...gauges, requests_unlisted: 9 } }).length).toBe(64);
+      expect(text(ui.q("#monitor-doing"))).toBe("24 waiting, 0 reading, 40 writing, 9 more have no row here");
+    });
+
+    it("names the model beside the title, and in every row when there are two", async () => {
+      const ui = await start();
+      const heads = () => ui.qa("#monitor-live th").map(text);
+      look(ui, 61, { sessions: [request(8, "decode", 0, 100, 900)] });
+      expect([heads().includes("Model"), ui.qa("h2").map(text).includes("Requests m/chat")]).toEqual([false, true]);
+      const rows = look(ui, 62, { sessions: [request(8, "decode", 0, 100, 1900), request(9, "decode", 0, 100, 900, { model: "m/other" })] });
+      expect([heads().at(-1), ...rows.map((r) => r.at(-1))]).toEqual(["Model", "m/other", "m/chat"]);
+    });
+
+    it("shows what a server without the times tells", async () => {
+      const ui = await start();
+      const old = { request_id: 3, model: "m/chat", client: "codex", phase: "decode", context_tokens: 100, context_length: 400, cached_tokens: 60, generated_tokens: 12 };
+      expect(look(ui, 61, { sessions: [old] })).toEqual([["#3 codex", "Writing", "", "—", "—", "—", "—", "12", "—", "25%"]]);
+      expect(bar(ui, 0)).toEqual([""]);
+    });
   });
 
   describe("while a prompt is read", () => {
@@ -209,11 +291,11 @@ describe("Monitoring pane", () => {
     ui.app.monitor.accept(feed(4, { sessions: [hostile] }));
     flushSync();
     const rows = ui.qa("#monitor-requests tbody tr").map((r) => [...r.children].map(text));
-    expect(rows.map((r) => [r[1], r[2], r[3]])).toEqual([
-      ["<b>cli</b>", "<img src=x onerror=alert(1)>", "Prefilling"],
-      ["—", "m/chat", "No longer observed"],
+    expect(rows.map((r) => [r[0], r[2], r[3], r[4]])).toEqual([
+      ["#7", "<b>cli</b>", "<img src=x onerror=alert(1)>", "Reading"],
+      ["#1", "—", "m/chat", "No longer observed"],
     ]);
-    expect(ui.q("#monitor-requests img, #monitor-requests b")).toBeNull();
+    expect(ui.q("#monitor-requests img, #monitor-requests b, #monitor-live img, #monitor-live small b")).toBeNull();
   });
 
   it("explains an unavailable feed and clears the live numbers", async () => {
@@ -223,7 +305,8 @@ describe("Monitoring pane", () => {
     expect(text(ui.q("#monitor-badge"))).toBe("Unavailable");
     expect(text(ui.q("#monitor-status"))).toBe("Cannot reach server metrics. Check the server connection. Retrying every second.");
     expect(text(ui.q("#metric-decode"))).toBe("—");
-    expect(text(ui.q("#monitor-sessions"))).toBe("Live sessions unavailable.");
+    expect(text(ui.q("#monitor-live"))).toBe("Live requests unavailable.");
+    expect(ui.q("#monitor-doing")).toBeNull();
   });
 
   it("lists the discovered models, loaded first, with their capabilities", async () => {

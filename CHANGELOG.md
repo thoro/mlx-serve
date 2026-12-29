@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Follow a request from waiting to done**: Monitoring shows every request in one row that keeps its number and place, with a bar of the time it waited, was read and has been writing, its tokens and its own speed, and says how it ended. Kept chats have a table of their own. `/metrics.json` tells the same per request, waiting ones included.
 - **See what drafts bring**: Monitoring stacks its speed chart into the model's own tokens and those from drafts, and charts tokens a round and the share of drafts kept. `/metrics` counts the same live (`mlx_serve:decode_steps_total`, `mlx_serve:draft_tokens_offered_total`, `mlx_serve:draft_tokens_kept_total`).
 - **A new request no longer waits for memory** that an already read prompt has given back.
 - **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.

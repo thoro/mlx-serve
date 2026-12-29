@@ -20,6 +20,10 @@
   --status-ok: #30b94a;
   --status-pending: #bd7100;
   --status-error: #c52d29;
+  /* What a request does. Waiting is grey on purpose: nothing happens yet. */
+  --request-waiting: #93939b;
+  --request-reading: #f47230;
+  --request-writing: #257de0;
   --sidebar-width: 220px;
   --category-width: 210px;
   --gutter: 16px;
@@ -65,6 +69,9 @@
   --status-ok: #32d74b;
   --status-pending: #ffb340;
   --status-error: #ff6961;
+  --request-waiting: #77777d;
+  --request-reading: #e76624;
+  --request-writing: #338ced;
   --code-background: rgb(11% 11% 13%);
   --code-header: rgb(15% 15% 17%);
 }
@@ -3460,6 +3467,125 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
 }
 .monitor-table .section-description {
   padding: 0 12px;
+}
+/* 32 requests fit one screen: a row is one line, and only the bar's column gives way. */
+.request-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0 0 8px;
+}
+.request-table table {
+  table-layout: fixed;
+  min-width: 62rem;
+}
+.request-table.with-model table {
+  min-width: 72rem;
+}
+.request-table th,
+.request-table td {
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.request-table small {
+  color: var(--text-secondary);
+  font-size: inherit;
+}
+.request-table b {
+  font-weight: 600;
+}
+.request-table .ended td:not(.request-state) {
+  opacity: 0.55;
+}
+.request-table .ended .request-state {
+  color: var(--text-secondary);
+}
+.col-request {
+  width: 9.5rem;
+}
+.col-state {
+  width: 7.5rem;
+}
+.col-time,
+.col-figure {
+  width: 4.25rem;
+}
+.col-read {
+  width: 11.5rem;
+}
+.col-model {
+  width: 8rem;
+}
+.request-axis {
+  display: flex;
+  justify-content: space-between;
+}
+.request-time {
+  color: var(--text-secondary);
+}
+.request-time.now {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.request-bar {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  overflow: hidden;
+  background: repeating-linear-gradient(90deg, var(--separator) 0 1px, transparent 1px 25%);
+}
+.request-bar i {
+  flex: none;
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--part);
+}
+/* A bar longer than the axis runs out of the picture. */
+.request-bar.past::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 2rem;
+  background: linear-gradient(90deg, transparent, var(--surface-window));
+}
+.request-counts i,
+.request-state i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--part);
+}
+.state-waiting {
+  --part: var(--request-waiting);
+}
+.state-reading {
+  --part: var(--request-reading);
+}
+.state-writing {
+  --part: var(--request-writing);
+}
+.state-done {
+  --part: var(--status-ok);
+}
+.state-cancelled {
+  --part: var(--status-pending);
+}
+.state-failed {
+  --part: var(--status-error);
+}
+.state-gone {
+  --part: var(--separator);
+}
+#monitor-kept summary {
+  cursor: pointer;
+  font-size: var(--section-title);
+}
+#monitor-kept[open] summary {
+  margin-bottom: 12px;
 }
 .monitor-totals {
   margin: 24px 0 0;

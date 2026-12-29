@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { draftFigures, draftSeries, holdLast, liveRates, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, trackRequests, windowTotals } from "../src/lib/core/monitor-history";
+import { draftFigures, draftSeries, holdLast, liveRates, liveRequests, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, sharedAxis, trackRequests, windowTotals } from "../src/lib/core/monitor-history";
 
 const feed = (n: number, gauges: Record<string, number> = {}) =>
   ({
@@ -152,6 +152,60 @@ describe("history", () => {
     expect(rows[0]!.endT).toBe(3000);
     expect(rangeRows(rows, 1500, 2500).length).toBe(1);
     expect(rangeRows(rows, 3001, 4000).length).toBe(0);
+  });
+
+  describe("a request's row, by the server's times", () => {
+    const s = (id: number, phase: string, waited_ms: number, prefill_ms = 0, decode_ms = 0, extra = {}) => ({ request_id: id, model: "m", client: "codex", phase, waited_ms, prefill_ms, decode_ms, ...extra }) as never;
+    const times = (r: { waited?: number | null; read?: number | null; wrote?: number | null }) => [r.waited, r.read, r.wrote];
+
+    it("is one from its arrival to its end, and shows a reading no look saw", () => {
+      let rows = trackRequests([], [s(5, "waiting", 200)], 10000);
+      expect([rows[0]!.startT, ...times(rows[0]!)]).toEqual([9800, 200, 0, 0]);
+      rows = trackRequests(rows, [s(5, "decode", 300, 300, 600)], 11000);
+      rows = trackRequests(rows, [], 12000, false, [s(5, "cancelled", 300, 300, 900, { ended_ms_ago: 700 })]);
+      expect(rows.map((r) => [r.key, r.phase, r.startT, r.endT, ...times(r)])).toEqual([["5", "cancelled", 9800, 11300, 300, 300, 900]]);
+      // The server tells it again at every look: the end stays where it was.
+      rows = trackRequests(rows, [], 13000, false, [s(5, "cancelled", 300, 300, 900, { ended_ms_ago: 1690 })]);
+      expect(rows.map((r) => r.endT)).toEqual([11300]);
+    });
+
+    it("comes first when it arrived last, and stays 30 s after its end", () => {
+      let rows = trackRequests([], [s(5, "decode", 0, 100, 9000), s(7, "waiting", 100), s(6, "prefill", 100, 50)], 10000);
+      expect(liveRequests(rows, 10000).map((r) => r.key)).toEqual(["7", "6", "5"]);
+      rows = trackRequests(rows, [s(6, "decode", 100, 50, 900), s(7, "prefill", 900)], 11000, false, [s(5, "success", 0, 100, 9900, { ended_ms_ago: 100 })]);
+      expect(liveRequests(rows, 11000).map((r) => [r.key, r.phase])).toEqual([["7", "prefill"], ["6", "decode"], ["5", "success"]]);
+      expect(liveRequests(rows, 10900 + 29999).map((r) => r.key)).toEqual(["7", "6", "5"]);
+      expect(liveRequests(rows, 10900 + 30000).map((r) => r.key)).toEqual(["7", "6"]);
+    });
+
+    it("goes on when a look missed it, and is another one's when a new server counts from 1 again", () => {
+      let rows = trackRequests([], [s(1, "decode", 0, 100, 900)], 1000);
+      rows = trackRequests(rows, [], 2000);
+      expect(rows[0]!.endT).toBe(2000);
+      rows = trackRequests(rows, [s(1, "decode", 0, 100, 2900)], 3000);
+      expect(rows.map((r) => [r.startT, r.endT])).toEqual([[0, null]]);
+      rows = trackRequests(rows, [s(1, "prefill", 0, 100)], 9000, true);
+      expect(rows.map((r) => [r.startT, r.endT])).toEqual([[0, 3000], [8900, null]]);
+    });
+
+    it("ended when it was last seen, when the page looks again much later", () => {
+      const rows = trackRequests(trackRequests([], [s(1, "decode", 0, 100, 900)], 1000), [], 60000);
+      expect([rows[0]!.phase, rows[0]!.endT]).toEqual(["decode", 1000]);
+    });
+
+    it("is open while one tab still sees it well after another took it for ended", () => {
+      const row = trackRequests([], [s(1, "decode", 0, 100, 900)], 1000)[0]!;
+      const merged = (lastT: number) => mergeDocs({ samples: [], rows: [{ ...row, endT: 2000, lastT: 2000 }] }, { samples: [], rows: [{ ...row, lastT }] }, 9000).rows.map((r) => r.endT);
+      expect(merged(2500)).toEqual([2000]);
+      expect(merged(5000)).toEqual([null]);
+    });
+
+    it("shares an axis that one long request does not stretch", () => {
+      expect(sharedAxis([])).toBe(10000);
+      expect(sharedAxis([200, 14000])).toBe(20000);
+      expect(sharedAxis([...Array(18).fill(50000), 3e6, 4e6])).toBe(60000);
+      expect(sharedAxis([1e9])).toBe(86400000);
+    });
   });
 
   it("per-model totals attribute completed deltas to the departing model", () => {

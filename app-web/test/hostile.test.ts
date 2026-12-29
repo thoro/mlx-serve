@@ -110,7 +110,7 @@ describe("hostile text on every surface stays text", () => {
     ui.app.monitor.accept(feed(2));
     flushSync();
     assertInert(ui.root, "monitoring sessions");
-    expect(ui.qa("#monitor-sessions tbody tr").length).toBe(HOSTILE.length);
+    expect(ui.qa("#monitor-live tbody tr").length).toBe(HOSTILE.length);
     expect(ui.qa("#monitor-requests tbody tr").length).toBeGreaterThan(0);
     ui.app.monitor.failed(new Error(HOSTILE_LINE));
     flushSync();
