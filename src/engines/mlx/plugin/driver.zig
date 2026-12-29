@@ -3344,15 +3344,19 @@ const PrefixRanks = struct {
     held: [2]prefix.Worker = undefined,
     live: [2]distributed.TensorWorker = undefined,
     room: [2]u64 = @splat(std.math.maxInt(u64)),
+    /// Workers with memory for this many states, 0 for `room` as it is set.
+    states: u32 = 0,
     sent: wire.Msg = undefined,
     ack: ?wire.Msg = null,
     corrupt: bool = false,
     prompt: []const u32 = &ids,
-    /// How the request that `keep` settles ended.
-    end: struct { answer: []const u32 = &.{}, stop: []const u32 = &.{}, cancelled: bool = false, pad_only: bool = false } = .{},
     /// What `request` runs under, and its tables on the way to a worker.
     ablation: ?ablation_req.Request = null,
     arming: distributed.MediaPipe = .{},
+    /// The prompt and answer of the last `chat`.
+    turn: [6]u32 = undefined,
+    /// How the request that `keep` settles ended.
+    end: struct { answer: []const u32 = &.{}, stop: []const u32 = &.{}, cancelled: bool = false, pad_only: bool = false } = .{},
 
     fn init(r: *PrefixRanks, slots: u32) !void {
         const a = std.testing.allocator;
@@ -3385,7 +3389,9 @@ const PrefixRanks = struct {
     fn deliver(r: *PrefixRanks, rank: u32, body: []const i32) !void {
         const w = &r.live[rank - 1];
         if (r.sent[0] != distributed.OP_PLUGIN_PREFIX) return w.handle(r.sent, body);
-        r.ack = try r.held[rank - 1].accept(w, r.sent, body, r.room[rank - 1]);
+        const h = &r.held[rank - 1];
+        if (r.states > 0) r.room[rank - 1] = (r.states + @intFromBool(h.held.contains(@intCast(r.sent[2]))) -| h.held.count()) * r.models[rank].resident;
+        r.ack = try h.accept(w, r.sent, body, r.room[rank - 1]);
     }
     fn send(ctx: *const anyopaque, m: wire.Msg, rank: u32) !void {
         const r = get(ctx);
@@ -3452,6 +3458,27 @@ const PrefixRanks = struct {
         const after = slot.prefix_cache.?.entries.items.len;
         for (&r.held) |*h| try std.testing.expectEqual(after, h.held.count());
         return after > before;
+    }
+    /// Chat `n`'s first turn, up to the commit of its prompt.
+    fn chat(r: *PrefixRanks, slot: *Slot, hc: *prefix_cache.HotPrefixCache, n: u32) !void {
+        r.turn = .{ 3 + n, 7 + n, 14 + n, 16, 23, 42 };
+        for (&r.models) |*m| {
+            m.ids = r.turn[0..3].*;
+            m.key = 70 + n;
+            m.on_turn = false;
+            m.turn = &r.turn;
+        }
+        r.prompt = r.turn[0..4];
+        try std.testing.expectEqual(0, try r.request(slot, hc));
+        try r.step(&.{slot.ctx.plugin_slot}, &.{0}, r.prompt[0..3]);
+        try r.step(&.{slot.ctx.plugin_slot}, &.{3}, r.prompt[3..]);
+        _ = try r.keep(slot, @import("../commit.zig").commitPromptBoundary);
+    }
+    /// Its answer, which ends the turn.
+    fn answer(r: *PrefixRanks, slot: *Slot) !void {
+        for (r.turn[4..], 4..) |token, at| try r.step(&.{slot.ctx.plugin_slot}, &.{@intCast(at)}, &.{token});
+        r.end = .{ .answer = r.turn[4..] };
+        _ = try r.commit(slot);
     }
     /// One step of the generations in `gens`, each at its position, through rank zero's own driver.
     fn step(r: *PrefixRanks, gens: []const u32, at: []const u32, tokens: []const u32) !void {
@@ -3930,7 +3957,7 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
             const lost = &h.r.held[1];
             var it = lost.held.iterator();
             const part = it.next().?;
-            auxFree(lost.xfm, part.value_ptr.*);
+            auxFree(lost.xfm, part.value_ptr.snap);
             lost.held.removeByPtr(part.key_ptr);
             try t.expectEqual(0, try h.read(&other, &hc));
             try t.expectEqual(answer.*, h.answers());
@@ -4285,21 +4312,21 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     var bytes: u64 = 256;
     workers[0].key = 70;
     workers[1].resident = 8192;
-    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes) == null);
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes, null) == null);
     for (workers) |*f| {
         try t.expectEqual(1, f.frees);
         f.key = 71;
         f.captured = true;
     }
     r.room[1] = 8191;
-    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes) == null);
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes, null) == null);
     for (workers, &r.held) |*f, *w| {
         try t.expectEqual(0, w.held.count());
         try t.expectEqual(2, f.frees);
         f.captured = true;
     }
     r.room[1] = 8192;
-    const id = (try prefix.store(&r.peer, 1, 3, 71, &bytes)).?;
+    const id = (try prefix.store(&r.peer, 1, 3, 71, &bytes, null)).?;
     try t.expectEqual(8192, bytes);
     try t.expect(prefix.restore(&r.peer, 2, id, 3));
     try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, true));
@@ -4308,10 +4335,10 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
         f.captured = true;
     }
     // The prompt's last token has to run before its boundary can be kept.
-    try t.expect(try prefix.store(&r.peer, 2, 3, 71, &bytes) == null);
+    try t.expect(try prefix.store(&r.peer, 2, 3, 71, &bytes, null) == null);
     r.models[0].at[2] = 3;
     try r.step(&.{2}, &.{3}, &.{16});
-    const other = (try prefix.store(&r.peer, 2, 3, 71, &bytes)).?;
+    const other = (try prefix.store(&r.peer, 2, 3, 71, &bytes, null)).?;
     try t.expect(other > id);
     prefix.drop(&r.peer, other);
     workers[0].fail_restore = true;
@@ -4425,6 +4452,157 @@ test "tensor prefix keeps the end of an answer on every rank, or on none" {
     };
 }
 
+test "tensor prefix an answer costs no chat its prompt, by rank zero's budget or in a worker's memory" {
+    const t = std.testing;
+    for ([_]enum { budget, idle, worker }{ .budget, .idle, .worker }) |case| {
+        var r: PrefixRanks = undefined;
+        try r.init(4);
+        defer r.deinit();
+        const unit = r.models[0].resident;
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.initWithMem(t.allocator, 16, if (case == .worker) 0 else 3 * unit);
+        defer hc.deinit();
+        r.states = if (case == .worker) 3 else 0;
+        for (1..4) |chat| {
+            var a: PrefixRanks.Slot = undefined;
+            try r.chat(&a, &hc, @intCast(chat));
+            // An idle conversation's prompt is no longer spared.
+            const taken = case == .idle and chat == 3;
+            if (taken) {
+                hc.entries.items[0].module.?.answering = false;
+                hc.entries.items[0].touched_ms -= hc.stale_after_ms + 1000;
+            }
+            try r.answer(&a);
+            settle.release(&r.xs[0], &a.ctx);
+            var prompts: usize = 0;
+            for (hc.entries.items) |*e| prompts += @intFromBool(e.module.?.tail_from == 0);
+            try t.expectEqual(chat - @intFromBool(taken), prompts);
+            try t.expectEqual(@as(usize, if (chat == 1) 2 else 3), hc.entries.items.len);
+        }
+    }
+}
+
+test "tensor prefix a prompt no rank can make room for costs no chat its answer" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |over_budget| {
+        var r: PrefixRanks = undefined;
+        try r.init(4);
+        defer r.deinit();
+        const unit = r.models[0].resident;
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.initWithMem(t.allocator, 16, if (over_budget) 7 * unit else 0);
+        defer hc.deinit();
+        for (1..4) |chat| {
+            var a: PrefixRanks.Slot = undefined;
+            if (chat == 3) {
+                for (&r.models) |*m| m.resident = 8 * unit;
+                // The two answers hold one unit each: enough only in the case rank zero's budget declines.
+                r.room[1] = if (over_budget) 6 * unit else 5 * unit;
+            }
+            try r.chat(&a, &hc, @intCast(chat));
+            if (chat < 3) try r.answer(&a);
+            settle.release(&r.xs[0], &a.ctx);
+        }
+        try t.expectEqual(4, hc.entries.items.len);
+        try t.expect(r.peer.ready);
+    }
+}
+
+test "tensor prefix the next turn of a chat gives up its own answer before another chat's" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(4);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 16);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    for (1..3) |chat| {
+        try r.chat(&a, &hc, @intCast(chat));
+        try r.answer(&a);
+        settle.release(&r.xs[0], &a.ctx);
+    }
+    // Two prompts and two answers: the workers are full when the second chat goes on.
+    r.states = 4;
+    const next = r.turn ++ [_]u32{99};
+    r.prompt = &next;
+    try t.expectEqual(r.turn.len, try r.request(&a, &hc));
+    try r.step(&.{a.ctx.plugin_slot}, &.{r.turn.len}, &.{99});
+    _ = try r.keep(&a, @import("../commit.zig").commitPromptBoundary);
+    settle.release(&r.xs[0], &a.ctx);
+    try t.expectEqual(4, hc.entries.items.len);
+    var answers: usize = 0;
+    for (hc.entries.items) |*e| if (e.module.?.tail_from > 0) {
+        answers += 1;
+        try t.expectEqual(4, e.tokens[0]);
+    };
+    try t.expectEqual(1, answers);
+}
+
+test "tensor prefix a prompt that is read again costs no chat its answer" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(4);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 16);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    for (1..3) |chat| {
+        try r.chat(&a, &hc, @intCast(chat));
+        try r.answer(&a);
+        settle.release(&r.xs[0], &a.ctx);
+    }
+    // The workers are full when the second chat asks for another answer.
+    r.states = 4;
+    for (&r.models) |*m| m.on_turn = false;
+    r.prompt = r.turn[0..4];
+    try t.expectEqual(3, try r.request(&a, &hc));
+    try r.step(&.{a.ctx.plugin_slot}, &.{3}, r.prompt[3..]);
+    _ = try r.keep(&a, @import("../commit.zig").commitPromptBoundary);
+    settle.release(&r.xs[0], &a.ctx);
+    try t.expectEqual(4, hc.entries.items.len);
+}
+
+test "tensor prefix a prompt that goes on in its own state is no answer" {
+    const t = std.testing;
+    const prefix = PrefixRanks.prefix;
+    var r: PrefixRanks = undefined;
+    try r.init(2);
+    defer r.deinit();
+    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true));
+    try r.step(&.{1}, &.{0}, PrefixRanks.ids[0..3]);
+    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 3, true));
+    var bytes: u64 = 1;
+    for (r.models[1..]) |*m| m.captured = true;
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes, null) == null);
+    try r.step(&.{1}, &.{3}, &.{16});
+    for (r.models[1..]) |*m| m.captured = true;
+    r.room = @splat(r.models[1].resident);
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes, null) != null);
+}
+
+test "tensor prefix a turn that ends after it was replaced leaves the workers' one generation alone" {
+    const t = std.testing;
+    const answer = PrefixRanks.ids ++ [_]u32{ 23, 42 };
+    var r: PrefixRanks = undefined;
+    try r.init(0);
+    defer r.deinit();
+    for (&r.models) |*m| m.turn = &answer;
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    var b: PrefixRanks.Slot = undefined;
+    try t.expectEqual(0, try r.request(&a, &hc));
+    try r.step(&.{a.ctx.plugin_slot}, &.{0}, PrefixRanks.ids[0..3]);
+    try r.step(&.{a.ctx.plugin_slot}, &.{3}, &.{16});
+    try t.expect(try r.keep(&a, @import("../commit.zig").commitPromptBoundary));
+    for (answer[4..], 4..) |token, at| try r.step(&.{a.ctx.plugin_slot}, &.{@intCast(at)}, &.{token});
+    try t.expectEqual(3, try r.request(&b, &hc));
+    r.end = .{ .answer = answer[4..] };
+    try t.expect(!try r.commit(&a));
+    try r.expectAt(b.ctx.plugin_slot, 3);
+    try r.step(&.{b.ctx.plugin_slot}, &.{3}, &.{16});
+    settle.release(&r.xs[0], &a.ctx);
+    settle.release(&r.xs[0], &b.ctx);
+}
+
 test "tensor prefix a worker has no room for is named in both logs" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -4448,7 +4626,7 @@ test "tensor prefix a worker has no room for is named in both logs" {
     try t.expect(!try kept);
     const text = try tmp.dir.readFileAlloc(t.io, "room.log", t.allocator, .limited(4096));
     defer t.allocator.free(text);
-    try t.expect(std.mem.indexOf(u8, text, "kept no copy of a 3-token prompt: it needs 3.00 MB and has room for 2.00 MB") != null);
+    try t.expect(std.mem.indexOf(u8, text, "has no room for a copy of 3 tokens: it needs 3.00 MB and has 2.00 MB") != null);
     try t.expect(std.mem.indexOf(u8, text, "skipped module snapshot (3 tokens") != null);
     try t.expect(std.mem.indexOf(u8, text, "a worker kept no copy") != null);
 }

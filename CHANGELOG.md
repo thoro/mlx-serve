@@ -4,6 +4,7 @@
 
 - **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
 - **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
+- **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
 - **Ablation works on plugin models under `--dist tensor`**, layered profiles included: every Mac runs the request's ablation, and a plugin that cannot is refused by name.
 
 ## v27.1.1 — Splash, voices and a safer server

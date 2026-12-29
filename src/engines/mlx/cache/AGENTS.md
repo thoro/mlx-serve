@@ -27,12 +27,11 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 
 ## Commit
 
-- **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, `commitModuleDecodeEnd`), so the next round resumes after the generated tail. Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
+- **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, `commitModuleDecodeEnd`), so the next round resumes after the generated tail. On a group: every rank or none, never for a live prompt (`makeTailRoom`). Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
 - **A module slot commits its prompt once it is read** (`commitPromptBoundary`), and a cancelled one as far as it got (`commitCancelledModule`); an all-pad answer leaves both tiers (`settleSlotCache`). Tool calls and pad-only answers invalidate KV, in RAM and on disk.
 - **An oversized candidate is trimmed to the longest restorable prefix** (`trimLenForBudget`; `trimmedCopy` is a real copy). Commit owns `ssm_cps` on EVERY outcome, and a decline is observable (`CommitStatus`, `TrimDecline`).
 - **Checkpoint retention thins the interior and keeps the newest quarter dense** (`spanPreservingDropIndex`). A sliding-ring entry first drops the checkpoints its ring cannot restore (`mergeCheckpointLists`), and keeps the window at its prompt's end (`Entry.ring_tail`).
 - **A module's own previous tip is a rung while a commit makes room** (`incoming_tip`), else the count cap takes another conversation's latest state. Decode-end tails go before prompt boundaries (`makeTailRoom`, `dropSupersededTails`).
-- **A tensor group keeps a decode-end entry on every rank or on none**, for a plugin with its own cache, and only where the decode stopped at the answer or one stop token past it: such a state cannot be cut. It never takes a live conversation's newest prompt.
 - **State at or after media is keyed per ITEM on its pixels** (`Entry.media`, `mediaSharedBound`): a match stops at the first item that differs. Guard: `tests/test_vision_prefix_cache.sh`.
 
 ## SSD tier

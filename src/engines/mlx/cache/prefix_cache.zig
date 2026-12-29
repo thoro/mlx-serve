@@ -3037,7 +3037,9 @@ pub const HotPrefixCache = struct {
             if (media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
             var key: u64 = 0;
             if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
-            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse {
+            var next: NextPrompt = .{ .hc = self, .binding = binding, .ids = ids, .has_tools = has_tools, .quant_config = quant_config, .session = session };
+            const answers: tensor_prefix.Yield = .{ .ctx = &next, .more = &yieldTail };
+            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes, if (tail_from == 0) answers else null) orelse {
                 self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
                 return .declined;
             };
@@ -3350,6 +3352,24 @@ pub const HotPrefixCache = struct {
             if (spare_prompts and self.isLiveTip(i)) return false;
             self.evictCapacityAt(i, "for a decode-end checkpoint", null);
         }
+        return true;
+    }
+
+    /// The prompt `yieldTail` makes room for.
+    const NextPrompt = struct { hc: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, session: u64 };
+
+    /// A worker has less room than rank zero's budget allows: answers leave before a prompt is declined, first those
+    /// its own commit drops anyway.
+    fn yieldTail(ctx: *anyopaque, bytes: u64) bool {
+        const p: *const NextPrompt = @ptrCast(@alignCast(ctx));
+        const self = p.hc;
+        if (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes) return false;
+        // A prompt read again is kept already.
+        for (self.entries.items) |*e| if (e.tokens.len == p.ids.len and moduleRungOf(e, p.binding, p.ids, &.{}, p.has_tools, p.quant_config) and e.module.?.tail_from == 0) return false;
+        const held = self.entries.items.len;
+        self.dropSupersededTails(p.binding, p.ids, p.has_tools, p.quant_config, p.session, 0, 0);
+        if (self.entries.items.len < held) return true;
+        self.evictCapacityAt(self.oldestTail(null) orelse return false, "for a prompt a worker has no room for", null);
         return true;
     }
 
@@ -14538,52 +14558,6 @@ test "HotPrefixCache module: a decode-end entry leaves before its own prompt, un
         try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ prompt.frees, tail.frees });
         try testing.expectEqual(@as(usize, 0), others[0].frees + others[1].frees + others[2].frees + longer.frees + last.frees);
     }
-}
-
-test "HotPrefixCache module: on a tensor group a decode-end entry takes no live conversation's newest prompt, and leaves before one" {
-    const saved = arc_override;
-    defer arc_override = saved;
-    arc_override = false;
-    const dense = kv_quant.KVQuantConfig.dense;
-    var fake: ModuleFake = .{};
-    var bound: plugin_driver.Bound = undefined;
-    var xfm: transformer_mod.Transformer = undefined;
-    const binding = fake.bind(&bound, &xfm);
-    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 160);
-    defer cache.deinit();
-    var older = ModuleDiskTest.snap(&fake, &.{1});
-    var other = ModuleDiskTest.snap(&fake, &.{ 1, 2 });
-    var tail = ModuleDiskTest.snap(&fake, &.{ 1, 2, 3, 4 });
-    var own = ModuleDiskTest.snap(&fake, &.{ 5, 6 });
-    for ([_]*ModuleFake.Snap{ &older, &other }) |e| _ = try e.put(&cache, binding, &.{});
-    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 0, 3, 0);
-    _ = try own.put(&cache, binding, &.{});
-    const used = cache.entries.items[3].last_used;
-    // An older prompt of the conversation goes first, then its answer. Its newest prompt only once it is idle.
-    const left = [_][3]usize{ .{ 1, 0, 0 }, .{ 1, 0, 1 }, .{ 1, 0, 1 }, .{ 1, 1, 1 } };
-    for ([_]u64{ 40, 80, 120, 120 }, left, 0..) |bytes, gone, i| {
-        if (i == 3) for (cache.entries.items) |*e| if (e.last_used != used) {
-            e.touched_ms -= cache.stale_after_ms + 1000;
-        };
-        try testing.expectEqual(i != 2, cache.makeTailRoom(bytes, 0, used, true));
-        try testing.expectEqual(gone, [3]usize{ older.frees, other.frees, tail.frees });
-    }
-    try testing.expectEqual(0, own.frees);
-
-    // A prompt that needs room takes an answer first, also a younger one of another conversation.
-    var a = ModuleDiskTest.snap(&fake, &.{ 7, 8 });
-    var b = ModuleDiskTest.snap(&fake, &.{ 9, 10 });
-    var b_tail = ModuleDiskTest.snap(&fake, &.{ 9, 10, 11, 12 });
-    while (cache.entries.items.len > 0) cache.evictAt(0, "test");
-    for ([_]*ModuleFake.Snap{ &a, &b }) |e| _ = try e.put(&cache, binding, &.{});
-    _ = try cache.commitModuleTail(binding, &b_tail, b_tail.ids, b_tail.key, &.{}, false, dense, 0, 0, 3, 0);
-    try testing.expectEqual(0, cache.lruIndexExcluding(null, 0, null));
-    var peer: @import("../cluster/distributed.zig").Peer = .{ .link = undefined, .mode = .tensor, .model = "", .split = null };
-    for (cache.entries.items) |*e| e.module.?.binding.peer = &peer;
-    defer for (cache.entries.items) |*e| {
-        e.module.?.binding.peer = null;
-    };
-    try testing.expectEqual(2, cache.lruIndexExcluding(null, 0, null));
 }
 
 test "HotPrefixCache module: a decode-end entry with no room beside its prompt and an owed SSD write evicts nothing" {

@@ -129,9 +129,9 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
         // Without slots the workers hold one generation: a turn already replaced must not displace it.
         if (p.tensor_slots == 0 and p.selected != gen.ctx.plugin_slot) return;
     }
-    // Best effort: its failure is no other request's.
     const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
+    // The ranks go on together, so a failure here is no other request's.
+    defer if (binding.peer != null) mlx.dropLatchedErrorUnless(had_error);
     // A plain pipelined step leaves its stop and lookahead forwarded; a draft round leaves neither.
     const stops = [_][]const u32{ gen.forwarded_stop[0..gen.forwarded_stop_len], &.{} };
     for (stops[if (gen.forwarded_stop_len > 0) 0 else 1..]) |stop| {
@@ -144,7 +144,7 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
         }
         var from = binding;
         from.slot = gen.ctx.plugin_slot;
-        if (binding.peer) |p| if (mlx.errorPending() or !(tensor_prefix.begin(p, from.slot, held, ids.len, true) catch return)) return;
+        if (binding.peer) |p| if (mlx.errorPending() or !(tensor_prefix.beginAnswer(p, from.slot, held, ids.len) catch return)) return;
         const snap = plugin_driver.auxSnapshot(binding.xfm, from.slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snap, &info).isOk() or !std.mem.eql(u32, info.ids.slice(), ids) or mlx.errorPending()) {
