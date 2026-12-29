@@ -33,6 +33,7 @@ engines.mlx.diag.profile.dispatch_probe_cached
 engines.mlx.cache.ssd.disk_tier.serialize_eval_count
 engines.mlx.cache.ssd.disk_tier.test_ssm_write_qsa_aux
 engines.mlx.kv.cache.KVCache.kv_cap_buf_grows
+engines.mlx.sampling.lazy.unseeded_from
 sdk.weights.load.narrow_1d_cached
 sdk.weights.load.narrowed_1d
 engines.mlx.ssm.checkpoint.cadence_conv_eval_count
@@ -43,6 +44,8 @@ mlx.device.nax_avail_cache
 mlx.device.device_cache
 mlx.ffi.cuda_cache
 sdk.blocks.embed_device.cached
+sdk.blocks.fence_inside.counts.S.f
+sdk.blocks.fence_inside.counts.S.looked
 mlx.ffi.cuda_integrated_cache
 mlx.ffi.limited_unified_memory
 mlx.ffi.no_gpu_backend_cache
