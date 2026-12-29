@@ -33,6 +33,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 - **An oversized candidate is trimmed to the longest restorable prefix** (`trimLenForBudget`; `trimmedCopy` is a real copy). Commit owns `ssm_cps` on EVERY outcome, and a decline is observable (`CommitStatus`, `TrimDecline`).
 - **Checkpoint retention thins the interior and keeps the newest quarter dense** (`spanPreservingDropIndex`). A sliding-ring entry first drops the checkpoints its ring cannot restore (`mergeCheckpointLists`), and keeps the window at its prompt's end (`Entry.ring_tail`).
 - **A module's own previous tip is a rung while a commit makes room** (`incoming_tip`), else the count cap takes another conversation's latest state. Decode-end tails go before prompt boundaries (`makeTailRoom`, `dropSupersededTails`).
+- **A prompt that adds a few tokens to a saved one is `aside`** (tensor groups): no conversation's tip, it makes no rung, and it leaves with the rungs. Else each progress summary turns the turn it was asked beside into a rung and stays itself. Guard: `a request that asks something beside a conversation`.
 - **State at or after media is keyed per ITEM on its pixels** (`Entry.media`, `mediaSharedBound`): a match stops at the first item that differs. Guard: `tests/test_vision_prefix_cache.sh`.
 
 ## SSD tier

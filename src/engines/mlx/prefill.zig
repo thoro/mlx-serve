@@ -1186,10 +1186,10 @@ const SharedPair = struct {
         p.there.plugin = &p.bounds[1];
         p.there.config = p.xfm.config;
         p.rank = .{
-            .worker = .{ .allocator = a, .config = &p.xfm.config, .bound = &p.bounds[1], .s = p.xfm.s, .base = .{ .kv = &p.xfm.cache }, .limit = 4, .prefix = &p.rank.held },
+            .worker = .{ .allocator = a, .config = &p.xfm.config, .bound = &p.bounds[1], .s = p.xfm.s, .base = .{ .kv = &p.xfm.cache }, .limit = 8, .prefix = &p.rank.held },
             .held = .{ .xfm = &p.there, .allocator = a },
         };
-        p.peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 4, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &p.rank, .rank = 0, .size = 2 } };
+        p.peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 8, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &p.rank, .rank = 0, .size = 2 } };
         p.bounds[0].dist_peer = &p.peer;
         p.xfm.plugin = &p.bounds[0];
         p.lm.transformer = &p.xfm;
@@ -1339,6 +1339,48 @@ test "a request that adds a message to an unanswered prompt goes on from it on b
             try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
         }
         try testing.expect(!pair.peer.failed);
+    }
+}
+
+test "a request that asks something beside a conversation leaves a full cache before any conversation's prompt" {
+    const a = testing.allocator;
+    const len = 9005;
+    for ([_]bool{ true, false }) |on| {
+        const lever = env.override(.MLX_SERVE_PREFIX_CACHE_ASIDE, if (on) "1" else "0");
+        defer lever.restore();
+        var pair: SharedPair = undefined;
+        try pair.open(&SharedFake.cache_hooks_at);
+        defer pair.close();
+        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 3);
+        defer hc.deinit();
+        var sch = @import("commit.zig").cacheScheduler(a);
+        defer sch.pending.deinit(a);
+        // Two conversations, then in a cache of three what is asked beside the first, twice, a third conversation and
+        // the next turn of the first.
+        const Read = struct { chat: u32, len: usize = len, own: usize = 0, held: usize = 0 };
+        for ([_]Read{
+            .{ .chat = 1 },
+            .{ .chat = 2 },
+            .{ .chat = 1, .len = len + 140, .own = 143, .held = len - 4 },
+            .{ .chat = 1, .len = len + 141, .own = 144, .held = len - 4 },
+            .{ .chat = 3 },
+            .{ .chat = 1, .len = len + 5000, .held = len - 4 },
+        }, 0..) |read, k| {
+            const ids = try a.alloc(u32, read.len);
+            defer a.free(ids);
+            for (ids, 0..) |*id, i| id.* = @intCast(i + 100_000 * (if (i < read.len - read.own) read.chat else 10 + k));
+            var slot: Slot = undefined;
+            try pair.request(&slot, &hc, ids);
+            defer slot.cache.deinit();
+            const at = try restoreModulePrompt(&sch, &slot, binding);
+            // Without the rule the second question pushes the turn it was asked beside out of the cache.
+            if (!on and k == 5) return testing.expect(at != read.held);
+            try testing.expectEqual(read.held, at);
+            try readWhole(&slot, ids[at..]);
+            _ = commitModuleBoundary(&slot, ids, slot.ctx.plugin_slot, binding, &hc).?;
+            try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
+        }
     }
 }
 

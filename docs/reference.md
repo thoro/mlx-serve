@@ -603,6 +603,7 @@ The controls are shared with the prefix cache:
 | `--shutdown-persist-secs <n>` | Gives SIGTERM persistence a deadline (default 45 seconds); zero disables the shutdown flush. |
 | `MLX_SERVE_PREFIX_CACHE_PRESSURE=0` | Hot-cache budgets are re-clamped only when a model loads or unloads. On by default: when the macOS memory-pressure level reaches warning (held 5 s) or critical (two readings), every budget is clamped again against the memory nobody holds, as after a load, and entries past it are evicted; once the level has stayed lower for 30 s the budgets may rise again. The level is read at most once a second. A budget sized on the static ceiling (qwen4_exp) does not move. |
 | `MLX_SERVE_SAVE_BEFORE_REPLY=0` | A plugin with `begin_prompt_at` saves a prompt's state before its last token. On by default: it saves it four tokens before the end, so a request that repeats an unanswered prompt and adds a message (Claude Code's progress summaries) goes on from it. Rank zero decides for every rank. |
+| `MLX_SERVE_PREFIX_CACHE_ASIDE=0` | On a tensor group a prompt that adds up to 256 tokens to a saved one counts as a conversation of its own. On by default: it is taken for a question asked beside that conversation, and its state leaves a full cache before any conversation's latest prompt. |
 
 A disk restore requires an exact boundary strictly inside the new prompt, matching
 IDs, tools, quant settings, covered media, and a recomputed prefix key. The engine
