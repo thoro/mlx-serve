@@ -197,7 +197,34 @@ test "fence inside: the limit's words name the patch's number" {
     try testing.expectEqualStrings("6500000 looks", try std.fmt.bufPrint(&buf, "{f}", .{Limit{}}));
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+/// MLX's fences in memory both sides see, on or off for one test, whatever ran before it. The variable would come too late: MLX keeps
+/// what it read at the first fence of the process, so this writes where MLX kept it (`mlx::core::config`).
+const FastFences = struct {
+    was: c_int,
+
+    const name = "MLX_METAL_FAST_SYNCH";
+
+    fn set(on: c_int) error{MlxWithoutConfig}!FastFences {
+        const was = try now();
+        try put(on);
+        return .{ .was = was };
+    }
+
+    fn back(f: FastFences) void {
+        put(f.was) catch {};
+    }
+
+    fn now() error{MlxWithoutConfig}!c_int {
+        const get = fromMlx(fn ([*:0]const u8, c_int) callconv(.c) c_int, "_ZN3mlx4core6config3getEPKci") orelse return error.MlxWithoutConfig;
+        return get(name, 0);
+    }
+
+    fn put(on: c_int) error{MlxWithoutConfig}!void {
+        const update = fromMlx(fn ([*:0]const u8, c_int) callconv(.c) void, "_ZN3mlx4core6config6updateEPKci") orelse return error.MlxWithoutConfig;
+        update(name, on);
+    }
+};
+
 extern "c" fn mlx_sort(res: *mlx.mlx_array, a: mlx.mlx_array, s: mlx.mlx_stream) c_int;
 
 const ring_text =
@@ -277,6 +304,34 @@ const Kernels = struct {
     }
 };
 
+test "fence inside: a test's switch holds behind fences made without it, and goes back" {
+    const before = try FastFences.now();
+    for ([_]c_int{ 0, 1, 0 }) |on| {
+        const fast: FastFences = try .set(on);
+        defer fast.back();
+        try testing.expectEqual(on, try FastFences.now());
+        if (skips()) continue;
+        // One sum that crosses to the CPU and back: its kernel waits itself only where the fence is a fast one.
+        const n = 1024;
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        const wait = try Kernels.make("fence_inside_switch", &.{ "x", "z" }, &.{"y"}, wait_text);
+        defer _ = mlx.mlx_fast_metal_kernel_free(wait);
+        const z = mlx.mlx_array_new_data(&@as([n]u16, @splat(7)), &[_]c_int{n}, 1, .uint16);
+        defer _ = mlx.mlx_array_free(z);
+        var sum = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sum);
+        try mlx.check(mlx.mlx_add(&sum, z, z, cpu));
+        const y = try Kernels.run(wait, &.{ sum, z }, n, n, 256, 0);
+        defer _ = mlx.mlx_array_free(y);
+        const waited = (counts() orelse return error.MlxWithoutThePatch)[0];
+        try evalAll(&.{y});
+        for (try words(y)) |v| try testing.expectEqual(4 * 14 + 7, v);
+        try testing.expectEqual(@as(u64, @intCast(on)), counts().?[0] - waited);
+    }
+    try testing.expectEqual(before, try FastFences.now());
+}
+
 fn made(x: u16, spin: usize) u16 {
     var a: u32 = x;
     for (0..spin) |_| a = a *% 5 +% 7;
@@ -285,7 +340,8 @@ fn made(x: u16, spin: usize) u16 {
 
 test "fence inside: values that cross to the CPU and back are right, whoever else reads them, and only what crosses is counted" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+    const fast: FastFences = try .set(1);
+    defer fast.back();
     const before = counts() orelse return error.MlxWithoutThePatch;
     const n = 5120;
     const cpu = mlx.mlx_default_cpu_stream_new();
@@ -408,7 +464,8 @@ const place_wait_text =
 
 test "fence inside: the CPU may write its sum over the maker's own values, as soon as the maker rang" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+    const fast: FastFences = try .set(1);
+    defer fast.back();
     const before = counts() orelse return error.MlxWithoutThePatch;
     const n = 5120;
     const rounds = 40;
@@ -455,7 +512,8 @@ test "fence inside: the CPU may write its sum over the maker's own values, as so
 
 test "fence inside: a long wait is counted once; a kernel whose sum does not come gives up, no value behind it is handed out, and nothing else is evaluated" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
+    const fast: FastFences = try .set(1);
+    defer fast.back();
     if (counts() == null) return error.MlxWithoutThePatch;
     const n = 5120;
     const cpu = mlx.mlx_default_cpu_stream_new();
@@ -552,13 +610,15 @@ const Late = struct {
     /// Of one sort.
     one_ns: i64,
     wait: mlx.mlx_fast_metal_kernel,
+    fast: FastFences,
 
     const n = 5120;
 
     fn init() !Late {
-        _ = setenv("MLX_METAL_FAST_SYNCH", "1", 1);
         if (counts() == null) return error.MlxWithoutThePatch;
-        var l: Late = .{ .cpu = mlx.mlx_default_cpu_stream_new(), .zeros = mlx.mlx_array_new(), .one_ns = 0, .wait = try Kernels.make("fence_inside_late_sum", &.{ "x", "z" }, &.{"y"}, wait_text) };
+        const wait = try Kernels.make("fence_inside_late_sum", &.{ "x", "z" }, &.{"y"}, wait_text);
+        var l: Late = .{ .cpu = mlx.mlx_default_cpu_stream_new(), .zeros = mlx.mlx_array_new(), .one_ns = 0, .wait = wait, .fast = try .set(1) };
+        errdefer l.deinit();
         try mlx.check(mlx.mlx_zeros(&l.zeros, &[_]c_int{1 << 22}, 1, .uint16, l.cpu));
         try evalAll(&.{l.zeros});
         const t0 = nanos();
@@ -575,6 +635,7 @@ const Late = struct {
         _ = mlx.mlx_array_free(l.zeros);
         _ = mlx.mlx_fast_metal_kernel_free(l.wait);
         _ = mlx.mlx_stream_free(l.cpu);
+        l.fast.back();
     }
 
     fn sorted(l: *Late, k: usize) !mlx.mlx_array {
