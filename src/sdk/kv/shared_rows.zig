@@ -99,8 +99,9 @@ pub const Rows = struct {
         return out;
     }
 
-    /// Rows [0, n) (caller frees).
+    /// Rows [0, n) (caller frees), refused once they are not `whole`.
     pub fn view(self: *const Rows, n: usize, s: S) !A {
+        if (!self.whole()) return error.RowsGone;
         var o = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(o);
         try mlx.check(mlx.mlx_slice(&o, self.array(), &.{ 0, 0 }, 2, &.{ @intCast(n), @intCast(self.width) }, 2, &.{ 1, 1 }, 2, s));
@@ -236,6 +237,13 @@ const Buffer = struct {
         return true;
     }
 
+    /// Whether nothing failed that any of its rows hangs on, the copy that made it included. `sound` trusts a writer's own
+    /// rows until its request is told.
+    fn clean(b: *Buffer) bool {
+        for (b.holders.items) |h| if (!b.sound(h) or (b.writer == h and h.errors != mlx.errorCount())) return false;
+        return true;
+    }
+
     /// `bytes` that the copy which made this buffer reads were given up.
     fn outlives(b: *Buffer, bytes: u64) void {
         if (b.young > 0 and !mlx.arrayIsAvailable(b.buf)) b.old += bytes;
@@ -255,6 +263,7 @@ const Buffer = struct {
             o.errors = mlx.errorCount();
         };
         b.writer = h;
+        b.keeps(at);
         return true;
     }
 
@@ -278,6 +287,12 @@ const Buffer = struct {
         return best;
     }
 
+    /// Rows from `n` on change or go: a buffer and its copy agree only on those before.
+    fn keeps(b: *Buffer, n: usize) void {
+        b.copied = @min(b.copied, n);
+        if (b.source) |o| o.copied = @min(o.copied, n);
+    }
+
     fn copiedTo(b: *Buffer, own: *Buffer, rows: usize) void {
         if (b.copy) |c| c.source = null;
         b.copy = own;
@@ -293,7 +308,7 @@ const Buffer = struct {
         // What a broken-off step wrote is not computed any more.
         for (b.holders.items) |h| if (!b.sound(h)) return;
         const rows = b.top(null);
-        if (b.copy) |c| if (rows <= b.copied) return b.moveTo(c);
+        if (b.copy) |c| if (rows <= b.copied and c.clean()) return b.moveTo(c);
         if (rows == 0 or @max(rows, 64) > b.capacity() / 2) return;
         b.shrink(rows);
     }
@@ -315,6 +330,7 @@ const Buffer = struct {
         _ = mlx.mlx_synchronize(b.s);
         const had = mlx.errorPending();
         b.replace(b.start(rows) catch return mlx.dropLatchedErrorUnless(had));
+        b.keeps(b.capacity());
         b.look();
     }
 
@@ -400,6 +416,11 @@ const Lab = struct {
 
     /// Writes rows with `ids`, evaluated.
     fn write(l: *const Lab, r: *Rows, ids: []const f32) !void {
+        try l.add(r, ids);
+        try mlx.check(mlx.mlx_array_eval(r.array()));
+    }
+
+    fn add(l: *const Lab, r: *Rows, ids: []const f32) !void {
         const all = try testing.allocator.alloc([width]f32, ids.len);
         defer testing.allocator.free(all);
         for (all, ids) |*to, x| to.* = @splat(x);
@@ -407,7 +428,28 @@ const Lab = struct {
         const own = mlx.mlx_array_new_data(all.ptr, &.{ @intCast(ids.len), width }, 2, .float32);
         defer _ = mlx.mlx_array_free(own);
         try r.append(own, l.s);
-        try mlx.check(mlx.mlx_array_eval(r.array()));
+    }
+
+    /// What a failed step leaves in its buffer.
+    fn junk(l: *const Lab, r: *Rows) !void {
+        var zeros = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(zeros);
+        try mlx.check(mlx.mlx_zeros(&zeros, &.{ @intCast(r.at.?.of.capacity()), width }, 2, .float32, l.s));
+        try mlx.check(mlx.mlx_array_eval(zeros));
+        r.at.?.of.replace(zeros);
+    }
+
+    /// Takes a kept state's last rows away. Nothing in the kit does so yet.
+    fn cut(r: *Rows, n: usize) void {
+        r.used = n;
+        r.at.?.end = n;
+        r.at.?.of.settle();
+    }
+
+    fn expectGone(l: *const Lab, r: *const Rows) !void {
+        const v = r.view(r.used, l.s) catch |e| return testing.expectEqual(error.RowsGone, e);
+        _ = mlx.mlx_array_free(v);
+        return error.ReadsLostRows;
     }
 
     fn fill(l: *const Lab, r: *Rows, from: usize, n: usize) !void {
@@ -543,59 +585,338 @@ test "shared rows: what is kept beside a writer is lost with the writer's failed
     try testing.expectError(error.RowsGone, l.fill(&beside, 110, 1));
 }
 
-test "shared rows: any order of writes, rollbacks, forks and ends leaves every holder its own rows, each buffer billed once" {
-    const l = try Lab.init();
-    defer l.deinit();
-    const One = struct { r: Rows, ids: std.ArrayList(f32) = .empty, floor: usize = 0, live: bool };
-    var all: std.ArrayList(One) = .empty;
-    defer all.deinit(testing.allocator);
-    var prng: std.Random.DefaultPrng = .init(20261229);
-    const rnd = prng.random();
-    var next: f32 = 0;
-    for (0..1500) |step| {
-        const k = if (all.items.len == 0) 0 else rnd.uintLessThan(usize, all.items.len);
-        const what = rnd.uintLessThan(u8, 10);
-        if (all.items.len == 0 or (what == 0 and all.items.len < 12)) {
-            try all.append(testing.allocator, .{ .r = Lab.rows(), .live = true });
-        } else if (what <= 2 and all.items.len < 12) {
-            const o = &all.items[k];
-            const live = rnd.boolean();
-            var ids = try o.ids.clone(testing.allocator);
-            errdefer ids.deinit(testing.allocator);
-            // Saved rows are not taken back.
-            o.floor = o.ids.items.len;
-            try all.append(testing.allocator, .{ .r = try o.r.hold(if (live) .live else .kept), .ids = ids, .floor = o.ids.items.len, .live = live });
-        } else if (what == 3) {
-            var o = all.swapRemove(k);
+/// The states of some chats, and all that a server does to them in any order, failed steps among it.
+const Chats = struct {
+    const max = 12;
+    const One = struct {
+        r: Rows,
+        ids: std.ArrayList(f32) = .empty,
+        /// Saved rows are not taken back.
+        floor: usize = 0,
+        live: bool,
+        /// A step of its own failed: its request ends, sooner or later.
+        failed: bool = false,
+        /// `mlx.errorCount` when it came.
+        errors: u64,
+
+        fn end(o: *One) void {
             o.r.deinit();
             o.ids.deinit(testing.allocator);
-        } else if (all.items[k].live) {
-            const o = &all.items[k];
-            if (what == 4) {
-                o.r.used = rnd.intRangeAtMost(usize, o.floor, o.r.used);
-                o.ids.shrinkRetainingCapacity(o.r.used);
-            }
-            var new: [90]f32 = undefined;
-            const n = 1 + rnd.uintLessThan(usize, if (what == 5) new.len else 3);
-            for (new[0..n]) |*x| {
-                x.* = next;
-                next += 1;
-            }
-            try l.write(&o.r, new[0..n]);
-            try o.ids.appendSlice(testing.allocator, new[0..n]);
         }
+    };
+    l: Lab,
+    rnd: std.Random,
+    /// One in so many of the steps that could fail does.
+    rare: u8,
+    /// Few holders share buffers more often, many make longer ones.
+    most: usize,
+    all: std.ArrayList(One) = .empty,
+    next: f32 = 1,
+
+    fn anyOrder(seed: u64, steps: usize) !void {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rare = [_]u8{ 2, 8, 32, 128 };
+        var c: Chats = .{ .l = try .init(), .rnd = prng.random(), .rare = rare[seed % rare.len], .most = 4 + 4 * (seed / rare.len % 3) };
+        defer c.l.deinit();
+        defer mlx.dropLatchedErrorUnless(false);
+        defer c.all.deinit(testing.allocator);
+        for (0..steps) |step| {
+            errdefer std.debug.print("shared rows: seed {d}, step {d}, {d} holders\n", .{ seed, step, c.all.items.len });
+            try c.one();
+            if (step % 5 == 0) try c.check();
+        }
+        try c.run();
+        try c.check();
+        for (c.all.items) |*o| o.end();
+        try c.l.expectHeld(0);
+    }
+
+    fn one(c: *Chats) !void {
+        const rnd = c.rnd;
+        const what = rnd.uintLessThan(u8, 24);
+        const n = c.all.items.len;
+        if (n == 0 or (what == 0 and n < c.most))
+            return c.all.append(testing.allocator, .{ .r = Lab.rows(), .live = true, .errors = mlx.errorCount() });
+        const k = rnd.uintLessThan(usize, n);
+        const o = &c.all.items[k];
+        const some = 1 + rnd.uintLessThan(usize, if (rnd.uintLessThan(u8, 6) == 0) 400 else 90);
+        switch (what) {
+            0, 1 => return c.run(),
+            2 => if (rnd.uintLessThan(u8, c.rare) == 0) return c.fail(rnd.boolean()),
+            3, 4 => c.end(k),
+            5 => if (!o.failed and n < c.most) try c.hold(k, rnd.boolean()),
+            // A turn begins, or runs to its end: the prompt is saved, then the answer.
+            6, 7 => if (!o.failed and o.r.whole() and n < c.most) {
+                try c.hold(k, true);
+                try c.write(n, some, false);
+                if (what == 6 or n + 3 > c.most) return;
+                try c.hold(n, false);
+                try c.write(n, some, false);
+                try c.hold(n, false);
+                c.end(n);
+            },
+            else => if (o.live and !o.failed) {
+                if (what <= 11) {
+                    o.r.used = rnd.intRangeAtMost(usize, o.floor, o.r.used);
+                    o.ids.shrinkRetainingCapacity(o.r.used);
+                    // What is taken back is not always written again before the next one asks.
+                    if (what <= 9) return;
+                }
+                try c.write(k, if (what <= 14) some else 1 + rnd.uintLessThan(usize, 3), what == 15 and rnd.uintLessThan(u8, c.rare) == 0);
+            },
+        }
+    }
+
+    /// Another holder of what `k` has, the last one in the list.
+    fn hold(c: *Chats, k: usize, live: bool) !void {
+        const o = &c.all.items[k];
+        o.floor = o.ids.items.len;
+        const errors = if (o.r.whole()) mlx.errorCount() else o.errors;
+        try c.all.append(testing.allocator, .{ .r = try o.r.hold(if (live) .live else .kept), .ids = try o.ids.clone(testing.allocator), .floor = o.floor, .live = live, .errors = errors });
+    }
+
+    fn end(c: *Chats, k: usize) void {
+        const o = &c.all.items[k];
+        if (o.failed and c.rnd.boolean()) o.r.spoil();
+        o.end();
+        _ = c.all.swapRemove(k);
+    }
+
+    /// `n` new rows, computed now or left for later; or a step that may fail while it is built.
+    fn write(c: *Chats, k: usize, n: usize, faulty: bool) !void {
+        const o = &c.all.items[k];
+        var new: [400]f32 = undefined;
+        for (new[0..n]) |*x| {
+            x.* = c.next;
+            c.next += 1;
+        }
+        const whole = o.r.whole();
+        if (faulty) mlx.armLatchingFaultForTest(1 + c.rnd.uintLessThan(u64, 12));
+        const done = c.l.add(&o.r, new[0..n]);
+        mlx.armLatchingFaultForTest(0);
+        if (!whole) return testing.expectError(error.RowsGone, done);
+        done catch |e| {
+            if (!faulty) return e;
+            o.failed = true;
+            return mlx.dropLatchedErrorUnless(false);
+        };
+        try o.ids.appendSlice(testing.allocator, new[0..n]);
+        if (c.rnd.boolean()) try mlx.check(mlx.mlx_array_eval(o.r.array()));
+    }
+
+    /// Every step runs to its end. What is billed is what MLX holds then.
+    fn run(c: *Chats) !void {
         var billed: u64 = 0;
-        for (all.items) |*o| billed += o.r.billed();
-        errdefer std.debug.print("shared rows: step {d}, {d} holders\n", .{ step, all.items.len });
-        try l.expectHeld(billed);
-        if (step % 25 == 0) for (all.items) |*o| try l.expect(&o.r, o.ids.items);
+        for (c.all.items) |*o| if (o.r.at != null) try mlx.check(mlx.mlx_array_eval(o.r.array()));
+        for (c.all.items) |*o| billed += o.r.billed();
+        try c.l.expectHeld(billed);
     }
-    for (all.items) |*o| {
-        try l.expect(&o.r, o.ids.items);
-        o.r.deinit();
-        o.ids.deinit(testing.allocator);
+
+    /// The steps not computed yet fail, and leave nothing right in the buffers they write: a longer one or a copy is
+    /// theirs whole. `calm`: all of them ran before, and something else failed.
+    fn fail(c: *Chats, calm: bool) !void {
+        if (calm) try c.run();
+        var stays: [max]bool = @splat(false);
+        for (c.all.items, stays[0..c.all.items.len]) |*o, *x| if (o.r.at) |h| {
+            x.* = calm and h.of.writer == null and o.r.whole();
+            if (h.of.writer == h and !mlx.arrayIsAvailable(h.of.buf)) o.failed = true;
+        };
+        for (c.all.items) |*o| if (o.r.at) |h| if (!mlx.arrayIsAvailable(h.of.buf)) try c.l.junk(&o.r);
+        mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory");
+        mlx.dropLatchedErrorUnless(false);
+        for (c.all.items, stays[0..c.all.items.len]) |*o, x| if (x) try testing.expect(o.r.whole());
+        try c.check();
+        // Memory is short: states go, and the failed requests between them.
+        for (0..c.rnd.uintLessThan(usize, 4)) |_| if (c.all.items.len > 0) c.end(c.rnd.uintLessThan(usize, c.all.items.len));
+        try c.check();
     }
-    try l.expectHeld(0);
+
+    /// A state that calls itself whole has its own rows, any other is neither read nor written.
+    fn check(c: *Chats) !void {
+        for (c.all.items) |*o| if (!o.failed) {
+            if (o.r.whole()) {
+                try c.l.expect(&o.r, o.ids.items);
+                continue;
+            }
+            try testing.expect(mlx.errorCount() != o.errors);
+            if (o.live) try testing.expectError(error.RowsGone, c.l.add(&o.r, &.{0}));
+            try c.l.expectGone(&o.r);
+        };
+        // What every move relies on: nobody in a copy ends within the rows it took, and both still have the same there.
+        for (c.all.items) |*o| if (o.r.at) |h| if (h.of.copy) |copy| for (c.all.items) |*x| if (x.r.at) |other| if (other.of == copy) {
+            const n = h.of.copied;
+            try testing.expect(x.r.used >= n);
+            const both = @min(n, o.r.used);
+            try testing.expectEqualSlices(f32, o.ids.items[0..both], x.ids.items[0..both]);
+        };
+    }
+};
+
+test "shared rows: any order of writes, rollbacks, forks, ends and failed steps leaves every holder its own rows, each buffer billed once" {
+    // 25: a state moved into a copy whose step had failed.
+    for ([_]u64{ 1, 2, 3, 4, 5, 25 }) |seed| try Chats.anyOrder(seed, 400);
+}
+
+test "shared rows: a state does not move into a copy whose step failed" {
+    const l = try Lab.init();
+    defer l.deinit();
+    defer mlx.dropLatchedErrorUnless(false);
+    var first = Lab.rows();
+    try l.fill(&first, 0, 100);
+    var prompt = try first.hold(.kept);
+    defer prompt.deinit();
+    try l.fill(&first, 100, 200);
+    var answer = try first.hold(.kept);
+    first.deinit();
+    // Another turn from the prompt copies it, in a step that fails.
+    var turn = try prompt.hold(.live);
+    try reviewLazy(&l, &turn, 5000, 10);
+    try l.junk(&turn);
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory");
+    // The answer is evicted before that request ends.
+    answer.deinit();
+    turn.deinit();
+    try testing.expect(prompt.whole());
+    try l.expectFrom(&prompt, 0);
+}
+
+test "shared rows: a buffer written again below what was copied from it is not the copy's equal any more" {
+    const l = try Lab.init();
+    defer l.deinit();
+    defer mlx.dropLatchedErrorUnless(false);
+    var first = Lab.rows();
+    try l.fill(&first, 0, 200);
+    // Another request's failure takes this one, which so keeps the others from moving.
+    var lost = try first.hold(.kept);
+    mlx.latchErrorForTest("[metal::malloc] unable to allocate");
+    var prompt = try first.hold(.kept);
+    defer prompt.deinit();
+    try l.fill(&first, 200, 50);
+    var answer = try first.hold(.kept);
+    first.deinit();
+    // Two turns from the answer: one in place, one in a copy of all 250 rows. Then only the copy stays.
+    var a = try answer.hold(.live);
+    try l.fill(&a, 250, 10);
+    var b = try answer.hold(.live);
+    defer b.deinit();
+    try l.fill(&b, 250, 10);
+    a.deinit();
+    answer.deinit();
+    // The prompt is answered again, in other words.
+    var again = try prompt.hold(.live);
+    try l.fill(&again, 7000, 40);
+    var other = try again.hold(.kept);
+    defer other.deinit();
+    again.deinit();
+    lost.deinit();
+    try l.expectFrom(&prompt, 0);
+    try l.expectFrom(&b, 0);
+    try testing.expect(other.whole());
+    const v = try other.view(other.used, l.s);
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_array_eval(v));
+    try testing.expectEqual(7000, mlx.mlx_array_data_float32(v).?[200 * Lab.width]);
+}
+
+test "shared rows: a step that fails on the stream takes what was kept beside it, also when its request has left" {
+    const l = try Lab.init();
+    defer l.deinit();
+    defer mlx.dropLatchedErrorUnless(false);
+    var live = Lab.rows();
+    try l.fill(&live, 0, 100);
+    var kept = try live.hold(.kept);
+    defer kept.deinit();
+    // No inverse: MLX finds out on the stream's own thread.
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    var none = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none);
+    try mlx.check(mlx.mlx_zeros(&x, &.{ Lab.width, Lab.width }, 2, .float32, l.s));
+    try mlx.check(mlx_linalg_inv(&none, x, l.s));
+    mlx.installErrorHandler();
+    try live.append(none, l.s);
+    try reviewSubmit(&.{live.array()});
+    live.deinit();
+    for (0..2000) |_| if (kept.whole()) @import("../util/crt.zig").sleepMs(1);
+    try testing.expect(!kept.whole());
+}
+
+extern "c" fn mlx_linalg_inv(res: *A, a: A, s: S) c_int;
+
+test "rows-once review: a copy that was cut short does not stand for the rows of the buffer it came from" {
+    const l = try Lab.init();
+    defer l.deinit();
+    var first = Lab.rows();
+    try l.fill(&first, 0, 300);
+    var prompt = try first.hold(.kept);
+    defer prompt.deinit();
+    try l.fill(&first, 300, 100);
+    // A second request goes on from the prompt while the first still writes, so it copies 300 rows.
+    var second = try prompt.hold(.live);
+    try l.fill(&second, 1000, 10);
+    var saved = try second.hold(.kept);
+    defer saved.deinit();
+    second.deinit();
+    // Its saved state is cut, the copy moves into a short buffer.
+    Lab.cut(&saved, 100);
+    first.deinit();
+    try l.expectFrom(&prompt, 0);
+}
+
+test "rows-once review: a copy written over below what it copied does not stand for the rows of the buffer it came from" {
+    const l = try Lab.init();
+    defer l.deinit();
+    var first = Lab.rows();
+    try l.fill(&first, 0, 300);
+    var prompt = try first.hold(.kept);
+    defer prompt.deinit();
+    try l.fill(&first, 300, 100);
+    var second = try prompt.hold(.live);
+    try l.fill(&second, 1000, 10);
+    // A third request goes on from row 200 of what the second one saved, and that is evicted before its first row.
+    var saved = try second.hold(.kept);
+    second.deinit();
+    var part = try saved.hold(.kept);
+    Lab.cut(&part, 200);
+    var third = try part.hold(.live);
+    defer third.deinit();
+    part.deinit();
+    saved.deinit();
+    try l.fill(&third, 2000, 150);
+    first.deinit();
+    try l.expectFrom(&prompt, 0);
+}
+
+test "rows-once review: a live holder reads no rows that another one's failed step may have spoiled" {
+    const l = try Lab.init();
+    defer l.deinit();
+    defer mlx.dropLatchedErrorUnless(false);
+    var first = Lab.rows();
+    defer first.deinit();
+    try l.fill(&first, 0, 100);
+    var beside = try first.hold(.live);
+    defer beside.deinit();
+    try l.fill(&first, 100, 10);
+    mlx.latchErrorForTest("[metal::malloc] unable to allocate");
+    try testing.expect(!beside.whole());
+    try l.expectGone(&beside);
+}
+
+test "rows-once review: a saved state whose writer's last step did run is not lost to a later error" {
+    const l = try Lab.init();
+    defer l.deinit();
+    defer mlx.dropLatchedErrorUnless(false);
+    var first = Lab.rows();
+    try l.fill(&first, 0, 100);
+    var saved = try first.hold(.kept);
+    defer saved.deinit();
+    try reviewLazy(&l, &first, 100, 1);
+    first.deinit();
+    // The step runs to its end, the cache asks for its bill as it does at every publish, and only then something fails.
+    try mlx.check(mlx.mlx_array_eval(saved.array()));
+    _ = saved.billed();
+    mlx.latchErrorForTest("[metal::malloc] unable to allocate");
+    try testing.expect(saved.whole());
 }
 
 // ── review: each test below states what should hold; the ones that fail are findings
