@@ -14034,6 +14034,8 @@ const ModuleFake = struct {
         frees: usize = 0,
         capacity: u64 = 0,
         chat: ?*const Chat = null,
+        /// Rows of the kit's own, which go with the state.
+        real: ?*shared_rows.Rows = null,
 
         fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !ModuleCommitStatus {
             return self.putSession(cache, binding, media, 0);
@@ -14048,6 +14050,7 @@ const ModuleFake = struct {
         }
     };
     const Rows = struct { start: usize, key: u64 };
+    const shared_rows = @import("../../../sdk/kv/shared_rows.zig");
     /// Rows that several states hold together, and whether a request runs in them.
     const Chat = struct { rows: u64, live: bool = false, snaps: []const *const Snap = &.{} };
 
@@ -14126,12 +14129,14 @@ const ModuleFake = struct {
     fn bytes(m: *anyopaque, snap: plugin_abi.Handle) callconv(.c) u64 {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
+        if (s.real) |r| return s.bytes + r.bytes();
         return s.bytes + if (s.chat) |c| c.rows else 0;
     }
     /// The longest state still here answers for the chat's rows.
     fn heldBytes(m: *anyopaque, snap: plugin_abi.Handle) callconv(.c) u64 {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
+        if (s.real) |r| return s.bytes + r.billed();
         const c = s.chat orelse return s.bytes;
         var payer: ?*const Snap = null;
         if (!c.live) for (c.snaps) |x| if (x.frees == 0 and (payer == null or x.ids.len > payer.?.ids.len)) {
@@ -14156,6 +14161,7 @@ const ModuleFake = struct {
         std.debug.assert(get(m).loaded and s.owner == get(m) and s.frees == 0);
         s.frees += 1;
         get(m).frees += 1;
+        if (s.real) |r| r.deinit();
     }
     fn exportArrays(m: *anyopaque, snap: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
         const f = get(m);
@@ -14882,6 +14888,73 @@ test "HotPrefixCache module: rows a chat's states share are billed once, to one 
     const long: ModuleFake.Chat = .{ .rows = 300, .live = true };
     var big: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = 7, .bytes = 10, .chat = &long };
     try testing.expect((try big.put(&cache, binding, &.{})) == .declined);
+}
+
+test "rows-once review: a prompt gets the room a quiet chat leaves behind a shared start, also while the GPU is busy" {
+    for ([_]bool{ false, true }) |busy| {
+        var fake: ModuleFake = .{ .text_key = 7 };
+        var bound: plugin_driver.Bound = undefined;
+        var xfm: transformer_mod.Transformer = undefined;
+        const binding = fake.bind(&bound, &xfm);
+        var cache = HotPrefixCache.init(testing.allocator, 8);
+        defer cache.deinit();
+        const s = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        var was: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&was, 0);
+        defer _ = mlx.mlx_set_cache_limit(&was, was);
+        const Lab = struct {
+            fn add(r: *ModuleFake.shared_rows.Rows, n: c_int, st: mlx.mlx_stream) !void {
+                var x = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x);
+                try mlx.check(mlx.mlx_ones(&x, &.{ n, 64 }, 2, .float32, st));
+                try r.append(x, st);
+                try mlx.check(mlx.mlx_array_eval(r.array()));
+            }
+            fn fits(ctx: ?*anyopaque) bool {
+                const limit: *const usize = @ptrCast(@alignCast(ctx.?));
+                return system.memoryNow().active <= limit.*;
+            }
+        };
+        var live: ModuleFake.shared_rows.Rows = .{ .width = 64, .dtype = .float32 };
+        try Lab.add(&live, 8000, s);
+        var start_rows = try live.hold(.kept);
+        try Lab.add(&live, 32000, s);
+        var tip_rows = try live.hold(.kept);
+        live.deinit();
+        var start: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 7, .real = &start_rows };
+        var tip: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .key = 7, .real = &tip_rows };
+        _ = try start.put(&cache, binding, &.{});
+        _ = try tip.put(&cache, binding, &.{});
+        // Another agent begins at the start, and its request keeps that one state.
+        const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 99 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+        try testing.expectEqual(4, cache.restoreModule(binding, hit.entry_id, 0));
+        _ = mlx.mlx_synchronize(s);
+        const n = 3000;
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        var work = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(work);
+        if (busy) {
+            try mlx.check(mlx.mlx_ones(&x, &.{ n, n }, 2, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(x));
+            _ = mlx.mlx_synchronize(s);
+            const before = system.memoryNow().active;
+            try mlx.check(mlx.mlx_matmul(&work, x, x, s));
+            const vec = mlx.mlx_vector_array_new_data(&.{work}, 1);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_async_eval(vec));
+            // Its memory is there before the room is measured.
+            for (0..2000) |_| if (system.memoryNow().active < before + 4 * n * n) @import("../../../sdk/util/crt.zig").sleepMs(1);
+        }
+        // The prompt lacks half of what the chat alone holds.
+        var limit: usize = system.memoryNow().active - 16000 * 256;
+        const report = cache.evictLruToAdmit(1, &limit, Lab.fits, true);
+        const left = cache.entryCount();
+        _ = mlx.mlx_synchronize(s);
+        std.debug.print("busy {}: {d} left, {d} KiB back at once of {d} KiB billed, admitted {}, fits once the GPU is through {}\n", .{ busy, left, report.bytes >> 10, report.accounted_bytes >> 10, report.admitted, Lab.fits(&limit) });
+        try testing.expect(report.admitted and left == 1);
+    }
 }
 
 test "HotPrefixCache module: replacement count byte invalidation and deinit free once" {
