@@ -555,6 +555,9 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// Memoized restorable-prefix Wyhash for remote-tier digests (populated lazily only when a remote tier is armed).
+    digest_hash_len: u32 = 0,
+    digest_prefix_hash: u64 = 0,
     /// Place in line of the first waiting request that goes on from this entry (`awaitEntry`), 0 = none.
     awaited: u32 = 0,
     /// Set while somebody looks for room (`budget.markInUse`): a `shared` one can leave but may give nothing back.
@@ -4012,6 +4015,8 @@ pub const HotPrefixCache = struct {
                 for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
             }
             e.tokens = tokens_owned;
+            e.digest_hash_len = 0;
+            e.digest_prefix_hash = 0;
             e.snapshot = new_snap;
             e.has_tools = has_tools;
             e.media = media_owned;
@@ -4190,7 +4195,9 @@ pub const HotPrefixCache = struct {
         if (self.pending_disk) |*old| {
             // A commit that extends the pending prefix covers it; another session's is parked for
             // the flushes to finish. At most one waits: an older one still parked is dropped.
-            if (old.has_tools != has_tools or !std.mem.startsWith(u32, tokens, old.tokens)) {
+            if (old.has_tools != has_tools or !std.meta.eql(old.snapshot.config, source_cache.config) or
+                !std.mem.startsWith(u32, tokens, old.tokens))
+            {
                 if (self.finishing_disk) |*f| {
                     log.info("  [disk-cache] dropped an unfinished {d}-token snapshot for a newer session's\n", .{f.tokens.len});
                     f.deinit(self.allocator);
@@ -4602,6 +4609,7 @@ pub const HotPrefixCache = struct {
 
     fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
         if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
+        if (!std.meta.eql(newer.quant_config, older.quant_config)) return false;
         if (lastRead(newer) < lastRead(older) or newer.tokens.len < older.tokens.len) return false;
         const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
         return shared + chunk > older.tokens.len;
@@ -4728,7 +4736,7 @@ pub const HotPrefixCache = struct {
         d.ssd_first = self.ssd_first;
         d.enableBackgroundWriter();
         // Startup sweep of strays + root-wide LRU across sibling fingerprints.
-        if (self.ssd_first) d.sweepSiblings();
+        d.sweepSiblings();
     }
 
     /// #330 adjacent: when the byte budget is exceeded with the just-updated
@@ -5460,17 +5468,57 @@ pub const HotPrefixCache = struct {
         return h;
     }
 
+    /// Wyhash over a restorable prefix slice so connection threads can verify a digest match.
+    pub fn prefixContentHash(tokens: []const u32) u64 {
+        return std.hash.Wyhash.hash(0x7072_6566_6978_3634, std.mem.sliceAsBytes(tokens));
+    }
+
     /// Snapshot the resident entries for publication. Caller owns the slice.
-    pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
+    /// `hash_prefixes` is only true when a remote tier is armed, and each entry's hash is memoized by restorable length.
+    pub fn digestsAlloc(self: *HotPrefixCache, allocator: std.mem.Allocator, hash_prefixes: bool) ![]EntryDigest {
         var out = std.ArrayList(EntryDigest).empty;
         errdefer out.deinit(allocator);
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null) continue;
             const fp = prefixFingerprint(e.tokens) orelse continue;
+            var capped_restorable: u32 = 0;
+            var content_hash: u64 = 0;
+            if (hash_prefixes) {
+                var restorable_n: usize = 0;
+                if (e.media.len == 0) {
+                    if (e.module) |m| {
+                        if (m.tail_from == 0 and m.n <= e.tokens.len) restorable_n = m.n;
+                    } else if (self.hybrid) {
+                        if (e.ssm_checkpoints) |cps| {
+                            for (cps) |cp| {
+                                if (cp.layers.len > 0 and cp.pos <= e.tokens.len) {
+                                    restorable_n = @max(restorable_n, cp.pos);
+                                }
+                            }
+                        }
+                    } else {
+                        restorable_n = e.tokens.len;
+                    }
+                }
+                capped_restorable = @intCast(@min(restorable_n, std.math.maxInt(u32)));
+                if (capped_restorable >= DIGEST_PREFIX_TOKENS) {
+                    if (e.digest_hash_len != capped_restorable) {
+                        e.digest_prefix_hash = prefixContentHash(e.tokens[0..capped_restorable]);
+                        e.digest_hash_len = capped_restorable;
+                    }
+                    content_hash = e.digest_prefix_hash;
+                }
+            }
             try out.append(allocator, .{
                 .fingerprint = fp,
                 .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
                 .kv_bytes = e.kv_bytes,
+                .restorable_len = capped_restorable,
+                .prefix_hash = content_hash,
+                .cache = self,
+                .variant = if (e.module) |m| m.binding.variant else 0,
+                .has_tools = e.has_tools,
+                .quant = e.quant_config,
             });
         }
         return out.toOwnedSlice(allocator);
@@ -6294,6 +6342,63 @@ test "HotPrefixCache: disk-only commit persists the full prefix and retains no R
     }
 }
 
+test "HotPrefixCache: arming a disk tier trims other models' roots to its budget, never a held one" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+    for ([_][]const u8{ "fp-gone", "fp-loaded" }) |fp| {
+        var other = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+        defer other.deinit();
+        other.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, fp, 0, 128);
+        var cache = try KVCache.init(testing.allocator, 1);
+        defer cache.deinit();
+        try testFillCache(&cache, s, 1, 600);
+        _ = try other.commit(&cache, &ids, false);
+        other.flushPendingDisk(s);
+    }
+    const held = try kv_disk_cache.DiskTier.lockRoot(testing.allocator, io, base, "fp-loaded");
+    defer held.close(io);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+    defer hc.deinit();
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-new", 1, 128);
+    hc.armDiskTier(&.{ .model_type = "llama" });
+    try testing.expect(!hc.ssd_first);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-gone/e1/meta.json", .{}));
+    _ = try tmp.dir.statFile(io, "fp-loaded/e1/meta.json", .{});
+}
+
+test "HotPrefixCache: SSD-only, another variant's commit keeps the pending record" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-pending-variant", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    defer hc.deinit();
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+
+    _ = try hc.commit(&cache, &ids, false);
+    cache.config.variant = 5;
+    _ = try hc.commit(&cache, &ids, false);
+    for (0..8) |_| hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
 test "HotPrefixCache: SSD-only LFM2 conv state survives background flush and restart" {
     const a = testing.allocator;
     const io = testing.io;
@@ -6479,6 +6584,34 @@ test "HotPrefixCache: a native record is written once its conversation goes quie
     var d = b;
     d[0] = 6;
     _ = try hc.commit(&cache, &d, false);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: a newer record of another variant leaves an owed one its SSD write" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-variant", 0, 128);
+    defer hc.deinit();
+    hc.native_quiet_ms = 60_000;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+
+    _ = try hc.commit(&cache, &ids, false);
+    cache.config.variant = 5;
+    _ = try hc.commit(&cache, &ids, false);
+    hc.flushPendingDisk(s);
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    if (hc.pending_disk) |*p| p.captured_ms -= 60_001;
+    var n: usize = 0;
+    while (hc.disk_dirty and n < 16) : (n += 1) _ = hc.flushOwedSlice(s);
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
 }
 
@@ -6798,6 +6931,53 @@ test "HotPrefixCache: an SSD entry that fails to restore is poisoned, not retrie
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expect(hc2.disk.?.entryPoisoned(id));
     mlx.dropLatchedErrorUnless(false);
+}
+
+test "HotPrefixCache: an SSD restore that runs out of memory keeps the entry" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    for ([_]bool{ false, true }) |hybrid| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = buf[0..try tmp.dir.realPath(io, &buf)];
+        {
+            var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+            hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-starved", 0, 128);
+            defer hc.deinit();
+            var cache = try KVCache.init(testing.allocator, 3);
+            defer cache.deinit();
+            try testFillCache(&cache, s, 3, 600);
+            if (hybrid) {
+                var ssm = pcBuildHybrid(s, 100.0, 500.0);
+                defer pcFreeHybrid(&ssm);
+                const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+                cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+                _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+            } else _ = try hc.commit(&cache, &tokens, false);
+            hc.flushPendingDisk(s);
+        }
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-starved", 0, 128);
+        defer hc.deinit();
+        const id = hc.disk.?.entries.items[0].id;
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        const states: ?[]SSMCacheEntry = if (hybrid) &ssm else null;
+        var moe_off: usize = 0;
+        mlx.armLatchingFaultWithForTest(1, "[metal::malloc] Unable to allocate 8589934592 bytes.");
+        const starved = try hc.lookupAndRestore(&cache, &moe_off, states, s, &tokens, false, &.{}, null, null);
+        try testing.expect(mlx.latchingFaultFiredForTest());
+        try testing.expectEqual(@as(usize, 0), starved.matched);
+        try testing.expect(!mlx.errorPending());
+        try testing.expect(!hc.disk.?.entryPoisoned(id));
+        const retry = try hc.lookupAndRestore(&cache, &moe_off, states, s, &tokens, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, if (hybrid) 512 else 599), retry.matched);
+    }
 }
 
 test "HotPrefixCache: RAM match at least as long as disk skips the SSD read" {
@@ -12027,11 +12207,12 @@ test "EntryDigest: the published snapshot answers the reclaimable question witho
     const resident = hc.residentBytes();
 
     // Publish, then replace: the superseded slice is the caller's to free.
-    var d1 = try hc.digestsAlloc(A);
+    var d1 = try hc.digestsAlloc(A, false);
     try testing.expectEqual(@as(usize, 1), d1.len);
     try testing.expectEqual(resident, d1[0].kv_bytes);
+    try testing.expectEqual(@as(u64, 0), d1[0].prefix_hash);
     _ = try hc.commit(&cache, &tokens_b, false);
-    const d2 = try hc.digestsAlloc(A);
+    const d2 = try hc.digestsAlloc(A, false);
     A.free(d1);
     d1 = d2;
     defer A.free(d1);
@@ -12255,7 +12436,7 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         kv_quant.KVQuantConfig.affine(4),
         kv_quant.KVQuantConfig.symI8(),
     }) |cfg| {
-        if (cfg.scheme == .sym_i8 and mlx.noGpuBackend()) continue; // its append is a kernel
+        if (cfg.scheme == .sym_i8 and (!mlx.metalKernelsAvailable() or mlx.noGpuBackend())) continue; // a Metal append
         var cache = try KVCache.initWithConfig(testing.allocator, 2, cfg);
         defer cache.deinit();
 
@@ -13078,7 +13259,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
     // (d) nothing to reclaim, no digest to publish.
-    const digests = try hc.digestsAlloc(testing.allocator);
+    const digests = try hc.digestsAlloc(testing.allocator, false);
     defer testing.allocator.free(digests);
     try testing.expectEqual(@as(usize, 0), digests.len);
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
@@ -13795,6 +13976,11 @@ const ModuleFake = struct {
     fail_slice: bool = false,
     cuts: [4]Snap = undefined,
     n_cuts: usize = 0,
+    /// Where a restore from disk runs out of memory.
+    starve: enum { none, import, begin } = .none,
+    imported: Snap = undefined,
+
+    const starved_msg = "[metal::malloc] Unable to allocate 8589934592 bytes.";
 
     const Snap = struct {
         owner: *ModuleFake,
@@ -13853,7 +14039,26 @@ const ModuleFake = struct {
         out.* = key;
         return .ok;
     }
-    fn begin(_: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, _: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+    fn begin(m: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, restored_rows: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+        if (get(m).starve != .begin or restored_rows == 0) return .ok;
+        mlx.latchErrorForTest(starved_msg);
+        return plugin_abi.Verdict.refuse(.failed, "fake prompt setup failed");
+    }
+    fn importPlan(_: *anyopaque, _: plugin_abi.Str, out_peak: *u64) callconv(.c) plugin_abi.Verdict {
+        out_peak.* = 0;
+        return .ok;
+    }
+    fn importArrays(m: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Str, _: plugin_abi.Span(plugin_abi.AuxTensor), out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+        const f = get(m);
+        out.* = null;
+        if (f.starve == .import) {
+            mlx.latchErrorForTest(starved_msg);
+            return plugin_abi.Verdict.refuse(.failed, "fake import failed");
+        }
+        var key: u64 = 0;
+        for (ids.slice()) |id| key += id;
+        f.imported = .{ .owner = f, .ids = ids.slice(), .key = key };
+        out.* = &f.imported;
         return .ok;
     }
     fn noSnapshot(_: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
@@ -13934,9 +14139,9 @@ const ModuleFake = struct {
         .describe = &describe,
         .prefix_key = &prefixKey,
         .begin_prompt = &begin,
-        .import_plan = undefined,
+        .import_plan = &importPlan,
         .export_arrays = &exportArrays,
-        .import_arrays = undefined,
+        .import_arrays = &importArrays,
     };
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
     const weights: plugin_abi.WeightHooks = .{};
@@ -16574,6 +16779,63 @@ test "failed and cancelled requests keep the restored module entry and its expor
         try testing.expectEqual(.ram, again.source);
         try testing.expectEqual(hit.entry_id, again.entry_id);
         try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+    }
+}
+
+test "HotPrefixCache module: a restore that runs out of memory keeps the SSD record" {
+    const a = testing.allocator;
+    const prefill = @import("../prefill.zig");
+    const registry = @import("../../../host/registry/registry.zig");
+    for ([_]bool{ false, true }) |at_prompt_setup| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fake: ModuleFake = .{};
+        var bound: plugin_driver.Bound = undefined;
+        var xfm = try @import("../modules/shell.zig").moduleShell(a, .{ .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        const binding = fake.bind(&bound, &xfm);
+        defer xfm.plugin = null;
+        var hc = try ModuleDiskTest.init(&tmp, 1);
+        defer hc.deinit();
+        var ids = ModuleDiskTest.ids(7);
+        var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try snap.put(&hc, binding, &.{});
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        try ModuleDiskTest.finish(&hc, cpu);
+        hc.evictAt(0, "test: only the SSD record is left");
+        const id = hc.disk.?.entries.items[0].id;
+
+        var model: registry.LoadedModel = undefined;
+        model.transformer = &xfm;
+        model.config = &xfm.config;
+        var slot: @import("../slot.zig").Slot = undefined;
+        slot.model = &model;
+        slot.prefix_cache = &hc;
+        slot.cache = try KVCache.init(a, 0);
+        defer slot.cache.deinit();
+        slot.moe_seq_offset = 0;
+        slot.full_prompt = &ids;
+        slot.vision_embeddings = null;
+        slot.mrope_pos = null;
+        slot.media = &.{};
+        slot.has_tools = false;
+        slot.skip_prefix_cache = false;
+        slot.cache_variant = 0;
+        slot.cache_key = 0;
+        slot.session = 0;
+        slot.module_start = null;
+        slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
+        var sch = @import("../commit.zig").cacheScheduler(a);
+        sch.registry = try registry.ModelRegistry.init(a, testing.io, null, 4, 0, null);
+        defer sch.registry.deinit();
+
+        fake.starve = if (at_prompt_setup) .begin else .import;
+        try testing.expectEqual(0, try prefill.restoreModulePrompt(&sch, &slot, binding));
+        try testing.expect(!mlx.errorPending());
+        try testing.expectEqual(.committed, hc.disk.?.moduleState(id).?);
+        fake.starve = .none;
+        try testing.expectEqual(512, try prefill.restoreModulePrompt(&sch, &slot, binding));
     }
 }
 

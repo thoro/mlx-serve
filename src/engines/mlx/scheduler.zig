@@ -147,6 +147,7 @@ const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
+const enginePackBytes = @import("runtime/preflight.zig").enginePackBytes;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
@@ -184,16 +185,28 @@ test {
     _ = @import("runtime/preflight.zig");
 }
 
-/// Set by `server.installPrefillAdmission`: does a request of this shape fit in GPU memory
-/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
-/// arguments are the restored rows, their capacity, and whether the restore checked the
-/// entry out (the only restore whose rows the request will not allocate).
-/// {needed, available} of the same cold bill, for the sibling ledger.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
+/// The scheduler's state that code in other compile units reads too (`Shared`): the cluster worker and a plugin that
+/// loads a trunk of its own run the same load and memory checks.
+pub const Globals = struct {
+    /// {needed, available} bytes of a request's cold bill, for the sibling ledger. Null = nothing is billed (unit tests).
+    prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null,
+    /// `--skip-mem-preflight`: no load, at startup or later, is refused by the memory preflight.
+    skip_mem_preflight: bool = false,
+    /// `--no-vision`: no load, at startup or later, brings up a vision tower.
+    no_vision: bool = false,
+};
+pub const globals_shared = @import("../../sdk/util/shared.zig").Shared(Globals, "scheduler_globals", .{}, @This());
+pub inline fn globals() *Globals {
+    return globals_shared.get();
+}
 
 /// Bytes the bill `prefill_admission_fits` decides on lacks.
 pub var prefill_admission_short: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) u64 = null;
 
+/// Set by `installSchedulerHooks`: does a request of this shape fit in GPU memory
+/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
+/// arguments are the restored rows, their capacity, and whether the restore checked the
+/// entry out (the only restore whose rows the request will not allocate).
 pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool = null;
 
 /// The prefill width this request should run at, chosen against live post-eviction memory
@@ -260,6 +273,10 @@ pub fn init(
     if (force_batched) {
         log.info("[scheduler] force_batched=on (MLX_SERVE_FORCE_BATCHED=1) — single-slot ticks will route through batched kernel\n", .{});
     }
+    const launch = @import("../../host/http/server.zig").launch();
+    launch.no_drafter = params.no_drafter;
+    launch.drafter_dir = params.drafter_dir;
+    launch.primary_model_dir = params.model_dir;
     self.* = .{
         .allocator = allocator,
         .io = io,
@@ -288,6 +305,7 @@ pub fn init(
         .llama = params.llama,
         .ane_prefill = params.ane_prefill,
         .ane = params.ane,
+        .splash = params.splash,
         .ane_slots = params.ane_slots,
         .ane_chunk_resolver = if (params.ane_resolvers) &@import("admission/prefill_chunk.zig").pinPrefillChunk else null,
         .ane_headroom_resolver = if (params.ane_resolvers) &@import("admission/bills.zig").aneGateHeadroom else null,
@@ -328,6 +346,20 @@ pub fn init(
         .started_cond = .init,
         .load_failed = std.atomic.Value(bool).init(false),
         .load_error_name = null,
+    };
+
+    if (params.prefix_cache_capacity > 0 and params.prefix_cache_ram_enabled) {
+        self.valkey_tier = try @import("cache/valkey_tier.zig").ValkeyTier.init(
+            allocator,
+            io,
+            params.prefix_cache_valkey,
+            params.prefix_cache_valkey_namespace,
+            params.prefix_cache_capacity,
+        );
+    }
+    errdefer if (self.valkey_tier) |vt| {
+        vt.deinit();
+        self.valkey_tier = null;
     };
 
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
@@ -452,6 +484,10 @@ pub fn deinit(self: *Scheduler) void {
         req.done_mu.unlock(self.io);
     }
     self.cache_import_queue.deinit(self.allocator);
+    if (self.valkey_tier) |vt| {
+        vt.deinit();
+        self.valkey_tier = null;
+    }
     // Phase D: signal any pending cold-load requesters that the
     // server is shutting down. They roll back their entry state and
     // free pre-loaded CPU resources.
@@ -573,6 +609,9 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
+    if (wait and params.model.engine == null and params.prefix_cache == null) {
+        if (self.valkey_tier) |vt| vt.stageBeforeQueue(self, slot);
+    }
 
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
@@ -606,7 +645,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
         };
-        engine_requests.submit(slot, e) catch |err| {
+        engine_requests.submit(slot, e, params.engine_media) catch |err| {
             _ = self.offloaded.pop();
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
@@ -847,13 +886,32 @@ fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)
     }
 }
 
+/// A CPU-side load step failed before the claim. The entry keeps the pack's failure (/v1/models shows it, the next
+/// request fails fast) unless another request's load owns it by now or the host merely ran short.
+fn preloadFailed(self: *Scheduler, entry: *LoadedModel, err: anyerror) anyerror {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    if (self.registry.peekLocked(entry.id) != entry) return error.UnknownModelId;
+    if (entry.state == .unloaded and !loads.failureRetries(@errorName(err))) self.registry.markErrorLocked(entry, @errorName(err));
+    return switch (err) {
+        error.OutOfMemory => error.InsufficientMemory,
+        error.UnsupportedQuantMode, error.UnsupportedQuantBits => err,
+        else => error.LoadFailed,
+    };
+}
+
 fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // A lost GPU context fails every MLX call: nothing is loaded or served until a restart.
     if (mlx.gpuContextLost()) return error.GpuContextLost;
     // Fast path: ready entries. registry.ensureLoaded handles waiting
     // out .loading / .evicting transitions by other callers.
     const fast_result = self.registry.ensureLoaded(id_or_empty);
-    if (fast_result) |lm| return lm else |err| switch (err) {
+    if (fast_result) |lm| {
+        if (engineAlive(lm)) return lm;
+        log.warn("[registry] {s}: its engine stopped; loading it again\n", .{lm.id});
+        self.registry.releaseStatus(lm);
+        try unloadEntry(self, lm.id, null, false, true);
+    } else |err| switch (err) {
         error.NotLoaded => {}, // fall through to slow path
         else => return err,
     }
@@ -865,19 +923,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
     // CPU-only pre-load: parse config / load tokenizer / load chat
     // config. Cheap (~tens of ms); kept outside the mutex so other
-    // requests on other models stay unblocked. On failure, mark the
-    // entry `.error_state` so /v1/models surfaces the failure (and
-    // future ensureLoaded calls fail fast instead of re-tripping the
-    // same parse error). FileNotFound / parse errors land here.
+    // requests on other models stay unblocked (`preloadFailed`).
     var settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
     defer settings.deinit(self.allocator);
-    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| {
-        self.registry.mutex.lockUncancelable(self.io);
-        self.registry.markErrorLocked(entry, @errorName(err));
-        self.registry.mutex.unlock(self.io);
-        if (err == error.UnsupportedQuantMode or err == error.UnsupportedQuantBits) return err;
-        return error.LoadFailed;
-    };
+    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| return preloadFailed(self, entry, err);
     // Ownership: on success transfers to the entry inside the
     // inference thread's `doLoadOnInferenceThread`; on any error from
     // here on, free them ourselves before returning.
@@ -906,16 +955,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
-        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
-            self.registry.mutex.lockUncancelable(self.io);
-            if (entry.state == .unloaded) self.registry.markErrorLocked(entry, @errorName(err));
-            self.registry.mutex.unlock(self.io);
-            return error.LoadFailed;
-        }
+        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| return preloadFailed(self, entry, err)
     else
         null;
-    const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
+    const discovered_bytes = if (engine_bills) enginePackBytes(self.allocator, self.io, entry.path) else entry.bytes_on_disk;
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
@@ -935,6 +979,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
+            if (self.registry.peekLocked(entry.id) != entry) {
+                self.registry.mutex.unlock(self.io);
+                return error.UnknownModelId;
+            }
             switch (entry.state) {
                 .ready => {
                     _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -965,7 +1013,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
         const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
-            pleTableBill(self.io, owned.config, gate_model_bytes orelse 0);
+            // The n-gram table on the GPU is MLX's arm; an engine reads its own from disk.
+            (if (engine_bills) 0 else pleTableBill(self.io, owned.config, gate_model_bytes orelse 0));
 
         // Reserve this load's estimate BEFORE planning eviction, so a
         // concurrent loader sees the pending allocation in its own gate.
@@ -973,6 +1022,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (one's bytes not yet committed at markReady), both skip eviction,
         // and oversubscribe GPU memory → Metal OOM → process crash.
         self.registry.reserveLoadLocked(entry, estimated);
+        // An engine streams a pack bigger than the cap: idle models leave for it, and the cap does not refuse it.
+        entry.load_streams = engine_bills and loadExceedsMemCap(estimated, self.registry.max_resident_mem);
 
         // Evict LRU victims until both caps hold for this reservation
         // (multi-victim). On failure — every other resident model is pinned
@@ -984,7 +1035,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             // idle server the cause is always the static cap (#126), and
             // the flag that moves it is not otherwise discoverable.
             const gb = 1024.0 * 1024.0 * 1024.0;
-            if (loadExceedsMemCap(estimated, self.registry.max_resident_mem)) {
+            const over_alone = !entry.load_streams and loadExceedsMemCap(estimated, self.registry.max_resident_mem);
+            if (over_alone) {
                 log.err("Refusing to load {s}: needs ~{d:.2} GB, more than --max-resident-mem {d:.2} GB on its own, so unloading other models cannot help. Raise the cap.\n", .{
                     entry.id,
                     @as(f64, @floatFromInt(estimated)) / gb,
@@ -1006,7 +1058,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
-            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+            if (!over_alone) if (self.registry.keptResidentLocked()) |kept|
                 log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
@@ -1056,6 +1108,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .llama = self.llama,
         .ane_prefill = self.ane_prefill,
         .ane = self.ane,
+        .splash = self.splash,
         .ane_slots = self.ane_slots,
         .ane_chunk_resolver = self.ane_chunk_resolver,
         .ane_headroom_resolver = self.ane_headroom_resolver,
@@ -1165,10 +1218,10 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
-    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy, false);
     // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
     self.registry.refreshKeepResident();
-    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true, false) catch break;
 }
 
 fn orphanCompanion(self: *Scheduler) ?[]const u8 {
@@ -1177,7 +1230,13 @@ fn orphanCompanion(self: *Scheduler) ?[]const u8 {
     return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
 }
 
-fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+/// False for an engine that lost its runtime; the caller holds a reference or the registry mutex.
+fn engineAlive(lm: *const LoadedModel) bool {
+    return lm.engine == null or lm.engine.?.alive();
+}
+
+/// `dead_only`: nothing happens unless the engine is still the dead one (another caller may have reloaded it).
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool, dead_only: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
@@ -1206,6 +1265,10 @@ fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, 
                 },
                 .ready => break :wait,
             }
+        }
+        if (dead_only and engineAlive(entry)) {
+            self.registry.mutex.unlock(self.io);
+            return;
         }
         if (idle_window_ms) |window_ms| {
             const now_ms = io_util.nowMsMonotonic(self.io);
@@ -1393,28 +1456,6 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     return if (t.supportsBatchedGdnDecode()) .ok else .arch;
 }
 
-/// Pure: would loading `weights_bytes` of model with `avail_bytes` free RAM risk
-/// a Metal OOM? Requires the weights plus ~1/12 (≈8%) + 0.25 GB headroom for the
-/// warmup KV cache + compute buffers. Deliberately lean: `avail_bytes` (active +
-/// wired + compressed subtracted) under-counts what macOS reclaims from file
-/// cache the moment MLX allocates, so a fat headroom wrongly refuses loads that
-/// fit. The guard's real job is the gross case (restart a 42 GB model into 44 GB
-/// free → hard process-killing OOM), which this still catches. Returns false
-/// (allow the load) when either figure is 0 — a failed memory query must never
-/// block a load.
-/// Set by `--skip-mem-preflight` (main.zig) to bypass the model-load memory
-/// pre-flight below. A module global, not a `LoadParams` field, so it applies
-/// uniformly to startup loads AND later hot-loads — matching the env var
-/// (`MLX_SERVE_SKIP_MEM_PREFLIGHT`) it replaced.
-pub var skip_mem_preflight: bool = false;
-
-/// Process-wide vision opt-out (`--no-vision` / the iPhone app, which has no
-/// image-input UI yet). A module global for the same reason as
-/// `skip_mem_preflight`: it must apply to on-demand /v1/load-model cold loads
-/// too, not just the startup `LoadParams` — the cold-load path used to
-/// hardcode `load_vision = config.has_vision` and silently ignore the flag.
-pub var no_vision_global: bool = false;
-
 /// Chat interleaves with a running media job (GenYield) except on CUDA: there a decode that ran
 /// inside one image job left state the next job's first step faulted on once that chat model
 /// was evicted (an illegal memory access). Set at boot by `server.serve`.
@@ -1491,6 +1532,139 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     try t.expectEqual(@as(u64, 0), reg.reserved_bytes);
 }
 
+test "an engine pack's cold load is billed under --max-resident-mem: idle models leave, its n-gram table stays on disk" {
+    const t = std.testing;
+    const io = t.io;
+    const loader = @import("../../host/plugins/loader.zig");
+    const Str = @import("../../abi/common.zig").Str;
+    const gib: u64 = 1 << 30;
+
+    // An engine plugin that serves the folder `engine-pack`.
+    var table: u8 = 0;
+    const names = [_]Str{.of("engine-pack")};
+    const manifest: @import("../../abi/dylib.zig").Manifest = .{ .name = .of("toy_engine"), .kind = .engine, .mlx = .{}, .table = &table, .fixture = undefined, .fixture_free = undefined, .models = .of(&names) };
+    const state = loader.process.get();
+    const saved = state.*;
+    defer state.* = saved;
+    var plugins: [1]loader.Plugin = undefined;
+    state.* = .{ .set = .{ .plugins = .initBuffer(&plugins) } };
+    state.set.plugins.appendAssumeCapacity(.{ .path = "toy.dylib", .manifest = &manifest, .sha256 = @splat('0') });
+
+    const shard = struct {
+        fn write(dir: std.Io.Dir, name: []const u8, tensor: []const u8, bytes: u64) !void {
+            var buf: [256]u8 = undefined;
+            const header = try std.fmt.bufPrint(buf[8..], "{{\"{s}\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ tensor, bytes, bytes });
+            std.mem.writeInt(u64, buf[0..8], header.len, .little);
+            const f = try dir.createFile(std.testing.io, name, .{});
+            defer f.close(std.testing.io);
+            try f.writeStreamingAll(std.testing.io, buf[0 .. 8 + header.len]);
+            try f.setLength(std.testing.io, 8 + header.len + bytes);
+        }
+    };
+    const ngram = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+
+    // Qwen4 with the n-gram table in a file of its own, which MLX's `--ple-gpu` arm would bill.
+    const qwen4_exp =
+        \\{"model_type":"qwen4_exp","vocab_size":1,"ple_layer_ids":[2],"ple_embed_dim":64,"ngram_size":3,
+        \\ "heads_per_ngram":1,"ngram_vocab_size_base":2,"make_ngram_vocab_size_divisible_by":6,"split_ngram_parts":3}
+    ;
+    const ple = ple_gpu.pleGpu();
+    const saved_ple = ple.mode;
+    defer ple.mode = saved_ple;
+    ple.mode = .on;
+
+    // A 24 GiB cap with an idle 10 GiB model resident.
+    const cases = [_]struct { config: []const u8 = "{\"model_type\":\"qwen4_moe\"}", trunk: u64, ngram_table: u64 = 0, table_file: u64 = 0, idle: model_registry_mod.LoadState }{
+        .{ .trunk = 16 * gib, .idle = .evicting }, // does not fit beside the idle model
+        .{ .trunk = 64 * gib, .idle = .evicting }, // larger than the cap: the engine streams it, so it loads
+        .{ .trunk = 8 * gib, .ngram_table = 40 * gib, .idle = .ready }, // the table is read from disk
+        .{ .config = qwen4_exp, .trunk = 8 * gib, .table_file = 40 * gib, .idle = .ready }, // nor is MLX's GPU copy billed
+    };
+    for (cases) |c| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "engine-pack");
+        var pack = try tmp.dir.openDir(io, "engine-pack", .{});
+        defer pack.close(io);
+        try pack.writeFile(io, .{ .sub_path = "config.json", .data = c.config });
+        try pack.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"{{ messages }}\"}" });
+        try pack.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
+        try shard.write(pack, "trunk.safetensors", "trunk.weight", c.trunk);
+        if (c.ngram_table > 0) {
+            try pack.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"trunk.weight\":\"trunk.safetensors\",\"" ++ ngram ++ "\":\"ngram.safetensors\"}}" });
+            try shard.write(pack, "ngram.safetensors", ngram, c.ngram_table);
+        }
+        if (c.table_file > 0) {
+            const f = try pack.createFile(io, "ngram_table.bin", .{});
+            defer f.close(io);
+            try f.setLength(io, c.table_file);
+        }
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = pbuf[0..try pack.realPath(io, &pbuf)];
+
+        var reg = try ModelRegistry.init(t.allocator, io, null, 4, 24 * gib, null);
+        defer reg.deinit();
+        const idle = try reg.registerStub("idle", "idle", 10 * gib);
+        reg.mutex.lockUncancelable(io);
+        reg.markReadyLocked(idle, 10 * gib);
+        reg.mutex.unlock(io);
+        _ = try reg.registerStub("cold", path, null);
+
+        var sch: Scheduler = undefined;
+        sch.allocator = t.allocator;
+        sch.io = io;
+        sch.registry = reg;
+        sch.gguf_ctx_size = 0;
+        sch.mtp_enabled = false;
+        sch.ane = false;
+        sch.ane_slots = 0;
+        sch.no_drafter = true;
+        sch.primary_model_dir = "";
+        sch.drafter_dir = "";
+        sch.queue_mu = .init;
+        // No inference thread: a load the gate admits ends at the queue.
+        sch.shutdown = .init(true);
+
+        try t.expectError(error.Shutdown, ensureLoadedOnce(&sch, "cold"));
+        try t.expectEqual(c.idle, idle.state);
+    }
+}
+
+test "a load step the host ran short on, or one that lost the claim, leaves the model's entry alone" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    var reg = try ModelRegistry.init(t.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    const cold = try reg.registerStub("cold", path, null);
+
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var sch: Scheduler = undefined;
+    sch.allocator = failing.allocator();
+    sch.io = io;
+    sch.registry = reg;
+    sch.gguf_ctx_size = 0;
+    try t.expectError(error.InsufficientMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+
+    reg.mutex.lockUncancelable(io);
+    try t.expect(reg.tryBeginLoadLocked(cold)); // another request's load
+    reg.mutex.unlock(io);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.FileNotFound));
+    try t.expectEqual(model_registry_mod.LoadState.loading, cold.state);
+    reg.mutex.lockUncancelable(io);
+    reg.markUnloadedLocked(cold);
+    reg.mutex.unlock(io);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.ProcessFdQuotaExceeded));
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.FileNotFound));
+    try t.expectEqual(model_registry_mod.LoadState.error_state, cold.state);
+}
+
 test "a live MTP slot never ticks regular, an unarmed one always does" {
     try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, false, false, true, true, false));
     try testing.expectEqual(SpecTickMode.regular, specTickMode(true, false, true, false, false, true, false, false));
@@ -1514,6 +1688,44 @@ test "company: a slot on an engine beside MLX never batches, so it does not coun
     try testing.expect(!hasCompany(&sch));
     sch.in_flight = 3;
     try testing.expect(hasCompany(&sch));
+}
+
+test "a model whose engine lost its runtime is unloaded for a fresh load, not handed out" {
+    const t = std.testing;
+    const io = t.io;
+    const Dead = struct {
+        fn alive(_: *anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    var table = @import("../../testing/fake_engine.zig").own_thread;
+    table.alive = &Dead.alive;
+
+    var reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("dead", "dead", 1024);
+    var served: engines_served.Served = undefined;
+    served.table = &table;
+    served.handle = undefined;
+    entry.engine = &served;
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(entry, 1024);
+    reg.mutex.unlock(io);
+    defer {
+        entry.engine = null;
+        entry.state = .unloaded;
+    }
+
+    var sch: Scheduler = undefined;
+    sch.allocator = t.allocator;
+    sch.io = io;
+    sch.registry = reg;
+    sch.queue_mu = .init;
+    // No inference thread: the unload stops at its queue.
+    sch.shutdown = .init(true);
+    try t.expectError(error.Shutdown, ensureLoadedOnce(&sch, "dead"));
+    try t.expectEqual(model_registry_mod.LoadState.evicting, entry.state);
+    try t.expectEqual(@as(u32, 0), entry.refcount.load(.acquire));
 }
 
 test "failInFlight: a decoding request ends with the error by name, its stuck pass released" {

@@ -175,7 +175,7 @@ pub const Acceptance = struct {
     }
 
     /// A round that verified `drafts` drafts and kept the first `accepted`: it tested them and the first one refused.
-    /// Teach the chain that predicted this block. Its outcome selects the chain for the next one.
+    /// It teaches the chain that sized it, the one `fill` read; `kept_all`, its own outcome, picks the next round's.
     pub fn observe(self: *Acceptance, drafts: u32, accepted: u32, kept_all: bool) void {
         const full = self.last_full orelse false;
         const hit = if (full) &self.hit_full else &self.hit;
@@ -700,7 +700,27 @@ test "Timing: block == 0 yields a finite ladder with drafts[0] == copies[0]" {
     try testing.expectEqual(@as(f32, 15), l.drafts[0]);
 }
 
-test "Controller: alternating hits and misses predict the opposite outcome" {
+test "Acceptance: a round teaches the chain of the outcome before it" {
+    var a: Acceptance = .{ .prior = 0.7 };
+    // A cold start reads the refused chain, so the first round teaches it, kept whole or not.
+    a.observe(2, 2, true);
+    try testing.expectEqual(@as(f32, 2), a.all_hit);
+    try testing.expectEqual(@as(f32, 0), a.all_tries_full);
+    // The refusal after a full block is the full chain's.
+    a.observe(2, 0, false);
+    try testing.expectEqual(@as(f32, 2), a.all_tries);
+    try testing.expectEqual(@as(f32, 1), a.all_tries_full);
+    try testing.expectEqual(@as(f32, 0), a.all_hit_full);
+    // A plain step ends the history: the round after it is the refused chain's again.
+    a.observe(2, 2, true);
+    a.idle();
+    const before = a.all_tries_full;
+    a.observe(2, 2, true);
+    try testing.expectEqual(before, a.all_tries_full);
+}
+
+test "Controller: the width follows what came after the last outcome, not the outcome itself" {
+    // Full blocks and misses in turn: after a miss the next block lands whole, after a full one it misses.
     var c: Controller = .{ .ladder = testLadder(4.5, 1.3, 3), .acc = .{ .prior = 0.7 } };
     for (0..40) |_| {
         c.acc.observe(7, 7, true);
@@ -726,21 +746,6 @@ test "Ladder: priced takes the costs of a text, the last one for all after it, a
     try testing.expectEqual(@as(f32, 11), pinned.after_sampled);
     try testing.expectEqual(@as(f32, 10), pinned.priced("10:14:17").?.after_greedy);
     try testing.expect(l.priced("10/12/11/11:14:17") == null);
-}
-
-test "Acceptance: the next block learns from the outcome that preceded it" {
-    var a: Acceptance = .{ .prior = 0.7 };
-    a.observe(2, 2, true);
-    try testing.expectEqual(@as(f32, 0), a.all_tries_full);
-    try testing.expectEqual(@as(f32, 2), a.all_hit);
-    a.observe(2, 0, false);
-    try testing.expectEqual(@as(f32, 1), a.all_tries_full);
-    try testing.expectEqual(@as(f32, 0), a.all_hit_full);
-    a.observe(2, 2, true);
-    a.idle();
-    const before = a.all_tries_full;
-    a.observe(2, 2, true);
-    try testing.expectEqual(before, a.all_tries_full);
 }
 
 test "Controller: entering a short plain run costs more than continuing it" {

@@ -88,7 +88,7 @@ const LADDER_BUDGET_NS: u64 = 10 * std.time.ns_per_s;
 /// Longer than any of them takes with every kernel still to compile; past it the load goes on without the rest.
 const LIMIT_NS: u64 = 120 * std.time.ns_per_s;
 /// How long real requests run beside an idle warm-up (behind its request, or keeping its next step from starting)
-/// before it gives way for good.
+/// before it gives way until the next load.
 const WAITED_ON_NS: u64 = 15 * std.time.ns_per_s;
 
 /// Ordinary vocabulary ids, clear of the special ids at either end of a vocabulary. `salt` names the sequence.
@@ -435,7 +435,8 @@ pub fn tick(sch: *Scheduler) void {
             w.step += 1;
         },
         .failed, .timed_out => |why| {
-            const how = if (why == .failed) "failed" else "took too long";
+            const yields = why == .timed_out and gave_way;
+            const how = if (why == .failed) "failed" else if (yields) "gave way to requests" else "took too long";
             if (slot.times_rounds) {
                 if (why == .timed_out and timingPartway(w.entry)) {
                     // A gave-way timeout on the rounds leg with progress
@@ -450,8 +451,8 @@ pub fn tick(sch: *Scheduler) void {
                 }
                 log.warn("[rounds] the round timing {s}: the drafter stays off until the model loads again\n", .{how});
             } else
-                log.warn("Warm request {d} of {d} {s}; the first prompts compile what is left.\n", .{ w.step - w.verify_rows + 1, w.requests, how });
-            end(sch, w, marks(w, why == .timed_out and gave_way));
+                log.warn("Warm request {d} of {d} {s}; the first prompts compile what is left{s}.\n", .{ w.step - w.verify_rows + 1, w.requests, how, if (yields) ", and the next load serves it again" else "" });
+            end(sch, w, marks(w, yields));
         },
     }
 }
@@ -811,6 +812,48 @@ test "a warm-up the server never leaves idle gives way after WAITED_ON_NS and en
     try testing.expectEqual(@as(usize, 0), f.sch.warm_queue.items.len);
     // The second had a width left: the next load owes the warm-up again.
     try testing.expect(!served(f.marker));
+}
+
+test "a warm request in flight that gives way is owed again and says so, one past its own limit is not" {
+    var t: @import("cache/budget.zig").TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    const sch = &t.sch;
+    sch.allocator = testing.allocator;
+    sch.queue_cond = .init;
+    sch.submit_cond = .init;
+    inline for (.{ "load_queue", "unload_queue", "gen_queue" }) |name| @field(sch, name) = .empty;
+    sch.promise_ledger = .{};
+    defer stop(sch);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPathFile(testing.io, ".", &dir_buf)];
+    var buf: [2][600]u8 = undefined;
+    const marker = try std.fmt.bufPrintSentinel(&buf[0], "{s}/marker", .{dir}, 0);
+    try log.openFile(try std.fmt.bufPrint(&buf[1], "{s}/log", .{dir}), 0);
+    defer log.closeFile();
+    const says = [_][]const u8{ "gave way to requests; the first prompts compile what is left, and the next load serves it again.", "took too long; the first prompts compile what is left.\n" };
+    for (says, [_]bool{ true, false }) |line, busy| {
+        owe(sch, t.model[0], marker, 0, true);
+        const w = sch.warm_queue.items[0];
+        w.slot = try t.request(0, &.{1});
+        const ago: std.Io.Duration = .{ .nanoseconds = if (busy) WAITED_ON_NS + 1 else LIMIT_NS + 1 };
+        w.asked = io_util.Stopwatch.init(sch.io);
+        sch.warm_in_flight = 1;
+        sch.in_flight = 1 + @as(u32, @intFromBool(busy));
+        // The clocks moved back, not slept.
+        if (busy) {
+            w.waited_on = w.asked;
+            w.waited_on.?.started_at = w.asked.started_at.subDuration(ago);
+        } else w.asked.started_at = w.asked.started_at.subDuration(ago);
+        tick(sch);
+        try testing.expectEqual(@as(usize, 0), sch.warm_queue.items.len);
+        try testing.expectEqual(!busy, served(marker));
+        const text = try tmp.dir.readFileAlloc(testing.io, "log", testing.allocator, .limited(1 << 16));
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, line) != null);
+    }
 }
 
 test "forget: a model being unloaded takes its warm-up with it, unmarked, wherever it stands in the queue" {

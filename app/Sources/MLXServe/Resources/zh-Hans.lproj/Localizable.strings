@@ -157,7 +157,7 @@
 "2048 × 2048 (max) · ~50s" = "2048 × 2048（最大）· 约 50 秒";
 "2048 × 512 (panorama 4:1)" = "2048 × 512（全景 4:1）";
 "256 (balanced)" = "256（均衡）";
-"3. Turn on “Enable Telegram bot”, then message your bot once to lock it to your chat." = "3. 打开“启用 Telegram 机器人”，然后给你的机器人发一条消息，即可将它锁定到你的聊天。";
+"3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat." = "3. 打开“启用 Telegram 机器人”，然后把上面的配对码发给你的机器人，即可将它锁定到你的聊天。";
 "384 (fine)" = "384（精细）";
 "3D Generation — photo to mesh (Hunyuan3D 2.1)" = "3D 生成 —— 照片生成网格（Hunyuan3D 2.1）";
 "3D Model" = "3D 模型";
@@ -424,7 +424,7 @@
 "Choose image…" = "选择图片…";
 "Choose photo…" = "选择照片…";
 "Choose…" = "选择…";
-"Chosen to run smoothly on your %@ Mac, with memory to spare for everything else." = "为在你的 %@ Mac 上流畅运行而挑选，还能为其他一切留出内存。";
+"Chosen to fit the memory your %@ Mac can give a model." = "按你的 %@ Mac 能分给模型的内存挑选。";
 "Cinematic ambient" = "电影氛围";
 "Cinematic character" = "电影感角色";
 "Classifier-free guidance" = "无分类器引导";
@@ -730,6 +730,10 @@
 "GGUF files on MLX itself. Experimental." = "直接在 MLX 上运行 GGUF 文件。实验性功能。";
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "运行其余所有 .gguf 文件。使用自己的内核和 KV 布局，MLX 的选项对其无效。";
 "Serve GGUF files on MLX (experimental)" = "在 MLX 上运行 GGUF 文件（实验性）";
+"Use Splash engine (Metal 4 + DFlash2)" = "使用 Splash 引擎（Metal 4 + DFlash2）";
+"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead." = "在运行 macOS 26.4 及以上的 M3 及更新 Mac 上使用 Splash 运行受支持的模型（Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling、Flint）。关闭后，设为“自动”的模型改用 MLX 运行。";
+"Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+)." = "面向 M3 及更新芯片（macOS 26.4 及以上）的 Metal 4 + DFlash2 引擎，支持 Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling 与 Flint。";
+"Splash (Metal 4)" = "Splash（Metal 4）";
 "GGUF file-format version the engine reads." = "引擎读取的 GGUF 文件格式版本。";
 "GGUF format" = "GGUF 格式";
 "GPU %lld%%" = "GPU 占用 %lld%%";
@@ -1696,7 +1700,7 @@
 "The edit comes back at the source image's own size." = "编辑结果会按源图自身的尺寸返回。";
 "The fastest model here" = "这里最快的模型";
 "The file is kept at %@." = "文件已保留在 %@。";
-"The first chat that messages the bot is adopted as the owner; everyone else is refused. Reset to hand the bot to a different chat." = "第一个给机器人发消息的会话会被设为主人；其他所有会话都会被拒绝。重置后可把机器人交给另一个会话。";
+"Only a chat that sends the pairing code can use the bot; everyone else is refused. Reset to hand the bot to a different chat." = "只有发送过配对码的会话可以使用机器人；其他所有会话都会被拒绝。重置后可把机器人交给另一个会话。";
 "The highest-fidelity voice model here, at full precision — best for expressive, long-form narration when you have the RAM to spare." = "这里保真度最高的全精度语音模型 —— 内存充足时最适合富有表现力的长篇朗读。";
 "The icon top-right: start the server, switch models, talk." = "右上角的图标：启动服务器、切换模型、对话。";
 "The lightest voice model — quick to generate speech and clone a voice from a short reference clip, with a small memory footprint." = "最轻的语音模型 —— 快速生成语音，并能从短参考片段克隆声音，内存占用小。";
@@ -1727,6 +1731,7 @@
 "Theme" = "主题";
 "Thinking" = "思考";
 "Thinking · %@" = "思考 · %@";
+"Thinking · %lld tokens" = "思考中 · %lld 个 Token";
 "Thinking…" = "正在思考…";
 "This Mac" = "这台 Mac";
 "This agent can't answer until %@ is on disk. Nothing is downloaded automatically." = "%@ 下载到磁盘之前，这个 Agent 无法作答。不会自动下载任何内容。";
@@ -1961,7 +1966,7 @@
 "mulling" = "反复掂量";
 "name" = "名称";
 "no" = "否";
-"no chat yet (first to message wins)" = "还没有会话（先发消息者胜出）";
+"no chat yet (waiting for the pairing code)" = "还没有会话（等待配对码）";
 "no model is loaded — start the server before opening a %@ session" = "未加载任何模型 —— 请先启动服务器，再打开 %@ 会话";
 "no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry." = "本次会话没有设置工作文件夹 —— 无论哪种模式，Agent 的文件工具始终被限制在一个文件夹内运行。请设置一个工作文件夹（Agent 胶囊上的文件夹图标，或设置 → Agent 沙盒），然后重试。";
 "none" = "无";
@@ -2592,6 +2597,8 @@
 "Lower plays it safe, higher takes more chances. Default 1." = "越低越稳妥，越高越大胆。默认 1。";
 "Require the key on this Mac too" = "这台 Mac 也需要密钥";
 "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you." = "这台 Mac 上的应用也必须提供密钥；本应用及其启动的编程智能体会自动提供。";
+"Allowed web origins" = "允许的网页来源";
+"Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can." = "可以从浏览器调用此服务器的其他网页和应用，用逗号分隔，例如 app://obsidian.md；这台 Mac 上的页面始终可以。";
 "%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server" = "%@ 无法提供此服务器的 API 密钥；请关闭“这台 Mac 也需要密钥”并重启服务器";
 "The edit keeps the picture's shape at about 1 megapixel." = "编辑结果保持原图的宽高比，约 100 万像素。";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 尚未加载。你的下一条消息会先加载它。";
@@ -3093,3 +3100,28 @@
 "Run this command in Terminal with npm installed, then return here to refresh the list." = "请先安装 npm，在终端中运行以下命令，然后回到这里刷新列表。";
 "You can also install the ChatGPT desktop app, which includes Codex." = "也可以安装内置 Codex 的 ChatGPT 桌面应用。";
 "Copy Command" = "复制命令";
+"Pairing code" = "配对码";
+"🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat." = "🔒 请把 MLX-Serve → 设置 → 消息 中显示的配对码发给我，即可将机器人锁定到你的聊天。";
+"Bundled Metal 4 + DFlash2 engine for supported models on M3+ Macs running macOS 26.4+." = "适用于运行 macOS 26.4+ 的 M3 及以上 Mac 的内置 Metal 4 + DFlash2 引擎。";
+"What serves this model; Automatic leaves it to the server. Splash runs supported models on Metal 4 with DFlash2; Neural Engine leaves the GPU free (text only; first load compiles for minutes)." = "运行此模型的后端；“自动”由服务器决定。Splash 在 Metal 4 上配合 DFlash2 运行受支持的模型；神经网络引擎可释放 GPU（仅限文本，首次加载需编译数分钟）。";
+"Resuming…" = "正在继续下载…";
+"%lld rule" = "%lld 条规则";
+"%lld rules" = "%lld 条规则";
+"Invalid" = "无效";
+"Run %@ on Splash?" = "用 Splash 运行 %@？";
+"Splash, a second engine for Apple Silicon, needs the DFlash2 draft model %@ (%@ download).\n\nDraft license: %@.\n\nUntil then this model runs on MLX. Model Settings can switch it back to MLX at any time." = "Splash 是面向 Apple 芯片的第二个引擎，需要 DFlash2 草稿模型 %@（下载 %@）。\n\n草稿模型许可证：%@。\n\n在此之前，该模型运行在 MLX 上。可随时在模型设置中切换回 MLX。";
+"Keep MLX" = "继续用 MLX";
+
+/* Recommended models, v27.1.1 */
+"Qwen's newest, in 13 GB" = "Qwen 最新模型，仅需 13 GB";
+"Qwen's newest generation: a mixture-of-experts model that wakes only 3 billion of its 35 billion parameters per word and holds about a million words of context. This compact build runs on the Sushi engine and needs about 13 GB of memory, so it wants a Mac with 24 GB. A 54 GB download, most of it a lookup table read from disk. Text only: no image input on this engine yet." = "Qwen 最新一代模型：专家混合（MoE）结构，350 亿参数中每个词只唤醒 30 亿，可容纳约一百万词的上下文。这个压缩版本运行在 Sushi 引擎上，需要约 13 GB 内存，适合 24 GB 的 Mac。下载量 54 GB，大部分是运行时从磁盘读取的查找表。仅支持文本：此引擎暂不支持图像输入。";
+"Mistral's newest, in 26 GB" = "Mistral 最新模型，仅需 26 GB";
+"Mistral's newest model, waking about 7 billion of its 95 billion parameters per word, packed to 2 bits for the Sushi engine. Strong at coding, agent work and reasoning, with about a million words of context. About 26 GB in memory and a 29 GB download, so it wants a Mac with 36 GB of memory. Text only: no image input on this engine yet." = "Mistral 最新模型，950 亿参数中每个词只唤醒约 70 亿，并压缩到 2 比特供 Sushi 引擎运行。擅长编程、智能体任务和推理，可容纳约一百万词的上下文。内存约 26 GB，下载 29 GB，适合 36 GB 的 Mac。仅支持文本：此引擎暂不支持图像输入。";
+"Mistral's smartest small model" = "Mistral 最聪明的小模型";
+"Mistral's newest model: 95 billion parameters, of which it wakes only about 7 billion per word (mixture of experts), so it answers quickly for its size. Strong at coding, agent work and reasoning, it reads images and holds about a million words of context. This build keeps about 52 GB in memory (a 57 GB download), so it wants a Mac with 96 GB of memory." = "Mistral 最新模型：950 亿参数，每个词只唤醒约 70 亿（专家混合），因此以它的体量来说回答很快。擅长编程、智能体任务和推理，能看图，可容纳约一百万词的上下文。这个版本在内存中占用约 52 GB（下载 57 GB），适合 96 GB 的 Mac。";
+"Meta's 30B, sees images" = "Meta 的 30B，能看图";
+"Meta's 30-billion-parameter model in its own 4-bit build: a strong all-rounder for chat and code that reads images too. About 17 GB in memory and a 16 GB download, and it wants a Mac with 36 GB of memory. On an M3 or newer Mac the app can add a small drafting helper (a separate 5.5 GB download) that makes it answer faster." = "Meta 的 300 亿参数模型，采用官方 4 比特版本：聊天和编程都很全面，也能看图。内存约 17 GB，下载 16 GB，适合 36 GB 的 Mac。在 M3 及更新的 Mac 上，应用可以添加一个小型草稿助手（另需下载 5.5 GB），让它回答得更快。";
+"Smartest, resident on 256 GB" = "最聪明，可常驻 256 GB";
+"DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek 最新的前沿模型，压缩到 2.7 比特供 Sushi 引擎运行，权重可常驻 256 GB 的 Mac，适合顶级推理、编程和智能体任务。下载 400 GB，约一半是运行时从磁盘读取的查找表。仅支持文本：此引擎暂不支持图像输入。";
+"The full weights, for 512 GB" = "完整权重，适合 512 GB";
+"DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek 最新的前沿模型，按发布原样提供，未做任何压缩：这是本应用能给出的最佳回答。约 290 GB 常驻内存，下载 512 GB，需要 512 GB 内存和高速内置 SSD 的 Mac。";

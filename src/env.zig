@@ -298,6 +298,8 @@ pub const vars = struct {
     pub const CUDA_HOME: Var = .{ .kind = .public, .type = .text, .default = "/usr/local/cuda or /opt/cuda when present", .owner = "mlx", .since = "26.10.2", .doc = "CUDA toolkit root for MLX's JIT on Linux; exported when unset" };
     pub const CUDA_PATH: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "mlx", .since = "26.10.2", .doc = "Windows CUDA toolkit: its bin goes first on PATH, and it counts as CUDA_HOME" };
     pub const HF_ENDPOINT: Var = .{ .kind = .public, .type = .text, .default = "https://huggingface.co", .owner = "sdk/util", .since = "26.11.3", .doc = "hub base URL for `pull` and every model download (a mirror such as https://hf-mirror.com); HF_TOKEN is sent to it" };
+    pub const HF_HOME: Var = .{ .kind = .public, .type = .text, .default = "~/.cache/huggingface", .owner = "engines/splash", .since = "26.12.7", .doc = "Hugging Face home: its hub/ cache is searched for Splash's DFlash2 drafts" };
+    pub const HF_HUB_CACHE: Var = .{ .kind = .public, .type = .text, .default = "$HF_HOME/hub", .owner = "engines/splash", .since = "26.12.7", .doc = "Hugging Face hub cache searched for Splash's DFlash2 drafts" };
     pub const HF_TOKEN: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "host/cli", .since = "26.7.1", .doc = "Hugging Face token sent by `pull`" };
     pub const HOME: Var = .{ .kind = .public, .type = .text, .default = "/tmp where a caller needs one", .owner = "host", .since = "-", .doc = "the user's home: ~/.mlx-serve (models, settings, logs, caches)" };
     pub const HY3D_PAINT_DIR: Var = .{ .kind = .public, .type = .text, .default = "the pack's paint/ dir", .owner = "host/media_jobs", .since = "26.7.2", .doc = "Hunyuan3D paint-stage model dir override (absolute, with a config.json)" };
@@ -326,6 +328,7 @@ pub const vars = struct {
     pub const MLX_SERVE_RAW_DUMP_FILE: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = "host/api", .since = "26.7.2", .doc = "path: append every tools request's full pre-parse text (debug log level)" };
     pub const MLX_SERVE_ROUND_COST_PERSIST: Var = .{ .kind = .public, .type = .flag, .default = "off", .owner = "engines/mlx/spec", .since = "26.8.10", .doc = "=1: persist the measured round-cost table" };
     pub const MLX_SERVE_SSD_WRITE_THROUGH: Var = .{ .kind = .public, .type = .flag, .default = "writeThroughEnabledFromEnv(null)", .owner = "engines/mlx", .since = "26.9.2", .doc = "SSD tier write-through at commit" };
+    pub const MLX_SERVE_VALKEY_PASSWORD: Var = .{ .kind = .public, .type = .text, .default = "unset (no AUTH unless the endpoint carries one)", .owner = "engines/mlx/cache", .since = "unreleased", .doc = "password for --prefix-cache-valkey so credentials stay out of argv" };
     pub const MLX_SERVE_WIRED: Var = .{ .kind = .public, .type = .text, .default = "the default policy", .owner = "mlx", .since = "26.7.12", .doc = "Metal wired-memory policy" };
     pub const PATH: Var = .{ .kind = .public, .type = .text, .default = "empty", .owner = "mlx", .since = "-", .doc = "executable search path; Windows CUDA prepends its bin" };
     pub const SHELL: Var = .{ .kind = .public, .type = .text, .default = "bash or zsh by platform", .owner = "host/launch", .since = "-", .doc = "login shell for `launch`" };

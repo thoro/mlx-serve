@@ -681,6 +681,7 @@ class AppState: ObservableObject {
             opts.save()
         }
         opts.migrateLegacyPrefixCacheMem()
+        opts.migrateLegacyHostDefault()
         opts.save()
         self.serverOptions = opts
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")
@@ -699,6 +700,11 @@ class AppState: ObservableObject {
                 self.localModels = marked
                 self.repairModelSelection()
             }
+            .store(in: &cancellables)
+        // A model on MLX only for want of its Splash draft asks once. A turn later: the alert is modal.
+        server.$allModels
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] rows in self?.offerSplashDraft(rows: rows) }
             .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
         // observe AppState, not the store, so a newly created or renamed agent
@@ -724,6 +730,20 @@ class AppState: ObservableObject {
             }
         }
         loadChatHistory()
+        // Edits, revision picks, toggles and folder picks write `chatSessions` without saving:
+        // save once any change settles (the store writes only what differs), so a crash keeps it.
+        $chatSessions.dropFirst()
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.saveChatHistory() }
+            .store(in: &cancellables)
+        // A quit mid-turn ends it as Stop does, and keeps the transcript.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.chatEngine.stop()
+                self?.saveChatHistory()
+            }
+        }
         // Start background task scheduling (catch-up + timer arming). Notifications
         // route back here to resume paused runs / deep-link into the Tasks window.
         TaskNotifier.shared.appState = self
@@ -904,6 +924,14 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Awaited variant for polling loops so a scan slower than the poll interval finishes
+    /// and publishes before the next tick starts.
+    func refreshModelsAndWait() async {
+        await libraryRefresher.refreshAndWait(inputs: downloads.scanInputs()) { [weak self] models in
+            self?.adoptDiscoveredModels(models)
+        }
+    }
+
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
         scannedModels = models
         localModels = LocalModel.withServedModalities(models, rows: server.allModels)
@@ -1061,6 +1089,64 @@ class AppState: ObservableObject {
             return selectedModelPath == path && server.lanChatModelId == nil
         } catch {
             return false
+        }
+    }
+
+    // MARK: - Splash draft
+
+    /// The question and the download; tests stand in for both.
+    var askForSplashDraft: @MainActor (String, SplashDraftOffer) -> Bool = { SplashDraftOffer.ask(model: $0, offer: $1) }
+    lazy var fetchSplashDraft: @MainActor (DrafterGem, @escaping @MainActor (Bool) -> Void) -> Void = { [unowned self] gem, done in
+        self.downloads.startGem(gem, modelDir: "", onFinish: done)
+    }
+    static let declinedSplashDraftsKey = "declinedSplashDrafts"
+    /// Asked this run, so a row still lacking its draft (downloading, or the download failed) does not ask again.
+    private var askedSplashDrafts: Set<String> = []
+
+    /// "Keep MLX" is remembered per model.
+    func offerSplashDraft(rows: [ModelInfo]) {
+        let declined = Set(UserDefaults.standard.stringArray(forKey: Self.declinedSplashDraftsKey) ?? [])
+        guard let row = SplashDraftOffer.row(toAskAbout: rows, skipping: declined.union(askedSplashDrafts)),
+              let offer = row.splashDraft, !downloads.isFetchingGem(offer.gem) else { return }
+        askedSplashDrafts.insert(row.name)
+        guard askForSplashDraft(row.name, offer) else {
+            UserDefaults.standard.set(declined.union([row.name]).sorted(), forKey: Self.declinedSplashDraftsKey)
+            return
+        }
+        fetchSplashDraft(offer.gem) { [weak self] ok in
+            if ok { Task { await self?.reloadOntoSplash(row.name) } }
+        }
+    }
+
+    /// What a reload onto Splash takes for the model the server calls `name`.
+    func splashReload(_ name: String) -> (plan: ModelSettingsApply.Plan, path: String) {
+        let rows = server.allModels
+        let path = localModels.first { ModelSettingsApply.row(for: $0.path, name: $0.name, in: rows)?.name == name }?.path ?? name
+        return (ModelSettingsApply.plan(serverRunning: server.status == .running,
+                                        loaded: rows.first { $0.name == name }?.loaded ?? false,
+                                        isStartupModel: server.currentModelPath == path), path)
+    }
+
+    /// The server picks an engine at load, so a resident model is loaded again, once no reply is being written.
+    private func reloadOntoSplash(_ name: String) async {
+        for await busy in chatEngine.$isGenerating.values where !busy { break }
+        let (plan, path) = splashReload(name)
+        try? await apply(plan, resident: name, path: path)
+    }
+
+    /// Make a change to what a load reads take effect, as `ModelSettingsApply.plan` decided.
+    func apply(_ plan: ModelSettingsApply.Plan, resident: String, path: String) async throws {
+        switch plan {
+        case .saveOnly:
+            break
+        case .refresh:
+            await server.refreshModels()
+        case .restart:
+            server.stop()
+            server.start(modelPath: selectedModelPath, options: serverOptions)
+        case .reload:
+            try await server.unloadModel(id: resident)
+            _ = try await server.loadModel(id: path, setDefault: path == selectedModelPath)
         }
     }
 

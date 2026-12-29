@@ -24,6 +24,8 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const served_media = @import("../media_jobs/plugin/served.zig");
 const modality = @import("modality.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const engine_abi = @import("../../abi/engine.zig");
+const sushi = @import("../engines/sushi.zig");
 const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
@@ -46,6 +48,31 @@ pub fn requiredMediaMarker(model_type: []const u8) ?[]const u8 {
     return null;
 }
 
+/// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
+pub const PULL_MARKER = ".pull-incomplete";
+
+/// A file still only `.partial`, or `pull`'s marker over missing weights. The marker alone proves nothing:
+/// the app finishes a cut pull and leaves it behind.
+pub fn halfPulled(io: std.Io, dir: std.Io.Dir) bool {
+    var weights: u32 = 0;
+    var shards: u32 = 0; // the N of `model-00001-of-N.safetensors`
+    var folders = false; // a media pack's weights sit in them, out of sight here
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .directory and entry.name[0] != '.') {
+            folders = true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".partial")) |final| {
+            _ = dir.statFile(io, final, .{}) catch return true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".safetensors")) |stem| {
+            weights += 1;
+            const of = std.mem.lastIndexOf(u8, stem, "-of-") orelse continue;
+            shards = @max(shards, std.fmt.parseInt(u32, stem[of + "-of-".len ..], 10) catch 0);
+        }
+    }
+    _ = dir.statFile(io, PULL_MARKER, .{}) catch return false;
+    return weights < shards or (weights == 0 and !folders);
+}
+
 /// Models a transcription leans on that serve no request of their own: the
 /// forced aligner and the speaker diarizer.
 pub fn isTranscriptionCompanion(model_type: []const u8) bool {
@@ -57,7 +84,7 @@ pub fn isMediaModelType(model_type: []const u8) bool {
 }
 
 /// A registered plugin claims `model_type` (with optional config bytes and pack dir for `.by_marker` claims).
-fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
+pub fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
     if (isMediaModelType(model_type)) return true;
     for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .of(config_json), dir) != .no) return true;
     return false;
@@ -114,16 +141,18 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     const declared: []const u8 = sdk_plugin.modelTypeFromObject(root);
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
+    const fs: FsPackDir = .{ .io = io, .root = sub };
+    const pd = fs.packDir();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = pbuf[0 .. sub.realPath(io, &pbuf) catch return .missing_or_unparseable];
     // An engine plugin's model is its own: no MLX check applies.
-    if (outside_plugins.engineFor(entry_name) != null or @import("../engines/sushi.zig").claims(root)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
+    if (outside_plugins.engineFor(entry_name) != null or sushi.servesConfig(abs, root, bytes, &pd)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     // The DFlash contract outranks model_type: v1 assistants at least carry a
     // `*_assistant` suffix, but a DFlash2 sidecar is config-indistinguishable
     // from its trunk family without this probe (one predicate, shared with
     // the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
     if (declared.len == 0) return .missing_or_unparseable;
-    const fs: FsPackDir = .{ .io = io, .root = sub };
-    const pd = fs.packDir();
     const outside_win = outside_plugins.winner(declared, bytes, &pd) != null;
     if (!isSupportedModelTypeWith(declared, bytes, &pd) and !outside_win) {
         const dup = allocator.dupe(u8, declared) catch return .missing_or_unparseable;
@@ -606,6 +635,13 @@ fn tryAddModel(
     };
     errdefer if (model_type.len > 0) allocator.free(model_type);
 
+    // A GGUF repo lists by its finished files: a cut second quant leaves the first one servable.
+    if (!std.mem.eql(u8, model_type, "gguf") and halfPulled(io, sub)) {
+        log.info("[discovery] skip {s}: unfinished download (pull it again to resume)", .{name});
+        allocator.free(model_type);
+        return true;
+    }
+
     // An incomplete media pack stays invisible, like any half-pulled
     // download (see `requiredMediaMarker`).
     if (requiredMediaMarker(model_type)) |marker| {
@@ -989,6 +1025,13 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.has_speech = st.speaks;
 }
 
+/// A row offers what the staged Sushi takes, not all its pack's config names: images once the engine lays them out.
+fn limitToSushi(meta: *StubMeta, engine: ?*const engine_abi.Engine) void {
+    meta.has_vision = meta.has_vision and engine != null and engine.?.media_rows != null;
+    meta.has_video = false;
+    meta.has_audio = false;
+}
+
 /// Read `StubMeta` for the model directory at `abs_path` (config.json + a
 /// chat-template-presence check). Best-effort: any I/O / parse failure yields
 /// `.found=false`. `/v1/models` asks through `stub_cache.zig`, which keeps the
@@ -1017,6 +1060,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     const plugin_stub = mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes);
     if (plugin_stub) |p| applyServedStub(&meta, p);
+    if (sushi.serves(trimmed)) limitToSushi(&meta, sushi.table());
     if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed, meta.experts_stream_prefetch);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
@@ -2241,6 +2285,41 @@ test "discovery skips an incomplete media pack (media model_type without its mar
     try testing.expectEqualStrings("ddalcu/h3-complete", result.models[0].id);
 }
 
+test "discovery skips a half-pulled checkpoint" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const files = [_][]const u8{
+        // `pull` cut in its only weight file, between two shards, and an app download cut in its second shard.
+        "org/pull-cut/.pull-incomplete", "org/pull-cut/model.safetensors.partial",
+        "org/pull-between/.pull-incomplete", "org/pull-between/model-00001-of-00002.safetensors",
+        "org/app-cut/model-00001-of-00002.safetensors", "org/app-cut/model-00002-of-00002.safetensors.partial",
+        // Still whole: a cut `pull` the app then finished (its marker stays), a file fetched again beside its
+        // finished copy, and a GGUF whose second quant was cut.
+        "org/app-finished/.pull-incomplete", "org/app-finished/model-00001-of-00002.safetensors",
+        "org/app-finished/model-00002-of-00002.safetensors",
+        "org/media-finished/.pull-incomplete", "org/media-finished/transformer/model.safetensors",
+        "org/refetch/model.safetensors", "org/refetch/model.safetensors.partial",
+        "org/gguf/.pull-incomplete", "org/gguf/m-Q4_K_M.gguf", "org/gguf/m-Q8_0.gguf.partial",
+    };
+    for (files) |f| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(f).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "0123" });
+        var cfg: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cfg, "{s}/config.json", .{std.fs.path.dirname(f).?}), .data = "{\"model_type\":\"qwen3\"}" });
+    }
+
+    var result = try discoverModelsInDir(io, testing.allocator, tmp.dir, "/root");
+    defer result.deinit();
+
+    try testing.expectEqual(@as(usize, 4), result.models.len);
+    try testing.expectEqualStrings("org/app-finished", result.models[0].id);
+    try testing.expectEqualStrings("org/gguf", result.models[1].id);
+    try testing.expectEqualStrings("org/media-finished", result.models[2].id);
+    try testing.expectEqualStrings("org/refetch", result.models[3].id);
+}
+
 test "probeModelDir refuses an incomplete media pack by name" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -2517,6 +2596,26 @@ test "discoverModels finds a split quant in its quant folder, and an org folder 
     try testing.expectEqualStrings("gguf", result.models[0].model_type);
     try testing.expectEqual(@as(?u64, 10), result.models[0].bytes_on_disk);
     try testing.expectEqualStrings("org2/flat-GGUF", result.models[1].id);
+}
+
+test "an unloaded Sushi row offers images only when its engine lays them out, and never video" {
+    const json = "{\"model_type\":\"qwen4_moe\",\"vision_config\":{},\"video_token_id\":7}";
+    var t = @import("../../testing/fake_engine.zig").host_gpu_thread;
+    t.media_rows = struct {
+        fn rows(_: *anyopaque, _: *const engine_abi.Media) callconv(.c) u32 {
+            return 1;
+        }
+    }.rows;
+    var with = parseStubMeta(testing.allocator, json, true);
+    limitToSushi(&with, &t);
+    try testing.expect(with.has_vision and !with.has_video);
+    t.media_rows = null;
+    for ([_]?*const engine_abi.Engine{ &t, null }) |engine| {
+        var without = parseStubMeta(testing.allocator, json, true);
+        try testing.expect(without.has_vision and without.has_video);
+        limitToSushi(&without, engine);
+        try testing.expect(!without.has_vision and !without.has_video);
+    }
 }
 
 test "parseStubMeta: detects Mistral raw params.json vision_encoder and multimodal.vision_encoder_args" {

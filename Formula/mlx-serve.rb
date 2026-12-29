@@ -15,7 +15,7 @@ class MlxServe < Formula
     # Apache-2.0 section 4 wants the license text and the NOTICE attributions to
     # reach whoever receives the binary, and the binary links Apache-2.0 Metal
     # kernels. Guarded so an older tarball still installs.
-    %w[LICENSE LICENSE-APACHE-2.0 NOTICE].each do |f|
+    %w[LICENSE LICENSE-APACHE-2.0 NOTICE SPLASH-LICENSE SPLASH-THIRD_PARTY_NOTICES].each do |f|
       doc.install f if File.exist?(f)
     end
 
@@ -51,6 +51,9 @@ class MlxServe < Formula
              "#{libexec}/libllama.dylib",
              "#{bin}/mlx-serve"
     end
+
+    # Sushi's engine is dlopened as @rpath/libsushi_engine.dylib, which -change cannot repoint.
+    system "install_name_tool", "-add_rpath", libexec.to_s, "#{bin}/mlx-serve"
 
     # Re-sign after rpath patching (hardened runtime invalidates on modification)
     system "codesign", "--force", "--sign", "-", "#{libexec}/libmlxc.dylib"

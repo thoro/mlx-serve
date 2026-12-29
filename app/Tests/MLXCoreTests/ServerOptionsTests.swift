@@ -20,7 +20,7 @@ final class ServerOptionsTests: XCTestCase {
         // Always present.
         XCTAssertEqual(args.first, "--serve")
         XCTAssertTrue(contains(args, flag: "--port", value: "11234"))
-        XCTAssertTrue(contains(args, flag: "--host", value: "0.0.0.0"))
+        XCTAssertTrue(contains(args, flag: "--host", value: "127.0.0.1"))
         XCTAssertTrue(contains(args, flag: "--log-level", value: "info"))
         // Default `ctxSize == 0` means "Auto" — server picks the memory-bounded
         // safe ceiling at startup. The CLI flag is omitted entirely in that
@@ -316,6 +316,54 @@ final class ServerOptionsTests: XCTestCase {
                                flag: "--prefix-cache-mem", value: "2GB"))
     }
 
+    func testServerListensOnThisMacOnlyUnlessSomethingOpensIt() {
+        var o = ServerOptions()
+        func bound() -> String {
+            let args = o.toCLIArgs()
+            return args[args.firstIndex(of: "--host")! + 1]
+        }
+        o.host = "  "
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.apiKey = "secret"
+        XCTAssertEqual(bound(), "127.0.0.1", "a key does not open the port")
+        o.host = "0.0.0.0"
+        XCTAssertEqual(bound(), "0.0.0.0")
+
+        // Sharing models needs the network; a switch with nothing to share does not.
+        o.host = "127.0.0.1"
+        o.lanShareEnabled = true
+        o.lanShareAll = false
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.lanSharedModels = ["org/model"]
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.host = "192.168.1.20"
+        XCTAssertEqual(bound(), "192.168.1.20")
+        o.host = "localhost"
+        o.lanSharedModels = []
+        o.lanShareAll = true
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.lanShareEnabled = false
+        o.lanDiscoverEnabled = true
+        XCTAssertEqual(bound(), "localhost")
+    }
+
+    /// Every launch saved the old default, so it moves to this Mac once; a later "0.0.0.0" stays.
+    func testLegacyHostDefaultMovesToThisMacOnce() throws {
+        let defaults = UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!
+        var opts = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"host":"0.0.0.0"}"#.utf8))
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "127.0.0.1")
+
+        opts.host = "0.0.0.0"
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "0.0.0.0")
+
+        var specific = ServerOptions()
+        specific.host = "192.168.1.20"
+        specific.migrateLegacyHostDefault(UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!)
+        XCTAssertEqual(specific.host, "192.168.1.20")
+    }
+
     func testHighConcurrencySettingsSurviveReloadAndLaunch() throws {
         var opts = ServerOptions()
         opts.maxConcurrent = ServerOptions.concurrentRequestRange.upperBound
@@ -426,6 +474,19 @@ final class ServerOptionsTests: XCTestCase {
         var keyless = ServerOptions()
         keyless.apiKeyStrict = true
         XCTAssertTrue(ServerOptions().serverLaunchEquals(keyless), "strict without a key changes no launch")
+    }
+
+    func testAllowedOriginsArePassedOnlyWhenSetAndPersist() throws {
+        var o = ServerOptions()
+        o.allowOrigins = "  "
+        XCTAssertFalse(o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--allow-origins"))
+        o.allowOrigins = " app://obsidian.md, https://a.example "
+        let args = o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let value = args.firstIndex(of: "--allow-origins").map { args[$0 + 1] }
+        XCTAssertEqual(value, "app://obsidian.md, https://a.example")
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(o), "a new list needs a restart")
+        let stored = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(o))
+        XCTAssertEqual(stored.allowOrigins, o.allowOrigins)
     }
 
     func testServerLaunchEqualsCoversNewFields() {
@@ -732,6 +793,25 @@ extension ServerOptionsTests {
         var opts = ServerOptions()
         opts.mlxGguf = true
         XCTAssertTrue(opts.toCLIArgs().contains("--mlx-gguf"))
+    }
+
+    func testSplashDefaultsOnAndEmitsNoSplashWhenOff() throws {
+        // Mirrors main.zig `launch().splash = true`: default omits the flag; turning off emits `--no-splash`.
+        XCTAssertTrue(ServerOptions().enableSplash)
+        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--no-splash"))
+        var opts = ServerOptions()
+        opts.enableSplash = false
+        XCTAssertTrue(opts.toCLIArgs().contains("--no-splash"))
+        let data = try JSONEncoder().encode(opts)
+        let decoded = try JSONDecoder().decode(ServerOptions.self, from: data)
+        XCTAssertFalse(decoded.enableSplash)
+
+        let info = ModelInfo(name: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", quantBits: 4, layers: 40,
+                             hiddenSize: 2048, vocabSize: 248320, contextLength: 1048576,
+                             modelMaxTokens: 1048576, engineName: "splash")
+        XCTAssertEqual(info.engine, .splash)
+        XCTAssertEqual(info.engineBadge, "Splash")
+        XCTAssertFalse(ServerEngine.splash.isMlxPath)
     }
 
     func testAStaleSsdStreamingKeyStillDecodes() throws {

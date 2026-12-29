@@ -91,8 +91,9 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     beginModulePrompt(slot, binding, slot.full_prompt, n) catch |err| {
         if (n == 0) return err;
         if (binding.peer) |p| if (p.failed) return err;
+        const passing = kv_disk_cache.restoreFailurePassing(err, had_error);
         mlx.dropLatchedErrorUnless(had_error);
-        if (selected) |match| if (match.source == .disk) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
+        if (selected) |match| if (match.source == .disk and !passing) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         n = 0;
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
     };
@@ -224,7 +225,11 @@ fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts:
 fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) usize {
     if (match.source == .ram and match.cut > 0) return slot.prefix_cache.?.restoreModuleCut(binding, match.entry_id, id, match.cut);
     if (match.source == .ram) return slot.prefix_cache.?.restoreModule(binding, match.entry_id, id);
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
     const restored = restoreDiskModule(sch, slot, binding, match, id) catch |err| {
+        // Asked while the latch still stands: a passing failure keeps the record.
+        if (!kv_disk_cache.restoreFailurePassing(err, had_error)) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         log.warn("[disk-cache] module import id={d} failed: {s}; prefilling cold\n", .{ match.disk_id, @errorName(err) });
         return 0;
     };
@@ -248,9 +253,6 @@ pub const ModuleImportProbe = struct {
 fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) !bool {
     const hc = slot.prefix_cache orelse return false;
     const d = if (hc.disk) |*disk| disk else return false;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    errdefer d.retireModule(match.disk_id);
     const header = try d.readModuleHeader(match.disk_id);
     defer d.allocator.free(header);
     var peak: u64 = 0;
@@ -475,7 +477,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually
@@ -513,7 +515,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
                 @intFromPtr(slot),
-                slot.skip_prefix_cache or slot.cache_variant != 0,
+                slot.skip_prefix_cache,
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
@@ -559,7 +561,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // own: the restore covered less than the pre-filter peeked (SSD tier, lien, QSA gap, a checkout
     // taken meanwhile). Nothing has been forwarded yet, so hand the entry back and let it wait.
     if (slot.boundary_max_tail) |max_tail| if (prefill_tokens.len > max_tail) {
-        resetRestoredSlot(slot);
+        resetRestoredSlot(slot, "tail over the boundary limit");
         return error.BoundaryTailTooLarge;
     };
 
@@ -896,6 +898,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
+            .has_company = (scheduler_mod.liveDecodingCount(sch) + liveStreams(sch)) > 0,
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }

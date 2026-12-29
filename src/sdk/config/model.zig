@@ -11,6 +11,8 @@ const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const fractional_q4 = @import("../quant/fractional_q4.zig");
+const quant_config = @import("quantization_config.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
 const model_settings = @import("../../host/registry/model_settings.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
@@ -142,20 +144,7 @@ pub const Qwen4NormConvention = enum { delta, folded };
 
 pub const Llama3Rope = @import("../blocks/rope/rope.zig").Llama3Rope;
 
-/// `thinker_config.audio_config` of a Qwen3-ASR pack (mlx-audio's `AudioEncoderConfig`).
-pub const QwenAudioConfig = struct {
-    d_model: u32 = 1024,
-    layers: u32 = 24,
-    heads: u32 = 16,
-    ffn: u32 = 4096,
-    mel_bins: u32 = 128,
-    downsample: u32 = 480,
-    /// Half a conv chunk in mel frames.
-    n_window: u32 = 50,
-    /// Attention window in mel frames.
-    n_window_infer: u32 = 800,
-    output_dim: u32 = 2048,
-};
+pub const QwenAudioConfig = @import("qwen_audio.zig").QwenAudioConfig;
 
 /// Qwen3-ForcedAligner: the trunk's head classifies each `<timestamp>` row
 /// into steps of `step_ms` (src/plugins/qwen3_asr/forced_align.zig).
@@ -558,6 +547,8 @@ pub const ModelConfig = struct {
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
     ane_override: ?bool = null,
+    /// The model's `engine` setting for Splash: `true` forces Splash, `false` disables it; null follows `--no-splash`.
+    splash_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
     /// The model's `prefix_cache_mem` setting in bytes; null = `--prefix-cache-mem`. `followCacheSettings` moves it on a
@@ -1113,6 +1104,12 @@ pub const ModelConfig = struct {
     /// Recurrent (SSM / conv) layers beside attention: a cached state restores only at a checkpoint.
     pub fn hasSsmLayers(self: *const ModelConfig) bool {
         return self.has_hybrid_layers or self.full_attention_interval > 0;
+    }
+
+    /// Meta's packed INT4 (the plugin names it): the load repacks it into affine triples.
+    pub fn packedQ4(self: *const ModelConfig) bool {
+        const b = self.plugin orelse return false;
+        return std.mem.eql(u8, b.parsed.weights.quant_layout.slice(), fractional_q4.method);
     }
 
     /// Sliding layers cache a bounded ring of rows, as mlx-lm's `RotatingKVCache`, not every token:
@@ -2779,6 +2776,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         config.quant_group_size = 16;
         config.quant_mode = .nvfp4;
     }
+    if (quant_config.packedQ4(outer)) {
+        config.quant_bits = 4;
+        config.quant_group_size = fractional_q4.group_size;
+    }
 
     // EOS tokens
     if (jsonField(root, "eos_token_id")) |v| {
@@ -2892,6 +2893,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     if (jsonField(root, "image_token_index")) |v| {
         if (v == .integer and config.image_token_id == 0) config.image_token_id = try jsonU32(v);
     }
+    // Raw Mistral `params.json` keeps it in the tower's block.
+    if (jsonField(root, "vision_encoder")) |ve| if (ve == .object and config.image_token_id == 0) {
+        if (jsonField(ve.object, "image_token_id")) |v| if (v == .integer) {
+            config.image_token_id = try jsonU32(v);
+        };
+    };
     if (jsonField(root, "boi_token_id")) |v| {
         if (v == .integer) config.boi_token_id = try jsonU32(v);
     }
@@ -4977,6 +4984,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
     if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
+    if (config.packedQ4()) try fractional_q4.adapt(&weights);
     if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {
@@ -10406,6 +10414,13 @@ test "parseConfigWith: raw Mistral 5 params.json without model_type hands off to
     try std.testing.expectEqual(@as(u32, 10), cfg.num_experts_per_tok);
     try std.testing.expectEqual(@as(?f32, 1.0), cfg.gen_temperature);
     try std.testing.expect(cfg.plugin != null);
+}
+
+test "parseConfigFromJson: the image token of a raw Mistral params.json, whose tower block names it" {
+    const a = std.testing.allocator;
+    var cfg = try parseConfigFromJson(a, "{\"dim\":3072,\"vocab_size\":262144,\"hybrid_layer_pattern\":\"M-\",\"gdp\":{},\"vision_encoder\":{\"image_token_id\":10}}");
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(@as(u32, 10), cfg.image_token_id);
 }
 
 fn writeRankWeight(dir: std.Io.Dir, file: []const u8, comptime name: []const u8, cut: bool) !void {

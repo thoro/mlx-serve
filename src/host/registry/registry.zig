@@ -155,6 +155,12 @@ pub const ReasoningMarker = struct {
 };
 
 pub const LoadedModel = struct {
+    pub const RemoteCacheMeta = struct {
+        layout_key: u64,
+        settings_key: u64,
+        module_owned: bool,
+    };
+
     allocator: std.mem.Allocator,
 
     /// Identifier exposed via `/v1/models` and the request `model` field.
@@ -174,6 +180,8 @@ pub const LoadedModel = struct {
     config_digest_state: std.atomic.Value(u8) = .init(0),
     /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
     pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
+    /// Namespace keys for `valkey_tier`, captured at load before the entry is marked ready.
+    remote_cache_meta: ?RemoteCacheMeta = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
     /// pre-load eviction estimates so we don't oversubscribe wired memory.
     bytes_on_disk: ?u64,
@@ -182,6 +190,9 @@ pub const LoadedModel = struct {
     /// arch-derived capabilities — e.g. "bert" → embeddings — while the
     /// entry is still an `.unloaded` stub.
     arch_hint: []const u8,
+
+    discovered: bool = false,
+    retired_next: ?*LoadedModel = null,
 
     // ── Mlx-allocating state. Non-null iff state == .ready (or transitioning
     //    out of .ready via eviction). Owned by this entry; freed in deinit.
@@ -258,6 +269,8 @@ pub const LoadedModel = struct {
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
     /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
     engines: ?u8 = null,
+    /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
+    splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
     /// A media pack served through its plugin table (`media_jobs/plugin/served.zig`), whatever its modality. When
     /// non-null the MLX/llama fields stay null; freed FIRST in deinit/unloadResident (it owns the bulk of the GPU
@@ -279,6 +292,9 @@ pub const LoadedModel = struct {
     /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
     /// explicit unload still does.
     keep_resident: bool = false,
+    /// The model-settings.json version the last load attempt started under: a failed load is tried again once the file
+    /// changes, as the setting that refused it may be fixed.
+    settings_seen: u32 = 0,
     /// `followCacheSettings`' place in the edits of `prefix_cache_mem`. Inference thread only.
     cache_mem_seen: u32 = 0,
     /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
@@ -311,6 +327,8 @@ pub const LoadedModel = struct {
     cache_leaves: std.atomic.Value(u64) = .init(0),
     /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
     load_yields: bool = false,
+    /// Set by the load gate for a second engine's pack bigger than the memory cap: the cap never refuses it.
+    load_streams: bool = false,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -381,6 +399,11 @@ pub const LoadedModel = struct {
     /// Served by an engine that is not MLX (no Transformer, no MLX memory).
     pub fn engineBacked(self: *const LoadedModel) bool {
         return self.engine != null;
+    }
+
+    /// The engine beside MLX serving it; null on MLX.
+    pub fn engineKind(self: *const LoadedModel) ?@import("../engines/served.zig").Kind {
+        return if (self.engine) |e| e.kind else null;
     }
 
     /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
@@ -502,7 +525,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -558,6 +580,10 @@ pub const ModelRegistry = struct {
     /// guaranteed; snapshot sorts by `last_used_ns` desc for stable output.
     entries: std.StringHashMap(*LoadedModel),
 
+    // Requests can borrow entry pointers and ids until shutdown.
+    retired: ?*LoadedModel = null,
+    rescan_mutex: std.Io.Mutex = .init,
+
     /// Default model id used when a request doesn't specify `model` (or
     /// specifies the literal "mlx-serve"). Borrowed from the corresponding
     /// entry's `id`; valid for the registry's lifetime.
@@ -575,8 +601,8 @@ pub const ModelRegistry = struct {
     /// refcount == 0 whose `last_used_ms` is older than this window. Read
     /// there, not here — the registry only carries the setting.
     idle_evict_secs: ?u32,
-    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident`; null = a pin
-    /// changes only at a load.
+    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident` and to retry a
+    /// failed load after an edit; null = a pin changes only at a load, a failure stays until a rescan.
     pin_settings: ?*model_settings.Cache = null,
 
     mutex: std.Io.Mutex,
@@ -644,7 +670,8 @@ pub const ModelRegistry = struct {
         if (discovery) |d| {
             errdefer self.deinitInternal();
             for (d.models) |m| {
-                _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                stub.discovered = true;
             }
         }
 
@@ -667,6 +694,12 @@ pub const ModelRegistry = struct {
             self.allocator.destroy(entry);
         }
         self.entries.deinit();
+        while (self.retired) |entry| {
+            self.retired = entry.retired_next;
+            entry.deinit();
+            self.allocator.destroy(entry);
+        }
+
         if (self.discovery) |*d| d.deinit();
     }
 
@@ -838,17 +871,44 @@ pub const ModelRegistry = struct {
         return null;
     }
 
-    /// Re-run discovery over the roots the server booted with and absorb NEW
-    /// dirs as `.unloaded` stubs (`POST /v1/models/rescan` — the Model
-    /// Browser downloads models while the server runs, and a boot-only scan
-    /// can't see them). An id or path already registered wins (first-wins,
-    /// like boot) and live entries are never re-pointed or removed; a failed
-    /// load still found on disk goes back to `.unloaded` so the next load
-    /// re-reads its dir. Returns the number of stubs added. No roots (a
-    /// `--model`-only server) rescans nothing.
+    fn canRetireLocked(self: *ModelRegistry, entry: *LoadedModel) bool {
+        return entry.discovered and (entry.state == .unloaded or entry.state == .error_state) and
+            entry.refcount.load(.acquire) == 0 and
+            (self.default_promoted or !std.mem.eql(u8, self.default_id, entry.id));
+    }
+
+    /// Check paths outside the registry lock and keep entries on ambiguous filesystem errors.
+    fn missingStubs(self: *ModelRegistry, candidates: *std.ArrayList(*LoadedModel)) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry| {
+                if (self.canRetireLocked(entry.*)) try candidates.append(self.allocator, entry.*);
+            }
+        }
+        var missing: usize = 0;
+        for (candidates.items) |entry| {
+            std.Io.Dir.cwd().access(self.io, entry.path, .{}) catch |err| {
+                if (err == error.FileNotFound) {
+                    candidates.items[missing] = entry;
+                    missing += 1;
+                }
+            };
+        }
+        candidates.shrinkRetainingCapacity(missing);
+    }
+
+    /// Refresh the discovery roots, retiring missing inactive stubs and adding new ones.
+    /// The return value counts additions only.
     pub fn rescan(self: *ModelRegistry) !u32 {
         const roots = if (self.discovery) |d| d.roots else &.{};
         if (roots.len == 0) return 0;
+        self.rescan_mutex.lockUncancelable(self.io);
+        defer self.rescan_mutex.unlock(self.io);
+        var missing: std.ArrayList(*LoadedModel) = .empty;
+        defer missing.deinit(self.allocator);
+        try self.missingStubs(&missing);
         var found = try model_discovery.discoverModelsMany(self.io, self.allocator, roots);
         defer found.deinit();
         // Resolved before the lock: a registered spelling of the folder may differ.
@@ -862,6 +922,17 @@ pub const ModelRegistry = struct {
         var cleared: u32 = 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        for (missing.items) |entry| {
+            if (!self.canRetireLocked(entry)) continue;
+            if (std.mem.eql(u8, self.default_id, entry.id)) {
+                self.default_id = "";
+                self.default_promoted = false;
+            }
+            _ = self.entries.remove(entry.id);
+            entry.retired_next = self.retired;
+            self.retired = entry;
+            _ = self.generation.fetchAdd(1, .monotonic);
+        }
         for (found.models, reals) |m, real| {
             if (self.entries.get(m.id)) |e| {
                 if (e.state == .error_state and std.mem.eql(u8, e.path, m.path)) {
@@ -872,7 +943,8 @@ pub const ModelRegistry = struct {
                 continue;
             }
             if (self.findDirLocked(m.path, real) != null) continue;
-            _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            stub.discovered = true;
             added += 1;
         }
         if (cleared > 0) log.info("[registry] rescan cleared {d} failed load(s)\n", .{cleared});
@@ -933,6 +1005,10 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
+        const settings: u32 = if (self.pin_settings) |s| blk: {
+            s.refreshNow(io_util.local(self.io)); // outside `mutex`: it reads the file
+            break :blk s.version();
+        } else 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = try self.resolveEntryLocked(id_or_empty);
@@ -947,8 +1023,14 @@ pub const ModelRegistry = struct {
                     self.state_cond.waitUncancelable(self.io, &self.mutex);
                     continue;
                 },
-                .error_state => return loadErrorFromName(entry.error_name),
-                .unloaded => return error.NotLoaded,
+                .error_state => {
+                    if (entry.settings_seen == settings) return loadErrorFromName(entry.error_name);
+                    self.markUnloadedLocked(entry);
+                },
+                .unloaded => {
+                    entry.settings_seen = settings;
+                    return error.NotLoaded;
+                },
             }
         }
     }
@@ -1294,6 +1376,10 @@ pub const ModelRegistry = struct {
 
             // Over the model cap alone, only a model that takes a slot frees one.
             const victim = self.pickLruEvictable(exclude_id, mem_ok) orelse {
+                if (count_ok) if (loading) |e| if (e.load_streams) {
+                    e.load_yields = false;
+                    return n; // every idle model is out, and a streaming load goes on
+                };
                 // Can't satisfy the caps — roll back every marking we made.
                 for (out[0..n]) |v| self.unmarkEvictingLocked(v);
                 return null;
@@ -1335,6 +1421,7 @@ pub const ModelRegistry = struct {
 
     /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
     /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    /// The engine calls this too, so the host's `Io` is rebuilt here before the file's errors are compared.
     pub fn refreshKeepResident(self: *ModelRegistry) void {
         const cache = self.pin_settings orelse return;
         if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
@@ -1342,7 +1429,7 @@ pub const ModelRegistry = struct {
         var pins: [64]bool = undefined;
         const ready = self.readyModels(&ready_buf);
         for (ready, pins[0..ready.len]) |e, *pin| {
-            var o = cache.overrideFor(self.io, self.allocator, e.path);
+            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.path);
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }
@@ -2151,6 +2238,30 @@ test "ModelRegistry: ensureLoaded reports error_state" {
     try testing.expectEqualStrings("MissingVisionWeights", stub.error_name.?);
 }
 
+test "ModelRegistry: a failed load is tried again once model-settings.json changes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(testing.allocator, &.{ buf[0..try tmp.dir.realPath(io, &buf)], "model-settings.json" });
+    defer testing.allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 1000000}}" });
+    var cache: model_settings.Cache = .{ .path = path, .alloc = testing.allocator, .recheck_ms = 0 };
+    defer cache.deinit();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    reg.pin_settings = &cache;
+    const stub = try reg.registerStub("m", "/m", 1024);
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m")); // the attempt the load below belongs to
+    reg.mutex.lockUncancelable(io);
+    reg.markErrorLocked(stub, "ContextUnservable");
+    reg.mutex.unlock(io);
+    try testing.expectError(error.LoadFailed, reg.ensureLoaded("m"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 4096}}" });
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m"));
+    try testing.expectEqual(LoadState.unloaded, stub.state);
+}
+
 test "ModelRegistry: memory-refused loads keep their identity, other failures expose their name" {
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
@@ -2723,7 +2834,7 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     chat2.config = null;
 }
 
-test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, idempotent)" {
+test "ModelRegistry: rescan adds new stubs and removes missing ones" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2739,9 +2850,10 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
     var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
     defer reg.deinit();
-    try testing.expect(reg.peek("org/first") != null);
+    const first = reg.peek("org/first") orelse return error.TestExpectedResult;
 
-    // A second model lands on disk AFTER boot (the Model Browser download).
+    try tmp.dir.deleteTree(io, "org/first");
+
     try tmp.dir.createDirPath(io, "org/second");
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/config.json", .data = "{\"model_type\":\"minimax_h3\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/transformer.safetensors", .data = "0123" });
@@ -2750,9 +2862,24 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const stub = reg.peek("org/second") orelse return error.TestExpectedResult;
     try testing.expectEqualStrings("minimax_h3", stub.arch_hint);
     try testing.expectEqual(LoadState.unloaded, stub.state);
-    // Idempotent: nothing new on disk, nothing added, the boot entry untouched.
+    try testing.expect(reg.peek("org/first") == null);
+    try testing.expectEqualStrings("org/first", first.id);
     try testing.expectEqual(@as(u32, 0), try reg.rescan());
-    try testing.expect(reg.peek("org/first") != null);
+    try testing.expectEqual(stub, reg.peek("org/second").?);
+
+    const manual = try reg.registerStub("manual", "/path/to/manual", null);
+    try reg.setDefault(stub.id);
+    try tmp.dir.deleteTree(io, "org/second");
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expectEqual(stub, try reg.resolveEntry(""));
+    try testing.expectEqual(manual, reg.peek("manual").?);
+
+    try reg.setDefault(manual.id);
+    const generation = reg.generation.load(.monotonic);
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expect(reg.peek(stub.id) == null);
+    try testing.expect(reg.generation.load(.monotonic) > generation);
+    try testing.expectError(error.UnknownModelId, reg.resolveEntry(stub.id));
 }
 
 test "ModelRegistry: rescan adds no second entry for a folder registered through a symlink" {

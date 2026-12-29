@@ -193,7 +193,9 @@ fn residentModelDiskBytesCore(
         if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
     }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
-    const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    var whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    // The repack doubles a packed pack's per-256 scales and offsets: 4 more bytes per 128 bytes of codes.
+    if (config.packedQ4()) whole +|= shards / 32;
     return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
@@ -259,19 +261,16 @@ pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const
     return lean;
 }
 
-/// What a cold load's eviction gate bills: an MLX text pack its validated weights, an engine beside MLX nothing (it
-/// bills its own load when it opens, `loadOutside`), anything else its size on disk.
-pub const GateBill = enum { mlx_text, engine, disk };
+/// What a cold load's eviction gate bills: an MLX text pack its validated weights, anything else its size on disk.
+pub fn residentGateBytes(validated: ?u64, discovered: ?u64, mlx_text: bool) ?u64 {
+    if (!mlx_text) return discovered;
+    if (validated) |bytes| if (bytes > 0) return bytes;
+    return discovered orelse 0;
+}
 
-pub fn residentGateBytes(validated: ?u64, discovered: ?u64, bill: GateBill) ?u64 {
-    switch (bill) {
-        .disk => return discovered,
-        .engine => return 0,
-        .mlx_text => {
-            if (validated) |bytes| if (bytes > 0) return bytes;
-            return discovered orelse 0;
-        },
-    }
+/// An engine beside MLX is billed its pack on disk, less the n-gram table, which it reads from there.
+pub fn enginePackBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) u64 {
+    return modelDiskBytes(io, model_dir) -| weights_load.embeddedTableBytes(io, allocator, model_dir);
 }
 
 pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig) u64 {
@@ -369,6 +368,8 @@ fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64
     return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
 }
 
+/// Would loading `weights_bytes` beside `avail_bytes` free risk a Metal OOM? An unknown figure (0) never blocks a load.
+/// The headroom is lean on purpose: `avail_bytes` under-counts what macOS reclaims once MLX allocates.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
     if (weights_bytes == 0 or avail_bytes == 0) return false;
     // Headroom over the weights for warmup buffers + a baseline KV cache (see
@@ -520,18 +521,13 @@ test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks
 
 test "GGUF and unavailable media peak retain discovery bytes at the eviction gate" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, .disk));
-    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, .disk), 48, 2560));
-    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, .disk), 0, 0));
-    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, .disk));
-}
-
-test "an engine beside MLX is not billed its pack's disk size at the eviction gate" {
-    const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 373 * GB, .engine));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, false));
+    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, false), 48, 2560));
+    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, false), 0, 0));
+    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, true));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, true));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, true));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, false));
 }
 
 test "a text pack's gate margin stops growing with its weights" {
@@ -580,9 +576,9 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
 test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_vision, unless plugin owns resident_bytes" {
     const io = std.testing.io;
     const scheduler_mod = @import("../scheduler.zig");
-    const saved = scheduler_mod.no_vision_global;
-    defer scheduler_mod.no_vision_global = saved;
-    scheduler_mod.no_vision_global = false;
+    const saved = scheduler_mod.globals().no_vision;
+    defer scheduler_mod.globals().no_vision = saved;
+    scheduler_mod.globals().no_vision = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -596,7 +592,7 @@ test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_v
 
     var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .has_vision = true };
     try std.testing.expectEqual(@as(u64, shard_buf.len), try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg));
-    scheduler_mod.no_vision_global = true;
+    scheduler_mod.globals().no_vision = true;
     const no_vis = try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg);
     try std.testing.expectEqual(@as(u64, shard_buf.len - 16), no_vis);
     // An in-dir drafter that would be dropped under the full bill fits once vision bytes are deducted.

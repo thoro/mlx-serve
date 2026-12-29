@@ -2,127 +2,65 @@
 
 ## Unreleased
 
-- **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again, and a warm-up that a busy server cut short is owed at the next load.
-
-- **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
-
-- **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
-
-- **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
-
-- **A tool call names only a declared tool on Qwen 3.5+, Qwen4 and other `<tool_call>\n<function=` models**: once the model opens a call, its name is held to the request's tools until the name closes, with speculative decoding still on everywhere else (#1708).
-
-- **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
-
-- **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
-
-- **Qwen3-Embedding and bge packs loaded from the Hugging Face cache are recognised as embedding models**: from a `snapshots/<commit>` folder they were listed as chat models and embedded with mean pooling instead of their own (#2090).
-
-- **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
-
-- **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
-
-- **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
-
-- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
-
-- **A full prefix cache drops the conversation unused the longest**: a new chat that shared only the chat template's first tokens with an old entry made that entry the newest, so a more recent conversation was dropped instead.
-
-- **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
-
-- **Outside plugins draft on several Macs** (`--dist tensor`): a plugin that brings its own drafter runs it on every Mac, for one request or several at once, instead of decoding one token a step. A Mac with another version of the plugin is refused at the load.
-
-- **A next turn reuses more of its chat with `--dist tensor`** on outside plugins whose model has sliding-window layers: a saved prompt can be cut a little before its end instead of being read again.
-
-- **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
-
+- **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
 - **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
-
-- **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
-
-- **Loading a model while a request to another one ends is safe again**: the other model could be unloaded to make room before its ended request was cleaned up, and the cleanup then read freed memory.
-
-- **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
-
-- **Ablation profiles can hold a row per layer**: a version 2 profile gives each layer its own write and read direction, and `sites` picks which writes to ablate (DeepSeek-V4.1, on one Mac and a tensor split).
-
-- **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
-
-- **The prompt cache can be sized per model, while the server runs**: `"prefix_cache_mem": "24GB"` in `model-settings.json` outranks `--prefix-cache-mem`, and a loaded model follows an edit within seconds (the first one on an idle server: with the next request).
-
-- **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
-
-- **Song, image and 3D models run on a build without a GPU** (`MLX_BACKEND=cpu`): Qwen-Image, MOSS-Image, Ming-Image, TRELLIS.2 and Pixal3D jobs were refused as too large, and ACE-Step, Music3 and YuE2 did not load.
-
-- **NemoChonk long prefills use less memory**: DSA indexer tiles now release their score graphs in bounded groups instead of retaining every tile until the block eval.
-
-- **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
-
-- **A conversation whose next message is already waiting keeps its saved prompt** (text requests): when the prompt cache is full it evicts entries that none of the next 8 waiting requests goes on from first, so that message does not read its whole prompt again.
-
 - **Ablation works on plugin models under `--dist tensor`**, layered profiles included: every Mac runs the request's ablation, and a plugin that cannot is refused by name.
 
-- **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
+## v27.1.1 — Splash, voices and a safer server
 
-- **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
+### Highlights
 
-- **A Mac in a `--dist tensor` group refuses an outside plugin's model that does not fit its memory** before the load, when the plugin states what each Mac holds.
+- **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B and Muse-Glimmer 1.5 run on Splash when their DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 17,000-token prompt about **1.5x faster** and counted out numbers about **1.6x faster** than on MLX; ordinary prose gains far less. Without the draft, on a Mac with the memory for it (64 GB for the recommended Qwen4-35B), the app offers to download it, showing its license, and the server logs the `mlx-serve pull` command and stays on MLX.
+- **Meta's own INT4 Muse Glimmer.** `meta-models/Muse-Glimmer-1.5-30B-INT4` now loads on both the MLX and Splash engines, and the app recommends it for 36 GB and 48 GB Macs.
+- **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
+- **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
+- **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
+- **Faster everyday work.** Long chats start their next turn sooner, edits that repeat a file draft faster (Qwen3.6-27B with MTP on an M5 Ultra: 28% more tokens per second over five file edits), and Muse-Glimmer 1.5 writes code about 4x faster with its DFlash2 assistant.
+- **More room on big and multiple Macs.** NemoChonk Flash frees 31 GiB when it needs the space, takes images and drafts across machines, and Nemotron Labs Dory 2.0 4B is new.
 
-- **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+### Fixes
 
-- **Several chats that stopped drafting because more ran at once than draft together draft again once the others are done** (Inkling 2 with a drafter, outside plugins with a drafter of their own) instead of decoding without drafts until only one is left.
+- **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
+- **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
+- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
+- **Requests sent together** no longer fail or break each other's replies.
+- **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
+- **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
+- **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
+- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
+- **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
+- **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
+- **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
+- **Homebrew:** STQ packs find their engine instead of failing to load.
+- **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
+- **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
+- **Sushi packs** now download with their optional looped-reasoning adapter.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 
-- **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
+### Before you upgrade
 
-- **NemoChonk on several Macs (`--dist tensor`) now copies repeated text from the prompt** (`--pld`), as it does on one Mac, so a reply that returns an edited file needs fewer steps.
+| If you use | What’s changed |
+|---|---|
+| The server from another device or a container | It now answers this Mac only. Set Settings → Server → Host to `0.0.0.0` (`--host 0.0.0.0`). |
+| A web app from another origin | List it in Settings → “Allowed web origins” (`--allow-origins`): `app://…` for desktop apps, `null` for `file://` pages. Pages served from `localhost` need nothing. |
+| The console or API in a browser under a domain name (Tailscale `*.ts.net`, your own DNS) | List that origin there too. IP addresses, `localhost` and `.local` or `.lan` names need nothing. |
+| A reverse proxy on the same machine | Its clients no longer count as this Mac: with an API key set, they now need it. |
+| A supported model with a DFlash2 draft | On M3+ with macOS 26.4+ it runs on Splash, which refuses JSON mode and JSON schemas, forced tool choice, log probabilities, video input and embeddings. Pick `MLX (GPU)` in the model’s settings, or start with `--no-splash`. |
+| LAN sharing with a key | Update every Mac together. |
+| Hy4-Flash STQ packs | They no longer load. |
+| `--prefix-cache-mem`, `--prefix-cache-disk`, `--max-resident-mem` | A number with no unit now means GB. |
+| The SSD prompt cache | At load, older prompts of other models beyond the disk limit are removed. |
+| Qwen3-TTS speech | Text over 4,096 characters is now refused; send it in parts. |
+| `--lora` or `--glp` with a GGUF model | Refused instead of silently ignored. |
+| Apple Intelligence chat or Quick Create | Both are removed. |
 
-- **NemoChonk on several Macs (`--dist tensor`) now drafts with its MTP head** (`--mtp`), as it does on one Mac, while one request is running.
+### Thank you
 
-- **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
+@altoption, @beamivalice, @bitworks-io, @cango91, @CerebralCoding, @chrisunderscorek, @chrisvil, @d-b, @ddalcu, @dellathefella, @deZeus89, @dmumber, @elkaix, @etal37, @Fe2-O3, @joshuaswarren, @jsirish, @nicosuave, @nikolai-vysotskyi, @Rhystic1, @STRML, @Teejer, @thoro, @trbutler, @trigger2k20 and @zjinh.
 
-- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
-
-- **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
-
-- **A long DeepSeek-V4.1 turn that only fits once its cached prefix is evicted now restores that prefix by move** instead of re-reading the whole conversation cold (#1217).
-
-- **A MiniMax-H3 video request that names no `width`/`height` now generates at the model's trained 1344×768 canvas** instead of a 256×256 one (#1581). A body that gives one axis still takes it; the other fills from the trained canvas.
-
-- **A streamed reply no longer ends its text with blank lines before a tool call**, as a non-streamed one never did. DeepSeek V4.1 copied them from the history, so agent loops grew two more every turn (#2003).
-
-- **A prompt keeps each image where the request put it** between the message's text parts, on every vision model, so a caption or "the picture above" points at the right image. A request that sends its text first now gets the image after the text. Beside video or audio, all media still come before the text.
-
-- **New speech models and a live microphone API**: Phonon (in the Voice pane and voice mode, with streaming audio) and Supertonic 3 on `/v1/audio/speech`, and a `/v1/audio/conversation` WebSocket with speech detection, interruption and live transcripts.
-
-- **FLiTo turns one photo into a Gaussian splat in seconds** in the app's 3D pane (research and non-commercial use only), and cutting the subject out of a photo takes about half the memory it did.
-
-- **An embedding request posted during a long chat prefill no longer waits for the whole prompt** (#1959): it runs at the next chunk boundary, as queued image encodes do.
-
-- **An unloaded Nemotron 3.5 Transcribe pack lists `transcription` in `/v1/models`** beside its chat capabilities, as the loaded row does (#1952).
-
-- **A decoder embedding model such as Qwen3-Embedding no longer lists `chat`, `tool_use`, `streaming`, `reasoning` or `json_schema` beside `embeddings` in `/v1/models`**, loaded or not, and Ollama `/api/show` no longer lists `completion`, `tools` or `thinking` for it, so clients that pick a chat model from either list skip it (#1952).
-
-- **A DSpine2 drafter passed to `--drafter` no longer stops the load**: the server warns and serves without a drafter until DSpine2 drafting lands (#1878).
-
-- **Requests with `repeat_penalty`, `presence_penalty` or `frequency_penalty` batch-decode with the other requests on their model** instead of decoding one at a time (`decode_serial_total{reason="penalty"}`); each row is penalized from its own history before the batched draw.
-
-- **Reasoning effort options appear before a model is loaded** when its template is readable; Inkling2's identical numeric `xhigh` and `max` levels collapse to one option.
-
-- **`X-Cache-Group: <id>` partitions the prefix cache per request**: entries committed under one group never restore into another, and requests sharing a group share hits. The SSD cache's model fingerprint now covers the weight files, so a checkpoint rewritten in place under the same path no longer restores K/V the old weights computed.
-- Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
-- **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
-- **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.
-- **Muse-Glimmer 1.5 decodes code and JSON about 4x faster with Meta's DFlash2 assistant drafter**, and a reply that explains first and codes after keeps drafting once the code starts; the app offers the 1.5 assistant for 1.5 packs.
-- **`/v1/models` thinking rows whose template takes an effort list their distinct reasoning effort levels and the default one** (`reasoning_efforts`, `reasoning_default`), so clients can offer a model's real picker levels without parsing its chat template; the default includes a configured `reasoning_effort` rule when one applies and reports `none` when a bare request resolves thinking off.
-- **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
-- **Unloading a speech-to-text model also unloads the forced aligner and diarizer its transcriptions loaded**, once no other loaded model transcribes with them and nothing holds or pins them; they take no model slot, so nothing else ever freed them.
-- **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
-- **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.
-- **Removed: Apple Intelligence as a chat model, and Create ▸ Quick Create.**
-- **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
-- **A size flag with no unit now means GB.** `--prefix-cache-mem 10`, `--prefix-cache-disk 100` and `--max-resident-mem 64` read a bare number as GB, not bytes (`10B` still means bytes); a `10` typed into the app's prefix cache memory field used to leave a 10-byte cache that saved nothing.
-- **NemoChonk Flash serves oMLX's oQ4e pack and drafts with its MTP head.** The export's fused projections, MXFP4 experts under an affine top level and `mtp_config` inside `text_config` all load; one chat decodes at 59 tokens per second with the head against 38 without it, on an M5 Ultra.
-- **NemoChonk Flash takes 31 GiB less memory where it needs it.** When the dense experts would leave less than the context it is set to serve, their dead channels are dropped at load with the outputs unchanged, so the oQ4e pack holds 187 GiB instead of 218 GiB and a 256 GB Mac serves its whole 1M-token context; decoding nine chats at once pays for it (88 against 57 tokens per second). With `--ctx-size` at or under what the dense pack fits, it stays dense and fast.
+---
 
 ## v26.12.6 — NemoChonk, lighter and faster
 

@@ -661,9 +661,10 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
 | `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
+| `cancel` | `?*const u8 align(8)` | `null` | Cooperative cancel pointer for whole-prompt prefills (`Caps.whole_prompt_prefill`): the host sets it true when the client disconnects (`@atomicLoad(.acquire)`). Read it through `cancelFlag`: aligned past an older host's end, as `glp` is. |
 | `sampler` | `?*const Sampler` | `null` | A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it.  In a plain group (`NativeDrafter.plain_group`) every request's `Forward` names the same sampler, which draws for all of them in one call: see `Sampler.pick`. |
 | `last` | `bool align(8)` | `false` | A plain group: no step follows from this request's pick (its token budget ends with this step, or it was cancelled), so a model that begins the next step early leaves the request out of it. Unset promises nothing: a stop token shows only in the pick. Read it through `endsHere`: an older host's `Forward` ends before it. |
-| `draw` | `?*RoundDraw` | `null` | A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the random numbers the host's own accept of this round would draw with (`RoundDraw`: the round's MLX key, the state of the request's generator, and whether the draw is by word), alike on every rank. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. The model leaves in `draw.rng` the state it has drawn to. Null = the request is greedy, or takes `draft_seed`. Read it through `drawOf`. |
+| `draw` | `?*RoundDraw` | `null` | A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the numbers the host's own accept of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`. |
 
 ### `Sampler` (extern struct)
 
@@ -674,6 +675,17 @@ The host's sampler for one plain step: the request's mask, temperature, filters 
 | `size` | `u32` | `@sizeOf(Sampler)` |  |
 | `ctx` | `*anyopaque` |  |  |
 | `pick` | `*const fn (ctx: *anyopaque, logits: Array, id: *Array) callconv(.c) Verdict` |  | Builds the draw from the step's logits, the whole vocabulary's `[1, vocab]` or `[1, 1, vocab]` as `forward` returns them, not masked; `id` is one u32, the caller's to free. It only builds a graph and never waits for the GPU. Call it in every step, on every rank of a tensor group; a step that runs again calls it again and, with a seed, gets the same draw. Only rank 0 draws there: every rank, rank 0 too, goes on from the id that rank 0's call gave, which the plugin sends the others in its graph.  In a plain group of n requests the logits are `[n, vocab]`, row k the k-th request's, and `id` is `[n]`. |
+
+### `RoundDraw` (extern struct)
+
+The random numbers of one request's round, the same on every rank. The drafts count as certain ones: draft k stays with the probability p that its row's filtered law gives it, and the row behind the last one kept gives the next token.  `by_word`, for a round of 2 to 16 rows (t1 and its drafts): six u32 a row are drawn from `rng`, in the rows' order. Row r says the word i of the largest `log p(i) + g(i)`, g the Gumbel noise of a hash of i and the row's last two numbers (`kernels/sampling/gumbel_reject_header.metal`), and a draft stays while it is what its row says. Otherwise: g is MLX's Gumbel noise over `[rows, vocab]` from `key`; draft k stays while a float drawn from `rng` lies under its p, one float a draft up to the first that does not stay, whose row says the largest word but the draft. A round of one row draws by neither: with w = p over the largest p, its word is the last i whose sum of w over the ids below i is at most u times the whole sum, u MLX's uniform number `[1, 1]` from `key`.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(RoundDraw)` |  |
+| `by_word` | `bool` |  |  |
+| `key` | `[2]u32` |  |  |
+| `rng` | `[4]u64` |  | The state of the request's `std.Random.DefaultPrng` (Xoshiro256++). The model leaves here what the round has drawn it to. |
 
 ### `Ablation` (extern struct)
 
@@ -964,8 +976,8 @@ A drafter the model carries in its own forward (DSpark); stages and block are `S
 | `default_typical` | `?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool` | `null` | The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it. |
 | `plain_rounds` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | Whether a `step` with `accept_cap` 0 and no `draft_ids` is the model's own plain step, its pick included. The engine then runs a greedy request's plain steps, between rounds or with drafts off, through `step`, not through `forward` and its own sampler: the model waits for the GPU once a step and may begin the next one before the host has read the pick. Null or false = `forward`. Read it only when `size` reaches it. |
 | `plain_sampled` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | With `plain_rounds`: whether such a `step` also runs a sampled request's plain steps, whose pick it takes from `Forward.sampler`. Null or false = they go through `forward`. Read it only when `size` reaches it. |
-| `plain_group` | `?*const fn (m: *anyopaque) callconv(.c) u32` | `null` | The most requests whose plain steps the model runs at once as its own, their picks included. Up to that many requests that decode plain side by side then come as one `step_group` in which every `accept_cap` is 0 and no `draft_ids` are set, not as `Mode.batched_rows`: the model waits for the GPU once for all of them and may begin the next step before the host has read the picks. Their picks come from `Forward.sampler`, one for the group; without it the model picks greedily under `f.suppress_mask`. A group in which a request has `Forward.draw`, or a `draft_temperature` and no sampler, is a sampled round without drafts, not a plain group. The next group may hold other requests, other tokens or another order: only what was begun for the same ones counts. `.unsupported` = this group comes as `Mode.batched_rows`. Null or 0 = always. Requests with drafts on come this way too while drafting does not pay for the time it adds to their shared round: the host times both kinds of round and decides, so a model that rests its own drafter must not count these steps. `Forward.last` is set on the last plain step before the host drafts again: begin nothing then. Read it only when `size` reaches it. |
-| `sampled_rounds` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | Whether `step_group` runs sampled requests' rounds by the host's own numbers (`Forward.draw`), one request alone too, so that their words are those of `verify` and the host's accept. A stop id among the kept drafts is the round's `next_token`, and only the drafts before it are committed. A refused round (`.unsupported`) runs split with the same numbers. A request under the typical rule, with keyed draws or with a mask of its own stays split. Null or false = sampled requests come without `draw`. Read it only when `size` reaches it. |
+| `plain_group` | `?*const fn (m: *anyopaque) callconv(.c) u32` | `null` | The most requests whose plain steps the model runs at once as its own, their picks included. Up to that many requests that decode plain side by side then come as one `step_group` in which every `accept_cap` is 0 and no `draft_ids` are set, not as `Mode.batched_rows`: the model waits for the GPU once for all of them and may begin the next step before the host has read the picks. Their picks come from `Forward.sampler`, one for the group; without it the model picks greedily under `f.suppress_mask`. The next group may hold other requests, other tokens or another order: only what was begun for the same ones counts. `.unsupported` = this group comes as `Mode.batched_rows`. Requests with drafts on come this way too while drafting does not pay for its time; `Forward.last` then names the last plain step before the drafter is asked again. Null or 0 = always. Read it only when `size` reaches it. |
+| `sampled_rounds` | `?*const fn (m: *anyopaque) callconv(.c) bool` | `null` | Whether `step_group` runs sampled requests by the host's own numbers (`Forward.draw`), one alone too. The words are then those of `verify` and the host's accept. Null or false = they come without `draw`. Read it only when `size` reaches it. |
 
 ### `PassHooks` (extern struct)
 
@@ -1392,6 +1404,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 | `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
 | `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
+| `beside` | `?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool` | `null` | Runs one job on the calling thread, beside the inference thread, without MLX: no call, no array, no error latch, and no file read through it. Any thread, many at once. `finish` is called exactly once, before the return, with the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that call. False = the job needs the inference thread; nothing was started and `finish` was not called. |
 
 ## `quant.zig`
 
@@ -2050,6 +2063,7 @@ Valid only during `submit`: the engine copies what it keeps.
 | `options_json` | `Str` | `.{}` | enable_mtp, enable_drafter, enable_batch_mtp, kv_quant, draft depths... |
 | `no_drafts` | `bool` | `false` | no speculative round of any kind: the plain reference of the exactness contracts |
 | `prompt_logprobs` | `bool` | `false` | Caps.prompt_logprobs |
+| `salt` | `u64` | `0` | kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation) |
 
 ### `Logprob` (extern struct)
 
@@ -2159,6 +2173,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `alive` | `?*const fn (e: *anyopaque) callconv(.c) bool` | `null` | False once the engine lost its runtime (a process of its own died): the host unloads it and loads it again on the next request. Null = it cannot lose it. |
 
 ### `Admission` (extern struct)
 

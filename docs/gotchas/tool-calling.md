@@ -258,6 +258,13 @@ retried the same 16K-token write. Cause: the raw-JSON fallback accepts any objec
 calls are `.inferred` and `filterInferredBySchema` drops undeclared names (ungated: it corrects our heuristic);
 explicit tag calls are never filtered. Guard: the chokepoint tests and corpus "Hallucinated raw-JSON tool calls".
 
+### A JSON example inside a sentence is not a call
+Defect: "you would send {"name":"read_file",…}" in a normal answer ran `read_file` after the prose had streamed.
+Cause: the raw-JSON fallback took the first object anywhere in the text, and the declared-name filter cannot tell an
+example of a real tool from a call. Fix: `midSentence`: an object after a space or a quote on its line is an example;
+"prose, then a fenced call" (Gemma 3) and marker-glued calls stay. A fenced example is byte-identical to a call and
+still runs. Guard: the chokepoint test and corpus "a call spelled inside a sentence".
+
 ### The parse layer's hard invariants, pinned by real traffic
 Defect: an 8-hour agent soak found five more weak-model parse bugs: a malformed `<parameter=limit=1` spilled a name
 across lines, a repeated parameter made a duplicate key (std.json rejects it), a bare `<function=` with the wrapper
@@ -296,6 +303,14 @@ the model its own malformed markup; a marker split across tokens and a mangled o
 `trimLeakedToolMarkup` cuts at the first wrapper opener, once, in the split wrapper; the end-of-stream flush
 concatenates before cutting; `/v1/messages` non-stream cuts at emission because it parses the split text. Guard: three
 capture corpus entries + the reasoning-side markup invariant.
+
+### A reply that named the tool tag stopped at it
+Defect: with tools, Qwen4 asked about `<tool_call>` answered `The raw` and `stop`, no call (#2136); "<tool_call> and
+</tool_call>" parsed as a call named `and`. Cause: trim and parser took the tag whatever followed. Fix, shared by both
+(`namedInSentence`): a closed `<tool_call>`, `<|tool_call>` or `[TOOL_CALLS]` whose own line goes on with prose is text;
+a new line, a tag, JSON or a glued name still opens a call. The first byte past the blanks decides: `ReasoningScan`
+reuses splits and needs the verdict to flip at most once. Guard: the mention/call unit test, the gated-stream test,
+corpus "prose naming the tool_call tag".
 
 ### No `tools` = raw text on both paths
 Defect: LFM2.5 answering in its own call format with no `tools` field returned `content: ""` non-streamed but raw text
@@ -442,3 +457,5 @@ appends the rows to its history (`mtpJoinHistory`); the release drains back to s
 re-seeds (`mtpResumeAfterForced`). The MTP planner's drain skips the per-row guards, so it yields while a window
 holds (`NameWindow.holds`). A turn that never opens a call reads only host-held ids. Guard: `NameWindow` tests,
 `toolNameTick`, `mtpRoundBoundary`, `walkTree`, PLD cut, the `forced span` and DSpark stop/drain tests.
+PLD keeps running after the release, so its round drains the pending state first (`nextPld`): drafting from the
+window's last token forwarded it twice and every PLD tool call came out with `{}` arguments.

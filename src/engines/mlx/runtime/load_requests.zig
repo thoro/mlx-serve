@@ -232,9 +232,12 @@ fn loadFailureCause(err: anyerror, had_error: bool) anyerror {
     return latchedLoadAbort(had_error) orelse err;
 }
 
-/// A refusal the user fixes outside the pack (free memory, start the worker Mac) or a GPU timeout leaves
-/// the entry `.unloaded`: in `.error_state` every retry would fail fast until a server restart.
-fn failureRetries(name: []const u8) bool {
+/// A refusal the user fixes outside the pack (free memory, start the worker Mac), a GPU timeout or a host short of
+/// file handles leaves the entry `.unloaded`: in `.error_state` every retry would fail fast until a server restart.
+pub fn failureRetries(name: []const u8) bool {
+    for ([_][]const u8{ "ProcessFdQuotaExceeded", "SystemFdQuotaExceeded", "SystemResources" }) |short| {
+        if (std.mem.eql(u8, name, short)) return true;
+    }
     return switch (model_registry_mod.ModelRegistry.loadErrorFromName(name)) {
         error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout => true,
         error.GpuContextLost, error.LoadFailed, error.UnsupportedQuantMode, error.UnsupportedQuantBits => false,
@@ -362,7 +365,7 @@ fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
 }
 
 test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
-    const bill = &scheduler_mod.prefill_admission_numbers;
+    const bill = &scheduler_mod.globals().prefill_admission_numbers;
     bill.* = struct {
         fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
             return .{ ids * MIB, 0 };

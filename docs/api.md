@@ -152,6 +152,12 @@ curl http://localhost:11234/v1/responses \
 
 Stateful chains via `previous_response_id`, full streaming SSE with per-event `sequence_number`, schema-conformant envelope with `tools` / `tool_choice` / `text` / `reasoning` / `usage` echo. `POST /v1/responses/compact` returns an opaque base64 history blob that round-trips back as a `compaction` input item without any LLM call. Same endpoint also accepts an `Upgrade: websocket` handshake — each text frame is a `response.create` JSON message, and each SSE event becomes one outbound text frame.
 
+## Splash and MLX
+
+On M3 and later with macOS 26.4+, a model of a supported family (Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5) with its DFlash2 draft on disk runs on Splash. Splash refuses these with a 400 that names the feature: JSON mode and JSON schemas (`response_format`, Ollama `format`), a forced `tool_choice`, `logprobs`, video and audio input, and embeddings. To use them, run the model on MLX: pick `MLX (GPU)` in the app's Model Settings (`"engine": "mlx"` in `model-settings.json`), or start the server with `--no-splash`.
+
+Without the draft the model runs on MLX. When Splash would fit this Mac's memory with it (the load preflight counts the whole pack and the draft, so Qwen4-35B oQ4e needs a 64 GB Mac), then for Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B and Muse-Glimmer 1.5 the load logs the `mlx-serve pull` command and the draft's license, the model's `/v1/models` row carries `splash_draft` (`repo`, `license`, `bytes`), and the app offers the download. Nothing is downloaded unasked. The drafts are Apache 2.0; Muse-Glimmer's also falls under Meta's Muse Glimmer Usage Policy.
+
 ## Ollama API
 
 `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/embed`, `/api/pull` speak the Ollama wire (NDJSON streaming, tool calls with object arguments, `thinking`, `format` JSON schemas, `name:latest` model names), so the whole Ollama client ecosystem works against mlx-serve unchanged — point Raycast, Obsidian, Enchanted, Open WebUI, `ollama-python`/`js` at `http://localhost:11234` where they had `http://localhost:11434`.
@@ -175,7 +181,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/video/generations` — LTX-Video 2.3 / 2.5 or MiniMax-H3; base64 `rgb8` frames plus `pcm_s16le` audio, mux on your side. LTX 2.5 takes `"decoder": "diffusion"` for its sharper diffusion decoder; long H3 clips chain via `chain_windows`. Opt-in `"preview": true` on `"stream": true` attaches a Latent2RGB JPEG to each denoise `progress` event (`preview_frames`, `preview_max_side`)
 - `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D, Idol and FLiTo (image to 3D Gaussian splat `KHR_gaussian_splatting` / disc mesh or vertex-colored SDF mesh), base64 GLB
 - `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model; unloading the last model that transcribes also unloads the idle forced aligner and diarizer
-- `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
+- `POST /v1/models/rescan` — pick up downloads and drop inactive discovered models whose paths have disappeared (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
 - `POST /v1/audio/motion` — speech to facial and head motion ([below](#live-motion))
@@ -189,7 +195,8 @@ Every media endpoint takes `"stream": true` for SSE progress ending in a base64 
 On `POST /v1/audio/speech`, a Qwen3-TTS Base pack clones from `ref_audio` (a base64-encoded 24 kHz mono 16-bit WAV). On its own the clip sets the voice. With `ref_text`, the clip's exact transcript, the model continues the recording, so its pace and mood carry over too:
 
 - `language` pins the spoken language: a name from the checkpoint's `talker_config.codec_language_id` (any case: `english`, `portuguese`, `spanish`, …). Omit it or send `auto` to let the model infer the language from the text, as before. Any other value, a dialect key included, returns HTTP 400. Pin it when the text could pass for a close language (Brazilian Portuguese read with Spanish phonetics).
-- `ref_text` needs `ref_audio` of at most 30 seconds and a pack that ships the speech tokenizer's encoder (mlx-community's Base packs do); anything else returns HTTP 400. Write what the clip says word for word. Leave it out, or send an empty string, to clone the voice alone.
+- With `ref_text`, `ref_audio` is at most 30 seconds; without it, the voice is taken from the clip's first 30 seconds. `input`, `ref_text` and `instructions` are at most 4096 characters each.
+- `ref_text` needs a pack that ships the speech tokenizer's encoder (mlx-community's Base packs do); anything else returns HTTP 400. Write what the clip says word for word. Leave it out, or send an empty string, to clone the voice alone.
 - To switch between clips without a delay, send each one once with `"warm_only": true` (and its `ref_text`, if you use one). Nothing is spoken; the answer is `{"warmed":true,"cache":"miss"}`, or `"hit"` when the clip was ready already. Then send the same `ref_audio` and `ref_text` with every sentence. The server keeps the last 8 clips it used until the model unloads.
 - A non-empty `ref_audio` must be a decodable WAV and the model must have a speaker encoder. Invalid base64/WAV or a missing encoder returns HTTP 400 before synthesis or SSE headers. Omit `ref_audio` (or send an empty string) to use the plain voice.
 - `voice` (or `speaker`) and `instructions` are honoured or refused, never dropped. A CustomVoice pack needs `voice`, one of its `talker_config.spk_id` names (the 400 lists them); its 1.7B size also takes `instructions` as a speaking style. A VoiceDesign pack needs `instructions`, a description of the voice. A Base pack takes neither (`voice` may be absent or `default`).
@@ -233,6 +240,7 @@ The Stella model itself is not published; this is the serving code only.
 | `reset=1` | Start the session over |
 | `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
+| `temperature` | How lively the face is, 0 to 10 (default the model's own) |
 | `affect` | Six comma-separated values |
 
 ### Phonon speech
@@ -244,7 +252,7 @@ The Stella model itself is not published; this is the serving code only.
 ```
 
 - Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
-- The MLX server can interleave up to twelve live Phonon streams for one model when memory allows. It advances each by one frame per round. This is a scheduling limit. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
+- Phonon runs on the CPU. Each request speaks on its own thread, so requests do not wait for each other or for the GPU, and a chat keeps nearly all of its speed. Each speaker takes about 25 MB. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
 - With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
 - Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
 - In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.
@@ -288,7 +296,7 @@ Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve`
 
 MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and MoE...): a text entry goes as per-layer K/V plus, on a hybrid, its SSM state at that length; a session export sends the session's newest RAM entry. `deepseek_v41` sends its module state (`AuxHooks.export_arrays` / `import_arrays`), with session tips on the SSD too. A model served by llama.cpp, one whose pack turns prefix reuse off (`deepseek_v4`), or one whose state holds more than K/V and SSM (`qwen4_exp`) answers `422 unsupported_model`.
 
-- **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
+- **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch). A peer on another machine also needs the server started with `--host 0.0.0.0`.
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
 - **Cache groups:** `X-Cache-Group: <id>` partitions the prefix cache for that request — entries committed under one group never restore into another (they miss, they are not evicted), and requests sharing a group share hits. An RL trainer pins it to a policy epoch + rollout group so a hot weight reload's rollouts keep their hits across reloads while stale-group entries can never be restored. `0` (absent) is the shared namespace.
 

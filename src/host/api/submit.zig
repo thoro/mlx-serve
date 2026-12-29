@@ -2,6 +2,7 @@
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
@@ -23,6 +24,7 @@ const loopTrimmedIds = @import("../chat/tools/pipeline.zig").loopTrimmedIds;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const nonStreamFinishReason = @import("../chat/stops.zig").nonStreamFinishReason;
 const MropeData = @import("../media/encode.zig").MropeData;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const SpeechRequest = @import("../../sdk/request/speech.zig").Request;
 
 /// Atomic reasoning replay decodes the emitted IDs itself.
@@ -61,6 +63,7 @@ pub fn nonStreamingViaScheduler(
     timeout_ns: u64,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     logprobs_n: u32,
@@ -70,6 +73,8 @@ pub fn nonStreamingViaScheduler(
     kv_quant_override: ?kv_quant.KVQuantConfig,
     kv_attn_explicit: ?bool,
     output: Output,
+    /// Ends the generation at the stop string the caller will cut the reply at.
+    stops: ?*StopWatch,
     /// When non-null, the peer socket is probed on idle wakeups during the
     /// wait — a vanished client cancels the slot (aborting its prefill)
     /// instead of grinding out a ghost generation nobody will read.
@@ -103,6 +108,7 @@ pub fn nonStreamingViaScheduler(
         .kv_attn_verify_fused = kv_attn.verify_fused,
         .vision_embeddings = vision_embeddings,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
         .cache_group = if (conn) |c| c.cache_group else 0,
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
@@ -126,6 +132,7 @@ pub fn nonStreamingViaScheduler(
     defer output_ids.deinit(allocator);
 
     var client_gone = false;
+    var stopped = false;
     // A committed utterance replaces its interim caption. While waiting
     // for the first token, check once per 20 ms microphone frame.
     const wait_ms: i64 = if (output == .partial_ids) 20 else Conn.STREAM_KEEPALIVE_MS;
@@ -154,7 +161,14 @@ pub fn nonStreamingViaScheduler(
             break :wait;
         };
         switch (nr) {
-            .token => |t| try output_ids.append(allocator, t),
+            .token => |t| {
+                try output_ids.append(allocator, t);
+                if (stops) |watch| if (try watch.push(allocator, lm, tok, t)) {
+                    mlx_engine.api().cancel_at_stop(running.slot);
+                    stopped = true;
+                    break :wait;
+                };
+            },
             .done => break :wait,
             .err => return slotFailure(slot),
         }
@@ -166,6 +180,12 @@ pub fn nonStreamingViaScheduler(
                 break :wait;
             }
         }
+    }
+
+    // Until its `finished` the engine still writes the slot's timings and logprobs.
+    if (stopped) {
+        while (!slot.awaitFinished(Conn.STREAM_KEEPALIVE_MS)) {}
+        while (slot.logprobs_buf.items.len > output_ids.items.len) slot.allocator.free(slot.logprobs_buf.pop().?.top_logprobs);
     }
 
     // The scheduler measures prefill_ns / decode_ns per-slot directly. Pull
@@ -194,6 +214,8 @@ pub fn nonStreamingViaScheduler(
         .speech => try decodeTokens(allocator, lm, tok, spoken.items, strip_leading),
         .text => try decodeTokens(allocator, lm, tok, emit_ids, strip_leading),
     };
+    // Tokens decoded between the stop and the cancel are not the reply's.
+    const completion_tokens: u32 = if (stopped) @intCast(output_ids.items.len) else slot.completion_tokens;
     const token_ids = try output_ids.toOwnedSlice(allocator);
 
     // Convert the generator's (token index, byte offset) payload boundary
@@ -240,8 +262,8 @@ pub fn nonStreamingViaScheduler(
         .token_ids = token_ids,
         .emitted_tokens = emitted_tokens,
         .prompt_tokens = slot.prompt_tokens,
-        .completion_tokens = slot.completion_tokens,
-        .finish_reason = nonStreamFinishReason(client_gone, slot.finish_reason),
+        .completion_tokens = completion_tokens,
+        .finish_reason = if (stopped) "stop" else nonStreamFinishReason(client_gone, slot.finish_reason),
         .prefill_tps = prefill_tps,
         .decode_tps = decode_tps,
         .prefill_ns = slot.prefill_ns,

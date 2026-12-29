@@ -418,12 +418,25 @@ fn rawBytes(a: mlx.mlx_array) ?[*]const u8 {
     };
 }
 
+/// Whether a failed restore says nothing about the files, so the record stays. With `had_error` another
+/// call's message holds the latch and this one's cannot be read. Ask while the latch still stands.
+pub fn restoreFailurePassing(err: anyerror, had_error: bool) bool {
+    return err == error.OutOfMemory or err == error.DiskCacheRestoreDeferred or had_error or mlx.latchedErrorIsPassing();
+}
+
+/// Callers invalidate the entry on `MlxError`, so a passing failure leaves under another name.
+fn restoreError(err: anyerror, had_error: bool) anyerror {
+    return if (err == error.MlxError and restoreFailurePassing(err, had_error)) error.DiskCacheRestoreDeferred else err;
+}
+
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
     blob_allocator: std.mem.Allocator,
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
+    /// `lockRoot`'s file, when this tier owns its root against other processes.
+    root_lock: ?std.Io.File = null,
     /// Byte budget across all entries. 0 = unbounded.
     max_bytes: u64,
     chunk_tokens: u32,
@@ -538,6 +551,19 @@ pub const DiskTier = struct {
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
     pub const ModuleCancellation = enum { memory_pressure, unload, invalidation, shutdown_expiry, holder_exhaustion, superseded };
     const PendingModuleFile = struct { id: u64, path: []u8, bytes: []u8, meta: bool };
+
+    /// One process per root: two scans hand out the same entry ids and delete each other's unfinished records.
+    /// Take it before `init` scans; `root_lock` holds it until `deinit`, and the kernel no longer than the process.
+    pub fn lockRoot(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, fingerprint: []const u8) !std.Io.File {
+        if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}/lock", .{ base_dir, fingerprint });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => error.DiskCacheInUse,
+            else => err,
+        };
+    }
 
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted.
@@ -973,15 +999,22 @@ pub const DiskTier = struct {
         const idx = self.moduleIndex(id) orelse return error.DiskCacheModuleMissing;
         const e = &self.entries.items[idx];
         if (e.poisoned or e.module.?.state != .committed) return error.DiskCacheModuleMissing;
-        errdefer self.retireModuleEntry(e, .failed, "module import read failed");
-        try self.validateModuleFiles(e);
+        self.validateModuleFiles(e) catch |err| return self.failModuleRead(e, err, had_error);
         var list = std.ArrayList(NamedTensor).empty;
         errdefer self.freeNamed(&list);
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
-        for (e.module.?.manifest.part_bytes, 0..) |_, part| try self.loadModulePart(e, @intCast(part), &list, cpu);
+        for (e.module.?.manifest.part_bytes, 0..) |_, part| {
+            self.loadModulePart(e, @intCast(part), &list, cpu) catch |err| return self.failModuleRead(e, err, had_error);
+        }
         e.last_used = self.bump();
         return list;
+    }
+
+    fn failModuleRead(self: *DiskTier, e: *IndexEntry, err: anyerror, had_error: bool) anyerror {
+        const named = restoreError(err, had_error);
+        if (!restoreFailurePassing(named, had_error)) self.retireModuleEntry(e, .failed, "module import read failed");
+        return named;
     }
 
     fn loadModulePart(self: *DiskTier, e: *const IndexEntry, part: u32, list: *std.ArrayList(NamedTensor), cpu: mlx.mlx_stream) !void {
@@ -1333,6 +1366,8 @@ pub const DiskTier = struct {
         }
         self.entries.deinit(self.allocator);
         self.allocator.free(self.root);
+        // Last: the writer has drained.
+        if (self.root_lock) |f| f.close(self.io);
     }
 
     /// Free everything an IndexEntry owns. Every removal path (deinit,
@@ -1372,11 +1407,12 @@ pub const DiskTier = struct {
     }
 
     /// Sweep other models' fingerprints under the same base: strays always, LRU once they
-    /// collectively exceed one budget's worth. SSD-first only.
+    /// collectively exceed one budget's worth. Every tier sweeps: nothing else removes a root
+    /// whose weights, settings or model are gone.
     pub fn sweepSiblings(self: *DiskTier) void {
-        if (!self.ssd_first) return;
         const base = self.base_dir orelse return;
-        self.refreshDiskBudget();
+        if (self.max_bytes == 0) return;
+        if (self.ssd_first) self.refreshDiskBudget();
         sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
     }
 
@@ -1497,7 +1533,7 @@ pub const DiskTier = struct {
         // This entry's staged chunks must be on disk before the readback.
         self.drainEntry(self.entries.items[idx].id);
         const e = &self.entries.items[idx];
-        try self.restoreKvInto(cache, e, limit, s);
+        self.restoreKvInto(cache, e, limit, s) catch |err| return restoreError(err, had_error);
         e.last_used = self.bump();
         // Bump meta.json mtime so cross-restart LRU sees the use.
         self.writeMeta(e.*) catch {};
@@ -1527,7 +1563,7 @@ pub const DiskTier = struct {
         if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
         // Load the checkpoint FIRST (transient, no side effects on the live
         // state) so a corrupt/missing file fails before the cache is touched.
-        var cp = try self.loadSsmFile(e.id, cp_pos, ssm_entries.len);
+        var cp = self.loadSsmFile(e.id, cp_pos, ssm_entries.len) catch |err| return restoreError(err, had_error);
         defer cp.deinit(self.allocator);
         const want_rows = DiskTier.qsaHistoryRowsOf(&cp);
         // The overlay is owed unless the pooled bank is on THIS checkpoint: every checkpoint
@@ -1571,9 +1607,9 @@ pub const DiskTier = struct {
             if (qsa_overlay) |*q| q.deinit(self.allocator);
             qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
         }
-        try self.restoreKvInto(cache, e, cp_pos, s);
+        self.restoreKvInto(cache, e, cp_pos, s) catch |err| return restoreError(err, had_error);
         errdefer cache.truncate(0, s) catch {};
-        try transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp);
+        transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp) catch |err| return restoreError(err, had_error);
         errdefer {
             for (ssm_entries) |*ent| {
                 _ = mlx.mlx_array_free(ent.conv_state);
@@ -1586,7 +1622,7 @@ pub const DiskTier = struct {
             }
         }
         if (qsa_overlay) |*qsa_cp| {
-            try transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true);
+            transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true) catch |err| return restoreError(err, had_error);
         }
         e.last_used = self.bump();
         self.writeMeta(e.*) catch {};
@@ -3858,6 +3894,8 @@ pub const DiskTier = struct {
     /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
     fn metaVersionFor(e: IndexEntry) u8 {
         if (e.kind == .module) return 10;
+        // v12 = a cache variant's rows: an older reader would serve them to any request.
+        if (e.quant.variant != 0) return 12;
         // v11 = ring layers missing from the chunks before `ring.from`: an older reader would restore them short.
         if (e.ring != null) return 11;
         // v9 = media-keyed identity: an older reader must NOT load these into
@@ -3902,6 +3940,8 @@ pub const DiskTier = struct {
             try out.print(a, "{{\"pos\":{d},\"bytes\":{d}}}", .{ pos, sz });
         }
         try out.appendSlice(a, "]");
+        // Signed decimal, as media keys below: the reader yields a signed integer.
+        if (e.quant.variant != 0) try out.print(a, ",\"variant\":{d}", .{@as(i64, @bitCast(e.quant.variant))});
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) {
             try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}}}", .{
                 e.qsa_history_bytes,
@@ -4095,8 +4135,8 @@ pub const DiskTier = struct {
         // v9 adds media spans (meta "media"). A v9 entry read by an older binary
         // fails that binary's gate and is dropped — the honest outcome for
         // media-keyed rows, never a token-only restore past a placeholder.
-        if (version < 2 or version > 11) return null;
-        const ring: ?RingMeta = if (version == 11) (parseRingMeta(obj) orelse return null) else null;
+        if (version < 2 or version > 12) return null;
+        const ring: ?RingMeta = if (version == 11 or obj.contains("ring")) (parseRingMeta(obj) orelse return null) else null;
         // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
         const inherited_rec: u64 = jsonU64(obj, "inherited_chunks") orelse 0;
         var kv_len = jsonU64(obj, "kv_len") orelse return null;
@@ -4112,7 +4152,8 @@ pub const DiskTier = struct {
         if (chunk_tokens != self.chunk_tokens) return null;
         if (kv_len == 0 or kv_len > n_tokens) return null;
 
-        const quant = manifestQuant(obj) orelse return null;
+        var quant = manifestQuant(obj) orelse return null;
+        if (version == 12) quant.variant = @bitCast(jsonInt(i64, obj, "variant") orelse return null);
 
         const n_chunks: u64 = (kv_len + chunk_tokens - 1) / chunk_tokens;
         if (chunk_bytes_v.array.items.len != n_chunks) return null;
@@ -4364,8 +4405,8 @@ pub const DiskTier = struct {
 /// the stale KV (GC'd by the disk budget eventually; different fingerprint
 /// dirs never mix). 16 hex chars of XxHash64.
 /// Root-wide LRU sweep across sibling model fingerprints (never `keep_root`, which the tier's
-/// own `scan` owns), oldest first until they fit `sibling_budget`, plus index-less strays that
-/// are old enough to be crash leftovers. Best effort.
+/// own `scan` owns, nor a root a server holds), oldest first until they fit `sibling_budget`, plus
+/// index-less strays that are old enough to be crash leftovers. Best effort.
 pub fn sweepBase(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4391,6 +4432,9 @@ pub fn sweepBase(
         const fp_abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fp.name }) catch continue;
         defer allocator.free(fp_abs);
         if (std.mem.eql(u8, fp_abs, keep_root)) continue; // the live tier owns its own
+        // Another loaded model's (or server's) live root: its owner keeps it to its own budget.
+        const lock = DiskTier.lockRoot(allocator, io, base_dir, fp.name) catch continue;
+        lock.close(io);
 
         var fpd = std.Io.Dir.openDirAbsolute(io, fp_abs, .{ .iterate = true }) catch continue;
         defer fpd.close(io);
@@ -4418,22 +4462,29 @@ pub fn sweepBase(
             };
             // A `.tmp` older than the same bar is a crash leftover of the writer's tmp+rename.
             reapStaleTmp(io, e_abs);
-            const bytes = dirBytes(io, e_abs);
-            total += bytes;
-            victims.append(allocator, .{ .path = e_abs, .bytes = bytes, .mtime = st.mtime.nanoseconds }) catch {
+            victims.append(allocator, .{ .path = e_abs, .bytes = 0, .mtime = st.mtime.nanoseconds }) catch {
                 allocator.free(e_abs);
             };
         }
     }
 
     if (strays > 0) log.info("  [disk-cache] swept {d} stray entry directories under {s}\n", .{ strays, base_dir });
-    if (total <= sibling_budget) return;
-
     std.mem.sort(Victim, victims.items, {}, struct {
         fn lt(_: void, a: Victim, b: Victim) bool {
             return a.mtime < b.mtime;
         }
     }.lt);
+    // Chunk share hard-links one file into several entries: it is billed once, to the newest, the last one
+    // whose removal frees it.
+    var seen = Inodes.init(allocator);
+    defer seen.deinit();
+    var i = victims.items.len;
+    while (i > 0) {
+        i -= 1;
+        victims.items[i].bytes = dirBytes(io, victims.items[i].path, &seen);
+        total += victims.items[i].bytes;
+    }
+    if (total <= sibling_budget) return;
     var freed: u64 = 0;
     for (victims.items) |v| {
         if (total -| freed <= sibling_budget) break;
@@ -4482,7 +4533,10 @@ fn reapStaleTmp(io: std.Io, dir_abs: []const u8) void {
 }
 
 /// Total bytes of the regular files directly inside `dir_abs`.
-fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
+const Inodes = std.AutoHashMap(std.Io.File.INode, void);
+
+/// Bytes of the files directly in `dir_abs`, less those `seen` already holds.
+fn dirBytes(io: std.Io, dir_abs: []const u8, seen: ?*Inodes) u64 {
     var d = std.Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
@@ -4490,6 +4544,7 @@ fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
     while (it.next(io) catch null) |dent| {
         if (dent.kind != .file) continue;
         const st = d.statFile(io, dent.name, .{}) catch continue;
+        if (seen) |s| if ((s.fetchPut(st.inode, {}) catch null) != null) continue;
         total += st.size;
     }
     return total;
@@ -8240,6 +8295,30 @@ test "DiskTier: the root-wide sweep drops strays and never touches the live tier
     try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
 }
 
+test "DiskTier: the root-wide sweep bills a hard-linked chunk once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    for ([_][]const u8{ "fp-other/e1", "fp-other/e2" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e2/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/c000000.safetensors", .data = &@as([4096]u8, @splat(1)) });
+    try tmp.dir.hardLink("fp-other/e1/c000000.safetensors", tmp.dir, "fp-other/e2/c000000.safetensors", io, .{});
+    const keep = try std.fmt.allocPrint(testing.allocator, "{s}/fp-live", .{base});
+    defer testing.allocator.free(keep);
+
+    // 4 KB on disk under a 6 KB budget.
+    sweepBase(testing.allocator, io, base, keep, 6000);
+    _ = try tmp.dir.statFile(io, "fp-other/e1/meta.json", .{});
+    _ = try tmp.dir.statFile(io, "fp-other/e2/meta.json", .{});
+
+    sweepBase(testing.allocator, io, base, keep, 100);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e1/meta.json", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e2/meta.json", .{}));
+}
+
 test "DiskTier: SSM retention spacing is priced against the tier, not just capped" {
     // Span-preserving survivors sit ~L/K apart; K=16 halves the old K=8 gap at the 383k shape.
     // The bar is derived from the constant.
@@ -9720,7 +9799,7 @@ test "DiskTier: in-place commits keep an entry's bytes equal to the files it own
             var d = try std.Io.Dir.openDirAbsolute(t.io, dir, .{});
             defer d.close(t.io);
             const meta = try d.statFile(t.io, "meta.json", .{});
-            return dirBytes(t.io, dir) - meta.size;
+            return dirBytes(t.io, dir, null) - meta.size;
         }
     };
 
@@ -10739,7 +10818,7 @@ test "DiskTier manifestQuant: accepts sym_i8 gs=16 and rejects mismatched bits/g
 }
 
 test "DiskTier sym_i8: persists and restores 4-tensor chunks (k, v, ks, vs) without biases" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });
