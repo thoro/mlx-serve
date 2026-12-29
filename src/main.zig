@@ -519,10 +519,11 @@ fn printUsage(io: std.Io) void {
     ++
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
-        \\                        tokenize results (default: 4). Skips re-
+        \\                        tokenize results (default: twice
+        \\                        --max-concurrent, at least 4). Skips re-
         \\                        rendering identical messages on warm reuse; a
-        \\                        chat that grew tokenizes only its new part.
-        \\                        0 disables.
+        \\                        chat that grew tokenizes only its new part and
+        \\                        keeps one entry. 0 disables.
         \\  --llama-cache-entries <n>
         \\                      For GGUF models served via llama.cpp, the
         \\                        sequences per model (default: 4, 1..64):
@@ -1341,7 +1342,7 @@ pub fn main(init: std.process.Init) !void {
             // chat-template tokenize cache. 0 = off (every request re-
             // renders+re-tokenizes, mirrors pre-Iteration-2 behavior).
             i += 1;
-            server_mod.tokenize_cache_entries = std.fmt.parseInt(u32, args[i], 10) catch 4;
+            server_mod.tokenize_cache_entries = std.fmt.parseInt(u32, args[i], 10) catch null;
         } else if (std.mem.eql(u8, args[i], "--llama-cache-entries") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.seqs = parseLlamaInt(args[i], "--llama-cache-entries", 1, llama_load.max_seqs);
@@ -2259,7 +2260,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.prefix_cache_valkey_namespace = l.prefix_cache_valkey_namespace;
     p.ssm_checkpoint_stride = launchSsmCheckpointStride();
     p.ssm_checkpoint_max = l.ssm_checkpoint_max;
-    p.tokenize_cache_entries = server_mod.tokenize_cache_entries;
+    p.tokenize_cache_entries = @import("host/tokenizer/cache.zig").TokenizeCache.entriesFor(server_mod.tokenize_cache_entries, server_mod.max_concurrent);
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
     p.no_batched_decode = no_batched_decode;
