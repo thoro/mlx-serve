@@ -66,6 +66,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_KEEP_AWAKE", .same },
     .{ "MLX_SERVE_NATIVE_GROUPS", .same },
+    .{ "MLX_SERVE_GROUP_POOL_KEEP_MB", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_ARC", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
     .{ "MLX_SERVE_SAVE_BEFORE_REPLY", .other_model },

@@ -611,8 +611,8 @@ pub const Generator = struct {
         }
     }
 
-    /// The requests of a tensor group share one clear an interval. On one Mac each keeps its own: gemma-4-e4b decodes 9 %
-    /// slower at 8 users with a shared one.
+    /// The requests of a tensor group share one clear an interval. On one Mac each keeps its own: a shared one gained nothing
+    /// there.
     fn clearGroupPool(self: *Generator) void {
         const clears = poolClears_shared.get();
         if (!poolClearDue(self.step, &self.last_cache_clear_step, &self.pool_clears_seen, clears.*)) return;
