@@ -28,6 +28,7 @@ const Transformer = @import("../transformer.zig").Transformer;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+const MeteredReader = @import("../../../testing/metered_reader.zig").MeteredReader;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
@@ -577,6 +578,17 @@ const Ranks = struct {
         ranks = p;
         trunk = .{ .x = x };
         open_verify = .{ .drafts = 3 };
+    }
+
+    /// What a request's end reads of the scheduler.
+    fn finishes(p: *Ranks) void {
+        p.sch.hot_prefix_cache = null;
+        p.sch.queue_mu = .init;
+        p.sch.digest_mu = .init;
+        p.sch.hot_cache_digests = &.{};
+        p.sch.pending = .empty;
+        p.sch.no_batched_decode = false;
+        p.sch.decode_tick = null;
     }
 
     /// Requests a failed group left behind end here.
@@ -1656,7 +1668,7 @@ const Off = struct {
 
 // Bar: a greedy request with drafts off runs its plain steps as the model's own and drafts nothing; one that asks for
 // more than the model's pick stays serial. Either way it says, ends and keeps what it did before, also where the host
-// forces tokens or holds a tool's name.
+// forces tokens or holds a tool's name, and the metrics count every word as a plain step.
 test "plugin native drafter: a request with drafts off takes the model's own plain steps, word for word" {
     var o: Off = .{};
     try o.open();
@@ -1703,8 +1715,10 @@ test "plugin native drafter: a request with drafts off takes the model's own pla
             if (c.think) ask.think_bound = &bound;
             var window = try @typeInfo(@TypeOf(ask.tool_window.?)).pointer.child.init(tb.arena.allocator(), want[4], &.{"a"}, &tb);
             if (c.name) ask.tool_window = &window;
+            var reader: MeteredReader = .{};
             const s = try o.start(ask, c.logprobs, if (c.stop) want[at_stop..][0..1] else &.{});
             defer s.deinit();
+            reader.attach(s);
             const gen = &s.legacy_gen.?;
             if (c.delta != 0) {
                 gen.ctx.mrope_pos = &.{};
@@ -1716,6 +1730,9 @@ test "plugin native drafter: a request with drafts off takes the model's own pla
             @memcpy(said[k][0..n[k]], gen.generated_ids.items);
             try testing.expectEqualStrings(if (c.stop) "stop" else "length", s.finish_reason);
             try testing.expectEqual(n[k], s.completion_tokens);
+            try testing.expectEqual(n[k], reader.decoded());
+            try testing.expectEqual(n[k], reader.steps(.plain));
+            try reader.expectAllTold();
             try testing.expectEqual(if (k == 1) c.runs else 0, plain_rounds_run);
             try testing.expectEqual(@as(u64, 0), sampled_run);
             try testing.expectEqual(@as(u64, 0), gen.dspark_attempted);
@@ -1725,6 +1742,34 @@ test "plugin native drafter: a request with drafts off takes the model's own pla
         try testing.expectEqualSlices(u32, said[0][0..n[0]], said[1][0..n[1]]);
         if (c.name) try testing.expectEqualSlices(u32, &want, &said[1]);
     }
+}
+
+// Bar: a prompt-lookup request's drafts are copies in the metrics, and its words are all told after every tick.
+test "prompt lookup: the metrics count its drafted words as copies" {
+    var o: Off = .{};
+    try o.open();
+    defer o.b.close();
+    var want: [12]u32 = undefined;
+    try decode(&o.b.xfm, false, false, want.len, &.{}, &want);
+    var reader: MeteredReader = .{};
+    const a = testing.allocator;
+    const s = try Slot.init(a, o.sch.io, &o.b.cfg, .{ .model = &o.model, .prompt_ids = &Off.prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = want.len, .enable_pld = true, .pld_draft_len = 3, .pld_key_len = 1, .enable_mtp = false }, .dense);
+    defer s.deinit();
+    reader.attach(s);
+    var tok: Tokenizer = undefined; // never read by the Generator
+    // The lookup holds the reply, so it drafts the words that follow.
+    s.legacy_gen = try Generator.initWithOptions(o.sch.io, a, &o.b.xfm, &tok, &Off.prompt, want.len, .{ .temperature = 0 }, &.{}, .{ .pld_enabled = true, .lookup_prompt = &want, .skip_lazy_preforward = true, .ctx = s.ctx });
+    s.state = .decoding;
+    while (s.state == .decoding) {
+        try o.tick(&.{s});
+        try reader.expectAllTold();
+    }
+    const gen = &s.legacy_gen.?;
+    try testing.expectEqualSlices(u32, &want, gen.generated_ids.items);
+    try testing.expect(gen.pld_accepted_tokens > 0);
+    try testing.expectEqual(gen.pld_accepted_tokens, reader.kept(.copy));
+    try testing.expectEqual(gen.pld_attempted, reader.steps(.round));
+    try testing.expectEqual(@as(u64, 0), reader.offered(.drafter));
 }
 
 /// What a sampled request alone says under `table`, from the same random numbers each time where it has no seed.
@@ -2061,6 +2106,63 @@ test "plugin native drafter: requests that share rounds take the group's plain s
     }
 }
 
+// Bar: the metrics tell the drafted words of requests that share their rounds from the model's own as they leave, however
+// the model runs the round, and agree with the engine's own counts. Of a round cut short by a budget or by a reader that
+// hangs up, only the words that left count.
+test "plugin native drafter: the metrics tell a group's drafted words from the model's own" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    for ([_]bool{ false, true }) |splits| {
+        errdefer std.debug.print("splits {}\n", .{splits});
+        var reader: MeteredReader = .{};
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
+        defer p.close();
+        p.finishes();
+        var want: [48]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
+        p.splits = splits;
+        if (splits) p.b[0].xfm.plugin.?.ladder = .{ .plain = 1, .copies = @splat(1000), .drafts = @splat(1000), .block = 7 };
+        // A plain step of an hour: every round drafts.
+        for (2..4) |n| for (0..4) |_| p.b[0].xfm.plugin.?.company.prices.took(n, 3.6e6);
+        var slots: [3]*Slot = undefined;
+        // The last one says words of its own, so its drafts are refused.
+        for ([_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 1, .top_p = 1e-6, .seed = 5 }, .{ .temperature = 1.5, .seed = 3 } }, &slots) |ask, *s| {
+            s.* = try p.start(true, ask);
+            reader.attach(s.*);
+        }
+        for (0..5) |_| {
+            const before = reader.kept(.drafter);
+            try p.tick();
+            try testing.expect(reader.kept(.drafter) > before);
+            try reader.expectAllTold();
+        }
+        var kept: u64 = 0;
+        var offered: u64 = 0;
+        for (slots) |s| {
+            const gen = &s.legacy_gen.?;
+            kept += gen.dspark_accepted_tokens;
+            for (gen.dspark_stats.rows, 0..) |rounds_of, rows| offered += rounds_of * (rows -| 1);
+        }
+        try testing.expectEqual(kept, reader.kept(.drafter));
+        try testing.expectEqual(offered, reader.offered(.drafter));
+        try testing.expect(offered > kept);
+        try testing.expectEqual(@as(u64, 15), reader.steps(.round));
+
+        slots[0].max_tokens = slots[0].completion_tokens + 1;
+        reader.leaves = @intFromPtr(slots[1]);
+        const third = slots[2].legacy_gen.?.dspark_accepted_tokens;
+        try runDecodeTick(&p.sch, p.sch.decoding.items);
+        try testing.expectEqualStrings("length", slots[0].finish_reason);
+        try testing.expect(slots[1].cancelled.load(.acquire));
+        for (slots[0..2]) |s| try testing.expect(s.legacy_gen.?.completion_tokens > s.completion_tokens);
+        try testing.expectEqual(kept + slots[2].legacy_gen.?.dspark_accepted_tokens - third, reader.kept(.drafter));
+        try testing.expectEqual(@as(u64, 18), reader.steps(.round));
+        try reader.expectAllTold();
+    }
+}
+
 // Bar: a request that asks for more than the pick keeps its group on its counts; a third one that joins a rest ends it.
 test "plugin native drafter: a request that joins ends the rest, one the plain step cannot serve keeps out of it" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
@@ -2081,9 +2183,11 @@ test "plugin native drafter: a request that joins ends the rest, one the plain s
 }
 
 // Bar: while the drafter rests, a copy of the context is still verified, and whoever has none rides on one row undrafted.
+// The metrics call the copied words copies, not the drafter's.
 test "plugin native drafter: a copy of the context is verified while the drafter rests" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
+    var reader: MeteredReader = .{};
     var p: Ranks = undefined;
     try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &plain_group_drafter })));
     defer p.close();
@@ -2098,6 +2202,7 @@ test "plugin native drafter: a copy of the context is verified while the drafter
     try idx.extend(&want);
     try idx.extend(&Ranks.prompt);
     const t = try p.start(true, .{ .temperature = 1.5, .seed = 3 });
+    for ([_]*Slot{ s, t }) |x| reader.attach(x);
     try testing.expectEqualStrings("dpp", try watched(&p, 3));
     // The drafter would offer this to both.
     oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
@@ -2120,6 +2225,13 @@ test "plugin native drafter: a copy of the context is verified while the drafter
     const got = s.legacy_gen.?.generated_ids.items;
     try testing.expectEqualSlices(u32, want[0..got.len], got);
     try testing.expect(copies > 0 and s.legacy_gen.?.dspark_copy_accepted > 0);
+    var told = [3]u64{ 0, 0, 0 };
+    for ([_]*Slot{ s, t }) |x| {
+        const gen = &x.legacy_gen.?;
+        for (&told, [3]u64{ gen.dspark_copy_accepted, gen.dspark_copy_drafted, gen.dspark_accepted_tokens - gen.dspark_copy_accepted }) |*sum, v| sum.* += v;
+    }
+    try testing.expectEqual(told, [3]u64{ reader.kept(.copy), reader.offered(.copy), reader.kept(.drafter) });
+    try reader.expectAllTold();
     // Whoever had no copy read one row a round.
     try testing.expectEqualSlices(@TypeOf(rows[0]), drafted[2..], rows[2..]);
     // Nor does a drafted round say anything about the drafter when one of its blocks is a copy.

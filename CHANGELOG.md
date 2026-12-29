@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **See what drafts bring**: Monitoring stacks its speed chart into the model's own tokens and those from drafts, and charts tokens a round and the share of drafts kept. `/metrics` counts the same live (`mlx_serve:decode_steps_total`, `mlx_serve:draft_tokens_offered_total`, `mlx_serve:draft_tokens_kept_total`).
 - **A new request no longer waits for memory** that an already read prompt has given back.
 - **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
 - **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
