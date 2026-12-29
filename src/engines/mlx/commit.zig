@@ -15,6 +15,7 @@ const MtpCacheRef = @import("spec/mtp_head_ref.zig").MtpCacheRef;
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
+const REPLY_HEAD = @import("prefill.zig").REPLY_HEAD;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
 
@@ -195,7 +196,7 @@ pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: 
     const snap = plugin_driver.auxSnapshot(xfm, id) orelse return null;
     var info: plugin_abi.AuxSnapshotInfo = .{};
     if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
-        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n != prompt.len - 1) or
+        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n + REPLY_HEAD < prompt.len) or
         info.n == 0 or info.n != info.ids.len or info.n > prompt.len or
         !std.mem.eql(u32, info.ids.slice(), prompt[0..@intCast(info.n)]) or mlx.errorPending())
     {

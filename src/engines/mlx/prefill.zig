@@ -1,6 +1,7 @@
 //! Prefill of one slot.
 
 const std = @import("std");
+const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
@@ -52,6 +53,18 @@ const scheduler_mod = @import("scheduler.zig");
 const billedKvBits = @import("admission/bills.zig").billedKvBits;
 const intree = @import("plugin/intree.zig");
 
+/// The tokens at a prompt's end that a message added to it does not repeat: the head of the reply, the token before it,
+/// which joins with the text that follows, and one to spare.
+pub const REPLY_HEAD: usize = 4;
+
+/// Where the state of `prompt`, of which `n` tokens are held, is saved. A plugin that restores a saved state only whole
+/// has it taken before `REPLY_HEAD`, so that a request which adds a message to an unanswered prompt goes on from it.
+fn savedAt(binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) usize {
+    const early = prompt.len -| REPLY_HEAD;
+    if (early > 0 and early >= n and plugin_driver.auxCapturesAt(binding.xfm) and env.notOff(.MLX_SERVE_SAVE_BEFORE_REPLY)) return early;
+    return prompt.len - 1;
+}
+
 /// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
@@ -59,13 +72,15 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, promp
         hc.ram_enabled and hc.max_entries > 0 and (binding.peer == null or slot.tensorPrefixEligible())
     else
         false;
-    const v = plugin_driver.auxBeginPrompt(binding.xfm, id, prompt, slot.vision_embeddings, n, capture);
+    // A shared start is saved where the next prompt parts from it, to the token.
+    const at: ?usize = if (!capture) null else if (prompt.len < slot.full_prompt.len) prompt.len - 1 else savedAt(binding, prompt, n);
+    const v = plugin_driver.auxBeginPromptAt(binding.xfm, id, prompt, slot.vision_embeddings, n, at);
     if (!v.isOk()) {
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return if (v.code == .unsupported) error.PluginForwardUnsupported else error.PluginForwardFailed;
     }
     if (binding.peer) |p| {
-        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, prompt, n, capture))
+        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, prompt, n, at))
             return error.PluginForwardFailed;
     }
     slot.cache.step = n;
@@ -1024,7 +1039,7 @@ const SharedFake = struct {
     const Snap = struct { ids: []u32 };
     const a = testing.allocator;
     prompt: []const u32 = &.{},
-    capture: bool = false,
+    capture_at: ?u64 = null,
     ready: ?*Snap = null,
     n: usize = 0,
     read: usize = 0,
@@ -1048,7 +1063,12 @@ const SharedFake = struct {
         return true;
     }
     fn beginPrompt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, pos: u64, capture: bool) callconv(.c) plugin_abi.Verdict {
-        const f = get(m);
+        return get(m).begin(prompt, pos, if (capture) prompt.len - 1 else null);
+    }
+    fn beginPromptAt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, pos: u64, at: u64) callconv(.c) plugin_abi.Verdict {
+        return get(m).begin(prompt, pos, at);
+    }
+    fn begin(f: *Self, prompt: plugin_abi.Span(u32), pos: u64, at: ?u64) plugin_abi.Verdict {
         if (pos > 0 and pos != f.n) return .refuse(.failed, "not at that position");
         if (f.whole and pos > 0 and pos + 1 < prompt.len) return .refuse(.unsupported, "whole prompts only");
         if (f.hiccup and pos > 0 and pos + 1 < prompt.len) {
@@ -1057,14 +1077,14 @@ const SharedFake = struct {
         }
         f.prompt = prompt.slice();
         f.n = @intCast(pos);
-        f.capture = capture;
+        f.capture_at = at;
         return .ok;
     }
     fn forward(m: *anyopaque, f: *const plugin_abi.Forward, _: *plugin_abi.ForwardOut) callconv(.c) plugin_abi.Verdict {
         const self = get(m);
         const ids = f.tokens.slice();
         if (f.positions.slice()[0] != self.n or !std.mem.eql(u32, ids, self.prompt[self.n..])) return .refuse(.failed, "wrong rows");
-        if (self.capture) self.ready = make(self.prompt[0 .. self.prompt.len - 1]);
+        if (self.capture_at) |at| self.ready = make(self.prompt[0..at]);
         self.n += ids.len;
         self.read += ids.len;
         return .ok;
@@ -1098,6 +1118,13 @@ const SharedFake = struct {
     }
     const hooks: plugin_abi.AuxHooks = .{ .enabled = &on, .reserve = undefined, .commit = undefined, .begin_prompt = &beginPrompt, .prefix_key = &prefixKey, .snapshot = &snapshot, .describe = &describe, .restore_at = &restoreAt, .slice = undefined, .handoff = undefined, .free = &free, .bytes = &bytes, .import_plan = undefined, .export_arrays = undefined, .import_arrays = undefined };
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+    /// A plugin that also saves a prompt where the host asks.
+    const hooks_at = blk: {
+        var h = hooks;
+        h.begin_prompt_at = &beginPromptAt;
+        break :blk h;
+    };
+    const cache_hooks_at: plugin_abi.CacheHooks = .{ .aux = &hooks_at };
 };
 
 /// Rank one of the shared-start test: the served worker, run by rank zero's own sends.
@@ -1133,10 +1160,73 @@ const SharedRank = struct {
     }
 };
 
+/// Both ranks of the shared-start tests around one cache.
+const SharedPair = struct {
+    const distributed = SharedRank.distributed;
+    table: plugin_abi.ModelTable,
+    parsed: @import("plugin/config.zig").Binding,
+    ranks: [2]SharedFake,
+    xfm: Transformer,
+    there: Transformer,
+    bounds: [2]plugin_driver.Bound,
+    rank: SharedRank,
+    peer: distributed.Peer,
+    lm: std.meta.Child(@FieldType(Slot, "model")),
+
+    fn open(p: *SharedPair, hooks: *const plugin_abi.CacheHooks) !void {
+        const a = testing.allocator;
+        p.table.name = .of("shared_fake");
+        p.table.forward = &SharedFake.forward;
+        p.table.release_slot = null;
+        p.table.cache = hooks;
+        p.parsed = .{ .table = &p.table, .parsed = .{ .caps = .{ .owns_decode_state = true, .whole_prompt_prefill = true } } };
+        p.ranks = @splat(.{});
+        p.xfm = try @import("modules/shell.zig").moduleShell(a, .{ .plugin = &p.parsed, .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
+        for (&p.bounds, &p.ranks) |*b, *r| b.* = .{ .table = &p.table, .model = r };
+        p.there.plugin = &p.bounds[1];
+        p.there.config = p.xfm.config;
+        p.rank = .{
+            .worker = .{ .allocator = a, .config = &p.xfm.config, .bound = &p.bounds[1], .s = p.xfm.s, .base = .{ .kv = &p.xfm.cache }, .limit = 4, .prefix = &p.rank.held },
+            .held = .{ .xfm = &p.there, .allocator = a },
+        };
+        p.peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 4, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &p.rank, .rank = 0, .size = 2 } };
+        p.bounds[0].dist_peer = &p.peer;
+        p.xfm.plugin = &p.bounds[0];
+        p.lm.transformer = &p.xfm;
+        p.lm.config = &p.xfm.config;
+    }
+
+    fn close(p: *SharedPair) void {
+        p.xfm.plugin = null;
+        p.rank.worker.deinit();
+        p.rank.held.deinit();
+        p.xfm.deinit();
+    }
+
+    /// A request for `prompt` on rank zero, its KV cache the caller's to free.
+    fn request(p: *SharedPair, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, prompt: []u32) !void {
+        slot.model = &p.lm;
+        slot.prefix_cache = hc;
+        slot.cache = try KVCache.init(testing.allocator, 0);
+        slot.moe_seq_offset = 0;
+        slot.full_prompt = prompt;
+        slot.vision_embeddings = null;
+        slot.mrope_pos = null;
+        slot.media = &.{};
+        slot.has_tools = false;
+        slot.skip_prefix_cache = false;
+        slot.cache_variant = 0;
+        slot.cache_key = 0;
+        slot.session = 0;
+        slot.module_start = null;
+        slot.max_tokens = 16;
+        slot.enable_mtp = false;
+        slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
+    }
+};
+
 test "readSharedStart: the first prompt to share a start saves it on both ranks, the next one reads only its own rows" {
     const a = testing.allocator;
-    const distributed = SharedRank.distributed;
-    const plugin_config = @import("plugin/config.zig");
     const len = 9005;
     var prompts: [3][len]u32 = undefined;
     for (&prompts, 0..) |*p, k| for (p, 0..) |*id, i| {
@@ -1145,63 +1235,24 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
     // Shared with a saved prompt, the same in a full cache, with one that waits, rank 1 failing once to go on, and
     // a plugin that goes on from no cut, and no memory for a second state.
     for ([_]enum { saved, full, waiting, hiccup, whole, tight }{ .saved, .full, .waiting, .hiccup, .whole, .tight }) |case| {
-        var table: plugin_abi.ModelTable = undefined;
-        table.name = .of("shared_fake");
-        table.forward = &SharedFake.forward;
-        table.release_slot = null;
-        table.cache = &SharedFake.cache_hooks;
-        var parsed: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true, .whole_prompt_prefill = true } } };
-        var ranks: [2]SharedFake = @splat(.{ .whole = case == .whole });
-        ranks[1].hiccup = case == .hiccup;
         const over = case == .whole or case == .hiccup;
-        var xfm = try @import("modules/shell.zig").moduleShell(a, .{ .plugin = &parsed, .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
-        defer xfm.deinit();
-        var there: transformer_mod.Transformer = undefined;
-        var there_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
-        there.plugin = &there_bound;
-        there.config = xfm.config;
-        var rank: SharedRank = undefined;
-        rank = .{
-            .worker = .{ .allocator = a, .config = &xfm.config, .bound = &there_bound, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = 4, .prefix = &rank.held },
-            .held = .{ .xfm = &there, .allocator = a },
-        };
-        defer rank.held.deinit();
-        defer rank.worker.deinit();
-        var peer: distributed.Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 4, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &rank, .rank = 0, .size = 2 } };
-        var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &peer };
-        xfm.plugin = &bound;
-        defer xfm.plugin = null;
-        const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+        var pair: SharedPair = undefined;
+        try pair.open(&SharedFake.cache_hooks);
+        defer pair.close();
+        const ranks = &pair.ranks;
+        const rank = &pair.rank;
+        for (ranks) |*r| r.whole = case == .whole;
+        ranks[1].hiccup = case == .hiccup;
+        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
         var hc = prefix_cache_mod.HotPrefixCache.init(a, if (case == .full) 2 else 8);
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
         defer sch.pending.deinit(a);
-        var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
-        lm.transformer = &xfm;
-        lm.config = &xfm.config;
         const fits_before = scheduler_mod.prefill_admission_fits;
         defer scheduler_mod.prefill_admission_fits = fits_before;
         scheduler_mod.prefill_admission_fits = if (case == .tight) &SharedFake.fitsOnePrompt else null;
         var slots: [3]Slot = undefined;
-        for (&slots, &prompts) |*slot, *p| {
-            slot.model = &lm;
-            slot.prefix_cache = &hc;
-            slot.cache = try KVCache.init(a, 0);
-            slot.moe_seq_offset = 0;
-            slot.full_prompt = p;
-            slot.vision_embeddings = null;
-            slot.mrope_pos = null;
-            slot.media = &.{};
-            slot.has_tools = false;
-            slot.skip_prefix_cache = false;
-            slot.cache_variant = 0;
-            slot.cache_key = 0;
-            slot.session = 0;
-            slot.module_start = null;
-            slot.max_tokens = 16;
-            slot.enable_mtp = false;
-            slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
-        }
+        for (&slots, &prompts) |*slot, *p| try pair.request(slot, &hc, p);
         defer for (&slots) |*slot| slot.cache.deinit();
         if (case == .waiting) try sch.pending.appendSlice(a, &.{ &slots[1], &slots[2] });
 
@@ -1214,7 +1265,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         };
         for (&slots, cuts, took) |*slot, want_cut, want_took| {
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
-            for (&ranks) |*r| r.read = 0;
+            for (ranks) |*r| r.read = 0;
             const restored = try restoreModulePrompt(&sch, slot, binding);
             try testing.expectEqual(want_took, restored);
             const cut = sharedCut(&sch, slot, binding, restored);
@@ -1222,10 +1273,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c, .{}) else restored;
             if (cut) |c| try testing.expectEqual(if (over) 0 else c, at);
             // The rest, as the generator reads it.
-            const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
-            defer _ = mlx.mlx_array_free(rest);
-            slot.ctx.no_logits = true;
-            _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, rest));
+            try readWhole(slot, slot.full_prompt[at..]);
             slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, slot.ctx.plugin_slot, binding, &hc);
             try testing.expect(slot.module_boundary != null);
             // The token after a cut runs with the start and with the rest.
@@ -1248,7 +1296,49 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         @import("commit.zig").settleSlotCache(&sch, cutter, false);
         try testing.expectEqual(@as(usize, 2), hc.entryCount());
         try testing.expectEqual(hc.entryCount(), rank.held.held.count());
-        try testing.expect(!peer.failed);
+        try testing.expect(!pair.peer.failed);
+    }
+}
+
+test "a request that adds a message to an unanswered prompt goes on from it on both ranks" {
+    const a = testing.allocator;
+    const len = 9005;
+    var turn: [len]u32 = undefined;
+    for (&turn, 0..) |*id, i| id.* = @intCast(i);
+    // Its last token joins with the new text, and the reply's head is gone.
+    var added: [len + 140]u32 = undefined;
+    @memcpy(added[0..len], &turn);
+    for (added[len - 3 ..], 20000..) |*id, i| id.* = @intCast(i);
+    // The plugin is asked for the place, not asked, or cannot; `reads` are the turn, the message added to it and the turn again.
+    for ([_]struct { hooks: *const plugin_abi.CacheHooks, off: bool = false, reads: [3]usize }{
+        .{ .hooks = &SharedFake.cache_hooks_at, .reads = .{ len, 144, 4 } },
+        .{ .hooks = &SharedFake.cache_hooks_at, .off = true, .reads = .{ len, len + 140 + 1, 1 } },
+        .{ .hooks = &SharedFake.cache_hooks, .reads = .{ len, len + 140 + 1, 1 } },
+    }) |c| {
+        const lever = env.override(.MLX_SERVE_SAVE_BEFORE_REPLY, if (c.off) "0" else "1");
+        defer lever.restore();
+        var pair: SharedPair = undefined;
+        try pair.open(c.hooks);
+        defer pair.close();
+        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 8);
+        defer hc.deinit();
+        var sch = @import("commit.zig").cacheScheduler(a);
+        defer sch.pending.deinit(a);
+        for ([_][]u32{ &turn, &added, &turn }, c.reads) |prompt, want| {
+            var slot: Slot = undefined;
+            try pair.request(&slot, &hc, prompt);
+            defer slot.cache.deinit();
+            for (&pair.ranks) |*r| r.read = 0;
+            var at = try restoreModulePrompt(&sch, &slot, binding);
+            if (sharedCut(&sch, &slot, binding, at)) |cut| at = try readSharedStart(&sch, &slot, binding, at, cut, .{});
+            try readWhole(&slot, prompt[at..]);
+            slot.module_boundary = commitModuleBoundary(&slot, prompt, slot.ctx.plugin_slot, binding, &hc);
+            try testing.expect(slot.module_boundary != null and slot.module_boundary.?.entry_id != 0);
+            for (pair.ranks) |r| try testing.expectEqual(want, r.read);
+            try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
+        }
+        try testing.expect(!pair.peer.failed);
     }
 }
 
