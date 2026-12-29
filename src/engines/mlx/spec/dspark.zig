@@ -702,8 +702,13 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
 }
 
 fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    return try mtpSerialOneToken(allocator, (try drainBeforeRound(self, allocator)) orelse return null);
+}
+
+/// Publishes the token the serial pipeline has in flight, so that a round can start; null at a stop.
+pub fn drainBeforeRound(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     switch (try self.drainPipelineForSpec(allocator)) {
-        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
+        .drained => |tok| return tok,
         .stopped => {
             if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
                 self.forwarded_stop = .{ self.next_token_id, 0 };

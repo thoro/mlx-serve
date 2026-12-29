@@ -20,6 +20,7 @@ const llama = @import("../../../plugins/llama/plugin.zig");
 const proof = @import("proof.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const plain_step = @import("../generate/plain_step.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
@@ -347,6 +348,8 @@ fn onlyOne(_: *anyopaque) callconv(.c) u32 {
 const plain_rounds_table = plainTable(&yes, @sizeOf(abi.NativeDrafter));
 const no_plain_rounds_table = plainTable(&no, @sizeOf(abi.NativeDrafter));
 const greedy_plain_rounds_table = plainTable(&yes, @offsetOf(abi.NativeDrafter, "plain_sampled"));
+/// Built before the field: the engine reads nothing past the table's size.
+const older_table = plainTable(&yes, @offsetOf(abi.NativeDrafter, "plain_rounds"));
 
 /// A sampled drafter's open verify: where it started and how many drafts it verified.
 var open_verify: struct { p0: u64 = 0, drafts: u32 = 0 } = .{};
@@ -1574,8 +1577,9 @@ test "plugin native drafter: a drafter that runs plain steps gets the plain tick
     oracle = .{ .want = &want, .prompt_len = 6 };
     defer oracle = .{};
     b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
-    for ([_]bool{ true, false }) |runs| {
-        b.xfm.plugin.?.table = if (runs) &plain_rounds_table else &no_plain_rounds_table;
+    for ([_]*const abi.ModelTable{ &plain_rounds_table, &no_plain_rounds_table, &older_table }) |table| {
+        const runs = table == &plain_rounds_table;
+        b.xfm.plugin.?.table = table;
         plain_rounds_run = 0;
         var got: [12]u32 = undefined;
         const plain = try decodeRounds(&b.xfm, .{ .temperature = 0 }, &got);
@@ -2153,7 +2157,8 @@ test "plugin native drafter: a request on the model's own plain steps joins a gr
         for (0..at) |_| try o.tick(&.{s});
         const gen = &s.legacy_gen.?;
         try testing.expect(gen.heldPlain() and plain_step.serves(gen));
-        // A reply sampled once its thinking ends, or under a grammar, is not the model's to pick.
+        // A reply sampled once its thinking ends, under a grammar or for a draft model that reads the trunk's layers is not
+        // the model's to pick.
         gen.answer_temperature = 0.6;
         gen.sampling.think_bound = @ptrFromInt(8);
         gen.sampling.thinking_temperature = 0;
@@ -2164,6 +2169,10 @@ test "plugin native drafter: a request on the model's own plain steps joins a gr
         gen.sampling.constraint = @ptrFromInt(8);
         try testing.expect(!plain_step.serves(gen));
         gen.sampling.constraint = null;
+        var taps: CaptureLayers = .{ .ids = &.{}, .out = &.{} };
+        gen.ctx.capture_layers = &taps;
+        try testing.expect(!plain_step.serves(gen));
+        gen.ctx.capture_layers = null;
         const t = try o.start(.{ .temperature = 0 }, 0, eos);
         defer t.deinit();
         const alone = plain_rounds_run;

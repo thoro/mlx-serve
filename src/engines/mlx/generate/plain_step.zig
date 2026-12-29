@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Generator = @import("generator.zig").Generator;
-const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
+const dspark = @import("../spec/dspark.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 const abi = @import("../../../abi/plugin.zig");
@@ -27,9 +27,9 @@ fn pickOf(gen: *const Generator) ?enum { greedy, sampled } {
     asked.temperature = gen.answer_temperature;
     // With drafts off the sampler breaks a top-k of 1's ties, not the argmax.
     if (!gen.dspark_enabled) asked.top_k = 0;
-    if (gen.ctx.mrope_pos != null) return null;
+    if (gen.ctx.mrope_pos != null or gen.ctx.capture_layers != null) return null;
     if (!modelsMask(gen)) return null;
-    switch (dsparkArmFor(asked, gen.logprobs_n)) {
+    switch (dspark.dsparkArmFor(asked, gen.logprobs_n)) {
         .greedy => return .greedy,
         .stochastic => {},
         .off => return null,
@@ -143,29 +143,19 @@ fn draw(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Ver
 
 /// One step from a decided token outside the state; what the serial pipeline left in flight is published first.
 pub fn next(gen: *Generator, allocator: std.mem.Allocator) !?u32 {
-    const token = switch (try gen.drainPipelineForSpec(allocator)) {
-        .drained => |t| t,
-        .stopped => {
-            if (gen.ssmWrittenInPlace() or gen.xfm.ownsModuleDecodeState()) {
-                gen.forwarded_stop = .{ gen.next_token_id, 0 };
-                gen.forwarded_stop_len = 1;
-            }
-            return null;
-        },
-        .stay_disabled => return error.PipelineHalfState,
-        .already_clean => blk: {
-            if (try gen.checkStop()) return null;
-            try plugin_settle.activate(gen.xfm, &gen.ctx);
-            const t = gen.next_token_id;
-            var own: Draw = .{ .gen = gen, .at = gen.sampling.draw };
-            const sampler: abi.Sampler = .{ .ctx = &own, .pick = &draw };
-            const r = try plugin_driver.nativeRound(gen.xfm, &gen.ctx, t, .{ .cap = 0, .stops = gen.dsparkStops(), .sampler = if (pickOf(gen) == .sampled) &sampler else null });
-            try gen.generated_ids.append(allocator, t);
-            gen.ctx.cache.step = @intCast(r.position);
-            gen.advanceStep(1);
-            gen.next_token_id = r.next_token;
-            break :blk t;
-        },
+    const token = if (gen.has_pending_logits or gen.has_pending_token)
+        (try dspark.drainBeforeRound(gen, allocator)) orelse return null
+    else blk: {
+        if (try gen.checkStop()) return null;
+        try plugin_settle.activate(gen.xfm, &gen.ctx);
+        const t = gen.next_token_id;
+        var own: Draw = .{ .gen = gen, .at = gen.sampling.draw };
+        const sampler: abi.Sampler = .{ .ctx = &own, .pick = &draw };
+        const r = try plugin_driver.nativeRound(gen.xfm, &gen.ctx, t, .{ .cap = 0, .stops = gen.dsparkStops(), .sampler = if (pickOf(gen) == .sampled) &sampler else null });
+        try gen.generated_ids.append(allocator, t);
+        gen.advanceStep(1);
+        gen.next_token_id = r.next_token;
+        break :blk t;
     };
     if (!gen.dspark_enabled) gen.plain_step_at = gen.step;
     return token;
