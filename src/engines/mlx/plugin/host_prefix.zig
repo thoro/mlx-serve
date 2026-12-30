@@ -667,11 +667,12 @@ test "tensor prefix loan: eviction under a running request, and rows that nothin
 }
 
 // Bar: the state behind an answer is taken where the slot stands, also behind drafts that missed, and never elsewhere. The
-// next turn goes on in its rows, and so does one that parts from the answer inside it.
+// next turn goes on in its rows, a second chat too, one that parts inside the answer, and all of them once it is evicted.
 test "tensor prefix loan: an answer's end is kept where the slot stands, and the next turn goes on in its rows" {
     if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
     const chat = testIds(120, 1000);
     const fork = chat[0..45].* ++ testIds(20, 5000);
+    const other = chat[0..50].* ++ testIds(20, 7000);
     for ([_]bool{ false, true }) |copies| {
         var r = try Rig.init(copies);
         defer r.deinit();
@@ -683,23 +684,65 @@ test "tensor prefix loan: an answer's end is kept where the slot stands, and the
         try r.kv[0].truncate(50, r.h.s);
         try testing.expect(!Hooks.beginPrompt(&r.h, 1, .of(chat[0..50]), .{}, 49, true).isOk());
         const tail = try r.end(1, chat[0..50]);
-        defer Hooks.free(&r.h, tail);
         try testing.expectEqualSlices(u32, chat[0..50], Snapshot.from(tail).ids);
         r.h.release(1);
+        // The answer came back in other tokens: that turn parts inside it.
+        try r.h.bind(3, .{ .kv = &r.kv[2] });
+        try testing.expect(Hooks.restoreAt(&r.h, 3, tail, 45).isOk());
+        try testing.expect(Hooks.beginPrompt(&r.h, 3, .of(&fork), .{}, 45, true).isOk());
+        r.settle(3);
+        try r.append(3, fork[45..64]);
+        try r.append(3, fork[64..]);
+        try r.expectRows(3, &fork);
+        r.h.release(3);
+        // The next turn, a second chat that starts at the same answer while it writes, and the state evicted under both.
         try r.open(1, chat[0..90], tail);
-        try r.append(1, chat[50..89]);
+        try r.append(1, chat[50..60]);
+        try r.open(2, &other, tail);
+        try r.append(1, chat[60..89]);
+        try r.append(2, other[50..69]);
+        Hooks.free(&r.h, tail);
         try r.append(1, chat[89..90]);
+        try r.append(2, other[69..]);
         try r.expectRows(1, chat[0..90]);
+        try r.expectRows(2, &other);
         r.h.release(1);
-        try r.h.bind(2, .{ .kv = &r.kv[1] });
-        try testing.expect(Hooks.restoreAt(&r.h, 2, tail, 45).isOk());
-        try testing.expect(Hooks.beginPrompt(&r.h, 2, .of(&fork), .{}, 45, true).isOk());
-        r.settle(2);
-        try r.append(2, fork[45..64]);
-        try r.append(2, fork[64..]);
-        try r.expectRows(2, &fork);
         r.h.release(2);
+        // The prompt's own state still holds its rows.
+        try r.open(1, chat[0..60], first);
+        try r.append(1, chat[39..59]);
+        try r.append(1, chat[59..60]);
+        try r.expectRows(1, chat[0..60]);
+        r.h.release(1);
     }
+}
+
+// Bar: a prompt restored inside its last tokens is kept from where it begins, as its first step would keep it, and that
+// step folds nothing.
+test "tensor prefix loan: a prompt restored within its last tokens is kept from where it begins" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(60, 1000);
+    var r = try Rig.init(false);
+    defer r.deinit();
+    const first = try r.read(1, chat[0..50], null);
+    defer Hooks.free(&r.h, first);
+    r.h.release(1);
+    try r.open(1, chat[0..53], first);
+    var at: cache_ops.Slot = .{ .kv = &r.kv[0] };
+    var step: abi.Forward = undefined;
+    step.slots = .of(&.{1});
+    step.positions = .of(&.{49});
+    step.caches = .of(&.{at.handle()});
+    step.rows = 4;
+    var past: Fold = undefined;
+    try testing.expect(!r.h.fold(&step, &past));
+    try r.append(1, chat[49..52]);
+    try r.append(1, chat[52..53]);
+    const second = try r.take(1);
+    defer Hooks.free(&r.h, second);
+    try testing.expectEqualSlices(u32, chat[0..49], Snapshot.from(second).ids);
+    try r.expectRows(1, chat[0..53]);
+    r.h.release(1);
 }
 
 // Bar: rows are billed once. While a slot runs in them a state answers for its ring alone; back from the slot the longest
@@ -717,7 +760,7 @@ test "tensor prefix loan: rows a chat's states share are billed once, and a copy
         try r.append(1, chat[40..50]);
         // With `far` the buffer grows well past the first state, whose rows are then copied out for it.
         if (far) for (0..4) |_| try r.append(1, chat[50..250]);
-        var long: [851]u32 = undefined;
+        var long: [860]u32 = undefined;
         for (&long, 0..) |*id, i| id.* = if (i < 50) chat[i] else chat[50 + (i - 50) % 200];
         const n: usize = if (far) 850 else 50;
         try testing.expect(Hooks.beginPrompt(&r.h, 1, .of(long[0 .. n + 1]), .{}, n, true).isOk());
@@ -730,6 +773,14 @@ test "tensor prefix loan: rows a chat's states share are billed once, and a copy
         try testing.expect(Hooks.heldBytes(&r.h, tail) > rows);
         try testing.expectEqual(far, Snapshot.from(first).apart);
         try testing.expectEqual(far, Hooks.heldBytes(&r.h, first) > lent);
+        // The next turn runs in the tail's rows. The first state leaves its own to the slot too and gets them back from it.
+        try r.open(1, long[0 .. n + 3], tail);
+        try testing.expectEqual(lent, Hooks.heldBytes(&r.h, first));
+        try r.append(1, long[n .. n + 2]);
+        try r.append(1, long[n + 2 .. n + 3]);
+        try r.expectRows(1, long[0 .. n + 3]);
+        r.h.release(1);
+        try testing.expectEqual(far, Snapshot.from(first).apart);
         Hooks.free(&r.h, tail);
         // Alone, the first state answers for whatever rows it holds, and they are its chat's.
         try testing.expect(Hooks.heldBytes(&r.h, first) > lent);
