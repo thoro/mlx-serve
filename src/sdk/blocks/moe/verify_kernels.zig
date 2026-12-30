@@ -17,7 +17,6 @@ pub const VERIFY_EXPERT_REUSE_SOURCE = kernelSource("kernels/moe/verify_expert_r
 
 var verify_expert_reuse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-
 const ExpertReuseKey = struct { rows: c_int, n: c_int, k: c_int };
 var verify_expert_reuse_cfgs = QsaCfgCache(ExpertReuseKey, 1){};
 
@@ -224,8 +223,17 @@ const PREFILL_ROUTE_BLOCK: c_int = 256;
 pub const PREFILL_ROUTE_HIST_SOURCE = kernelSource("kernels/moe/prefill_route_hist.metal");
 pub const PREFILL_ROUTE_SCAN_SOURCE = kernelSource("kernels/moe/prefill_route_scan.metal");
 pub const PREFILL_ROUTE_SCATTER_SOURCE = kernelSource("kernels/moe/prefill_route_scatter.metal");
-var prefill_route_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
-var prefill_route_configs = QsaCfgCache([3]c_int, 3){};
+pub const PREFILL_ROUTE_SCAN_WIDE_SOURCE = kernelSource("kernels/moe/prefill_route_scan_wide.metal");
+/// The scan by 1024 threads, 32 blocks at a time, where `scanWideServes`. The other walks the blocks one after the other in 256 threads:
+/// 43 us at 57 blocks and 99 at 128 with 512 experts (M5 Ultra), while nothing else runs. Same offsets.
+pub var scan_wide = false;
+var prefill_route_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+var prefill_route_configs = QsaCfgCache([4]c_int, 3){};
+
+/// Each SIMD group takes the same whole number of `uint4`, and few enough of them for its registers.
+pub fn scanWideServes(experts: c_int) bool {
+    return experts > 0 and experts <= 512 and @rem(experts, 128) == 0;
+}
 
 fn prefillRouteKernel(slot: usize, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (prefill_route_kernels[slot]) |kernel| return kernel;
@@ -298,10 +306,14 @@ fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, expert
     const n = shape[0];
     const blocks = @divTrunc(n + PREFILL_ROUTE_BLOCK - 1, PREFILL_ROUTE_BLOCK);
     const hist = try prefillRouteKernel(0, "prefill_route_hist", &.{"ids"}, &.{"counts"}, PREFILL_ROUTE_HIST_SOURCE);
-    const scan = try prefillRouteKernel(1, "prefill_route_scan", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_SOURCE);
+    const wide = scan_wide and scanWideServes(experts);
+    const scan = if (wide)
+        try prefillRouteKernel(4, "prefill_route_scan_wide", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_WIDE_SOURCE)
+    else
+        try prefillRouteKernel(1, "prefill_route_scan", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_SOURCE);
     const scatter = try prefillRouteKernel(2, "prefill_route_scatter", &.{ "ids", "offsets" }, &.{ "inverse", "sorted", "lhs" }, PREFILL_ROUTE_SCATTER_SOURCE);
     const cfgs = blk: {
-        const key = [3]c_int{ n, top_k, experts };
+        const key = [4]c_int{ n, top_k, experts, @intFromBool(wide) };
         if (prefill_route_configs.get(key)) |hit| break :blk hit;
         var made: [3]mlx.mlx_fast_metal_kernel_config = undefined;
         var built: usize = 0;
@@ -315,8 +327,9 @@ fn routePackCounting(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, expert
             if (i < 2) {
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, &table, 1, .uint32));
             } else for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, shape.ptr, 1, .uint32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg.*, if (i == 1) 256 else blocks * PREFILL_ROUTE_BLOCK, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg.*, 256, 1, 1));
+            const group: c_int = if (i == 1 and wide) 1024 else PREFILL_ROUTE_BLOCK;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg.*, if (i == 1) group else blocks * PREFILL_ROUTE_BLOCK, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg.*, group, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "E", experts));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "TOPK", top_k));
         }

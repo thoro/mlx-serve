@@ -325,7 +325,7 @@ test "prefill route packing equals the stable argsort, its inverse and the row i
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x50A7);
-    for ([_]c_int{ 33, 1000, 8192 }) |tokens| for (0..3) |pattern| {
+    for ([_]c_int{ 33, 1000, 8192 }) |tokens| for (0..3) |pattern| for ([_]bool{ false, true }) |wide| {
         const count: usize = @intCast(tokens * 8);
         const ids = try testing.allocator.alloc(u32, count);
         defer testing.allocator.free(ids);
@@ -337,6 +337,9 @@ test "prefill route packing equals the stable argsort, its inverse and the row i
         };
         const input = mlx.mlx_array_new_data(ids.ptr, &.{@intCast(count)}, 1, .uint32);
         defer _ = mlx.mlx_array_free(input);
+        const was = verify_kernels.scan_wide;
+        defer verify_kernels.scan_wide = was;
+        verify_kernels.scan_wide = wide;
         var got = (try moePrefillRoutePack(s, input, 8, 256)) orelse return error.RoutePackDeclined;
         defer got.deinit();
         var order = mlx.mlx_array_new();

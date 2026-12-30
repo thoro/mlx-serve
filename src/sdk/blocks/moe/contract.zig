@@ -1957,14 +1957,15 @@ fn stablePack(a: std.mem.Allocator, ids: []const f64, topk: usize) ![3][]u32 {
     return .{ inverse, sorted, lhs };
 }
 
-const RouteKind = enum { pack, hist, scan, scatter, decode };
+const RouteKind = enum { pack, hist, scan, scatter, decode, scan_wide };
 
-const route_launches = [5]metal.Launch{
+const route_launches = [6]metal.Launch{
     .{ .name = "verify_route_pack", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.VERIFY_ROUTE_PACK_SOURCE, .tg_bytes = 320 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_hist", .inputs = &.{"ids"}, .outputs = &.{"counts"}, .source = vk.PREFILL_ROUTE_HIST_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scan", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scatter", .inputs = &.{ "ids", "offsets" }, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.PREFILL_ROUTE_SCATTER_SOURCE, .tg_bytes = 256 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "decode_route", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, .source = vk.DECODE_ROUTE_SOURCE, .tg_bytes = (17 * 256 + 9) * 4, .m1 = 1024, .m2 = 1024, .min_gen = 17 },
+    .{ .name = "prefill_route_scan_wide", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_WIDE_SOURCE, .tg_bytes = 32 * 4, .m1 = 1024, .m2 = 1024 },
 };
 
 /// The routed-id sorts: verify's all-pairs rank (`verify_route_pack`) and prefill's counting sort in three
@@ -2026,6 +2027,7 @@ const Route = struct {
             },
             .hist, .scatter => g = .{ .grid = .{ @intCast(blocks(shape) * BLOCK), 1, 1 }, .tg = .{ 256, 1, 1 } },
             .scan => g = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
+            .scan_wide => g = .{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } },
         }
         if (self.kind == .scatter) {
             for (0..3) |_| g.out(&.{ni}, .uint32);
@@ -2071,7 +2073,7 @@ const Route = struct {
                 self.args[0] = try rig.input(.uint32, &.{ni}, self.ids);
                 self.n_args = 1;
             },
-            .scan => {
+            .scan, .scan_wide => {
                 const c = try a.alloc(f64, self.counts.len);
                 defer a.free(c);
                 for (c, self.counts) |*o, v| o.* = @floatFromInt(v);
@@ -2136,7 +2138,7 @@ const Route = struct {
                 return out;
             },
             .hist => return a.dupe(u32, self.counts),
-            .scan => return self.offsets(),
+            .scan, .scan_wide => return self.offsets(),
         }
     }
 
@@ -2197,6 +2199,8 @@ fn registerVerify(set: *kc.Set) !void {
     try set.add(Route, .init(a, .decode, 256), routeSpec("gather_qmm_nax decode_route (256 experts, top-8, BM32)", &.{ .{ .rows = 16, .n = 1, .k = 8 }, .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 64, .n = 1, .k = 8 } }, null), null);
     try set.add(Route, .init(a, .hist, 256), routeSpec("prefill_route_hist (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scan, 256), routeSpec("prefill_route_scan (256 experts, top-8)", prefill, null), null);
+    try set.add(Route, .init(a, .scan_wide, 512), routeSpec("prefill_route_scan_wide (512 experts, top-16)", &.{ .{ .rows = 33, .n = 1, .k = 16 }, .{ .rows = 512, .n = 1, .k = 16 }, .{ .rows = 905, .n = 1, .k = 16 }, .{ .rows = 4096, .n = 1, .k = 16 } }, null), null);
+    try set.add(Route, .init(a, .scan_wide, 256), routeSpec("prefill_route_scan_wide (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scatter, 256), routeSpec("prefill_route_scatter (256 experts, top-8)", prefill, argsort), null);
     try set.add(Route, .init(a, .scatter, 512), routeSpec("prefill_route_scatter (512 experts, top-10)", &.{.{ .rows = 100, .n = 1, .k = 10 }}, argsort), null);
 }
