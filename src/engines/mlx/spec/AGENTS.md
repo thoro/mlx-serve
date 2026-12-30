@@ -61,7 +61,7 @@ PLD (prompt lookup), the Gemma drafter, DFlash / DSpark, MTP, native plugin draf
 ## Native groups
 
 - **Slots of a served drafter draft and verify as ONE group round** (`native_group.zig`, `dspark_group.zig`): each accepts under its own sampling and is charged its own draft share and rows, not the round's wall time. `MLX_SERVE_NATIVE_GROUPS=0` runs them one by one.
-- **A drafter with `NativeDrafter.step_group` runs the whole round itself**; the engine falls back to `verify_group` when it answers `unsupported`.
+- **A drafter with `NativeDrafter.step_group` runs the whole round itself**; the engine falls back to `verify_group` when it answers `unsupported`, and for a request with a mask of its own (`suppress_cjk`): the plugin knows only the model's.
 - **A group's sampled and greedy verdicts are ONE evaluation** (`verdictKick`); a sampled slot of one row draws through `drawStart`.
 - **Plain steps of several requests are one `step_group` where `NativeDrafter.plain_group` says so** (`generate/plain_step.zig` `group`): no drafts, one `Forward.sampler`, one wait. Penalties, grammar, logprobs or an adapter keep the whole group on `forwardBatchedDecode`. `Forward.last` is a hint, never a promise.
 - **Requests with drafts on take plain group steps too while drafts do not pay** (`dspark.sharedRound`): one tab for all of them (`sdk/spec/company.zig`), since a round costs what all its rows cost.
