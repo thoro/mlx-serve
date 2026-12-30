@@ -137,6 +137,8 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     if (n > 0) if (selected) |match| {
         if (match.source == .ram) slot.restored_entry = match.entry_id;
         log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else if (beside) " (asked beside it, not saved)" else "" });
+        if (match.prompt_end) if (slot.prefix_cache.?.answerLeft(binding, slot.full_prompt, n)) |a|
+            log.info("  [hot-cache] the prompt leaves the saved answer: it holds {d} of its {d} tokens, from {d} on they are read again\n", .{ a.at, a.of, n });
     };
     return n;
 }
@@ -1566,6 +1568,9 @@ test "a turn whose answer comes back in other tokens goes on from the answer's e
             try readWhole(&slot, slot.full_prompt[at..]);
             if (turn == 1) {
                 try testing.expectEqual(c.held, at);
+                const left = hc.answerLeft(binding, slot.full_prompt, at);
+                try testing.expectEqual(c.held == len - 4, left != null);
+                if (left) |l| try testing.expectEqualSlices(usize, &.{ len + 20, len + 42 }, &.{ l.at, l.of });
                 const want = if (c.held == len - 4) sent.len - at else news.len;
                 for (pair.ranks) |r| try testing.expectEqual(want, r.read);
                 _ = commitModuleBoundary(&slot, slot.full_prompt, slot.ctx.plugin_slot, binding, &hc);

@@ -2498,6 +2498,21 @@ pub const HotPrefixCache = struct {
         return null;
     }
 
+    /// The saved answer that `ids`, restored to `from` tokens, follows furthest and leaves: how far, and its length.
+    pub fn answerLeft(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, from: usize) ?struct { at: usize, of: usize } {
+        var best: usize = 0;
+        var of: usize = 0;
+        for (self.entries.items) |*e| {
+            const held = e.module orelse continue;
+            if (held.tail_from == 0 or !ModuleBinding.same(held.binding, binding)) continue;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens, ids);
+            if (shared < @max(from, best) or shared == e.tokens.len) continue;
+            best = shared;
+            of = e.tokens.len;
+        }
+        return if (of > 0) .{ .at = best, .of = of } else null;
+    }
+
     /// Try to restore a matching entry into `target_cache`. On success, returns
     /// the matched prefix length. On miss, fully resets `target_cache` and
     /// returns 0. Caller should prefill the trailing tokens after this.
