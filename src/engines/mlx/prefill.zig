@@ -218,6 +218,8 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         read.prompt_ids_owned = &.{};
         read.deinit(slot.allocator);
     } else try readWhole(slot, ids[from..]);
+    // The rest is a prefill of its own, whose progress begins at 0.
+    if (sch.metrics) |m| m.prefillEnded(chunks.prefill_progress, ids.len - from);
     const hc = slot.prefix_cache.?;
     // A prompt's last token runs too.
     var at = ids.len;
@@ -389,7 +391,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         _ = sch.requests_prefilling.fetchSub(1, .monotonic);
         m.prefillEnded(
             if (publish_progress) &sch.inflight_prefill_tokens else null,
-            if (slot.state == .decoding) slot.prompt_tokens - slot.cached_tokens else null,
+            if (slot.state == .decoding) slot.legacy_gen.?.prompt_tokens else null,
         );
         if (publish_progress) sch.inflight_prefill_expected.store(0, .monotonic);
     };
@@ -1289,6 +1291,10 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
         defer sch.pending.deinit(a);
+        var m = @import("../../host/metrics/metrics.zig").Metrics.init();
+        sch.metrics = &m;
+        sch.registry = try @import("../../host/registry/registry.zig").ModelRegistry.init(a, testing.io, null, 4, 0, null);
+        defer sch.registry.deinit();
         const fits_before = scheduler_mod.prefill_admission_fits;
         defer scheduler_mod.prefill_admission_fits = fits_before;
         scheduler_mod.prefill_admission_fits = if (case == .tight) &SharedFake.fitsOnePrompt else null;
@@ -1307,12 +1313,14 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         for (&slots, cuts, took) |*slot, want_cut, want_took| {
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
             for (ranks) |*r| r.read = 0;
+            m.prefill_tokens_ended = .init();
             const restored = try restoreModulePrompt(&sch, slot, binding);
             try testing.expectEqual(want_took, restored);
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c, .{}) else restored;
             if (cut) |c| try testing.expectEqual(if (over) 0 else c, at);
+            try testing.expectEqual(@as(u64, ranks[0].read), m.prefill_tokens_ended.load());
             // The rest, as the generator reads it.
             try readWhole(slot, slot.full_prompt[at..]);
             slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, slot.ctx.plugin_slot, binding, &hc);
