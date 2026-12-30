@@ -1,6 +1,7 @@
 //! MLX's buffer-pool cap and its memory limit, moved for one scope and put back.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("ffi.zig");
 const env = @import("../env.zig");
 const log = @import("../sdk/util/log.zig");
@@ -83,10 +84,22 @@ pub fn setPersistentRaise(target: usize) bool {
     return true;
 }
 
+/// How much larger than asked a pooled buffer may be for a tensor group, in percent (patches/mlx-metal-pool-spare.patch).
+/// The width of a group's round changes all the time; by MLX's own rule, under 32 KB, a wide one makes 150 buffers anew.
+const GROUP_SPARE = 12;
+
+/// The patch's switch, null without it.
+fn spare() ?*std.atomic.Value(i32) {
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+    return @ptrCast(@alignCast(std.c.dlsym(self, "mlx_pool_spare") orelse return null));
+}
+
 /// Lifts the process's cap for a tensor group until this process exits: RAM/16 as by default, but up to 16 GB. A rank's
 /// widest prompt chunks reuse more than 8 GB of freed buffers; what the pool gives up has to be allocated anew.
 /// A wider cap stays, as does any that `MLX_SERVE_CACHE_LIMIT` sets.
 pub fn raiseForTensorGroup(total_ram: u64) void {
+    if (spare()) |s| s.store(GROUP_SPARE, .monotonic);
     if (env.get(.MLX_SERVE_CACHE_LIMIT) != null) return;
     const bytes: usize = @intCast(@min(16 << 30, total_ram / 16));
     const st = capState();
@@ -432,4 +445,40 @@ test "pool cap: persistent SSM raise respects an active media-job lower and rest
     _ = setPersistentRaise(4 << 30);
     media3.restore();
     try testing.expectEqual(@as(usize, 8 << 30), capNow());
+}
+
+test "pool spare: a buffer a little too large serves again, and what lies in it is written in place" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const sw = spare() orelse return error.SkipZigTest;
+    const was = sw.swap(0, .monotonic);
+    defer sw.store(was, .monotonic);
+    const stream = mlx.gpuStream();
+    const cap = capNow();
+    capSet(1 << 30);
+    defer capSet(cap);
+    for ([_]i32{ 0, GROUP_SPARE }) |percent| {
+        sw.store(percent, .monotonic);
+        try mlx.check(mlx.mlx_clear_cache());
+        var old = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_arange(&old, 0, 1100 << 10, 1, .float32, stream));
+        try mlx.check(mlx.mlx_array_eval(old));
+        const first = mlx.mlx_array_data_float32(old);
+        _ = mlx.mlx_array_free(old);
+        var cache = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_arange(&cache, 0, 1 << 20, 1, .float32, stream));
+        try mlx.check(mlx.mlx_array_eval(cache));
+        const at = mlx.mlx_array_data_float32(cache);
+        try testing.expectEqual(percent != 0, at == first);
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_arange(&row, 0, 64, 1, .float32, stream));
+        var next = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_slice_update(&next, cache, row, &[_]c_int{128}, 1, &[_]c_int{192}, 1, &[_]c_int{1}, 1, stream));
+        _ = mlx.mlx_array_free(cache);
+        try mlx.check(mlx.mlx_array_eval(next));
+        try testing.expectEqual(at, mlx.mlx_array_data_float32(next));
+        try testing.expectEqual(@as(f32, 5), mlx.mlx_array_data_float32(next).?[133]);
+        try testing.expectEqual(@as(f32, 127), mlx.mlx_array_data_float32(next).?[127]);
+    }
 }

@@ -1,0 +1,108 @@
+A freed buffer of 64 KB and more may be reused for a smaller one, up to `mlx_pool_spare` percent (an exported C symbol, 0 = stock
+MLX). Stock takes a buffer of the pool only when it is less than 32 KB larger than asked. A group's rounds change their width all
+the time, so with 32 users some 150 buffers a round were made anew.
+
+`is_donatable` grows with it: an array in such a buffer is still written in place. Without that a KV cache whose buffer came from
+the pool would be copied whole at every append.
+
+diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache.h
+index 27648b2..685f80c 100644
+--- a/mlx/backend/common/buffer_cache.h
++++ b/mlx/backend/common/buffer_cache.h
+@@ -27,11 +27,12 @@ class BufferCache {
+   BufferCache(const BufferCache&) = delete;
+   BufferCache& operator=(const BufferCache&) = delete;
+ 
+-  T* reuse_from_cache(size_t size) {
++  T* reuse_from_cache(size_t size, size_t spare = 0) {
+     // Find the closest buffer in pool.
+     auto it = buffer_pool_.lower_bound(size);
+     if (it == buffer_pool_.end() ||
+-        it->first >= std::min(2 * size, size + 2 * page_size_)) {
++        it->first >=
++            std::max(std::min(2 * size, size + 2 * page_size_), size + spare)) {
+       return nullptr;
+     }
+ 
+diff --git a/mlx/backend/common/utils.cpp b/mlx/backend/common/utils.cpp
+index a13c022..91a17b4 100644
+--- a/mlx/backend/common/utils.cpp
++++ b/mlx/backend/common/utils.cpp
+@@ -5,6 +5,11 @@
+ 
+ #include "mlx/backend/common/utils.h"
+ 
++extern "C" {
++__attribute__((visibility("default"), used)) std::atomic<int32_t>
++    mlx_pool_spare{0};
++}
++
+ namespace mlx::core {
+ 
+ std::filesystem::path current_binary_dir() {
+diff --git a/mlx/backend/common/utils.h b/mlx/backend/common/utils.h
+index c6d7820..1d57de0 100644
+--- a/mlx/backend/common/utils.h
++++ b/mlx/backend/common/utils.h
+@@ -2,14 +2,25 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <filesystem>
+ #include <tuple>
+ #include <vector>
+ 
+ #include "mlx/array.h"
+ 
++// How much larger than asked, in percent, a pooled buffer of 64 KB and more may
++// be (mlx-serve patch mlx-metal-pool-spare.patch; 0 is stock MLX).
++extern "C" std::atomic<int32_t> mlx_pool_spare;
++
+ namespace mlx::core {
+ 
++inline size_t pool_spare_bytes(size_t size) {
++  return size < (64 << 10)
++      ? 0
++      : size / 100 * mlx_pool_spare.load(std::memory_order_relaxed);
++}
++
+ // Return the directory that contains current shared library.
+ std::filesystem::path current_binary_dir();
+ 
+@@ -217,9 +228,13 @@ inline auto check_contiguity(const Shape& shape, const Strides& strides) {
+ 
+ inline bool is_donatable(const array& in, const array& out) {
+   constexpr size_t donation_extra = 16384;
++  // A buffer with room to spare is written in place all the same: a cache in one
++  // would else be copied at each append. The page rounding is twice in it.
++  const size_t spare = pool_spare_bytes(out.nbytes() + donation_extra);
+ 
+   return in.is_donatable() && in.itemsize() == out.itemsize() &&
+-      in.buffer_size() <= out.nbytes() + donation_extra;
++      in.buffer_size() <=
++      out.nbytes() + donation_extra + (spare ? spare + donation_extra : 0);
+ }
+ 
+ std::pair<bool, Strides> prepare_reshape(const array& in, const array& out);
+diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index bee7ca3..4bd9b1d 100644
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -1,5 +1,6 @@
+ // Copyright © 2023-2024 Apple Inc.
+ #include "mlx/backend/metal/allocator.h"
++#include "mlx/backend/common/utils.h"
+ #include "mlx/backend/gpu/device_info.h"
+ #include "mlx/backend/metal/metal.h"
+ #include "mlx/backend/metal/resident.h"
+@@ -170,7 +171,8 @@ Buffer MetalAllocator::malloc(size_t size) {
+ 
+   // Try the cache
+   std::unique_lock lk(mutex_);
+-  MTL::Buffer* buf = buffer_cache_.reuse_from_cache(size);
++  MTL::Buffer* buf =
++      buffer_cache_.reuse_from_cache(size, pool_spare_bytes(size));
+   // Then the wide reserve, when armed: the smallest idle buffer at least the size.
+   auto& w = wide();
+   bool from_reserve = false;

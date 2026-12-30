@@ -14,3 +14,4 @@ lib/mlx-src patches/mlx-metal-fence-one-launch.patch
 lib/mlx-src patches/mlx-jaccl-keep-awake.patch
 lib/mlx-src patches/mlx-metal-fence-inside.patch
 lib/mlx-src patches/mlx-metal-fence-sees-stall.patch
+lib/mlx-src patches/mlx-metal-pool-spare.patch
