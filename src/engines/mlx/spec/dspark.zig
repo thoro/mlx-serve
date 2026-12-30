@@ -312,11 +312,11 @@ fn draftsOf(rows: u32, copy: []const u32) Drafts {
     return .{ .offered = rows -| 1, .source = if (copy.len > 0) .copy else .drafter };
 }
 
-/// A sampled round of the served plugin's drafter: the plugin drafts from its own law (or verifies the copy, point
-/// masses), the engine accepts under the request's sampling, the plugin keeps what was accepted.
-fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: NativePlan, ask: plugin_driver.RoundAsk) !?DrafterStepResult {
+/// A round of the served plugin's drafter that the engine accepts itself, under the request's own sampling and mask: a
+/// sampled one's drafts come from the plugin's own law (or are the copy, point masses). The plugin keeps what was accepted.
+fn nativeSplitRound(self: *Generator, allocator: std.mem.Allocator, plan: NativePlan, ask: plugin_driver.RoundAsk) !?DrafterStepResult {
     var asked = ask;
-    if (plan.kind == .draft) asked.law = .{ .temperature = self.sampling.temperature, .seed = self.prng.random().int(u64) };
+    if (plan.kind == .draft and self.dspark_stochastic) asked.law = .{ .temperature = self.sampling.temperature, .seed = self.prng.random().int(u64) };
     var v = try plugin_driver.nativeVerify(self.xfm, &self.ctx, self.next_token_id, asked);
     defer _ = mlx.mlx_array_free(v.logits);
     defer if (v.law.ctx != null) {
@@ -328,7 +328,15 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     errdefer if (!closed) {
         _ = plugin_driver.nativeFinish(self.xfm, &self.ctx, 0) catch 0;
     };
-    const drawn = try stochasticVerdict(self, v.logits, ids, self.xfm.config.vocab_size, ask.cap, if (v.law.ctx != null) v.law else null, draftRule(self.dspark_typical, plan.kind == .copy));
+    const vocab = self.xfm.config.vocab_size;
+    const drawn = if (self.dspark_stochastic) try stochasticVerdict(self, v.logits, ids, vocab, ask.cap, if (v.law.ctx != null) v.law else null, draftRule(self.dspark_typical, plan.kind == .copy)) else blk: {
+        const rows = try stackRows(&.{v.logits}, vocab, self.xfm.s);
+        defer _ = mlx.mlx_array_free(rows);
+        var picked = try verifyArgmax(rows, self.sampling.suppress_mask, self.xfm.s);
+        defer picked.deinit();
+        try mlx.check(mlx.mlx_array_eval(picked.lazy()));
+        break :blk greedyVerdict(ids, try picked.ids(ids.len));
+    };
     const verdict = stopPending(drawn, ids, ask.stops);
     closed = true;
     const position = try plugin_driver.nativeFinish(self.xfm, &self.ctx, verdict.accepted);
@@ -499,16 +507,15 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         asks[i] = ask;
     }
     const xfm = gens[0].xfm;
-    // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round.
-    var typical = false;
-    for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
+    // The plugin's fused round accepts by the exact rule and under the model's mask: a slot under the typical rule, or with
+    // a mask of its own, takes the split round.
+    var splits = false;
     var any_sampled = false;
-    var all_drawable = true;
-    for (gens) |gen| if (gen.dspark_stochastic) {
-        any_sampled = true;
-        all_drawable = all_drawable and plain_step.modelsMask(gen);
-    };
-    if (any_sampled and all_drawable and !typical and plugin_driver.nativeSampledRounds(xfm)) {
+    for (gens) |gen| {
+        splits = splits or !plain_step.modelsMask(gen) or (gen.dspark_stochastic and gen.dspark_typical != null);
+        any_sampled = any_sampled or gen.dspark_stochastic;
+    }
+    if (any_sampled and !splits and plugin_driver.nativeSampledRounds(xfm)) {
         var own_asks = asks;
         var draws: [max]abi.RoundDraw = undefined;
         var before: [max]Numbers = undefined;
@@ -532,7 +539,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (gens, before[0..m]) |gen, b| b.restore(gen);
     }
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
-    if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
+    if (!splits and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
         var copy_slices: [max][]const u32 = @splat(&.{});
         for (gens, allocs, budgets[0..m], 0..) |gen, alloc, budget, i| {
@@ -622,13 +629,15 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             pend[k] = if (ids.len < 2) .{ .draw = try drawRow(mine, sp, xfm.s) } else .{ .accept = try acceptStartProbs(gens[k], mine, sp, ids, vocab, law, rule) };
         } else pend[k] = if (ids.len < 2) .{ .draw = try drawStart(gens[k], v.logits, vocab) } else .{ .accept = try acceptStart(gens[k], v.logits, ids, vocab, law, rule) };
     }
-    // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask.
+    // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask; a slot's
+    // own mask goes on its rows first.
     var picked: ?CommittedArgmax = null;
     defer if (picked) |*p| p.deinit();
     var greedy_rows: usize = 0;
     if (ng > 0) {
         var logits: [max]mlx.mlx_array = undefined;
         for (greedy[0..ng], logits[0..ng]) |k, *x| {
+            if (!plain_step.modelsMask(gens[k])) if (gens[k].sampling.suppress_mask) |own| try applySuppressMask(&verified[k].logits, verified[k].logits, own, xfm.s);
             x.* = verified[k].logits;
             greedy_rows += verified[k].round.n;
         }
@@ -747,9 +756,11 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     };
     // Measure fixed widths with split verify, but take the request's usual path for the gap and its reference.
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
-    // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
+    // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round. So does
+    // one with a mask of its own: the plugin picks under the model's.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (self.dspark_stochastic and !is_keyed and !is_typical and plain_step.modelsMask(self) and plugin_driver.nativeSampledRounds(self.xfm)) {
+    const own_mask = !plain_step.modelsMask(self);
+    if (self.dspark_stochastic and !is_keyed and !is_typical and !own_mask and plugin_driver.nativeSampledRounds(self.xfm)) {
         const before: Numbers = .of(self);
         // The fused round below is asked first and declines, for a seed of its own.
         const asks_first = timing == null or timing.?.inGap();
@@ -767,7 +778,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     }
     // Alone on a tensor group, a greedy request has `step`; a sampled one's split round would gather whole rows of logits.
     const has_step = !self.dspark_stochastic and plugin_driver.tensorDrafts(self.xfm);
-    if ((timing == null or timing.?.inGap()) and !is_keyed and !is_typical and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    if ((timing == null or timing.?.inGap()) and !is_keyed and !is_typical and !own_mask and !has_step and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0 and timing == null) {
             if (try contextCopy(self, allocator, budget)) |match| copy_slice = match.draft;
@@ -804,8 +815,9 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
         if (plan.kind == .draft and timing == null) if (self.dspark_pol) |*pol| if (pol.rounds) |*ctl| {
             sized.cap = @max(ctl.drafted(plan.drafts).rows - 1, 1);
         };
-        return nativeSampledRound(self, allocator, plan, sized);
+        return nativeSplitRound(self, allocator, plan, sized);
     }
+    if (own_mask) return nativeSplitRound(self, allocator, plan, ask);
     const r = try plugin_driver.nativeRound(self.xfm, &self.ctx, self.next_token_id, ask);
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);

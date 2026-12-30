@@ -182,7 +182,9 @@ fn draftingRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !vo
     var g = ops.Graph.init(testing.allocator, trunk.x.s);
     defer g.deinit();
     const logits = try g.adopt(.{ .ctx = (try verifyRows(m, f, ids[0 .. k + 1])).ctx });
-    const arg = try g.astype(try g.argmax(try g.reshape(logits, &.{ @intCast(k + 1), -1 }), -1, false), .int32);
+    var rows = try g.reshape(logits, &.{ @intCast(k + 1), -1 });
+    if (f.suppress_mask.ctx != null) rows = try g.where(.{ .ctx = f.suppress_mask.ctx }, try g.scalar(-std.math.inf(f32), .float32), rows);
+    const arg = try g.astype(try g.argmax(rows, -1, false), .int32);
     try mlx.check(mlx.mlx_array_eval(arg));
     const best = mlx.mlx_array_data_int32(arg) orelse return error.NoData;
     var a: u32 = 0;
@@ -402,9 +404,13 @@ const uncut_table: abi.ModelTable = blk: {
 /// What a group drafter saw and left open: whether the host settles its rounds, and where each slot's verify started.
 var group_seen: struct { settles: bool = false, p0: [8]u64 = @splat(0) } = .{};
 
+/// The rounds a drafter ran whole (`step_group`).
+var whole_rounds: usize = 0;
+
 /// `step_group`: each lane's greedy round as `dStep` runs it, every verified row left in that slot's cache.
 fn gStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     group_seen.settles = true;
+    whole_rounds += 1;
     for (fs[0..n], outs[0..n]) |*f, *out| {
         group_seen.settles = group_seen.settles and f.settles_round;
         draftingRound(m, f, out) catch return abi.Verdict.refuse(.failed, "test group round");
@@ -875,10 +881,30 @@ fn drawnGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, 
     for (fs[0..n]) |*f| if (f.draft_temperature > 0 and f.drawOf() == null) return .refuse(.unsupported, "a sampled round without its numbers");
     if (n == 1 and fs[0].drawOf() == null) return .refuse(.unsupported, "one greedy request");
     if (ranks.declines or ranks.splits) return .refuse(.unsupported, "test filter");
+    const v = drawnRounds(m, fs, outs, n);
+    if (v.isOk()) drawn_run += 1;
+    return v;
+}
+
+fn drawnRounds(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    whole_rounds += 1;
     for (fs[0..n], outs[0..n]) |*f, *out| (if (f.drawOf() != null) drawnRound(m, f, out) else draftingRound(m, f, out)) catch |e| return .named(.failed, @errorName(e));
-    drawn_run += 1;
     return .ok;
 }
+
+/// `grouped`, which draws its sampled requests' rounds by the host's numbers.
+const drawn_here: abi.NativeDrafter = blk: {
+    var d = grouped;
+    d.step_group = &drawnRounds;
+    d.sampled_rounds = &yes;
+    break :blk d;
+};
+const drawn_here_hooks: abi.SpecHooks = .{ .native_drafter = &drawn_here, .trunk_weight = llama.table.spec.?.trunk_weight };
+const drawn_here_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &drawn_here_hooks;
+    break :blk t;
+};
 
 fn drawnRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const d = f.drawOf().?;
@@ -1602,8 +1628,10 @@ test "plugin native drafter: a drafter that runs plain steps gets the plain tick
     }
 }
 
-/// Requests with drafts off on one served model, ticked as the scheduler ticks them.
+/// Requests with drafts off, or with `drafts` on, on one served model, ticked as the scheduler ticks them.
 const Off = struct {
+    drafts: bool = false,
+    max_tokens: u32 = 12,
     b: proof.Served = undefined,
     model: LoadedModel = undefined,
     sch: Scheduler = undefined,
@@ -1655,10 +1683,10 @@ const Off = struct {
 
     fn start(o: *Off, sampling: SamplingParams, logprobs_n: u32, eos: []const u32) !*Slot {
         const a = testing.allocator;
-        const s = try Slot.init(a, o.sch.io, &o.b.cfg, .{ .model = &o.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = eos, .max_tokens = 12, .logprobs_n = logprobs_n, .enable_mtp = false }, .dense);
+        const s = try Slot.init(a, o.sch.io, &o.b.cfg, .{ .model = &o.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = eos, .max_tokens = o.max_tokens, .logprobs_n = logprobs_n, .enable_mtp = o.drafts }, .dense);
         errdefer s.deinit();
         var tok: Tokenizer = undefined; // never read by the Generator
-        s.legacy_gen = try Generator.initWithOptions(o.sch.io, a, &o.b.xfm, &tok, &prompt, 12, sampling, eos, .{ .mtp_enabled = false, .logprobs_n = logprobs_n, .ctx = s.ctx });
+        s.legacy_gen = try Generator.initWithOptions(o.sch.io, a, &o.b.xfm, &tok, &prompt, o.max_tokens, sampling, eos, .{ .mtp_enabled = o.drafts, .logprobs_n = logprobs_n, .ctx = s.ctx });
         s.legacy_gen.?.logprobs_n = logprobs_n;
         s.state = .decoding;
         trunk = .{ .x = &o.b.xfm, .ctx = &s.legacy_gen.?.ctx };
@@ -2580,6 +2608,83 @@ test "plugin native drafter: a model of its own draws and plain steps stands at 
         try expectReadWhatItSaid(gen);
         try p.expectInStep(&gen.ctx);
     }
+}
+
+// Bar: a request with a word mask of its own (`suppress_cjk`) says in drafted rounds what it says without drafts, greedy or sampled, alone or beside
+// another, whichever rounds its drafter has. The other one keeps its words, and alone the rounds its model runs whole.
+test "plugin native drafter: a request keeps a word mask of its own in every drafted round" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    // The second draws from the likeliest word alone.
+    const ways = [_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 1, .top_p = 1e-6, .seed = 5 } };
+    var wrong: usize = 0;
+    for ([_]*const abi.ModelTable{ &drafting_table, &sampled_table, &split_table, &grouped_table, &drawn_here_table }, [_][]const u8{ "step", "verify", "verify_group", "step_group", "sampled_rounds" }) |table, name| {
+        var o: Off = .{ .max_tokens = 64 };
+        try o.open();
+        defer o.b.close();
+        const x = &o.b.xfm;
+        var said: [12]u32 = undefined;
+        try decode(x, false, false, said.len, &.{}, &said);
+        var mask: [256]bool = @splat(false);
+        mask[Ranks.masked] = true;
+        x.suppress_mask = mlx.mlx_array_new_data(&mask, &.{mask.len}, 1, .bool_);
+        for ([_]usize{ 2, 3, 5 }) |i| mask[said[i]] = true;
+        x.suppress_mask_cjk = mlx.mlx_array_new_data(&mask, &.{mask.len}, 1, .bool_);
+        const n = 10;
+        var own_ask = ways[0];
+        own_ask.suppress_cjk = true;
+        var want: [n]u32 = undefined;
+        {
+            const s = try o.start(own_ask, 0, &.{});
+            defer s.deinit();
+            while (s.legacy_gen.?.generated_ids.items.len < n) try o.tick(&.{s});
+            @memcpy(&want, s.legacy_gen.?.generated_ids.items[0..n]);
+        }
+        for (want) |id| try testing.expect(!mask[id]);
+        // The drafts are the words of a request without the mask.
+        oracle = .{ .want = &said, .prompt_len = Off.prompt.len };
+        defer oracle = .{};
+        open_verify = .{ .drafts = 3 };
+        o.drafts = true;
+        const p = &x.plugin.?;
+        p.*.table = table;
+        // Every tick is a round, never the plain pipeline.
+        p.*.ladder = .{ .plain = 1000, .copies = @splat(std.math.inf(f32)), .drafts = @splat(1), .block = 7 };
+        x.config.plugin.?.parsed.spec.native_block = 4;
+        const whole = table.spec.?.native_drafter.?.step_group != null;
+        for (ways, 0..) |own_way, i| for ([_]?SamplingParams{ null, ways[0], ways[1] }, 0..) |other, j| {
+            own_ask = own_way;
+            own_ask.suppress_cjk = true;
+            var s: [2]*Slot = undefined;
+            var live: usize = 0;
+            defer for (s[0..live]) |y| y.deinit();
+            for ([_]?SamplingParams{ own_ask, other }) |ask| if (ask) |sp| {
+                s[live] = try o.start(sp, 0, &.{});
+                live += 1;
+            };
+            whole_rounds = 0;
+            while (for (s[0..live]) |y| {
+                if (y.legacy_gen.?.generated_ids.items.len < n) break true;
+            } else false) try o.tick(s[0..live]);
+            const got = s[0].legacy_gen.?.generated_ids.items[0..n];
+            // A drafter that cannot hand its verify back leaves the request without drafts.
+            const drafted = s[0].legacy_gen.?.dspark_enabled;
+            if (drafted != (table != &drafting_table) or whole_rounds != 0 or !std.mem.eql(u32, &want, got)) {
+                wrong += 1;
+                std.debug.print("{s}, way {d}, beside {d}: drafts {}, {d} whole rounds, said {any} for {any}\n", .{ name, i, j, drafted, whole_rounds, got, want });
+            }
+            if (live == 2) {
+                try testing.expectEqualSlices(u32, said[0..n], s[1].legacy_gen.?.generated_ids.items[0..n]);
+                // Its company gone, the other one's rounds are the model's again.
+                if (s[1].legacy_gen.?.dspark_enabled) {
+                    whole_rounds = 0;
+                    for (0..2) |_| try o.tick(s[1..2]);
+                    try testing.expectEqual(whole, whole_rounds > 0);
+                }
+            }
+        };
+    }
+    try testing.expectEqual(0, wrong);
 }
 
 // Bar: a group round evaluates once for all its sampled requests, with drafts or without, and each draws what its seed
