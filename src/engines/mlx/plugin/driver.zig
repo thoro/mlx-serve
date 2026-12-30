@@ -4306,19 +4306,24 @@ test "tensor prefix keeps where a ringed host model's answer ended, on every ran
     const t = std.testing;
     var prompt: [50]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
-    const answer = [_]u32{ 6, 7, 8 };
-    var whole: [56]u32 = undefined;
-    for (&whole, 0..) |*id, i| id.* = if (i < 50) prompt[i] else if (i < 53) answer[i - 50] else @intCast(200 + i);
-    // The answer came back in other tokens from its second one on.
-    var parted = whole;
-    for (parted[51..]) |*id| id.* += 300;
-    const Case = struct { slots: u32, drafts: bool = false, cancelled: bool = false, next: []const u32, kept: usize, at: usize };
+    // Long enough for the ring to grow once and drop its first rows.
+    var long: [260]u32 = undefined;
+    for (&long, 0..) |*id, i| id.* = @intCast(100 + i % 50);
+    // `same`: the tokens of the answer that the next turn repeats before it parts. `at`: where that turn is restored.
+    const Case = struct { slots: u32 = 2, drafts: bool = false, cancelled: bool = false, answer: []const u32 = &.{ 6, 7, 8 }, stop: []const u32 = &.{}, same: usize = 3, kept: usize = 2, at: usize };
     for ([_]Case{
-        .{ .slots = 2, .next = &whole, .kept = 2, .at = 53 },
-        .{ .slots = 2, .next = &parted, .kept = 2, .at = 51 },
-        .{ .slots = 2, .cancelled = true, .next = &whole, .kept = 0, .at = 0 },
-        .{ .slots = 0, .drafts = true, .next = &whole, .kept = 1, .at = 49 },
+        .{ .at = 53 },
+        // The answer came back in other tokens: cut where the ring still holds the window, else the prompt's own state.
+        .{ .same = 1, .at = 51 },
+        .{ .answer = &long, .same = 1, .at = 49 },
+        // A stop that no step forwarded: the first try does not stand there, the second does.
+        .{ .stop = &.{9}, .at = 53 },
+        .{ .cancelled = true, .kept = 0, .at = 0 },
+        .{ .slots = 0, .drafts = true, .kept = 1, .at = 49 },
     }) |c| {
+        var next: [320]u32 = undefined;
+        const turn = next[0 .. prompt.len + c.answer.len + 3];
+        for (turn, 0..) |*id, i| id.* = if (i < prompt.len) prompt[i] else if (i < prompt.len + c.same) c.answer[i - prompt.len] else @intCast(300 + i);
         var answers: [2][3]f32 = undefined;
         for (&answers, [_]bool{ false, true }) |*got, warm| {
             var h: HostRanks = .{ .recurrent = false };
@@ -4329,14 +4334,14 @@ test "tensor prefix keeps where a ringed host model's answer ended, on every ran
             defer hc.deinit();
             if (warm) {
                 _ = try h.read(&prompt, &hc);
-                for (answer, prompt.len..) |token, pos| try h.reply(pos, token, c.drafts);
-                h.r.end = .{ .answer = &answer, .cancelled = c.cancelled };
+                for (c.answer, prompt.len..) |token, pos| try h.reply(pos, token, c.drafts);
+                h.r.end = .{ .answer = c.answer, .stop = c.stop, .cancelled = c.cancelled };
                 try t.expectEqual(c.kept > 0, try h.r.commit(&h.slot));
                 try t.expectEqual(c.kept, hc.entries.items.len);
                 try t.expect(!h.r.peer.failed);
                 settle.release(&h.r.xs[0], &h.slot.ctx);
             }
-            try t.expectEqual(if (warm) c.at else 0, try h.read(c.next, &hc));
+            try t.expectEqual(if (warm) c.at else 0, try h.read(turn, &hc));
             got.* = h.answers();
             settle.release(&h.r.xs[0], &h.slot.ctx);
         }
