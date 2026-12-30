@@ -113,7 +113,7 @@ A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is 
 | `--llama-cache-entries N` | `4` | llama.cpp sequences per model: requests decoded together in one batch, each keeping its prompt KV warm; each holds a full `--ctx-size` of KV from load |
 | `--llama-mtp-drafts N` | `2` | Draft tokens per MTP round for a GGUF with an MTP head (its own, or an `mtp-*.gguf` beside it); drafts only while one request decodes; `0` = off |
 | `--llama-ubatch N` | libllama's 512 | llama.cpp prefill batch in tokens; 1024-2048 prefill faster, mostly on MoE, for more scratch memory |
-| `--tokenize-cache-entries N` | `4` | Chat-template + tokenize cache size |
+| `--tokenize-cache-entries N` | twice `--max-concurrent`, at least `4` | Chat-template + tokenize cache size: one entry a chat, so its next turn tokenizes only what is new |
 | `--max-concurrent N` | `1` | Sizes the request queue (N + 32 wait before a new one blocks) and caps how many decoders a long prefill admits a newcomer beside; concurrent requests batch-decode either way |
 | `--prefill-decode-share S` | `0.25` | Wall-time fraction (0..0.9) decoding streams keep during another request's prefill; the prefill runs 1024-token chunks meanwhile and admits small newcomers at its chunk boundaries (`X-MLX-Priority: high` requests from this machine up to 8192 uncached tokens). `0` = the old schedule. |
 | `--prefix-cache-entries N` | `32` | Shared-prefix KV cache entry cap (`0` disables prefix reuse) |

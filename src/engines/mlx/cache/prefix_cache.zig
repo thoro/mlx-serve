@@ -105,7 +105,17 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
 const RESPELL_MAX_TOKENS = 64;
 
 /// A prompt `respell` changed, with its media items and M-RoPE positions where the new spelling puts them. Caller owns all.
-pub const Respelled = struct { ids: []u32, media: []MediaSpan, mrope: ?[]i32 };
+pub const Respelled = struct {
+    ids: []u32,
+    media: []MediaSpan,
+    mrope: ?[]i32,
+
+    pub fn free(self: Respelled, allocator: std.mem.Allocator) void {
+        allocator.free(self.ids);
+        allocator.free(self.media);
+        if (self.mrope) |m| allocator.free(m);
+    }
+};
 
 /// `prompt` spelled as `entry` spells the bytes they share, or null when nothing changes. A sampled answer need not
 /// use the tokenizer's canonical tokens (" ----" "--------" where encoding the text gives " " "--------" "----"), so its
@@ -2464,21 +2474,43 @@ pub const HotPrefixCache = struct {
         return .{ .idx = match.idx, .shared = match.shared };
     }
 
-    /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
-    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, mrope: ?[]const i32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+    /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it. A plugin's
+    /// saved state (`binding`) serves whole, so there the respelled prompt holds all of the entry or stays as it is.
+    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, binding: ?ModuleBinding, prompt_ids: []const u32, media: []const MediaSpan, mrope: ?[]const i32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools) continue;
+            if (if (binding) |b| e.module == null or !ModuleBinding.same(e.module.?.binding, b) else e.module != null) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
-            const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens, prompt_ids);
+            if (shared == e.tokens.len and shared == prompt_ids.len) return null;
             if (mediaSharedBound(e.media, media) < shared) continue;
             if (shared > best_shared) {
                 best = e;
                 best_shared = shared;
             }
         }
-        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, mrope, spelling);
+        const entry = (best orelse return null).tokens;
+        const p = try respell(allocator, entry, prompt_ids, media, mrope, spelling) orelse return null;
+        if (binding == null or std.mem.startsWith(u32, p.ids, entry)) return p;
+        p.free(allocator);
+        return null;
+    }
+
+    /// The saved answer that `ids`, restored to `from` tokens, follows furthest and leaves: how far, and its length.
+    pub fn answerLeft(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, from: usize) ?struct { at: usize, of: usize } {
+        var best: usize = 0;
+        var of: usize = 0;
+        for (self.entries.items) |*e| {
+            const held = e.module orelse continue;
+            if (held.tail_from == 0 or !ModuleBinding.same(held.binding, binding)) continue;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens, ids);
+            if (shared < @max(from, best) or shared == e.tokens.len) continue;
+            best = shared;
+            of = e.tokens.len;
+        }
+        return if (of > 0) .{ .at = best, .of = of } else null;
     }
 
     /// Try to restore a matching entry into `target_cache`. On success, returns
@@ -5885,9 +5917,7 @@ const TestSpelling = struct {
 };
 
 fn freeRespelled(r: Respelled) void {
-    testing.allocator.free(r.ids);
-    testing.allocator.free(r.media);
-    if (r.mrope) |m| testing.allocator.free(m);
+    r.free(testing.allocator);
 }
 
 test "respell: a prompt takes the entry's spelling of the bytes they share, to the entry's end" {
@@ -16941,6 +16971,7 @@ test "HotPrefixCache module: a restore that runs out of memory keeps the SSD rec
         defer slot.cache.deinit();
         slot.moe_seq_offset = 0;
         slot.full_prompt = &ids;
+        slot.sampling = .{ .temperature = 0 };
         slot.vision_embeddings = null;
         slot.mrope_pos = null;
         slot.media = &.{};

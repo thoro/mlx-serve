@@ -1030,10 +1030,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Iteration 2 (perf-plan Phase 4 #3): tokenize cache for warm-path
     // chat-template renders. Applies to every engine — they all funnel
     // through `cachedFormatChat` at the handler boundary.
-    // Default capacity is small (4 entries) because chat conversations
-    // mutate the messages list every turn; the goal is to catch warm
-    // reuse benches and repeated agent-loop probes, not to memoize a
-    // full session.
+    // One entry a chat: its next turn finds the ids of its start.
     if (params.tokenize_cache_entries > 0) {
         entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(
             sch.allocator,

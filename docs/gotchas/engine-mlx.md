@@ -54,6 +54,14 @@ left the cached tokens there, and on its sliding rings no checkpoint near that p
 lookup the prompt takes the cached entry's spelling wherever the bytes agree (`respell`, `HotPrefixCache.respellPrompt`;
 never across an added token, never for a greedy or seeded request). Guard: the `respell:` tests in `prefix_cache.zig`.
 
+### A plugin's chats read an answer again when it came back in other tokens
+Defect: with a plugin that keeps its own state (DeepSeek-V4.1), a turn whose last answer encodes to other tokens than
+the model wrote read that answer again. Cause: `respell` skipped every entry and every request of such a model. Fix:
+`restoreModulePrompt` respells a prompt that is not at an answer's end, and keeps the result only when the whole saved
+state then fits (it cannot be cut). Off with `MLX_SERVE_MODULE_RESPELL=0`. An answer whose text differs too is
+read again, and the log says `the prompt leaves the saved answer`. Guard: `a turn whose answer comes back in
+other tokens…` in `prefill.zig`.
+
 ### The same misses came back in sessions with screenshots, and each one re-read the whole prompt
 Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts of 47K to 440K tokens (15 minutes),
 each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer

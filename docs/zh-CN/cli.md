@@ -76,7 +76,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--kv-attn-mode {auto,dense,fused}` | 自动 | 量化 KV 的解码读取路径：`fused` 原地读取打包后的 cache，`auto` 从 8K 提示词 Token 起启用（仅在 `--kv-quant 4/8` 时有效；单请求的 `kv_attn_mode` 可覆盖） |
 | `--llama-kv-quant {off,q8,q4}` | 关闭 | GGUF 的 KV cache 量化（llama.cpp 路径） |
 | `--llama-cache-entries N` | `4` | llama.cpp 的多会话 LRU（预热多文档 Agent） |
-| `--tokenize-cache-entries N` | `4` | chat template + 分词缓存大小 |
+| `--tokenize-cache-entries N` | `--max-concurrent` 的两倍，至少 `4` | chat template + 分词缓存大小：每个对话一条，下一轮只对新增部分分词 |
 | `--max-concurrent N` | `1` | 连续批处理解码的并行度 |
 | `--prefix-cache-entries N` | 自动 | 共享前缀 KV cache 的条目上限 |
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB` | 共享前缀 KV cache 的内存上限 |

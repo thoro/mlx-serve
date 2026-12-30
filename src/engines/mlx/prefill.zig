@@ -109,6 +109,10 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
     if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
+    // Not at an answer's end: its text may have come back in other tokens.
+    if (if (selected) |match| match.prompt_end or match.cut > 0 else true) if (slot.prefix_cache) |hc| {
+        if (env.notOff(.MLX_SERVE_MODULE_RESPELL) and respellPrompt(slot, hc, binding.xfm, binding)) selected = modulePromptMatch(slot, binding, true);
+    };
     var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
     if (n == 0) if (selected) |match| if (match.cut > 0) {
@@ -133,6 +137,8 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     if (n > 0) if (selected) |match| {
         if (match.source == .ram) slot.restored_entry = match.entry_id;
         log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else if (beside) " (asked beside it, not saved)" else "" });
+        if (match.prompt_end) if (slot.prefix_cache.?.answerLeft(binding, slot.full_prompt, n)) |a|
+            log.info("  [hot-cache] the prompt leaves the saved answer: it holds {d} of its {d} tokens, from {d} on they are read again\n", .{ a.at, a.of, n });
     };
     return n;
 }
@@ -335,16 +341,15 @@ fn importModuleSnapshot(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, ma
 /// The prompt takes the hot cache's spelling of its earlier answers (`HotPrefixCache.respellPrompt`); a prompt that
 /// grows gives the growth back from `max_tokens` at the context's edge. Never for a greedy or seeded request, which
 /// takes nothing an earlier request left.
-fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transformer) bool {
+fn respellPrompt(slot: *Slot, hc: *const prefix_cache_mod.HotPrefixCache, xfm: *const Transformer, binding: ?prefix_cache_mod.ModuleBinding) bool {
+    if (slot.sampling.repeats() or slot.skip_prefix_cache) return false;
     const tok = slot.model.tokenizer orelse return false;
-    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.mrope_pos, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
+    const p = (hc.respellPrompt(slot.allocator, binding, slot.full_prompt, slot.media, slot.mrope_pos, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
     // Admission billed the prompt as sent plus `max_tokens` and checked the context: the respelling stays inside both.
     const billed = slot.full_prompt.len + slot.max_tokens;
     const context: usize = @import("admission/context.zig").getEffectiveContextLength(&xfm.config);
     if (p.ids.len >= @min(billed, context)) {
-        slot.allocator.free(p.ids);
-        slot.allocator.free(p.media);
-        if (p.mrope) |m| slot.allocator.free(m);
+        p.free(slot.allocator);
         return false;
     }
     log.info("  [hot-cache] respelled the prompt as the cache spells its answers ({d} -> {d} tokens)\n", .{ slot.full_prompt.len, p.ids.len });
@@ -510,7 +515,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and respellPrompt(slot, hc, xfm_ptr, null))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually
@@ -1239,6 +1244,7 @@ const SharedPair = struct {
         slot.cache = try KVCache.init(testing.allocator, 0);
         slot.moe_seq_offset = 0;
         slot.full_prompt = prompt;
+        slot.sampling = .{ .temperature = 0 };
         slot.vision_embeddings = null;
         slot.mrope_pos = null;
         slot.media = &.{};
@@ -1513,6 +1519,79 @@ test "a short turn behind an answer's end is saved with its answer, a question b
         .{ .chat = 1, .turn = 9300, .answer = 30, .held = 9195 },
         .{ .chat = 1, .turn = 9430, .held = 9330 },
     });
+}
+
+test "a turn whose answer comes back in other tokens goes on from the answer's end on both ranks" {
+    // Bar: the model wrote "ab" "c", the text encodes to "a" "bc" or "abc". Read again are the new tokens only; with the
+    // lever off, under a seed or with other text in the answer all of it, from where the prompt was saved.
+    const commit = @import("commit.zig");
+    const a = testing.allocator;
+    const len = 9005;
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for ([_][]const u8{ "ab", "c", "a", "bc", "abc", "x" }, 1..) |text, id| try tok.id_to_token.put(@intCast(id), text);
+    for ([_]struct { back: []const u32, off: bool = false, seed: ?u64 = null, held: usize = len + 42 }{
+        .{ .back = &.{ 3, 4 } },
+        .{ .back = &.{5} },
+        .{ .back = &.{ 1, 2 } },
+        .{ .back = &.{ 3, 4 }, .off = true, .held = len - 4 },
+        .{ .back = &.{ 3, 4 }, .seed = 7, .held = len - 4 },
+        .{ .back = &.{ 3, 6 }, .held = len - 4 },
+    }) |c| {
+        const lever = env.override(.MLX_SERVE_MODULE_RESPELL, if (c.off) "0" else "1");
+        defer lever.restore();
+        var pair: SharedPair = undefined;
+        try pair.open(&SharedFake.cache_hooks_at);
+        defer pair.close();
+        var served: std.meta.Child(std.meta.Child(@TypeOf(pair.xfm.config.served))) = .{ .tokens = 32768 };
+        pair.xfm.config.served = &served;
+        pair.lm.tokenizer = &tok;
+        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 8);
+        defer hc.deinit();
+        var sch = commit.cacheScheduler(a);
+        defer sch.pending.deinit(a);
+        var first: [len + 42]u32 = undefined;
+        for (&first, 100..) |*id, i| id.* = @intCast(i);
+        first[len + 20 ..][0..2].* = .{ 1, 2 };
+        const news: [30]u32 = @splat(77);
+        const sent = try std.mem.concat(a, u32, &.{ first[0 .. len + 20], c.back, first[len + 22 ..], &news });
+
+        for ([_][]u32{ first[0..len], sent }, 0..) |prompt, turn| {
+            var slot: Slot = undefined;
+            try pair.request(&slot, &hc, prompt);
+            defer slot.cache.deinit();
+            defer plugin_settle.release(&pair.xfm, &slot.ctx);
+            defer if (turn == 1) a.free(slot.full_prompt);
+            slot.allocator = a;
+            slot.sampling = .{ .temperature = 1, .seed = c.seed };
+            for (&pair.ranks) |*r| r.read = 0;
+            const at = try restoreModulePrompt(&sch, &slot, binding);
+            try readWhole(&slot, slot.full_prompt[at..]);
+            if (turn == 1) {
+                try testing.expectEqual(c.held, at);
+                const left = hc.answerLeft(binding, slot.full_prompt, at);
+                try testing.expectEqual(c.held == len - 4, left != null);
+                if (left) |l| try testing.expectEqualSlices(usize, &.{ len + 20, len + 42 }, &.{ l.at, l.of });
+                const want = if (c.held == len - 4) sent.len - at else news.len;
+                for (pair.ranks) |r| try testing.expectEqual(want, r.read);
+                _ = commitModuleBoundary(&slot, slot.full_prompt, slot.ctx.plugin_slot, binding, &hc);
+                break;
+            }
+            slot.legacy_gen = @as(Generator, undefined);
+            const gen = &slot.legacy_gen.?;
+            gen.generated_ids = .empty;
+            defer gen.generated_ids.deinit(a);
+            gen.unforwarded_tail = 0;
+            gen.forwarded_stop_len = 0;
+            gen.ctx.plugin_slot = slot.ctx.plugin_slot;
+            commit.commitPromptBoundary(&sch, &slot);
+            try gen.generated_ids.appendSlice(a, first[len..]);
+            try readWhole(&slot, first[len..]);
+            commit.settleSlotCache(&sch, &slot, true);
+        }
+        try testing.expect(!pair.peer.failed);
+    }
 }
 
 test "a prompt takes the room of another model's old prompts, the oldest first, and the guard and the prefill agree" {

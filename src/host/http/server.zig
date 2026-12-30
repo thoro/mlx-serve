@@ -387,11 +387,9 @@ pub var shutdown_persist_secs: u32 = 45;
 
 /// Iteration 2 (perf-plan Phase 4 #3): LRU capacity of the per-LoadedModel
 /// chat-template tokenize cache. 0 disables (every request re-renders +
-/// re-tokenizes, restoring pre-Iteration-2 behavior). Default 4 is small
-/// because real chat conversations mutate the messages list every turn;
-/// the cache catches warm-reuse benches + repeated agent probes without
-/// hoarding token buffers across a long session.
-pub var tokenize_cache_entries: u32 = 4;
+/// re-tokenizes, restoring pre-Iteration-2 behavior). Null = not given: the
+/// size follows `max_concurrent` (`TokenizeCache.entriesFor`).
+pub var tokenize_cache_entries: ?u32 = null;
 
 /// Embedded llama.cpp engine settings: `--llama-cache-entries` (sequences per
 /// model), `--llama-kv-quant`, `--llama-ubatch`, `--llama-mtp-drafts`. Read when
