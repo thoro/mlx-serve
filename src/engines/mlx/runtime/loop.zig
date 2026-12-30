@@ -15,6 +15,7 @@ const releasePromise = @import("../admission/pending.zig").releasePromise;
 const finish_mod = @import("../finish.zig");
 const trimGroupPool = @import("../generate/prefill_chunk.zig").trimGroupPool;
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
+const live_rows = @import("../live_rows.zig");
 const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
@@ -209,6 +210,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
                 if (s.model.transformer) |xf| hc.flushPendingDisk(xf.s);
             }
         }
+        live_rows.end(sch, s, finish_mod.cleanupOutcome(s));
         recordSlotCleanup(sch.metrics, s);
         // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
         // record must not outlive the bytes `s.deinit()` frees.

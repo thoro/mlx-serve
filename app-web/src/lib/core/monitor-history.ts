@@ -2,10 +2,17 @@ import { t } from "../i18n/i18n";
 // Missing values stay unknown; gap edges survive thinning.
 import { normalizeBaseUrl, record } from "./client";
 export type Numbers = Record<string, number | null>;
-export type Session = { request_id: number; model: string; phase: string; client?: string; context_tokens?: number; context_length?: number; cached_tokens?: number; generated_tokens?: number; state_bytes?: number; };
-export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<string, { sum: number | null; count: number | null; }>; sessions: Session[] | null; };
+export type Session = { request_id: number; model: string; phase: string; client?: string; context_tokens?: number; context_length?: number; cached_tokens?: number; generated_tokens?: number; state_bytes?: number;
+  /** How long it waited, was read and has been writing: together its age. An older server tells none of these. */
+  waited_ms?: number; prefill_ms?: number; decode_ms?: number;
+  /** The prompt tokens the cache did not hold, and how many of them are read. */
+  prefill_tokens?: number; prefill_tokens_done?: number;
+  ended_ms_ago?: number; };
+/** `ended`: the last requests that ended, their `phase` says how. */
+export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<string, { sum: number | null; count: number | null; }>; sessions: Session[] | null; ended?: Session[]; };
 export type Sample = { t: number; p: number | null; m: string | null; c: Numbers; };
-export type Row = { key: string; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; };
+/** `phase` is the last one seen, or how the server says the request ended; the times are in ms. */
+export type Row = { key: string; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; limit?: number | null; waited?: number | null; read?: number | null; wrote?: number | null; fresh?: number | null; done?: number | null; };
 export type Doc = { samples: Sample[]; rows: Row[]; };
 /** `at` is the server's clock when it took `live` and `pre`; `c` holds the same answer's counters. */
 export type LiveSample = { t: number; at: number | null; live: number | null; pre: number | null; req: number | null; c?: Numbers; };
@@ -185,25 +192,28 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
     pre,
   };
 }
-function trackRequests(rows: Row[], sessions: Session[] | null, now: number, reset: boolean = false) {
+const OUTCOMES = new Set(["success", "cancelled", "failed", "rejected"]);
+function trackRequests(rows: Row[], sessions: Session[] | null, now: number, reset: boolean = false, ended: Session[] = []) {
   const out = rows.map((r) => ({ ...r }));
   // A lost observation is not proof of completion; end at last observed time.
   for (const r of out)
     if (r.endT === null && (reset || now - r.lastT > GAP)) r.endT = r.lastT;
   if (sessions === null) return out;
-  const seen = new Set();
-  for (const s of sessions) {
+  const seen = new Set<Row>();
+  for (const s of [...ended, ...sessions]) {
     if (s.phase === "cached") continue;
     const key = String(s.request_id);
-    seen.add(key);
-    let row = out.find((r) => r.key === key && r.endT === null);
+    // Its arrival by the server's times tells it from an earlier server's request with the same number.
+    const age = s.waited_ms === undefined ? null : s.waited_ms + (s.prefill_ms ?? 0) + (s.decode_ms ?? 0) + (s.ended_ms_ago ?? 0);
+    const startT = now - (age ?? 0);
+    let row = out.findLast((r) => r.key === key && r.model === s.model && (r.endT === null || (age !== null && Math.abs(r.startT - startT) < 5000)));
     if (!row) {
       row = {
         key,
         model: s.model,
         client: s.client ?? "—",
         phase: s.phase,
-        startT: now,
+        startT,
         endT: null,
         lastT: now,
         ctx: null,
@@ -212,26 +222,49 @@ function trackRequests(rows: Row[], sessions: Session[] | null, now: number, res
       };
       out.push(row);
     }
+    seen.add(row);
+    const endT = s.ended_ms_ago === undefined ? null : row.endT !== null && OUTCOMES.has(row.phase) ? row.endT : now - s.ended_ms_ago;
     Object.assign(row, {
       phase: s.phase,
-      lastT: now,
+      endT,
+      lastT: endT ?? now,
       ctx: number(s.context_tokens),
       cached: number(s.cached_tokens),
       generated: number(s.generated_tokens),
+      limit: number(s.context_length),
+      waited: number(s.waited_ms),
+      read: number(s.prefill_ms),
+      wrote: number(s.decode_ms),
+      fresh: number(s.prefill_tokens),
+      done: number(s.prefill_tokens_done),
     });
   }
-  for (const r of out) if (r.endT === null && !seen.has(r.key)) r.endT = now;
-  const closed = out.filter((r) => r.endT !== null),
+  // Not seen for a while (the page was closed): it ended then, as far as we know.
+  for (const r of out) if (r.endT === null && !seen.has(r)) r.endT = now - r.lastT > 10000 ? r.lastT : now;
+  return lately(out).filter((r) => r.lastT >= now - DAY);
+}
+/** Without the ended rows before the last 200 to end. */
+function lately(rows: Row[]) {
+  const closed = rows.filter((r) => r.endT !== null).sort((a, b) => a.endT! - b.endT!),
     drop = new Set(closed.slice(0, Math.max(0, closed.length - 200)));
-  return out.filter((r) => !drop.has(r) && r.lastT >= now - DAY);
+  return rows.filter((r) => !drop.has(r));
 }
 /** Requests observed during the range, including ones that began earlier. */
 const rangeRows = (rows: Row[], from: number, to: number) =>
   rows
     .filter((r) => r.startT <= to && (r.endT ?? r.lastT) >= from)
-    .slice()
     .reverse()
+    .sort((a, b) => b.startT - a.startT)
     .slice(0, 50);
+/** The requests under way, and for 30 s the ended ones: by arrival, the newest first, so a row keeps its place. */
+const liveRequests = (rows: Row[], now: number) =>
+  rows.filter((r) => r.endT === null || now - r.endT < 30000).sort((a, b) => Number(b.key) - Number(a.key));
+const AXES = [10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 43200].map((s) => s * 1000);
+/** The time the rows' bars share: it holds nine rows of ten, so one long request does not flatten the others. */
+const sharedAxis = (ages: number[]) => {
+  const reach = ages.toSorted((a, b) => a - b)[Math.ceil(ages.length * 0.9) - 1] ?? 0;
+  return AXES.find((ms) => ms >= reach) ?? DAY;
+};
 function mergeDocs(a: Doc, b: Doc, now: number): Doc {
   const samples = new Map([...a.samples, ...b.samples].map((s) => [s.t, s]));
    const rows: Row[] = [];
@@ -245,25 +278,19 @@ function mergeDocs(a: Doc, b: Doc, now: number): Doc {
     );
     if (!twin) rows.push({ ...r });
     else {
-      const end =
-        twin.endT === null
-          ? r.endT
-          : r.endT === null
-            ? twin.endT
-            : Math.max(twin.endT, r.endT);
+      // One tab saw it end; another that saw it well after that knows better.
+      const [open, ended] = twin.endT === null ? [twin, r] : [r, twin];
+      const end = open.endT !== null ? Math.max(open.endT, ended.endT!) : ended.endT !== null && open.lastT - ended.endT > 2000 ? null : ended.endT;
       if (r.lastT > twin.lastT) Object.assign(twin, r);
       twin.endT = end;
     }
   }
-  const kept = rows.filter((r) => r.lastT >= now - DAY && r.startT <= now);
-  const closed = kept.filter((r) => r.endT !== null),
-    drop = new Set(closed.slice(0, Math.max(0, closed.length - 200)));
   return {
     samples: compact(
       [...samples.values()].sort((x, y) => x.t - y.t),
       now,
     ),
-    rows: kept.filter((r) => !drop.has(r)),
+    rows: lately(rows.filter((r) => r.lastT >= now - DAY && r.startT <= now)),
   };
 }
 function sanitize(raw: unknown): Doc {
@@ -300,6 +327,7 @@ function sanitize(raw: unknown): Doc {
         ctx: number(r.ctx),
         cached: number(r.cached),
         generated: number(r.generated),
+        ...Object.fromEntries(["limit", "waited", "read", "wrote", "fresh", "done"].map((k) => [k, number(r[k])])),
       },
     ];
   });
@@ -406,4 +434,4 @@ class HistoryStorage {
   }
 }
 
-export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, draftFigures, draftSeries, holdLast, windowTotals, modelTotals, liveRates, trackRequests, rangeRows, mergeDocs, HistoryStorage };
+export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, draftFigures, draftSeries, holdLast, windowTotals, modelTotals, liveRates, OUTCOMES, trackRequests, rangeRows, liveRequests, sharedAxis, mergeDocs, HistoryStorage };

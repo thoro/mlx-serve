@@ -240,9 +240,13 @@ pub const Scheduler = struct {
     resident_hot_cache_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// KV + recurrent state the decoding slots own, published once per tick (`/props`).
     resident_live_kv_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// Per-slot context snapshot for `/metrics.json`, published with the above under `queue_mu`.
-    live_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
+    /// The requests being read or written, for `/metrics.json`: published with the above under `queue_mu`. The count
+    /// runs on past the rows there is room for.
+    live_sessions: [metrics_mod.MAX_LIVE]metrics_mod.Session = undefined,
     live_session_count: usize = 0,
+    /// The last requests that ended (`queue_mu`): a ring, `ended_session_count` of them so far.
+    ended_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
+    ended_session_count: usize = 0,
     /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,

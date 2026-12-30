@@ -28,6 +28,7 @@ pub const table: host.Api = .{
     .stop_inference = scheduler.stopInference,
     .cancel_all = scheduler.cancelAllInFlight,
     .has_company = scheduler.hasCompany,
+    .list_requests = @import("live_rows.zig").list,
     .submit = submit,
     .complete = complete,
     .cancel = cancel,

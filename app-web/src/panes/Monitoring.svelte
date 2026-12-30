@@ -2,9 +2,10 @@
   import ChartCard from "../components/ChartCard.svelte";
   import DataTable, { type Cell } from "../components/DataTable.svelte";
   import Meter from "../components/Meter.svelte";
+  import RequestTable, { stateOf } from "../components/RequestTable.svelte";
   import type { App } from "../lib/app.svelte";
-  import { draftSeries, holdLast, number, modelTotals, rangeRows, rateSeries, windowTotals, type DraftFigures, type Numbers } from "../lib/core/monitor-history";
-  import { bytes, fmt, level } from "../lib/format";
+  import { draftSeries, holdLast, liveRequests, number, modelTotals, rangeRows, rateSeries, windowTotals, type DraftFigures, type Numbers } from "../lib/core/monitor-history";
+  import { bytes, duration, fmt, level } from "../lib/format";
   import { displayName, N, t } from "../lib/i18n/i18n";
   import { RANGES } from "../lib/state/monitor-workspace.svelte";
 
@@ -65,7 +66,6 @@
   });
   const prefillBar = $derived(g.requests_prefilling && g.prefill_tokens_expected && g.prefill_tokens_live ? (100 * g.prefill_tokens_live) / g.prefill_tokens_expected : null);
   const badge = $derived(ws.feed ? t("Live") : !ws.status || ws.status === "Connecting to metrics…" ? t("Connecting") : t("Unavailable"));
-  const phase = (name: string) => ({ prefill: t("Prefilling"), decode: t("Decoding"), cached: t("In cache") })[name] ?? name;
 
   const now = $derived(Math.floor(ws.now / 1000) * 1000);
   const from = $derived(now - ws.range);
@@ -92,19 +92,26 @@
   const inspect = (what: string) => t("%@ · point at a chart or use ← / → to inspect", [what]);
   const hint = (id: string) => inspect(ws.range === 60000 && (id === "decode" || id === "prefill") ? t("Live phase rates, one-second samples") : t("Completed-counter rates over wall time, 60 buckets"));
   const summary = (totals: Numbers) => t("%@ ok · %@ failed · %@ rejected · %@ cancelled", [fmt(totals.requests_success_total), fmt(totals.requests_failed_total), fmt(totals.requests_rejected_total), fmt(totals.requests_cancelled_total)]);
-  const sessionRows = $derived(
-    (ws.feed?.sessions ?? [])
-      .slice()
-      .sort((a, b) => a.model.localeCompare(b.model) || Number(a.phase === "cached") - Number(b.phase === "cached"))
+  const requests = $derived(ws.feed?.sessions == null ? [] : liveRequests(ws.doc.rows, ws.now));
+  const names = $derived([...new Set(requests.map((r) => r.model))]);
+  const doing = $derived(
+    [
+      ["waiting", "waiting", N("%@ waiting")],
+      ["reading", "prefill", N("%@ reading")],
+      ["writing", "decode", N("%@ writing")],
+    ].map(([name, phase, text]) => [name, t(text!, [requests.filter((r) => r.endT === null && r.phase === phase).length])]),
+  );
+  const several = $derived(names.length > 1 || (ws.models ?? []).filter((m) => m.state === "ready" || m.loaded === true).length > 1);
+  const kept = $derived((ws.feed?.sessions ?? []).filter((s) => s.phase === "cached"));
+  const keptRows = $derived(
+    kept
+      .toSorted((a, b) => a.model.localeCompare(b.model))
       .map((s): Cell[] => [
         s.model,
-        phase(s.phase),
         {
           text: `${fmt(s.context_tokens)}${s.context_length ? ` / ${fmt(s.context_length)} · ${fmt(Math.min(100, (100 * (s.context_tokens ?? 0)) / s.context_length))}%` : ""}`,
           ...(s.context_length && s.context_tokens != null ? { meter: (100 * s.context_tokens) / s.context_length } : {}),
         },
-        fmt(s.cached_tokens),
-        s.phase === "cached" ? "—" : fmt(s.generated_tokens),
         bytes(s.state_bytes),
       ]),
   );
@@ -116,11 +123,15 @@
   });
   const requestRows = $derived(
     rangeRows(ws.doc.rows, from, now).map((r) => [
+      `#${r.key}`,
       new Date(r.startT).toLocaleString(),
       r.client,
       r.model,
-      r.endT === null ? (now - r.lastT > 2000 ? t("Last seen ") + phase(r.phase) : phase(r.phase)) : t("No longer observed"),
-      fmt(((r.endT ?? r.lastT) - r.startT) / 1000) + " s",
+      (r.endT === null && now - r.lastT > 2000 ? t("Last seen ") : "") + stateOf(r)[1],
+      duration(r.waited),
+      duration(r.read),
+      duration(r.wrote),
+      duration((r.endT ?? r.lastT) - r.startT),
       fmt(r.ctx),
       fmt(r.cached),
       fmt(r.generated),
@@ -178,15 +189,23 @@
     <p id="monitor-totals" class="monitor-totals">{t("In this window (observed): ") + (samples.length > 1 ? summary(windowTotals(samples, from, now)) : "—")}</p>
     <p id="monitor-since" class="monitor-totals">{t("Since server startup: ") + summary(ws.feed?.counters ?? {})}</p>
     <section class="monitor-section">
-      <h2>{t("Sessions")} <small>{t("Live")}</small></h2>
-      <DataTable
-        id="monitor-sessions"
-        label={t("Live sessions")}
-        heads={[t("Model"), t("Phase"), t("Context"), t("Cached"), t("Generated"), t("KV + state")]}
-        rows={sessionRows}
-        empty={ws.feed?.sessions == null ? t("Live sessions unavailable.") : t("No sessions.")}
-      />
+      <h2>{t("Requests")} <small>{several ? "" : names[0]}</small></h2>
+      {#if ws.feed?.sessions}
+        <p id="monitor-doing" class="request-counts">
+          {#each doing as [name, text], i}<span><i class="state-{name}"></i>{text}{i < 2 || g.requests_unlisted ? ", " : ""}</span>{/each}
+          {#if g.requests_unlisted}<span>{t("%@ more have no row here", [fmt(g.requests_unlisted)])}</span>{/if}
+        </p>
+      {/if}
+      {#if requests.length}
+        <RequestTable id="monitor-live" label={t("Requests")} rows={requests} models={several} />
+      {:else}
+        <p id="monitor-live" class="section-description">{ws.feed?.sessions == null ? t("Live requests unavailable.") : t("No requests.")}</p>
+      {/if}
     </section>
+    <details class="monitor-section" id="monitor-kept">
+      <summary>{t("Kept chats · %@ · %@", [kept.length, bytes(kept.reduce((sum, s) => sum + (s.state_bytes ?? 0), 0))])}</summary>
+      <DataTable id="monitor-sessions" label={t("Kept chats")} heads={[t("Model"), t("Context"), t("KV + state")]} rows={keptRows} empty={t("No kept chats.")} />
+    </details>
     <section class="monitor-section">
       <h2>{t("By model")}</h2>
       <DataTable id="monitor-by-model" label={t("By model")} heads={[t("Model"), t("Requests"), t("Generated"), t("Prefill")]} rows={modelRows} empty={t("No observed requests in this range.")} />
@@ -196,7 +215,7 @@
       <DataTable
         id="monitor-requests"
         label={t("Request history")}
-        heads={[t("Started"), t("Client"), t("Model"), t("Phase / observation"), t("Duration"), t("Context"), t("Cached"), t("Generated")]}
+        heads={[t("Request"), t("Started"), t("Client"), t("Model"), t("State"), t("Waited"), t("Read"), t("Wrote"), t("Duration"), t("Context"), t("Cached"), t("Generated")]}
         rows={requestRows}
         empty={t("No observed requests in this range.")}
       />
@@ -204,7 +223,7 @@
   </div>
   <details class="monitor-notes">
     <summary>{t("History is collected in this browser while the page is open.")}</summary>
-    <p class="monitor-note">{t("Collects every second while this page is open, including other panes. Hidden tabs may be throttled. History covers observed data only; the server stores no history. Short outages may be averaged; gaps over 5 minutes and restarts are not bridged. Samples are kept for 24 hours, thinned to minutes after 1 hour. Requests shorter than a poll appear only in totals. Model attribution is approximate under concurrency. “No longer observed” does not identify a request’s outcome; token counts are the last observation. Latest 50 matching requests shown (up to 200 closed rows retained).")}</p>
+    <p class="monitor-note">{t("Collects every second while this page is open, including other panes. Hidden tabs may be throttled. History covers observed data only; the server keeps the last 32 requests that ended and no more. Short outages may be averaged; gaps over 5 minutes and restarts are not bridged. Samples are kept for 24 hours, thinned to minutes after 1 hour. Model attribution is approximate under concurrency. “No longer observed”: the page missed how the request ended; its figures are the last ones seen. Latest 50 matching requests shown (up to 200 closed rows retained).")}</p>
     <p id="monitor-storage" class="section-description">
       {ws.where === "memory" ? t("History is in memory only and will be lost on reload.") : ws.where === "Checking storage…" ? t(ws.where) : t("History is stored in this browser (%@), separately for each server URL and mount.", [ws.where])}
     </p>

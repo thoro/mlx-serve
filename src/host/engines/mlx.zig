@@ -16,6 +16,7 @@ const params = @import("../gpu_thread/params.zig");
 const requests = @import("../gpu_thread/requests.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Stream = @import("stream.zig").Stream;
+const Session = @import("../metrics/metrics.zig").Session;
 
 pub const Slot = handles.Slot;
 pub const Err = ?[]const u8;
@@ -29,6 +30,9 @@ pub const Api = struct {
     stop_inference: *const fn (*Scheduler) void,
     cancel_all: *const fn (*Scheduler) void,
     has_company: *const fn (*Scheduler) bool,
+    /// `/metrics.json`'s requests, as far as `rows` has room: live, waiting, then the last that ended. Returns their
+    /// number and sets how many under way have none.
+    list_requests: *const fn (*Scheduler, []Session, *u64) usize,
     // ── requests
     submit: *const fn (*Scheduler, *const params.SubmitParams, *?*Slot) Err,
     complete: *const fn (*Scheduler, *Slot) void,

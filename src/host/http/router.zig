@@ -385,8 +385,8 @@ pub fn handleConnection(
         if (http_server.g_metrics) |m| {
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
-            var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
-            try instr.renderJson(m, liveSessions(registry, &sessions), &out.writer);
+            var sessions: [instr.MAX_LIVE + instr.MAX_SESSIONS]instr.Session = undefined;
+            try instr.renderJson(m, listSessions(m, registry, &sessions), &out.writer);
             // Quiet: the index panel polls this ~1 Hz — don't log the body.
             try sendResponseQuiet(stream, "200 OK", "application/json", out.written());
         } else {
@@ -893,18 +893,18 @@ fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []cons
     return check(parsed.value.object);
 }
 
-/// Live requests, then every hot-cache entry no live request restored from, each row stamped
+/// The requests, then in the room they leave every hot-cache entry none of them restored from, each row stamped
 /// with its model's context limit.
-fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
+fn listSessions(m: *instr.Metrics, registry: *ModelRegistry, buf: []instr.Session) []instr.Session {
     const sch = http_server.launch().global_scheduler orelse return buf[0..0];
-    sch.queue_mu.lockUncancelable(sch.io);
-    const live = sch.live_session_count;
-    @memcpy(buf[0..live], sch.live_sessions[0..live]);
-    sch.queue_mu.unlock(sch.io);
+    var unlisted: u64 = 0;
+    const live = @import("../engines/mlx.zig").api().list_requests(sch, buf, &unlisted);
+    m.requests_unlisted.set(unlisted);
 
     var n = live;
     sch.digest_mu.lockUncancelable(sch.io);
     for (sch.cached_sessions[0..sch.cached_session_count]) |c| {
+        if (n == buf.len) break;
         const in_use = for (buf[0..live]) |l| {
             if (l.entry_id == c.entry_id and std.mem.eql(u8, l.model(), c.model())) break true;
         } else false;
@@ -1272,6 +1272,45 @@ test "cache export takes a JSON request under the normal body cap, and every /v1
 test "cache import route allows bounded headers around a 4 GiB body" {
     try std.testing.expectEqual(max_cache_transfer_body_bytes + 16 * 1024, maxRequestBytesFor("/v1/cache/import"));
     try std.testing.expectEqual(max_cache_transfer_body_bytes, max_cache_export_bytes);
+}
+
+test "/metrics.json: kept chats get the rows the requests leave, and none that a request goes on from" {
+    const io = std.testing.io;
+    var reg = try ModelRegistry.init(std.testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.io = io;
+    sch.queue_mu = .init;
+    sch.digest_mu = .init;
+    sch.pending = .empty;
+    sch.offloaded = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    sch.submit_waiting = 0;
+    sch.live_session_count = 60;
+    for (sch.live_sessions[0..60], 1..) |*r, id| {
+        r.* = .init("m", .decode, 1, 0, 1, 0);
+        r.request_id = id;
+    }
+    sch.live_sessions[0].entry_id = 7;
+    sch.ended_session_count = 10;
+    for (sch.ended_sessions[0..10]) |*r| r.* = .init("m", .success, 1, 0, 1, 0);
+    sch.cached_session_count = instr.MAX_SESSIONS;
+    for (&sch.cached_sessions, 1..) |*r, id| {
+        r.* = .init("m", .cached, 1, 1, 0, 0);
+        r.entry_id = id;
+    }
+    const prev = http_server.launch().global_scheduler;
+    http_server.launch().global_scheduler = &sch;
+    defer http_server.launch().global_scheduler = prev;
+    var m = instr.Metrics.init();
+    var buf: [instr.MAX_LIVE + instr.MAX_SESSIONS]instr.Session = undefined;
+    const rows = listSessions(&m, reg, &buf);
+    try std.testing.expectEqual(buf.len, rows.len);
+    for (rows, 0..) |*r, i| {
+        try std.testing.expectEqual(if (i < 60) instr.Session.Phase.decode else if (i < 70) instr.Session.Phase.success else instr.Session.Phase.cached, r.phase);
+        try std.testing.expect(r.phase != .cached or r.entry_id != 7);
+    }
 }
 
 test "POST /tokenize on an evicted model reloads via ensureLoaded before touching tokenizer" {

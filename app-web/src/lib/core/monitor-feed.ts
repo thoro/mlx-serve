@@ -3,10 +3,11 @@ import { record, StudioError } from "./client";
 import { fetchMetrics, metricValue } from "./metrics";
 import { HISTORY_KEYS, number } from "./monitor-history";
 import type { Client } from "./client";
-import type { Feed } from "./monitor-history";
+import type { Feed, Session } from "./monitor-history";
 const GAUGES = [
   "requests_running",
   "requests_waiting",
+  "requests_unlisted",
   "gpu_utilization_pct",
   "memory_mb",
   "process_start_time_seconds",
@@ -40,6 +41,33 @@ const names: Record<string, string> = {
   prefill_time_seconds: "vllm:request_prefill_time_seconds",
   decode_time_seconds: "vllm:request_decode_time_seconds",
 };
+const SESSION_NUMBERS = [
+  "context_tokens",
+  "context_length",
+  "cached_tokens",
+  "generated_tokens",
+  "state_bytes",
+  "waited_ms",
+  "prefill_ms",
+  "decode_ms",
+  "prefill_tokens",
+  "prefill_tokens_done",
+  "ended_ms_ago",
+];
+const readSessions = (list: unknown[]): Session[] =>
+  list.flatMap((s) => {
+    const r = record(s);
+    if (typeof r.model !== "string" || typeof r.phase !== "string" || number(r.request_id) === null) return [];
+    return [
+      {
+        request_id: Number(r.request_id),
+        model: r.model,
+        phase: r.phase,
+        client: typeof r.client === "string" ? r.client : undefined,
+        ...Object.fromEntries(SESSION_NUMBERS.map((k) => [k, number(r[k]) ?? undefined])),
+      },
+    ];
+  });
 /**
  * JSON is authoritative; text may only supplement absent fields. Access failures
  * on the JSON route are not permission to try another route.
@@ -104,38 +132,12 @@ async function fetchMonitorFeed(client: Client, signal?: AbortSignal): Promise<F
       "unsupported",
       t("Metrics are disabled or unavailable on this server."),
     );
-  const sessions = Array.isArray(raw.sessions)
-    ? raw.sessions.flatMap((s) => {
-        const r = record(s);
-        if (
-          typeof r.model !== "string" ||
-          typeof r.phase !== "string" ||
-          number(r.request_id) === null
-        )
-          return [];
-        return [
-          {
-            request_id: Number(r.request_id),
-            model: r.model,
-            phase: r.phase,
-            client: typeof r.client === "string" ? r.client : undefined,
-            ...Object.fromEntries(
-              [
-                "context_tokens",
-                "context_length",
-                "cached_tokens",
-                "generated_tokens",
-                "state_bytes",
-              ].map((k) => [k, number(r[k]) ?? undefined]),
-            ),
-          },
-        ];
-      })
-    : null;
+  const sessions = Array.isArray(raw.sessions) ? readSessions(raw.sessions) : null;
+  const ended = Array.isArray(raw.ended) ? readSessions(raw.ended) : [];
   // Told by where a draft came from; a server that tells nothing has none we know of.
   for (const k of ["draft_tokens_kept", "draft_tokens_offered"])
     counters[k + "_total"] = Object.values(record(raw[k])).reduce<number>((sum, v) => sum + (number(v) ?? 0), 0);
-  return { counters, gauges, histograms, sessions };
+  return { counters, gauges, histograms, sessions, ended };
 }
 
 export { fetchMonitorFeed };

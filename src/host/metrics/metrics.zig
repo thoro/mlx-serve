@@ -160,6 +160,8 @@ pub const Metrics = struct {
     // Gauges (sampled by the background sampler thread; single writer)
     requests_running: Gauge,
     requests_waiting: Gauge,
+    /// Requests under way with no row in `sessions`, set at a `/metrics.json` scrape.
+    requests_unlisted: Gauge,
     gpu_utilization_pct: Gauge, // 0–100
     memory_mb: Gauge, // megabytes (phys_footprint)
     process_start_time_seconds: Gauge, // unix seconds, set once at startup
@@ -264,6 +266,7 @@ pub const Metrics = struct {
             .embedding_tokens_total = Counter.init(),
             .requests_running = Gauge.init(),
             .requests_waiting = Gauge.init(),
+            .requests_unlisted = Gauge.init(),
             .gpu_utilization_pct = Gauge.init(),
             .memory_mb = Gauge.init(),
             .process_start_time_seconds = Gauge.init(),
@@ -562,6 +565,8 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
 // ---------------------------------------------------------------------------
 
 pub const MAX_SESSIONS = 32;
+/// Rows `/metrics.json` has for requests under way: those being read or written, then those that wait.
+pub const MAX_LIVE = 2 * MAX_SESSIONS;
 
 /// Which agent sent a request; the only trace of the User-Agent that leaves the connection.
 /// Each token is the product a real client sends (claude-cli, opencode, codex_exec, omp); a client
@@ -607,10 +612,24 @@ pub fn nextRequestId() u64 {
     return log.nextRequestId();
 }
 
-/// One live request's context occupancy, published by the inference thread.
+/// One request, from its arrival until some time after its end, or a chat the hot cache keeps.
 /// `context_length` is the model's effective limit, filled at render time by the server.
 pub const Session = struct {
-    pub const Phase = enum { prefill, decode, cached };
+    pub const Phase = enum {
+        waiting,
+        prefill,
+        decode,
+        cached,
+        // How a request ended; rows of the feed's `ended`.
+        success,
+        cancelled,
+        failed,
+        rejected,
+
+        fn ended(self: Phase) bool {
+            return @intFromEnum(self) > @intFromEnum(Phase.cached);
+        }
+    };
 
     model_buf: [256]u8 = undefined,
     model_len: u16 = 0,
@@ -625,6 +644,34 @@ pub const Session = struct {
     /// Id of the live request this row describes; 0 for a cached row.
     request_id: u64 = 0,
     client: Client = .other,
+    /// The prompt tokens the cache did not hold, null until it was asked, and how many of them are read.
+    prefill_tokens: ?u32 = null,
+    prefill_tokens_done: u32 = 0,
+    /// `prefill_tokens_done` is the scheduler's live count, read at the scrape.
+    counted_live: bool = false,
+    /// When it arrived (boot clock), and from there to the start of its prefill and to its first token; 0 = not yet.
+    arrived: std.Io.Timestamp = .zero,
+    prefill_from_ns: u64 = 0,
+    first_token_ns: u64 = 0,
+    /// Wall time it waited, was read and has been writing: up to `stamp`, or to its end. They add up to its age.
+    waited_ns: u64 = 0,
+    prefill_ns: u64 = 0,
+    decode_ns: u64 = 0,
+    /// Since its end; 0 while it is under way.
+    ended_ns: u64 = 0,
+
+    /// Brings the times up to `now`.
+    pub fn stamp(self: *Session, now: std.Io.Timestamp) void {
+        const age: u64 = @intCast(@max(0, self.arrived.durationTo(now).nanoseconds));
+        if (self.phase.ended()) {
+            self.ended_ns = age -| (self.waited_ns + self.prefill_ns + self.decode_ns);
+            return;
+        }
+        self.waited_ns = if (self.prefill_from_ns > 0) self.prefill_from_ns else age;
+        const first = if (self.first_token_ns > 0) self.first_token_ns else age;
+        self.prefill_ns = first -| self.waited_ns;
+        self.decode_ns = age -| first;
+    }
 
     pub fn init(model_id: []const u8, phase: Phase, context_tokens: u32, cached_tokens: u32, generated_tokens: u32, state_bytes: u64) Session {
         var s: Session = .{
@@ -668,6 +715,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "}},\"gauges\":{{" ++
             "\"requests_running\":{d}," ++
             "\"requests_waiting\":{d}," ++
+            "\"requests_unlisted\":{d}," ++
             "\"gpu_utilization_pct\":{d}," ++
             "\"memory_mb\":{d}," ++
             "\"process_start_time_seconds\":{d}," ++
@@ -698,6 +746,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.embedding_tokens_total.load(),
             m.requests_running.load(),
             m.requests_waiting.load(),
+            m.requests_unlisted.load(),
             m.gpu_utilization_pct.load(),
             m.memory_mb.load(),
             m.process_start_time_seconds.load(),
@@ -768,20 +817,34 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
     try writeHistogramJson(w, "output_tokens", &m.output_tokens_hist, 1.0);
 
     try w.print("}},\"sessions\":[", .{});
-    for (sessions, 0..) |*s, i| {
-        if (i > 0) try w.print(",", .{});
-        try w.print("{{\"model\":", .{});
-        try std.json.Stringify.encodeJsonString(s.model(), .{}, w);
-        try w.print(",\"phase\":\"{s}\",\"context_tokens\":{d},\"context_length\":{d},\"cached_tokens\":{d},\"generated_tokens\":{d},\"state_bytes\":{d},\"request_id\":{d},\"client\":\"{s}\"}}", .{
-            @tagName(s.phase), s.context_tokens, s.context_length, s.cached_tokens, s.generated_tokens, s.state_bytes, s.request_id, s.client.label(),
-        });
-    }
+    try writeSessions(w, sessions, false);
+    try w.print("],\"ended\":[", .{});
+    try writeSessions(w, sessions, true);
     try w.print("],\"usage\":[", .{});
     var first_row = true;
     for (m.usage[0..m.usage_count.load(.acquire)]) |*u| try writeUsageRow(w, u, &first_row);
     const o = &m.usage_other;
     if (o.requests.load() > 0 or o.embedding_requests.load() > 0 or o.media_requests.load() > 0) try writeUsageRow(w, o, &first_row);
     try w.print("]}}", .{});
+}
+
+fn writeSessions(w: *std.Io.Writer, sessions: []const Session, ended: bool) !void {
+    var first = true;
+    for (sessions) |*s| {
+        if (s.phase.ended() != ended) continue;
+        try w.print("{s}{{\"model\":", .{if (first) "" else ","});
+        first = false;
+        try std.json.Stringify.encodeJsonString(s.model(), .{}, w);
+        try w.print(",\"phase\":\"{s}\",\"context_tokens\":{d},\"context_length\":{d},\"cached_tokens\":{d},\"generated_tokens\":{d},\"state_bytes\":{d},\"request_id\":{d},\"client\":\"{s}\"", .{
+            @tagName(s.phase), s.context_tokens, s.context_length, s.cached_tokens, s.generated_tokens, s.state_bytes, s.request_id, s.client.label(),
+        });
+        const ms = std.time.ns_per_ms;
+        if (s.phase != .cached) try w.print(",\"waited_ms\":{d},\"prefill_ms\":{d},\"decode_ms\":{d},\"prefill_tokens\":{?d},\"prefill_tokens_done\":{d}", .{
+            s.waited_ns / ms, s.prefill_ns / ms, s.decode_ns / ms, s.prefill_tokens, s.prefill_tokens_done,
+        });
+        if (ended) try w.print(",\"ended_ms_ago\":{d}", .{s.ended_ns / ms});
+        try w.print("}}", .{});
+    }
 }
 
 fn writeUsageRow(w: *std.Io.Writer, u: *const ModelUsage, first: *bool) !void {
@@ -1449,6 +1512,61 @@ test "renderJson lists each live session's context against its model's limit" {
     try testing.expectEqual(@as(i64, 1200), row.get("cached_tokens").?.integer);
     try testing.expectEqual(@as(i64, 200), row.get("generated_tokens").?.integer);
     try testing.expectEqual(@as(i64, 4096), row.get("state_bytes").?.integer);
+}
+
+test "Session.stamp: the wait, the prefill and the decode add up to the request's age" {
+    const t = std.testing;
+    var s = Session.init("m", .waiting, 1, 0, 0, 0);
+    s.arrived = .{ .nanoseconds = 1000 };
+    const at = struct {
+        fn at(ns: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = ns };
+        }
+    }.at;
+    s.stamp(at(1300));
+    try t.expectEqual([3]u64{ 300, 0, 0 }, .{ s.waited_ns, s.prefill_ns, s.decode_ns });
+    s.prefill_from_ns = 400;
+    s.stamp(at(1900));
+    try t.expectEqual([3]u64{ 400, 500, 0 }, .{ s.waited_ns, s.prefill_ns, s.decode_ns });
+    s.first_token_ns = 1000;
+    s.stamp(at(2500));
+    try t.expectEqual([3]u64{ 400, 600, 500 }, .{ s.waited_ns, s.prefill_ns, s.decode_ns });
+    s.phase = .cancelled;
+    s.stamp(at(9500));
+    try t.expectEqual([4]u64{ 400, 600, 500, 7000 }, .{ s.waited_ns, s.prefill_ns, s.decode_ns, s.ended_ns });
+}
+
+test "renderJson: a request under way tells its times and its new tokens, an ended one has a list of its own" {
+    const t = std.testing;
+    var m = Metrics.init();
+    var live = Session.init("m", .prefill, 100, 60, 0, 0);
+    live.waited_ns = 200 * std.time.ns_per_ms;
+    live.prefill_ns = 600 * std.time.ns_per_ms;
+    live.prefill_tokens = 40;
+    live.prefill_tokens_done = 16;
+    const queued = Session.init("m", .waiting, 100, 0, 0, 0);
+    var ended = Session.init("m", .failed, 100, 60, 5, 0);
+    ended.decode_ns = 3 * std.time.ns_per_s;
+    ended.ended_ns = 1500 * std.time.ns_per_ms;
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    // A reader that knows only `sessions` never takes an ended request for a live one.
+    try renderJson(&m, &.{ ended, live, queued, .init("m", .cached, 9, 9, 0, 0) }, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const rows = parsed.value.object.get("sessions").?.array.items;
+    try t.expectEqual(@as(usize, 3), rows.len);
+    for ([_][]const u8{ "waited_ms", "prefill_ms", "decode_ms", "prefill_tokens", "prefill_tokens_done" }, [_]i64{ 200, 600, 0, 40, 16 }) |k, v|
+        try t.expectEqual(v, rows[0].object.get(k).?.integer);
+    try t.expectEqualStrings("waiting", rows[1].object.get("phase").?.string);
+    try t.expect(rows[1].object.get("prefill_tokens").? == .null);
+    try t.expect(rows[2].object.get("waited_ms") == null);
+    const gone = parsed.value.object.get("ended").?.array.items;
+    try t.expectEqual(@as(usize, 1), gone.len);
+    try t.expectEqualStrings("failed", gone[0].object.get("phase").?.string);
+    try t.expectEqual(@as(i64, 3000), gone[0].object.get("decode_ms").?.integer);
+    try t.expectEqual(@as(i64, 1500), gone[0].object.get("ended_ms_ago").?.integer);
 }
 
 test "Client.fromUserAgent maps known agents and nothing else" {

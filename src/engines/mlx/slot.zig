@@ -232,6 +232,10 @@ pub const Slot = struct {
     /// decode time), so it stays exact even if a slot finishes mid-tick. Used
     /// as `real_ttft_ns` for the metrics histogram; e2e = first_token_ns + decode_ns.
     first_token_ns: u64,
+    /// From `request_start_ts` to the start of its prefill, 0 while it waits, and the tokens the cache left that
+    /// prefill to read. Set under `--metrics`.
+    prefill_from_ns: u64 = 0,
+    prefill_tokens: ?u32 = null,
     /// Wall-clock nanoseconds spent in `runPrefill` for this slot. Includes
     /// hot-prefix-cache lookup/restore and the model forward over the
     /// uncached tail. Populated by the scheduler main loop.

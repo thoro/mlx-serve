@@ -47,7 +47,7 @@ const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidth
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
-const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const publishPrefilling = @import("step.zig").publishPrefilling;
 const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const billedKvBits = @import("admission/bills.zig").billedKvBits;
@@ -375,10 +375,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const observe = sch.metrics != null;
     if (observe) {
         _ = sch.requests_prefilling.fetchAdd(1, .monotonic);
-        const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
-        sch.queue_mu.lockUncancelable(sch.io);
-        defer sch.queue_mu.unlock(sch.io);
-        publishLiveKvResidency(sch, slot, module_bytes);
+        if (slot.prefill_from_ns == 0) slot.prefill_from_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+        publishPrefilling(sch, slot);
     }
     // The progress gauges are the outer prefill's while a request admitted at its boundary runs.
     const publish_progress = observe and sch.boundary_depth == 0;
@@ -798,6 +796,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         pc.cached.store(@intCast(hot_matched), .release);
         pc.processed.store(@intCast(hot_matched), .release);
         pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
+    }
+    if (observe) {
+        slot.prefill_tokens = @intCast(prefill_tokens.len);
+        publishPrefilling(sch, slot);
     }
     // Chunk-boundary decode yields: the hook advances already-decoding
     // streams between this prefill's chunks. Ticks hosted here are billed
