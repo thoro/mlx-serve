@@ -8,6 +8,7 @@ const host_mlx = @import("../host/engines/mlx.zig");
 const params = @import("../host/gpu_thread/params.zig");
 const requests = @import("../host/gpu_thread/requests.zig");
 const Scheduler = @import("../host/gpu_thread/scheduler.zig").Scheduler;
+const Session = @import("../host/metrics/metrics.zig").Session;
 const LoadedModel = @import("../host/registry/registry.zig").LoadedModel;
 const ModelConfig = @import("../sdk/config/model.zig").ModelConfig;
 
@@ -78,6 +79,11 @@ pub const api: host_mlx.Api = .{
     .cancel_all = unreachedScheduler,
     .has_company = struct {
         fn call(_: *Scheduler) bool {
+            unreached();
+        }
+    }.call,
+    .list_requests = struct {
+        fn call(_: *Scheduler, _: []Session, _: *u64) usize {
             unreached();
         }
     }.call,
