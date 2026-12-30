@@ -1824,12 +1824,14 @@ pub const KVCacheSnapshot = struct {
     }
 
     /// Shares the first `len` rows of `cache` again where `lend` left them to it. A buffer that grew far past them is not
-    /// kept for them: they are copied out.
-    pub fn reclaim(self: *KVCacheSnapshot, cache: *const KVCache, len: usize, s: mlx.mlx_stream) !void {
+    /// kept for them: they are copied out, and it answers true.
+    pub fn reclaim(self: *KVCacheSnapshot, cache: *const KVCache, len: usize, s: mlx.mlx_stream) !bool {
+        var copied = false;
         for (self.entries, cache.entries) |*e, *live| {
             if (!e.initialized or e.window != 0 or e.prefix_len != 0 or e.keys.ctx != null) continue;
             if (!live.initialized or live.prefix_len != 0 or live.base != 0 or live.offset < len) return error.RowsGone;
             const trim = KVCache.sharedOversized(KVCache.bufferCapacity(live.keys), len, len + 1, 0);
+            copied = copied or trim;
             inline for (rows_of, 0..) |f, i| if (i < 2 or self.config.scheme != .off) {
                 if (trim) {
                     const own = try trimRowsOwned(@field(live, f), len, s);
@@ -1839,6 +1841,18 @@ pub const KVCacheSnapshot = struct {
             };
             e.offset = len;
         }
+        return copied;
+    }
+
+    /// The part of `bytes` in buffers that `lend` would leave to a cache.
+    pub fn rowBytes(self: *const KVCacheSnapshot) u64 {
+        var total: u64 = 0;
+        for (self.entries) |e| {
+            if (!e.initialized or e.window != 0 or e.prefix_len != 0) continue;
+            const arrays = [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.values_scales, e.keys_biases, e.values_biases };
+            for (arrays[0..self.config.bufferCount()]) |arr| total += arrayBytes(arr);
+        }
+        return total;
     }
 
     const rows_of = .{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" };
