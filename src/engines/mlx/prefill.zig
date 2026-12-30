@@ -1530,13 +1530,15 @@ test "a turn whose answer comes back in other tokens goes on from the answer's e
     var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(a, .byte_level_bpe);
     defer tok.deinit();
     for ([_][]const u8{ "ab", "c", "a", "bc", "abc", "x" }, 1..) |text, id| try tok.id_to_token.put(@intCast(id), text);
-    for ([_]struct { back: []const u32, off: bool = false, seed: ?u64 = null, held: usize = len + 42 }{
+    for ([_]struct { back: []const u32, off: bool = false, seed: ?u64 = null, later: u32 = 0, held: usize = len + 42 }{
         .{ .back = &.{ 3, 4 } },
         .{ .back = &.{5} },
         .{ .back = &.{ 1, 2 } },
         .{ .back = &.{ 3, 4 }, .off = true, .held = len - 4 },
         .{ .back = &.{ 3, 4 }, .seed = 7, .held = len - 4 },
         .{ .back = &.{ 3, 6 }, .held = len - 4 },
+        // The same text there, another one further on: the prompt stays as it was sent.
+        .{ .back = &.{ 3, 4 }, .later = 78, .held = len - 4 },
     }) |c| {
         const lever = env.override(.MLX_SERVE_MODULE_RESPELL, if (c.off) "0" else "1");
         defer lever.restore();
@@ -1556,6 +1558,9 @@ test "a turn whose answer comes back in other tokens goes on from the answer's e
         first[len + 20 ..][0..2].* = .{ 1, 2 };
         const news: [30]u32 = @splat(77);
         const sent = try std.mem.concat(a, u32, &.{ first[0 .. len + 20], c.back, first[len + 22 ..], &news });
+        if (c.later != 0) sent[len + 30] = c.later;
+        const as_sent = try a.dupe(u32, sent);
+        defer a.free(as_sent);
 
         for ([_][]u32{ first[0..len], sent }, 0..) |prompt, turn| {
             var slot: Slot = undefined;
@@ -1570,6 +1575,7 @@ test "a turn whose answer comes back in other tokens goes on from the answer's e
             try readWhole(&slot, slot.full_prompt[at..]);
             if (turn == 1) {
                 try testing.expectEqual(c.held, at);
+                if (c.held == len - 4) try testing.expectEqualSlices(u32, as_sent, slot.full_prompt);
                 const left = hc.answerLeft(binding, slot.full_prompt, at);
                 try testing.expectEqual(c.held == len - 4, left != null);
                 if (left) |l| try testing.expectEqualSlices(usize, &.{ len + 20, len + 42 }, &.{ l.at, l.of });
