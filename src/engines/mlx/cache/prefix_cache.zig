@@ -5980,6 +5980,74 @@ test "respell: different bytes, a special token, an identical prompt or an item 
     try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, null, TestSpelling{}));
 }
 
+test "respell: whatever two spellings are given, the prompt keeps its text and its special tokens" {
+    // Bar: 4,000 random chats, each spelled twice at random; in half of them the prompt's text then differs somewhere.
+    // The answer a prompt goes on behind must be its own, letter by letter.
+    const a = testing.allocator;
+    const Words = struct {
+        const words = [_]?[]const u8{ "a", "b", "ab", "ba", "aab", "bba", null, null };
+        pub fn tokenSpelling(_: @This(), id: u32) ?[]const u8 {
+            return words[id];
+        }
+        /// `text` in random tokens; '<' and '>' are the special tokens 6 and 7.
+        fn spell(gpa: std.mem.Allocator, rng: std.Random, text: []const u8, out: *std.ArrayList(u32)) !void {
+            var at: usize = 0;
+            while (at < text.len) {
+                if (text[at] == '<' or text[at] == '>') {
+                    try out.append(gpa, if (text[at] == '<') 6 else 7);
+                    at += 1;
+                    continue;
+                }
+                const id = rng.uintLessThan(u32, 6);
+                if (!std.mem.startsWith(u8, text[at..], words[id].?)) continue;
+                try out.append(gpa, id);
+                at += words[id].?.len;
+            }
+        }
+        fn read(gpa: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) !void {
+            for (ids) |id| try out.appendSlice(gpa, words[id] orelse if (id == 6) "<" else ">");
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x5e11);
+    const rng = prng.random();
+    var respelled: usize = 0;
+    var whole: usize = 0;
+    for (0..4000) |round| {
+        var text: [120]u8 = undefined;
+        for (&text) |*c| c.* = if (rng.uintLessThan(usize, 12) == 0) "<>"[rng.uintLessThan(usize, 2)] else "ab"[rng.uintLessThan(usize, 2)];
+        const answer_ends = 60 + rng.uintLessThan(usize, 40);
+        var entry: std.ArrayList(u32) = .empty;
+        defer entry.deinit(a);
+        try Words.spell(a, rng, text[0..answer_ends], &entry);
+        const other = round % 2 == 1;
+        if (other) {
+            const at = rng.uintLessThan(usize, answer_ends);
+            text[at] = switch (text[at]) {
+                'a' => 'b',
+                'b' => '<',
+                '<' => '>',
+                else => 'a',
+            };
+        }
+        var prompt: std.ArrayList(u32) = .empty;
+        defer prompt.deinit(a);
+        try Words.spell(a, rng, &text, &prompt);
+        const got = try respell(a, entry.items, prompt.items, &.{}, null, Words{}) orelse continue;
+        defer freeRespelled(got);
+        var said: std.ArrayList(u8) = .empty;
+        defer said.deinit(a);
+        try Words.read(a, got.ids, &said);
+        try testing.expectEqualStrings(&text, said.items);
+        respelled += 1;
+        if (std.mem.startsWith(u32, got.ids, entry.items)) {
+            try testing.expect(!other);
+            whole += 1;
+        }
+    }
+    // Enough of both that the bar was tested: respelled at all, and up to the entry's end.
+    try testing.expect(respelled > 1000 and whole > 300);
+}
+
 test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
     var cfg = model_mod.ModelConfig{};
     // Plain attention: always allowed.
