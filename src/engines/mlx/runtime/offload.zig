@@ -316,6 +316,9 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     try testing.expectEqual(@as(u64, 1), row.requests.load());
     try testing.expectEqual(@as(u64, 3), row.prompt_tokens.load());
     try testing.expectEqual(@as(u64, 5), row.generation_tokens.load());
+    // What an engine kept from an earlier prompt is not read again.
+    _ = onEvent(slot, 0, &.{ .kind = .prefilled, .cached = 2 });
+    try testing.expectEqual(@as(u64, 3 + 1), metrics.prefill_tokens_ended.load());
 }
 
 // Bar: an engine's totals tell the drafted words from its own: with each round where it sends them (llama.cpp, the Neural
