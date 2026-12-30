@@ -126,8 +126,9 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
     if (binding.peer) |p| {
         // A tensor group cannot cut a plugin's state, so one a guessed token past its stop fits no next prompt.
         if (gen.forwarded_stop_len == gen.forwarded_stop.len) return;
-        // Without slots the workers hold one generation: a turn already replaced must not displace it.
-        if (p.tensor_slots == 0 and p.selected != gen.ctx.plugin_slot) return;
+        // Without slots the workers hold one generation: a turn already replaced must not displace it. And where the host
+        // keeps its caches, a worker stands past a verify that missed until its next step.
+        if (p.tensor_slots == 0 and (p.selected != gen.ctx.plugin_slot or binding.xfm.plugin.?.host_prefix != null)) return;
     }
     const had_error = mlx.errorPending();
     // The ranks go on together, so a failure here is no other request's.
@@ -307,8 +308,9 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         const gen = if (slot.legacy_gen) |*g| g else return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
         const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
-        // The host's own prompt states have no hook to stand at an answer's end.
-        if (binding.peer == null or xfm.plugin.?.host_prefix == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
+        // The host's own prompt states stand at an answer's end only where a ring fixes the place (`HostPrefix.standsStill`).
+        const host = if (binding.peer != null) xfm.plugin.?.host_prefix else null;
+        if (host == null or host.?.standsStill(gen.ctx.plugin_slot)) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);
         if (binding.peer == null and boundary.entry_id != 0) {
             if (sch.valkey_tier) |vt| {

@@ -49,6 +49,8 @@ const Snapshot = struct {
     errors: u64 = 0,
     /// Its rows did not come back whole.
     lost: bool = false,
+    /// Its rows came back as a copy of its own, which no other state shares.
+    apart: bool = false,
 
     fn from(h: abi.Handle) *Snapshot {
         return @ptrCast(@alignCast(h.?));
@@ -120,8 +122,9 @@ pub fn giveBack(h: *HostPrefix, slot: u32) void {
         if (snap.lent != slot) continue;
         snap.lent = null;
         snap.share = h.shares;
-        snap.kv.reclaim(l.at.kv, snap.ids.len, h.s) catch {
+        snap.apart = snap.kv.reclaim(l.at.kv, snap.ids.len, h.s) catch lost: {
             snap.lost = true;
+            break :lost true;
         };
         if (snap.errors != mlx.errorCount()) snap.lost = true;
     }
@@ -227,6 +230,12 @@ pub fn keep(h: *HostPrefix, from: *Fold, ok: bool) void {
         from.l.rings = kv;
     }
     from.l.n = @intCast(from.spans[0]);
+}
+
+/// Whether `slot`'s state can be taken where it stands, without a step: KV rows alone, and a ring that fixes the place.
+pub fn standsStill(h: *const HostPrefix, slot: u32) bool {
+    const l = h.live.getPtr(slot) orelse return false;
+    return l.at.ssm.len == 0 and hasRing(&l.at);
 }
 
 fn hasRing(at: *const cache_ops.Slot) bool {
@@ -355,6 +364,19 @@ const Hooks = struct {
         return Snapshot.from(snap).size;
     }
 
+    /// Rows lent to a slot are billed to that slot, and rows that states share after one slot to the longest of them. A
+    /// state always answers for its rings, its recurrent parts, its tokens and a copy of its own.
+    fn heldBytes(m: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
+        const snap = Snapshot.from(handle);
+        const own = snap.bytes() + snap.ids.len * @sizeOf(u32);
+        if (snap.lent != null or snap.lost or snap.apart or snap.share == 0) return own;
+        for (host(m).kept.items) |k| {
+            if (k == snap or k.share != snap.share or k.lent != null or k.lost or k.apart) continue;
+            if (k.ids.len > snap.ids.len or (k.ids.len == snap.ids.len and @intFromPtr(k) < @intFromPtr(snap))) return own -| snap.kv.rowBytes();
+        }
+        return own;
+    }
+
     fn enabled(_: *anyopaque) callconv(.c) bool {
         return true;
     }
@@ -381,6 +403,8 @@ const Hooks = struct {
         } else if (l.at.kv.step != restored_at) return .refuse(.unsupported, "the caches do not stand where the prompt resumes");
         // Without a copy of the prompt its state is not taken; it is read all the same.
         if (capture and prompt.len > 1) l.prompt = h.allocator.dupe(u32, prompt.slice()) catch &.{};
+        // At an answer's end the slot already stands at the target, and no step follows that could fix the state.
+        if (restored_at != 0 and h.standsStill(slot)) h.reach(slot, &l.at, restored_at);
         return .ok;
     }
 
@@ -414,6 +438,7 @@ pub const hooks: abi.AuxHooks = .{
     .import_plan = &Hooks.importPlan,
     .export_arrays = &Hooks.exportArrays,
     .import_arrays = &Hooks.importArrays,
+    .held_bytes = &Hooks.heldBytes,
 };
 
 // ── Tests ──
@@ -469,6 +494,13 @@ const Rig = struct {
         try testing.expect(snap != null);
         r.settle(slot);
         return snap;
+    }
+    /// The state where the slot stands, behind the answer that ends `ids`.
+    fn end(r: *Rig, slot: u32, ids: []const u32) !abi.Handle {
+        var held: [257]u32 = @splat(0);
+        @memcpy(held[0..ids.len], ids);
+        try testing.expect(Hooks.beginPrompt(&r.h, slot, .of(held[0 .. ids.len + 1]), .{}, ids.len, true).isOk());
+        return r.take(slot);
     }
     /// The whole prompt `ids` but for its last token, that token, and then its state.
     fn read(r: *Rig, slot: u32, ids: []const u32, snap: abi.Handle) !abi.Handle {
@@ -631,5 +663,80 @@ test "tensor prefix loan: eviction under a running request, and rows that nothin
         r.h.release(1);
         try r.h.bind(1, .{ .kv = &r.kv[0] });
         try testing.expect(!Hooks.restoreAt(&r.h, 1, snap, Snapshot.from(snap).ids.len).isOk());
+    }
+}
+
+// Bar: the state behind an answer is taken where the slot stands, also behind drafts that missed, and never elsewhere. The
+// next turn goes on in its rows, and so does one that parts from the answer inside it.
+test "tensor prefix loan: an answer's end is kept where the slot stands, and the next turn goes on in its rows" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(120, 1000);
+    const fork = chat[0..45].* ++ testIds(20, 5000);
+    for ([_]bool{ false, true }) |copies| {
+        var r = try Rig.init(copies);
+        defer r.deinit();
+        const first = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, first);
+        try r.append(1, chat[40..50]);
+        // Two drafts missed: their rows lie in the buffer behind the kept ones.
+        try r.append(1, &.{ 7, 8 });
+        try r.kv[0].truncate(50, r.h.s);
+        try testing.expect(!Hooks.beginPrompt(&r.h, 1, .of(chat[0..50]), .{}, 49, true).isOk());
+        const tail = try r.end(1, chat[0..50]);
+        defer Hooks.free(&r.h, tail);
+        try testing.expectEqualSlices(u32, chat[0..50], Snapshot.from(tail).ids);
+        r.h.release(1);
+        try r.open(1, chat[0..90], tail);
+        try r.append(1, chat[50..89]);
+        try r.append(1, chat[89..90]);
+        try r.expectRows(1, chat[0..90]);
+        r.h.release(1);
+        try r.h.bind(2, .{ .kv = &r.kv[1] });
+        try testing.expect(Hooks.restoreAt(&r.h, 2, tail, 45).isOk());
+        try testing.expect(Hooks.beginPrompt(&r.h, 2, .of(&fork), .{}, 45, true).isOk());
+        r.settle(2);
+        try r.append(2, fork[45..64]);
+        try r.append(2, fork[64..]);
+        try r.expectRows(2, &fork);
+        r.h.release(2);
+    }
+}
+
+// Bar: rows are billed once. While a slot runs in them a state answers for its ring alone; back from the slot the longest
+// state answers for the buffer they share, and one whose rows were copied out answers for its copy.
+test "tensor prefix loan: rows a chat's states share are billed once, and a copy to the state that holds it" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(250, 1000);
+    for ([_]bool{ false, true }) |far| {
+        var r = try Rig.init(false);
+        defer r.deinit();
+        const first = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, first);
+        const lent = Hooks.heldBytes(&r.h, first);
+        try testing.expect(lent > 0 and lent < Hooks.bytes(&r.h, first));
+        try r.append(1, chat[40..50]);
+        // With `far` the buffer grows well past the first state, whose rows are then copied out for it.
+        if (far) for (0..4) |_| try r.append(1, chat[50..250]);
+        var long: [851]u32 = undefined;
+        for (&long, 0..) |*id, i| id.* = if (i < 50) chat[i] else chat[50 + (i - 50) % 200];
+        const n: usize = if (far) 850 else 50;
+        try testing.expect(Hooks.beginPrompt(&r.h, 1, .of(long[0 .. n + 1]), .{}, n, true).isOk());
+        const tail = try r.take(1);
+        try testing.expectEqual(lent, Hooks.heldBytes(&r.h, first));
+        r.h.release(1);
+        const rows = Snapshot.from(tail).kv.rowBytes();
+        try testing.expect(rows > 0);
+        // The tail answers for the buffer; the first state for it only if it has a copy.
+        try testing.expect(Hooks.heldBytes(&r.h, tail) > rows);
+        try testing.expectEqual(far, Snapshot.from(first).apart);
+        try testing.expectEqual(far, Hooks.heldBytes(&r.h, first) > lent);
+        Hooks.free(&r.h, tail);
+        // Alone, the first state answers for whatever rows it holds, and they are its chat's.
+        try testing.expect(Hooks.heldBytes(&r.h, first) > lent);
+        try r.open(1, chat[0..60], first);
+        try r.append(1, chat[39..59]);
+        try r.append(1, chat[59..60]);
+        try r.expectRows(1, chat[0..60]);
+        r.h.release(1);
     }
 }
