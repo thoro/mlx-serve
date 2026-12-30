@@ -133,7 +133,7 @@ export class MonitorWorkspace {
     this.#live.push({ t: now, at: feed.gauges.live_sampled_ms ?? null, live: rates.live, pre: rates.pre, req: feed.counters.requests_success_total ?? null, c: feed.counters });
     this.#live = this.#live.filter((s) => now - s.t <= 120000);
     this.liveChart = [...this.liveChart, { t: sample.t, decode: rates.decode, prefill: rates.prefill, drafts: rates.drafts }].filter((s) => now - s.t <= 64000);
-    this.doc = mergeDocs({ ...this.doc, rows: trackRequests(this.doc.rows, feed.sessions, now, reset, feed.ended) }, { samples: [sample], rows: [] }, now);
+    this.doc = mergeDocs({ ...this.doc, rows: trackRequests(this.doc.rows, feed.sessions, now, reset, feed.ended, sample.p) }, { samples: [sample], rows: [] }, now);
     this.rates = rates;
     this.feed = feed;
     this.status = "";

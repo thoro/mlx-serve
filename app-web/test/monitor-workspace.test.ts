@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StudioError } from "../src/lib/core/client";
-import type { Feed } from "../src/lib/core/monitor-history";
+import { HistoryStorage, type Feed } from "../src/lib/core/monitor-history";
 import { mockApi } from "./support/mock-api";
 import { mountApp } from "./support/mount";
 
@@ -110,6 +110,19 @@ describe("MonitorWorkspace", () => {
     await vi.waitFor(() => expect(home().feed?.counters).toMatchObject({ generation_tokens_decoded_total: 9, draft_tokens_offered_total: 11, draft_tokens_kept_total: 5 }));
     api.state.metrics = { counters: { requests_success_total: 3 } };
     await vi.waitFor(() => expect(home().feed?.counters).toMatchObject({ requests_success_total: 3, draft_tokens_offered_total: 0, draft_tokens_kept_total: 0 }), { timeout: 3000 });
+  });
+
+  it("monitor chats persist both live and ended identities through a reload", async () => {
+    const api = mockApi();
+    const row = { model: "m", chat: 42, client: "agent", waited_ms: 60 };
+    api.state.metrics = { counters: { requests_success_total: 1 }, gauges: { process_start_time_seconds: 123 },
+      sessions: [{ ...row, request_id: 47, phase: "prefill", beside: true }],
+      ended: [{ ...row, request_id: 45, phase: "success", ended_ms_ago: 100, beside: false }] };
+    ui = await mountApp({ api });
+    await vi.waitFor(() => expect(home().feed?.ended?.[0]?.request_id).toBe(45));
+    const data = JSON.stringify(home().doc);
+    const storage = new HistoryStorage("http://localhost", { localStorage: { getItem: () => data, setItem() {} } });
+    expect(storage.local().rows.filter(r => r.model === "m")).toMatchObject([{ key: "45", chat: 42, beside: false, run: 123 }, { key: "47", chat: 42, beside: true, run: 123 }]);
   });
 
   it("polls a server that has metrics and shows its models", async () => {

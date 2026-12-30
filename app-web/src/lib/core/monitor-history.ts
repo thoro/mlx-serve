@@ -2,7 +2,7 @@ import { t } from "../i18n/i18n";
 // Missing values stay unknown; gap edges survive thinning.
 import { normalizeBaseUrl, record } from "./client";
 export type Numbers = Record<string, number | null>;
-export type Session = { request_id: number; model: string; phase: string; client?: string; context_tokens?: number; context_length?: number; cached_tokens?: number; generated_tokens?: number; state_bytes?: number;
+export type Session = { request_id: number; chat?: number; beside?: boolean; model: string; phase: string; client?: string; context_tokens?: number; context_length?: number; cached_tokens?: number; generated_tokens?: number; state_bytes?: number;
   /** How long it waited, was read and has been writing: together its age. An older server tells none of these. */
   waited_ms?: number; prefill_ms?: number; decode_ms?: number;
   /** The prompt tokens the cache did not hold, and how many of them are read. */
@@ -12,7 +12,9 @@ export type Session = { request_id: number; model: string; phase: string; client
 export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<string, { sum: number | null; count: number | null; }>; sessions: Session[] | null; ended?: Session[]; };
 export type Sample = { t: number; p: number | null; m: string | null; c: Numbers; };
 /** `phase` is the last one seen, or how the server says the request ended; the times are in ms. */
-export type Row = { key: string; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; limit?: number | null; waited?: number | null; read?: number | null; wrote?: number | null; fresh?: number | null; done?: number | null; };
+export type Row = { key: string; chat?: number; beside?: boolean; run?: number; since?: number; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; limit?: number | null; waited?: number | null; read?: number | null; wrote?: number | null; fresh?: number | null; done?: number | null; };
+/** Only displayed rows have counts. Keep individual requests in storage for range selection. */
+export type ChatRow = Row & { turns?: number; sides?: number };
 export type Doc = { samples: Sample[]; rows: Row[]; };
 /** `at` is the server's clock when it took `live` and `pre`; `c` holds the same answer's counters. */
 export type LiveSample = { t: number; at: number | null; live: number | null; pre: number | null; req: number | null; c?: Numbers; };
@@ -193,7 +195,8 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
   };
 }
 const OUTCOMES = new Set(["success", "cancelled", "failed", "rejected"]);
-function trackRequests(rows: Row[], sessions: Session[] | null, now: number, reset: boolean = false, ended: Session[] = []) {
+function trackRequests(rows: Row[], sessions: Session[] | null, now: number, reset: boolean = false, ended: Session[] = [], processStart?: number | null) {
+  const run = processStart ?? (reset ? now : rows.at(-1)?.run);
   const out = rows.map((r) => ({ ...r }));
   // A lost observation is not proof of completion; end at last observed time.
   for (const r of out)
@@ -206,10 +209,10 @@ function trackRequests(rows: Row[], sessions: Session[] | null, now: number, res
     // Its arrival by the server's times tells it from an earlier server's request with the same number.
     const age = s.waited_ms === undefined ? null : s.waited_ms + (s.prefill_ms ?? 0) + (s.decode_ms ?? 0) + (s.ended_ms_ago ?? 0);
     const startT = now - (age ?? 0);
-    let row = out.findLast((r) => r.key === key && r.model === s.model && (r.endT === null || (age !== null && Math.abs(r.startT - startT) < 5000)));
+    let row = out.findLast((r) => r.key === key && r.model === s.model && r.run === run && (r.endT === null || (age !== null && Math.abs(r.startT - startT) < 5000)));
     if (!row) {
       row = {
-        key,
+        key, run,
         model: s.model,
         client: s.client ?? "—",
         phase: s.phase,
@@ -224,7 +227,11 @@ function trackRequests(rows: Row[], sessions: Session[] | null, now: number, res
     }
     seen.add(row);
     const endT = s.ended_ms_ago === undefined ? null : row.endT !== null && OUTCOMES.has(row.phase) ? row.endT : now - s.ended_ms_ago;
+    // A queued request gets its final number only after the cache lookup.
+    const chat = s.chat || undefined;
+    if (chat !== row.chat) row.since = undefined;
     Object.assign(row, {
+      chat, beside: s.beside === true,
       phase: s.phase,
       endT,
       lastT: endT ?? now,
@@ -244,21 +251,69 @@ function trackRequests(rows: Row[], sessions: Session[] | null, now: number, res
   return lately(out).filter((r) => r.lastT >= now - DAY);
 }
 /** Without the ended rows before the last 200 to end. */
+/** Closed requests the page remembers: close to an hour of 32 busy agents. */
+const KEPT = 2000;
 function lately(rows: Row[]) {
   const closed = rows.filter((r) => r.endT !== null).sort((a, b) => a.endT! - b.endT!),
-    drop = new Set(closed.slice(0, Math.max(0, closed.length - 200)));
+    drop = new Set(closed.slice(0, Math.max(0, closed.length - KEPT)));
+  // Carry the arrival across the retention limit, even when the first turn falls out.
+  if (drop.size) for (const group of groups(rows)) {
+    const since = arrival(group);
+    for (const r of group) if (r.chat) r.since = since;
+  }
   return rows.filter((r) => !drop.has(r));
 }
-/** Requests observed during the range, including ones that began earlier. */
-const rangeRows = (rows: Row[], from: number, to: number) =>
-  rows
-    .filter((r) => r.startT <= to && (r.endT ?? r.lastT) >= from)
-    .reverse()
-    .sort((a, b) => b.startT - a.startT)
-    .slice(0, 50);
-/** The requests under way, and for 30 s the ended ones: by arrival, the newest first, so a row keeps its place. */
-const liveRequests = (rows: Row[], now: number) =>
-  rows.filter((r) => r.endT === null || now - r.endT < 30000).sort((a, b) => b.startT - a.startT || Number(b.key) - Number(a.key));
+function groups(rows: Row[]) {
+  const map = new Map<string | Row, Row[]>();
+  for (const r of rows) {
+    // A row without a conversation number stands alone, including old browser history.
+    const id = r.chat ? JSON.stringify([r.run, r.model, r.chat]) : r;
+    const group = map.get(id);
+    if (group) group.push(r);
+    else map.set(id, [r]);
+  }
+  return map.values();
+}
+const arrival = (rows: Row[]) => Math.min(...rows.map(r => r.since ?? r.startT));
+const newest = (a: Row, b: Row) => b.startT - a.startT || Number(b.key) - Number(a.key);
+const latest = (a: Row, b: Row) => b.lastT - a.lastT || newest(a, b);
+function summary(row: Row, group: Row[]): ChatRow {
+  if (!row.chat) return row;
+  const sides = group.filter(r => r.beside).length;
+  return { ...row, key: String(row.chat), sides, turns: group.length - sides };
+}
+
+/** Sum only requests intersecting the window. A side question costs tokens but cannot replace the context. */
+function rangeRows(rows: Row[], from: number, to: number) {
+  const out: ChatRow[] = [];
+  for (const group of groups(rows)) {
+    const inRange = group.filter(r => r.startT <= to && (r.endT ?? r.lastT) >= from).sort(latest);
+    const last = inRange[0];
+    if (!last) continue;
+    if (!last.chat) { out.push(last); continue; }
+    const main = inRange.find(r => !r.beside) ?? group.filter(r => !r.beside && r.startT <= to).sort(latest)[0];
+    const total = (key: "done" | "cached" | "generated") =>
+      inRange.every(r => r[key] != null) ? inRange.reduce((sum, r) => sum + r[key]!, 0) : null;
+    out.push({
+      ...summary(main ?? last, inRange), startT: arrival(group), lastT: last.lastT,
+      ctx: main?.ctx ?? null, done: total("done"), cached: total("cached"), generated: total("generated"),
+    });
+  }
+  return out.sort(out.some(r => r.chat) ? latest : newest).slice(0, 50);
+}
+
+/** Show every concurrent turn, otherwise the most recent answer for 30 seconds. */
+function liveRequests(rows: Row[], now: number) {
+  const out: ChatRow[] = [];
+  for (const group of groups(rows)) {
+    const main = group.filter(r => !r.beside).sort(latest);
+    const active = main.filter(r => r.endT === null);
+    if (!active.length && main[0] && now - main[0].endT! < 30000) active.push(main[0]);
+    const startT = arrival(group);
+    for (const r of active) out.push({ ...summary(r, group), startT });
+  }
+  return out.sort(newest);
+}
 const AXES = [10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 43200].map((s) => s * 1000);
 /** The time the rows' bars share: it holds nine rows of ten, so one long request does not flatten the others. */
 const sharedAxis = (ages: number[]) => {
@@ -267,17 +322,19 @@ const sharedAxis = (ages: number[]) => {
 };
 function mergeDocs(a: Doc, b: Doc, now: number): Doc {
   const samples = new Map([...a.samples, ...b.samples].map((s) => [s.t, s]));
-   const rows: Row[] = [];
+  const rows: Row[] = [], seen = new Map<string, Row[]>();
   for (const r of [...a.rows, ...b.rows].sort((x, y) => x.startT - y.startT)) {
-    const twin = rows.find(
+    const name = JSON.stringify([r.key, r.run, r.model]), same = seen.get(name) ?? [];
+    const twin = same.find(
       (x) =>
-        x.key === r.key &&
-        x.model === r.model &&
         !(x.endT !== null && r.startT > x.endT) &&
         Math.abs(x.startT - r.startT) <= 2000,
     );
-    if (!twin) rows.push({ ...r });
-    else {
+    if (!twin) {
+      const row = { ...r };
+      rows.push(row);
+      seen.set(name, [...same, row]);
+    } else {
       // One tab saw it end; another that saw it well after that knows better.
       const [open, ended] = twin.endT === null ? [twin, r] : [r, twin];
       const end = open.endT !== null ? Math.max(open.endT, ended.endT!) : ended.endT !== null && open.lastT - ended.endT > 2000 ? null : ended.endT;
@@ -319,6 +376,10 @@ function sanitize(raw: unknown): Doc {
     return [
       {
         key: r.key,
+        chat: number(r.chat) || undefined,
+        beside: r.beside === true,
+        run: number(r.run) ?? undefined,
+        since: number(r.since) ?? undefined,
         model: r.model,
         client: typeof r.client === "string" ? r.client : "—",
         phase: typeof r.phase === "string" ? r.phase : "",

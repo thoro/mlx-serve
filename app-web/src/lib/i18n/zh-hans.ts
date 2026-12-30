@@ -275,6 +275,11 @@ const ZH: Record<string, string> = {
   "Change viewpoint": "更换视角",
   "Character speaking (dialogue)": "角色说话（对白）",
   Chat: "聊天",
+  Conversations: "对话",
+  "Conversation history": "对话历史",
+  Turns: "轮次",
+  "Last active": "最后活跃",
+  "%@ side questions": "%@ 个附带问题",
   "Chat Column": "聊天栏",
   "Chat event is missing choices.": "聊天事件缺少 choices。",
   "Chat images must be embedded PNG, JPEG or WebP.":
@@ -351,8 +356,8 @@ const ZH: Record<string, string> = {
   "Close sidebar": "关闭侧边栏",
   "Close-up with texture and sound": "带质感和声音的特写",
   "Code Launcher": "代码启动器",
-  "Collects every second while this page is open, including other panes. Hidden tabs may be throttled. History covers observed data only; the server keeps the last 32 requests that ended and no more. Short outages may be averaged; gaps over 5 minutes and restarts are not bridged. Samples are kept for 24 hours, thinned to minutes after 1 hour. Model attribution is approximate under concurrency. “No longer observed”: the page missed how the request ended; its figures are the last ones seen. Latest 50 matching requests shown (up to 200 closed rows retained).":
-    "页面打开期间每秒采集一次，切换面板后仍会继续。后台标签页可能被限速。历史仅涵盖观测到的数据；服务器只保留最近结束的 32 个请求。短暂中断可能按平均值处理；超过 5 分钟的间隔和重启不会连接。样本保留 24 小时，超过 1 小时后按分钟抽稀。并发时的模型归属为近似值。“不再观测到”：页面未看到请求如何结束，数字为最后一次观测值。显示最近 50 条匹配请求（最多保留 200 条已关闭记录）。",
+  "Collects every second while this page is open, including other panes. Hidden tabs may be throttled. History covers observed data only; the server keeps the last 32 requests that ended and no more. Short outages may be averaged; gaps over 5 minutes and restarts are not bridged. Samples are kept for 24 hours, thinned to minutes after 1 hour. Model attribution is approximate under concurrency. “No longer observed”: the page missed how the request ended; its figures are the last ones seen. Latest 50 matching rows shown (up to 2,000 closed requests retained). “+2” counts questions asked beside a chat. A chat that fell out of the cache starts a new row.":
+    "页面打开期间每秒采集一次，切换面板后仍会继续。后台标签页可能被限速。历史仅涵盖观测到的数据；服务器只保留最近结束的 32 个请求。短暂中断可能按平均值处理；超过 5 分钟的间隔和重启不会连接。样本保留 24 小时，超过 1 小时后按分钟抽稀。并发时的模型归属为近似值。“不再观测到”：页面未看到请求如何结束，数字为最后一次观测值。显示最近 50 行匹配记录（最多保留 2,000 个已结束的请求）。“+2”表示对话之外的附带问题数。缓存中已淘汰的对话会另起一行。",
   "Colourise a black-and-white photo": "为黑白照片上色",
   "Compact Mode": "紧凑模式",
   "Compact a conversation into a round-trippable opaque blob":

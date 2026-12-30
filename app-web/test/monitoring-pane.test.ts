@@ -82,6 +82,23 @@ describe("Monitoring pane", () => {
       flushSync();
       return ui.qa("#monitor-live tbody tr").map((r) => [...r.children].map(text));
     };
+    it("monitor chats show one idle row beside a live question while requests still count", async () => {
+      const ui = await start();
+      const last = request(10, "success", 100, 100, 100, { chat: 7, ended_ms_ago: 300, generated_tokens: 15 });
+      const question = request(11, "decode", 0, 50, 50, { chat: 7, beside: true, generated_tokens: 4 });
+      const rows = look(ui, 61, { sessions: [question], ended: [last] });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]![0]).toContain("#7 codex");
+      expect(rows[0]).toContain("Idle");
+      expect(rows[0]).toContain("15");
+      expect(text(ui.q("#monitor-doing"))).toBe("0 waiting, 0 reading, 1 writing");
+      expect(ui.qa("#monitor-live th").map(text)).toContain("Turns");
+      expect(ui.qa("#monitor-requests th").map(text)).toContain("Last active");
+      const history = ui.qa("#monitor-requests tbody tr").map(r => [...r.children].map(text));
+      expect(history.filter(r => r[0] === "#7")).toHaveLength(1);
+      expect(history.find(r => r[0] === "#7")).toContain("19");
+    });
+
     const start = async () => {
       const ui = await monitoring();
       vi.setSystemTime(START + 60000);

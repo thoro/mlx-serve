@@ -21,11 +21,11 @@
 </script>
 
 <script lang="ts">
-  import { sharedAxis } from "../lib/core/monitor-history";
+  import { sharedAxis, type ChatRow } from "../lib/core/monitor-history";
   import { duration, fmt } from "../lib/format";
 
-  // One request a row, in the order given; every column but the bar's keeps its width, so nothing moves while numbers grow.
-  let { id, label, rows, models }: { id: string; label: string; rows: Row[]; models: boolean } = $props();
+  let { id, label, rows, models }: { id: string; label: string; rows: ChatRow[]; models: boolean } = $props();
+  const chats = $derived(rows.some(r => r.chat));
   const now = (row: Row, phase: string) => row.endT === null && row.phase === phase;
   const age = (row: Row) => (row.waited ?? 0) + (row.read ?? 0) + (row.wrote ?? 0);
   const axis = $derived(sharedAxis(rows.map(age)));
@@ -52,11 +52,12 @@
 <div {id} class="monitor-table request-table" class:with-model={models} tabindex="0" role="group" aria-label={label}>
   <table>
     <colgroup>
-      <col class="col-request" /><col class="col-state" /><col /><col class="col-time" /><col class="col-time" /><col class="col-time" /><col class="col-read" /><col class="col-figure" /><col class="col-figure" /><col class="col-figure" />{#if models}<col class="col-model" />{/if}
+      <col class="col-request" />{#if chats}<col class="col-figure" />{/if}<col class="col-state" /><col /><col class="col-time" span="3" /><col class="col-read" /><col class="col-figure" span="3" />{#if models}<col class="col-model" />{/if}
     </colgroup>
     <thead>
       <tr>
-        <th scope="col">{t("Request")}</th>
+        <th scope="col">{chats ? t("Chat") : t("Request")}</th>
+        {#if chats}<th scope="col">{t("Turns")}</th>{/if}
         <th scope="col">{t("State")}</th>
         <th scope="col"><span class="request-axis">{#each [0, axis / 2, axis] as ms}<span>{duration(ms).replace(/ 00[sm]$/, "")}</span>{/each}</span></th>
         <th scope="col">{t("Waited")}</th>
@@ -74,7 +75,10 @@
         {@const [name, word] = stateOf(row)}
         <tr class:ended={row.endT !== null}>
           <td title={row.client}><b>#{row.key}</b> <small>{row.client}</small></td>
-          <td class="request-state" title={word}><i class="state-{name}"></i>{word}{progress(row) === null ? "" : ` ${progress(row)}%`}</td>
+          {#if chats}
+            <td title={row.sides ? t("%@ side questions", [row.sides]) : undefined}>{row.turns ?? "—"}{row.sides ? ` +${row.sides}` : ""}</td>
+          {/if}
+          <td class="request-state" title={word}><i class="state-{name}"></i>{row.chat && row.endT !== null ? t("Idle") : word}{progress(row) === null ? "" : ` ${progress(row)}%`}</td>
           <td>
             <div class="request-bar" class:past={age(row) > axis} role="img" aria-label={told(row)} title={told(row)}>
               {#each parts(row) as part}{#if part.ms && part.ms >= 50}<i class="state-{part.name}" style:width="{Math.min(100, (100 * part.ms) / axis)}%"></i>{/if}{/each}

@@ -205,7 +205,7 @@ pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: 
     var from = binding;
     from.slot = id;
     const outer = hc.saver;
-    hc.saver = @intFromPtr(slot);
+    hc.saver = slot.saver();
     defer hc.saver = outer;
     const st = hc.commitModule(from, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
         log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
@@ -296,8 +296,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
-    hc.saver = @intFromPtr(slot);
-    defer hc.saver = null;
+    hc.saver = slot.saver();
+    defer hc.saver = .{};
     noteAwaited(sch, slot);
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
         if (slot.cancelled.load(.acquire)) {

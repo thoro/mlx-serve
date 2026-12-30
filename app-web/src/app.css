@@ -3477,10 +3477,10 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
 }
 .request-table table {
   table-layout: fixed;
-  min-width: 62rem;
+  min-width: 67rem;
 }
 .request-table.with-model table {
-  min-width: 72rem;
+  min-width: 77rem;
 }
 .request-table th,
 .request-table td {

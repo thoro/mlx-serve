@@ -277,6 +277,7 @@ pub const LookupResult = struct {
     slot_owned: bool = false,
     /// `Entry.id` of the RAM entry restored from; 0 = none.
     entry_id: u64 = 0,
+    chat: u64 = 0,
 };
 
 /// Borrowed from a loaded transformer. Its plugin binding must stay unchanged until cache deinit.
@@ -324,6 +325,7 @@ pub fn variantKey(key: u64, variant: u64) u64 {
 
 /// A selection survives eviction by carrying identity, never an index into the entry array.
 pub const ModuleMatch = struct {
+    chat: u64 = 0,
     source: enum { ram, disk } = .ram,
     entry_id: u64 = 0,
     disk_id: u64 = 0,
@@ -490,6 +492,9 @@ const Entry = struct {
     boundary: u64 = 0,
     /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
     session: u64 = 0,
+    /// Local to this run. A shorter match shares only a start, even if it restores many rows.
+    chat: u64 = 0,
+    chat_from: usize = 0,
     /// Stable identity for observers; `last_used` moves on every touch.
     id: u64 = 0,
     /// Snapshot of the live KVCache at end of generation. Owns refcount-shared
@@ -916,6 +921,8 @@ const ArcGhost = struct {
 };
 
 pub const HotPrefixCache = struct {
+    pub const Saver = struct { slot: ?usize = null, chat: u64 = 0, prompt: usize = 0 };
+
     entries: std.ArrayList(Entry),
     arc_ghosts: std.ArrayList(ArcGhost) = .empty,
     /// Prefixes a lookup restored whose request has not committed yet. Its commit was served from the cache,
@@ -929,7 +936,7 @@ pub const HotPrefixCache = struct {
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
     /// Who saves now, for `Entry.saved_by`.
-    saver: ?usize = null,
+    saver: Saver = .{},
     /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
     whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
@@ -1746,7 +1753,14 @@ pub const HotPrefixCache = struct {
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
             const held = e.module.?;
-            best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = held.prefix_key, .cut = m.cut, .prompt_end = m.cut == 0 and held.tail_from == 0 and !held.shared };
+            best = .{
+                .entry_id = e.id,
+                .n = m.shared,
+                .prefix_key = held.prefix_key,
+                .cut = m.cut,
+                .prompt_end = m.cut == 0 and held.tail_from == 0 and !held.shared,
+                .chat = if (!held.shared and m.shared >= e.chat_from) e.chat else 0,
+            };
         }
         const d = if (self.disk) |*dd| dd else return best;
         var candidates = std.ArrayList(kv_disk_cache.DiskTier.ModuleCandidate).empty;
@@ -2921,6 +2935,7 @@ pub const HotPrefixCache = struct {
             .dflash_base = restoreDflash(e, dflash_target, matched, s),
             .mtp_base = restoreMtp(e, mtp_target, matched, s),
             .entry_id = e.id,
+            .chat = if (m.shared >= e.chat_from) e.chat else 0,
         };
         if (!full_reuse) {
             res.checked_out = self.checkoutIfEligible(m.idx, m.shared, prompt_ids.len, slot_id);
@@ -3156,7 +3171,9 @@ pub const HotPrefixCache = struct {
             .cache_key = cache_key,
             .boundary = boundary_key,
             .arc_list = if (reused or arc_incoming != null) .frequent else .recent,
-            .saved_by = self.saver,
+            .saved_by = self.saver.slot,
+            .chat = self.saver.chat,
+            .chat_from = if (tail_from == 0) ids.len else tail_from,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -4145,7 +4162,9 @@ pub const HotPrefixCache = struct {
             .media = media_owned,
             .cache_key = cache_key,
             .snapshot = new_snap,
-            .saved_by = self.saver,
+            .saved_by = self.saver.slot,
+            .chat = self.saver.chat,
+            .chat_from = self.saver.prompt,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),

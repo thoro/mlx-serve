@@ -283,11 +283,11 @@ pub fn orderByTail(tails: []const usize, order: []usize) void {
 pub fn resetRestoredSlot(slot: *Slot, why: []const u8) void {
     if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), why);
     emptySlotCache(slot);
-    slot.restored_entry = 0;
 }
 
 /// Back to a cold slot: no restored KV, SSM state or module-side qwen4 state.
 pub fn emptySlotCache(slot: *Slot) void {
+    slot.restored(0, 0, false);
     if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
     if (slot.model.transformer) |xf| {
         @import("plugin/driver.zig").returnHostRows(xf, &slot.ctx);

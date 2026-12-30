@@ -28,6 +28,8 @@ fn rowOf(s: *const Slot, phase: Session.Phase, state_bytes: u64) Session {
     row.prefill_tokens = new;
     row.entry_id = s.restored_entry;
     row.request_id = s.request_id;
+    row.chat = s.chat;
+    row.beside = s.beside;
     row.client = s.client;
     row.arrived = s.request_start_ts;
     row.prefill_from_ns = s.prefill_from_ns;
@@ -83,6 +85,7 @@ pub fn list(sch: *Scheduler, rows: []Session, unlisted: *u64) usize {
         }
         rows[n] = .init(s.model.id, .waiting, @intCast(s.full_prompt.len), 0, 0, 0);
         rows[n].request_id = s.request_id;
+        rows[n].chat = s.request_id;
         rows[n].client = s.client;
         rows[n].arrived = s.request_start_ts;
         n += 1;
@@ -294,4 +297,57 @@ test "an ended request says how, once, however it ended" {
         // None was read: its whole life was the wait.
         try testing.expect(r.waited_ns >= std.time.ns_per_s and r.prefill_ns == 0 and r.decode_ns == 0);
     }
+}
+
+test "monitor chat: a saved prompt names both continuations, never a shared start or an evicted turn" {
+    const mlx = @import("../../mlx/ffi.zig");
+    var f: Fixture = .{};
+    const sch = try f.init();
+    defer f.t.deinit();
+    const first = try f.t.request(0, &TwoModels.prompt(512, 1));
+    try sch.pending.append(testing.allocator, first);
+    const chat = first.request_id;
+    try testing.expectEqual(chat, (try f.only(chat, .waiting)).chat);
+
+    const hc = first.prefix_cache.?;
+    hc.saver = first.saver();
+    try f.t.save(0, 1, 1, 0);
+    hc.saver = .{};
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    for (0..4) |i| {
+        var ids = TwoModels.prompt(520, 1);
+        if (i == 2) ids[256] = 0;
+        if (i == 3) hc.evictAt(0, "test");
+        const s = try f.t.request(0, &ids);
+        try sch.cleanup_queue.append(testing.allocator, s);
+        const hit = try hc.lookupAndRestore(&s.cache, &s.moe_seq_offset, null, cpu, &ids, false, &.{}, null, null);
+        try testing.expectEqual(([_]usize{ 512, 512, 256, 0 })[i], hit.matched);
+        s.restored(hit.entry_id, hit.chat, false);
+        const want = if (i < 2) chat else s.request_id;
+        try testing.expectEqual(want, rowOf(s, .prefill, 0).chat);
+        end(sch, s, .success);
+        try testing.expectEqual(want, (try f.row(s)).chat);
+        @import("prefill_interleave.zig").resetRestoredSlot(s, "test");
+        try testing.expectEqual(s.request_id, rowOf(s, .prefill, 0).chat);
+    }
+}
+
+test "monitor chat: a question beside a chat is marked on live and ended rows" {
+    var f: Fixture = .{};
+    const sch = try f.init();
+    defer f.t.deinit();
+    const s = try f.request();
+    try sch.cleanup_queue.append(testing.allocator, s);
+    s.restored(123, 42, true);
+    add(sch, s, .prefill, 0, false);
+    const live = try f.only(s.request_id, .prefill);
+    end(sch, s, .success);
+    const ended = try f.only(s.request_id, .success);
+    for ([_]Session{ live, ended }) |row| {
+        try testing.expectEqual(42, row.chat);
+        try testing.expect(row.beside);
+    }
+    s.restored(0, 0, false);
+    try testing.expect(!rowOf(s, .prefill, 0).beside);
 }

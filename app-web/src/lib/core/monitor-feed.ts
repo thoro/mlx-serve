@@ -42,6 +42,7 @@ const names: Record<string, string> = {
   decode_time_seconds: "vllm:request_decode_time_seconds",
 };
 const SESSION_NUMBERS = [
+  "chat",
   "context_tokens",
   "context_length",
   "cached_tokens",
@@ -61,6 +62,7 @@ const readSessions = (list: unknown[]): Session[] =>
     return [
       {
         request_id: Number(r.request_id),
+        beside: r.beside === true,
         model: r.model,
         phase: r.phase,
         client: typeof r.client === "string" ? r.client : undefined,

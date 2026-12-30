@@ -606,7 +606,6 @@ pub const Client = enum {
     }
 };
 
-
 /// Process-wide request id: monotonic, never 0.
 pub fn nextRequestId() u64 {
     return log.nextRequestId();
@@ -627,7 +626,7 @@ pub const Session = struct {
         rejected,
 
         fn ended(self: Phase) bool {
-            return @intFromEnum(self) > @intFromEnum(Phase.cached);
+            return @backingInt(self) > @backingInt(Phase.cached);
         }
     };
 
@@ -643,6 +642,8 @@ pub const Session = struct {
     entry_id: u64 = 0,
     /// Id of the live request this row describes; 0 for a cached row.
     request_id: u64 = 0,
+    chat: u64 = 0,
+    beside: bool = false,
     client: Client = .other,
     /// The prompt tokens the cache did not hold, null until it was asked, and how many of them are read.
     prefill_tokens: ?u32 = null,
@@ -764,7 +765,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
         },
     );
     try w.print(
-            "\"weights_live_bytes\":{d}," ++
+        "\"weights_live_bytes\":{d}," ++
             "\"hot_cache_bytes\":{d}," ++
             "\"live_kv_bytes\":{d}," ++
             "\"hot_cache_parked_bytes\":{d}," ++
@@ -839,8 +840,8 @@ fn writeSessions(w: *std.Io.Writer, sessions: []const Session, ended: bool) !voi
             @tagName(s.phase), s.context_tokens, s.context_length, s.cached_tokens, s.generated_tokens, s.state_bytes, s.request_id, s.client.label(),
         });
         const ms = std.time.ns_per_ms;
-        if (s.phase != .cached) try w.print(",\"waited_ms\":{d},\"prefill_ms\":{d},\"decode_ms\":{d},\"prefill_tokens\":{?d},\"prefill_tokens_done\":{d}", .{
-            s.waited_ns / ms, s.prefill_ns / ms, s.decode_ns / ms, s.prefill_tokens, s.prefill_tokens_done,
+        if (s.phase != .cached) try w.print(",\"chat\":{d},\"beside\":{},\"waited_ms\":{d},\"prefill_ms\":{d},\"decode_ms\":{d},\"prefill_tokens\":{?d},\"prefill_tokens_done\":{d}", .{
+            s.chat, s.beside, s.waited_ns / ms, s.prefill_ns / ms, s.decode_ns / ms, s.prefill_tokens, s.prefill_tokens_done,
         });
         if (ended) try w.print(",\"ended_ms_ago\":{d}", .{s.ended_ns / ms});
         try w.print("}}", .{});
@@ -1472,7 +1473,7 @@ test "the words drafts wrote and the model's own steps are labelled series on bo
 test "decode_serial_total carries one labelled series per serial reason, never ok" {
     const testing = std.testing;
     var m = Metrics.init();
-    m.decode_serial_total[@intFromEnum(@import("../gpu_thread/scheduler.zig").BatchVerdict.spec_active)].add(3);
+    m.decode_serial_total[@backingInt(@import("../gpu_thread/scheduler.zig").BatchVerdict.spec_active)].add(3);
     m.batched_group_size.set(2);
 
     var buf: [64 * 1024]u8 = undefined;
@@ -1840,4 +1841,27 @@ test "a model past the table's capacity folds into an other row, so the split st
     var generated: i64 = 0;
     for (rows) |r| generated += r.object.get("generation_tokens").?.integer;
     try testing.expectEqual(@as(i64, 5 * models), generated);
+}
+
+test "monitor chat: JSON identifies a chat on live and ended requests" {
+    const testing = std.testing;
+    var metrics = Metrics.init();
+    var live = Session.init("m", .decode, 20, 10, 5, 0);
+    live.request_id = 43;
+    live.chat = 42;
+    live.beside = true;
+    var ended = live;
+    ended.phase = .success;
+    ended.request_id = 42;
+    ended.beside = false;
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderJson(&metrics, &.{ live, ended }, &w);
+    const json = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf[0..w.end], .{});
+    defer json.deinit();
+    for ([_][]const u8{ "sessions", "ended" }, [_]bool{ true, false }) |key, side| {
+        const row = json.value.object.get(key).?.array.items[0].object;
+        try testing.expectEqual(42, (row.get("chat") orelse return error.MissingChat).integer);
+        try testing.expectEqual(side, (row.get("beside") orelse return error.MissingBeside).bool);
+    }
 }

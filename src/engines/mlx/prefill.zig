@@ -120,7 +120,7 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
         n = if (selected) |whole| restoreModuleMatch(sch, slot, binding, whole, id) else 0;
     };
     slot.cached_tokens = 0;
-    slot.restored_entry = 0;
+    slot.restored(0, 0, false);
     const had_error = mlx.errorPending();
     // Nobody goes on from a question asked beside a conversation, and its state would take a conversation's place. Behind
     // an answer's end nothing tells it from a short turn.
@@ -135,7 +135,7 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
         try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
     };
     if (n > 0) if (selected) |match| {
-        if (match.source == .ram) slot.restored_entry = match.entry_id;
+        slot.restored(match.entry_id, match.chat, beside);
         log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else if (beside) " (asked beside it, not saved)" else "" });
         if (match.prompt_end) if (slot.prefix_cache.?.answerLeft(binding, slot.full_prompt, n)) |a|
             log.info("  [hot-cache] the prompt leaves the saved answer: it holds {d} of its {d} tokens, from {d} on they are read again\n", .{ a.at, a.of, n });
@@ -250,6 +250,7 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         plugin_settle.release(xfm, &slot.ctx);
         _ = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
         try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
+        slot.restored(0, 0, false);
         try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
         return 0;
     };
@@ -564,7 +565,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 hot_matched = @intCast(lookup.matched);
                 prefill_tokens = slot.full_prompt[hot_matched..];
                 hot_checked_out = lookup.checked_out or lookup.slot_owned;
-                slot.restored_entry = lookup.entry_id;
+                slot.restored(lookup.entry_id, lookup.chat, false);
             }
             if (dfl_target) |*dc| {
                 // Adopt only a context that lines up EXACTLY with the trunk
@@ -734,7 +735,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);
                     hot_matched = 0;
                     prefill_tokens = slot.full_prompt;
-                    slot.restored_entry = 0;
+                    slot.restored(0, 0, false);
                     probe.warm_matched = 0;
                     probe.warm_capacity = 0;
                     probe.warm_will_donate = false;
@@ -1244,6 +1245,7 @@ const SharedPair = struct {
 
     /// A request for `prompt` on rank zero, its KV cache the caller's to free.
     fn request(p: *SharedPair, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, prompt: []u32) !void {
+        slot.request_id = 1;
         slot.model = &p.lm;
         slot.prefix_cache = hc;
         slot.cache = try KVCache.init(testing.allocator, 0);
@@ -1271,7 +1273,7 @@ const SharedPair = struct {
     }
 };
 
-test "readSharedStart: the first prompt to share a start saves it on both ranks, the next one reads only its own rows" {
+test "readSharedStart: the first prompt to share a start saves it on both ranks, the next one reads only its own rows (monitor chat: separate numbers)" {
     const a = testing.allocator;
     const len = 9005;
     var prompts: [3][len]u32 = undefined;
@@ -1313,12 +1315,14 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             .full => 2,
             .whole, .tight => 3,
         };
-        for (&slots, cuts, took) |*slot, want_cut, want_took| {
+        for (&slots, cuts, took, 1..) |*slot, want_cut, want_took, id| {
+            slot.request_id = id;
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
             for (ranks) |*r| r.read = 0;
             m.prefill_tokens_ended = .init();
             const restored = try restoreModulePrompt(&sch, slot, binding);
             try testing.expectEqual(want_took, restored);
+            try testing.expectEqual(slot.request_id, slot.chat);
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c, .{}) else restored;
@@ -1410,6 +1414,7 @@ const Ask = struct {
     answer: usize = 0,
     held: usize = 0,
     closed: bool = false,
+    number: ?u64 = null,
 
     /// The prompt of the last of `asks`, and its answer.
     fn text(a: std.mem.Allocator, asks: []const Ask) ![]u32 {
@@ -1449,8 +1454,13 @@ fn serveAsks(max: u32, asks: []const Ask) !void {
         defer slot.cache.deinit();
         defer plugin_settle.release(&pair.xfm, &slot.ctx);
         for (&pair.ranks) |*r| r.read = 0;
+        slot.request_id = k + 1;
         const at = try restoreModulePrompt(&sch, &slot, binding);
         try testing.expectEqual(ask.held, at);
+        if (ask.number) |number| {
+            try testing.expectEqual(number, slot.chat);
+            try testing.expectEqual(ask.beside != 0, slot.beside);
+        }
         if (k + 1 < asks.len) {
             const next = try Ask.text(a, asks[0 .. k + 2]);
             defer a.free(next);
@@ -1483,6 +1493,16 @@ fn serveAsks(max: u32, asks: []const Ask) !void {
         try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
     }
     try testing.expect(!pair.peer.failed);
+}
+
+test "monitor chat: a pair passes the number through the prompt, its answer and a question beside it" {
+    try serveAsks(8, &.{
+        .{ .chat = 1, .turn = 9005, .number = 1 },
+        .{ .chat = 2, .turn = 9005, .number = 2 },
+        .{ .chat = 1, .turn = 9155, .answer = 40, .held = 9001, .number = 1 },
+        .{ .chat = 1, .turn = 9155, .beside = 140, .held = 9151, .number = 1 },
+        .{ .chat = 1, .turn = 9300, .held = 9195, .number = 1 },
+    });
 }
 
 test "a request that asks something beside a conversation goes on from it and takes no place in a full cache" {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { draftFigures, draftSeries, holdLast, liveRates, liveRequests, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, sharedAxis, trackRequests, windowTotals } from "../src/lib/core/monitor-history";
+import { draftFigures, draftSeries, holdLast, liveRates, liveRequests, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, sharedAxis, trackRequests, windowTotals, type Row } from "../src/lib/core/monitor-history";
 
 const feed = (n: number, gauges: Record<string, number> = {}) =>
   ({
@@ -214,5 +214,63 @@ describe("history", () => {
     c.m = "beta";
     expect(modelTotals([a, b, c], 0, 2000).alpha!.generation_tokens_total).toBe(10);
     expect(modelTotals([a, b, c], 0, 2000).beta!.generation_tokens_total).toBe(10);
+  });
+});
+
+describe("monitor chats", () => {
+  const turn = (id: number, chat: number, extra = {}) => ({
+    request_id: id, chat, model: "m", client: "agent", phase: "decode", waited_ms: 0,
+    prefill_tokens_done: 12, cached_tokens: 8, generated_tokens: 3, context_tokens: 23, ...extra,
+  });
+  const done = (id: number, chat: number, ago: number) => turn(id, chat, { phase: "success", ended_ms_ago: ago });
+
+  it("counts turns in range before limiting the table, and keeps concurrent turns live", () => {
+    const past = Array.from({ length: 60 }, (_, i) => done(i + 2, 2, 1000 + i));
+    const rows = trackRequests([], [turn(64, 2), turn(65, 2)], 10000, false, [done(1, 1, 3000), ...past]);
+    expect(rangeRows(rows, 0, 10000)).toMatchObject([
+      { key: "2", turns: 62, startT: 8941, lastT: 10000, done: 744, cached: 496, generated: 186, ctx: 23 },
+      { key: "1", turns: 1 },
+    ]);
+    expect(rangeRows(rows, 9500, 10000)).toMatchObject([{ key: "2", turns: 2, done: 24 }]);
+    expect(liveRequests(rows, 10000).map(r => r.key)).toEqual(["2", "2", "1"]);
+  });
+
+  it("counts every turn of a long run, also after the history was stored and merged", () => {
+    let rows: Row[] = [];
+    for (let i = 0; i < 300; i++) rows = trackRequests(rows, [], 10000 + 1000 * i, false, [done(i + 1, 1 + (i % 2), 0)]);
+    const doc = { samples: [], rows };
+    expect(rangeRows(mergeDocs(doc, doc, 310000).rows, 0, 310000)).toMatchObject([{ turns: 150, generated: 450 }, { turns: 150, generated: 450 }]);
+  });
+
+  it("moves a queued request onto its chat without moving that chat, even across storage merges", () => {
+    const first = trackRequests([], [turn(9, 9, { phase: "waiting" })], 10000, false, [done(2, 2, 2000), done(1, 1, 9000)]);
+    const next = trackRequests(first, [turn(9, 1, { decode_ms: 1000 })], 11000);
+    const rows = mergeDocs({ samples: [], rows: first }, { samples: [], rows: next }, 11000).rows;
+    expect(liveRequests(rows, 11000)).toMatchObject([{ key: "2" }, { key: "1", turns: 2, phase: "decode" }]);
+    expect(liveRequests(rows, 38000).map(r => r.key)).toEqual(["1"]);
+  });
+
+  it("counts side work without replacing the last answer or keeping it idle past 30 s", () => {
+    const rows = trackRequests([], [turn(2, 1, { beside: true, client: "helper", context_tokens: 800 })], 25000, false, [done(1, 1, 20000)]);
+    expect(liveRequests(rows, 25000)).toMatchObject([{ key: "1", turns: 1, sides: 1, ctx: 23, client: "agent", endT: 5000 }]);
+    expect(liveRequests(rows, 35000)).toEqual([]);
+    expect(rangeRows(rows, 0, 25000)).toMatchObject([{ key: "1", turns: 1, ctx: 23, done: 24, generated: 6 }]);
+  });
+
+  it("keeps the previous history order and fields for a server without chats", () => {
+    const rows = trackRequests([], [], 10000, false, [
+      { request_id: 1, model: "m", phase: "success", waited_ms: 4000, ended_ms_ago: 50 },
+      { request_id: 2, model: "m", phase: "success", waited_ms: 100, ended_ms_ago: 900 },
+    ]);
+    expect(rangeRows(rows, 0, 10000)).toEqual([rows[1], rows[0]]);
+  });
+
+  it("keeps a reused number apart across a quick restart and reads old request rows separately", () => {
+    const old = [{ request_id: 7, model: "m", phase: "decode" }, { request_id: 8, model: "m", phase: "decode" }];
+    const a = trackRequests([], [...old, turn(1, 1)], 8000);
+    const b = trackRequests(a, [turn(1, 1)], 8500, true);
+    const rows = mergeDocs({ samples: [], rows: a }, { samples: [], rows: b }, 9000).rows;
+    expect(rangeRows(rows, 0, 9000).map(r => r.key).sort()).toEqual(["1", "1", "7", "8"]);
+    expect(liveRequests(rows, 9000).filter(r => r.key === "1")).toHaveLength(2);
   });
 });

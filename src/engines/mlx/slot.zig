@@ -78,6 +78,9 @@ pub const Slot = struct {
     session: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
+    /// The first request whose prompt or answer this one continues.
+    chat: u64 = 0,
+    beside: bool = false,
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
@@ -335,6 +338,7 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
+        const request_id = if (log.requestId() != 0) log.requestId() else metrics_mod.nextRequestId();
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -349,7 +353,8 @@ pub const Slot = struct {
             .session = params.session,
             .client = params.client,
             // The submitting connection's id, so log lines and the dashboard agree.
-            .request_id = if (log.requestId() != 0) log.requestId() else metrics_mod.nextRequestId(),
+            .request_id = request_id,
+            .chat = request_id,
             .mrope_pos = params.mrope_pos,
             .mrope_total = params.mrope_total,
             .mrope_delta = params.mrope_delta,
@@ -449,6 +454,16 @@ pub const Slot = struct {
         };
 
         return slot;
+    }
+
+    pub fn restored(self: *Slot, entry: u64, number: u64, beside: bool) void {
+        self.restored_entry = entry;
+        self.chat = if (number == 0) self.request_id else number;
+        self.beside = beside;
+    }
+
+    pub fn saver(self: *const Slot) prefix_cache_mod.HotPrefixCache.Saver {
+        return .{ .slot = @intFromPtr(self), .chat = self.chat, .prompt = self.full_prompt.len };
     }
 
     /// Free everything the slot owns. Only safe to call when no thread can
