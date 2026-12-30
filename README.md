@@ -1,3 +1,31 @@
+# mlx-serve for two Macs, a fork
+
+This is a fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve). It runs large models on two Macs with outside plugins:
+DeepSeek-V4.1, Hy4.1-flash, NemoChonk and GLM-5.3-Flash. Upstream's own README follows below the line, unchanged; its download links lead to
+upstream's app, which does not have what is listed here.
+
+**What it has that upstream does not have yet:**
+
+- More plugin hooks for a pair: plain steps, sampled rounds and groups that the plugin runs itself, and prompts that are read together with writing requests.
+- A pair keeps the end of an answer, so the next turn of a chat does not read it again, and the kept states of a chat share their rows.
+- Seven patches to MLX, for the sums over the cable, the waits between CPU and GPU, and the reuse of freed memory.
+- A Mac that stands still ends the wait of the other with an error (503).
+- Ablation on a pair, for plugins that support it.
+- Monitoring with one row a request, from waiting to done, and counters in `/metrics` for what drafts bring.
+
+Parts of it are open as pull requests upstream: [#2165](https://github.com/ddalcu/mlx-serve/pull/2165),
+[#2174](https://github.com/ddalcu/mlx-serve/pull/2174), [#2182](https://github.com/ddalcu/mlx-serve/pull/2182) and
+[#2183](https://github.com/ddalcu/mlx-serve/pull/2183). `CHANGELOG.md` lists the changes under "Unreleased".
+
+**Releases** are command-line servers for Apple Silicon, named `mac-<date>`: [all releases](https://github.com/thoro/mlx-serve/releases). Each fits exactly one plugin
+release, named `pair-<date>`: [which release fits which](https://github.com/thoro/mlx-serve-plugins#which-release-fits-which). A wrong pair loads without an error and is misread.
+
+**Two Macs in short:** Thunderbolt 5 with RDMA (macOS 26.2 or later, `rdma_ctl enable` in Recovery), the same server, plugin and pack folder on both.
+The first Mac runs `mlx-serve --serve --dist tensor …`, the second `mlx-serve worker …`. The commands to copy are in each
+plugin's README: [the plugins and how to start them](https://github.com/thoro/mlx-serve-plugins#two-macs).
+
+---
+
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
 # MLX-Serve
