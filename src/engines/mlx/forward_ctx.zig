@@ -48,6 +48,13 @@ pub const CaptureLayers = struct {
     out: []mlx.mlx_array,
 };
 
+/// The requests that decode while a prompt is read, and one round of theirs.
+pub const Company = struct {
+    decoding: u32,
+    ctx: *anyopaque,
+    round: *const fn (ctx: *anyopaque) void,
+};
+
 pub const ForwardCtx = struct {
     cache: *KVCache,
     /// A later pipeline rank's input: the previous rank's hyper-connection stream, in place of tokens.
@@ -125,6 +132,8 @@ pub const ForwardCtx = struct {
     vision_splice_offset: usize = 0,
     /// The scheduler's prefill-progress gauge, handed to a plugin that chunks a whole-prompt prefill itself.
     prefill_progress: ?*std.atomic.Value(u64) = null,
+    /// The requests that decode beside a whole-prompt prefill (`Forward.company`).
+    company: ?Company = null,
     /// Cooperative abort flag polled between layers by whole-prompt prefills (`Forward.cancel`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// A whole-prompt prefill's plan, absolute (`Forward.prompt_spans`, `Forward.ssm_checkpoints`), and the list its

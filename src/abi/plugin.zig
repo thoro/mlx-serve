@@ -958,6 +958,14 @@ pub const Forward = extern struct {
     /// of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is
     /// greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`.
     draw: ?*RoundDraw = null,
+    /// A prompt forward (`Mode.prefill`, no media) while other requests decode: a round of theirs, which the model may run inside this
+    /// forward where its own launches can carry their rows too. Null = nobody decodes, or the step cannot host one. Read it through
+    /// `companyOf`: an older host's `Forward` ends before it.
+    company: ?*const Company = null,
+
+    pub fn companyOf(f: *const Forward) ?*const Company {
+        return if (f.size >= @offsetOf(Forward, "company") + @sizeOf(?*const Company)) f.company else null;
+    }
 
     pub fn endsHere(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
@@ -983,6 +991,18 @@ pub const Forward = extern struct {
         if (f.size < @offsetOf(Forward, "cancel") + @sizeOf(?*const u8)) return null;
         return if (f.cancel) |p| @ptrCast(p) else null;
     }
+};
+
+/// The requests that decode while a prompt's forward runs (`Forward.company`).
+pub const Company = extern struct {
+    size: u32 = @sizeOf(Company),
+    /// How many decode, the same number on every rank of a tensor group.
+    decoding: u32,
+    ctx: ?*anyopaque,
+    /// Runs one round of theirs as the engine schedules it, or none where all of them have ended. Before it returns the plugin is entered
+    /// again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every
+    /// rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost.
+    round: *const fn (ctx: ?*anyopaque) callconv(.c) Verdict,
 };
 
 /// The host's sampler for one plain step: the request's mask, temperature, filters and random numbers.

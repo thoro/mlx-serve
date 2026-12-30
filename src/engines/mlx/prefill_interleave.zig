@@ -659,6 +659,19 @@ pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
     return tick_ns;
 }
 
+/// The slots that decode as a prompt's forward starts, and `interleaveDecodeTick` for a round of theirs inside it. The forward may run
+/// rows of its own in that round, so its time is not taken off the prefill's.
+pub fn companyOf(sch: *Scheduler) ?@import("forward_ctx.zig").Company {
+    const n = scheduler_mod.liveDecodingCount(sch);
+    if (n == 0) return null;
+    const tick = struct {
+        fn round(ctx: *anyopaque) void {
+            _ = interleaveDecodeTick(@ptrCast(@alignCast(ctx)));
+        }
+    };
+    return .{ .decoding = @intCast(n), .ctx = sch, .round = &tick.round };
+}
+
 // ── tests ──
 
 test "module disk tiers never arm or execute KV prefill write-through" {
@@ -902,6 +915,24 @@ const FakePrefill = struct {
         return .decoding;
     }
 };
+
+test "companyOf: a prompt is offered a round only while a live slot decodes" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    try testing.expect(companyOf(&f.sch) == null);
+    const over = f.slot(4, false);
+    over.finished = true;
+    try f.sch.decoding.append(testing.allocator, over);
+    try testing.expect(companyOf(&f.sch) == null);
+    for (0..2) |_| try f.sch.decoding.append(testing.allocator, f.slot(4, false));
+    const others = companyOf(&f.sch).?;
+    try testing.expectEqual(2, others.decoding);
+    // Once all of them have ended the round is empty.
+    for (f.sch.decoding.items) |s| s.cancelled = .init(true);
+    others.round(others.ctx);
+    for (f.sch.decoding.items) |s| try testing.expectEqual(0, s.in_pass.load(.acquire));
+}
 
 test "boundary admission: a request carrying encoded media is admitted like a text one, its rows counting whole toward the tail" {
     var f: BoundaryFixture = undefined;

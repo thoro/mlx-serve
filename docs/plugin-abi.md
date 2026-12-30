@@ -665,6 +665,18 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `sampler` | `?*const Sampler` | `null` | A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it.  In a plain group (`NativeDrafter.plain_group`) every request's `Forward` names the same sampler, which draws for all of them in one call: see `Sampler.pick`. |
 | `last` | `bool align(8)` | `false` | A plain group: no step follows from this request's pick (its token budget ends with this step, or it was cancelled), so a model that begins the next step early leaves the request out of it. Unset promises nothing: a stop token shows only in the pick. Read it through `endsHere`: an older host's `Forward` ends before it. |
 | `draw` | `?*RoundDraw` | `null` | A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the numbers the host's own accept of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`. |
+| `company` | `?*const Company` | `null` | A prompt forward (`Mode.prefill`, no media) while other requests decode: a round of theirs, which the model may run inside this forward where its own launches can carry their rows too. Null = nobody decodes, or the step cannot host one. Read it through `companyOf`: an older host's `Forward` ends before it. |
+
+### `Company` (extern struct)
+
+The requests that decode while a prompt's forward runs (`Forward.company`).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Company)` |  |
+| `decoding` | `u32` |  | How many decode, the same number on every rank of a tensor group. |
+| `ctx` | `?*anyopaque` |  |  |
+| `round` | `*const fn (ctx: ?*anyopaque) callconv(.c) Verdict` |  | Runs one round of theirs as the engine schedules it, or none where all of them have ended. Before it returns the plugin is entered again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost. |
 
 ### `Sampler` (extern struct)
 
