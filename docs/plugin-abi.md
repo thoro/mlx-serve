@@ -665,18 +665,17 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `sampler` | `?*const Sampler` | `null` | A plain step of a sampled request (`NativeDrafter.plain_sampled`): the step takes its pick from here, not from its argmax. Null = the step picks greedily. Read it through `samplerOf`: an older host's `Forward` ends before it.  In a plain group (`NativeDrafter.plain_group`) every request's `Forward` names the same sampler, which draws for all of them in one call: see `Sampler.pick`. |
 | `last` | `bool align(8)` | `false` | A plain group: no step follows from this request's pick (its token budget ends with this step, or it was cancelled), so a model that begins the next step early leaves the request out of it. Unset promises nothing: a stop token shows only in the pick. Read it through `endsHere`: an older host's `Forward` ends before it. |
 | `draw` | `?*RoundDraw` | `null` | A sampled request in a `step_group` of a model whose `NativeDrafter.sampled_rounds` says so: the numbers the host's own accept of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`. |
-| `company` | `?*const Company` | `null` | A prompt forward (`Mode.prefill`, no media) while other requests decode: a round of theirs, which the model may run inside this forward where its own launches can carry their rows too. Null = nobody decodes, or the step cannot host one. Read it through `companyOf`: an older host's `Forward` ends before it. |
 
 ### `Company` (extern struct)
 
-The requests that decode while a prompt's forward runs (`Forward.company`).
+The requests that decode while a prompt's forward runs (`ModelTable.forward_company`).
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Company)` |  |
 | `decoding` | `u32` |  | How many decode, the same number on every rank of a tensor group. |
 | `ctx` | `?*anyopaque` |  |  |
-| `round` | `*const fn (ctx: ?*anyopaque) callconv(.c) Verdict` |  | Runs one round of theirs as the engine schedules it, or none where all of them have ended. Before it returns the plugin is entered again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost. |
+| `round` | `*const fn (ctx: ?*anyopaque) callconv(.c) Verdict` |  | At most once per offer. Runs one round or none where all have ended. Before it returns the plugin is entered again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost. |
 
 ### `Sampler` (extern struct)
 
@@ -1216,6 +1215,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
 | `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
 | `shed_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor). The engine sizes the chunk and the context from the shards less this, where it would floor at all of them. Null = none. Read it through `shedOf`. |
+| `forward_company` | `?*const fn (m: *anyopaque, f: *const Forward, company: *const Company, out: *ForwardOut) callconv(.c) Verdict` | `null` | Replaces `forward` for one text prompt offered a round of other slots. The offer is valid only for this call. Hosts without the hook use `forward`. Read it through `forwardCompanyOf` so a shorter table stays valid. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
@@ -2112,7 +2112,7 @@ Per request: at most one `prefilled`, then `tokens`*, then exactly one `finished
 | `tokens` | `Span(u32)` | `.{}` | tokens: committed ids in order, valid during the call |
 | `logprobs` | `Span(Logprob)` | `.{}` | tokens: one per id when asked for |
 | `reason` | `Reason` | `.stop` | finished |
-| `stats` | `?*const Stats` | `null` | finished |
+| `stats` | `?*const Stats` | `null` | finished; tokens: the request's totals so far, from an engine that keeps them |
 | `verdict` | `Verdict` | `.{}` | finished(failed): the named error |
 | `prompt_tokens` | `u32` | `0` | prefilled: the prompt as the engine counted it |
 | `prompt_logprobs` | `Span(Logprob)` | `.{}` | prefilled: the prompt's own logprobs when asked for |

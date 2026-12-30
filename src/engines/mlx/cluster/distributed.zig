@@ -753,10 +753,10 @@ pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// and key, then its write and read tables `[max(rows, 1), hidden]`.
 pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids), then
-/// a prompt step's media rows (`mediaFlags`). In tok0's place a step of several rows names the requests that decode beside it (`Forward.company`).
+/// a prompt step's media rows (`mediaFlags`). In tok0's place a step of several rows names the requests that decode beside it (`ModelTable.forward_company`).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
 pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
-/// The round inside a prompt's step (`Forward.company`) has ended: the workers go on with that step.
+/// The round inside a prompt's step (`ModelTable.forward_company`) has ended: the workers go on with that step.
 pub const OP_PLUGIN_TP_OVER = wire.op("plugin_tp_over");
 pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
@@ -1139,12 +1139,16 @@ const Remote = struct {
     /// The outside plugin the worker loaded (`fit_key.pluginWord`).
     plugin: i32 = 0,
 
+    /// Older workers leave the last READY word clear, even with a newer plugin.
+    company: bool = false,
+
     /// A worker's READY (`readyMsg`).
     pub fn takeReady(r: *Remote, m: Msg) void {
         r.resident_mib = @intCast(@max(m[2], 0));
         r.prefix_capable = m[4] == 1 or m[4] == 2;
         r.folds = m[4] == 2;
         r.drafts = m[6];
+        r.company = m[7] == 1;
         r.plugin = m[3];
     }
 
@@ -1328,6 +1332,12 @@ pub const Peer = struct {
     pub fn draftsAlike(self: *const Peer, word: i32) bool {
         for (self.remotes[1..self.link.size]) |*r| if (r.drafts != word) return false;
         return word != 0;
+    }
+
+    pub fn canHostRound(self: *const Peer) bool {
+        if (self.mode != .tensor or !self.ready) return false;
+        for (self.remotes[1..self.link.size]) |*r| if (!r.company) return false;
+        return true;
     }
 
     /// Every worker's READY, in rank order.
@@ -3349,7 +3359,7 @@ pub fn broadcastPluginTpArm(self: *Peer, gen: u32, a: *const ablation_req.Reques
 }
 
 /// Rank zero sends the step before any rank enters the plugin's collectives.
-pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
+pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward, decoding: u32) !void {
     const ids = f.slots.slice();
     const tokens = f.tokens.slice();
     const n = ids.len;
@@ -3391,7 +3401,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         if (self.namesSlots()) try self.select(ids[0]);
         const rows = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
         const pos = f.positions.slice()[0];
-        const tok0: i32 = @intCast(if (rows == 1) tokens[0] else if (f.companyOf()) |c| c.decoding else 0);
+        const tok0: i32 = @intCast(if (rows == 1) tokens[0] else decoding);
         try sendPluginStep(self.split_link, .{
             OP_PLUGIN_TP,        rows, @intCast(pos & 0x7fffffff), @intCast(pos >> 31),
             @backingInt(f.mode), tok0, @backingInt(f.logits),      flags,
@@ -3432,8 +3442,8 @@ pub fn prefixWord(xfm: *const Transformer) i32 {
 }
 
 /// `prefix`: `prefixWord`.
-pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
-    return .{ MAGIC, 0, mib(active), plugin, prefix, 0, drafts, 0 };
+pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32, company: bool) Msg {
+    return .{ MAGIC, 0, mib(active), plugin, prefix, 0, drafts, @intFromBool(company) };
 }
 
 /// How a round runs on every rank: `NativeDrafter.step` for one request, `step_group`, or a `verify` (of several,
@@ -3577,7 +3587,7 @@ pub const TensorWorker = struct {
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
     /// The media rows of the step in hand.
     media: mlx.mlx_array = .{},
-    /// Where rank zero's steps inside a prompt's step come from (`Forward.company`).
+    /// Where rank zero's steps inside a prompt's step come from (`ModelTable.forward_company`).
     steps: ?Steps = null,
     /// Such a step runs: the steps inside it continue the generations that are open.
     hosts: bool = false,
@@ -3885,8 +3895,7 @@ pub const TensorWorker = struct {
             .caches = .of(&.{slot.handle()}),
             .cache_ops = &cache_ops.ops,
             .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
-            .company = if (rows > 1 and m[5] > 0) &company else null,
-        });
+        }, if (rows > 1 and m[5] > 0) &company else null);
         off.* = end;
     }
 
@@ -3943,11 +3952,11 @@ pub const TensorWorker = struct {
             .positions = .of(positions[0..n]),
             .caches = .of(handles[0..n]),
             .cache_ops = &cache_ops.ops,
-        });
+        }, null);
         for (gens[0..n]) |gen| self.states.getPtr(gen).?.pos += 1;
     }
 
-    fn call(self: *TensorWorker, f: *const abi.Forward) !void {
+    fn call(self: *TensorWorker, f: *const abi.Forward, company: ?*const abi.Company) !void {
         if (self.prefix) |p| p.width = @max(p.width, f.rows * @as(u32, @intCast(f.slots.len)));
         var step = f.*;
         var ablated: plugin_driver.Ablated = .{};
@@ -3958,7 +3967,7 @@ pub const TensorWorker = struct {
             step.ablation = try ablated.of(State, held[0..f.slots.len]);
         }
         var out: abi.ForwardOut = .{};
-        try plugin_driver.callTensor(self.bound, null, &step, &out, &.{});
+        try plugin_driver.callTensorWithCompany(self.bound, null, &step, &out, &.{}, company);
         defer plugin_driver.freeOut(&out, &.{});
         const head = self.head orelse return;
         if (out.hidden.ctx == null) return error.PluginForwardFailed;
@@ -4067,7 +4076,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const keeps = prefixWord(&xfm);
-    try sendMsg(link, readyMsg(active, keeps, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
+    try sendMsg(link, readyMsg(active, keeps, fit_key.pluginWord(b_cfg.table), draftWord(&xfm), bound.table.forwardCompanyOf() != null), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
@@ -6285,7 +6294,7 @@ pub const TensorLoopback = struct {
         var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = self.size }, .model = "", .split = null, .ready = true, .tensor_slots = slots, .split_link = .{ .vt = &vt, .ctx = self, .rank = 0, .size = self.size } };
         for (loads[1..], self.workers[1..loads.len], p.remotes[1..loads.len]) |xfm, *w, *r| {
             w.* = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = xfm.plugin.?, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = slots, .xfm = xfm };
-            r.takeReady(readyMsg(0, 0, 0, draftWord(xfm)));
+            r.takeReady(readyMsg(0, 0, 0, draftWord(xfm), false));
         }
         return p;
     }
@@ -6339,7 +6348,7 @@ test "dist: a worker with another version of the model's plugin is refused" {
         .{ .host = own, .worker = 0, .same = true },
     }) |c| {
         var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 4 }, .model = "", .split = null, .plugin = c.host };
-        p.remotes[3].takeReady(readyMsg(0, 0, c.worker, 0));
+        p.remotes[3].takeReady(readyMsg(0, 0, c.worker, 0, false));
         if (c.same) try p.samePlugin(3) else try t.expectError(error.DistPluginMismatch, p.samePlugin(3));
     }
 }
@@ -6406,13 +6415,13 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
     xfm.plugin = &bound;
     fixture = .{ .worker = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = &bound, .s = xfm.s, .base = .{ .kv = &kv, .ssm = &ssm }, .limit = received.tensor_slots } };
     defer fixture.worker.deinit();
-    try broadcastPluginTpStep(&host_peer, &.{ .mode = .prefill, .rows = 1, .tokens = .of(&.{5}), .slots = .of(&.{ForwardCtx.shell_slot}), .positions = .of(&.{0}) });
+    try broadcastPluginTpStep(&host_peer, &.{ .mode = .prefill, .rows = 1, .tokens = .of(&.{5}), .slots = .of(&.{ForwardCtx.shell_slot}), .positions = .of(&.{0}) }, 0);
     var ctx: [3]ForwardCtx = @splat(.{ .cache = &kv, .moe_seq_offset = undefined, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null });
     for (0..16) |cycle| {
         for (&ctx, 0..) |*c, i| {
             const id = settle.slotId(&bound, c);
             const tokens = ([_]u32{ 5, 6, 7 })[i..];
-            try broadcastPluginTpStep(&host_peer, &.{ .mode = if (i == 2) .decode else .prefill, .prefill = true, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{0}) });
+            try broadcastPluginTpStep(&host_peer, &.{ .mode = if (i == 2) .decode else .prefill, .prefill = true, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{0}) }, 0);
         }
         try std.testing.expectEqual(3, fixture.worker.states.count());
         if (cycle == 0) {
@@ -6551,18 +6560,18 @@ test "tensor prefix one-token suffix preserves prefill and row exact in decode m
     var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .split_link = .{ .vt = &Ranks.vt, .ctx = &ranks, .rank = 0, .size = 2 } };
     var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{16}), .slots = .of(&.{7}), .positions = .of(&.{0}), .prefill = true };
     // Another worker declined: this one keeps the single unnamed cache and hears no flags.
-    try broadcastPluginTpStep(&host, &f);
+    try broadcastPluginTpStep(&host, &f, 0);
     try t.expect(!ranks.prefill and ranks.worker.states.count() == 0 and ranks.worker.legacy_pos == 1);
     host.mirror_prefix = true;
     try host.select(7);
     (try ranks.worker.state(7, 0)).pos = 3;
     f.positions = .of(&.{3});
-    try broadcastPluginTpStep(&host, &f);
+    try broadcastPluginTpStep(&host, &f, 0);
     try t.expect(ranks.prefill and !ranks.row_exact and ranks.worker.states.get(7).?.pos == 4);
     f.prefill = false;
     f.row_exact = true;
     f.positions = .of(&.{4});
-    try broadcastPluginTpStep(&host, &f);
+    try broadcastPluginTpStep(&host, &f, 0);
     try t.expect(!ranks.prefill and ranks.row_exact and ranks.worker.states.get(7).?.pos == 5);
     // Only the worker keeps the position it stands at: it ends on a step beside it.
     try t.expectError(error.DistPeerDiverged, ranks.worker.handle(.{ OP_PLUGIN_TP, 1, 4, 0, @backingInt(abi.Mode.decode), 16, 0, 2 }, &.{}));
@@ -6573,7 +6582,7 @@ test "tensor prefix one-token suffix preserves prefill and row exact in decode m
     try t.expect(host.workersSupportPrefix());
     // What a worker says of its prompt states: none, kept, or also taken from inside a step.
     for ([_]i32{ 0, 1, 2 }) |word| {
-        host.remotes[1].takeReady(readyMsg(0, word, 0, 0));
+        host.remotes[1].takeReady(readyMsg(0, word, 0, 0, false));
         try t.expect(host.workersSupportPrefix() == (word > 0) and host.workersFold() == (word == 2));
     }
 }
@@ -6735,9 +6744,15 @@ const HostingRank = struct {
         return r.text[0..r.len];
     }
     fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        return run(ctx, f, null, out);
+    }
+    fn withCompany(ctx: *anyopaque, f: *const abi.Forward, company: *const abi.Company, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        return run(ctx, f, company, out);
+    }
+    fn run(ctx: *anyopaque, f: *const abi.Forward, company: ?*const abi.Company, out: *abi.ForwardOut) abi.Verdict {
         const r: *HostingRank = @ptrCast(@alignCast(ctx));
         r.note("{d}@{d}", .{ f.rows, f.positions.slice()[0] });
-        if (f.companyOf()) |c| {
+        if (company) |c| {
             r.note("+{d}(", .{c.decoding});
             const v = c.round(c.ctx);
             if (!v.isOk()) return v;
@@ -6751,7 +6766,9 @@ const HostingRank = struct {
 test "dist: a prompt's step hosts a round of the others on every tensor rank, and only there" {
     const t = std.testing;
     var table: abi.ModelTable = undefined;
+    table.size = @sizeOf(abi.ModelTable);
     table.forward = &HostingRank.forward;
+    table.forward_company = &HostingRank.withCompany;
     table.release_slot = null;
     table.name = .of("fixture");
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
@@ -6778,7 +6795,8 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
     var worker: TensorWorker = .{ .allocator = t.allocator, .config = &xfm.config, .bound = &worker_bound, .s = s, .base = .{ .kv = &xfm.cache }, .limit = 3, .steps = .{ .ctx = &steps, .next = &Steps.next } };
     defer worker.deinit();
-    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = 3, .split_link = pipe.link(0) };
+    var host: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 3, .split_link = pipe.link(0) };
+    host.remotes[1].takeReady(readyMsg(0, 0, 0, 0, true));
     var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &host };
     xfm.plugin = &bound;
     defer xfm.plugin = null;
@@ -6838,6 +6856,17 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
         try t.expectEqual(want, have);
         try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
     }
+
+    // An older worker leaves the capability word clear. A shorter plugin table hides the hook.
+    host.remotes[1].takeReady(readyMsg(0, 0, 0, 0, false));
+    try others.step(&ctxs[2], 2);
+    try Order.deliver(&steps, &worker);
+    host.remotes[1].takeReady(readyMsg(0, 0, 0, 0, true));
+    table.size = @offsetOf(abi.ModelTable, "forward_company");
+    try others.step(&ctxs[2], 2);
+    try Order.deliver(&steps, &worker);
+    table.size = @sizeOf(abi.ModelTable);
+    for (&ranks) |*r| try t.expectEqualStrings("2@82@10", r.said());
 
     // A worker that never hears the end fails the step, as does one that is told to open another generation inside it.
     try others.step(&ctxs[2], 2);

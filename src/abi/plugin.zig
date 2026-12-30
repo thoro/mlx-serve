@@ -958,14 +958,6 @@ pub const Forward = extern struct {
     /// of this round would draw with. The filter is `draft_temperature`, `top_k`, `top_p` and `min_p`. Null = the request is
     /// greedy, or the model takes its numbers from `draft_seed`. Read it through `drawOf`.
     draw: ?*RoundDraw = null,
-    /// A prompt forward (`Mode.prefill`, no media) while other requests decode: a round of theirs, which the model may run inside this
-    /// forward where its own launches can carry their rows too. Null = nobody decodes, or the step cannot host one. Read it through
-    /// `companyOf`: an older host's `Forward` ends before it.
-    company: ?*const Company = null,
-
-    pub fn companyOf(f: *const Forward) ?*const Company {
-        return if (f.size >= @offsetOf(Forward, "company") + @sizeOf(?*const Company)) f.company else null;
-    }
 
     pub fn endsHere(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "last") + @sizeOf(bool) and f.last;
@@ -993,13 +985,13 @@ pub const Forward = extern struct {
     }
 };
 
-/// The requests that decode while a prompt's forward runs (`Forward.company`).
+/// The requests that decode while a prompt's forward runs (`ModelTable.forward_company`).
 pub const Company = extern struct {
     size: u32 = @sizeOf(Company),
     /// How many decode, the same number on every rank of a tensor group.
     decoding: u32,
     ctx: ?*anyopaque,
-    /// Runs one round of theirs as the engine schedules it, or none where all of them have ended. Before it returns the plugin is entered
+    /// At most once per offer. Runs one round or none where all have ended. Before it returns the plugin is entered
     /// again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every
     /// rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost.
     round: *const fn (ctx: ?*anyopaque) callconv(.c) Verdict,
@@ -1805,6 +1797,15 @@ pub const ModelTable = extern struct {
     /// Null = none. Read it through `shedOf`.
     shed_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 
+    /// Replaces `forward` for one text prompt offered a round of other slots. The offer is valid only for this call.
+    /// Hosts without the hook use `forward`. Read it through `forwardCompanyOf` so a shorter table stays valid.
+    forward_company: ?*const fn (m: *anyopaque, f: *const Forward, company: *const Company, out: *ForwardOut) callconv(.c) Verdict = null,
+
+    pub fn forwardCompanyOf(t: *const ModelTable) @FieldType(ModelTable, "forward_company") {
+        if (t.size < @offsetOf(ModelTable, "forward_company") + @sizeOf(@FieldType(ModelTable, "forward_company"))) return null;
+        return t.forward_company;
+    }
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1964,7 +1965,7 @@ test "abi plugin: every struct opens with its size, set by default" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
+    inline for (.{ LoadCtx, Forward, Company, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 
@@ -2072,4 +2073,50 @@ test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and t
     try testing.expect(!v.packedVerify());
     v.packed_reads = true;
     try testing.expect(v.packedVerify());
+}
+
+test "abi plugin: Forward arrays have the original stride through the draw field" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    const Original = extern struct {
+        size: u32,
+        mode: Mode,
+        logits: Logits,
+        want_hidden: bool,
+        rows: u32,
+        tokens: Span(u32),
+        rest: [464 - 32]u8,
+        draw: ?*RoundDraw,
+    };
+    try testing.expectEqual(@sizeOf(Original), @sizeOf(Forward));
+    try testing.expectEqual(@offsetOf(Original, "draw"), @offsetOf(Forward, "draw"));
+    const ids = [_]u32{ 81, 19, 3, 64 };
+    var draws: [ids.len]RoundDraw = undefined;
+    var fs: [ids.len]Forward = undefined;
+    for (&fs, 0..) |*f, i| f.* = .{ .mode = .verify, .rows = 1, .tokens = .of(ids[i..][0..1]), .draw = &draws[i] };
+    const original: [*]const Original = @ptrCast(&fs);
+    for (2..fs.len + 1) |n| for (original[0..n], 0..) |f, i| {
+        try testing.expectEqual(@sizeOf(Original), f.size);
+        try testing.expectEqual(Mode.verify, f.mode);
+        try testing.expectEqual(1, f.rows);
+        try testing.expectEqual(ids[i], f.tokens.slice()[0]);
+        try testing.expect(f.draw == &draws[i]);
+    };
+}
+
+test "abi plugin: forward_company requires the complete optional hook" {
+    const Hook = struct {
+        fn run(_: *anyopaque, _: *const Forward, _: *const Company, _: *ForwardOut) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    var table: ModelTable = undefined;
+    table.forward_company = &Hook.run;
+    table.size = @offsetOf(ModelTable, "forward_company");
+    try testing.expect(table.forwardCompanyOf() == null);
+    table.size += @sizeOf(@FieldType(ModelTable, "forward_company")) - 1;
+    try testing.expect(table.forwardCompanyOf() == null);
+    table.size += 1;
+    try testing.expect(table.forwardCompanyOf() == &Hook.run);
+    table.forward_company = null;
+    try testing.expect(table.forwardCompanyOf() == null);
 }

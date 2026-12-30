@@ -872,6 +872,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+    const live_decoding = scheduler_mod.liveDecodingCount(sch);
+    const streams = liveStreams(sch);
     var gen = Generator.initWithOptions(
         sch.io,
         slot.allocator,
@@ -925,8 +927,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch) + liveStreams(sch), prefillDecodeShare())),
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + streams),
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(live_decoding + streams, prefillDecodeShare())),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled
@@ -942,8 +944,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
-            .has_company = (scheduler_mod.liveDecodingCount(sch) + liveStreams(sch)) > 0,
-            .company = @import("prefill_interleave.zig").companyOf(sch),
+            .has_company = (live_decoding + streams) > 0,
+            .company = @import("prefill_interleave.zig").companyOf(sch, live_decoding),
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }

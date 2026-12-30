@@ -19,7 +19,6 @@ const MtpHeadRef = @import("../spec/mtp_head_ref.zig").MtpHeadRef;
 const MtpRestored = @import("../spec/mtp_head_ref.zig").MtpRestored;
 const deinit = @import("generator.zig").Generator.deinit;
 
-
 /// Receiver for SSM checkpoints salvaged out of a cancelled prefill.
 /// `initWithOptions` captures stride checkpoints into a local list that
 /// its errdefer frees — on `error.Cancelled` it instead moves them here
@@ -236,7 +235,7 @@ pub const InitOptions = struct {
     /// chunk-forward instead of its whole duration. Null = the prefill
     /// runs atomically.
     interleave_hook: ?InterleaveHook = null,
-    /// The requests that decode as this prefill starts, handed to a plugin that chunks the whole prompt itself (`abi.Forward.company`).
+    /// The requests that decode as this prefill starts, handed to a plugin that chunks the whole prompt itself (`abi.ModelTable.forward_company`).
     company: ?@import("../forward_ctx.zig").Company = null,
     /// True when another request is already decoding as this prefill starts; layer-major whole-prompt prefill stays
     /// on the engine chunk loop so concurrent replies keep their chunk-boundary decode turns.
@@ -276,7 +275,6 @@ pub const ChunkWidthHook = struct {
 };
 
 // ── tests ──
-
 
 test "InitOptions.lookup_prompt overrides prompt_ids_owned source" {
     // When the server's cache-reuse path forwards only a trailing-tail

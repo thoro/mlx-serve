@@ -132,7 +132,7 @@ pub const ForwardCtx = struct {
     vision_splice_offset: usize = 0,
     /// The scheduler's prefill-progress gauge, handed to a plugin that chunks a whole-prompt prefill itself.
     prefill_progress: ?*std.atomic.Value(u64) = null,
-    /// The requests that decode beside a whole-prompt prefill (`Forward.company`).
+    /// The requests that decode beside a whole-prompt prefill (`ModelTable.forward_company`).
     company: ?Company = null,
     /// Cooperative abort flag polled between layers by whole-prompt prefills (`Forward.cancel`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,

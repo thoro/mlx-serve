@@ -1633,6 +1633,7 @@ fn forwardDistPipeline(
 /// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
 fn forwardDistTensor(
     a: std.mem.Allocator,
+    offered: ?*const abi.Company,
     config: *const ModelConfig,
     b: *Bound,
     f: *const abi.Forward,
@@ -1675,7 +1676,7 @@ fn forwardDistTensor(
         f_tp.media = .{ .ctx = media.ctx };
         f_tp.media_offset = 0;
     }
-    try callTensor(b, peer, &f_tp, out, captured);
+    try callTensorWithCompany(b, peer, &f_tp, out, captured, offered);
 }
 
 /// The rows of the request's `[1, n, hidden]` media from `offset` on that this step's placeholders take, `[1, k, hidden]`
@@ -1689,14 +1690,24 @@ fn stepMediaRows(config: *const ModelConfig, toks: []const u32, media: Array, of
 }
 
 pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
-    if (peer) |p| try distributed.broadcastPluginTpStep(p, f);
+    return callTensorWithCompany(b, peer, f, out, captured, null);
+}
+
+fn forwardOne(b: *const Bound, f: *const abi.Forward, out: *abi.ForwardOut, offered: ?*const abi.Company) abi.Verdict {
+    const others = offered orelse return b.table.forward(b.model, f, out);
+    const hook = b.table.forwardCompanyOf() orelse return .refuse(.failed, "tensor worker cannot host the offered round");
+    return hook(b.model, f, others, out);
+}
+
+pub fn callTensorWithCompany(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array, offered: ?*const abi.Company) !void {
+    if (peer) |p| try distributed.broadcastPluginTpStep(p, f, if (offered) |c| c.decoding else 0);
     if (b.host_prefix) |h| if (f.slots.len == 1) h.reach(f.slots.slice()[0], @ptrCast(@alignCast(f.caches.slice()[0].?)), f.positions.slice()[0]);
     // The workers are in this step now: a failure here can strand them in a collective.
     errdefer if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
     var step = f.*;
     var past: HostPrefix.Fold = undefined;
     const folded = if (b.host_prefix) |h| h.folds and f.slots.len == 1 and h.fold(&step, &past) else false;
-    const v = b.table.forward(b.model, &step, out);
+    const v = forwardOne(b, &step, out, offered);
     if (folded) b.host_prefix.?.keep(&past, v.isOk());
     if (!v.isOk()) {
         freeOut(out, captured);
@@ -1883,19 +1894,18 @@ fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out
     return shaped;
 }
 
-/// `Forward.company`: the scheduler's round of the others, and the word to the workers of a group that it is over.
+/// `ModelTable.forward_company`: the scheduler's round of the others, and the word to the workers of a group that it is over.
 const Company = struct {
     ctx: *const ForwardCtx,
     peer: ?*distributed.Peer,
     table: abi.Company = undefined,
 
-    /// Set on `f` where it can host a round: a prompt's rows without media, on one machine or a tensor group.
-    fn offer(c: *Company, f: *abi.Forward) void {
-        const others = c.ctx.company orelse return;
-        if (others.decoding == 0 or f.mode != .prefill or f.media.ctx != null) return;
-        if (c.peer) |p| if (p.mode != .tensor) return;
+    fn offer(c: *Company, table: *const abi.ModelTable, f: *const abi.Forward) ?*const abi.Company {
+        const others = c.ctx.company orelse return null;
+        if (others.decoding == 0 or f.mode != .prefill or f.rows <= 1 or f.media.ctx != null or table.forwardCompanyOf() == null) return null;
+        if (c.peer) |p| if (!p.canHostRound()) return null;
         c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round };
-        f.company = &c.table;
+        return &c.table;
     }
 
     fn round(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
@@ -1930,13 +1940,13 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var hosted: Company = .{ .ctx = ctx, .peer = b.dist_peer };
-    hosted.offer(&row.f);
+    const offered = hosted.offer(b.table, &row.f);
     var out: abi.ForwardOut = .{ .captured = &row.captured };
     if (b.dist_peer) |peer| {
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, &xfm.config, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, offered, &xfm.config, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
@@ -1944,7 +1954,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         }
     } else {
         intree.enter(ctx);
-        const v = b.table.forward(b.model, &row.f, &out);
+        const v = forwardOne(b, &row.f, &out, offered);
         intree.leave();
         if (!v.isOk()) {
             freeOut(&out, row.captured[0..row.n_captured]);
@@ -4103,7 +4113,7 @@ fn expectSharedStart(folds: bool) !void {
         for (&h.hosts, h.r.xs[0..], 0..) |*p, *x, rank| {
             nax.vqmm_nax_probe_override = rank != without;
             p.folds = rankFolds(parsed.parsed.caps, &h.r.xs[0].config);
-            if (rank > 0) h.r.peer.remotes[rank].takeReady(distributed.readyMsg(0, distributed.prefixWord(x), 0, 0));
+            if (rank > 0) h.r.peer.remotes[rank].takeReady(distributed.readyMsg(0, distributed.prefixWord(x), 0, 0, false));
         }
         nax.vqmm_nax_probe_override = without != 0;
         try t.expectEqual(folds and without == null, h.r.xs[0].foldsPromptTail());
