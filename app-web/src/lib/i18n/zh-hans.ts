@@ -1134,7 +1134,6 @@ const ZH: Record<string, string> = {
   System: "系统",
   "System prompt": "系统提示词",
   "Talking character (dialogue)": "说话的角色（对白）",
-  Temperature: "温度",
   "Temperature must be between 0 and 2.": "温度必须在 0 到 2 之间。",
   Templates: "模板",
   Tempo: "速度",

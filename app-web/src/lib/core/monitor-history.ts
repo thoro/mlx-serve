@@ -258,7 +258,7 @@ const rangeRows = (rows: Row[], from: number, to: number) =>
     .slice(0, 50);
 /** The requests under way, and for 30 s the ended ones: by arrival, the newest first, so a row keeps its place. */
 const liveRequests = (rows: Row[], now: number) =>
-  rows.filter((r) => r.endT === null || now - r.endT < 30000).sort((a, b) => Number(b.key) - Number(a.key));
+  rows.filter((r) => r.endT === null || now - r.endT < 30000).sort((a, b) => b.startT - a.startT || Number(b.key) - Number(a.key));
 const AXES = [10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 43200].map((s) => s * 1000);
 /** The time the rows' bars share: it holds nine rows of ten, so one long request does not flatten the others. */
 const sharedAxis = (ages: number[]) => {
@@ -290,7 +290,8 @@ function mergeDocs(a: Doc, b: Doc, now: number): Doc {
       [...samples.values()].sort((x, y) => x.t - y.t),
       now,
     ),
-    rows: lately(rows.filter((r) => r.lastT >= now - DAY && r.startT <= now)),
+    // A stored copy can hold a request as running that nobody has seen since.
+    rows: lately(rows.filter((r) => r.lastT >= now - DAY && r.startT <= now).map((r) => (r.endT === null && now - r.lastT > GAP ? { ...r, endT: r.lastT } : r))),
   };
 }
 function sanitize(raw: unknown): Doc {
