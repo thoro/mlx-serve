@@ -1826,11 +1826,24 @@ pub const KVCacheSnapshot = struct {
     /// Shares the first `len` rows of `cache` again where `lend` left them to it. A buffer that grew far past them is not
     /// kept for them: they are copied out, and it answers true.
     pub fn reclaim(self: *KVCacheSnapshot, cache: *const KVCache, len: usize, s: mlx.mlx_stream) !bool {
+        return self.reclaimShared(cache, len, len, s);
+    }
+
+    /// Another state is taking back `longest` rows of the same loan. Share its buffers when it keeps them anyway,
+    /// unless losing that state would leave more unused rows than used ones. Never share only some layers this way:
+    /// the host charges a state that needed a copy for all its layers.
+    pub fn reclaimShared(self: *KVCacheSnapshot, cache: *const KVCache, len: usize, longest: usize, s: mlx.mlx_stream) !bool {
+        const share = longest > len and for (self.entries, cache.entries) |e, live| {
+            if (!e.initialized or e.window != 0 or e.prefix_len != 0 or e.keys.ctx != null) continue;
+            if (!live.initialized or live.prefix_len != 0 or live.base != 0 or live.offset < longest) break false;
+            const cap = KVCache.bufferCapacity(live.keys);
+            if (cap -| len > len or KVCache.sharedOversized(cap, longest, longest + 1, 0)) break false;
+        } else true;
         var copied = false;
         for (self.entries, cache.entries) |*e, *live| {
             if (!e.initialized or e.window != 0 or e.prefix_len != 0 or e.keys.ctx != null) continue;
             if (!live.initialized or live.prefix_len != 0 or live.base != 0 or live.offset < len) return error.RowsGone;
-            const trim = KVCache.sharedOversized(KVCache.bufferCapacity(live.keys), len, len + 1, 0);
+            const trim = !share and KVCache.sharedOversized(KVCache.bufferCapacity(live.keys), len, len + 1, 0);
             copied = copied or trim;
             inline for (rows_of, 0..) |f, i| if (i < 2 or self.config.scheme != .off) {
                 if (trim) {

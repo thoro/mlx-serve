@@ -117,12 +117,18 @@ pub fn rebind(h: *HostPrefix, slot: u32, at: cache_ops.Slot) void {
 /// Every state whose rows `slot` runs in shares them again, before its caches are emptied, freed or shared.
 pub fn giveBack(h: *HostPrefix, slot: u32) void {
     const l = h.live.getPtr(slot) orelse return;
+    // Older turns have rings of their own but borrowed the same full rows. Don't copy those rows out
+    // for each turn just before the next request borrows them all again.
+    var longest: usize = 0;
+    if (hasRing(&l.at)) for (h.kept.items) |snap| {
+        if (snap.lent == slot and !snap.lost and snap.errors == mlx.errorCount()) longest = @max(longest, snap.ids.len);
+    };
     h.shares += 1;
     for (h.kept.items) |snap| {
         if (snap.lent != slot) continue;
         snap.lent = null;
         snap.share = h.shares;
-        snap.apart = snap.kv.reclaim(l.at.kv, snap.ids.len, h.s) catch lost: {
+        snap.apart = snap.kv.reclaimShared(l.at.kv, snap.ids.len, longest, h.s) catch lost: {
             snap.lost = true;
             break :lost true;
         };
@@ -482,8 +488,10 @@ const Rig = struct {
         const k = mlx.mlx_array_new_data(&rows, &.{ 1, 1, @intCast(ids.len), 1 }, 4, .float32);
         defer _ = mlx.mlx_array_free(k);
         const s = r.h.s;
-        var ringed = try kv.updateSliding(1, k, k, s, 0, 8, ring);
-        ringed.deinit();
+        if (kv.entries.len > 1) {
+            var ringed = try kv.updateSliding(1, k, k, s, 0, 8, ring);
+            ringed.deinit();
+        }
         var full = try kv.update(0, k, k, s, 0);
         full.deinit();
         for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |a| try mlx.check(mlx.mlx_array_eval(a));
@@ -788,6 +796,84 @@ test "tensor prefix loan: rows a chat's states share are billed once, and a copy
         try r.append(1, chat[39..59]);
         try r.append(1, chat[59..60]);
         try r.expectRows(1, chat[0..60]);
+        r.h.release(1);
+    }
+}
+
+// Bar: a later state already keeps the growing buffer. The earlier one keeps its own ring and no private full rows.
+test "tensor prefix loan: an older ringed state shares a larger buffer through a fork and the last owner's eviction" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    var r = try Rig.init(false);
+    defer r.deinit();
+    const chat = testIds(1251, 1000);
+    try r.open(1, chat[0..1], null);
+    for (0..3) |i| try r.append(1, chat[i * 250 ..][0..250]);
+    try testing.expect(Hooks.beginPrompt(&r.h, 1, .of(chat[0..751]), .{}, 750, true).isOk());
+    const first = try r.take(1);
+    defer Hooks.free(&r.h, first);
+    const ring = Hooks.heldBytes(&r.h, first);
+    try r.append(1, chat[750..1000]);
+    try r.append(1, chat[1000..1250]);
+    try testing.expect(Hooks.beginPrompt(&r.h, 1, .of(&chat), .{}, 1250, true).isOk());
+    var last = try r.take(1);
+    defer if (last != null) Hooks.free(&r.h, last);
+    r.h.release(1);
+    const rows = Snapshot.from(last).kv.rowBytes();
+    try testing.expectEqual(ring, Hooks.heldBytes(&r.h, first));
+    try testing.expectEqual(rows, Snapshot.from(first).kv.rowBytes());
+    const shared = mlx.mlx_array_data_float32(Snapshot.from(last).kv.entries[0].keys).?;
+    try testing.expectEqual(shared, mlx.mlx_array_data_float32(Snapshot.from(first).kv.entries[0].keys).?);
+
+    // Both ring windows still work. A fork through the shorter state must not overwrite the longer answer.
+    try r.open(2, &chat, last);
+    try r.expectRows(2, chat[0..1250]);
+    r.h.release(2);
+    try testing.expectEqual(ring, Hooks.heldBytes(&r.h, first));
+    try r.open(3, chat[0..752], first);
+    try r.expectRows(3, chat[0..750]);
+    try r.append(3, &.{ 99, 98 });
+    try r.open(2, &chat, last);
+    try r.expectRows(2, chat[0..1250]);
+    r.h.release(2);
+    Hooks.free(&r.h, last);
+    last = null;
+    r.h.release(3);
+    try testing.expect(Hooks.heldBytes(&r.h, first) > ring);
+    try r.open(1, chat[0..752], first);
+    try r.expectRows(1, chat[0..750]);
+    r.h.release(1);
+}
+
+// Bar: the bill moves when the longest state goes. Without a ring the old trim rule still applies.
+test "tensor prefix loan: losing the longer state leaves one bill, and only ringed models defer the trim" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(1281, 2000);
+    for ([_]bool{ false, true }) |ringed| {
+        var r = try Rig.init(false);
+        defer r.deinit();
+        if (!ringed) try r.kv[0].reinit(1, r.kv[0].config);
+        const at: cache_ops.Slot = .{ .kv = &r.kv[0] };
+        try r.open(1, chat[0..781], null);
+        for (0..3) |i| try r.append(1, chat[i * 250 ..][0..250]);
+        r.h.reach(1, &at, 750);
+        const first = try r.take(1);
+        defer Hooks.free(&r.h, first);
+        const own = Hooks.heldBytes(&r.h, first);
+        try testing.expect(Hooks.beginPrompt(&r.h, 1, .of(&chat), .{}, 750, true).isOk());
+        try r.append(1, chat[750..1000]);
+        try r.append(1, chat[1000..1250]);
+        r.h.reach(1, &at, 1250);
+        {
+            const last = try r.take(1);
+            defer Hooks.free(&r.h, last);
+            r.h.release(1);
+            try testing.expectEqual(!ringed, Snapshot.from(first).apart);
+            try testing.expectEqual(ringed, Hooks.heldBytes(&r.h, first) == own);
+            try testing.expectEqual(if (ringed) Snapshot.from(last).kv.rowBytes() else 750 * 8, Snapshot.from(first).kv.rowBytes());
+        }
+        try testing.expectEqual(own + Snapshot.from(first).kv.rowBytes(), Hooks.heldBytes(&r.h, first));
+        try r.open(1, chat[0..781], first);
+        try r.expectRows(1, chat[0..750]);
         r.h.release(1);
     }
 }
