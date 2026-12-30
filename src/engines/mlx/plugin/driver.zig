@@ -4300,6 +4300,50 @@ test "tensor prefix lets a host model's one live request step back over drafts t
     }
 }
 
+// Bar: the state behind an answer is kept on every rank, and the turn that repeats the answer, whole or in part, goes on
+// from it with a cold turn's rows. Where a worker may stand past drafts that missed, only the prompt is kept.
+test "tensor prefix keeps where a ringed host model's answer ended, on every rank, and the next turn answers as a cold one" {
+    const t = std.testing;
+    var prompt: [50]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    const answer = [_]u32{ 6, 7, 8 };
+    var whole: [56]u32 = undefined;
+    for (&whole, 0..) |*id, i| id.* = if (i < 50) prompt[i] else if (i < 53) answer[i - 50] else @intCast(200 + i);
+    // The answer came back in other tokens from its second one on.
+    var parted = whole;
+    for (parted[51..]) |*id| id.* += 300;
+    const Case = struct { slots: u32, drafts: bool = false, cancelled: bool = false, next: []const u32, kept: usize, at: usize };
+    for ([_]Case{
+        .{ .slots = 2, .next = &whole, .kept = 2, .at = 53 },
+        .{ .slots = 2, .next = &parted, .kept = 2, .at = 51 },
+        .{ .slots = 2, .cancelled = true, .next = &whole, .kept = 0, .at = 0 },
+        .{ .slots = 0, .drafts = true, .next = &whole, .kept = 1, .at = 49 },
+    }) |c| {
+        var answers: [2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*got, warm| {
+            var h: HostRanks = .{ .recurrent = false };
+            for (&h.models) |*m| m.window = 8;
+            try h.init(c.slots);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (warm) {
+                _ = try h.read(&prompt, &hc);
+                for (answer, prompt.len..) |token, pos| try h.reply(pos, token, c.drafts);
+                h.r.end = .{ .answer = &answer, .cancelled = c.cancelled };
+                try t.expectEqual(c.kept > 0, try h.r.commit(&h.slot));
+                try t.expectEqual(c.kept, hc.entries.items.len);
+                try t.expect(!h.r.peer.failed);
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            try t.expectEqual(if (warm) c.at else 0, try h.read(c.next, &hc));
+            got.* = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+        try t.expectEqual(answers[0], answers[1]);
+    }
+}
+
 test "tensor prefix bypass resets a restored prompt on every rank without capture" {
     const t = std.testing;
     var r: PrefixRanks = undefined;

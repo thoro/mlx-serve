@@ -229,6 +229,12 @@ pub fn keep(h: *HostPrefix, from: *Fold, ok: bool) void {
     from.l.n = @intCast(from.spans[0]);
 }
 
+/// Whether `slot`'s state can be taken where it stands, without a step: KV rows alone, and a ring that fixes the place.
+pub fn standsStill(h: *const HostPrefix, slot: u32) bool {
+    const l = h.live.getPtr(slot) orelse return false;
+    return l.at.ssm.len == 0 and hasRing(&l.at);
+}
+
 fn hasRing(at: *const cache_ops.Slot) bool {
     return for (at.kv.entries) |e| {
         if (e.window != 0) break true;
@@ -381,6 +387,8 @@ const Hooks = struct {
         } else if (l.at.kv.step != restored_at) return .refuse(.unsupported, "the caches do not stand where the prompt resumes");
         // Without a copy of the prompt its state is not taken; it is read all the same.
         if (capture and prompt.len > 1) l.prompt = h.allocator.dupe(u32, prompt.slice()) catch &.{};
+        // At an answer's end the slot already stands at the target, and no step follows that could fix the state.
+        if (restored_at != 0 and h.standsStill(slot)) h.reach(slot, &l.at, restored_at);
         return .ok;
     }
 
@@ -469,6 +477,13 @@ const Rig = struct {
         try testing.expect(snap != null);
         r.settle(slot);
         return snap;
+    }
+    /// The state where the slot stands, behind the answer that ends `ids`.
+    fn end(r: *Rig, slot: u32, ids: []const u32) !abi.Handle {
+        var held: [257]u32 = @splat(0);
+        @memcpy(held[0..ids.len], ids);
+        try testing.expect(Hooks.beginPrompt(&r.h, slot, .of(held[0 .. ids.len + 1]), .{}, ids.len, true).isOk());
+        return r.take(slot);
     }
     /// The whole prompt `ids` but for its last token, that token, and then its state.
     fn read(r: *Rig, slot: u32, ids: []const u32, snap: abi.Handle) !abi.Handle {
@@ -631,5 +646,41 @@ test "tensor prefix loan: eviction under a running request, and rows that nothin
         r.h.release(1);
         try r.h.bind(1, .{ .kv = &r.kv[0] });
         try testing.expect(!Hooks.restoreAt(&r.h, 1, snap, Snapshot.from(snap).ids.len).isOk());
+    }
+}
+
+// Bar: the state behind an answer is taken where the slot stands, also behind drafts that missed, and never elsewhere. The
+// next turn goes on in its rows, and so does one that parts from the answer inside it.
+test "tensor prefix loan: an answer's end is kept where the slot stands, and the next turn goes on in its rows" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(120, 1000);
+    const fork = chat[0..45].* ++ testIds(20, 5000);
+    for ([_]bool{ false, true }) |copies| {
+        var r = try Rig.init(copies);
+        defer r.deinit();
+        const first = try r.read(1, chat[0..40], null);
+        defer Hooks.free(&r.h, first);
+        try r.append(1, chat[40..50]);
+        // Two drafts missed: their rows lie in the buffer behind the kept ones.
+        try r.append(1, &.{ 7, 8 });
+        try r.kv[0].truncate(50, r.h.s);
+        try testing.expect(!Hooks.beginPrompt(&r.h, 1, .of(chat[0..50]), .{}, 49, true).isOk());
+        const tail = try r.end(1, chat[0..50]);
+        defer Hooks.free(&r.h, tail);
+        try testing.expectEqualSlices(u32, chat[0..50], Snapshot.from(tail).ids);
+        r.h.release(1);
+        try r.open(1, chat[0..90], tail);
+        try r.append(1, chat[50..89]);
+        try r.append(1, chat[89..90]);
+        try r.expectRows(1, chat[0..90]);
+        r.h.release(1);
+        try r.h.bind(2, .{ .kv = &r.kv[1] });
+        try testing.expect(Hooks.restoreAt(&r.h, 2, tail, 45).isOk());
+        try testing.expect(Hooks.beginPrompt(&r.h, 2, .of(&fork), .{}, 45, true).isOk());
+        r.settle(2);
+        try r.append(2, fork[45..64]);
+        try r.append(2, fork[64..]);
+        try r.expectRows(2, &fork);
+        r.h.release(2);
     }
 }
