@@ -458,17 +458,23 @@ test "pool spare: a buffer a little too large serves again, and what lies in it 
     defer capSet(cap);
     for ([_]i32{ 0, GROUP_SPARE }) |percent| {
         sw.store(percent, .monotonic);
+        // A command buffer holds its arrays until it is done: the round before's would come back behind the clear.
+        try mlx.check(mlx.mlx_synchronize(stream));
         try mlx.check(mlx.mlx_clear_cache());
+        if (heldMbForTest() != 0) return error.PoolNotEmpty;
         var old = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_arange(&old, 0, 1100 << 10, 1, .float32, stream));
         try mlx.check(mlx.mlx_array_eval(old));
         const first = mlx.mlx_array_data_float32(old);
+        try mlx.check(mlx.mlx_synchronize(stream));
         _ = mlx.mlx_array_free(old);
+        if (heldMbForTest() != 4) return error.BufferNotInPool;
         var cache = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_arange(&cache, 0, 1 << 20, 1, .float32, stream));
         try mlx.check(mlx.mlx_array_eval(cache));
         const at = mlx.mlx_array_data_float32(cache);
-        try testing.expectEqual(percent != 0, at == first);
+        try mlx.check(mlx.mlx_synchronize(stream));
+        if ((percent != 0) != (at == first)) return error.WrongBuffer;
         var row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row);
         try mlx.check(mlx.mlx_arange(&row, 0, 64, 1, .float32, stream));
@@ -477,7 +483,7 @@ test "pool spare: a buffer a little too large serves again, and what lies in it 
         try mlx.check(mlx.mlx_slice_update(&next, cache, row, &[_]c_int{128}, 1, &[_]c_int{192}, 1, &[_]c_int{1}, 1, stream));
         _ = mlx.mlx_array_free(cache);
         try mlx.check(mlx.mlx_array_eval(next));
-        try testing.expectEqual(at, mlx.mlx_array_data_float32(next));
+        if (at != mlx.mlx_array_data_float32(next)) return error.CopiedNotInPlace;
         try testing.expectEqual(@as(f32, 5), mlx.mlx_array_data_float32(next).?[133]);
         try testing.expectEqual(@as(f32, 127), mlx.mlx_array_data_float32(next).?[127]);
     }
