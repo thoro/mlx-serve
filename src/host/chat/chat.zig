@@ -131,6 +131,7 @@ test {
     _ = @import("serialize.zig");
     _ = @import("template/template.zig");
     _ = @import("template_load.zig");
+    _ = @import("tool_reminder.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");
     _ = @import("tools/gemma4.zig");

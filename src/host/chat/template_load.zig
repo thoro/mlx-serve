@@ -378,7 +378,11 @@ pub fn renderMarkedChat(
 ) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
+    const turns = if (chat_config.tool_reminder != null and tools_json != null)
+        try @import("tool_reminder.zig").apply(arena.allocator(), messages, chat_config.tool_reminder.?, chat_config.partSeparator())
+    else
+        messages;
+    const marked = try markUntrustedContent(arena.allocator(), tok, turns, chat_config);
     return renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
 }
 
@@ -529,6 +533,28 @@ test "formatChat: add_bos_token gives one BOS, also when the template writes its
         defer a.free(ids);
         try std.testing.expectEqual(@as(u32, 2000), ids[0]);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{2000}));
+    }
+}
+
+test "formatChat: a model's tool_reminder stands behind the tool results, only where the request has tools" {
+    const a = std.testing.allocator;
+    var tok = try radioTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .renders_tool_turn = true,
+        .tool_reminder = "after {step}",
+    };
+    const messages = [_]Message{ .{ .role = "user", .content = "go" }, .{ .role = "assistant", .content = "ok" }, .{ .role = "tool", .content = "42", .tool_call_id = "c" } };
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]";
+    for ([_]?[]const u8{ tools, null }) |t| {
+        const text = try renderMarkedChat(a, &tok, &messages, &config, t, null, false, null, false);
+        defer a.free(text);
+        try std.testing.expectEqual(t != null, std.mem.endsWith(u8, text, "[tool]42[user]after 1"));
     }
 }
 

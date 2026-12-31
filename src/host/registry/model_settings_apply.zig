@@ -30,6 +30,8 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
+    chat_config.tool_reminder = o.tool_reminder;
+    o.tool_reminder = null;
 }
 
 /// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
