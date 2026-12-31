@@ -7,6 +7,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
 const log = @import("../../../sdk/util/log.zig");
+const commitTakesRingTail = @import("../commit.zig").commitTakesRingTail;
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
 const io_util = @import("../../../sdk/util/io_util.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
@@ -1132,7 +1133,7 @@ pub fn initWithOptions(
     var ring_tail: ?KVCacheSnapshot = null;
     errdefer if (ring_tail) |*t| t.deinit();
     const tail_at: ?usize = if (ssm_checkpoints.items.len > 0) ssm_checkpoints.items[ssm_checkpoints.items.len - 1].pos else if (ctx.ssm_entries != null) 0 else null;
-    if (tail_at != 0) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
+    if (tail_at != 0 and commitTakesRingTail(xfm)) ring_tail = ctx.cache.ringTail(tail_at, xfm.s) catch |e| blk: {
         log.debug("[hot-cache] no ring tail: {s}\n", .{@errorName(e)});
         break :blk null;
     };

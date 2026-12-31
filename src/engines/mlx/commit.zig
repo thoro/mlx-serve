@@ -284,6 +284,12 @@ pub fn settleSlotCache(sch: *Scheduler, slot: *Slot, commit: bool) void {
     if (commit) commitSlotIfApplicable(sch, slot);
 }
 
+/// Whether `commitSlotIfApplicable` can take a prompt's ring rows (`Generator.takeRingTail`). Where a module or its host
+/// keeps the prompts' states it leaves at the binding, before it comes to them.
+pub fn commitTakesRingTail(xfm: *const transformer_mod.Transformer) bool {
+    return prefix_cache_mod.ModuleBinding.init(xfm) == null;
+}
+
 /// Phase A6: commit a successfully completed slot's KV cache to the hot
 /// prefix cache. Called from the inference thread BEFORE `markFinished`
 /// broadcasts, so the slot is still alive (the conn thread is blocked in
@@ -709,6 +715,35 @@ const DecodeEndFake = struct {
         .weights = &weights,
     };
 };
+
+test "commitTakesRingTail: not from a model whose prompt states a module or its host keeps, while it keeps them" {
+    var fake: DecodeEndFake = .{ .allocator = testing.allocator };
+    const Off = struct {
+        fn enabled(_: *anyopaque) callconv(.c) bool {
+            return false;
+        }
+        const hooks: plugin_abi.AuxHooks = blk: {
+            var h = DecodeEndFake.hooks;
+            h.enabled = &enabled;
+            break :blk h;
+        };
+        const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+        const table: plugin_abi.ModelTable = blk: {
+            var t = DecodeEndFake.table;
+            t.cache = &cache_hooks;
+            break :blk t;
+        };
+    };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = null;
+    try testing.expect(commitTakesRingTail(&xfm));
+    var off: plugin_driver.Bound = .{ .table = &Off.table, .model = &fake };
+    xfm.plugin = &off;
+    try testing.expect(commitTakesRingTail(&xfm));
+    var on: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+    xfm.plugin = &on;
+    try testing.expect(!commitTakesRingTail(&xfm));
+}
 
 test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpark stop, and length turns" {
     var prompt = [_]u32{ 1, 2, 3, 4 };
