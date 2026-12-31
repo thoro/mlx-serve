@@ -996,6 +996,14 @@ pub const Company = extern struct {
     /// at the same points with nothing outstanding on the link. A failed verdict ends the group.
     round: *const fn (ctx: ?*anyopaque) callconv(.c) Verdict,
     per_pass: bool = false,
+    /// Once between completed passes, in place of round. With the link drained on every rank, run the writers
+    /// if requested, then allow other slots to start. A Cancelled verdict stops only this prompt on every rank.
+    between: ?*const fn (ctx: ?*anyopaque, writers: bool) callconv(.c) Verdict = null,
+
+    pub fn betweenOf(c: *const Company) @FieldType(Company, "between") {
+        if (c.size < @offsetOf(Company, "between") + @sizeOf(@FieldType(Company, "between"))) return null;
+        return c.between;
+    }
 
     pub fn perPass(c: *const Company) bool {
         return c.size >= @offsetOf(Company, "per_pass") + @sizeOf(bool) and c.per_pass;
@@ -1806,6 +1814,13 @@ pub const ModelTable = extern struct {
     /// Hosts without the hook use `forward`. Read it through `forwardCompanyOf` so a shorter table stays valid.
     forward_company: ?*const fn (m: *anyopaque, f: *const Forward, company: *const Company, out: *ForwardOut) callconv(.c) Verdict = null,
 
+    /// The plugin can suspend a text prompt on its stack while other slots start, even without any writers.
+    admits_between: bool = false,
+
+    pub fn admitsBetween(t: *const ModelTable) bool {
+        return t.size >= @offsetOf(ModelTable, "admits_between") + @sizeOf(bool) and t.admits_between;
+    }
+
     pub fn forwardCompanyOf(t: *const ModelTable) @FieldType(ModelTable, "forward_company") {
         if (t.size < @offsetOf(ModelTable, "forward_company") + @sizeOf(@FieldType(ModelTable, "forward_company"))) return null;
         return t.forward_company;
@@ -2133,4 +2148,22 @@ test "abi plugin: forward_company requires the complete optional hook" {
     try testing.expect(table.forwardCompanyOf() == &Hook.run);
     table.forward_company = null;
     try testing.expect(table.forwardCompanyOf() == null);
+}
+
+test "abi plugin: admission between passes requires both complete extensions" {
+    const Call = struct {
+        fn run(_: ?*anyopaque, _: bool) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    var t: ModelTable = undefined;
+    t.admits_between = true;
+    t.size = @offsetOf(ModelTable, "admits_between");
+    try testing.expect(!t.admitsBetween());
+    t.size = @sizeOf(ModelTable);
+    try testing.expect(t.admitsBetween());
+    var c: Company = .{ .ctx = null, .decoding = 0, .round = undefined, .between = &Call.run };
+    try testing.expect(c.betweenOf() == &Call.run);
+    c.size = @sizeOf(Company) - 1;
+    try testing.expect(c.betweenOf() == null);
 }

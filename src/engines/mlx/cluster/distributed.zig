@@ -15,6 +15,7 @@ const status = @import("../../../host/status.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const Transformer = @import("../transformer.zig").Transformer;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const PassCompany = @import("../forward_ctx.zig").Company;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
@@ -3424,10 +3425,13 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward, decoding: u32) 
     self.exchanges += 1;
 }
 
-pub fn broadcastPluginTpOver(self: *Peer) !void {
+/// In the writer count of a multi-row step only. A single row carries a token there.
+pub const between_bit: u32 = 1 << 30;
+
+pub fn broadcastPluginTpOver(self: *Peer, end: PassCompany.End) !void {
     if (!self.ready) return error.DistWorkerLoadFailed;
     errdefer self.breakTensorLink();
-    try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_OVER, 0, 0, 0, 0, 0, 0, 0 }, &.{}, .{});
+    try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_OVER, @backingInt(end), 0, 0, 0, 0, 0, 0 }, &.{}, .{});
 }
 
 /// What a tensor rank drafts with, for its READY; 0 = nothing. The group drafts only if every rank says the same.
@@ -3605,6 +3609,8 @@ pub const TensorWorker = struct {
     steps: ?Steps = null,
     /// Such a step runs: the steps inside it continue the generations that are open.
     hosts: bool = false,
+    round_end: PassCompany.End = .done,
+    suspended: u32 = 0,
 
     pub const Steps = struct {
         ctx: *const anyopaque,
@@ -3651,6 +3657,7 @@ pub const TensorWorker = struct {
 
     /// New generations start with a singleton prompt or its restore. A delayed step cannot reopen a freed generation.
     pub fn state(self: *TensorWorker, gen: u32, pos: u32) !*State {
+        if (gen != 0 and gen == self.suspended) return error.DistBadMessage;
         if (self.states.getPtr(gen)) |st| return st;
         if (self.hosts or gen == 0 or pos != 0 or self.states.count() >= @max(self.limit, 1)) return error.DistBadMessage;
         if (gen != ForwardCtx.shell_slot and @as(i32, @bitCast(gen -% self.newest)) <= 0) return error.DistBadMessage;
@@ -3736,6 +3743,7 @@ pub const TensorWorker = struct {
             OP_PLUGIN_TP_SELECT, OP_PLUGIN_TP_FREE => {
                 if ((self.limit == 0 and self.prefix == null) or m[1] == 0) return error.DistBadMessage;
                 const gen: u32 = @bitCast(m[1]);
+                if (gen == self.suspended) return error.DistBadMessage;
                 if (m[0] == OP_PLUGIN_TP_SELECT) {
                     self.selected = gen;
                 } else {
@@ -3868,6 +3876,14 @@ pub const TensorWorker = struct {
         const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
         const logits = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
         const gen = self.selected;
+        const offered: u32 = if (rows > 1) @intCast(m[5]) else 0;
+        const between = offered & between_bit != 0;
+        if (between) {
+            if (self.hosts or self.suspended != 0 or self.limit < 2 or mode != .prefill or
+                self.bound.host_prefix != null or !self.bound.table.admitsBetween()) return error.DistBadMessage;
+            // Keep the outer cache handles and position stable through guest insertions.
+            try self.states.ensureTotalCapacity(self.allocator, self.limit);
+        }
         var slot = self.base;
         var off = &self.legacy_pos;
         if (self.limit != 0 or gen != 0) {
@@ -3894,8 +3910,12 @@ pub const TensorWorker = struct {
         self.verified = if (mode == .verify) rows else 0;
         const end = @as(usize, pos) + rows;
         const tok = [_]u32{@intCast(m[5])};
-        const company: abi.Company = .{ .decoding = @intCast(m[5]), .ctx = self, .round = &hostRound, .per_pass = true };
-        try self.call(&.{
+        const company: abi.Company = .{ .decoding = offered & ~between_bit, .ctx = self, .round = &hostRound, .per_pass = true, .between = if (between) &hostBetween else null };
+        if (between) self.suspended = gen;
+        defer if (between) {
+            self.suspended = 0;
+        };
+        self.call(&.{
             .mode = mode,
             .logits = logits,
             .want_hidden = logits == .none or self.head != null,
@@ -3909,19 +3929,41 @@ pub const TensorWorker = struct {
             .caches = .of(&.{slot.handle()}),
             .cache_ops = &cache_ops.ops,
             .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
-        }, if (rows > 1 and m[5] > 0) &company else null);
+        }, if (offered != 0) &company else null) catch |e| {
+            if (between and e == error.Cancelled) return;
+            return e;
+        };
         off.* = end;
     }
 
     /// `Company.round` on a worker: rank zero's steps up to the end of its round.
     fn hostRound(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
         const self: *TensorWorker = @ptrCast(@alignCast(ctx.?));
-        const steps = self.steps orelse return .refuse(.failed, "no steps inside a prompt's here");
+        const end = self.untilOver(false) catch |e| return .named(.failed, @errorName(e));
+        return if (end == .done) .ok else .refuse(.failed, "unexpected end of writers' round");
+    }
+
+    fn hostBetween(ctx: ?*anyopaque, writers: bool) callconv(.c) abi.Verdict {
+        const self: *TensorWorker = @ptrCast(@alignCast(ctx.?));
+        var end = self.untilOver(!writers) catch |e| return .named(.failed, @errorName(e));
+        if (writers and end == .pending) end = self.untilOver(true) catch |e| return .named(.failed, @errorName(e));
+        return switch (end) {
+            .done => .ok,
+            .cancelled => .named(.failed, "Cancelled"),
+            .pending => .refuse(.failed, "unexpected second guest window"),
+        };
+    }
+
+    fn untilOver(self: *TensorWorker, admit: bool) !PassCompany.End {
+        const steps = self.steps orelse return error.DistBadMessage;
+        if (admit and self.suspended == 0) return error.DistBadMessage;
         const outer = self.hosts;
-        self.hosts = true;
+        self.hosts = !admit;
         defer self.hosts = outer;
-        while (steps.next(steps.ctx, self) catch |e| return .named(.failed, @errorName(e))) {}
-        return if (self.n_open == 0) .ok else .refuse(.failed, "a round inside a prompt's step is still open");
+        self.round_end = .done;
+        while (try steps.next(steps.ctx, self)) {}
+        if (self.n_open != 0) return error.DistPeerDiverged;
+        return self.round_end;
     }
 
     /// Takes the recurrent layers back `dropped` rows. Only a verify files the states that allows.
@@ -4000,7 +4042,10 @@ fn serveStep(link: *const Link, worker: *TensorWorker, m: Msg, on_bell: bool) !v
 fn stepInside(ctx: *const anyopaque, worker: *TensorWorker) anyerror!bool {
     const link: *const Link = @ptrCast(@alignCast(ctx));
     const got = try recvStep(link);
-    if (got.m[0] == OP_PLUGIN_TP_OVER) return false;
+    if (got.m[0] == OP_PLUGIN_TP_OVER) {
+        worker.round_end = std.enums.fromInt(PassCompany.End, got.m[1]) orelse return error.DistBadMessage;
+        return false;
+    }
     try serveStep(link, worker, got.m, got.on_bell);
     return true;
 }
@@ -6765,6 +6810,7 @@ const HostingRank = struct {
     text: [96]u8 = undefined,
     len: usize = 0,
     legacy: bool = true,
+    passes: bool = false,
 
     fn note(r: *HostingRank, comptime fmt: []const u8, args: anytype) void {
         r.len += (std.fmt.bufPrint(r.text[r.len..], fmt, args) catch unreachable).len;
@@ -6782,7 +6828,14 @@ const HostingRank = struct {
     fn run(ctx: *anyopaque, f: *const abi.Forward, company: ?*const abi.Company, out: *abi.ForwardOut) abi.Verdict {
         const r: *HostingRank = @ptrCast(@alignCast(ctx));
         r.note("{d}@{d}", .{ f.rows, f.positions.slice()[0] });
-        if (company) |c| for (0..if (!r.legacy and c.perPass()) @as(usize, 2) else 1) |_| {
+        if (company) |c| if (r.passes and c.betweenOf() != null) {
+            for (0..2) |_| {
+                r.note("[", .{});
+                const v = c.betweenOf().?(c.ctx, c.decoding > 0);
+                if (!v.isOk()) return v;
+                r.note("]", .{});
+            }
+        } else for (0..if (!r.legacy and c.perPass()) @as(usize, 2) else 1) |_| {
             r.note("+{d}(", .{c.decoding});
             const v = c.round(c.ctx);
             if (!v.isOk()) return v;
@@ -6799,6 +6852,7 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     table.size = @sizeOf(abi.ModelTable);
     table.forward = &HostingRank.forward;
     table.forward_company = &HostingRank.withCompany;
+    table.admits_between = false;
     table.release_slot = null;
     table.name = .of("fixture");
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
@@ -6816,7 +6870,10 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
             if (q.at == q.pipe.n_ops) return error.WouldHang;
             const m = q.pipe.ops[q.at];
             q.at += 1;
-            if (m[0] == OP_PLUGIN_TP_OVER) return false;
+            if (m[0] == OP_PLUGIN_TP_OVER) {
+                w.round_end = std.enums.fromInt(PassCompany.End, m[1]) orelse return error.DistBadMessage;
+                return false;
+            }
             try w.take(q.pipe.link(1), m);
             return true;
         }
@@ -6831,9 +6888,9 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     xfm.plugin = &bound;
     defer xfm.plugin = null;
 
-    var caches: [3]KVCache = undefined;
-    var ctxs: [3]ForwardCtx = undefined;
-    var pos: [3]usize = @splat(0);
+    var caches: [5]KVCache = undefined;
+    var ctxs: [5]ForwardCtx = undefined;
+    var pos: [5]usize = @splat(0);
     for (&caches, &ctxs, &pos) |*c, *x, *p| {
         c.* = try KVCache.init(t.allocator, 0);
         x.* = .{ .cache = c, .moe_seq_offset = p, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
@@ -6844,6 +6901,20 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
         bound: *plugin_driver.Bound,
         ctxs: []ForwardCtx,
         fails: ?anyerror = null,
+
+        guest: ?*ForwardCtx = null,
+        cancel: bool = false,
+        fn between(ctx: *anyopaque, writers: bool, dst: *anyopaque, signal: PassCompany.Send) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            if (writers) {
+                try r.step(&r.ctxs[0], 1);
+                if (r.guest != null) try signal(dst, .pending);
+            }
+            if (r.guest) |g| try r.step(g, 2);
+            r.guest = null;
+            try signal(dst, if (r.cancel) .cancelled else .done);
+            if (r.cancel) return error.Cancelled;
+        }
 
         fn step(r: *@This(), ctx: *ForwardCtx, n: usize) !void {
             const row: [4]i32 = @splat(5);
@@ -6882,7 +6953,7 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     try Order.deliver(&steps, &worker);
     for (&ranks) |*r| try t.expectEqualStrings("3@04@3+2(1@21@2)1@7", r.said());
     try t.expect(others.fails == null and !worker.hosts);
-    for ([_]usize{ 3, 3, 8 }, &pos, &ctxs) |want, have, *c| {
+    for ([_]usize{ 3, 3, 8 }, pos[0..3], ctxs[0..3]) |want, have, *c| {
         try t.expectEqual(want, have);
         try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
     }
@@ -6893,7 +6964,7 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     try Order.deliver(&steps, &worker);
     for (&ranks) |*r| try t.expectEqualStrings("4@8+2(1@31@3)+2(1@41@4)", r.said());
     try t.expect(!worker.hosts and others.fails == null);
-    for ([_]usize{ 5, 5, 12 }, &pos, &ctxs) |want, have, *c| {
+    for ([_]usize{ 5, 5, 12 }, pos[0..3], ctxs[0..3]) |want, have, *c| {
         try t.expectEqual(want, have);
         try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
     }
@@ -6909,6 +6980,47 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     table.size = @sizeOf(abi.ModelTable);
     for (&ranks) |*r| try t.expectEqualStrings("2@122@14", r.said());
 
+    // Three passes on a nonzero prefix. An older plugin gets no offer when there are no writers.
+    host.tensor_slots = 5;
+    worker.limit = 5;
+    ctxs[2].company = .{ .decoding = 0, .ctx = &others, .round = &Round.run, .between = &Round.between };
+    for (&ranks) |*r| r.passes = true;
+    try others.step(&ctxs[2], 4);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("4@16", r.said());
+    table.admits_between = true;
+    others.guest = &ctxs[3];
+    try others.step(&ctxs[2], 4);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("4@20[2@0][]", r.said());
+    try t.expectEqual(2, worker.states.get(ctxs[3].plugin_slot).?.pos);
+    try t.expectEqual(24, worker.states.get(ctxs[2].plugin_slot).?.pos);
+
+    ctxs[2].company.?.decoding = 1;
+    others.guest = &ctxs[4];
+    try others.step(&ctxs[2], 4);
+    var ends: [3]i32 = undefined;
+    var n: usize = 0;
+    for (pipe.ops[0..pipe.n_ops]) |op| if (op[0] == OP_PLUGIN_TP_OVER) {
+        ends[n] = op[1];
+        n += 1;
+    };
+    try t.expectEqualSlices(i32, &.{ 1, 0, 0 }, ends[0..n]);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("4@24[1@52@0][1@6]", r.said());
+    for ([_]usize{ 7, 5, 28, 2, 2 }, &pos, &ctxs) |want, have, *c| {
+        try t.expectEqual(want, have);
+        try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
+    }
+    // Cancellation after a boundary leaves the peer ready for another slot.
+    others.cancel = true;
+    try t.expectError(error.Cancelled, others.step(&ctxs[2], 4));
+    try Order.deliver(&steps, &worker);
+    try others.step(&ctxs[3], 1);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("4@28[1@71@2", r.said());
+    try t.expect(!worker.hosts and host.ready);
+    ctxs[2].company.?.between = null;
     // A worker that never hears the end fails the step, as does one that is told to open another generation inside it.
     try others.step(&ctxs[2], 2);
     pipe.n_ops -= 1;

@@ -1700,10 +1700,15 @@ fn forwardOne(b: *const Bound, f: *const abi.Forward, out: *abi.ForwardOut, offe
 }
 
 pub fn callTensorWithCompany(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array, offered: ?*const abi.Company) !void {
-    if (peer) |p| try distributed.broadcastPluginTpStep(p, f, if (offered) |c| c.decoding else 0);
+    const between = if (offered) |c| c.betweenOf() != null else false;
+    const decoding = if (offered) |c| c.decoding else 0;
+    if (peer) |p| try distributed.broadcastPluginTpStep(p, f, if (between) decoding | distributed.between_bit else decoding);
     if (b.host_prefix) |h| if (f.slots.len == 1) h.reach(f.slots.slice()[0], @ptrCast(@alignCast(f.caches.slice()[0].?)), f.positions.slice()[0]);
-    // The workers are in this step now: a failure here can strand them in a collective.
-    errdefer if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
+    // A synchronized cancellation left the worker ready for the next command.
+    var synced_cancel = false;
+    errdefer if (!synced_cancel) {
+        if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
+    };
     var step = f.*;
     var past: HostPrefix.Fold = undefined;
     const folded = if (b.host_prefix) |h| h.folds and f.slots.len == 1 and h.fold(&step, &past) else false;
@@ -1711,6 +1716,10 @@ pub fn callTensorWithCompany(b: *const Bound, peer: ?*distributed.Peer, f: *cons
     if (folded) b.host_prefix.?.keep(&past, v.isOk());
     if (!v.isOk()) {
         freeOut(out, captured);
+        if (between and std.mem.eql(u8, v.why.slice(), "Cancelled")) {
+            synced_cancel = true;
+            return error.Cancelled;
+        }
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
@@ -1902,9 +1911,11 @@ const Company = struct {
 
     fn offer(c: *Company, table: *const abi.ModelTable, f: *const abi.Forward) ?*const abi.Company {
         const others = c.ctx.company orelse return null;
-        if (others.decoding == 0 or f.mode != .prefill or f.rows <= 1 or f.media.ctx != null or table.forwardCompanyOf() == null) return null;
+        if (f.mode != .prefill or f.rows <= 1 or f.media.ctx != null or table.forwardCompanyOf() == null) return null;
         if (c.peer) |p| if (!p.canHostRound()) return null;
-        c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round, .per_pass = true };
+        const admit = others.between != null and table.admitsBetween() and c.peer != null and c.peer.?.tensor_slots > 1;
+        if (!admit and others.decoding == 0) return null;
+        c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round, .per_pass = true, .between = if (admit) &between else null };
         return &c.table;
     }
 
@@ -1912,10 +1923,22 @@ const Company = struct {
         const c: *Company = @ptrCast(@alignCast(ctx.?));
         const others = c.ctx.company.?;
         others.round(others.ctx);
-        // The round's own forwards took the place of this one.
-        intree.enter(c.ctx);
-        if (c.peer) |p| distributed.broadcastPluginTpOver(p) catch |e| return .named(.failed, @errorName(e));
+        send(c, .done) catch |e| return .named(.failed, @errorName(e));
         return .ok;
+    }
+
+    fn between(ctx: ?*anyopaque, writers: bool) callconv(.c) abi.Verdict {
+        const c: *Company = @ptrCast(@alignCast(ctx.?));
+        const others = c.ctx.company.?;
+        others.between.?(others.ctx, writers, c, &send) catch |e| return .named(.failed, @errorName(e));
+        return .ok;
+    }
+
+    fn send(ctx: *anyopaque, end: @import("../forward_ctx.zig").Company.End) !void {
+        const c: *Company = @ptrCast(@alignCast(ctx));
+        // The nested forwards took the place of this one.
+        intree.enter(c.ctx);
+        if (c.peer) |p| try distributed.broadcastPluginTpOver(p, end);
     }
 };
 

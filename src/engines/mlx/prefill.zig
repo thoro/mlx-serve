@@ -948,7 +948,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
             .has_company = (live_decoding + streams) > 0,
-            .company = @import("prefill_interleave.zig").companyOf(sch, live_decoding),
+            .company = @import("prefill_interleave.zig").promptCompany(&interleave_ctx, live_decoding),
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }

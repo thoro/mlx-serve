@@ -697,6 +697,48 @@ pub fn companyOf(sch: *Scheduler, n: usize) ?@import("forward_ctx.zig").Company 
     return .{ .decoding = @intCast(n), .ctx = sch, .round = &tick.round };
 }
 
+const PassCompany = @import("forward_ctx.zig").Company;
+
+pub fn promptCompany(ic: *InterleaveCtx, n: usize) ?PassCompany {
+    const sch = ic.sch;
+    if (!scheduler_mod.boundary_admit or prefillDecodeShare() != 0 or sch.boundary_depth != 0 or slotSingleFlight(sch.no_batched_decode, ic.slot))
+        return companyOf(sch, n);
+    return .{ .decoding = @intCast(n), .ctx = ic, .round = &passRound, .between = &betweenPasses };
+}
+
+fn passRound(ctx: *anyopaque) void {
+    const ic: *InterleaveCtx = @ptrCast(@alignCast(ctx));
+    _ = interleaveDecodeTick(ic.sch);
+}
+
+fn betweenPasses(ctx: *anyopaque, writers: bool, dst: *anyopaque, send: PassCompany.Send) anyerror!void {
+    const ic: *InterleaveCtx = @ptrCast(@alignCast(ctx));
+    try passBoundary(ic, writers, dst, send, prefillAdmitted);
+}
+
+/// The writers' end opens the guest window only when something is waiting. Without writers
+/// the worker is already listening for guests. A single end closes an empty window either way.
+fn passBoundary(ic: *InterleaveCtx, writers: bool, dst: *anyopaque, send: PassCompany.Send, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) !void {
+    const sch = ic.sch;
+    var budget = openBoundary(ic, ic.chunk_sw.read(), 0);
+    var sw = io_util.Stopwatch.init(sch.io);
+    defer {
+        ic.decode_ns +|= sw.read();
+        ic.chunk_sw.reset();
+    }
+    if (writers) passRound(ic);
+    sch.queue_mu.lockUncancelable(sch.io);
+    const pending = sch.pending.items.len != 0 and !ic.slot.cancelled.load(.acquire);
+    sch.queue_mu.unlock(sch.io);
+    if (pending) {
+        if (writers) try send(dst, .pending);
+        _ = admitSmallAtBoundary(ic, 0, &budget, prefill);
+    }
+    const stop = ic.slot.cancelled.load(.acquire);
+    try send(dst, if (stop) .cancelled else .done);
+    if (stop) return error.Cancelled;
+}
+
 // ── tests ──
 
 test "module disk tiers never arm or execute KV prefill write-through" {
@@ -1354,4 +1396,36 @@ test "interleaveTicksFor: decode keeps a quarter of wall time across a slow chun
     try testing.expectEqual(@as(u32, 2), interleaveTicksFor(300 * ms, 50 * ms));
     try testing.expectEqual(@as(u32, 1), interleaveTicksFor(100 * ms, 80 * ms));
     try testing.expectEqual(@as(u32, 1), interleaveTicksFor(8000 * ms, 0));
+}
+
+test "boundary admission: a plugin pass with no writers can admit, hold or cancel" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    scheduler_mod.prefill_decode_share = 0;
+    var ic = f.outer();
+    scheduler_mod.boundary_admit = false;
+    try testing.expect(promptCompany(&ic, 0) == null);
+    scheduler_mod.boundary_admit = true;
+    try testing.expect(promptCompany(&ic, 0).?.between != null);
+    const Check = struct {
+        fn hold(_: *Scheduler, _: *Slot) AdmitOutcome {
+            return .held;
+        }
+        fn send(ctx: *anyopaque, end: PassCompany.End) !void {
+            const e: *PassCompany.End = @ptrCast(@alignCast(ctx));
+            e.* = end;
+        }
+    };
+    var end: PassCompany.End = .pending;
+    const guest = f.slot(20, false);
+    try f.pend(guest);
+    try passBoundary(&ic, false, &end, Check.send, Check.hold);
+    try testing.expect(end == .done and guest == f.sch.pending.items[0] and guest.in_pass.load(.acquire) == 0);
+    try passBoundary(&ic, false, &end, Check.send, FakePrefill.prefill);
+    try testing.expectEqual(1, FakePrefill.n);
+    try testing.expect(ic.decode_ns >= BoundaryFixture.chunk_ns);
+    ic.slot.cancelled.store(true, .release);
+    try testing.expectError(error.Cancelled, passBoundary(&ic, false, &end, Check.send, FakePrefill.prefill));
+    try testing.expect(end == .cancelled);
 }

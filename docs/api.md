@@ -92,8 +92,9 @@ prompt has read for as long as the priority requests it already hosted plus this
 tokens): the long prompt keeps at least half its speed, and a shorter one never hosts it. A small request arriving
 meanwhile waits for it, up to about eight chunks. Other header values give normal priority.
 `--prefill-decode-share 0` disables admission between chunks unless `--boundary-admit` is set. At zero share the
-1024-token limit applies even to high priority requests. A plugin that reads the whole prompt in one call exposes
-no chunk boundaries to the scheduler.
+1024-token limit applies even to high priority requests. A plugin that reads the whole prompt in one call
+must offer its own boundaries. On a DeepSeek tensor pair with matching support, another text prompt can
+start between passes even when nobody is generating a reply. Both Macs must run the same server build.
 
 ### Prefill progress (`return_progress`)
 

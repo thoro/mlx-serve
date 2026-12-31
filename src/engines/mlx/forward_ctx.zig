@@ -53,6 +53,10 @@ pub const Company = struct {
     decoding: u32,
     ctx: *anyopaque,
     round: *const fn (ctx: *anyopaque) void,
+    between: ?*const fn (*anyopaque, bool, *anyopaque, Send) anyerror!void = null,
+
+    pub const End = enum(i32) { done, pending, cancelled };
+    pub const Send = *const fn (*anyopaque, End) anyerror!void;
 };
 
 pub const ForwardCtx = struct {
