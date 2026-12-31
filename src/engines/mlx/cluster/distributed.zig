@@ -235,6 +235,23 @@ pub const Shard = @import("../../../sdk/weights/shard.zig").Shard;
 
 pub const headOnly = @import("../../../sdk/weights/shard.zig").headOnly;
 
+/// How a pair sums bf16 (mlx-jaccl-dec-sums.patch and mlx-jaccl-sum-pieces.patch; the same words): exact last posts, one
+/// copy, both cables from 256 KiB, and there pieces of 64 KiB up to 12 MiB a sum, 512 KiB above. Both ranks must cut
+/// alike, so other values need another mark in `wire/`.
+const pair_sums = [_][2][:0]const u8{
+    .{ "JACCL_MESH_REDUCE_TAIL", "1" },
+    .{ "JACCL_MESH_REDUCE_FEWER_COPIES", "1" },
+    .{ "JACCL_MESH_MULTI_WIRE_MIN_BYTES", "262144" },
+    .{ "JACCL_MESH_SMALL_CHUNK_MAX_BYTES", "12582912" },
+};
+
+/// Sets `pair_sums` for MLX, which reads them once, when the group forms. A value set at launch stays.
+fn pairSumDefaults() void {
+    for (pair_sums) |d| {
+        if (env.byName(d[0].ptr) == null) _ = env.setForeign(d[0].ptr, d[1].ptr);
+    }
+}
+
 pub const Link = struct {
     group: mlx.mlx_distributed_group,
     rank: u32,
@@ -271,10 +288,7 @@ pub const Link = struct {
         _ = env.setForeign("MLX_RANK", try std.fmt.bufPrintSentinel(&rank_buf, "{d}", .{cfg.rank}, 0));
         _ = env.setForeign("MLX_JACCL_COORDINATOR", try jacclCoordinator(cfg, &coord_buf));
         _ = env.setForeign("MLX_IBV_DEVICES", path);
-        // A pair's bf16 sums: exact last posts, one copy, both cables from 256 KiB (mlx-jaccl-dec-sums.patch; the same words). A value set at launch stays.
-        for ([_][2][:0]const u8{ .{ "JACCL_MESH_REDUCE_TAIL", "1" }, .{ "JACCL_MESH_REDUCE_FEWER_COPIES", "1" }, .{ "JACCL_MESH_MULTI_WIRE_MIN_BYTES", "262144" } }) |d| {
-            if (env.byName(d[0].ptr) == null) _ = env.setForeign(d[0].ptr, d[1].ptr);
-        }
+        pairSumDefaults();
         log.info("[dist] joining as rank {d}/{d} via {s}, coordinator {s}\n", .{ cfg.rank, cfg.size, cfg.device, cfg.coordinator });
         // Rank 0 files each worker's bell, by the rank it names, while the group forms. A worker dials its bell
         // before JACCL, so a rank with no bell has not started: the join names it.
@@ -4604,6 +4618,21 @@ fn workerArgs(args: []const []const u8, out: [][]const u8) []const []const u8 {
     out[args.len] = "--rank";
     out[args.len + 1] = "1";
     return out[0 .. args.len + 2];
+}
+
+test "dist: a pair's sums get their settings, and one named at launch stays" {
+    const t = std.testing;
+    for (pair_sums) |d| env.unsetForeign(d[0].ptr);
+    defer for (pair_sums) |d| env.unsetForeign(d[0].ptr);
+    pairSumDefaults();
+    for (pair_sums) |d| try t.expectEqualStrings(d[1], std.mem.span(env.byName(d[0].ptr).?));
+    const off = "JACCL_MESH_SMALL_CHUNK_MAX_BYTES";
+    try t.expect(env.setForeign(off, "0"));
+    pairSumDefaults();
+    for (pair_sums) |d| {
+        const want: []const u8 = if (std.mem.eql(u8, d[0], off)) "0" else d[1];
+        try t.expectEqualStrings(want, std.mem.span(env.byName(d[0].ptr).?));
+    }
 }
 
 test "deviceMatrixJson: each row names the local device, the diagonal is null" {

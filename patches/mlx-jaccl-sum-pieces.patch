@@ -1,0 +1,253 @@
+A pair's bf16 sums over both cables go in pieces of 64 KiB, two under way, up to
+JACCL_MESH_SMALL_CHUNK_MAX_BYTES a sum, and in pieces of 512 KiB above it. The
+words are the same. Off unless the variable is set; a size that
+JACCL_MESH_MAX_REDUCE_CHUNK_BYTES names holds for every sum. The bytes of the
+whole sum decide, so both ranks cut alike. A pair whose ranks have different
+settings for their sums does not form: before, one rank waited for the other.
+
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+index 19591ae..6b23011 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+@@ -57,6 +57,7 @@ MeshGroup::MeshGroup(
+         scatter_buffers_[w],
+         n_wires_);
+   }
++  agree_on_sums();
+ }
+ 
+ MeshGroup::~MeshGroup() {
+@@ -344,14 +345,20 @@ int64_t env_number(const char* name, int64_t fallback, int64_t min, int64_t max)
+   return value;
+ }
+ 
+-const PairSumOptions& pair_sum_options() {
+-  static const PairSumOptions options = [] {
++} // namespace
++
++PairSumOptions& pair_sum_options() {
++  static PairSumOptions options = [] {
+     PairSumOptions o;
+     o.chunk_cap = env_number("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES", o.chunk_cap,
+                              FRAME_SIZE, MAX_BUFFER_SIZE);
+     if ((o.chunk_cap & (o.chunk_cap - 1)) != 0) {
+       throw std::invalid_argument("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES must be a power of two");
+     }
++    // A piece size that somebody names holds for every sum.
++    if (!std::getenv("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES")) {
++      o.small_chunk_max = env_number("JACCL_MESH_SMALL_CHUNK_MAX_BYTES", 0, 0, INT64_MAX);
++    }
+     o.multi_wire_min = env_number("JACCL_MESH_MULTI_WIRE_MIN_BYTES",
+                                   o.multi_wire_min, 1, INT64_MAX);
+     o.multi_wire_max = env_number("JACCL_MESH_MULTI_WIRE_MAX_BYTES",
+@@ -359,12 +366,13 @@ const PairSumOptions& pair_sum_options() {
+     o.short_tail = env_number("JACCL_MESH_REDUCE_TAIL", 0, 0, 1);
+     o.fewer_copies = env_number("JACCL_MESH_REDUCE_FEWER_COPIES", 0, 0, 1);
+     if (o.short_tail || o.fewer_copies || o.chunk_cap != MAX_BUFFER_SIZE ||
++        o.small_chunk_max != 0 ||
+         o.multi_wire_min != MESH_MULTI_WIRE_MIN_BYTES ||
+         o.multi_wire_max != PairSumOptions{}.multi_wire_max) {
+       std::fprintf(stderr, "[jaccl] bf16 pair sum: tail=%d fewer_copies=%d "
+-                   "chunk_cap=%zu multi_wire_min=%zu multi_wire_max=%zu\n",
++                   "chunk_cap=%zu small_chunk_max=%zu multi_wire_min=%zu multi_wire_max=%zu\n",
+                    o.short_tail, o.fewer_copies,
+-                   static_cast<size_t>(o.chunk_cap), o.multi_wire_min,
++                   static_cast<size_t>(o.chunk_cap), o.small_chunk_max, o.multi_wire_min,
+                    o.multi_wire_max);
+     }
+     return o;
+@@ -372,7 +380,25 @@ const PairSumOptions& pair_sum_options() {
+   return options;
+ }
+ 
+-} // namespace
++// All that decides which way a pair's sum goes and how it is cut.
++struct PairSettings {
++  int64_t v[7];
++  static PairSettings here() {
++    const PairSumOptions& o = pair_sum_options();
++    return {{supports_large_rdma_buffers(), static_cast<int64_t>(o.multi_wire_min), static_cast<int64_t>(o.multi_wire_max),
++             o.chunk_cap, static_cast<int64_t>(o.small_chunk_max), o.short_tail, o.fewer_copies}};
++  }
++};
++
++void MeshGroup::agree_on_sums() {
++  if (size_ != 2) return;
++  const auto all = side_channel_.all_gather(PairSettings::here());
++  if (!std::ranges::equal(all[0].v, all[1].v)) {
++    throw std::runtime_error(
++        "[jaccl] The two ranks would cut a sum in different ways: give both the same JACCL_MESH_* variables, and the "
++        "same side of macOS 26.3.");
++  }
++}
+ 
+ template <typename T, typename ReduceOp>
+ void MeshGroup::all_reduce(
+@@ -385,7 +411,13 @@ void MeshGroup::all_reduce(
+   int64_t count = n_bytes / sizeof(T);
+   PairSumOptions options;
+   if constexpr (std::is_same_v<ReduceOp, SumOp<bfloat16_t>>) {
+-    if (size_ == 2) options = pair_sum_options();
++    if (size_ == 2) {
++      options = pair_sum_options();
++      // By the whole sum's bytes, which both ranks know: they must cut alike.
++      if (n_bytes >= options.multi_wire_min && n_bytes <= options.small_chunk_max) {
++        options.chunk_cap = SMALL_CHUNK;
++      }
++    }
+   }
+   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
+     size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+index 845574d..877dbfc 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
+@@ -10,6 +10,9 @@
+ 
+ namespace jaccl {
+ 
++// Set for a whole process by the environment; the tests change them between sums, on both ranks alike.
++PairSumOptions& pair_sum_options();
++
+ /**
+  * The JACCL communication group for a fully connected mesh. We expect one or
+  * more connections per peer and it should be the lowest latency communication
+@@ -94,6 +97,9 @@ class MeshGroup : public Group {
+    */
+   void allocate_buffers();
+ 
++  /** Throws on both ranks of a pair if their settings differ: a rank must not wait for bytes that the other never sends. */
++  void agree_on_sums();
++
+   int rank_;
+   int size_;
+   int n_wires_;
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+index b080d1e..d325fad 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+@@ -27,10 +27,14 @@ static_assert(
+ 
+ namespace jaccl {
+ 
++constexpr int64_t SMALL_CHUNK = 64 * 1024;
++
+ struct PairSumOptions {
+   size_t multi_wire_min = MESH_MULTI_WIRE_MIN_BYTES;
+   size_t multi_wire_max = INT64_MAX;
+   int64_t chunk_cap = MAX_BUFFER_SIZE;
++  // Sums over both cables up to this size go in pieces of SMALL_CHUNK bytes.
++  size_t small_chunk_max = 0;
+   bool short_tail = false;
+   bool fewer_copies = false;
+ };
+diff --git a/tests/jaccl_tests.cpp b/tests/jaccl_tests.cpp
+index bc3d16b..2a99477 100644
+--- a/tests/jaccl_tests.cpp
++++ b/tests/jaccl_tests.cpp
+@@ -30,6 +30,7 @@
+ #include <unistd.h>
+ #include <jaccl/jaccl.h>
+ #include <jaccl/keep_awake.h>
++#include <jaccl/mesh.h>
+ #include <jaccl/mesh_impl.h>
+ #include <jaccl/rdma.h>
+ #include <jaccl/reduction_ops.h>
+@@ -1326,7 +1327,8 @@ TEST_CASE("JACCL decode pair replay") {
+     return text ? std::stoull(text) : fallback;
+   };
+   const bool tail = setting("JACCL_MESH_REDUCE_TAIL", 0);
+-  const size_t cap = setting("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES", 512 * 1024);
++  const size_t named = setting("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES", 512 * 1024);
++  const size_t small = std::getenv("JACCL_MESH_MAX_REDUCE_CHUNK_BYTES") ? 0 : setting("JACCL_MESH_SMALL_CHUNK_MAX_BYTES", 0);
+   const size_t compiled = MESH_MULTI_WIRE_MIN_BYTES;
+   const size_t threshold = setting("JACCL_MESH_MULTI_WIRE_MIN_BYTES", compiled);
+   const size_t limit = setting("JACCL_MESH_MULTI_WIRE_MAX_BYTES", SIZE_MAX);
+@@ -1335,6 +1337,7 @@ TEST_CASE("JACCL decode pair replay") {
+     // The extra odd word makes unequal wire slices and sub-cacheline tails.
+     size_t count = kib * 512 + (kib == 581);
+     size_t bytes = count * sizeof(B);
++    const size_t cap = bytes >= threshold && bytes <= small ? 64 * 1024 : named;
+     std::vector<B> a(count, 0.f), b(count, 0.f);
+     uint32_t rng = 7331;
+     auto word = [&]() {
+@@ -1753,3 +1756,79 @@ TEST_CASE("JACCL keep awake: a group goes while messages are open") {
+   CHECK_EQ(p.fabric.active_mrs.load(), 0);
+   CHECK_EQ(p.fabric.dereg_while_qp_alive.load(), 0);
+ }
++
++namespace {
++
++const std::vector<std::vector<std::vector<std::string>>> two_cables = {
++    {{}, {"fake_rdma_0", "fake_rdma_1"}},
++    {{"fake_rdma_2", "fake_rdma_3"}, {}}};
++
++} // namespace
++
++TEST_CASE("test jaccl a pair's sum takes small pieces up to a size and large ones above") {
++  FakeRDMAFabric fabric;
++  auto [g0, g1] = make_groups(fabric, two_cables, false);
++  const auto before = jaccl::pair_sum_options();
++  using B = jaccl::bfloat16_t;
++  constexpr size_t K = 1024, from = 256 * K, most = 12 * K * K;
++  for (bool copies : {false, true}) {
++    // Without short tails a cable's last piece goes out whole, so the bytes sent show how large the pieces are.
++    jaccl::pair_sum_options() = {.multi_wire_min = from, .small_chunk_max = most, .fewer_copies = copies};
++    for (size_t bytes : {from - 2, from, from + 2, 672 * K, 3000 * K + 6, most - 2, most, most + 2, size_t(20480 * K)}) {
++      const size_t count = bytes / 2, wires = bytes >= from ? 2 : 1;
++      std::vector<B> a(count, 0.f), b(count, 0.f);
++      uint32_t rng = 7331;
++      auto word = [&] { return (((rng = 1664525u * rng + 1013904223u) >> 16) & 0x83ff) | 0x3c00; };
++      for (size_t i = 0; i < count; i++) {
++        a[i].bits_ = word();
++        b[i].bits_ = word();
++      }
++      auto want = a;
++      jaccl::SumOp<B>{}(b.data(), want.data(), count);
++      const size_t piece = !supports_large_rdma_buffers() ? 4 * K : wires == 2 && bytes <= most ? 64 * K : 512 * K;
++      const size_t first = (count + wires - 1) / wires;
++      for (bool donate : {false, true}) {
++        CAPTURE(bytes);
++        fabric.delay_send_cqe = donate;
++        auto x = a, y = b;
++        std::vector<B> o0(count, 0.f), o1(count, 0.f);
++        for (auto& sent : fabric.sent_bytes) sent = 0;
++        auto* to0 = donate ? x.data() : o0.data();
++        auto* to1 = donate ? y.data() : o1.data();
++        run_ranks(2, [&](int r) {
++          if (r == 0) g0->all_sum(x.data(), to0, bytes, jaccl::BFloat16);
++          else g1->all_sum(y.data(), to1, bytes, jaccl::BFloat16);
++        });
++        CHECK_EQ(std::memcmp(want.data(), to0, bytes), 0);
++        CHECK_EQ(std::memcmp(want.data(), to1, bytes), 0);
++        for (size_t w = 0; w < 2; w++) {
++          const size_t useful = (w == 0 ? first : count - first) * 2;
++          const size_t cut = useful == 0 ? 1 : std::min(piece, std::max(std::bit_floor(useful), 4 * K));
++          CHECK_EQ(fabric.sent_bytes[w].load(), (useful + cut - 1) / cut * cut);
++          CHECK_EQ(fabric.sent_bytes[w + 2].load(), (useful + cut - 1) / cut * cut);
++        }
++      }
++    }
++  }
++  jaccl::pair_sum_options() = before;
++  CHECK_EQ(fabric.size_mismatches.load(), 0);
++}
++
++TEST_CASE("test jaccl two ranks with different settings for their sums do not form a pair") {
++  for (bool differ : {false, true}) {
++    FakeRDMAFabric fabric;
++    auto factory = fabric.make_all_gather_factory();
++    // What a rank sees of the settings, the only exchange of this size: rank 1's first number is another one.
++    auto join = [&](int rank) {
++      auto inner = factory(rank, 2);
++      return jaccl::init(jaccl::Config().set_rank(rank).set_devices(two_cables).set_all_gather(
++          [inner, differ](const char* src, char* dst, size_t n) {
++            inner(src, dst, n);
++            if (differ && n == 7 * sizeof(int64_t)) dst[n] ^= 1;
++          }), true);
++    };
++    auto [t0, t1] = both_throw([&] { join(0); }, [&] { join(1); });
++    CHECK_EQ(t0, differ);
++    CHECK_EQ(t1, differ);
++  }
++}
