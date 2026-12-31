@@ -1145,6 +1145,9 @@ fn settleServedContext(params: anytype, prior: served_context.ServedContext, mod
     if (!remembered and !params.config.caps().streamed_weights) {
         const epoch = params.entry.served.epoch;
         params.entry.served = .{ .epoch = epoch };
+        // The config points to the record just emptied, and the sizers read one without a source as "no context set": they would price a prompt
+        // pass for the model's maximum in place of `--ctx-size`.
+        params.config.served = null;
     }
     try decideServedContext(params, model_bytes, declined);
 }
@@ -1487,6 +1490,48 @@ test "settleServedContext: a streamed bank keeps the grant its load confirmed" {
     try decideServedContext(params, 0, false);
     entry.served = served_context.confirm(entry.served, 262_144, "bank rows");
     try settleServedContext(params, prior, 0, false);
+    try testing.expectEqual(@as(?u32, 262_144), entry.served.advertised());
+}
+
+// Bar: the post-load sizing prices a model's own prompt passes for the context the launch set, as the one before the weights did.
+test "settleServedContext: a model's prompt passes are sized for the launch's context after the load too" {
+    const flag = &@import("../../host/http/server.zig").serverState().server_config.max_context_size;
+    const saved = flag.*;
+    defer flag.* = saved;
+    flag.* = 262_144;
+    const abi = @import("../../abi/plugin.zig");
+    const T = struct {
+        var context: u64 = 0;
+        fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
+            return 0;
+        }
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            out.* = .{ .prefill_bytes = &prefill };
+        }
+        fn widest(_: *const abi.Parsed, _: u64, c: u64, _: u32, ladder: u32) callconv(.c) u32 {
+            context = c;
+            return ladder;
+        }
+        fn chunk(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
+            return pinned;
+        }
+    };
+    const hooks: abi.PassHooks = .{ .widest = &T.widest, .chunk = &T.chunk };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = &T.bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = &.{}, .passes = &hooks };
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    binding.parsed.shell.context_cap = 1_048_576;
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    var entry: struct { served: served_context.ServedContext = .{}, path: []const u8 = "/m/pair", id: []const u8 = "pair" } = .{};
+    const params = .{ .config = &config, .entry = &entry };
+
+    const prior = entry.served;
+    try decideServedContext(params, 0, false);
+    try testing.expectEqual(@as(u64, 262_144), T.context);
+    // As the load does once the weights are resident.
+    T.context = 0;
+    config.pinned_prefill_chunk = 0;
+    try settleServedContext(params, prior, 0, false);
+    try testing.expectEqual(@as(u64, 262_144), T.context);
     try testing.expectEqual(@as(?u32, 262_144), entry.served.advertised());
 }
 
