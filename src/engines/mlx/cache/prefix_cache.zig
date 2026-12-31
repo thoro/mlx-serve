@@ -2379,10 +2379,12 @@ pub const HotPrefixCache = struct {
         return cp.pos;
     }
 
-    /// `peekMatchedTokens` among the entries a plugin owns, those that restore whole.
+    /// `peekMatchedTokens` among the entries a plugin owns: those that restore whole, and the host's own KV cut to
+    /// the prompt. A plugin may refuse a cut.
     pub fn peekModuleTokens(self: *const HotPrefixCache, binding: ModuleBinding, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
         if (!self.ram_enabled or self.max_entries == 0) return 0;
-        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, &.{}, quant_config, false, null, .{ .binding = binding, .media_rows = null, .cuts = false }) orelse return 0;
+        const cuts = if (binding.xfm.plugin) |p| p.host_prefix != null else false;
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, &.{}, quant_config, false, null, .{ .binding = binding, .media_rows = null, .cuts = cuts }) orelse return 0;
         return m.shared;
     }
 

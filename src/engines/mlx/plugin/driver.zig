@@ -4053,7 +4053,9 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
                 settle.release(&h.r.xs[0], &h.slot.ctx);
             }
             // A recurrent state stands only where it was taken.
-            try t.expectEqual(@as(usize, if (warm and !recurrent) 12 else 0), try h.read(&other, &hc));
+            const shared: usize = if (warm and !recurrent) 12 else 0;
+            if (!recurrent) try t.expectEqual(shared, hc.peekModuleTokens(PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?, &other, false, .dense));
+            try t.expectEqual(shared, try h.read(&other, &hc));
             answer.* = h.answers();
             settle.release(&h.r.xs[0], &h.slot.ctx);
             // The cut left the saved prompt whole.
