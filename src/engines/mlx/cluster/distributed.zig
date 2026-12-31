@@ -6910,7 +6910,8 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
                 try r.step(&r.ctxs[0], 1);
                 if (r.guest != null) try signal(dst, .pending);
             }
-            if (r.guest) |g| try r.step(g, 2);
+            // A guest's prompt, then the round that takes its first token out.
+            if (r.guest) |g| for ([_]usize{ 2, 1 }) |n| try r.step(g, n);
             r.guest = null;
             try signal(dst, if (r.cancel) .cancelled else .done);
             if (r.cancel) return error.Cancelled;
@@ -6992,8 +6993,8 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     others.guest = &ctxs[3];
     try others.step(&ctxs[2], 4);
     try Order.deliver(&steps, &worker);
-    for (&ranks) |*r| try t.expectEqualStrings("4@20[2@0][]", r.said());
-    try t.expectEqual(2, worker.states.get(ctxs[3].plugin_slot).?.pos);
+    for (&ranks) |*r| try t.expectEqualStrings("4@20[2@01@2][]", r.said());
+    try t.expectEqual(3, worker.states.get(ctxs[3].plugin_slot).?.pos);
     try t.expectEqual(24, worker.states.get(ctxs[2].plugin_slot).?.pos);
 
     ctxs[2].company.?.decoding = 1;
@@ -7007,8 +7008,8 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     };
     try t.expectEqualSlices(i32, &.{ 1, 0, 0 }, ends[0..n]);
     try Order.deliver(&steps, &worker);
-    for (&ranks) |*r| try t.expectEqualStrings("4@24[1@52@0][1@6]", r.said());
-    for ([_]usize{ 7, 5, 28, 2, 2 }, &pos, &ctxs) |want, have, *c| {
+    for (&ranks) |*r| try t.expectEqualStrings("4@24[1@52@01@2][1@6]", r.said());
+    for ([_]usize{ 7, 5, 28, 3, 3 }, &pos, &ctxs) |want, have, *c| {
         try t.expectEqual(want, have);
         try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
     }
@@ -7018,7 +7019,7 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     try Order.deliver(&steps, &worker);
     try others.step(&ctxs[3], 1);
     try Order.deliver(&steps, &worker);
-    for (&ranks) |*r| try t.expectEqualStrings("4@28[1@71@2", r.said());
+    for (&ranks) |*r| try t.expectEqualStrings("4@28[1@71@3", r.said());
     try t.expect(!worker.hosts and host.ready);
     ctxs[2].company.?.between = null;
     // A worker that never hears the end fails the step, as does one that is told to open another generation inside it.

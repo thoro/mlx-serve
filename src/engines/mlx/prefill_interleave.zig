@@ -571,7 +571,7 @@ fn openBoundary(ic: *InterleaveCtx, chunk_ns: u64, share: f32) BoundaryBudget {
     return .{ .max_count = BOUNDARY_MAX_COUNT, .ns_cap = cap, .chunk_ns = chunk_ns };
 }
 
-/// At zero share, finish the pass's own ticks first. Neither a guest nor its elapsed time buys another tick.
+/// At zero share, finish the pass's own ticks first. A guest's elapsed time buys no more of them.
 fn zeroShareBoundary(ic: *InterleaveCtx, budget: *BoundaryBudget, comptime tick: fn (*Scheduler) u64, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) void {
     const repeat = struct {
         fn next(ctx: *anyopaque) u64 {
@@ -581,6 +581,10 @@ fn zeroShareBoundary(ic: *InterleaveCtx, budget: *BoundaryBudget, comptime tick:
     const r = runOwedDecodeTicks(0, budget.chunk_ns, tick(ic.sch), ic.sch, repeat.next);
     ic.ticks += r.ticks;
     ic.decode_ns +|= r.spent_ns +| admitSmallAtBoundary(ic, 0, budget, prefill);
+    // A guest's first token leaves with a tick: without this one it waits for the end of the next pass.
+    if (budget.count == 0) return;
+    ic.ticks += 1;
+    ic.decode_ns +|= tick(ic.sch);
 }
 
 /// What the owed-tick loop runs between boundaries: admit what arrived, then tick. Returns the
@@ -713,12 +717,12 @@ fn passRound(ctx: *anyopaque) void {
 
 fn betweenPasses(ctx: *anyopaque, writers: bool, dst: *anyopaque, send: PassCompany.Send) anyerror!void {
     const ic: *InterleaveCtx = @ptrCast(@alignCast(ctx));
-    try passBoundary(ic, writers, dst, send, prefillAdmitted);
+    try passBoundary(ic, writers, dst, send, interleaveDecodeTick, prefillAdmitted);
 }
 
 /// The writers' end opens the guest window only when something is waiting. Without writers
 /// the worker is already listening for guests. A single end closes an empty window either way.
-fn passBoundary(ic: *InterleaveCtx, writers: bool, dst: *anyopaque, send: PassCompany.Send, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) !void {
+fn passBoundary(ic: *InterleaveCtx, writers: bool, dst: *anyopaque, send: PassCompany.Send, comptime tick: fn (*Scheduler) u64, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) !void {
     const sch = ic.sch;
     var budget = openBoundary(ic, ic.chunk_sw.read(), 0);
     var sw = io_util.Stopwatch.init(sch.io);
@@ -726,13 +730,15 @@ fn passBoundary(ic: *InterleaveCtx, writers: bool, dst: *anyopaque, send: PassCo
         ic.decode_ns +|= sw.read();
         ic.chunk_sw.reset();
     }
-    if (writers) passRound(ic);
+    if (writers) _ = tick(sch);
     sch.queue_mu.lockUncancelable(sch.io);
     const pending = sch.pending.items.len != 0 and !ic.slot.cancelled.load(.acquire);
     sch.queue_mu.unlock(sch.io);
     if (pending) {
         if (writers) try send(dst, .pending);
         _ = admitSmallAtBoundary(ic, 0, &budget, prefill);
+        // As in `zeroShareBoundary`: the guests' first tokens leave before the next pass.
+        if (budget.count != 0) _ = tick(sch);
     }
     const stop = ic.slot.cancelled.load(.acquire);
     try send(dst, if (stop) .cancelled else .done);
@@ -987,6 +993,22 @@ const FakePrefill = struct {
     }
 };
 
+/// Notes how many guests were read before each tick.
+const FakeTick = struct {
+    var guests: [16]usize = undefined;
+    var n: usize = 0;
+
+    fn reset() void {
+        n = 0;
+    }
+
+    fn run(_: *Scheduler) u64 {
+        guests[n] = FakePrefill.n;
+        n += 1;
+        return BoundaryFixture.chunk_ns / 10;
+    }
+};
+
 test "companyOf: a prompt is offered a round only while a live slot decodes" {
     var f: BoundaryFixture = undefined;
     f.init();
@@ -1052,14 +1074,11 @@ test "boundary admission: zero share reads a small tail at the next pass, never 
     scheduler_mod.boundary_admit = true;
     FakePrefill.arrives = next;
     budget = openBoundary(&ic, BoundaryFixture.chunk_ns, 0);
-    const Tick = struct {
-        fn run(_: *Scheduler) u64 {
-            std.debug.assert(FakePrefill.n == 0);
-            return BoundaryFixture.chunk_ns / 10;
-        }
-    };
-    zeroShareBoundary(&ic, &budget, Tick.run, FakePrefill.prefill);
-    try testing.expectEqual(3, ic.ticks);
+    FakeTick.reset();
+    zeroShareBoundary(&ic, &budget, FakeTick.run, FakePrefill.prefill);
+    // The pass's own ticks run before the guest is read, and one behind it takes its first token out.
+    try testing.expectEqualSlices(usize, &.{ 0, 0, 0, 1 }, FakeTick.guests[0..FakeTick.n]);
+    try testing.expectEqual(4, ic.ticks);
     try testing.expect(g.mtp_serial_clock == null and g.mtp_regime_clock == null);
     try testing.expect(g.dflash_pol.?.plain_watch == null and g.dspark_pol.?.plain_watch == null and g.dspark_pol.?.timing_watch == null);
     try testing.expect(ic.decode_ns >= 3 * (BoundaryFixture.chunk_ns / 10) + budget.spent_ns);
@@ -1420,12 +1439,20 @@ test "boundary admission: a plugin pass with no writers can admit, hold or cance
     var end: PassCompany.End = .pending;
     const guest = f.slot(20, false);
     try f.pend(guest);
-    try passBoundary(&ic, false, &end, Check.send, Check.hold);
+    FakeTick.reset();
+    try passBoundary(&ic, false, &end, Check.send, FakeTick.run, Check.hold);
     try testing.expect(end == .done and guest == f.sch.pending.items[0] and guest.in_pass.load(.acquire) == 0);
-    try passBoundary(&ic, false, &end, Check.send, FakePrefill.prefill);
+    try testing.expectEqual(0, FakeTick.n);
+    try passBoundary(&ic, false, &end, Check.send, FakeTick.run, FakePrefill.prefill);
     try testing.expectEqual(1, FakePrefill.n);
+    // The guest's first token leaves before the next pass, with writers behind their own round.
+    try testing.expectEqualSlices(usize, &.{1}, FakeTick.guests[0..FakeTick.n]);
+    try f.pend(f.slot(20, false));
+    try passBoundary(&ic, true, &end, Check.send, FakeTick.run, FakePrefill.prefill);
+    try passBoundary(&ic, true, &end, Check.send, FakeTick.run, FakePrefill.prefill);
+    try testing.expectEqualSlices(usize, &.{ 1, 1, 2, 2 }, FakeTick.guests[0..FakeTick.n]);
     try testing.expect(ic.decode_ns >= BoundaryFixture.chunk_ns);
     ic.slot.cancelled.store(true, .release);
-    try testing.expectError(error.Cancelled, passBoundary(&ic, false, &end, Check.send, FakePrefill.prefill));
+    try testing.expectError(error.Cancelled, passBoundary(&ic, false, &end, Check.send, FakeTick.run, FakePrefill.prefill));
     try testing.expect(end == .cancelled);
 }
