@@ -224,6 +224,15 @@ pub const RootDefaulting = struct {
     has_explicit_model: bool,
 };
 
+/// A pair may start headless. Its one adapter always belongs to the group model.
+pub fn loraModel(primary: ?[]const u8, group: ?[]const u8, modules: bool) ![]const u8 {
+    if (group) |dir| {
+        if (modules) return error.DistributedLoraModule;
+        return dir;
+    }
+    return primary orelse error.MissingLoraModel;
+}
+
 /// The absolute, folded form of a `--model` path. The MLX plugin seam
 /// (`FsPackDir`) is absolute-only and refuses a relative one as
 /// "pack dir unreadable"; the embedded GGUF engines resolve it off the
@@ -1951,4 +1960,13 @@ test "cli: POST /api/pull stops downloading when the client hangs up" {
             try testing.expect(started.durationTo(.now(testing.io, .awake)).toMilliseconds() < 6000);
         }
     }.body);
+}
+
+test "cli: a headless pair binds LoRA to the distributed model only" {
+    const t = std.testing;
+    try t.expectEqualStrings("/pair", (try loraModel(null, "/pair", false)));
+    try t.expectEqualStrings("/pair", (try loraModel("/solo", "/pair", false)));
+    try t.expectEqualStrings("/solo", (try loraModel("/solo", null, true)));
+    try t.expectError(error.MissingLoraModel, loraModel(null, null, false));
+    try t.expectError(error.DistributedLoraModule, loraModel(null, "/pair", true));
 }
