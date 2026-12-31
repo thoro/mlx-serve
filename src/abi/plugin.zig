@@ -991,10 +991,15 @@ pub const Company = extern struct {
     /// How many decode, the same number on every rank of a tensor group.
     decoding: u32,
     ctx: ?*anyopaque,
-    /// At most once per offer. Runs one round or none where all have ended. Before it returns the plugin is entered
-    /// again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every
-    /// rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost.
+    /// Once per offer at most, or once per prompt pass when `perPass()`. Runs one round of other slots or none if all
+    /// have ended. May reenter the plugin for their forwards, drafts, releases and cache hooks. Every rank must call
+    /// at the same points with nothing outstanding on the link. A failed verdict ends the group.
     round: *const fn (ctx: ?*anyopaque) callconv(.c) Verdict,
+    per_pass: bool = false,
+
+    pub fn perPass(c: *const Company) bool {
+        return c.size >= @offsetOf(Company, "per_pass") + @sizeOf(bool) and c.per_pass;
+    }
 };
 
 /// The host's sampler for one plain step: the request's mask, temperature, filters and random numbers.
@@ -2101,6 +2106,15 @@ test "abi plugin: Forward arrays have the original stride through the draw field
         try testing.expectEqual(ids[i], f.tokens.slice()[0]);
         try testing.expect(f.draw == &draws[i]);
     };
+}
+
+test "abi plugin: forward_company on a shorter host allows only one round" {
+    var offer: Company = .{ .ctx = null, .decoding = 2, .round = undefined };
+    try testing.expect(!offer.perPass());
+    offer.per_pass = true;
+    try testing.expect(offer.perPass());
+    offer.size = @offsetOf(Company, "per_pass");
+    try testing.expect(!offer.perPass());
 }
 
 test "abi plugin: forward_company requires the complete optional hook" {

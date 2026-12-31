@@ -1904,7 +1904,7 @@ const Company = struct {
         const others = c.ctx.company orelse return null;
         if (others.decoding == 0 or f.mode != .prefill or f.rows <= 1 or f.media.ctx != null or table.forwardCompanyOf() == null) return null;
         if (c.peer) |p| if (!p.canHostRound()) return null;
-        c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round };
+        c.table = .{ .decoding = others.decoding, .ctx = c, .round = &round, .per_pass = true };
         return &c.table;
     }
 

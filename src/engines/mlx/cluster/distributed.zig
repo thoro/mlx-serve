@@ -3894,7 +3894,7 @@ pub const TensorWorker = struct {
         self.verified = if (mode == .verify) rows else 0;
         const end = @as(usize, pos) + rows;
         const tok = [_]u32{@intCast(m[5])};
-        const company: abi.Company = .{ .decoding = @intCast(m[5]), .ctx = self, .round = &hostRound };
+        const company: abi.Company = .{ .decoding = @intCast(m[5]), .ctx = self, .round = &hostRound, .per_pass = true };
         try self.call(&.{
             .mode = mode,
             .logits = logits,
@@ -6764,6 +6764,7 @@ test "dist: a prompt step brings each tensor rank the media rows of its own plac
 const HostingRank = struct {
     text: [96]u8 = undefined,
     len: usize = 0,
+    legacy: bool = true,
 
     fn note(r: *HostingRank, comptime fmt: []const u8, args: anytype) void {
         r.len += (std.fmt.bufPrint(r.text[r.len..], fmt, args) catch unreachable).len;
@@ -6781,12 +6782,12 @@ const HostingRank = struct {
     fn run(ctx: *anyopaque, f: *const abi.Forward, company: ?*const abi.Company, out: *abi.ForwardOut) abi.Verdict {
         const r: *HostingRank = @ptrCast(@alignCast(ctx));
         r.note("{d}@{d}", .{ f.rows, f.positions.slice()[0] });
-        if (company) |c| {
+        if (company) |c| for (0..if (!r.legacy and c.perPass()) @as(usize, 2) else 1) |_| {
             r.note("+{d}(", .{c.decoding});
             const v = c.round(c.ctx);
             if (!v.isOk()) return v;
             r.note(")", .{});
-        }
+        };
         out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{@intCast(f.tokens.len)}, 1, .int32).ctx };
         return .ok;
     }
@@ -6886,6 +6887,17 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
         try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
     }
 
+    // The same offer that a legacy plugin took once lets a two-pass prompt host two complete rounds.
+    for (&ranks) |*r| r.legacy = false;
+    try others.step(&ctxs[2], 4);
+    try Order.deliver(&steps, &worker);
+    for (&ranks) |*r| try t.expectEqualStrings("4@8+2(1@31@3)+2(1@41@4)", r.said());
+    try t.expect(!worker.hosts and others.fails == null);
+    for ([_]usize{ 5, 5, 12 }, &pos, &ctxs) |want, have, *c| {
+        try t.expectEqual(want, have);
+        try t.expectEqual(want, worker.states.get(c.plugin_slot).?.pos);
+    }
+
     // An older worker leaves the capability word clear. A shorter plugin table hides the hook.
     host.remotes[1].takeReady(readyMsg(0, 0, 0, 0, false));
     try others.step(&ctxs[2], 2);
@@ -6895,7 +6907,7 @@ test "dist: a prompt's step hosts a round of the others on every tensor rank, an
     try others.step(&ctxs[2], 2);
     try Order.deliver(&steps, &worker);
     table.size = @sizeOf(abi.ModelTable);
-    for (&ranks) |*r| try t.expectEqualStrings("2@82@10", r.said());
+    for (&ranks) |*r| try t.expectEqualStrings("2@122@14", r.said());
 
     // A worker that never hears the end fails the step, as does one that is told to open another generation inside it.
     try others.step(&ctxs[2], 2);
