@@ -730,6 +730,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     }
                 };
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
+                    // Dropping the restore would make this guest too large for its boundary.
+                    if (slot.boundary_max_tail) |limit| if (slot.full_prompt.len > limit) return error.PrefillHeldForMemory;
                     log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
                     try beginModulePrompt(slot, binding, slot.full_prompt, 0, true);

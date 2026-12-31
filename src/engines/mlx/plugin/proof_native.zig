@@ -677,11 +677,18 @@ const Ranks = struct {
     }
 
     fn start(p: *Ranks, native: bool, sampling: SamplingParams) !*Slot {
+        return p.startPrompt(&prompt, native, sampling, .{});
+    }
+
+    fn startPrompt(p: *Ranks, ids: []const u32, native: bool, sampling: SamplingParams, options: Generator.InitOptions) !*Slot {
         const a = testing.allocator;
-        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = p.stops, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
+        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = ids, .sampling = sampling, .eos_token_ids = p.stops, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
         errdefer s.deinit();
         var tok: Tokenizer = undefined; // never read by the Generator
-        s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, p.stops, .{ .mtp_enabled = native, .ctx = s.ctx });
+        var opts = options;
+        opts.mtp_enabled = native;
+        opts.ctx = s.ctx;
+        s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, ids, 64, sampling, p.stops, opts);
         s.state = .decoding;
         try p.sch.decoding.append(a, s);
         return s;
@@ -691,7 +698,7 @@ const Ranks = struct {
     fn end(p: *Ranks, s: *Slot) !void {
         const id = s.legacy_gen.?.ctx.plugin_slot;
         _ = p.sch.decoding.orderedRemove(std.mem.indexOfScalar(*Slot, p.sch.decoding.items, s).?);
-        driver.noteSequenceWith(&p.b[0].xfm, id, &prompt, s.legacy_gen.?.generated_ids.items, true);
+        driver.noteSequenceWith(&p.b[0].xfm, id, s.full_prompt, s.legacy_gen.?.generated_ids.items, true);
         releasePluginSlot(s);
         s.deinit();
         for (p.loop.workers[1..p.size], p.calls[1..p.size]) |*w, c| {
@@ -2322,6 +2329,43 @@ test "plugin native drafter: a request on the model's own plain steps joins a gr
         for ([_]*Slot{ s, t }) |x| while (x.state == .decoding) try o.tick(&.{x});
         for ([_]*Slot{ s, t }) |x| try testing.expectEqualSlices(u32, want[0..if (stops) at else want.len], x.legacy_gen.?.generated_ids.items);
         if (!stops) try testing.expect(plain_rounds_run > alone);
+    }
+}
+
+test "boundary admission: a tensor pair reads a guest between passes and both replies match their solo words" {
+    const Guest = struct {
+        pair: *Ranks,
+        result: ?anyerror!void = null,
+        words: [8]u32 = undefined,
+
+        fn read(ctx: *anyopaque) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            if (g.result == null) g.result = g.pair.alone(false, .{ .temperature = 0 }, &g.words);
+        }
+    };
+    var p: Ranks = undefined;
+    try p.open(&.{ .{}, .{} });
+    defer p.close();
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    var brief: [8]u32 = undefined;
+    try p.alone(false, greedy, &brief);
+    var long: [8]u32 = undefined;
+    const ids = [_]u32{ 8, 3, 5, 6, 9, 15, 7, 11, 6, 8, 13, 9, 7, 3, 11, 4, 17 };
+    for ([_]bool{ false, true }) |host| {
+        var guest: Guest = .{ .pair = &p };
+        const outer = try p.startPrompt(&ids, false, greedy, .{
+            .decode_share_width_cap = 4,
+            .adaptive_chunk_width = true,
+            .interleave_hook = if (host) .{ .ctx = &guest, .call = Guest.read } else null,
+        });
+        if (host) {
+            try (guest.result orelse return error.NoBoundary);
+            try testing.expectEqualSlices(u32, &brief, &guest.words);
+        }
+        for (0..long.len) |_| try p.tick();
+        const got = outer.legacy_gen.?.generated_ids.items;
+        if (host) try testing.expectEqualSlices(u32, &long, got) else @memcpy(&long, got);
+        try p.end(outer);
     }
 }
 

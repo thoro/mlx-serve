@@ -241,11 +241,11 @@ pub fn priorityCostNs(tail: usize, chunk_ns: u64) u64 {
 
 /// May this pending request be prefilled at the outer prefill's chunk boundary?
 pub fn boundaryEligible(c: BoundaryCand, x: BoundaryCtx) bool {
-    if (x.share <= 0 or x.nested or x.outer_exclusive) return false;
+    if (x.nested or x.outer_exclusive) return false;
     if (c.exclusive or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
     if (x.decoding >= x.max_concurrent) return false;
     if (c.tail <= x.max_tail) return true;
-    return c.priority and c.tail <= PRIORITY_MAX_TAIL and priorityCostNs(c.tail, x.chunk_ns) <= x.priority_room_ns;
+    return x.share > 0 and c.priority and c.tail <= PRIORITY_MAX_TAIL and priorityCostNs(c.tail, x.chunk_ns) <= x.priority_room_ns;
 }
 
 /// What one boundary may spend on nested prefills, so the outer always advances.
@@ -329,7 +329,7 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,
             .module_state = if (s.model.transformer) |xf| xf.config.caps().shared_readonly_state else false,
-            .tail = slotUncachedTail(s),
+            .tail = if (x.share == 0) slotJoinTail(s) else slotUncachedTail(s),
             .priority = s.priority,
         };
         if (!boundaryEligible(c, x)) continue;
@@ -342,18 +342,18 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
 }
 
 /// At a chunk boundary of `ic.slot`'s prefill: admit and prefill small pending requests, so their
-/// first token does not wait for the whole prefill. The decode ticks that follow include them.
+/// first token does not wait for the whole prefill.
 /// `budget` is the boundary's, shared by its admission scan and the gaps between its owed ticks.
 /// Returns the wall time spent.
 fn admitSmallAtBoundary(ic: *InterleaveCtx, share: f32, budget: *BoundaryBudget, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) u64 {
     const sch = ic.sch;
-    if (share <= 0 or sch.boundary_depth > 0) return 0;
+    if (budget.ns_cap == 0 or sch.boundary_depth > 0) return 0;
     var total = io_util.Stopwatch.init(sch.io);
     while (budget.mayStart()) {
         const slot = takeBoundaryCandidate(sch, ic.slot, ic.priority_share.roomNs(), budget.chunk_ns) orelse break;
         var sw = io_util.Stopwatch.init(sch.io);
         const priority = slot.priority;
-        slot.boundary_max_tail = if (priority) PRIORITY_MAX_TAIL else BOUNDARY_MAX_TAIL;
+        slot.boundary_max_tail = if (share > 0 and priority) PRIORITY_MAX_TAIL else BOUNDARY_MAX_TAIL;
         sch.boundary_depth += 1;
         sch.boundary_outer = ic.slot;
         const outcome = prefill(sch, slot);
@@ -365,6 +365,7 @@ fn admitSmallAtBoundary(ic: *InterleaveCtx, share: f32, budget: *BoundaryBudget,
         // is in no list.
         sch.queue_mu.lockUncancelable(sch.io);
         sch.boundary_slot = null;
+        if (share == 0) invalidateClocks(sch.decoding.items, true);
         if (wait) sch.pending.insert(sch.allocator, 0, slot) catch slot.markError("OutOfMemory");
         sch.queue_mu.unlock(sch.io);
         _ = slot.in_pass.fetchSub(1, .acq_rel);
@@ -566,7 +567,20 @@ pub fn chunkWidthCb(
 /// the budget is what this boundary's nested prefills may spend.
 fn openBoundary(ic: *InterleaveCtx, chunk_ns: u64, share: f32) BoundaryBudget {
     ic.priority_share.own_ns +|= chunk_ns;
-    return .{ .max_count = BOUNDARY_MAX_COUNT, .ns_cap = decodeShareBudgetNs(chunk_ns, share), .chunk_ns = chunk_ns };
+    const cap = if (share == 0 and scheduler_mod.boundary_admit) chunk_ns / 10 else decodeShareBudgetNs(chunk_ns, share);
+    return .{ .max_count = BOUNDARY_MAX_COUNT, .ns_cap = cap, .chunk_ns = chunk_ns };
+}
+
+/// At zero share, finish the pass's own ticks first. Neither a guest nor its elapsed time buys another tick.
+fn zeroShareBoundary(ic: *InterleaveCtx, budget: *BoundaryBudget, comptime tick: fn (*Scheduler) u64, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) void {
+    const repeat = struct {
+        fn next(ctx: *anyopaque) u64 {
+            return tick(@ptrCast(@alignCast(ctx)));
+        }
+    };
+    const r = runOwedDecodeTicks(0, budget.chunk_ns, tick(ic.sch), ic.sch, repeat.next);
+    ic.ticks += r.ticks;
+    ic.decode_ns +|= r.spent_ns +| admitSmallAtBoundary(ic, 0, budget, prefill);
 }
 
 /// What the owed-tick loop runs between boundaries: admit what arrived, then tick. Returns the
@@ -581,6 +595,8 @@ fn admitThenTick(opaque_ctx: *anyopaque) u64 {
 
 pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     const ic: *InterleaveCtx = @ptrCast(@alignCast(opaque_ctx));
+    const share = prefillDecodeShare();
+    if (share == 0 and ic.sch.boundary_depth > 0) return;
     if (ic.ticks == 0) {
         log.debug("[interleave] engaged: decode ticks between prefill chunks\n", .{});
     }
@@ -588,18 +604,18 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     const graphs_were = mlx.setCudaGraphs(true);
     defer _ = mlx.setCudaGraphs(graphs_were);
     const chunk_ns = ic.chunk_sw.read();
-    const share = prefillDecodeShare();
-    // Small pending requests first, so the ticks below include them; their time is hosted time. A
-    // request that arrives during the owed ticks is admitted between them, so no newcomer waits
-    // longer than the chunk in flight, or a priority guest and the next chunk: the guest spends the
-    // boundary's budget, and a nested prefill never admits.
     var budget = openBoundary(ic, chunk_ns, share);
-    const nested_ns = admitSmallAtBoundary(ic, share, &budget, prefillAdmitted);
-    const first_ns = interleaveDecodeTick(ic.sch);
-    var owed: OwedTickCtx = .{ .ic = ic, .share = share, .budget = &budget };
-    const r = runOwedDecodeTicks(share, chunk_ns +| nested_ns, first_ns, &owed, admitThenTick);
-    ic.ticks += r.ticks;
-    ic.decode_ns +|= r.spent_ns +| nested_ns;
+    if (share == 0) {
+        zeroShareBoundary(ic, &budget, interleaveDecodeTick, prefillAdmitted);
+    } else {
+        // A live share includes the guests in this boundary's ticks and admits between them on the same budget.
+        const nested_ns = admitSmallAtBoundary(ic, share, &budget, prefillAdmitted);
+        const first_ns = interleaveDecodeTick(ic.sch);
+        var owed: OwedTickCtx = .{ .ic = ic, .share = share, .budget = &budget };
+        const r = runOwedDecodeTicks(share, chunk_ns +| nested_ns, first_ns, &owed, admitThenTick);
+        ic.ticks += r.ticks;
+        ic.decode_ns +|= r.spent_ns +| nested_ns;
+    }
     publishPrefilling(ic.sch, ic.slot);
     // Last, so the job's time is not read as the next chunk's.
     media_runner.runQueuedGenAtBoundary(ic.sch);
@@ -612,11 +628,21 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
 /// step); the serial cell and the round-cost table must not fold it as a token's wall time.
 /// Drop it; the next tick seeds afresh.
 pub fn invalidateDecodeClocks(slots: []const *Slot) void {
+    invalidateClocks(slots, false);
+}
+
+fn invalidateClocks(slots: []const *Slot, after_guest: bool) void {
     for (slots) |s| {
         if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
         if (s.legacy_gen) |*g| {
             g.invalidateSerialClock();
             g.invalidateRoundClock();
+            if (!after_guest) continue;
+            if (g.dflash_pol) |*p| p.plain_watch = null;
+            if (g.dspark_pol) |*p| {
+                p.plain_watch = null;
+                p.timing_watch = null;
+            }
         }
     }
 }
@@ -662,7 +688,7 @@ pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
 /// The slots that decode as a prompt's forward starts, and `interleaveDecodeTick` for a round of theirs inside it. The forward may run
 /// rows of its own in that round, so its time is not taken off the prefill's.
 pub fn companyOf(sch: *Scheduler, n: usize) ?@import("forward_ctx.zig").Company {
-    if (n == 0) return null;
+    if (n == 0 or (sch.boundary_depth > 0 and prefillDecodeShare() == 0)) return null;
     const tick = struct {
         fn round(ctx: *anyopaque) void {
             _ = interleaveDecodeTick(@ptrCast(@alignCast(ctx)));
@@ -704,14 +730,14 @@ test "module disk tiers never arm or execute KV prefill write-through" {
     try testing.expectEqual(@as(u64, 0), hc.disk.?.bytes_persisted);
 }
 
-test "boundaryEligible: a small plain request is admitted only under a share, never nested, never beside an exclusive model" {
+test "boundaryEligible: a small plain request is admitted with or without a share, never nested, never beside an exclusive model" {
     const base_cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
     const base_ctx: BoundaryCtx = .{ .share = 0.5, .nested = false, .outer_exclusive = false, .decoding = 2, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL };
     try testing.expect(boundaryEligible(base_cand, base_ctx));
 
     var x = base_ctx;
     x.share = 0;
-    try testing.expect(!boundaryEligible(base_cand, x));
+    try testing.expect(boundaryEligible(base_cand, x));
     x = base_ctx;
     x.nested = true;
     try testing.expect(!boundaryEligible(base_cand, x));
@@ -794,6 +820,7 @@ const BoundaryFixture = struct {
     slots: [16]Slot,
     n_slots: usize,
     share_was: f32,
+    admit_was: bool,
 
     const chunk_ns: u64 = 200 * std.time.ns_per_us;
     const share: f32 = DEFAULT_DECODE_SHARE;
@@ -824,12 +851,14 @@ const BoundaryFixture = struct {
         @memset(&f.prompt, 7);
         f.n_slots = 0;
         f.share_was = scheduler_mod.prefill_decode_share;
+        f.admit_was = scheduler_mod.boundary_admit;
         scheduler_mod.prefill_decode_share = share;
         FakePrefill.reset();
     }
 
     fn deinit(f: *BoundaryFixture) void {
         scheduler_mod.prefill_decode_share = f.share_was;
+        scheduler_mod.boundary_admit = f.admit_was;
         f.sch.pending.deinit(testing.allocator);
         f.sch.decoding.deinit(testing.allocator);
     }
@@ -905,8 +934,9 @@ const FakePrefill = struct {
             arrives = null;
             sch.pending.append(sch.allocator, a) catch return .errored;
             var nested: InterleaveCtx = .{ .sch = sch, .slot = s, .chunk_sw = io_util.Stopwatch.init(sch.io) };
-            var budget = openBoundary(&nested, BoundaryFixture.chunk_ns, BoundaryFixture.share);
-            _ = admitSmallAtBoundary(&nested, BoundaryFixture.share, &budget, prefill);
+            const share = prefillDecodeShare();
+            var budget = openBoundary(&nested, BoundaryFixture.chunk_ns, share);
+            _ = admitSmallAtBoundary(&nested, share, &budget, prefill);
         }
         const ns = BoundaryFixture.chunk_ns * (std.math.divCeil(usize, s.full_prompt.len, BOUNDARY_MAX_TAIL) catch unreachable);
         const sw = io_util.Stopwatch.init(sch.io);
@@ -951,6 +981,82 @@ test "boundary admission: a request carrying encoded media is admitted like a te
     try f.pend(big);
     f.boundary(&ic);
     try testing.expectEqual(@as(?usize, null), FakePrefill.admittedAt(big));
+}
+
+test "boundary admission: zero share reads a small tail at the next pass, never inside a guest or past the budget" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    scheduler_mod.prefill_decode_share = 0;
+    var ic = f.outer();
+    ic.slot.full_prompt = &f.prompt;
+    const big = f.slot(BOUNDARY_MAX_TAIL + 1, true);
+    const small = f.slot(20, false);
+    const next = f.slot(BOUNDARY_MAX_TAIL, true);
+    const writer = f.slot(1, false);
+    writer.legacy_gen = @as(generate_mod.Generator, undefined);
+    const g = &writer.legacy_gen.?;
+    g.mtp_serial_clock = ic.chunk_sw;
+    g.mtp_regime_clock = ic.chunk_sw;
+    g.dflash_pol = .{ .plain_watch = ic.chunk_sw };
+    g.dspark_pol = .{ .plain_watch = ic.chunk_sw, .timing_watch = ic.chunk_sw };
+    try f.sch.decoding.append(testing.allocator, writer);
+    try f.pend(big);
+    try f.pend(small);
+    scheduler_mod.boundary_admit = false;
+    var budget = openBoundary(&ic, BoundaryFixture.chunk_ns, 0);
+    _ = admitSmallAtBoundary(&ic, 0, &budget, FakePrefill.prefill);
+    try testing.expectEqual(0, FakePrefill.n);
+    scheduler_mod.boundary_admit = true;
+    FakePrefill.arrives = next;
+    budget = openBoundary(&ic, BoundaryFixture.chunk_ns, 0);
+    const Tick = struct {
+        fn run(_: *Scheduler) u64 {
+            std.debug.assert(FakePrefill.n == 0);
+            return BoundaryFixture.chunk_ns / 10;
+        }
+    };
+    zeroShareBoundary(&ic, &budget, Tick.run, FakePrefill.prefill);
+    try testing.expectEqual(3, ic.ticks);
+    try testing.expect(g.mtp_serial_clock == null and g.mtp_regime_clock == null);
+    try testing.expect(g.dflash_pol.?.plain_watch == null and g.dspark_pol.?.plain_watch == null and g.dspark_pol.?.timing_watch == null);
+    try testing.expect(ic.decode_ns >= 3 * (BoundaryFixture.chunk_ns / 10) + budget.spent_ns);
+    try testing.expectEqual(@as(?usize, 0), FakePrefill.admittedAt(small));
+    try testing.expectEqual(BoundaryFixture.chunk_ns / 10, budget.ns_cap);
+    try testing.expect(!budget.mayStart() and FakePrefill.n == 1);
+    budget = openBoundary(&ic, BoundaryFixture.chunk_ns, 0);
+    _ = admitSmallAtBoundary(&ic, 0, &budget, FakePrefill.prefill);
+    try testing.expectEqual(@as(?usize, 1), FakePrefill.admittedAt(next));
+    try testing.expectEqual(@as(?usize, BOUNDARY_MAX_TAIL), FakePrefill.max_tail[1]);
+    try testing.expect(std.mem.eql(*Slot, &.{big}, f.sch.pending.items));
+}
+
+test "boundary admission: zero share limits starts and returns a held guest to the head before releasing it" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    scheduler_mod.prefill_decode_share = 0;
+    scheduler_mod.boundary_admit = true;
+    var ic = f.outer();
+    const big = f.slot(BOUNDARY_MAX_TAIL + 1, false);
+    try f.pend(big);
+    for (0..BOUNDARY_MAX_COUNT) |_| try f.pend(f.slot(20, false));
+    const held = f.slot(20, false);
+    try f.pend(held);
+    var budget = openBoundary(&ic, std.math.maxInt(u64), 0);
+    _ = admitSmallAtBoundary(&ic, 0, &budget, FakePrefill.prefill);
+    try testing.expectEqual(BOUNDARY_MAX_COUNT, FakePrefill.n);
+    const Hold = struct {
+        fn prefill(sch: *Scheduler, s: *Slot) AdmitOutcome {
+            std.debug.assert(sch.boundary_outer != null and sch.boundary_slot == s and s.in_pass.load(.acquire) == 1);
+            return .held;
+        }
+    };
+    budget = openBoundary(&ic, BoundaryFixture.chunk_ns, 0);
+    _ = admitSmallAtBoundary(&ic, 0, &budget, Hold.prefill);
+    try testing.expect(std.mem.eql(*Slot, &.{ held, big }, f.sch.pending.items));
+    try testing.expect(held.in_pass.load(.acquire) == 0 and held.boundary_max_tail == null);
+    try testing.expect(f.sch.boundary_outer == null and f.sch.boundary_slot == null and f.sch.boundary_depth == 0);
 }
 
 test "boundary admission: a 2-chunk prefill never hosts an 8-chunk priority request" {

@@ -200,6 +200,7 @@ pub const Flags = struct {
     prefill_chunk: ?usize = null,
     prefill_trace: bool = false,
     prefill_decode_share: f32 = 0,
+    boundary_admit: bool = false,
     mtp_head_kv_quant: bool = false,
     mtp_acceptance: mtp_acceptance.Mode = .exact,
     // ── Recall (--recall…; applied by the engine's configure, once) ──

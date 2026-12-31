@@ -1471,6 +1471,7 @@ pub var gen_yield_enabled = true;
 /// (`resolveDecodeShare`). 0 = one boundary's `interleaveTicksFor` ticks and the company
 /// width, as before.
 pub var prefill_decode_share: f32 = 0;
+pub var boundary_admit: bool = false;
 
 const testing = std.testing;
 

@@ -90,8 +90,10 @@ hold, instead of 1024, so a short call does not wait for the whole long prompt. 
 as for LoRA paths) may claim it; from another machine the header is ignored. Such a request starts only once the long
 prompt has read for as long as the priority requests it already hosted plus this one cost (about one chunk per 1024
 tokens): the long prompt keeps at least half its speed, and a shorter one never hosts it. A small request arriving
-meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
-chunk-boundary admission; any other value of the header is a normal request.
+meanwhile waits for it, up to about eight chunks. Other header values give normal priority.
+`--prefill-decode-share 0` disables admission between chunks unless `--boundary-admit` is set. At zero share the
+1024-token limit applies even to high priority requests. A plugin that reads the whole prompt in one call exposes
+no chunk boundaries to the scheduler.
 
 ### Prefill progress (`return_progress`)
 

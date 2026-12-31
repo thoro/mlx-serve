@@ -1,9 +1,9 @@
 #!/bin/bash
 # test_boundary_admission.sh — a small request arriving mid-prefill is admitted at a chunk boundary instead of waiting
-# for the whole prefill. Two arms of one binary: --prefill-decode-share 0.5 vs 0, each with a decoding stream, a
+# for the whole prefill. Run with a share of 0.5, 0, and 0 with --boundary-admit, each with a decoding stream, a
 # ~4k-token prefill B and a 30-token request C sent 0.8 s into B. [1] with a share, C's first-token wait is under half
 # of B's remaining prefill; [2] at share 0 it is at least 80% (that schedule must not change); [3] every request ends
-# with text; [4] only the share arm logs `[boundary] admitted`; [5] C dropping while it waits, and B dropping after C
+# with text; [4] the share and opt-in arms log admission and cut C's wait; [5] C dropping while it waits, and B dropping after C
 # was admitted, leave every other request finishing and the server answering; [6] at the default share a C whose
 # tail is past the boundary limit, sent on /v1/chat/completions, /v1/messages and /api/generate, waits under half of a
 # longer B's remaining prefill with `X-MLX-Priority: high` and at least 80% without it, and each route logs its
@@ -253,9 +253,10 @@ PYEOF
 
 run_arm() {
     local arm="$1" share="$2"
+    shift 2
     local log="$WORK/$arm.log"
     "$BINARY" --serve --model "$MODEL" --host 127.0.0.1 --port "$PORT" --prefix-cache-entries 0 \
-        --max-concurrent 8 --prefill-chunk 1024 --prefill-decode-share "$share" \
+        --max-concurrent 8 --prefill-chunk 1024 --prefill-decode-share "$share" "$@" \
         --log-level debug --log-file "$log" >"$WORK/$arm.stdout" 2>&1 &
     SERVER_PID=$!
     local ready=0
@@ -274,6 +275,7 @@ run_arm() {
 
 run_arm share 0.5
 run_arm share0 0
+run_arm admit 0 --boundary-admit
 
 # Cancel races on a share server: the case that drops C, and the case that drops B.
 "$BINARY" --serve --model "$MODEL" --host 127.0.0.1 --port "$PORT" --prefix-cache-entries 0 \
@@ -313,8 +315,14 @@ PY
 }
 SHARE_RATIO=$(ratio share)
 SHARE0_RATIO=$(ratio share0)
-echo "boundary admission: C wait / B remaining: share=$SHARE_RATIO share0=$SHARE0_RATIO"
+ADMIT_RATIO=$(ratio admit)
+echo "boundary admission: C wait / B remaining: share=$SHARE_RATIO share0=$SHARE0_RATIO admit=$ADMIT_RATIO"
 
+all_ok admit || { echo "[fail] --boundary-admit lost a reply or finish reason"; exit 1; }
+if ! grep -q '\[boundary\] admitted' "$WORK/admit.log" || ! python3 -c "import sys; sys.exit(0 if $ADMIT_RATIO < 0.5 else 1)"; then
+    echo "[fail] --boundary-admit at share 0 did not admit C early (ratio $ADMIT_RATIO)"
+    exit 1
+fi
 all_ok share || { echo "[fail] share arm: a request ended without text or a finish reason"; exit 1; }
 all_ok share0 || { echo "[fail] share0 arm: a request ended without text or a finish reason"; exit 1; }
 if ! grep -q '\[boundary\] admitted' "$WORK/share.log"; then
