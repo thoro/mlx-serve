@@ -1801,6 +1801,36 @@ pub const KVCacheSnapshot = struct {
         return floor;
     }
 
+    /// Puts every ring that a wide pass left in a wide buffer into one of its own, with the `keep` rows behind `at` that a
+    /// ring's next grow would carry on (`KVCache.planGrow`). The copies are submitted, not awaited.
+    pub fn tightenRings(self: *KVCacheSnapshot, at: usize, s: mlx.mlx_stream) !void {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var tightened = false;
+        for (self.entries) |*e| {
+            if (!e.initialized or e.window == 0 or e.keep == 0) continue;
+            const drop = (@min(at, e.offset) -| (e.base + e.keep)) / KVCache.ring_drop_align * KVCache.ring_drop_align;
+            const rows = e.offset - e.base;
+            if (!KVCache.sharedOversized(KVCache.bufferCapacity(e.keys), rows - drop, rows - drop + 1, 0)) continue;
+            var own: [rows_of.len]mlx.mlx_array = undefined;
+            for (&own) |*x| x.* = mlx.mlx_array_new();
+            errdefer for (own) |x| {
+                _ = mlx.mlx_array_free(x);
+            };
+            inline for (rows_of, &own) |f, *x| if (@field(e, f).ctx != null) {
+                x.* = try sliceRowsOwned(@field(e, f), drop, rows, s);
+                try mlx.check(mlx.mlx_vector_array_append_value(vec, x.*));
+            };
+            inline for (rows_of, own) |f, x| {
+                _ = mlx.mlx_array_free(@field(e, f));
+                @field(e, f) = x;
+            }
+            e.base += drop;
+            tightened = true;
+        }
+        if (tightened) try mlx.check(mlx.mlx_async_eval(vec));
+    }
+
     /// Leaves the rows of every layer that keeps them all to `cache`, which holds the same ones and only appends to them,
     /// so its next write finds no second owner to copy for. A ring drops rows: its layers stay held. `reclaim` ends it.
     pub fn lend(self: *KVCacheSnapshot, cache: *const KVCache) void {

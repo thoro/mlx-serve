@@ -273,7 +273,9 @@ fn take(h: *HostPrefix, slot: u32, l: *Live) !*Snapshot {
     const ids = try a.dupe(u32, l.prompt[0..l.n]);
     errdefer a.free(ids);
     try h.kept.ensureUnusedCapacity(a, 1);
-    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings orelse try ringsOf(l.at.kv), .ssm = l.states };
+    if (l.rings == null) l.rings = try ringsOf(l.at.kv);
+    try l.rings.?.tightenRings(l.n, h.s);
+    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings.?, .ssm = l.states };
     l.rings = null;
     l.states = &.{};
     h.kept.appendAssumeCapacity(snap);
@@ -483,7 +485,7 @@ const Rig = struct {
         const kv = &r.kv[slot - 1];
         const at: cache_ops.Slot = .{ .kv = kv };
         r.h.reach(slot, &at, kv.step);
-        var rows: [256]f32 = undefined;
+        var rows: [1024]f32 = undefined;
         for (ids, rows[0..ids.len]) |id, *row| row.* = @floatFromInt(id);
         const k = mlx.mlx_array_new_data(&rows, &.{ 1, 1, @intCast(ids.len), 1 }, 4, .float32);
         defer _ = mlx.mlx_array_free(k);
@@ -505,7 +507,7 @@ const Rig = struct {
     }
     /// The state where the slot stands, behind the answer that ends `ids`.
     fn end(r: *Rig, slot: u32, ids: []const u32) !abi.Handle {
-        var held: [257]u32 = @splat(0);
+        var held: [1024]u32 = @splat(0);
         @memcpy(held[0..ids.len], ids);
         try testing.expect(Hooks.beginPrompt(&r.h, slot, .of(held[0 .. ids.len + 1]), .{}, ids.len, true).isOk());
         return r.take(slot);
@@ -751,6 +753,44 @@ test "tensor prefix loan: a prompt restored within its last tokens is kept from 
     try testing.expectEqualSlices(u32, chat[0..49], Snapshot.from(second).ids);
     try r.expectRows(1, chat[0..53]);
     r.h.release(1);
+}
+
+// Bar: behind a pass far wider than the ring a state holds and bills the ring's own rows, whether the prompt or an answer
+// ends there; it restores at its end and as far back as the ring promises, and refuses a cut behind that.
+test "tensor prefix loan: a state's ring is as long as the ring, not as the pass that wrote it" {
+    if (!mlx.noGpuBackend() and mlx.virtualGpu()) return error.SkipZigTest;
+    const chat = testIds(1000, 1000);
+    const other = testIds(40, 5000);
+    var r = try Rig.init(false);
+    defer r.deinit();
+    for ([_]bool{ false, true }) |answered| {
+        const first = try r.read(1, chat[0..900], null);
+        defer Hooks.free(&r.h, first);
+        if (answered) try r.append(1, chat[900..990]);
+        const kept = if (answered) try r.end(1, chat[0..990]) else first;
+        defer if (answered) Hooks.free(&r.h, kept);
+        const n = Snapshot.from(kept).ids.len;
+        const ring = Snapshot.from(kept).kv.entries[1];
+        const most = Rig.ring + KVCache.ring_drop_align;
+        try testing.expect(mlx.getShape(ring.keys)[2] < 2 * most);
+        try testing.expect(n - ring.base >= Rig.ring);
+        try testing.expect(Hooks.bytes(&r.h, kept) - Snapshot.from(kept).kv.lentBytes(&r.kv[0]) < 2 * 4 * 2 * most);
+        r.h.release(1);
+        for ([_]usize{ 0, Rig.ring - 8 }) |back| {
+            const fork = chat[0..1000].*;
+            var ids: [1000]u32 = fork;
+            @memcpy(ids[n - back ..][0..10], other[0..10]);
+            try r.h.bind(2, .{ .kv = &r.kv[1] });
+            try testing.expect(Hooks.restoreAt(&r.h, 2, kept, n - back).isOk());
+            try testing.expect(Hooks.beginPrompt(&r.h, 2, .of(ids[0 .. n - back + 10]), .{}, n - back, true).isOk());
+            try r.append(2, ids[n - back ..][0..10]);
+            try r.expectRows(2, ids[0 .. n - back + 10]);
+            r.h.release(2);
+        }
+        try r.h.bind(2, .{ .kv = &r.kv[1] });
+        try testing.expect(!Hooks.restoreAt(&r.h, 2, kept, n - 200).isOk());
+        r.h.release(2);
+    }
 }
 
 // Bar: rows are billed once. While a slot runs in them a state answers for its ring alone; back from the slot the longest
