@@ -1436,24 +1436,29 @@ test "boundary admission: a plugin pass with no writers can admit, hold or cance
             const e: *PassCompany.End = @ptrCast(@alignCast(ctx));
             e.* = end;
         }
+        /// A boundary behind a pass of `chunk_ns`: a guest gets a share of the time the pass took.
+        fn boundary(c: *InterleaveCtx, writers: bool, e: *PassCompany.End, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) !void {
+            c.chunk_sw.started_at.nanoseconds -= BoundaryFixture.chunk_ns;
+            try passBoundary(c, writers, e, send, FakeTick.run, prefill);
+        }
     };
     var end: PassCompany.End = .pending;
     const guest = f.slot(20, false);
     try f.pend(guest);
     FakeTick.reset();
-    try passBoundary(&ic, false, &end, Check.send, FakeTick.run, Check.hold);
+    try Check.boundary(&ic, false, &end, Check.hold);
     try testing.expect(end == .done and guest == f.sch.pending.items[0] and guest.in_pass.load(.acquire) == 0);
     try testing.expectEqual(0, FakeTick.n);
-    try passBoundary(&ic, false, &end, Check.send, FakeTick.run, FakePrefill.prefill);
+    try Check.boundary(&ic, false, &end, FakePrefill.prefill);
     try testing.expectEqual(1, FakePrefill.n);
     // The guest's first token leaves before the next pass, with writers behind their own round.
     try testing.expectEqualSlices(usize, &.{1}, FakeTick.guests[0..FakeTick.n]);
     try f.pend(f.slot(20, false));
-    try passBoundary(&ic, true, &end, Check.send, FakeTick.run, FakePrefill.prefill);
-    try passBoundary(&ic, true, &end, Check.send, FakeTick.run, FakePrefill.prefill);
+    try Check.boundary(&ic, true, &end, FakePrefill.prefill);
+    try Check.boundary(&ic, true, &end, FakePrefill.prefill);
     try testing.expectEqualSlices(usize, &.{ 1, 1, 2, 2 }, FakeTick.guests[0..FakeTick.n]);
     try testing.expect(ic.decode_ns >= BoundaryFixture.chunk_ns);
     ic.slot.cancelled.store(true, .release);
-    try testing.expectError(error.Cancelled, passBoundary(&ic, false, &end, Check.send, FakeTick.run, FakePrefill.prefill));
+    try testing.expectError(error.Cancelled, Check.boundary(&ic, false, &end, FakePrefill.prefill));
     try testing.expect(end == .cancelled);
 }
