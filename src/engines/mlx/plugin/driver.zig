@@ -1147,6 +1147,15 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     return loadTensors(io, a, config, model_dir, s, map, true, null);
 }
 
+/// A single adapter folded into the resident weights has no row-dependent delta.
+/// Keep the conservative path for aliases and plugins that publish no identity.
+fn runtimeAdapter(dir: []const u8) bool {
+    const launch = lora_stack.launchFor(dir);
+    if (!launch.any()) return false;
+    const meta = lora_stack.propsFor(dir);
+    return launch.modules.len != 0 or meta.len != 1 or !meta[0].folded;
+}
+
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
 fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps) !Transformer {
     const b = config.plugin.?;
@@ -1178,6 +1187,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     config.dist_tensor_slots = if (tp_peer) |p| p.tensor_slots else null;
     var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.tensorOps(&p.link, p.prefill_overlap) else undefined;
     const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
+    if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) lora_stack.publishProps("", &.{});
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1255,10 +1265,10 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         const gather_only: Array = if (xfm.lm_head_w.ctx == xfm.emb_w.ctx) .{ .ctx = null } else xfm.emb_w;
         xfm.config.row_exact_covered = firstRowExactMiss(.of(&xfm.config), &res.weights, gather_only) == null;
     }
-    // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
+    // A runtime adapter's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
     // MLX layout.
-    if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
+    if (b.parsed.caps.lora and runtimeAdapter(model_dir)) xfm.config.row_exact_covered = false;
     const dist_peer: ?*distributed.Peer = tp_peer orelse
         if (config.dist_span != null and plugin_config.tableDist(b.table) != null and distributed.serves(model_dir))
             if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
@@ -5784,4 +5794,59 @@ test "plugin forward: a paired rank is handed no cancel flag" {
     var peer: distributed.Peer = undefined;
     b.dist_peer = &peer;
     try std.testing.expect(cancelPtr(&b, &ctx) == null);
+}
+
+test "plugin driver: a folded LoRA keeps row exact coverage, runtime and unreported adapters lose it" {
+    const dir = "/models/paired";
+    defer lora_stack.setLaunch("", null, &.{});
+    defer lora_stack.publishProps("", &.{});
+    lora_stack.setLaunch(dir, .{ .path = "/adapter" }, &.{});
+    lora_stack.publishProps(dir, &.{});
+    try std.testing.expect(runtimeAdapter(dir));
+    try std.testing.expect(!runtimeAdapter("/somewhere/else"));
+    var meta = [_]lora_stack.AdapterMeta{.{ .name = "a", .alias = "", .scale = 1, .digest = 42, .folded = false }};
+    lora_stack.publishProps(dir, &meta);
+    try std.testing.expect(runtimeAdapter(dir));
+    meta[0].folded = true;
+    try std.testing.expect(!runtimeAdapter(dir));
+    lora_stack.setLaunch(dir, null, &.{.{ .alias = "a", .path = "/adapter" }});
+    try std.testing.expect(runtimeAdapter(dir));
+    lora_stack.setLaunch("", null, &.{});
+    try std.testing.expect(!runtimeAdapter(dir));
+}
+
+test "tensor prefix: unloading a folded LoRA drops the chat on every rank before a bare reload" {
+    const t = std.testing;
+    const Cache = PrefixRanks.prefix_cache.HotPrefixCache;
+    var r: PrefixRanks = undefined;
+    try r.init(4);
+    defer r.deinit();
+    var reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(t.allocator, t.io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("paired", "/models/paired", 64);
+    lora_stack.setLaunch(entry.path, .{ .path = "/adapter" }, &.{});
+    defer lora_stack.setLaunch("", null, &.{});
+    lora_stack.publishProps(entry.path, &.{.{ .alias = "", .name = "a", .scale = 1, .digest = 42, .folded = true }});
+    defer lora_stack.publishProps("", &.{});
+    try t.expect(!runtimeAdapter(entry.path));
+    const state = @import("../runtime/model_state.zig");
+    const hc = try t.allocator.create(Cache);
+    hc.* = Cache.init(t.allocator, 16);
+    entry.prefix_cache = hc;
+    defer state.freeMlx(entry);
+    var slot: PrefixRanks.Slot = undefined;
+    try r.chat(&slot, hc, 1);
+    try r.answer(&slot);
+    settle.release(&r.xs[0], &slot.ctx);
+    try t.expect(hc.entries.items.len > 0);
+    for (&r.held) |*h| try t.expect(h.held.count() > 0);
+    state.freeMlx(entry);
+    try t.expect(entry.prefix_cache == null);
+    for (&r.held) |*h| try t.expectEqual(0, h.held.count());
+    lora_stack.setLaunch("", null, &.{});
+    var fresh = Cache.init(t.allocator, 16);
+    defer fresh.deinit();
+    try r.chat(&slot, &fresh, 1); // chat expects the first token to be read from position zero
+    try r.answer(&slot);
+    settle.release(&r.xs[0], &slot.ctx);
 }

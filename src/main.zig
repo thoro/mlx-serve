@@ -144,6 +144,7 @@ fn printUsage(io: std.Io) void {
         \\                      on each Mac is one end of cable k, and every Mac
         \\                      names the same number (not checked across Macs)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
+        \\                      [--lora <spec>] for the host’s --dist-model
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
@@ -164,7 +165,9 @@ fn printUsage(io: std.Io) void {
         \\  --model <dir>       Path to MLX model directory
         \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
         \\                      directory with adapter_config.json, or a safetensors
-        \\                      file; optional trailing :<scale> overrides its scale
+        \\                      file. Optional trailing :<scale> overrides its scale.
+        \\                      For dsv41_tp, give the same --lora on the host and
+        \\                      worker. It applies only to --dist-model.
         \\  --lora-module <a>=<spec>[:<scale>]
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
@@ -1600,26 +1603,28 @@ pub fn main(init: std.process.Init) !void {
         model_dir_abs = try cli_mod.absolutizeModelPath(allocator, cwd, model_dir);
         model_dir = model_dir_abs.?;
     }
-    // An adapter needs a model to adapt: the launch keys on the resolved `--model` dir (a `run <model>`
-    // subcommand's dir included), read by every load of that model.
     if (lora_single != null or lora_module_n > 0) {
-        if (!model_explicit and run_model_dir == null) {
-            log.err("--lora / --lora-module need --model <dir> to adapt\n", .{});
+        const primary = if (model_explicit or run_model_dir != null) model_dir else null;
+        const target = cli_mod.loraModel(primary, if (dist_mode != null) dist_model orelse primary else null, lora_module_n > 0) catch |err| {
+            if (err == error.DistributedLoraModule)
+                log.err("--lora-module is unsupported on a pair, use --lora on both Macs\n", .{})
+            else
+                log.err("--lora / --lora-module need --model <dir> or --lora with --dist and --dist-model <dir>\n", .{});
             std.process.exit(1);
-        }
+        };
         // Paths are checked here, not while parsing: an adapter under no --model is the louder
         // refusal, and a bad path is on our side of the load — an exit-1 launch refusal, never a
         // load failure after the model is billed. A spec is absolute before it resolves (a PEFT
         // dir to its weights file): validatePath alone refuses the directory layout.
         if (lora_single) |*l| l.path = loraAbs(io, allocator, l.path);
         for (lora_modules[0..lora_module_n]) |*m| m.path = loraAbs(io, allocator, m.path);
-        const primary_id = dirBasename(model_dir);
+        const primary_id = dirBasename(target);
         for (lora_modules[0..lora_module_n]) |m| {
             if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
         }
         if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
         for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
-        lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
+        lora_stack.setLaunch(target, lora_single, lora_modules[0..lora_module_n]);
     }
     // A GLP vector steers one model: the launch keys on the resolved `--model` dir too, read by that model's load.
     if (glp_alpha != null and glp_path == null) {
@@ -1812,7 +1817,7 @@ pub fn main(init: std.process.Init) !void {
     if (mlx_gguf_path == null and isGgufPath(io, model_dir)) {
         const chosen: gguf_meta.Engine = gguf_setting orelse engine_override orelse .llama;
         // Refused here, where `--model` still names what the launch keyed on: llama.cpp opens the file inside it.
-        const unapplied: ?[]const u8 = if (lora_single != null or lora_module_n > 0) "LoRA adapter" else if (glp_path != null) "GLP vector" else null;
+        const unapplied: ?[]const u8 = if (lora_stack.launchFor(model_dir).any()) "LoRA adapter" else if (glp_path != null) "GLP vector" else null;
         if (unapplied) |what| {
             log.err("{s}: {s} applies no {s}; serve it on MLX (--mlx-gguf) or drop the flag\n", .{ model_dir, engines_served.displayName(engines_served.fromGguf(chosen)), what });
             std.process.exit(1);

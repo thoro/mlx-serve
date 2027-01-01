@@ -9,6 +9,7 @@ const pool = @import("../../../mlx/pool.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
+const lora = @import("../../../sdk/weights/lora.zig");
 const dist_cut = @import("../../../sdk/weights/dist_cut.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const status = @import("../../../host/status.zig");
@@ -2913,7 +2914,27 @@ fn sameModel(io: std.Io, allocator: std.mem.Allocator, parts: []const []const u8
     return null;
 }
 
-/// `mlx-serve worker --coordinator IP:PORT --device rdma_enX [--model-dir DIR]...`: joins
+fn workerOptions(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8, roots: *std.ArrayList([]const u8), rest: *std.ArrayList([]const u8), buf: *[std.fs.max_path_bytes]u8) !?lora.LaunchSingle {
+    var single: ?lora.LaunchSingle = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model-dir") and i + 1 < args.len) {
+            try roots.append(allocator, args[i + 1]);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--lora-module")) {
+            return error.DistributedLoraModule;
+        } else if (std.mem.eql(u8, args[i], "--lora")) {
+            if (i + 1 == args.len or single != null) return error.InvalidArgs;
+            i += 1;
+            const spec = try lora.parseSpec(args[i]);
+            const path = if (std.fs.path.isAbsolute(spec.path)) spec.path else buf[0..try std.Io.Dir.cwd().realPathFile(io, spec.path, buf)];
+            single = .{ .path = path, .scale = spec.scale };
+        } else try rest.append(allocator, args[i]);
+    }
+    return single;
+}
+
+/// `mlx-serve worker --coordinator IP:PORT --device rdma_enX [--model-dir DIR]... [--lora SPEC]`: joins
 /// rank 0's group, loads the part of the model rank 0 names (found by folder name in its own
 /// model folders, `~/.mlx-serve/models` by default), then runs forwards until rank 0 stops it.
 pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -2924,13 +2945,14 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     defer roots.deinit(allocator);
     var rest: std.ArrayList([]const u8) = .empty;
     defer rest.deinit(allocator);
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--model-dir") and i + 1 < args.len) {
-            try roots.append(allocator, args[i + 1]);
-            i += 1;
-        } else try rest.append(allocator, args[i]);
-    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const single = workerOptions(io, allocator, args, &roots, &rest, &path_buf) catch |err| {
+        if (err == error.DistributedLoraModule)
+            log.err("[dist] --lora-module is unsupported on a worker, use --lora on both Macs\n", .{})
+        else
+            log.err("[dist] worker options (expected --lora <dir or safetensors>[:scale]): {t}\n", .{err});
+        return err;
+    };
     var home_root: ?[]u8 = null;
     defer if (home_root) |h| allocator.free(h);
     if (roots.items.len == 0) {
@@ -2968,12 +2990,13 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
         allocator: std.mem.Allocator,
         link: *const Link,
         roots: []const []const u8,
+        adapter: ?lora.LaunchSingle,
         fn serveNext(p: @This()) !bool {
             const pmsg = try recvMsg(p.link, 0);
-            return pmsg[0] != OP_STOP and try servePlan(p.io, p.allocator, p.link, p.roots, pmsg);
+            return pmsg[0] != OP_STOP and try servePlan(p.io, p.allocator, p.link, p.roots, pmsg, p.adapter);
         }
     };
-    try servePlans(Plans{ .io = io, .allocator = allocator, .link = &link, .roots = roots.items });
+    try servePlans(Plans{ .io = io, .allocator = allocator, .link = &link, .roots = roots.items, .adapter = single });
 }
 
 /// Serves plan after plan until rank 0 stops this worker. A released part's memory leaves MLX's pool and counts as
@@ -3006,7 +3029,7 @@ fn watchHost(b: Bell) void {
 
 /// One plan: finds and loads this Mac's part, then serves until rank 0 stops it (false) or
 /// releases it (true: the host unloaded the model and may plan again).
-fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots: []const []const u8, pmsg: Msg) !bool {
+fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots: []const []const u8, pmsg: Msg, adapter: ?lora.LaunchSingle) !bool {
     var pl = try Plan.parse(pmsg);
     var name_buf: [256]u8 = undefined;
     const name_len: usize = @intCast(pmsg[5]);
@@ -3038,6 +3061,14 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         return error.DistModelNotFound;
     };
     defer allocator.free(dir);
+    // The host names the pack, each worker resolves its own directory. Unbind
+    // before freeing that directory, also on a failed or released plan.
+    if (adapter != null and pl.mode != .tensor) {
+        fail.send(link, LOAD_FAILED);
+        return error.LoraUnsupported;
+    }
+    if (adapter != null) lora.setLaunch(dir, adapter, &.{});
+    defer if (adapter != null) lora.setLaunch("", null, &.{});
     if (pl.mode == .rows) {
         const wl = wireOf(link);
         const released = h3_split.serveWorker(allocator, io, &wl, makeDistOps(link), dir, pl.hidden, @intCast(pl.span.total)) catch |err| {
@@ -3050,6 +3081,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     }
     var config = try model_mod.parseConfig(io, allocator, dir);
     defer config.deinit(allocator);
+    if (adapter != null and (!config.caps().lora or !lockstepTensor(&config, link.size))) {
+        fail.send(link, LOAD_FAILED);
+        return error.LoraUnsupported;
+    }
     if (!pl.matches(&config)) {
         log.err("[dist] worker: {s} here has a different geometry than the host's\n", .{dir});
         fail.send(link, MISMATCH);
@@ -7218,4 +7253,22 @@ test "dist: an ablated step runs on no rank when the workers cannot ablate it" {
         try t.expectEqual(@intFromBool(slots != 0), pipe.n_ops);
         try t.expectEqual(0, rank.len);
     }
+}
+
+test "dist: worker keeps the local LoRA path and scale out of the link options" {
+    const t = std.testing;
+    var roots: std.ArrayList([]const u8) = .empty;
+    defer roots.deinit(t.allocator);
+    var rest: std.ArrayList([]const u8) = .empty;
+    defer rest.deinit(t.allocator);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const single = (try workerOptions(t.io, t.allocator, &.{ "--model-dir", "/weights", "--coordinator", "c:1", "--lora", "/local/a:0.75", "--device", "d" }, &roots, &rest, &buf)).?;
+    try t.expectEqualStrings("/local/a", single.path);
+    try t.expectEqual(@as(?f32, 0.75), single.scale);
+    try t.expectEqualStrings("/weights", roots.items[0]);
+    var args: [8][]const u8 = undefined;
+    try t.expectEqual(@as(u32, 1), (try parseArgs(workerArgs(rest.items, &args))).rank);
+    try t.expectError(error.BadLoraScale, workerOptions(t.io, t.allocator, &.{ "--lora", "a:0" }, &roots, &rest, &buf));
+    try t.expectError(error.InvalidArgs, workerOptions(t.io, t.allocator, &.{"--lora"}, &roots, &rest, &buf));
+    try t.expectError(error.DistributedLoraModule, workerOptions(t.io, t.allocator, &.{ "--lora-module", "x=a" }, &roots, &rest, &buf));
 }
