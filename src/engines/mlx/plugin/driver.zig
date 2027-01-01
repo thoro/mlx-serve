@@ -4092,7 +4092,7 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
     };
 }
 
-test "tensor prefix keeps a host model's prompt with pictures on every rank" {
+test "tensor prefix keeps a host model's prompt with pictures on every rank, and cuts it in front of the first one" {
     // Bar: a picture is its place and its pixels, and behind another one nothing of the state is taken.
     const t = std.testing;
     const MediaSpan = PrefixRanks.prefix_cache.MediaSpan;
@@ -4109,8 +4109,8 @@ test "tensor prefix keeps a host model's prompt with pictures on every rank" {
     for ([_]bool{ false, true }) |recurrent| for ([_]Case{
         .{ .saved = &shown, .asks = &shown, .held = whole },
         .{ .saved = &shown, .asks = &added, .held = whole },
-        .{ .saved = &shown, .asks = &changed, .held = 0 },
-        .{ .saved = &shown, .asks = &.{}, .held = 0 },
+        .{ .saved = &shown, .asks = &changed, .held = 20 },
+        .{ .saved = &shown, .asks = &.{}, .held = 20 },
         .{ .saved = &.{}, .asks = &shown, .held = 20 },
     }) |c| {
         var answers: [2][3]f32 = undefined;
