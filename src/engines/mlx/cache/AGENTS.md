@@ -21,7 +21,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 - **A tail inside that window forwards as ONE span** (`ssmSnapshotBackoff`), so warm and cold give the same bytes. Guard: `tests/test_hybrid_reuse_equivalence.sh`.
 - **A module checkpoint is SHARED by its restore, never consumed** (`restoreModule`; the slot copies on its first write): a consumed one died with a cancelled request.
 - **The host's own prompt states lend their KV rows to the slot that goes on in them** (`HostPrefix.lend`) and take them back when it ends, starts over or another slot restores them. Whatever empties or frees a slot's caches gives back first (`giveBack`). Guard: `tensor prefix loan`.
-- **A module entry that outruns or leaves the prompt is restored through a cut** (`restoreModuleCut`: the plugin's `slice`, then `restore_at`), text only, else the whole match (`findWholeModuleMatch`).
+- **A module entry that outruns or leaves the prompt is restored through a cut** (`restoreModuleCut`: the plugin's `slice`, then `restore_at`), in front of the first picture on either side, else the whole match (`findWholeModuleMatch`).
 - **A re-rendered answer re-tokenizes** (`respell`): the prompt takes the cache's spelling where the bytes agree, never across an added token, never for a greedy or seeded request; for a plugin's saved state only when all of the entry then fits.
 - **Restore entry points drop their own latched error**, or the cold fallback fails. The hybrid disk arm adopts the spec sidecar of the entry it RESTORED and honours `poisoned`.
 
@@ -36,7 +36,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 - **Checkpoint retention thins the interior and keeps the newest quarter dense** (`spanPreservingDropIndex`). A sliding-ring entry first drops the checkpoints its ring cannot restore (`mergeCheckpointLists`), and keeps the window at its prompt's end (`Entry.ring_tail`).
 - **A module's own previous tip is a rung while a commit makes room** (`incoming_tip`), else the count cap takes another conversation's latest state. Decode-end tails go before prompt boundaries (`makeTailRoom`, `dropSupersededTails`).
 - **A question asked beside a saved prompt is not saved, nor its answer** (`asksBeside`: at most 256 tokens on, no reply head there), else each progress summary takes a conversation's place. Only behind a prompt's end (`ModuleMatch.prompt_end`): behind an answer a short turn looks the same. Guard: `a request that asks something beside a conversation`.
-- **State at or after media is keyed per ITEM on its pixels** (`Entry.media`, `mediaSharedBound`): a match stops at the first item that differs. Guard: `tests/test_vision_prefix_cache.sh`.
+- **State at or after media is keyed per ITEM on its pixels** (`Entry.media`, `mediaSharedBound`): a match stops at the first item that differs. A worker has no pixels when it saves: its state's own key must equal rank 0's. Guards: `tests/test_vision_prefix_cache.sh`, `tests/test_tensor_prefix_pictures.sh`.
 - **Rows that a module's states share are billed once** (`AuxHooks.held_bytes`, `sdk/kv/shared_rows.zig`): to a slot that runs in them, else to one kept state. A bill moves as states come and go, so `rebill` runs before room is made or published and after each eviction. Guard: `rows a chat's states share are billed once`.
 
 ## SSD tier

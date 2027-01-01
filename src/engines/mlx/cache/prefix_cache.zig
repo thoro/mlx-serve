@@ -63,6 +63,7 @@ pub const MIN_CANCELLED_COMMIT_TOKENS: usize = 256;
 pub const MediaSpan = kv_disk_cache.MediaSpan;
 pub const mediaSharedBound = kv_disk_cache.mediaSharedBound;
 pub const spansBelow = kv_disk_cache.spansBelow;
+const textLen = kv_disk_cache.textLen;
 
 fn firstSpanStart(spans: []const MediaSpan) ?usize {
     return if (spans.len > 0) spans[0].start else null;
@@ -338,11 +339,11 @@ pub const ModuleMatch = struct {
     prompt_end: bool = false,
 };
 
-/// The start `ids` shares with another prompt; nothing where the state saved of `ids` itself, its first `at` tokens, serves
-/// the other.
-pub fn sharedStart(other: []const u32, ids: []const u32, at: usize) usize {
+/// The start `ids` shares with another prompt, whose pictures differ from `bound` on; nothing where the state saved of
+/// `ids` itself, its first `at` tokens, serves the other.
+pub fn sharedStart(other: []const u32, ids: []const u32, bound: usize, at: usize) usize {
     // The other prompt needs a token past the start to run.
-    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
+    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1, bound);
     return if (n >= at) 0 else n;
 }
 
@@ -1666,19 +1667,22 @@ pub const HotPrefixCache = struct {
                 const request = module_request orelse continue;
                 if (!ModuleBinding.same(m.binding, request.binding) or m.n == 0) continue;
                 // An entry that ends inside the prompt restores whole. One that outruns the prompt or leaves it is
-                // worth what the plugin can cut it to, text only: its key covers image rows a cut cannot re-derive. A keyed
-                // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
+                // worth what the plugin can cut it to in front of the first picture, whose rows a cut cannot re-derive. A
+                // keyed request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
-                const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
+                const cut = if (whole or !request.cuts or request.binding.variant != 0) 0 else @min(shared, prompt_ids.len -| 1, textLen(e.media), textLen(media));
                 const worth = if (whole) m.n else if (request.binding.peer != null) cut else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
-                var key: u64 = 0;
-                const had_error = mlx.errorPending();
-                if (!plugin_driver.auxPrefixKey(request.binding.xfm, e.tokens, request.media_rows, &key).isOk()) {
-                    mlx.dropLatchedErrorUnless(had_error);
-                    continue;
+                // The request need not have the entry's pictures where it takes only the text before them (`restoreCut`).
+                if (cut == 0 or e.media.len == 0) {
+                    var key: u64 = 0;
+                    const had_error = mlx.errorPending();
+                    if (!plugin_driver.auxPrefixKey(request.binding.xfm, e.tokens, request.media_rows, &key).isOk()) {
+                        mlx.dropLatchedErrorUnless(had_error);
+                        continue;
+                    }
+                    if (variantKey(key, request.binding.variant) != m.prefix_key) continue;
                 }
-                if (variantKey(key, request.binding.variant) != m.prefix_key) continue;
                 best_effective = worth;
                 best_shared = if (whole) m.n else cut;
                 best_cut = cut;
@@ -1733,14 +1737,14 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
-    /// The longest `sharedStart` of the text prompt `ids` with an entry, whether or not anything restores there.
-    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, at: usize, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+    /// The longest `sharedStart` of the prompt `ids` with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, at: usize, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
         var best: usize = 0;
         for (self.entries.items) |*e| {
             const m = e.module orelse continue;
-            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
-            best = @max(best, sharedStart(e.tokens, ids, at));
+            best = @max(best, sharedStart(e.tokens, ids, mediaSharedBound(e.media, media), at));
         }
         return best;
     }
@@ -1748,7 +1752,7 @@ pub const HotPrefixCache = struct {
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
-        if (binding.peer != null and (media_rows != null or media.len != 0 or binding.variant != 0)) return null;
+        if (binding.peer != null and ((media_rows == null) != (media.len == 0) or binding.variant != 0)) return null;
         var best: ?ModuleMatch = null;
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
@@ -2334,7 +2338,7 @@ pub const HotPrefixCache = struct {
             const payload = e.module orelse return 0;
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
-            const n = if (binding.peer != null) restoreRankCut(binding, payload.snapshot, slot, cut) else restoreCut(binding, payload.snapshot, slot, cut);
+            const n = if (binding.peer != null) restoreRankCut(binding, payload.snapshot, slot, cut) else restoreCut(binding, payload.snapshot, slot, cut, e.media.len > 0);
             if (n == 0) {
                 mlx.dropLatchedErrorUnless(had_error);
                 return 0;
@@ -2359,11 +2363,16 @@ pub const HotPrefixCache = struct {
         return if (plugin_driver.auxRestoreAt(binding.xfm, slot, snapshot, cut).isOk() and !mlx.errorPending()) cut else 0;
     }
 
-    fn restoreCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
+    /// `pictured`: the entry has pictures, all behind the cut, so the part has to say that it is text.
+    fn restoreCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize, pictured: bool) usize {
         const part = plugin_driver.auxSlice(binding.xfm, snapshot, cut) orelse return 0;
         defer plugin_driver.auxFree(binding.xfm, part);
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, part, &info).isOk() or info.n == 0 or info.n > cut) return 0;
+        if (pictured) {
+            var key: u64 = 0;
+            if (!plugin_driver.auxPrefixKey(binding.xfm, info.ids.slice(), null, &key).isOk() or key != info.prefix_key) return 0;
+        }
         if (!plugin_driver.auxRestoreAt(binding.xfm, slot, part, info.n).isOk()) return 0;
         return @intCast(info.n);
     }
@@ -3090,9 +3099,14 @@ pub const HotPrefixCache = struct {
         var aux_bytes = plugin_driver.auxHeldBytes(binding.xfm, snapshot) orelse whole;
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
-            if (media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
-            var key: u64 = 0;
-            if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
+            if (binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
+            // The key of a state with pictures is compared where it is looked up, with that request's rows.
+            var key = prefix_key;
+            const keyed = spansBelow(media, ids.len).len > 0 or plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk();
+            if (!keyed or key != prefix_key or mlx.errorPending()) {
+                self.logModuleDecline(ids.len, aux_bytes, "the model's key does not fit its tokens");
+                return .declined;
+            }
             var next: NextPrompt = .{ .hc = self, .binding = binding, .ids = ids, .has_tools = has_tools, .quant_config = quant_config, .session = session };
             const answers: tensor_prefix.Yield = .{ .ctx = &next, .more = &yieldTail };
             mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes, if (tail_from == 0) answers else null) orelse {
@@ -3225,7 +3239,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// A module snapshot is kept whole or not at all, so the next turn of its conversation prefills cold.
-    fn logModuleDecline(self: *const HotPrefixCache, tokens: usize, bytes: u64, why: []const u8) void {
+    pub fn logModuleDecline(self: *const HotPrefixCache, tokens: usize, bytes: u64, why: []const u8) void {
         log.info("  [hot-cache] skipped module snapshot ({d} tokens, {d:.2} MB; {d:.2} MB budget): {s}\n", .{
             tokens,
             @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0),
@@ -14137,6 +14151,8 @@ const ModuleFake = struct {
     large_export: bool = false,
     loaded: bool = true,
     fail_slice: bool = false,
+    /// A cut still has the key of the whole.
+    keeps_key: bool = false,
     cuts: [4]Snap = undefined,
     n_cuts: usize = 0,
     /// Where a restore from disk runs out of memory.
@@ -14271,6 +14287,7 @@ const ModuleFake = struct {
         const n: usize = @intCast(len - len % 2);
         if (f.fail_slice or n == 0 or n > s.ids.len) return plugin_abi.Verdict.refuse(.unsupported, "fake holds no such prefix");
         f.cuts[f.n_cuts] = .{ .owner = f, .ids = s.ids[0..n], .key = s.key };
+        if (!f.keeps_key) _ = prefixKey(m, .of(s.ids[0..n]), .{}, &f.cuts[f.n_cuts].key);
         out.* = &f.cuts[f.n_cuts];
         f.n_cuts += 1;
         return .ok;
@@ -14519,7 +14536,7 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
 
     // A prompt the entry outruns keeps a token to forward.
     try testing.expectEqual(@as(usize, 1799), cache.findModuleMatch(binding, ids[0..1800], false, &.{}, null, dense).?.cut);
-    // An image inside the shared tokens: the plugin's key covers rows a cut cannot re-derive.
+    // An image among the first tokens: what is in front of it is worth no replay.
     const media = [_]MediaSpan{.{ .start = 3, .key = 8 }};
     try testing.expect(cache.findModuleMatch(binding, &prompt, false, &media, null, dense) == null);
 
@@ -14542,6 +14559,45 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     // So a waiting request holds both.
     cache.markWaiting(.{ .ids = &far, .binding = binding });
     for (cache.entries.items) |*e| try testing.expect(e.hold == .stays);
+}
+
+test "HotPrefixCache module: an entry with pictures is cut in front of the first one, for any prompt that shares the text before it" {
+    const dense = kv_quant.KVQuantConfig.dense;
+    var ids: [2000]u32 = undefined;
+    var text_key: u64 = 0;
+    for (&ids, 0..) |*x, i| {
+        x.* = @intCast(i % 251 + 1);
+        text_key += x.*;
+    }
+    const shown = [_]MediaSpan{ .{ .start = 1000, .key = 8 }, .{ .start = 1200, .key = 9 } };
+    const other = [_]MediaSpan{ .{ .start = 1000, .key = 7 }, shown[1] };
+    const early = [_]MediaSpan{.{ .start = 800, .key = 7 }};
+    var prompt: [1600]u32 = @splat(300);
+    @memcpy(prompt[0..1501], ids[0..1501]);
+    for ([_]struct { asks: []const MediaSpan, cut: usize, keeps_key: bool = false }{
+        // The same pictures, other ones, none, and one the entry does not have.
+        .{ .asks = &shown, .cut = 1000 },
+        .{ .asks = &other, .cut = 1000 },
+        .{ .asks = &.{}, .cut = 1000 },
+        .{ .asks = &early, .cut = 800 },
+        // The part still names the pictures: it is not taken for text.
+        .{ .asks = &.{}, .cut = 1000, .keeps_key = true },
+    }) |c| {
+        var fake: ModuleFake = .{ .keeps_key = c.keeps_key };
+        var bound: plugin_driver.Bound = undefined;
+        var xfm: transformer_mod.Transformer = undefined;
+        const binding = fake.bind(&bound, &xfm);
+        var cache = HotPrefixCache.init(testing.allocator, 4);
+        defer cache.deinit();
+        var long: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = text_key + 17 };
+        _ = try long.put(&cache, binding, &shown);
+        var rows: ModuleFake.Rows = .{ .start = 1000, .key = 17 };
+        const hit = cache.findModuleMatch(binding, &prompt, false, c.asks, if (c.asks.len > 0) .{ .ctx = &rows } else null, dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c.cut, hit.cut);
+        try testing.expectEqual(if (c.keeps_key) 0 else c.cut, cache.restoreModuleCut(binding, hit.entry_id, 7, hit.cut));
+        if (!c.keeps_key) try testing.expectEqualSlices(u32, ids[0..c.cut], fake.restored.?.ids);
+        try testing.expectEqual(1, cache.entries.items.len);
+    }
 }
 
 test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {

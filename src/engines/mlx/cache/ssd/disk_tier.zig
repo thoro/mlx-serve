@@ -67,6 +67,7 @@ const media_span = @import("../../../../sdk/kv/media_span.zig");
 pub const MediaSpan = media_span.MediaSpan;
 pub const mediaSharedBound = media_span.mediaSharedBound;
 pub const spansBelow = media_span.spansBelow;
+pub const textLen = media_span.textLen;
 
 /// Restoring from disk only happens when it beats the best RAM match by at
 /// least this many tokens — a disk read + rebuild is only worth it when it
