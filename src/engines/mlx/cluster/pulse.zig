@@ -36,6 +36,8 @@ pub const Pulse = struct {
     slept: i64 = 0,
     /// Whether a load is under way, as of the next `tick`: its READY may take as long as the slowest drive.
     loading: bool = false,
+    /// A worker without a bell waits for its next message in an exchange, however long the group idles.
+    idles: bool = false,
 
     const Peer = struct {
         fd: std.c.fd_t,
@@ -58,7 +60,7 @@ pub const Pulse = struct {
     }
 
     /// Beats, listens, and names a peer that stands still: one exchange has been under way for `limit_ms` and as long nothing was
-    /// heard of the peer. Or it names no rank: outside a load the exchange has been under way for `stand_ms`, and the peers beat.
+    /// heard of the peer. Or it names no rank: outside a load and an idle wait the exchange has been under way for `stand_ms`.
     /// `exchanges`: how many began and ended (`fence_inside.exchanges`); `now` was read before the call, so a stop of this process
     /// between the two makes nobody look silent. A peer that closed is the bells' affair.
     pub fn tick(p: *Pulse, now: i64, exchanges: [2]u64, limit_ms: i64) ?Stands {
@@ -83,7 +85,7 @@ pub const Pulse = struct {
             const silent = now - (peer.heard orelse continue);
             if (!peer.gone and silent >= limit_ms) return .{ .rank = peer.rank, .ms = silent };
         }
-        return if (!p.loading and lasted >= stand_ms) .{ .rank = null, .ms = lasted } else null;
+        return if (!p.loading and !p.idles and lasted >= stand_ms) .{ .rank = null, .ms = lasted } else null;
     }
 };
 
@@ -163,28 +165,33 @@ test "pulse: a peer that is silent while one exchange hangs is named, one that b
 }
 
 /// The first answer of a rank whose exchange never ends while the other one beats, asked for `ms`; null if there was none.
-fn standsFor(ms: i64, loading: bool) !?Pulse.Stands {
+fn standsFor(ms: i64, of: Pulse) !?Pulse.Stands {
     const two = try Two.init();
     defer two.deinit();
-    var ranks: [2]Pulse = .{ .{ .loading = loading }, .{} };
+    var ranks: [2]Pulse = .{ of, .{} };
     for (&ranks, two.fds, [_]u32{ 1, 0 }) |*r, fd, peer| r.add(fd, peer);
     var now: i64 = 1000;
     while (now <= 1000 + ms) : (now += every_ms) {
         _ = ranks[1].tick(now, .{ 7, 7 }, lim); // its launch never ends, so it never begins the exchange
-        if (ranks[0].tick(now, .{ 8, 7 }, patience(loading, lim))) |s| return s;
+        if (ranks[0].tick(now, .{ 8, 7 }, patience(of.loading, lim))) |s| return s;
     }
     return null;
 }
 
 test "pulse: an exchange that never comes back ends the group though its peer beats, one just under the limit does not" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    try t.expectEqual(null, try standsFor(stand_ms - every_ms, false));
-    try t.expectEqual(Pulse.Stands{ .rank = null, .ms = stand_ms }, (try standsFor(2 * stand_ms, false)) orelse return error.StoodForEver);
+    try t.expectEqual(null, try standsFor(stand_ms - every_ms, .{}));
+    try t.expectEqual(Pulse.Stands{ .rank = null, .ms = stand_ms }, (try standsFor(2 * stand_ms, .{})) orelse return error.StoodForEver);
+}
+
+test "pulse: a worker without a bell may wait for its next message as long as the group idles" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try t.expectEqual(null, try standsFor(4 * stand_ms, .{ .idles = true }));
 }
 
 test "pulse: a load's exchange may take longer than any other, and the first one behind it has the whole limit" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    try t.expectEqual(null, try standsFor(4 * stand_ms, true));
+    try t.expectEqual(null, try standsFor(4 * stand_ms, .{ .loading = true }));
     var p: Pulse = .{ .loading = true };
     _ = p.tick(0, .{ 1, 0 }, lim);
     _ = p.tick(4 * stand_ms, .{ 1, 0 }, lim);

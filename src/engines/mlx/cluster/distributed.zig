@@ -2774,6 +2774,7 @@ fn watchLink(comptime coordinator: bool, link: *const Link) void {
     }.run;
     var beats: pulse.Pulse = .{};
     for (link.pulses, 0..) |b, k| if (b.open()) beats.add(b.fd, @intCast(k));
+    beats.idles = !coordinator and !link.bells[0].open();
     if (beats.n + 1 < if (coordinator) link.size else 2) log.warn("[dist] no heartbeat from every other Mac: one that stands still is noticed only by the kernels that wait\n", .{});
     if (std.Thread.spawn(.{ .stack_size = 1 << 18 }, watch, .{ link.rank, beats })) |t| t.detach() else |err| log.warn("[dist] nobody watches for a link that stands still ({s})\n", .{@errorName(err)});
 }
