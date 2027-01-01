@@ -2512,8 +2512,9 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
     if (peer) |p| try distributed.broadcastPluginTpCommit(p, out[0..n]);
 }
 
-/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
-pub const max_native_group = 64;
+/// The most slots one group round carries. A plugin says how many it takes (`NativeDrafter.group_width`). More than `MAX_BATCH_ROWS`, which
+/// also bounds the rows of the shared kernels.
+pub const max_native_group = 192;
 
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.

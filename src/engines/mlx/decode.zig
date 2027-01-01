@@ -160,7 +160,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var mtp_n: usize = 0;
     var ds_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var ds_n: usize = 0;
-    var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
+    var nat_buf: [native_group.MAX_SLOTS]*Slot = undefined;
     var nat_n: usize = 0;
     for (active, 0..) |s, at| {
         const why = @import("scheduler.zig").batchVerdict(sch, s);

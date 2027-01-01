@@ -31,6 +31,7 @@ const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const MeteredReader = @import("../../../testing/metered_reader.zig").MeteredReader;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
+const interleaveDecodeTick = @import("../prefill_interleave.zig").interleaveDecodeTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const settle = @import("settle.zig");
 const dspark = @import("../spec/dspark.zig");
@@ -2971,6 +2972,69 @@ test "plugin native drafter: a tensor group's worker takes no ablation between a
     const id = settle.slotId(x.plugin.?, &other);
     try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
     try testing.expect(!p.loop.workers[1].states.contains(id));
+}
+
+// Bar: a drafter without a width of its own takes `max_native_group` requests in one round, at a tick of the loop and at one inside another
+// request's prompt. None of them stands still, and every answer is the plain stream.
+test "plugin native drafter: a group round carries as many requests as the drafter takes, also while a prompt is read" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [24]u32 = undefined;
+    try groupModel(&b, &want);
+    defer oracle = .{};
+    b.xfm.plugin.?.ladder = cheapLadder();
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 4;
+    trunk = .{ .x = &b.xfm };
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    var tok: Tokenizer = undefined; // never read by the Generator
+    var model: LoadedModel = undefined;
+    model.engine = null;
+    model.prefix_cache = null;
+    model.mtp = null;
+    model.transformer = &b.xfm;
+    model.config = &b.xfm.config;
+    var sch: Scheduler = undefined;
+    sch.io = io;
+    sch.allocator = a;
+    sch.metrics = null;
+    sch.queue_mu = .init;
+    sch.force_batched = false;
+    sch.no_batched_decode = false;
+    sch.decode_tick = null;
+    sch.promise_ledger = .{};
+    sch.inflight_generated_tokens = .init(0);
+    for ([_]usize{ 2, 33, 65, driver.max_native_group }) |n| {
+        errdefer std.debug.print("{d} requests\n", .{n});
+        sch.decoding = .empty;
+        defer {
+            for (sch.decoding.items) |s| s.deinit();
+            sch.decoding.deinit(a);
+        }
+        for (0..n) |_| {
+            const s = try Slot.init(a, io, &b.cfg, .{ .model = &model, .prompt_ids = &prompt, .sampling = greedy, .eos_token_ids = &.{}, .max_tokens = want.len, .enable_mtp = true }, .dense);
+            try sch.decoding.append(a, s);
+            s.legacy_gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, want.len, greedy, &.{}, .{ .mtp_enabled = true, .ctx = s.ctx });
+            s.state = .decoding;
+        }
+        for (0..4) |tick| {
+            const before = whole_rounds;
+            if (tick % 2 == 0) try runDecodeTick(&sch, sch.decoding.items) else try testing.expect(interleaveDecodeTick(&sch) > 0);
+            try testing.expectEqual(1, whole_rounds - before);
+            for (sch.decoding.items) |s| {
+                const gen = &s.legacy_gen.?;
+                try testing.expect(s.error_code == null);
+                try testing.expectEqual(tick + 1, gen.dspark_group_rounds);
+                try testing.expectEqualSlices(u32, want[0..gen.generated_ids.items.len], gen.generated_ids.items);
+            }
+        }
+    }
 }
 
 // Bar: requests that gave up drafting for the batched group, being more than a group round carries (17 for 16) or beside

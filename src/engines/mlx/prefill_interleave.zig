@@ -656,8 +656,9 @@ fn invalidateClocks(slots: []const *Slot, after_guest: bool) void {
 /// Returns the tick's wall-clock ns (0 when no stream is active). The
 /// prefilling slot is not in `decoding` yet, so the tick only advances OTHER
 /// requests' Generators — same-thread MLX, no reentrancy into this prefill.
+/// It takes as many as the widest group round: the others would stand still while the prompt is read.
 pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
-    var buf: [32]*Slot = undefined;
+    var buf: [native_group.MAX_SLOTS]*Slot = undefined;
     var n: usize = 0;
     sch.queue_mu.lockUncancelable(sch.io);
     for (sch.decoding.items) |s| {
