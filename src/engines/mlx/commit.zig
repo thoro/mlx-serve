@@ -247,7 +247,11 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
     const gen = if (slot.legacy_gen) |*g| g else return;
     const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer orelse return, slot.cache_variant) orelse return;
     if (slot.error_code != null or mlx.errorPending()) return;
-    if (binding.peer != null and !slot.tensorPrefixEligible()) return;
+    if (binding.peer != null and !slot.tensorPrefixEligible()) {
+        if (!slot.skip_prefix_cache and slot.full_prompt.len > 1)
+            hc.logModuleDecline(slot.full_prompt.len, 0, "a tensor group keeps no request with M-RoPE positions, a cache group or steering");
+        return;
+    }
     // The host's snapshot shares the live KV, so the next append copies it. Without room for both, the prompt is kept
     // when its answer ends.
     if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {

@@ -338,11 +338,11 @@ pub const ModuleMatch = struct {
     prompt_end: bool = false,
 };
 
-/// The start `ids` shares with another prompt; nothing where the state saved of `ids` itself, its first `at` tokens, serves
-/// the other.
-pub fn sharedStart(other: []const u32, ids: []const u32, at: usize) usize {
+/// The start `ids` shares with another prompt, whose pictures differ from `bound` on; nothing where the state saved of
+/// `ids` itself, its first `at` tokens, serves the other.
+pub fn sharedStart(other: []const u32, ids: []const u32, bound: usize, at: usize) usize {
     // The other prompt needs a token past the start to run.
-    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
+    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1, bound);
     return if (n >= at) 0 else n;
 }
 
@@ -1733,14 +1733,14 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
-    /// The longest `sharedStart` of the text prompt `ids` with an entry, whether or not anything restores there.
-    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, at: usize, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+    /// The longest `sharedStart` of the prompt `ids` with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, at: usize, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
         var best: usize = 0;
         for (self.entries.items) |*e| {
             const m = e.module orelse continue;
-            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
-            best = @max(best, sharedStart(e.tokens, ids, at));
+            best = @max(best, sharedStart(e.tokens, ids, mediaSharedBound(e.media, media), at));
         }
         return best;
     }
@@ -1748,7 +1748,7 @@ pub const HotPrefixCache = struct {
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
-        if (binding.peer != null and (media_rows != null or media.len != 0 or binding.variant != 0)) return null;
+        if (binding.peer != null and ((media_rows == null) != (media.len == 0) or binding.variant != 0)) return null;
         var best: ?ModuleMatch = null;
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
@@ -3090,9 +3090,14 @@ pub const HotPrefixCache = struct {
         var aux_bytes = plugin_driver.auxHeldBytes(binding.xfm, snapshot) orelse whole;
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
-            if (media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
-            var key: u64 = 0;
-            if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
+            if (binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
+            // The key of a state with pictures is compared where it is looked up, with that request's rows.
+            var key = prefix_key;
+            const keyed = spansBelow(media, ids.len).len > 0 or plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk();
+            if (!keyed or key != prefix_key or mlx.errorPending()) {
+                self.logModuleDecline(ids.len, aux_bytes, "the model's key does not fit its tokens");
+                return .declined;
+            }
             var next: NextPrompt = .{ .hc = self, .binding = binding, .ids = ids, .has_tools = has_tools, .quant_config = quant_config, .session = session };
             const answers: tensor_prefix.Yield = .{ .ctx = &next, .more = &yieldTail };
             mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes, if (tail_from == 0) answers else null) orelse {
@@ -3225,7 +3230,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// A module snapshot is kept whole or not at all, so the next turn of its conversation prefills cold.
-    fn logModuleDecline(self: *const HotPrefixCache, tokens: usize, bytes: u64, why: []const u8) void {
+    pub fn logModuleDecline(self: *const HotPrefixCache, tokens: usize, bytes: u64, why: []const u8) void {
         log.info("  [hot-cache] skipped module snapshot ({d} tokens, {d:.2} MB; {d:.2} MB budget): {s}\n", .{
             tokens,
             @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0),

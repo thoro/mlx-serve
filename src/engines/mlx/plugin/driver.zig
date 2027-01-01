@@ -3467,6 +3467,9 @@ const PrefixRanks = struct {
     ack: ?wire.Msg = null,
     corrupt: bool = false,
     prompt: []const u32 = &ids,
+    /// The pictures in `prompt`, and the rows the request brings for them.
+    pictures: []prefix_cache.MediaSpan = &.{},
+    rows: ?mlx.mlx_array = null,
     /// What `request` runs under, and its tables on the way to a worker.
     ablation: ?ablation_req.Request = null,
     arming: distributed.MediaPipe = .{},
@@ -3543,9 +3546,9 @@ const PrefixRanks = struct {
         slot.module_boundary = null;
         slot.module_start = null;
         slot.cache_variant = if (r.ablation) |a| (if (a.prefix == .isolated) a.key else 0) else 0;
-        slot.media = &.{};
+        slot.media = r.pictures;
         slot.mrope_pos = null;
-        slot.vision_embeddings = null;
+        slot.vision_embeddings = if (r.pictures.len > 0) r.rows else null;
         slot.has_tools = false;
         slot.cache.config = .dense;
         return prefill.restoreModulePrompt(undefined, slot, prefix_cache.ModuleBinding.init(&r.xs[0]).?);
@@ -4086,6 +4089,52 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
         }
         try t.expectEqual(answers[0], answers[1]);
         try t.expectEqual(after[0], after[1]);
+    };
+}
+
+test "tensor prefix keeps a host model's prompt with pictures on every rank" {
+    // Bar: a picture is its place and its pixels, and behind another one nothing of the state is taken.
+    const t = std.testing;
+    const MediaSpan = PrefixRanks.prefix_cache.MediaSpan;
+    var first: [90]u32 = undefined;
+    for (&first, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    const next = first ++ [_]u32{ 200, 201, 202 };
+    var shown = [_]MediaSpan{ .{ .start = 20, .key = 1 }, .{ .start = 40, .key = 2 } };
+    var changed = [_]MediaSpan{ .{ .start = 20, .key = 1 }, .{ .start = 40, .key = 3 } };
+    var added = [_]MediaSpan{ .{ .start = 20, .key = 1 }, .{ .start = 40, .key = 2 }, .{ .start = 91, .key = 3 } };
+    const rows = mlx.mlx_array_new_float(1);
+    defer _ = mlx.mlx_array_free(rows);
+    const whole = first.len - 31;
+    const Case = struct { saved: []MediaSpan, asks: []MediaSpan, held: usize };
+    for ([_]bool{ false, true }) |recurrent| for ([_]Case{
+        .{ .saved = &shown, .asks = &shown, .held = whole },
+        .{ .saved = &shown, .asks = &added, .held = whole },
+        .{ .saved = &shown, .asks = &changed, .held = 0 },
+        .{ .saved = &shown, .asks = &.{}, .held = 0 },
+        .{ .saved = &.{}, .asks = &shown, .held = 20 },
+    }) |c| {
+        var answers: [2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, warm| {
+            var h: HostRanks = .{ .recurrent = recurrent };
+            try h.init(2);
+            defer h.deinit();
+            h.r.rows = rows;
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (warm) {
+                h.r.pictures = c.saved;
+                _ = try h.read(&first, &hc);
+                try t.expect(try h.r.commit(&h.slot));
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            h.r.pictures = c.asks;
+            // A recurrent state stands only where it was taken.
+            const held = if (!warm or (recurrent and c.held < whole)) 0 else c.held;
+            try t.expectEqual(held, try h.read(&next, &hc));
+            answer.* = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+        try t.expectEqual(answers[0], answers[1]);
     };
 }
 

@@ -508,9 +508,10 @@ pub const Slot = struct {
         self.allocator.destroy(self);
     }
 
+    /// Whether a tensor group looks for this prompt and keeps it. Pictures need their rows and the key of their pixels.
     pub fn tensorPrefixEligible(self: *const Slot) bool {
         return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
-            self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
+            (self.media.len == 0) == (self.vision_embeddings == null) and self.mrope_pos == null;
     }
 
     /// What this request will ask its prefix cache for once it runs; null when it will not look there.
@@ -907,8 +908,15 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer ablated.deinit();
     try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
-    // A tensor group's cache holds plain prompts alone.
+    // A tensor group's cache holds no variant, and a picture only with its rows and its pixels' key.
     try testing.expect(plain.tensorPrefixEligible() and !ablated.tensorPrefixEligible());
+    var spans = [_]prefix_cache_mod.MediaSpan{.{ .start = 1, .key = 3 }};
+    for ([_]bool{ false, true }) |keyed| for ([_]bool{ false, true }) |rows| {
+        var pictured = plain.*;
+        pictured.media = if (keyed) &spans else &.{};
+        pictured.vision_embeddings = if (rows) .{} else null;
+        try testing.expectEqual(keyed == rows, pictured.tensorPrefixEligible());
+    };
     // A shared one takes the entries of its adapter, group and `+glp`.
     params.ablation.?.prefix = .shared;
     const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
