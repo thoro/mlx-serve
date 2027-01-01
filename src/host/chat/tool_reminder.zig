@@ -4,14 +4,12 @@
 const std = @import("std");
 const Message = @import("types.zig").Message;
 
-/// `"tool_reminder": true`. `{step}` = the answers so far.
+/// `"tool_reminder": true`. It names no number of answers and no finish: with one, agents on an open task stopped looking early.
+/// A text of one's own may hold `{step}`, the answers so far.
 pub const default_text =
     \\<system-reminder>
-    \\Step {step} is done. Aim to finish what is left in at most 4 more answers, however long this session has been:
-    \\1. Name everything you still need to know. Ask for all of it in this answer: 5 to 15 tool calls side by side.
-    \\2. Then make every change, code and tests, in one answer.
-    \\3. Then run all tests and checks in one answer, and correct everything they show in one answer.
-    \\What stands above is still valid: do not read it again. Leave nothing out: few answers, not less work.
+    \\Ask for everything you can already name in one answer: files, searches and commands side by side, commands that belong together joined in one call.
+    \\Take as many answers as the task needs. Thoroughness comes first: follow up what you find, and check what you are not sure of.
     \\</system-reminder>
 ;
 
