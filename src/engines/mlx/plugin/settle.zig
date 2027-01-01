@@ -8,10 +8,9 @@ const log = @import("../../../sdk/util/log.zig");
 const ple = @import("../../../plugins/qwen4_exp/ple.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
-const Bound = @import("driver.zig").Bound;
+const driver = @import("driver.zig");
+const Bound = driver.Bound;
 const distributed = @import("../cluster/distributed.zig");
-
-const MAX_GROUP = 64;
 
 /// The slot's id, given on its first served forward (ids start at 1; 0 = none yet).
 pub fn slotId(b: *Bound, ctx: *ForwardCtx) u32 {
@@ -53,7 +52,7 @@ pub fn flush(xfm: *Transformer, ctx: *ForwardCtx) !void {
 /// `Transformer.flushDeferredPleGroup`: every owing slot of a batched tick in one call (one device read).
 pub fn flushGroup(xfm: *Transformer, ctxs: []const *ForwardCtx) !void {
     const b = xfm.plugin orelse return;
-    var ids: [MAX_GROUP]u32 = undefined;
+    var ids: [driver.max_native_group]u32 = undefined;
     var n: usize = 0;
     for (ctxs) |c| if (c.plugin_owed != .none) {
         if (n == ids.len) return error.PleGroupTooWide;

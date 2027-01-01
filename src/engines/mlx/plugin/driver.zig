@@ -1304,7 +1304,32 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         if (!p.mirror_prefix) dropHostPrefix(bound, a);
     }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
+    if (tp_peer) |p| if (p.native_drafts and nativeGroups(&xfm)) {
+        var buf: [320]u8 = undefined;
+        log.info("[plugin] {s}: {s}\n", .{ b.table.name.slice(), groupRoom(&buf, nativeGroupWidth(&xfm), p.tensor_slots) });
+    };
     return xfm;
+}
+
+/// How a drafter's round and `--max-concurrent` go together. Past the round's width every request decodes plain
+/// (`prefill_interleave.specYieldTick`).
+fn groupRoom(buf: []u8, width: u32, slots: u32) []const u8 {
+    if (slots <= width) return std.fmt.bufPrint(buf, "up to {d} requests draft in one round, --max-concurrent lets {d} write at once", .{ width, slots }) catch unreachable;
+    return std.fmt.bufPrint(buf, "up to {d} requests draft in one round, but --max-concurrent lets {d} write at once: while more than {d} write, none of them drafts. " ++
+        "Raise the plugin's group or lower --max-concurrent", .{ width, slots, width }) catch unreachable;
+}
+
+test "plugin driver: a load says when more requests may write than a draft round holds" {
+    const t = std.testing;
+    var buf: [320]u8 = undefined;
+    for ([_][2]u32{ .{ 32, 1 }, .{ 32, 32 }, .{ 192, 64 } }) |c| {
+        const line = groupRoom(&buf, c[0], c[1]);
+        try t.expect(std.mem.indexOf(u8, line, "none of them drafts") == null);
+    }
+    try t.expectEqualStrings("up to 192 requests draft in one round, --max-concurrent lets 64 write at once", groupRoom(&buf, 192, 64));
+    try t.expectEqualStrings("up to 32 requests draft in one round, but --max-concurrent lets 33 write at once: while more than 32 write, none of them drafts. " ++
+        "Raise the plugin's group or lower --max-concurrent", groupRoom(&buf, 32, 33));
+    _ = groupRoom(&buf, std.math.maxInt(u32), std.math.maxInt(u32));
 }
 
 /// Whether this rank can take a prompt's state from inside a step. A recurrent state is filed a backoff before the
@@ -2142,12 +2167,13 @@ pub fn nativePlainSampled(xfm: *const Transformer) bool {
     return if (nd.plain_sampled) |f| f(xfm.plugin.?.model) else false;
 }
 
-/// The most requests whose plain steps the served model runs at once as its own (`NativeDrafter.plain_group`); 0 = none.
+/// The most requests whose plain steps the served model runs at once as its own (`NativeDrafter.plain_group`); 0 = none. At most `MAX_BATCH_ROWS`:
+/// those steps go by the engine's batches, not by the wider native rounds.
 pub fn nativePlainGroup(xfm: *const Transformer) u32 {
     const nd = nativeDrafter(xfm) orelse return 0;
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_group") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_group"))) return 0;
     if (nd.step_group == null or nativeStages(xfm) == 0) return 0;
-    return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), max_native_group) else 0;
+    return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), MAX_BATCH_ROWS) else 0;
 }
 
 /// Whether it runs sampled requests' rounds whole by the host's own numbers (`NativeDrafter.sampled_rounds`).
@@ -2512,8 +2538,9 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
     if (peer) |p| try distributed.broadcastPluginTpCommit(p, out[0..n]);
 }
 
-/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
-pub const max_native_group = 64;
+/// The most slots one group round carries. A plugin says how many it takes (`NativeDrafter.group_width`). More than `MAX_BATCH_ROWS`, which
+/// also bounds the rows of the shared kernels.
+pub const max_native_group = 192;
 
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
