@@ -2744,7 +2744,8 @@ fn waitForWorker(io: std.Io, cfg: Config) void {
 }
 
 /// Ends this process once a wait for the link is given up (`fence_inside.gaveUp`): by a kernel, or here because a peer is not heard
-/// any more while an exchange hangs (`pulse.zig`). The peer is alive but stuck, or the cable stands still, which no bell tells.
+/// any more while an exchange hangs, or because the exchange never comes back (`pulse.zig`). The peer is alive but stuck, or the
+/// cable stands still, which no bell tells.
 /// The other Mac learns of it as of any end, by the bell that closes, or gives up by itself.
 fn watchLink(comptime coordinator: bool, link: *const Link) void {
     if (fence_inside.counts() == null) return;
@@ -2755,7 +2756,11 @@ fn watchLink(comptime coordinator: bool, link: *const Link) void {
             if (cluster().stopping.load(.acquire)) return;
             const end = "Nothing behind it is used or sent; this process ends, and the other Mac's with it";
             if (stands) |s| {
-                log.err("[dist] the link stood still: rank {d} was not heard for {d} ms with an exchange under way, so rank {d} gave up its waits. " ++ end ++ "\n", .{ s.rank, s.ms, r });
+                if (s.rank) |silent| {
+                    log.err("[dist] the link stood still: rank {d} was not heard for {d} ms with an exchange under way, so rank {d} gave up its waits. " ++ end ++ "\n", .{ silent, s.ms, r });
+                } else {
+                    log.err("[dist] the link stood still: exchange {d} of this process was under way for {d} ms while no other Mac fell silent, so rank {d} gave up its waits. " ++ end ++ "\n", .{ p.ended + 1, s.ms, r });
+                }
             } else if (fence_inside.cause() == .stopped) {
                 log.err("[dist] the link stood still: rank {d}'s own process was stopped for {d} ms while a launch waited for it, and the launch gave up. " ++ end ++ "\n", .{ r, p.slept });
             } else if (p.hung) |ms| {
