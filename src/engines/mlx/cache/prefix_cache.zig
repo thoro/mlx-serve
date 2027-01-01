@@ -3431,12 +3431,16 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
-    /// Whether entry `i` is the newest prompt of a conversation that is not idle.
+    /// How long a conversation's newest prompt is spared on a tensor group (`isLiveTip`). Nobody says that an agent has
+    /// finished, and one that goes on does so within seconds: spared for longer, the finished ones fill the cache and the
+    /// answers of the running ones are declined.
+    pub const TIP_QUIET_MS: i64 = 10 * 60 * 1000;
+
+    /// Whether entry `i` is the newest prompt of a conversation that is not quiet.
     fn isLiveTip(self: *const HotPrefixCache, i: usize) bool {
         const e = &self.entries.items[i];
         if (e.module) |m| if (m.tail_from > 0) return false;
-        const idle = self.stale_after_ms > 0 and crt.monotonicMs() - e.touched_ms > self.stale_after_ms;
-        return !idle and !self.isModuleRung(i);
+        return crt.monotonicMs() - e.touched_ms <= TIP_QUIET_MS and !self.isModuleRung(i);
     }
 
     /// `last_used` of the prompt boundary a decode-end entry of `ids` goes on from, `tail_from` the prompt's length.

@@ -8,6 +8,7 @@
 - **A new build of an outside plugin gets its own warm-up**: the first load after a plugin update serves the warm-up requests again.
 - **Several sampled chats that draft together wait for the GPU once a round** instead of once for each chat (DeepSeek-V4.1 with DSpark, Inkling 2 with `--mtp-typical`, outside plugins with a drafter of their own). Each seed still draws the same tokens.
 - **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
+- **Finished agents no longer take the place of running ones** in a full prompt cache on several Macs: a chat that has been quiet for 10 minutes makes room for the end of a new answer (before: 30).
 - **Claude Code's progress summaries no longer read a subagent's whole chat again** on several Macs with a plugin that saves its own state, once the plugin supports it.
 - **What is asked beside a chat no longer pushes chats out of a full prompt cache** on several Macs: such a request is not saved.
 - **An outside plugin that keeps its own state can hold a chat's rows once** for all its saved states and the request that goes on from them (`shared_rows` in the kit), and the prompt cache counts them once (`AuxHooks.held_bytes`).
