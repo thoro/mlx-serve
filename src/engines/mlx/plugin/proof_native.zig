@@ -2974,6 +2974,27 @@ test "plugin native drafter: a tensor group's worker takes no ablation between a
     try testing.expect(!p.loop.workers[1].states.contains(id));
 }
 
+fn asManyAsAsked(_: *anyopaque) callconv(.c) u32 {
+    return plain_width;
+}
+var plain_width: u32 = 0;
+const many_group_table = groupTable(&asManyAsAsked, @sizeOf(abi.NativeDrafter));
+
+// Bar: a plain step of a group never has more requests than the arrays it fills (`plain_step.group`), whatever the drafter says it takes.
+test "plugin native drafter: a group's plain step stays within the engine's batch, also where group rounds are wider" {
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    b.xfm.plugin.?.table = &many_group_table;
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    const most = @import("../scheduler.zig").MAX_BATCH_GROUP;
+    try testing.expect(driver.max_native_group > most);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 4, 4 }, .{ most, most }, .{ most + 1, most }, .{ driver.max_native_group, most }, .{ std.math.maxInt(u32), most } }) |c| {
+        plain_width = c[0];
+        try testing.expectEqual(c[1], driver.nativePlainGroup(&b.xfm));
+    }
+}
+
 // Bar: a drafter without a width of its own takes `max_native_group` requests in one round, at a tick of the loop and at one inside another
 // request's prompt. None of them stands still, and every answer is the plain stream.
 test "plugin native drafter: a group round carries as many requests as the drafter takes, also while a prompt is read" {

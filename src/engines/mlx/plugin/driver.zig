@@ -2142,12 +2142,13 @@ pub fn nativePlainSampled(xfm: *const Transformer) bool {
     return if (nd.plain_sampled) |f| f(xfm.plugin.?.model) else false;
 }
 
-/// The most requests whose plain steps the served model runs at once as its own (`NativeDrafter.plain_group`); 0 = none.
+/// The most requests whose plain steps the served model runs at once as its own (`NativeDrafter.plain_group`); 0 = none. At most `MAX_BATCH_ROWS`:
+/// those steps go by the engine's batches, not by the wider native rounds.
 pub fn nativePlainGroup(xfm: *const Transformer) u32 {
     const nd = nativeDrafter(xfm) orelse return 0;
     if (nd.size < @offsetOf(abi.NativeDrafter, "plain_group") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_group"))) return 0;
     if (nd.step_group == null or nativeStages(xfm) == 0) return 0;
-    return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), max_native_group) else 0;
+    return if (nd.plain_group) |f| @min(f(xfm.plugin.?.model), MAX_BATCH_ROWS) else 0;
 }
 
 /// Whether it runs sampled requests' rounds whole by the host's own numbers (`NativeDrafter.sampled_rounds`).
