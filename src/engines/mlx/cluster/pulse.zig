@@ -13,6 +13,10 @@ pub const every_ms = 100;
 /// seconds, and no launch stands in a load's exchanges.
 const load_ms = 10_000;
 
+/// How long one exchange may be under way outside a load, though the peers beat: a Mac whose launch never ends still does. The longest
+/// healthy one is a pipeline group's receive, which lasts while a prompt chunk passes through every other Mac.
+const stand_ms = 5 * 60_000;
+
 /// The silence that ends a wait, 0 for never: `serving_ms`, and at least `load_ms` in a load.
 fn patience(loading: bool, serving_ms: i64) i64 {
     return if (loading and serving_ms > 0) @max(serving_ms, load_ms) else serving_ms;
@@ -30,6 +34,8 @@ pub const Pulse = struct {
     /// how long the thread itself had not run.
     hung: ?i64 = null,
     slept: i64 = 0,
+    /// Whether a load is under way, as of the next `tick`: its READY may take as long as the slowest drive.
+    loading: bool = false,
 
     const Peer = struct {
         fd: std.c.fd_t,
@@ -39,7 +45,8 @@ pub const Pulse = struct {
         gone: bool = false,
     };
 
-    pub const Stands = struct { rank: u32, ms: i64 };
+    /// The silent peer and for how long, or no rank: the exchange under way has lasted `ms`, with nobody silent.
+    pub const Stands = struct { rank: ?u32, ms: i64 };
 
     pub fn add(p: *Pulse, fd: std.c.fd_t, rank: u32) void {
         if (comptime builtin.os.tag == .macos) {
@@ -51,8 +58,9 @@ pub const Pulse = struct {
     }
 
     /// Beats, listens, and names a peer that stands still: one exchange has been under way for `limit_ms` and as long nothing was
-    /// heard of the peer. `exchanges`: how many began and ended (`fence_inside.exchanges`); `now` was read before the call, so a
-    /// stop of this process between the two makes nobody look silent. A peer that closed is the bells' affair.
+    /// heard of the peer. Or it names no rank: outside a load the exchange has been under way for `stand_ms`, and the peers beat.
+    /// `exchanges`: how many began and ended (`fence_inside.exchanges`); `now` was read before the call, so a stop of this process
+    /// between the two makes nobody look silent. A peer that closed is the bells' affair.
     pub fn tick(p: *Pulse, now: i64, exchanges: [2]u64, limit_ms: i64) ?Stands {
         for (p.peers[0..p.n]) |*peer| if (!peer.gone) swap(peer, now);
         p.slept = now - (p.last orelse now);
@@ -69,12 +77,13 @@ pub const Pulse = struct {
             p.since = now;
             p.ended = ended;
         }
-        if (limit_ms <= 0 or now - p.since.? < limit_ms) return null;
+        const lasted = now - p.since.?;
+        if (limit_ms <= 0 or lasted < limit_ms) return null;
         for (p.peers[0..p.n]) |peer| {
             const silent = now - (peer.heard orelse continue);
             if (!peer.gone and silent >= limit_ms) return .{ .rank = peer.rank, .ms = silent };
         }
-        return null;
+        return if (!p.loading and lasted >= stand_ms) .{ .rank = null, .ms = lasted } else null;
     }
 };
 
@@ -99,13 +108,14 @@ fn swap(peer: *Pulse.Peer, now: i64) void {
     }
 }
 
-/// Until a wait is given up, by a kernel or here because a peer stands. Returns that peer, null if it was a kernel.
+/// Until a wait is given up, by a kernel or here because a peer or an exchange stands. Returns which, null if it was a kernel.
 /// `loading`: the group's model loads, from its plan until every rank is ready.
 pub fn watch(p: *Pulse, loading: *const std.atomic.Value(bool)) ?Pulse.Stands {
     while (true) {
         fence_inside.beat();
         // Before the exchanges: a load that ends in between has ended its long exchange too.
-        const limit_ms = patience(loading.load(.acquire), fence_inside.Limit.ms());
+        p.loading = loading.load(.acquire);
+        const limit_ms = patience(p.loading, fence_inside.Limit.ms());
         const stands = p.tick(crt.monotonicMs(), fence_inside.exchanges(), limit_ms);
         if (stands != null) fence_inside.giveUp();
         if (fence_inside.gaveUp()) return if (fence_inside.cause() == .host) stands else null;
@@ -133,7 +143,7 @@ const Two = struct {
 
 const lim = 2700;
 
-test "pulse: a peer that is silent while one exchange hangs is named, one that beats may take any time" {
+test "pulse: a peer that is silent while one exchange hangs is named, one that beats may take its time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const two = try Two.init();
     defer two.deinit();
@@ -150,6 +160,37 @@ test "pulse: a peer that is silent while one exchange hangs is named, one that b
     // It stops. Its last beat was at 20,900.
     while (now < 20_900 + lim) : (now += every_ms) try t.expectEqual(null, host.tick(now, .{ 1, 0 }, lim));
     try t.expectEqual(Pulse.Stands{ .rank = 1, .ms = lim }, host.tick(now, .{ 1, 0 }, lim).?);
+}
+
+/// The first answer of a rank whose exchange never ends while the other one beats, asked for `ms`; null if there was none.
+fn standsFor(ms: i64, loading: bool) !?Pulse.Stands {
+    const two = try Two.init();
+    defer two.deinit();
+    var ranks: [2]Pulse = .{ .{ .loading = loading }, .{} };
+    for (&ranks, two.fds, [_]u32{ 1, 0 }) |*r, fd, peer| r.add(fd, peer);
+    var now: i64 = 1000;
+    while (now <= 1000 + ms) : (now += every_ms) {
+        _ = ranks[1].tick(now, .{ 7, 7 }, lim); // its launch never ends, so it never begins the exchange
+        if (ranks[0].tick(now, .{ 8, 7 }, patience(loading, lim))) |s| return s;
+    }
+    return null;
+}
+
+test "pulse: an exchange that never comes back ends the group though its peer beats, one just under the limit does not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try t.expectEqual(null, try standsFor(stand_ms - every_ms, false));
+    try t.expectEqual(Pulse.Stands{ .rank = null, .ms = stand_ms }, (try standsFor(2 * stand_ms, false)) orelse return error.StoodForEver);
+}
+
+test "pulse: a load's exchange may take longer than any other, and the first one behind it has the whole limit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try t.expectEqual(null, try standsFor(4 * stand_ms, true));
+    var p: Pulse = .{ .loading = true };
+    _ = p.tick(0, .{ 1, 0 }, lim);
+    _ = p.tick(4 * stand_ms, .{ 1, 0 }, lim);
+    p.loading = false;
+    try t.expectEqual(null, p.tick(4 * stand_ms + every_ms, .{ 2, 1 }, lim));
+    try t.expectEqual(null, p.tick(5 * stand_ms, .{ 2, 1 }, lim));
 }
 
 test "pulse: silence alone is nothing: no exchange, one after the other, no limit, never heard, or gone" {
