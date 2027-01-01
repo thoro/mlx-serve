@@ -110,6 +110,25 @@ describe("Monitoring pane", () => {
       return [el.getAttribute("aria-label"), ...[...el.children].map((i) => i.className.replace("state-", ""))];
     };
 
+    it("shows the speed of now, and both speeds under the pointer, as long as the row lives", async () => {
+      const ui = await start();
+      const writing = (s: number, generated_tokens: number) => look(ui, 61 + s, { sessions: [request(7, "decode", 0, 0, 20000 + 1000 * s, { generated_tokens })] });
+      writing(0, 200);
+      expect(writing(4, 320)[0]![8]).toBe("30");
+      const cell = ui.q("#monitor-live .request-speed")!;
+      expect(ui.q("#monitor-live [role=tooltip]")).toBeNull();
+      cell.dispatchEvent(new MouseEvent("mouseenter"));
+      flushSync();
+      const tip = () => [...ui.q("#monitor-live [role=tooltip]")!.children].map(text);
+      expect(tip()).toEqual(["Right now", "30 tok/s", "Since start", "13 tok/s"]);
+      writing(8, 320);
+      expect(tip()).toEqual(["Right now", "0 tok/s", "Since start", "11 tok/s"]);
+      expect(text(cell)).toBe("0");
+      cell.dispatchEvent(new MouseEvent("mouseleave"));
+      flushSync();
+      expect(ui.q("#monitor-live [role=tooltip]")).toBeNull();
+    });
+
     it("follows one from waiting to done in one row, a reading of 0.3 s included", async () => {
       const ui = await start();
       const older = (decode_ms: number) => request(7, "decode", 0, 400, decode_ms, { generated_tokens: 100 });

@@ -11,8 +11,9 @@ export type Session = { request_id: number; chat?: number; beside?: boolean; mod
 /** `ended`: the last requests that ended, their `phase` says how. */
 export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<string, { sum: number | null; count: number | null; }>; sessions: Session[] | null; ended?: Session[]; };
 export type Sample = { t: number; p: number | null; m: string | null; c: Numbers; };
-/** `phase` is the last one seen, or how the server says the request ended; the times are in ms. */
-export type Row = { key: string; chat?: number; beside?: boolean; run?: number; since?: number; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; limit?: number | null; waited?: number | null; read?: number | null; wrote?: number | null; fresh?: number | null; done?: number | null; };
+/** `phase` is the last one seen, or how the server says the request ended; the times are in ms.
+ *  `pace`, while it writes: ms since its first word and the tokens by then, over the last seconds. */
+export type Row = { key: string; chat?: number; beside?: boolean; run?: number; since?: number; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; limit?: number | null; waited?: number | null; read?: number | null; wrote?: number | null; fresh?: number | null; done?: number | null; pace?: [number, number][] };
 /** Only displayed rows have counts. Keep individual requests in storage for range selection. */
 export type ChatRow = Row & { turns?: number; sides?: number };
 export type Doc = { samples: Sample[]; rows: Row[]; };
@@ -172,7 +173,7 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
       : (value - first[key]) / (ms / 1000);
   };
   // Over the speed's own seconds. Counters of one answer against those of another: no clock is needed.
-  const first = start(4000),
+  const first = start(PACE),
     grown = (key: string) => {
       const a = first?.c?.[key], b = c[key];
       return a == null || b == null || b < a || now - first!.t > GAP ? null : b - a;
@@ -180,7 +181,7 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
   const sum = d.histograms.prefill_time_seconds?.sum;
   return {
     drafts: draftFigures({ decoded: grown("generation_tokens_decoded_total"), kept: grown("draft_tokens_kept_total"), offered: grown("draft_tokens_offered_total") }),
-    decode: g.requests_running === 0 ? 0 : rate(4000, "live", live),
+    decode: g.requests_running === 0 ? 0 : rate(PACE, "live", live),
     prefill: g.requests_running === 0 ? 0 : rate(30000, "pre", pre),
     requests: rate(60000, "req", c.requests_success_total),
     averagePrefill:
@@ -193,6 +194,22 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
     live,
     pre,
   };
+}
+/** The seconds of a speed of "now": the whole server's and one request's. */
+const PACE = 4000;
+function pace(row: Row) {
+  if (row.endT !== null || row.phase !== "decode" || row.wrote == null || row.generated == null) return undefined;
+  const at = row.wrote;
+  // From its first word on. An answer first seen in its middle starts here, and so does one after a gap.
+  const seen = (row.pace ?? (at < PACE ? [[0, 0] as [number, number]] : [])).filter(([ms]) => ms <= at && at - ms <= 10000);
+  return [...seen.slice(Math.max(0, seen.findLastIndex(([ms]) => at - ms >= PACE))), [at, row.generated] as [number, number]];
+}
+/** Tokens a second of a request: over the last seconds, and since its first word with every pause in it. */
+function speeds(row: Row) {
+  // Under a second the figure says more about the second than about the speed.
+  const over = (ms: number, tokens: number) => (ms >= 1000 ? tokens / (ms / 1000) : null);
+  const [first, last] = [row.pace?.[0], row.pace?.at(-1)];
+  return { now: first && last ? over(last[0] - first[0], last[1] - first[1]) : null, start: row.generated ? over(row.wrote ?? 0, row.generated) : null };
 }
 const OUTCOMES = new Set(["success", "cancelled", "failed", "rejected"]);
 function trackRequests(rows: Row[], sessions: Session[] | null, now: number, reset: boolean = false, ended: Session[] = [], processStart?: number | null) {
@@ -245,6 +262,7 @@ function trackRequests(rows: Row[], sessions: Session[] | null, now: number, res
       fresh: number(s.prefill_tokens),
       done: number(s.prefill_tokens_done),
     });
+    row.pace = pace(row);
   }
   // Not seen for a while (the page was closed): it ended then, as far as we know.
   for (const r of out) if (r.endT === null && !seen.has(r)) r.endT = now - r.lastT > 10000 ? r.lastT : now;
@@ -496,4 +514,4 @@ class HistoryStorage {
   }
 }
 
-export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, draftFigures, draftSeries, holdLast, windowTotals, modelTotals, liveRates, OUTCOMES, trackRequests, rangeRows, liveRequests, sharedAxis, mergeDocs, HistoryStorage };
+export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, draftFigures, draftSeries, holdLast, windowTotals, modelTotals, liveRates, OUTCOMES, trackRequests, speeds, rangeRows, liveRequests, sharedAxis, mergeDocs, HistoryStorage };

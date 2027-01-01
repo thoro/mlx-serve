@@ -3528,6 +3528,26 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
   color: var(--text-primary);
   font-weight: 600;
 }
+.speed-tip {
+  position: fixed;
+  z-index: 10;
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 4px 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: var(--surface-window);
+  color: var(--text-secondary);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.2);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.speed-tip b {
+  color: var(--text-primary);
+  text-align: right;
+}
 .request-bar {
   position: relative;
   display: flex;

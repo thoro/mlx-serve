@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { draftFigures, draftSeries, holdLast, liveRates, liveRequests, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, sharedAxis, trackRequests, windowTotals, type Row } from "../src/lib/core/monitor-history";
+import { draftFigures, draftSeries, holdLast, liveRates, liveRequests, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, sharedAxis, speeds, trackRequests, windowTotals, type Row } from "../src/lib/core/monitor-history";
 
 const feed = (n: number, gauges: Record<string, number> = {}) =>
   ({
@@ -214,6 +214,33 @@ describe("history", () => {
     c.m = "beta";
     expect(modelTotals([a, b, c], 0, 2000).alpha!.generation_tokens_total).toBe(10);
     expect(modelTotals([a, b, c], 0, 2000).beta!.generation_tokens_total).toBe(10);
+  });
+});
+
+describe("the speed of one request", () => {
+  const at = (rows: Row[], t: number, decode_ms: number, generated_tokens: number, extra = {}) =>
+    trackRequests(rows, [{ request_id: 1, model: "m", phase: "decode", waited_ms: 0, prefill_ms: 0, decode_ms, generated_tokens, ...extra }], t);
+  const told = (rows: Row[]) => speeds(rows[0]!);
+
+  it("tells the last four seconds from the time since the first word, a pause included", () => {
+    let rows = at([], 10000, 500, 10);
+    expect(told(rows)).toEqual({ now: null, start: null });
+    rows = at(rows, 11500, 2000, 40);
+    expect(told(rows)).toEqual({ now: 20, start: 20 });
+    for (const s of [1, 2, 3, 4, 5]) rows = at(rows, 11500 + 1000 * s, 2000 + 1000 * s, 40);
+    expect(told(rows)).toEqual({ now: 0, start: 40 / 7 });
+    for (const s of [1, 2, 3, 4]) rows = at(rows, 16500 + 1000 * s, 7000 + 1000 * s, 40 + 30 * s);
+    expect(told(rows)).toEqual({ now: 30, start: 160 / 11 });
+  });
+
+  it("knows no speed of now for an answer first seen in its middle, after a long gap, or once it has ended", () => {
+    let rows = at([], 10000, 60000, 600);
+    expect(told(rows)).toEqual({ now: null, start: 10 });
+    rows = at(rows, 12000, 62000, 660);
+    expect(told(rows)).toEqual({ now: 30, start: 660 / 62 });
+    expect(told(at(rows, 32000, 82000, 700))).toEqual({ now: null, start: 700 / 82 });
+    const ended = trackRequests(rows, [], 13000, false, [{ request_id: 1, model: "m", phase: "success", waited_ms: 0, prefill_ms: 0, decode_ms: 62500, generated_tokens: 680, ended_ms_ago: 500 }]);
+    expect(told(ended)).toEqual({ now: null, start: 680 / 62.5 });
   });
 });
 

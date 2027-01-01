@@ -21,7 +21,7 @@
 </script>
 
 <script lang="ts">
-  import { sharedAxis, type ChatRow } from "../lib/core/monitor-history";
+  import { sharedAxis, speeds, type ChatRow } from "../lib/core/monitor-history";
   import { duration, fmt } from "../lib/format";
 
   let { id, label, rows, models }: { id: string; label: string; rows: ChatRow[]; models: boolean } = $props();
@@ -44,8 +44,15 @@
     if (row.fresh == null) return row.phase === "waiting" ? t("%@ in all", [fmt(row.ctx)]) : "—";
     return `${progress(row) === null ? "" : t("%@ of ", [fmt(row.done)])}${fmt(row.fresh)} / ${fmt(row.cached)}`;
   };
-  // Under a second the figure says more about the second than about the speed.
-  const speed = (row: Row) => (row.generated && row.wrote && row.wrote >= 1000 ? (row.generated / (row.wrote / 1000)).toLocaleString(undefined, { maximumFractionDigits: row.generated / row.wrote < 0.01 ? 1 : 0 }) : "—");
+  const figure = (rate: number | null) => (rate === null ? "—" : rate.toLocaleString(undefined, { maximumFractionDigits: rate > 0 && rate < 10 ? 1 : 0 }));
+  const unit = (rate: number | null) => (rate === null ? "—" : `${figure(rate)} tok/s`);
+  // The cell under the pointer: the page redraws every second, and a title would close each time.
+  let over = $state<{ row: number; right: number; y: number; above: boolean } | null>(null);
+  const enter = (row: number, cell: HTMLElement) => {
+    const box = cell.getBoundingClientRect(), above = box.bottom + 80 > innerHeight;
+    over = { row, right: document.documentElement.clientWidth - box.right, y: above ? innerHeight - box.top + 4 : box.bottom + 4, above };
+  };
+  const pointed = $derived(over && rows[over.row] ? speeds(rows[over.row]!) : null);
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -71,8 +78,9 @@
       </tr>
     </thead>
     <tbody>
-      {#each rows as row}
+      {#each rows as row, i}
         {@const [name, word] = stateOf(row)}
+        {@const speed = speeds(row)}
         <tr class:ended={row.endT !== null}>
           <td title={row.client}><b>#{row.key}</b> <small>{row.client}</small></td>
           {#if chats}
@@ -87,11 +95,16 @@
           {#each parts(row) as part}<td class="request-time" class:now={row.endT === null && part.name === name}>{part.text ? duration(part.ms) : "—"}</td>{/each}
           <td title={read(row)}>{read(row)}</td>
           <td>{row.generated ? fmt(row.generated) : "—"}</td>
-          <td>{speed(row)}</td>
+          <td class="request-speed" onmouseenter={(e) => enter(i, e.currentTarget)} onmouseleave={() => (over = null)}>{figure(speed.now ?? speed.start)}</td>
           <td title={row.limit ? `${fmt(row.ctx)} / ${fmt(row.limit)}` : fmt(row.ctx)}><small>{row.limit && row.ctx != null ? `${Math.ceil(Math.min(100, (100 * row.ctx) / row.limit))}%` : fmt(row.ctx)}</small></td>
           {#if models}<td title={row.model}>{row.model}</td>{/if}
         </tr>
       {/each}
     </tbody>
   </table>
+  {#if over && pointed}
+    <div class="speed-tip" role="tooltip" style:right="{over.right}px" style:top={over.above ? null : `${over.y}px`} style:bottom={over.above ? `${over.y}px` : null}>
+      <span>{t("Right now")}</span><b>{unit(pointed.now)}</b><span>{t("Since start")}</span><b>{unit(pointed.start)}</b>
+    </div>
+  {/if}
 </div>
