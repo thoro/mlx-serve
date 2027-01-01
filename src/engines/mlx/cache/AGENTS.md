@@ -27,7 +27,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 
 ## Commit
 
-- **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, `commitModuleDecodeEnd`), so the next round resumes after the generated tail. On a group: every rank or none, never for a live prompt (`makeTailRoom`). Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
+- **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, `commitModuleDecodeEnd`), so the next round resumes after the generated tail. On a group: every rank or none, never for a prompt younger than `TIP_QUIET_MS` (`makeTailRoom`). Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
 - **The host's own states stand at an answer's end only where a ring fixes the place and every rank settles a round at once** (`HostPrefix.standsStill`, tensor slots): a worker's one live request stands past a verify that missed until its next step. Guard: `tensor prefix keeps where a ringed host model's answer ended`.
 - **The host's own states bill what they alone hold** (`HostPrefix` `held_bytes`): rows lent to a slot are that slot's, rows shared after it count in the longest state, a copy `reclaim` made counts in full. Guard: `rows a chat's states share are billed once, and a copy`.
 - **A plugin that restores only whole and has `begin_prompt_at` saves a prompt before the reply's head** (`REPLY_HEAD`, rank zero names the place for every rank): a request that adds a message shares no more. Guard: `a request that adds a message to an unanswered prompt`.

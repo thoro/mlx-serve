@@ -4701,7 +4701,8 @@ test "tensor prefix keeps the end of an answer on every rank, or on none" {
 
 test "tensor prefix an answer costs no chat its prompt, by rank zero's budget or in a worker's memory" {
     const t = std.testing;
-    for ([_]enum { budget, idle, worker }{ .budget, .idle, .worker }) |case| {
+    const QUIET = PrefixRanks.prefix_cache.HotPrefixCache.TIP_QUIET_MS;
+    for ([_]enum { budget, quiet, worker }{ .budget, .quiet, .worker }) |case| {
         var r: PrefixRanks = undefined;
         try r.init(4);
         defer r.deinit();
@@ -4712,11 +4713,11 @@ test "tensor prefix an answer costs no chat its prompt, by rank zero's budget or
         for (1..4) |chat| {
             var a: PrefixRanks.Slot = undefined;
             try r.chat(&a, &hc, @intCast(chat));
-            // An idle conversation's prompt is no longer spared.
-            const taken = case == .idle and chat == 3;
-            if (taken) {
+            // A quiet conversation's prompt is no longer spared, one that paused for less is.
+            const taken = case == .quiet and chat == 3;
+            if (chat == 3) {
                 hc.entries.items[0].module.?.answering = false;
-                hc.entries.items[0].touched_ms -= hc.stale_after_ms + 1000;
+                hc.entries.items[0].touched_ms -= if (taken) QUIET + 1000 else QUIET - 60_000;
             }
             try r.answer(&a);
             settle.release(&r.xs[0], &a.ctx);

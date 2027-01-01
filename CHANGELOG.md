@@ -10,6 +10,7 @@
 - **Up to 192 chats can draft in one round** where a plugin's drafter takes so many (64 before), also while a prompt is read. The load says how the drafter's round and `--max-concurrent` go together.
 - **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
 - **Chats with pictures are kept on several Macs**, so each turn reads only what is new. Another picture under the same text is always read again, and goes on from the text in front of it.
+- **Finished agents no longer take the place of running ones** in a full prompt cache on several Macs: a chat that has been quiet for 10 minutes makes room for the end of a new answer (before: 30).
 - **Claude Code's progress summaries no longer read a subagent's whole chat again** on several Macs with a plugin that saves its own state, once the plugin supports it.
 - **What is asked beside a chat no longer pushes chats out of a full prompt cache** on several Macs: such a request is not saved.
 - **An outside plugin that keeps its own state can hold a chat's rows once** for all its saved states and the request that goes on from them (`shared_rows` in the kit), and the prompt cache counts them once (`AuxHooks.held_bytes`).
