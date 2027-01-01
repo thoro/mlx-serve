@@ -677,7 +677,9 @@ The requests that decode while a prompt's forward runs (`ModelTable.forward_comp
 | `size` | `u32` | `@sizeOf(Company)` |  |
 | `decoding` | `u32` |  | How many decode, the same number on every rank of a tensor group. |
 | `ctx` | `?*anyopaque` |  |  |
-| `round` | `*const fn (ctx: ?*anyopaque) callconv(.c) Verdict` |  | At most once per offer. Runs one round or none where all have ended. Before it returns the plugin is entered again, for other slots than the prompt's: `forward`, a drafter's round, `release_slot` and the cache hooks. In a tensor group every rank calls it at the same place or none does, with nothing outstanding on the link. A verdict other than `.ok`: the group is lost. |
+| `round` | `*const fn (ctx: ?*anyopaque) callconv(.c) Verdict` |  | Once per offer at most, or once per prompt pass when `perPass()`. Runs one round of other slots or none if all have ended. May reenter the plugin for their forwards, drafts, releases and cache hooks. Every rank must call at the same points with nothing outstanding on the link. A failed verdict ends the group. |
+| `per_pass` | `bool` | `false` |  |
+| `between` | `?*const fn (ctx: ?*anyopaque, writers: bool) callconv(.c) Verdict` | `null` | Once between completed passes, in place of round. With the link drained on every rank, run the writers if requested, then allow other slots to start. A Cancelled verdict stops only this prompt on every rank. |
 
 ### `Sampler` (extern struct)
 
@@ -1218,6 +1220,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
 | `shed_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor). The engine sizes the chunk and the context from the shards less this, where it would floor at all of them. Null = none. Read it through `shedOf`. |
 | `forward_company` | `?*const fn (m: *anyopaque, f: *const Forward, company: *const Company, out: *ForwardOut) callconv(.c) Verdict` | `null` | Replaces `forward` for one text prompt offered a round of other slots. The offer is valid only for this call. Hosts without the hook use `forward`. Read it through `forwardCompanyOf` so a shorter table stays valid. |
+| `admits_between` | `bool` | `false` | The plugin can suspend a text prompt on its stack while other slots start, even without any writers. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
