@@ -274,7 +274,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // and the process footprint ratchets across a session (issue #110).
     if (returnsPool(sch, keepsWarmPool(slot.model.transformer))) {
         const group = if (slot.errorIsMemory()) null else groupOf(&.{slot.model.transformer});
-        if (group) |xfm| trimGroupPool(&xfm.config) else _ = mlx.mlx_clear_cache();
+        leavePool(sch, group);
     }
 }
 
@@ -311,6 +311,17 @@ pub fn writingGroup(sch: *Scheduler) ?*const Transformer {
         if (plugin_driver.tensorPeer(xfm) != null) return xfm;
     }
     return null;
+}
+
+/// What an end does with the pool: `group` keeps it, trimmed to its room, until the server is idle for a minute
+/// (`step.returnIdlePool`); null returns it.
+pub fn leavePool(sch: *Scheduler, group: ?*const Transformer) void {
+    const xfm = group orelse {
+        _ = mlx.mlx_clear_cache();
+        return;
+    };
+    trimGroupPool(&xfm.config);
+    sch.group_pool_kept = true;
 }
 
 /// The tensor group among the models of ended requests. Its pool stays when the last of them ends: the next prompt would

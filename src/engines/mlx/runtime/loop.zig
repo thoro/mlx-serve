@@ -13,7 +13,6 @@ const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const settleSlotCache = @import("../commit.zig").settleSlotCache;
 const releasePromise = @import("../admission/pending.zig").releasePromise;
 const finish_mod = @import("../finish.zig");
-const trimGroupPool = @import("../generate/prefill_chunk.zig").trimGroupPool;
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
 const live_rows = @import("../live_rows.zig");
 const releasePluginSlot = finish_mod.releasePluginSlot;
@@ -232,7 +231,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) {
             const group = if (needs_pool) null else finish_mod.writingGroup(sch) orelse finish_mod.groupOf(cleanup_xfms[0..cleanup_n]);
-            if (group) |xfm| trimGroupPool(&xfm.config) else _ = mlx.mlx_clear_cache();
+            finish_mod.leavePool(sch, group);
         }
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
@@ -391,7 +390,9 @@ test "an end leaves a tensor group its pool, for those who still write and for t
         xfm.config.plugin = &served;
         xfm.plugin = &bound;
         defer xfm.plugin = null;
+        sch.group_pool_kept = false;
         try testing.expect(drainSideQueues(sch));
         try testing.expectEqual(c.left, pool.heldMbForTest());
+        try testing.expectEqual(c.group and c.end != .out_of_memory, sch.group_pool_kept);
     }
 }

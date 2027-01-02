@@ -58,10 +58,12 @@ fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
 /// so a later commit rarely finds one. While a cache can follow either, park only until its next reading.
 fn waitForWorkLocked(sch: *Scheduler) void {
     var disk_owed = true;
+    const idle = io_util.Stopwatch.init(sch.io);
     while (!hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
         sch.queue_mu.unlock(sch.io);
         const settings_ms = followCacheSettings(sch);
-        const wake_ms = followMemoryPressure(sch) orelse settings_ms;
+        const cache_ms = followMemoryPressure(sch) orelse settings_ms;
+        const wake_ms = if (returnIdlePool(sch, idle.read() / std.time.ns_per_ms)) |ms| @min(ms, cache_ms orelse ms) else cache_ms;
         const flushed: prefix_cache_mod.FlushResult = if (disk_owed) flushOwedDiskSlices(sch) else .done;
         if (flushed == .done) noteIdle(sch);
         sch.queue_mu.lockUncancelable(sch.io);
@@ -75,6 +77,18 @@ fn waitForWorkLocked(sch: *Scheduler) void {
             .done => parkLocked(sch, wake_ms),
         }
     }
+}
+
+/// A tensor group's pool outlives its last request (`finish.leavePool`) by this long, for the next turn of a chat.
+const GROUP_POOL_IDLE_MS = 60_000;
+
+/// Returns a kept pool after that time, else the ms that are left.
+fn returnIdlePool(sch: *Scheduler, idle_ms: u64) ?u32 {
+    if (!sch.group_pool_kept) return null;
+    if (idle_ms < GROUP_POOL_IDLE_MS) return @intCast(GROUP_POOL_IDLE_MS - idle_ms);
+    _ = @import("../../mlx/ffi.zig").mlx_clear_cache();
+    sch.group_pool_kept = false;
+    return null;
 }
 
 fn parkLocked(sch: *Scheduler, wake_ms: ?u32) void {
@@ -775,6 +789,20 @@ test "a busy disk retry parks until its bounded timeout or pending work" {
     try testing.expect(before.read() >= 5 * std.time.ns_per_ms);
     sch.shutdown.store(true, .release);
     waitForDiskRetryLocked(&sch, 10);
+}
+
+test "a tensor group's pool outlives its last request by a minute" {
+    const pool = @import("../../mlx/pool.zig");
+    var sch: Scheduler = undefined;
+    try pool.fillForTest();
+    sch.group_pool_kept = false;
+    try testing.expectEqual(null, returnIdlePool(&sch, 1 << 40));
+    sch.group_pool_kept = true;
+    try testing.expectEqual(40_000, returnIdlePool(&sch, 20_000));
+    try testing.expectEqual(32, pool.heldMbForTest());
+    try testing.expectEqual(null, returnIdlePool(&sch, 60_000));
+    try testing.expectEqual(0, pool.heldMbForTest());
+    try testing.expect(!sch.group_pool_kept);
 }
 
 test "a pass that empties the decode list publishes zero in-flight generated tokens" {

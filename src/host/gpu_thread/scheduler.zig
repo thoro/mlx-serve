@@ -264,6 +264,8 @@ pub const Scheduler = struct {
     /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
     /// before each prefill batch while this is armed and settles as the ceiling recovers.
     budget_revise_sw: ?io_util.Stopwatch = null,
+    /// A tensor group's buffer pool was left to the next request; an idle minute returns it. Inference thread only.
+    group_pool_kept: bool = false,
     /// Inference thread only. The running decode tick's clock: a slot that finishes inside the tick
     /// is charged its part before `finishSlot` records and publishes its decode time.
     decode_tick: ?io_util.Stopwatch = null,
