@@ -138,9 +138,10 @@ pub const Acceptance = struct {
     const PRIOR_WEIGHT: f32 = 6;
     const PLACE_WEIGHT: f32 = 4;
     /// The share of its history a place keeps per observation, the overall rate per round, every count per plain step.
+    /// Plain steps fade slowly: counts back at the prior buy another round, and a text that lost the last one loses it too.
     const KEEP: f32 = 0.95;
     const ROUND_KEEP: f32 = 0.9;
-    const IDLE_KEEP: f32 = 0.9;
+    const IDLE_KEEP: f32 = 0.98;
 
     prior: f32,
     /// Counts conditioned on the last block having refused a draft.
@@ -389,7 +390,29 @@ test "Acceptance: plain steps fade a losing stretch back to the prior" {
         a.fill(&p);
     }
     // Not at once, and not never.
-    try testing.expect(steps > 8 and steps < 64);
+    try testing.expect(steps > 8 and steps < 256);
+}
+
+test "Controller: a text that does not suit drafts buys a lost round every ten steps at most, and never stops trying" {
+    for ([_]f32{ Acceptance.GREEDY, Acceptance.SAMPLED }) |prior| {
+        // A round of one draft costs half a plain step more than one.
+        var c: Controller = .{ .ladder = testLadder(1.7, 0.6, 2.5), .acc = .{ .prior = prior } };
+        for (0..20) |_| c.acc.observe(1, 0, false);
+        var lost: u32 = 0;
+        var rest: u32 = 0;
+        for (0..600) |_| {
+            if (c.choose(7, 0, 0).kind == .plain) {
+                c.acc.idle();
+                rest += 1;
+                try testing.expect(rest < 100);
+            } else {
+                c.acc.observe(1, 0, false);
+                lost += 1;
+                rest = 0;
+            }
+        }
+        try testing.expect(lost <= 600 / 10);
+    }
 }
 
 test "Timing: a cell keeps the least of its timed rounds, the round after a change of cell untimed" {
