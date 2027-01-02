@@ -16,6 +16,7 @@ if constexpr (FAST != 0) {
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint b = row / uint(W);
+const uint own = (MASK > 1) ? b * uint(MASK) : 0u;  // SUPPRESS as in sample_tree_mass
 const float temp = LPARAMS[b * 4u + 0u];
 const uint top_k = uint(LPARAMS[b * 4u + 1u]);
 const float rmax = VROW[size_t(row) * 4u + 0u];
@@ -35,7 +36,7 @@ const float inv_t = 1.0f / temp;
 const device T* src = LOGITS + size_t(row) * size_t(STRIDE);
 
 auto read_scaled = [&](uint col, thread bool& ok) -> float {
-    if constexpr (MASK != 0) if (SUPPRESS[col]) { ok = false; return 0.0f; }
+    if constexpr (MASK != 0) if (SUPPRESS[own + col]) { ok = false; return 0.0f; }
     float raw = float(src[col]);
     if (isnan(raw) || raw == -INFINITY) { ok = false; return 0.0f; }
     if constexpr (SCAP != 0) raw = sc_cap * metal::precise::tanh(raw * sc_inv);

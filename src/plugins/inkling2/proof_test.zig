@@ -4106,6 +4106,58 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
             }
         }
     }
+
+    // A lane with a suppress mask of its own, greedy, or beside a sampled lane: it never says the word it would say next, and the others say theirs.
+    for ([_]usize{ 0, B - 1 }, 0..) |own, mode_i| for ([_]bool{ false, true }, 0..) |draws, draws_i| {
+        const never = try a.alloc(bool, step_logits[own][1].len);
+        @memset(never, false);
+        never[want_toks[own][1]] = true;
+        const mask = mlx.mlx_array_new_data(never.ptr, &[_]c_int{@intCast(never.len)}, 1, .bool_);
+        defer _ = mlx.mlx_array_free(mask);
+        const want_row = try a.dupe(f32, step_logits[own][1]);
+        want_row[want_toks[own][1]] = -std.math.inf(f32);
+        var fs: [B]abi.Forward = undefined;
+        var outs: [B]abi.ForwardOut = @splat(.{});
+        var h_arr: [B]abi.Handle = undefined;
+        var s_arr: [B]u32 = undefined;
+        for (0..B) |i| {
+            caches[i].deinit();
+            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
+            cur_pos[i] = @intCast(prompts[i].len);
+            h_arr[i] = caches[i].handle();
+            s_arr[i] = @intCast(500 + mode_i * 20 + draws_i * 10 + i);
+            var out: abi.ForwardOut = .{};
+            try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(s_arr[i .. i + 1]), .positions = .of(&[_]u32{0}), .caches = .of(h_arr[i .. i + 1]), .cache_ops = &test_cache.ops }, &out).isOk());
+            try ops.eval(.{ .ctx = out.logits.ctx });
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            fs[i] = .{
+                .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
+                .tokens = .of(first_toks[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
+                .accept_cap = 7,
+                .suppress_mask = if (i == own) .{ .ctx = mask.ctx } else .{},
+                // One other lane draws, from its likeliest word alone.
+                .draft_temperature = if (draws and i == 1) 1 else 0,
+                .draft_seed = 7,
+                .top_p = if (draws and i == 1) 1e-6 else 1,
+            };
+        }
+        try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
+        for (0..B) |i| {
+            const rd = outs[i].round;
+            var toks: [abi.max_round_tokens + 1]u32 = undefined;
+            @memcpy(toks[0..rd.n], rd.tokens[0..rd.n]);
+            toks[rd.n] = rd.next_token;
+            if (i == own) {
+                for (toks[1 .. rd.n + 1]) |id| try testing.expect(id != want_toks[own][1]);
+                try expectMatchesPlain(toks[1], argmaxOf(want_row), want_row);
+            } else for (toks[0 .. rd.n + 1], 0..) |id, k| {
+                if (id == want_toks[i][k]) continue;
+                try expectMatchesPlain(id, want_toks[i][k], step_logits[i][k]);
+                break;
+            }
+        }
+    };
 }
 
 // Bar: when the host provides `Host.kernel` + `HostGpu.launch`, `kernels.launchGrid` builds the kernel once via the

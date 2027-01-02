@@ -299,7 +299,7 @@ fn nativeSplitRound(self: *Generator, allocator: std.mem.Allocator, plan: Native
         var picked = try verifyArgmax(rows, self.sampling.suppress_mask, self.xfm.s);
         defer picked.deinit();
         try mlx.check(mlx.mlx_array_eval(picked.lazy()));
-        break :blk greedyVerdict(ids, try picked.ids(ids.len));
+        break :blk greedyVerdict(ids, try picked.ids(ids.len), ask.cap);
     };
     const verdict = stopPending(drawn, ids, ask.stops);
     closed = true;
@@ -352,10 +352,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         asks[i] = ask;
     }
     const xfm = gens[0].xfm;
-    // The plugin's fused round accepts by the exact rule and under the model's mask: a slot under the typical rule, or with
-    // a mask of its own (`suppress_cjk`), takes the split round.
+    // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round. So does one
+    // with a mask of its own (`suppress_cjk`) where the drafter reads one mask for all.
+    const own_masks = plugin_driver.nativeOwnMasks(xfm);
     var splits = false;
-    for (gens) |gen| splits = splits or gen.sampling.suppress_cjk or (gen.dspark_stochastic and gen.dspark_typical != null);
+    for (gens) |gen| splits = splits or (gen.sampling.suppress_cjk and !own_masks) or (gen.dspark_stochastic and gen.dspark_typical != null);
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
     if (!splits and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
@@ -363,6 +364,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         for (gens, allocs, 0..) |gen, alloc, i| {
             const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
             step_asks[i].cap = budget;
+            step_asks[i].mask = if (gen.sampling.suppress_cjk) gen.sampling.suppress_mask else null;
             step_asks[i].top_k = if (gen.dspark_stochastic) gen.sampling.top_k else 0;
             step_asks[i].top_p = if (gen.dspark_stochastic) gen.sampling.top_p else 1.0;
             step_asks[i].min_p = if (gen.dspark_stochastic) (gen.sampling.min_p orelse 0.0) else 0.0;
@@ -492,7 +494,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             drawn[k] = if (p.*) |*x| try acceptRead(gen, x, asks[k].cap) else try stochasticVerdict(gen, v.logits, ids, vocab, asks[k].cap, null, .exact);
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
         } else {
-            drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len]);
+            drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len], asks[k].cap);
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
             row += ids.len;
         }
@@ -510,11 +512,11 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     }
 }
 
-/// What a greedy slot's round keeps: the drafts (`ids[1..]`) that are the trunk's pick for their row (`want[k]` follows
-/// `ids[k]`), and the pick after them.
-pub fn greedyVerdict(ids: []const u32, want: []const i32) Verdict {
+/// What a greedy slot's round keeps: of the drafts (`ids[1..]`) those that are the trunk's pick for their row (`want[k]`
+/// follows `ids[k]`), at most `cap`, and the pick after them. A drafter may verify more than it was asked for.
+pub fn greedyVerdict(ids: []const u32, want: []const i32, cap: u32) Verdict {
     var a: u32 = 0;
-    while (a + 1 < ids.len and want[a] == @as(i32, @intCast(ids[1 + a]))) a += 1;
+    while (a < cap and a + 1 < ids.len and want[a] == @as(i32, @intCast(ids[1 + a]))) a += 1;
     return .{ .accepted = a, .next_token = @intCast(want[a]) };
 }
 
@@ -568,15 +570,17 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const is_timing = if (self.dspark_pol) |*p| p.timing != null else false;
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
     // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round. So does
-    // one with a mask of its own: the plugin picks under the model's.
+    // one with a mask of its own where the drafter does not read it.
     const is_typical = self.dspark_stochastic and self.dspark_typical != null;
-    if (!is_timing and !is_keyed and !is_typical and !self.sampling.suppress_cjk and plugin_driver.nativeStepGroupAvail(self.xfm)) {
+    const is_masked = self.sampling.suppress_cjk and !plugin_driver.nativeOwnMasks(self.xfm);
+    if (!is_timing and !is_keyed and !is_typical and !is_masked and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
             if (try contextCopy(self, allocator, budget)) |match| copy_slice = match.draft;
         }
         var fused_ask: plugin_driver.RoundAsk = .{
             .cap = budget,
+            .mask = if (self.sampling.suppress_cjk) self.sampling.suppress_mask else null,
             .stops = self.dsparkStops(),
             .copy = copy_slice,
             .round_ms = if (ladder) |l| l.drafts[0 .. l.block + 1] else &.{},
@@ -1673,13 +1677,13 @@ test "a drawn draft is accepted with min(1, p/q), a point mass with p" {
     try testing.expectEqual(@as(f32, 0), acceptProb(-0.1, null));
 }
 
-// Bar: a greedy slot keeps the drafts that are the trunk's picks, and the pick after them is its next token.
+// Bar: a greedy slot keeps the drafts that are the trunk's picks, as many as it may, and the pick after them is its next token.
 test "dspark: a greedy verdict keeps the agreeing prefix and the pick after it" {
     const ids = [_]u32{ 10, 5, 6, 7 };
-    try testing.expectEqual(Verdict{ .accepted = 2, .next_token = 9 }, greedyVerdict(&ids, &.{ 5, 6, 9, 1 }));
-    try testing.expectEqual(Verdict{ .accepted = 3, .next_token = 3 }, greedyVerdict(&ids, &.{ 5, 6, 7, 3 }));
-    try testing.expectEqual(Verdict{ .accepted = 0, .next_token = 4 }, greedyVerdict(&ids, &.{ 4, 6, 7, 3 }));
-    try testing.expectEqual(Verdict{ .accepted = 0, .next_token = 8 }, greedyVerdict(ids[0..1], &.{8}));
+    try testing.expectEqual(Verdict{ .accepted = 2, .next_token = 9 }, greedyVerdict(&ids, &.{ 5, 6, 9, 1 }, 3));
+    for ([_]i32{ 5, 6, 7, 3, 3 }, [_]u32{ 0, 1, 2, 3, 3 }, 0..) |next, kept, cap| try testing.expectEqual(Verdict{ .accepted = kept, .next_token = @intCast(next) }, greedyVerdict(&ids, &.{ 5, 6, 7, 3 }, @intCast(cap)));
+    try testing.expectEqual(Verdict{ .accepted = 0, .next_token = 4 }, greedyVerdict(&ids, &.{ 4, 6, 7, 3 }, 3));
+    try testing.expectEqual(Verdict{ .accepted = 0, .next_token = 8 }, greedyVerdict(ids[0..1], &.{8}, 3));
 }
 
 test "Transformer.dspark_plain starts seeded, so every DSpark request measures the plain step" {
@@ -1784,8 +1788,7 @@ test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRou
             m.seen_stops = stops;
             const ids = [_]u32{ t1, 5, 2, 7 };
             const want = [_]i32{ 5, 2, 7, 6 };
-            const cap_len = @min(ids.len, accepted_cap +| 1);
-            const v = stopPending(greedyVerdict(ids[0..cap_len], want[0..cap_len]), &ids, stops);
+            const v = stopPending(greedyVerdict(&ids, &want, @intCast(@min(ids.len, accepted_cap))), &ids, stops);
             st.n += v.accepted + 1;
             const tokens = try a.dupe(u32, ids[0 .. v.accepted + 1]);
             return .{ .tokens = tokens, .next_token = v.next_token, .accepted = v.accepted };

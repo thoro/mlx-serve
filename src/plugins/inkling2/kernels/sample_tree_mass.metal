@@ -2,6 +2,7 @@
 // Supports inline softcap (SCAP != 0), fast greedy (GREEDY != 0), and certified top-K output (FAST != 0).
 // grid (SHARDS * 256, B * W, 1), threadgroup (256, 1, 1).
 // LPARAMS [B, 4] f32 = { temp, float(top_k), top_p, min_p }; SC_PARAM [2] f32 = { softcap, 1.0f / softcap }.
+// SUPPRESS bool, true = never picked: MASK 0 = none, 1 = one [V] for every lane, else [B, MASK], each lane's own.
 // PMASS [B * W, SHARDS, FAST ? 5 : 4] f32 = { max_scaled_logit, sum_exp, float(admitted), as_type<float>(argmax_id)[, shard_floor] }.
 const uint row = threadgroup_position_in_grid.y;
 const uint shard = threadgroup_position_in_grid.x;
@@ -9,6 +10,7 @@ const uint tid = thread_position_in_threadgroup.x;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint b = row / uint(W);
+const uint own = (MASK > 1) ? b * uint(MASK) : 0u;
 const float temp = LPARAMS[b * 4u + 0u];
 const uint top_k_p = uint(LPARAMS[b * 4u + 1u]);
 const bool sampled = (GREEDY == 0) && (temp > 0.0f) && (FAST == 0 || top_k_p != 1u);
@@ -28,7 +30,7 @@ if constexpr (GREEDY != 0) {
     uint adm = 0u;
     auto proc_g = [&](uint col, float raw) {
         if constexpr (MASK != 0) {
-            if (SUPPRESS[col]) return;
+            if (SUPPRESS[own + col]) return;
         }
         if (isnan(raw) || raw == -INFINITY) return;
         ++adm;
@@ -105,7 +107,7 @@ if constexpr (GREEDY != 0) {
 
     auto process = [&](uint col, float raw_in) {
         if constexpr (MASK != 0) {
-            if (SUPPRESS[col]) return;
+            if (SUPPRESS[own + col]) return;
         }
         if (isnan(raw_in) || raw_in == -INFINITY) return;
         float raw = raw_in;

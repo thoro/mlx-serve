@@ -43,6 +43,7 @@ pub fn allGreedy(lanes: []const kernels.SampleLane) bool {
 }
 
 /// Fused GPU-side token selection + tree walk with optional inline softcap (`softcap > 0`).
+/// `suppress_mask`: unset, `[vocab]` for every lane, or `[B, 1, vocab]`, each lane's own.
 /// Returns `RESULT [B, 2 + 2 * w]` int32: `{ accepted, next_token, path_rows[0..w-1], emitted_tokens[0..w-1] }`.
 pub fn sampleAndAcceptTree(
     g: *Graph,
@@ -64,6 +65,9 @@ pub fn sampleAndAcceptTree(
     const dt = ops.dtype(flat_logits);
     const has_mask = suppress_mask.ctx != null;
     const mask = if (has_mask) suppress_mask else try g.zeros(&.{1}, .bool_);
+    // The kernels' MASK: 0 = none, 1 = one for every lane, else the width of a lane's own.
+    const mask_sh = if (has_mask) ops.shape(suppress_mask) else &[_]c_int{};
+    const mask_arg: c_int = if (mask_sh.len < 2) @intFromBool(has_mask) else mask_sh[mask_sh.len - 1];
     const has_scap = softcap > 0.0;
     const sc_vals = [2]f32{ if (has_scap) softcap else 1.0, if (has_scap) 1.0 / softcap else 1.0 };
     const sc_param = try g.fromSlice(f32, &sc_vals, &.{2});
@@ -106,7 +110,7 @@ pub fn sampleAndAcceptTree(
             .{ "STRIDE", .{ .int = stride } },
             .{ "SHARDS", .{ .int = num_shards } },
             .{ "W", .{ .int = w } },
-            .{ "MASK", .{ .int = @intFromBool(has_mask) } },
+            .{ "MASK", .{ .int = mask_arg } },
             .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
             .{ "FAST", .{ .int = 1 } },
             .{ "GREEDY", .{ .int = 1 } },
@@ -139,7 +143,7 @@ pub fn sampleAndAcceptTree(
         .{ "STRIDE", .{ .int = stride } },
         .{ "SHARDS", .{ .int = num_shards } },
         .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
+        .{ "MASK", .{ .int = mask_arg } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
         .{ "FAST", .{ .int = 1 } },
         .{ "GREEDY", .{ .int = 0 } },
@@ -165,7 +169,7 @@ pub fn sampleAndAcceptTree(
         .{ "STRIDE", .{ .int = stride } },
         .{ "SHARDS", .{ .int = 1 } },
         .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
+        .{ "MASK", .{ .int = mask_arg } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
         .{ "FAST", .{ .int = 1 } },
     }))[0];
@@ -175,7 +179,7 @@ pub fn sampleAndAcceptTree(
         .{ "V", .{ .int = vocab } },
         .{ "STRIDE", .{ .int = stride } },
         .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
+        .{ "MASK", .{ .int = mask_arg } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
         .{ "FAST", .{ .int = 1 } },
         .{ "TREE", .{ .int = @intFromBool(has_tree) } },
@@ -338,5 +342,44 @@ test "inkling2 vsample: inline bf16 softcap, 2-launch greedy, certified fast-pat
         try ops.eval(fast[0]);
         const sf = mlx.mlx_array_data_int32(fast[0]).?;
         for (0..W) |r| try testing.expect(sf[r] >= 0 and sf[r] < V200);
+    }
+}
+
+// Bar: lanes with masks of their own pick each under its own, greedy, by the certified draw and by the full scan of a flat row.
+test "inkling2 vsample: each lane picks under its own mask" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var g = Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const V = 4096;
+    const W = 2;
+    // Lane 0 never says the lower half of the words, lane 1 never the upper half.
+    const off = try a.alloc(bool, 2 * V);
+    defer a.free(off);
+    for (off, 0..) |*x, i| x.* = (i / V == 0) == (i % V < V / 2);
+    const masks = try g.fromSlice(bool, off, &.{ 2, 1, V });
+    const peaks = [2]usize{ 3000, 100 };
+    const rows = try a.alloc(f32, 2 * W * V);
+    defer a.free(rows);
+    // Greedy; drawn where a lane has one likely word; drawn where all words are alike.
+    for ([_]kernels.SampleLane{ .{ .accept_cap = 1 }, .{ .temperature = 0.7, .top_p = 0.95, .accept_cap = 1 }, .{ .temperature = 5, .top_p = 0.99, .accept_cap = 1 } }, 0..) |way, i| {
+        for (rows, 0..) |*x, k| x.* = if (i < 2 and std.mem.indexOfScalar(usize, &peaks, k % V) != null) 16 else @as(f32, @floatFromInt(k % 7)) * 0.01;
+        const logits = try g.fromSlice(f32, rows, &.{ 2 * W, V });
+        const ids = try g.fromSlice(i32, &.{ 5, 1, 5, 4000 }, &.{ 2, W });
+        const parent = try g.fromSlice(i32, &.{ -1, 0, -1, 0 }, &.{ 2, W });
+        for (0..8) |seed| {
+            var lanes = [2]kernels.SampleLane{ way, way };
+            for (&lanes, 0..) |*l, k| l.seed = 2 * seed + k + 1;
+            const got = try sampleAndAcceptTree(&g, logits, V, 0, masks, ids, parent, &lanes, W, &.{}, null);
+            try ops.eval(got);
+            const r = mlx.mlx_array_data_int32(got).?;
+            for (0..2, peaks) |k, peak| {
+                // Its one draft is a word it never says.
+                try testing.expectEqual(@as(i32, 0), r[k * (2 + 2 * W)]);
+                const next: usize = @intCast(r[k * (2 + 2 * W) + 1]);
+                try testing.expect(!off[k * V + next]);
+                if (i < 2) try testing.expectEqual(peak, next);
+            }
+        }
     }
 }

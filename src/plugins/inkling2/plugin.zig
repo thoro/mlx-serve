@@ -587,7 +587,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = config.layout, .kv_attn_auto_crossover = &kvAttnAutoCrossover },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
-    .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
+    .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup, .own_masks = true } },
 };
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
@@ -661,10 +661,26 @@ fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32,
     return .ok;
 }
 
-/// The trunk's pick per row of `logits` `[rows, vocab]` under the sampler's suppress mask `[vocab]` bool: `[rows]`.
-fn picks(g: *ops.Graph, logits: ops.Array, suppress: abi.Array) !ops.Array {
-    const masked = if (suppress.ctx == null) logits else try g.where(.{ .ctx = suppress.ctx }, try g.scalar(-std.math.inf(f32), .float32), logits);
+/// The trunk's pick per row of `logits` `[.., vocab]` under the sampler's suppress mask `[vocab]` bool, or a group's (`groupMask`).
+fn picks(g: *ops.Graph, logits: ops.Array, suppress: ops.Array) !ops.Array {
+    const masked = if (suppress.ctx == null) logits else try g.where(suppress, try g.scalar(-std.math.inf(f32), .float32), logits);
     return g.astype(try g.argmax(masked, -1, false), .int32);
+}
+
+/// The suppress mask of a group's rows `[lanes, rows, vocab]`: the one `[vocab]` its lanes share (unset = none), or, where a
+/// lane has a mask of its own, each lane's `[lanes, 1, vocab]`.
+fn groupMask(g: *ops.Graph, fs: []const abi.Forward) !ops.Array {
+    const first = fs[0].suppress_mask;
+    var vocab: c_int = 0;
+    var same = true;
+    for (fs) |*f| {
+        same = same and f.suppress_mask.ctx == first.ctx;
+        if (f.suppress_mask.ctx != null) vocab = ops.shape(.{ .ctx = f.suppress_mask.ctx })[0];
+    }
+    if (same) return .{ .ctx = first.ctx };
+    var lanes: [max_open]ops.Array = undefined;
+    for (fs, lanes[0..fs.len]) |*f, *l| l.* = if (f.suppress_mask.ctx == null) try g.zeros(&.{ 1, 1, vocab }, .bool_) else try g.reshape(.{ .ctx = f.suppress_mask.ctx }, &.{ 1, 1, vocab });
+    return g.concat(lanes[0..fs.len], 0);
 }
 
 /// One slot's share of an open verify (or of its plain step): the drafter proposed after the committed token `t1`.
@@ -1066,7 +1082,7 @@ fn round(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const o = try openGroup(m, solo(f));
     defer closeOpen(o);
     const lane = &o.lanes[0];
-    const picked = try picks(o.g, .{ .ctx = o.fo.logits.ctx }, f.suppress_mask);
+    const picked = try picks(o.g, .{ .ctx = o.fo.logits.ctx }, .{ .ctx = f.suppress_mask.ctx });
     try ops.eval(picked);
     const want = mlx.mlx_array_data_int32(picked) orelse return error.Inkling2DraftRound;
     var accepted: u32 = 0;
@@ -1382,8 +1398,8 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
 
     var paths: [max_open][]const u32 = undefined;
     if (!sampled) {
-        const flat_logits = try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n * w_rows), -1 });
-        const picked = try picks(&g, flat_logits, fs[0].suppress_mask);
+        const lane_logits = try g.reshape(.{ .ctx = fo.logits.ctx }, &.{ @intCast(n), @intCast(w_rows), -1 });
+        const picked = try picks(&g, lane_logits, try groupMask(&g, fs));
         if (n_draft > 0) {
             try ops.evalMany(&.{ packed_b.tokens, packed_b.confidence, picked });
         } else {
@@ -1447,7 +1463,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             raw_logits,
             w.head.vocab,
             if (raw_head) w.head.softcap else 0.0,
-            .{ .ctx = fs[0].suppress_mask.ctx },
+            try groupMask(&g, fs),
             all_tokens,
             parent,
             sample_lanes[0..n],
@@ -1629,7 +1645,7 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
         raw_logits,
         w.head.vocab,
         if (raw_head) w.head.softcap else 0.0,
-        .{ .ctx = fs[0].suppress_mask.ctx },
+        try groupMask(&g, fs),
         tree.tokens,
         tree.parent,
         sample_lanes[0..n],
@@ -2785,6 +2801,34 @@ test "inkling2 draft: only a drawn block verifies a stop, and a timed round only
     try std.testing.expectEqual(@as(u32, 0), draftsToVerify(&.{ 0.05, 0.99, 0.99, 0.99 }, &tokens, &.{}, &cal, &ms));
     // A drawn block is verified whole.
     try std.testing.expectEqual(@as(u32, 4), draftsToVerify(&.{ 0.2, 0.2, 0.2, 0.2 }, &tokens, &.{}, null, &ms));
+}
+
+// Bar: each lane of a group picks under its own suppress mask, one without a mask under none; lanes that share a mask take that array itself.
+test "inkling2 plugin: a group's lanes pick each under its own mask" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    // Three lanes of two rows, each row's words in rising order.
+    var rows: [3 * 2 * 4]f32 = undefined;
+    for (&rows, 0..) |*x, i| x.* = @floatFromInt(i % 4);
+    const logits = try g.fromSlice(f32, &rows, &.{ 3, 2, 4 });
+    const last = try g.fromSlice(bool, &.{ false, false, false, true }, &.{4});
+    const last_two = try g.fromSlice(bool, &.{ false, false, true, true }, &.{4});
+    const lane: abi.Forward = .{ .mode = .verify, .rows = 1, .tokens = .{} };
+    var fs = [_]abi.Forward{ lane, lane, lane };
+    const unset = try groupMask(&g, &fs);
+    try std.testing.expect(unset.ctx == null);
+    for (&fs) |*f| f.suppress_mask = .{ .ctx = last.ctx };
+    const shared = try groupMask(&g, &fs);
+    try std.testing.expect(shared.ctx == last.ctx);
+    fs[1].suppress_mask = .{};
+    fs[2].suppress_mask = .{ .ctx = last_two.ctx };
+    for ([_]ops.Array{ unset, shared, try groupMask(&g, &fs) }, [_][6]i32{ @splat(3), @splat(2), .{ 2, 2, 3, 3, 1, 1 } }) |mask, want| {
+        const got = try picks(&g, logits, mask);
+        try ops.eval(got);
+        try std.testing.expectEqualSlices(i32, &want, mlx.mlx_array_data_int32(got).?[0..6]);
+    }
 }
 
 // Bar: `bundledGroupRows` stays within `2..block`, keeps `n * rows <= packed_rows`, widens with acceptance, and keeps

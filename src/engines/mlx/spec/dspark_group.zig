@@ -373,8 +373,7 @@ fn groupAcceptAndCap(
 }
 
 fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
-    const cap_len = @min(ch.len, @as(usize, cap) +| 1);
-    return dspark.stopPending(dspark.greedyVerdict(ch[0..cap_len], best[0..cap_len]), ch, stops);
+    return dspark.stopPending(dspark.greedyVerdict(ch, best, cap), ch, stops);
 }
 
 fn msOf(ns: u64) f32 {

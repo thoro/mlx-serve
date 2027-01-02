@@ -104,6 +104,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A DFlash2 round is one launch chain: a draft TREE built on the GPU, its verify, the accept and the path's commit**
   (`stepGroup`, `NativeDrafter.step_group`; `MLX_SERVE_INKLING2_TREE=0` = the chain). A sampled node draws its children without
   replacement and the accept is rejection over the top 16 (`sample_tree_*`); the host reads one small result a round.
+- **A group's lanes may each have a suppress mask of their own** (`groupMask`, `NativeDrafter.own_masks`): one array where all share it. Drafts are not masked; the accept drops them.
 - **A lane's tree has `treeWidth` rows: 8 alone, fewer with more lanes or a sampled lane** (every row reads its experts'
   banks, the forward's largest read). A chain block never has more than 15 rows: 16 takes the NAX quantized tile lane, 3x slower.
 - **A float32 stream's tree read keeps float matrices** (`relsplit_lanes`, `msv_ink2_el`): in half, one flipped expert pick

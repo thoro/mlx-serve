@@ -29,6 +29,8 @@ const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const dspark = @import("../spec/dspark.zig");
+const DrafterStepResult = Generator.DrafterStepResult;
 
 const testing = std.testing;
 
@@ -258,6 +260,32 @@ const grouped_hooks: abi.SpecHooks = .{ .native_drafter = &grouped, .trunk_weigh
 const grouped_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &grouped_hooks;
+    break :blk t;
+};
+
+/// `grouped`, whose whole rounds read each request's own mask.
+const masking: abi.NativeDrafter = blk: {
+    var d = grouped;
+    d.own_masks = true;
+    break :blk d;
+};
+const masking_hooks: abi.SpecHooks = .{ .native_drafter = &masking, .trunk_weight = llama.table.spec.?.trunk_weight };
+const masking_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &masking_hooks;
+    break :blk t;
+};
+
+/// `masking` of a kit whose struct ends before the field that says so.
+const older: abi.NativeDrafter = blk: {
+    var d = masking;
+    d.size = @offsetOf(abi.NativeDrafter, "own_masks");
+    break :blk d;
+};
+const older_hooks: abi.SpecHooks = .{ .native_drafter = &older, .trunk_weight = llama.table.spec.?.trunk_weight };
+const older_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &older_hooks;
     break :blk t;
 };
 
@@ -1240,15 +1268,15 @@ const OneHost = struct {
 };
 
 // Bar: a request with a word mask of its own (`suppress_cjk`) says in drafted rounds what it says without drafts, greedy or sampled, alone, in front of
-// another, behind it, or beside one that has the mask too, whichever rounds its drafter has. The other one keeps its words, and alone the rounds its
-// model runs whole.
+// another, behind it, or beside one that has the mask too, whichever rounds its drafter has. Its rounds stay whole only where the drafter reads each
+// request's own mask. The other one keeps its words, and alone the rounds its model runs whole.
 test "plugin native drafter: a request keeps a word mask of its own in every drafted round" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
     // The second draws from the likeliest word alone.
     const ways = [_]SamplingParams{ .{ .temperature = 0 }, .{ .temperature = 1, .top_p = 1e-6, .seed = 5 } };
     var wrong: usize = 0;
-    for ([_]*const abi.ModelTable{ &drafting_table, &sampled_table, &split_table, &grouped_table }, [_][]const u8{ "step", "verify", "verify_group", "step_group" }) |table, name| {
+    for ([_]*const abi.ModelTable{ &drafting_table, &sampled_table, &split_table, &grouped_table, &masking_table, &older_table }, [_][]const u8{ "step", "verify", "verify_group", "step_group", "own_masks", "older" }) |table, name| {
         var o: OneHost = .{};
         try o.open();
         defer o.b.close();
@@ -1305,7 +1333,7 @@ test "plugin native drafter: a request keeps a word mask of its own in every dra
                 const got = y.legacy_gen.?.generated_ids.items[0..n];
                 // A drafter that cannot hand its verify back leaves the request without drafts.
                 const drafted = y.legacy_gen.?.dspark_enabled;
-                if (drafted == (table != &drafting_table) and whole_rounds == 0 and std.mem.eql(u32, &want, got)) continue;
+                if (drafted == (table != &drafting_table) and (whole_rounds > 0) == (table == &masking_table) and std.mem.eql(u32, &want, got)) continue;
                 bad = true;
                 std.debug.print("{s}, way {d}, beside {d}, {t}, request {d}: drafts {}, {d} whole rounds, said {any} for {any}\n", .{ name, i, j, place, k, drafted, whole_rounds, got, want });
             };
@@ -1323,6 +1351,104 @@ test "plugin native drafter: a request keeps a word mask of its own in every dra
         };
     }
     try testing.expectEqual(0, wrong);
+}
+
+// Bar: a greedy request whose drafter verifies more drafts than it was asked for keeps no more than its token limit leaves, alone, in front of another or
+// behind it. The other one keeps all of its own, and each cache stands behind its request's last word.
+test "plugin native drafter: a greedy block longer than asked stops at the token limit" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const a = testing.allocator;
+    var o: OneHost = .{ .drafts = true };
+    try o.open();
+    defer o.b.close();
+    const x = &o.b.xfm;
+    var said: [12]u32 = undefined;
+    try decode(x, false, false, said.len, &.{}, &said);
+    oracle = .{ .want = &said, .prompt_len = OneHost.prompt.len };
+    defer oracle = .{};
+    // A mask of a request's own that holds none of these words.
+    const none: [256]bool = @splat(false);
+    x.suppress_mask_cjk = mlx.mlx_array_new_data(&none, &.{none.len}, 1, .bool_);
+    x.config.plugin.?.parsed.spec.native_block = 4;
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    const own: SamplingParams = .{ .temperature = 0, .suppress_cjk = true };
+    const typical: SamplingParams = .{ .temperature = 1, .top_p = 1e-6, .seed = 5 };
+    const Case = struct { table: *const abi.ModelTable, asks: []const SamplingParams };
+    var wrong: usize = 0;
+    for ([_]Case{
+        .{ .table = &sampled_table, .asks = &.{own} },
+        .{ .table = &split_table, .asks = &.{ greedy, greedy } },
+        .{ .table = &grouped_table, .asks = &.{ greedy, typical } },
+        .{ .table = &grouped_table, .asks = &.{ own, greedy } },
+    }, 0..) |c, i| for (0..c.asks.len) |tight| for ([_]u32{ 0, 1 }) |cap| {
+        x.plugin.?.table = c.table;
+        var s: [2]*Slot = undefined;
+        var gens: [2]*Generator = undefined;
+        var live: usize = 0;
+        defer for (s[0..live]) |y| y.deinit();
+        for (c.asks) |ask| {
+            s[live] = try o.start(ask);
+            gens[live] = &s[live].legacy_gen.?;
+            live += 1;
+            gens[live - 1].dspark_pol = null;
+            if (gens[live - 1].dspark_stochastic) gens[live - 1].dspark_typical = .{ .delta = 0.5 };
+        }
+        // After the first word, which goes alone, all three drafts are right.
+        for ([_]u32{ 0, 3 }) |drafts| {
+            open_verify = .{ .drafts = drafts };
+            if (drafts > 0) gens[tight].max_tokens = gens[tight].completion_tokens + 1 + cap;
+            var out: [2]DrafterStepResult = undefined;
+            if (live == 1) out[0] = (try gens[0].nextDspark(a)).? else try dspark.nativeGroupRound(&gens, &.{ a, a }, &out);
+            for (out[0..live]) |r| a.free(r.tokens);
+        }
+        for (gens[0..live], 0..) |gen, k| {
+            const n: usize = 2 + if (k == tight) cap else @as(usize, 3);
+            const got = gen.generated_ids.items;
+            const at = gen.ctx.cache.step;
+            if (got.len == n and std.mem.eql(u32, said[0..n], got) and gen.next_token_id == said[n] and at == OneHost.prompt.len + n) {
+                try expectSettled(&gen.ctx);
+                continue;
+            }
+            wrong += 1;
+            std.debug.print("case {d}, request {d} of {d}, {d} drafts left to request {d}: {d} words and a cache at {d}, not {d} and {d}\n", .{ i, k, live, cap, tight, got.len, at, n, OneHost.prompt.len + n });
+        }
+    };
+    try testing.expectEqual(0, wrong);
+}
+
+// Bar: on a tensor group, whose workers know the model's mask alone, a request with a mask of its own takes the split round though its drafter reads each
+// request's, beside another and alone. Both say what they say without drafts, and every rank is asked the same.
+test "plugin native drafter: a tensor group splits the rounds of a request with a mask of its own" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var reads = group_drafter;
+    reads.own_masks = true;
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{ .drafter = &reads })));
+    defer p.close();
+    const greedy: SamplingParams = .{ .temperature = 0 };
+    const own: SamplingParams = .{ .temperature = 0, .suppress_cjk = true };
+    var said: [2][24]u32 = undefined;
+    try p.alone(false, greedy, &said[1]);
+    var mask: [256]bool = @splat(false);
+    mask[Ranks.masked] = true;
+    mask[said[1][2]] = true;
+    p.b[0].xfm.suppress_mask_cjk = mlx.mlx_array_new_data(&mask, &.{mask.len}, 1, .bool_);
+    try p.alone(false, own, &said[0]);
+    try testing.expect(std.mem.indexOfScalar(u32, &said[0], said[1][2]) == null);
+    oracle = .{ .want = &said[1], .prompt_len = Ranks.prompt.len };
+    const s = [2]*Slot{ try p.start(true, own), try p.start(true, greedy) };
+    for ([_]Kind{ .verify_group, .verify }, [_]usize{ 2, 1 }) |kind, live| {
+        for (0..3) |_| try p.tick();
+        for (s[0..live], said[0..live]) |x, *ids| {
+            const got = x.legacy_gen.?.generated_ids.items;
+            try testing.expectEqualSlices(u32, ids[0..got.len], got);
+        }
+        try testing.expect(p.count(kind) > 0);
+        try testing.expectEqual(0, p.count(.step_group));
+        try p.end(s[live - 1]);
+    }
 }
 
 // Bar: one worker of three whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.

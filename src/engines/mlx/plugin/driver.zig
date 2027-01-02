@@ -2020,8 +2020,8 @@ pub fn nativeStages(xfm: *const Transformer) u32 {
 
 /// What a native round is asked: the drafts it may keep at most (`cap`), the request's stop ids, drafts to verify in
 /// place of the drafter's (`copy`, `Forward.draft_ids`; empty = the drafter drafts), the law a sampled round draws its
-/// drafts from, the round's ms by the drafts it verifies (`Forward.round_ms`; empty = not timed), and the request's sampling
-/// filter for `step_group`.
+/// drafts from, the round's ms by the drafts it verifies (`Forward.round_ms`; empty = not timed), and for `step_group` the
+/// request's sampling filter and its suppress mask where that is not the model's (`nativeOwnMasks`).
 pub const RoundAsk = struct {
     cap: u32,
     stops: []const u32 = &.{},
@@ -2031,6 +2031,7 @@ pub const RoundAsk = struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    mask: ?Array = null,
 };
 
 /// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
@@ -2314,6 +2315,13 @@ pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     return nd.size >= @offsetOf(abi.NativeDrafter, "step_group") + @sizeOf(@FieldType(abi.NativeDrafter, "step_group")) and nd.step_group != null;
 }
 
+/// Whether a fused round reads each request's own suppress mask (`NativeDrafter.own_masks`). The workers of a tensor group
+/// know the model's alone.
+pub fn nativeOwnMasks(xfm: *const Transformer) bool {
+    const nd = nativeDrafter(xfm) orelse return false;
+    return nd.size >= @offsetOf(abi.NativeDrafter, "own_masks") + @sizeOf(bool) and nd.own_masks and boundPeer(xfm.plugin.?) == null;
+}
+
 /// Fused single-call round for `n` slots (`NativeDrafter.step_group`): greedy or sampled, each slot with its own
 /// sampling parameters, writing each slot's committed block into `out[k]`; each slot's caches settle from its start
 /// (`settleNativeRound`). Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to
@@ -2349,7 +2357,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .caches = .of(&handles[k]),
             .cache_ops = &cache_ops.ops,
             .accept_cap = ask.cap,
-            .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
+            .suppress_mask = .{ .ctx = if (ask.mask orelse xfm.suppress_mask) |m| m.ctx else null },
             .ablation = if (n == 1) try ablated.init(&.{ctx}) else null,
             .stop_ids = .of(ask.stops),
             .draft_ids = .of(ask.copy),

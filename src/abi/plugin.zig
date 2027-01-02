@@ -1354,8 +1354,9 @@ pub const NativeDrafter = extern struct {
     /// drafts its own argmax agrees with (under `f.suppress_mask`), rewinds its state to them and writes `out.round`.
     step: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
     /// The first half of a round the engine accepts itself (a sampled request, or one with a word mask of its own, which
-    /// may be greedy): the model drafts from `t1` and verifies the block, leaving the verify open. A `verify` while one is open discards the open one. `out.round.tokens[0..n]` are the verified rows' ids (`t1` first) and
-    /// `out.logits` their logits `[n, vocab]` (f32). Needs `finish`.
+    /// may be greedy): the model drafts from `t1` and verifies the block, leaving the verify open. A `verify` while one is
+    /// open discards the open one. `out.round.tokens[0..n]` are the verified rows' ids (`t1` first) and `out.logits` their
+    /// logits `[n, vocab]` (f32). Of more drafts than `f.accept_cap` the engine keeps no more than that. Needs `finish`.
     verify: ?*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict = null,
     /// The second half: keeps `t1` and the first `accepted` drafts of the open verify, rewinds the state to them and
     /// writes the model's position into `out.round.position`.
@@ -1387,6 +1388,10 @@ pub const NativeDrafter = extern struct {
     /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
     /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.
     default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
+    /// `step_group` picks each request's tokens under that request's own `Forward.suppress_mask` (`fs[k]`). False = it may
+    /// read one mask for the whole group, and a request with a word mask of its own takes `verify` and `finish`. Read it
+    /// only when `size` reaches it.
+    own_masks: bool = false,
 };
 
 /// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
