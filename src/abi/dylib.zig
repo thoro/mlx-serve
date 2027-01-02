@@ -346,6 +346,22 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     try testing.expect(!negotiate(&m, pin).isOk());
 }
 
+// Bar: a native drafter of this host's size loads, `own_masks` unset or set; one that ends before that field is refused by name.
+test "abi dylib: a native drafter that ends before `own_masks` is refused" {
+    var nd: model_abi.NativeDrafter = .{ .step = undefined };
+    const spec: model_abi.SpecHooks = .{ .native_drafter = &nd };
+    const t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = noBill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = &.{}, .spec = &spec };
+    const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of("p"), .table = &t, .fixture = noFixture, .fixture_free = noFree };
+    for ([_]bool{ false, true }) |own| {
+        nd.own_masks = own;
+        try testing.expect(negotiate(&m, "p").isOk());
+    }
+    nd.size = @offsetOf(model_abi.NativeDrafter, "own_masks");
+    const v = negotiate(&m, "p");
+    try testing.expectEqual(Verdict.Code.unsupported, v.code);
+    try testing.expectEqualStrings("a model hook table is older than this host's", v.why.slice());
+}
+
 test "abi dylib: a model table without its cache or weight hook table is refused by name, never read" {
     const pin = "p";
     var cache: model_abi.CacheHooks = .{};

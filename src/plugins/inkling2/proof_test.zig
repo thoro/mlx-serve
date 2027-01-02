@@ -842,7 +842,7 @@ const EngineCache = struct {
 // Bar: on the DFlash2 pair (`INKLING2_DFLASH2_PACK`), DFlash2 group rounds (`step_group`) of four slots ending at
 // different lengths, each capped to what its slot has left (none at all for one slot's first round), are refused only
 // for a slot alone with one token left, and commit each slot's plain greedy decode up to a near tie of the plain step's
-// logits, on the engine's dense cache and at `--kv-quant 8`.
+// logits, on the engine's dense cache and at `--kv-quant 8`; a slot's own suppress mask holds in the tree, drawn or greedy.
 test "inkling2 release: DFlash2 group rounds commit each slot's plain decode to its last token, dense and 8-bit KV" {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_DFLASH2_PACK) orelse return error.SkipZigTest);
@@ -872,6 +872,11 @@ test "inkling2 release: DFlash2 group rounds commit each slot's plain decode to 
                 step_logits[i][t] = try plain.forward(rel.m, a, want[i][t - 1 .. t], @intCast(lens[i] + t - 1), slot);
                 want[i][t] = argmaxOf(step_logits[i][t]);
             }
+        }
+        if (arm == 0) {
+            var prompts: [B][]const u32 = undefined;
+            for (&prompts, lens) |*p, len| p.* = quokka_def[0..len];
+            try expectOwnMasks(rel.m, a, &prompts, &want, &step_logits);
         }
         var caches: [B]*EngineCache = undefined;
         var made: usize = 0;
@@ -4039,13 +4044,6 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
 
     // Copy drafts (mixed copy+drafter and all-copy) and per-lane `accept_cap == 0` stay on `stepGroupBundled`
     // and match plain greedy decode's `tokens`, `next_token`, and `position` across every lane.
-    const expectMatchesPlain = struct {
-        fn check(got: u32, want: u32, lg: []const f32) !void {
-            if (got == want) return;
-            const gap = lg[want] - lg[got];
-            try testing.expect(gap <= 0.01 * @abs(lg[want]));
-        }
-    }.check;
     for ([_]bool{ false, true }, 0..) |all_copy, mode_i| {
         var copy_bufs: [B][3]u32 = undefined;
         for (0..B) |i| {
@@ -4107,8 +4105,26 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
         }
     }
 
-    // A lane with a suppress mask of its own, greedy, or beside a sampled lane: it never says the word it would say next, and the others say theirs.
-    for ([_]usize{ 0, B - 1 }, 0..) |own, mode_i| for ([_]bool{ false, true }, 0..) |draws, draws_i| {
+    try expectOwnMasks(rel.m, a, &prompts, &want_toks, &step_logits);
+}
+
+/// `got` is the plain decode's token `want`, or ties with it in the plain step's logits.
+fn expectMatchesPlain(got: u32, want: u32, lg: []const f32) !void {
+    if (got == want) return;
+    const gap = lg[want] - lg[got];
+    try testing.expect(gap <= 0.01 * @abs(lg[want]));
+}
+
+/// A `step_group` round of four slots, the first or the last with a suppress mask of its own, while all are greedy, while another one
+/// draws and while it draws itself: it never says the word it would say next, and the others say theirs.
+/// `want_toks[i]` is slot `i`'s plain decode behind `prompts[i]`, `step_logits[i]` the logits it was picked from.
+fn expectOwnMasks(m: *plugin.Loaded, a: std.mem.Allocator, prompts: *const [4][]const u32, want_toks: anytype, step_logits: anytype) !void {
+    const B = 4;
+    const step_group = plugin.table.spec.?.native_drafter.?.step_group.?;
+    var caches: [B]test_cache.TestCache = undefined;
+    for (&caches) |*c| c.* = try test_cache.TestCache.init(std.heap.c_allocator, m.base.weights.body.cfg.cacheEntries());
+    defer for (&caches) |*c| c.deinit();
+    for ([_]usize{ 0, B - 1 }, 0..) |own, own_i| for ([_]?usize{ null, 1, own }, 0..) |draws, draws_i| {
         const never = try a.alloc(bool, step_logits[own][1].len);
         @memset(never, false);
         never[want_toks[own][1]] = true;
@@ -4120,29 +4136,30 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
         var outs: [B]abi.ForwardOut = @splat(.{});
         var h_arr: [B]abi.Handle = undefined;
         var s_arr: [B]u32 = undefined;
+        var cur_pos: [B]u32 = undefined;
         for (0..B) |i| {
             caches[i].deinit();
-            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
+            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, m.base.weights.body.cfg.cacheEntries());
             cur_pos[i] = @intCast(prompts[i].len);
             h_arr[i] = caches[i].handle();
-            s_arr[i] = @intCast(500 + mode_i * 20 + draws_i * 10 + i);
+            s_arr[i] = @intCast(900 + own_i * 30 + draws_i * 10 + i);
             var out: abi.ForwardOut = .{};
-            try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(s_arr[i .. i + 1]), .positions = .of(&[_]u32{0}), .caches = .of(h_arr[i .. i + 1]), .cache_ops = &test_cache.ops }, &out).isOk());
+            try testing.expect(plugin.table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(s_arr[i .. i + 1]), .positions = .of(&[_]u32{0}), .caches = .of(h_arr[i .. i + 1]), .cache_ops = &test_cache.ops }, &out).isOk());
             try ops.eval(.{ .ctx = out.logits.ctx });
             _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
             fs[i] = .{
                 .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
-                .tokens = .of(first_toks[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                .tokens = .of(want_toks[i][0..1]), .slots = .of(s_arr[i .. i + 1]),
                 .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
                 .accept_cap = 7,
                 .suppress_mask = if (i == own) .{ .ctx = mask.ctx } else .{},
-                // One other lane draws, from its likeliest word alone.
-                .draft_temperature = if (draws and i == 1) 1 else 0,
+                // One that draws does so from its likeliest word alone.
+                .draft_temperature = if (i == draws) 1 else 0,
                 .draft_seed = 7,
-                .top_p = if (draws and i == 1) 1e-6 else 1,
+                .top_p = if (i == draws) 1e-6 else 1,
             };
         }
-        try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
+        try testing.expect(step_group(m, &fs, &outs, B).isOk());
         for (0..B) |i| {
             const rd = outs[i].round;
             var toks: [abi.max_round_tokens + 1]u32 = undefined;

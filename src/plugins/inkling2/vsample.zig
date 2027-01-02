@@ -383,3 +383,98 @@ test "inkling2 vsample: each lane picks under its own mask" {
         }
     }
 }
+
+// Bar: a drawing lane with a mask of its own, the group's first or last, walks its draft tree as if its words had no logit, by the
+// certified draw and by the full scan, and every other lane, one of them greedy, walks as in a group without a mask.
+test "inkling2 vsample: a lane's own mask holds in a sampled draft tree" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var g = Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const V = 4096;
+    const B = 4;
+    const W = 6;
+    const K = 16;
+    const n_out = 2 + 2 * W;
+    const parent = [W]i32{ -1, 0, 0, 1, 1, 2 };
+    const depth = [W]usize{ 0, 1, 1, 2, 2, 2 };
+    // The likelier of the plain words and some of the candidates: a cut that reads another lane's mask falls elsewhere.
+    var never: [V]bool = undefined;
+    for (&never, 0..) |*x, v| x.* = v % 7 > 3;
+    // The drafter's candidates by depth, in every shard, and its odds for them.
+    var cands: [B * 2 * K]i32 = undefined;
+    for (&cands, 0..) |*id, i| id.* = @intCast(i % K * (V / K) + 3 * (i / K % 2) + 1);
+    var odds: [B * W * K]f32 = undefined;
+    var odds_sum: f32 = 0;
+    for (0..K) |k| odds_sum += 1 / @as(f32, @floatFromInt(k + 2));
+    for (&odds, 0..) |*q, i| q.* = 1 / (@as(f32, @floatFromInt(i % K + 2)) * odds_sum);
+    var meta: [B * W * 2]i32 = @splat(0);
+    var parents: [B * W]i32 = undefined;
+    for (0..B * W) |r| {
+        meta[2 * r] = @intCast(depth[r % W]);
+        parents[r] = parent[r % W];
+    }
+    const plain = try a.alloc(f32, B * W * V);
+    defer a.free(plain);
+    const cut = try a.alloc(f32, B * W * V);
+    defer a.free(cut);
+    const lane_masks = try a.alloc(bool, B * V);
+    defer a.free(lane_masks);
+    // The candidates hold nearly all the mass; or two thirds, and the cut lies among thousands of like words.
+    for ([_]kernels.SampleLane{ .{ .temperature = 0.7, .top_p = 0.95 }, .{ .temperature = 5, .top_p = 0.9 } }, [_]f32{ 12, 28 }) |way, high| for ([_]usize{ 0, B - 1 }) |own| {
+        for (plain, cut, 0..) |*x, *y, i| {
+            const v = i % V;
+            const lane = i / (W * V);
+            x.* = @as(f32, @floatFromInt(v % 7)) * 0.01;
+            if (v % (V / K) == 1 or v % (V / K) == 4) x.* += high + @as(f32, @floatFromInt(v / (V / K) % 5)) * 0.3;
+            y.* = if (lane == own and never[v]) -std.math.inf(f32) else x.*;
+        }
+        for (lane_masks, 0..) |*x, i| x.* = i / V == own and never[i % V];
+        const masks = try g.fromSlice(bool, lane_masks, &.{ B, 1, V });
+        const whole = try g.fromSlice(f32, plain, &.{ B * W, V });
+        const without = try g.fromSlice(f32, cut, &.{ B * W, V });
+        var kept: usize = 0;
+        var moved: usize = 0;
+        for (0..48) |seed| {
+            var sg = g.scope();
+            defer sg.deinit();
+            var tokens: [B * W]i32 = undefined;
+            var draws: [B * W * 4]u8 = @splat(255);
+            var lanes: [B]kernels.SampleLane = @splat(way);
+            for (0..B) |b| {
+                const s = 11 * seed + 5 * b;
+                const picks = [W - 1]usize{ s % K, (5 * s + 3) % K, (s + 7) % K, (5 * s + 4) % K, (3 * s + 1) % K };
+                tokens[b * W] = 5;
+                for (picks, 1..) |k, r| {
+                    const from: usize = @intCast(parent[r]);
+                    tokens[b * W + r] = cands[(b * 2 + depth[from]) * K + k];
+                    draws[(b * W + from) * 4 + @intFromBool(r == 2 or r == 4)] = @intCast(k);
+                }
+                lanes[b].seed = 97 * seed + b + 1;
+                lanes[b].accept_cap = W - 1;
+            }
+            lanes[1].temperature = 0;
+            const tree: kernels.SampleTreeIn = .{
+                .tmeta = try sg.fromSlice(i32, &meta, &.{ B * W, 2 }),
+                .cands = try sg.fromSlice(i32, &cands, &.{ B, 2, K }),
+                .next_q = try sg.fromSlice(f32, &odds, &.{ B, W, K }),
+                .draws = try sg.adopt(mlx.mlx_array_new_data(&draws, &[_]c_int{ B, W, 4 }, 3, .uint8)),
+                .r = 2,
+                .k = K,
+            };
+            const ids = try sg.fromSlice(i32, &tokens, &.{ B, W });
+            const up = try sg.fromSlice(i32, &parents, &.{ B, W });
+            var said: [3][]const i32 = undefined;
+            for (&said, [_]Array{ whole, without, whole }, [_]Array{ masks, .{}, .{} }) |*out, logits, mask| {
+                const got = try sampleAndAcceptTree(&sg, logits, V, 0, mask, ids, up, &lanes, W, &.{}, tree);
+                try ops.eval(got);
+                out.* = mlx.mlx_array_data_int32(got).?[0 .. B * n_out];
+            }
+            try testing.expectEqualSlices(i32, said[1], said[0]);
+            kept += @intCast(said[0][own * n_out]);
+            moved += @intFromBool(!std.mem.eql(i32, said[2][own * n_out ..][0..n_out], said[0][own * n_out ..][0..n_out]));
+        }
+        // The masked lane keeps drafts of its tree, and its mask changes what it says.
+        try testing.expect(kept > 0 and moved > 0);
+    };
+}
