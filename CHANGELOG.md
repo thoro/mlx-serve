@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Tool calls without words keep the model's own chat format** on Qwen3 GGUFs, QwQ, Qwen3-VL, Phi-4 Mini, Granite 3.3 and Nemotron Nano v2, which got a generic one from the first such call on.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

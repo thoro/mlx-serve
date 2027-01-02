@@ -64,14 +64,14 @@ pub fn renderChatTemplate(
     const tpl = chat_config.chat_template;
 
     var diag = template.Diagnostic{};
-    if (try renderJinjaAt(allocator, in.messages, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
+    if (try renderInput(allocator, in, in.messages, chat_config, &diag)) |rendered| {
         defer allocator.free(rendered);
         return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
     }
     // A template that rejects a system turn (Mistral v0.3's `default`: roles alternate from user) gets it inside the
     // first user turn: the generic format below speaks another family's turn markers.
     if (try systemInFirstUser(arena, in.messages)) |folded| {
-        if (try renderJinjaAt(allocator, folded, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
+        if (try renderInput(allocator, in, folded, chat_config, &diag)) |rendered| {
             defer allocator.free(rendered);
             if (lateFoldWarningId(tpl)) |id| log.warn("chat template {x:0>16} rejects a system turn; it is rendered inside the first user turn\n", .{id});
             return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
@@ -316,6 +316,14 @@ pub fn renderJinjaAt(
         },
     };
     return try allocator.dupe(u8, rendered);
+}
+
+/// `messages` under `in`. A tool call without words has null content; where the template cannot read that (the one in
+/// Qwen3's GGUF looks for `</think>` in it), the content is "". Null first: some tell the two apart.
+fn renderInput(allocator: std.mem.Allocator, in: EngineInput, messages: []const Message, config: *const ChatConfig, diag: *template.Diagnostic) !?[]const u8 {
+    if (try renderJinjaAt(allocator, messages, config, in.tools_json, in.extra_json, in.empty_content, null, diag)) |rendered| return rendered;
+    if (in.empty_content == .empty_string or !messagesHaveToolContent(messages)) return null;
+    return renderJinjaAt(allocator, messages, config, in.tools_json, in.extra_json, .empty_string, null, diag);
 }
 
 /// Probe each distinct late-system boundary with the request's tools and kwargs.
@@ -2655,4 +2663,28 @@ test "renderChatTemplate: floats render like Python, shortest round-trip with to
     const out = try renderChatTemplate(testing.allocator, &messages, &cfg, "[{\"x\":47.3769181,\"y\":1.0,\"z\":123456789.5,\"w\":1e-7}]", null, false, null, false);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("47.3769181|1.0|123456789.5|1e-07|47.3769181|1e-07", out);
+}
+
+// Bar: a chat with a tool call without words keeps the template's own format where the template looks into the content,
+// also with the system turn inside the first user turn; a template that tells null from "" still gets null.
+test "renderChatTemplate: a tool call without words has empty content only where the template cannot read null" {
+    const calls = [_]ToolCall{.{ .id = "c", .name = "f", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "s" },
+        .{ .role = "user", .content = "q" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "r", .tool_call_id = "c" },
+    };
+    const turn = "{{ m.role }}:{{ m.content }}{% if m.tool_calls %}{{ m.tool_calls[0].function.name }}{% endif %};{% endfor %}";
+    const reads = "{% for m in messages %}{% if '</think>' in m.content %}T{% endif %}" ++ turn;
+    for ([_][2][]const u8{
+        .{ reads, "system:s;user:q;assistant:f;tool:r;" },
+        .{ "{% if messages[0].role == 'system' %}{{ raise_exception('no system') }}{% endif %}" ++ reads, "user:s\n\nq;assistant:f;tool:r;" },
+        .{ "{% for m in messages %}{% if m.content is none %}N{% endif %}" ++ turn, "system:s;user:q;Nassistant:f;tool:r;" },
+    }) |case| {
+        const config = ChatConfig{ .chat_template = case[0], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+        const got = try renderChatTemplate(testing.allocator, &messages, &config, null, null, true, null, false);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(case[1], got);
+    }
 }

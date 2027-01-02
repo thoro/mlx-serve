@@ -27,7 +27,7 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 /// content, so every tool round-trip hit it (the reply came
 /// back with reasoning and raw `<|channel|>final>` markers in the content).
 /// Serializing `""` satisfies both readings — the key exists, and it is falsy
-/// everywhere the template branches on it.
+/// everywhere the template branches on it. A template not known by its text gets it once null failed (`render.renderInput`).
 pub const EmptyContent = enum { null_literal, empty_string };
 
 pub fn serializeMessagesJson(allocator: std.mem.Allocator, messages: []const Message) ![]const u8 {
