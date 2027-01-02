@@ -17,6 +17,7 @@ const Slot = @import("slot.zig").Slot;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
+const trimGroupPool = @import("generate/prefill_chunk.zig").trimGroupPool;
 const Transformer = @import("transformer.zig").Transformer;
 
 fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
@@ -271,7 +272,10 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (returnsPool(sch, keepsWarmPool(slot.model.transformer))) _ = mlx.mlx_clear_cache();
+    if (returnsPool(sch, keepsWarmPool(slot.model.transformer))) {
+        const group = if (slot.errorIsMemory()) null else groupOf(&.{slot.model.transformer});
+        if (group) |xfm| trimGroupPool(&xfm.config) else _ = mlx.mlx_clear_cache();
+    }
 }
 
 /// Prompt-token ceiling below which a model holding a warm SSM pool skips per-chunk
@@ -297,7 +301,7 @@ pub fn returnsPoolOnCleanup(warm_ssm_pool: bool) bool {
 }
 
 /// The tensor group that still writes when ended slots are freed: its next round allocates what the pool holds, so the
-/// pool is trimmed and not emptied. Null when nobody writes on a group; one Mac returns its pool at every end.
+/// pool is trimmed and not emptied. Null when nobody writes on a group.
 pub fn writingGroup(sch: *Scheduler) ?*const Transformer {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
@@ -306,6 +310,13 @@ pub fn writingGroup(sch: *Scheduler) ?*const Transformer {
         const xfm = s.model.transformer orelse continue;
         if (plugin_driver.tensorPeer(xfm) != null) return xfm;
     }
+    return null;
+}
+
+/// The tensor group among the models of ended requests. Its pool stays when the last of them ends: the next prompt would
+/// allocate and wire every buffer again, while the other Macs of the group still hold theirs.
+pub fn groupOf(ended: []const ?*const Transformer) ?*const Transformer {
+    for (ended) |x| if (x) |xfm| if (plugin_driver.tensorPeer(xfm) != null) return xfm;
     return null;
 }
 

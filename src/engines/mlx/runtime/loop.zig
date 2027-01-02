@@ -231,7 +231,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         }
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) {
-            const group = if (needs_pool) null else finish_mod.writingGroup(sch);
+            const group = if (needs_pool) null else finish_mod.writingGroup(sch) orelse finish_mod.groupOf(cleanup_xfms[0..cleanup_n]);
             if (group) |xfm| trimGroupPool(&xfm.config) else _ = mlx.mlx_clear_cache();
         }
     }
@@ -317,7 +317,7 @@ test "a request that is over gives back its own memory promise and no other" {
     }
 }
 
-test "an end leaves a tensor group's pool to those who still write, and the last one out returns it" {
+test "an end leaves a tensor group its pool, for those who still write and for the next prompt" {
     const TwoModels = @import("../cache/budget.zig").TwoModels;
     const complete = @import("../scheduler.zig").complete;
     const pool = @import("../../../mlx/pool.zig");
@@ -341,10 +341,13 @@ test "an end leaves a tensor group's pool to those who still write, and the last
         .{ .keep = "0", .left = 0 },
         .{ .end = .out_of_memory, .left = 0 },
         .{ .group = false, .left = 0 },
-        .{ .other = .nobody, .left = 0 },
-        .{ .other = .cancelled, .left = 0 },
-        .{ .other = .finished, .left = 0 },
-        .{ .other = .failed, .left = 0 },
+        .{ .group = false, .other = .nobody, .left = 0 },
+        .{ .other = .nobody, .keep = "0", .left = 0 },
+        .{ .other = .nobody, .end = .out_of_memory, .left = 0 },
+        .{ .other = .nobody, .left = 32 },
+        .{ .other = .cancelled, .left = 32 },
+        .{ .other = .finished, .left = 32 },
+        .{ .other = .failed, .left = 32 },
     }) |c| {
         errdefer std.debug.print("other {t}, end {t}, group {}, free {d} MB\n", .{ c.other, c.end, c.group, c.free_mb });
         const o = env.override(.MLX_SERVE_GROUP_POOL_KEEP_MB, c.keep);
