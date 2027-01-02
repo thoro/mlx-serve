@@ -136,11 +136,11 @@ fn digitsEnd(s: []const u8, i: usize) ?usize {
 /// The two fields every table opens with.
 const Head = extern struct { size: u32, version: u32 };
 
-/// Whether a struct the host reads by pointer is at least as large as the host's (a smaller one is an older build:
-/// its missing tail would be read as garbage).
+/// Whether a hook table is as large as the host needs: `T.min_size`, past which every reader asks `size` first, or all
+/// of `T`. A smaller one is an older build: its missing tail would be read as garbage.
 fn sized(comptime T: type, p: ?*const anyopaque) bool {
     const s = p orelse return true;
-    return @as(*const u32, @ptrCast(@alignCast(s))).* >= @sizeOf(T);
+    return @as(*const u32, @ptrCast(@alignCast(s))).* >= if (@hasDecl(T, "min_size")) T.min_size else @sizeOf(T);
 }
 
 /// The host's checks on a manifest, before any other member is read: refuses by name a manifest, table or hook table
@@ -170,7 +170,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
             if (!sized(model_abi.CacheHooks, t.cache) or !sized(model_abi.WeightHooks, t.weights) or
                 !sized(model_abi.SpecHooks, t.spec) or !sized(model_abi.MediaHooks, t.media) or
                 !sized(model_abi.EmbedHooks, t.embed) or !sized(model_abi.DistHooks, t.dist) or
-                (t.speech != null and t.speech.?.size < model_abi.SpeechHooks.min_size))
+                !sized(model_abi.SpeechHooks, t.speech))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
             if (t.spec) |s| if (!sized(model_abi.HeadHooks, s.head) or !sized(model_abi.NativeDrafter, s.native_drafter))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
@@ -378,7 +378,29 @@ test "abi dylib: plugin names are lower-case words, never paths" {
     for ([_][]const u8{ "", "Toy", "a/b", "a.b", "a-b", &long }) |n| try testing.expect(!validName(n));
 }
 
-test "abi dylib: auxiliary tables require the complete tail" {
+// Bar: a hook table that ends at its `min_size`, before its optional tail, loads; one byte less and it is refused.
+test "abi dylib: a hook table built before its optional tail loads" {
+    var aux: model_abi.AuxHooks = undefined;
+    var dist: model_abi.DistHooks = undefined;
+    var drafter: model_abi.NativeDrafter = undefined;
+    var speech: model_abi.SpeechHooks = undefined;
+    const cache: model_abi.CacheHooks = .{ .aux = &aux };
+    const weights: model_abi.WeightHooks = .{};
+    const spec: model_abi.SpecHooks = .{ .native_drafter = &drafter };
+    const t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = noBill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .dist = &dist, .weights = &weights, .speech = &speech };
+    const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of("p"), .table = &t, .fixture = noFixture, .fixture_free = noFree };
+    const hooks = .{ &aux, &dist, &drafter, &speech };
+    inline for (hooks) |h| h.size = @sizeOf(@TypeOf(h.*));
+    inline for (hooks) |h| {
+        h.size = @TypeOf(h.*).min_size;
+        try testing.expectEqualStrings("", negotiate(&m, "p").why.slice());
+        h.size -= 1;
+        try testing.expectEqual(Verdict.Code.unsupported, negotiate(&m, "p").code);
+        h.size = @sizeOf(@TypeOf(h.*));
+    }
+}
+
+test "abi dylib: auxiliary tables require every member before the optional tail" {
     var aux: model_abi.AuxHooks = .{
         .enabled = undefined,
         .describe = undefined,
@@ -410,7 +432,7 @@ test "abi dylib: auxiliary tables require the complete tail" {
         @offsetOf(model_abi.AuxHooks, "import_plan"),
         @offsetOf(model_abi.AuxHooks, "export_arrays"),
         @offsetOf(model_abi.AuxHooks, "import_arrays"),
-        @sizeOf(model_abi.AuxHooks) - 1,
+        model_abi.AuxHooks.min_size - 1,
     }) |size| {
         aux.size = size;
         const v = negotiate(&m, "p");

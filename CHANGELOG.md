@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Plugins built with an older kit keep loading** when a release only adds optional calls to their hook tables. They were refused until rebuilt.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

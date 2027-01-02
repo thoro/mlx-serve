@@ -6,8 +6,8 @@ mirrors them for C, C++ and Rust. Guides: [plugins.md](plugins.md), [model](plug
 [media](plugin-media.md), [quant](plugin-quant.md).
 
 Every struct opens with `size`: one passed by pointer grows at its end (an older plugin's shorter struct still
-reads), one held by value or as an array element is frozen per `version`. A field added later defaults to the
-behaviour before it, so a plugin that never sets it is unchanged.
+reads, a hook table down to its `min_size`), one held by value or as an array element is frozen per `version`. A
+field added later defaults to the behaviour before it, so a plugin that never sets it is unchanged.
 
 ## `plugin.zig`
 

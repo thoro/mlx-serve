@@ -1348,6 +1348,10 @@ pub const HeadHooks = extern struct {
 /// A slot's rounds can resume after plain steps, batched ones too: the drafter's own state may then end before
 /// `f.positions[0]`. That is no error: the model never drafts from such rows, it starts that state anew.
 pub const NativeDrafter = extern struct {
+    /// The smallest table a host accepts. The host reads the members before `every_round` without asking `size`, that one
+    /// and every later one only where `size` reaches it.
+    pub const min_size = @offsetOf(NativeDrafter, "every_round");
+
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which
     /// stands at `f.positions[0]`), `f.accept_cap` the most drafts to keep. The model drafts, verifies, keeps the
