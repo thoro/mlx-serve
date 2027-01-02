@@ -16,6 +16,7 @@ const Message = @import("types.zig").Message;
 const ChatConfig = @import("types.zig").ChatConfig;
 const loadChatConfig = @import("template_load.zig").loadChatConfig;
 const EmptyContent = @import("serialize.zig").EmptyContent;
+const contentIsNull = @import("serialize.zig").contentIsNull;
 const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;
 const fillOptionalToolDefKeys = @import("serialize.zig").fillOptionalToolDefKeys;
 const serializeExtraContext = @import("effort.zig").serializeExtraContext;
@@ -172,7 +173,7 @@ pub fn engineInput(
     if (chat_config.image_placeholder == null and hasExtraSystemMessages(effective_messages)) {
         var prepared = std.ArrayList(Message).empty;
         try prepared.appendSlice(arena, effective_messages);
-        const preserve = try templatePreservesMidSystem(arena, effective_messages, chat_config, effective_tools_json, extra_json, empty_content);
+        const preserve = try templatePreservesMidSystem(arena, .{ .messages = effective_messages, .tools_json = effective_tools_json, .extra_json = extra_json, .empty_content = empty_content }, chat_config);
         if (!preserve) if (lateFoldWarningId(tpl)) |id| {
             log.warn("chat template {x:0>16} cannot keep a late system message in place; it is folded into the leading system prompt, so each new note changes the prompt head and prefix reuse stops there (render a non-first system turn in place to keep it)\n", .{id});
         };
@@ -320,22 +321,18 @@ pub fn renderJinjaAt(
 
 /// `messages` under `in`. A tool call without words has null content; where the template cannot read that (the one in
 /// Qwen3's GGUF looks for `</think>` in it), the content is "". Null first: some tell the two apart.
-fn renderInput(allocator: std.mem.Allocator, in: EngineInput, messages: []const Message, config: *const ChatConfig, diag: *template.Diagnostic) !?[]const u8 {
+fn renderInput(allocator: std.mem.Allocator, in: EngineInput, messages: []const Message, config: *const ChatConfig, diag: ?*template.Diagnostic) !?[]const u8 {
     if (try renderJinjaAt(allocator, messages, config, in.tools_json, in.extra_json, in.empty_content, null, diag)) |rendered| return rendered;
-    if (in.empty_content == .empty_string or !messagesHaveToolContent(messages)) return null;
+    for (messages) |m| {
+        if (contentIsNull(m, in.empty_content)) break;
+    } else return null;
     return renderJinjaAt(allocator, messages, config, in.tools_json, in.extra_json, .empty_string, null, diag);
 }
 
-/// Probe each distinct late-system boundary with the request's tools and kwargs.
+/// Probe each distinct late-system boundary of `in` with the request's tools and kwargs.
 /// Raising, dropping or moving the note to the front all require consolidation.
-fn templatePreservesMidSystem(
-    allocator: std.mem.Allocator,
-    messages: []const Message,
-    config: *const ChatConfig,
-    tools_json: ?[]const u8,
-    extra_json: []const u8,
-    empty_content: EmptyContent,
-) !bool {
+fn templatePreservesMidSystem(allocator: std.mem.Allocator, in: EngineInput, config: *const ChatConfig) !bool {
+    const messages = in.messages;
     const before = "mlxserve_before_note_7c91";
     const note = "mlxserve_system_note_a83d";
     const after = "mlxserve_after_note_b462";
@@ -369,7 +366,7 @@ fn templatePreservesMidSystem(
         // A tail note must also survive when it becomes history next turn.
         for (0..@as(usize, if (i == messages.len) 2 else 1)) |pass| {
             if (pass == 1) try probe.append(allocator, .{ .role = "assistant", .content = after });
-            const rendered = (try renderJinja(allocator, probe.items, config, tools_json, extra_json, empty_content)) orelse return false;
+            const rendered = (try renderInput(allocator, in, probe.items, config, null)) orelse return false;
             defer allocator.free(rendered);
             if (!systemNoteInOrder(rendered, before, note, if (i < messages.len or pass == 1) after else null)) return false;
         }
@@ -2667,24 +2664,50 @@ test "renderChatTemplate: floats render like Python, shortest round-trip with to
 
 // Bar: a chat with a tool call without words keeps the template's own format where the template looks into the content,
 // also with the system turn inside the first user turn; a template that tells null from "" still gets null.
+// The late note stays where it is, and goes to the front only where the template rejects it there.
 test "renderChatTemplate: a tool call without words has empty content only where the template cannot read null" {
     const calls = [_]ToolCall{.{ .id = "c", .name = "f", .arguments = "{}" }};
-    const messages = [_]Message{
-        .{ .role = "system", .content = "s" },
-        .{ .role = "user", .content = "q" },
-        .{ .role = "assistant", .content = "", .tool_calls = &calls },
-        .{ .role = "tool", .content = "r", .tool_call_id = "c" },
-    };
     const turn = "{{ m.role }}:{{ m.content }}{% if m.tool_calls %}{{ m.tool_calls[0].function.name }}{% endif %};{% endfor %}";
     const reads = "{% for m in messages %}{% if '</think>' in m.content %}T{% endif %}" ++ turn;
-    for ([_][2][]const u8{
-        .{ reads, "system:s;user:q;assistant:f;tool:r;" },
-        .{ "{% if messages[0].role == 'system' %}{{ raise_exception('no system') }}{% endif %}" ++ reads, "user:s\n\nq;assistant:f;tool:r;" },
-        .{ "{% for m in messages %}{% if m.content is none %}N{% endif %}" ++ turn, "system:s;user:q;Nassistant:f;tool:r;" },
+    for ([_][3][]const u8{
+        .{ reads, "", "system:s;user:q;assistant:f;tool:r;system:n;user:q2;" },
+        .{ reads, "w", "system:s;user:q;assistant:wf;tool:r;system:n;user:q2;" },
+        .{ "{% if messages[0].role == 'system' %}{{ raise_exception('no system') }}{% endif %}" ++ reads, "", "user:s\n\nn\n\nq;assistant:f;tool:r;user:q2;" },
+        .{ "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('late') }}{% endif %}{% endfor %}" ++ reads, "", "system:s\n\nn;user:q;assistant:f;tool:r;user:q2;" },
+        .{ "{% for m in messages %}{% if m.content is none %}N{% endif %}" ++ turn, "", "system:s;user:q;Nassistant:f;tool:r;system:n;user:q2;" },
     }) |case| {
+        const messages = [_]Message{
+            .{ .role = "system", .content = "s" },
+            .{ .role = "user", .content = "q" },
+            .{ .role = "assistant", .content = case[1], .tool_calls = &calls },
+            .{ .role = "tool", .content = "r", .tool_call_id = "c" },
+            .{ .role = "system", .content = "n" },
+            .{ .role = "user", .content = "q2" },
+        };
         const config = ChatConfig{ .chat_template = case[0], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
         const got = try renderChatTemplate(testing.allocator, &messages, &config, null, null, true, null, false);
         defer testing.allocator.free(got);
-        try testing.expectEqualStrings(case[1], got);
+        try testing.expectEqualStrings(case[2], got);
+    }
+}
+
+// Bar: a failed render is repeated only for a chat with a null in it, counted by what the renders allocate.
+test "renderInput: only a tool call without words is rendered a second time" {
+    const calls = [_]ToolCall{.{ .id = "c", .name = "f", .arguments = "{}" }};
+    const images = [_]ImageData{.{ .pixels = &.{}, .width = 1, .height = 1 }};
+    const config = ChatConfig{ .chat_template = "{{ raise_exception('no') }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    for ([_]struct { m: Message, again: bool }{
+        .{ .m = .{ .role = "tool", .content = "r", .tool_call_id = "c" }, .again = false },
+        .{ .m = .{ .role = "tool", .content = "", .tool_call_id = "c" }, .again = false },
+        .{ .m = .{ .role = "assistant", .content = "w", .tool_calls = &calls }, .again = false },
+        .{ .m = .{ .role = "assistant", .content = "", .tool_calls = &calls, .images = &images }, .again = false },
+        .{ .m = .{ .role = "assistant", .content = "", .tool_calls = &calls }, .again = true },
+    }) |case| {
+        const in = EngineInput{ .messages = &.{case.m}, .tools_json = null, .extra_json = "{}", .empty_content = .null_literal };
+        var one = testing.FailingAllocator.init(testing.allocator, .{});
+        try testing.expect(try renderJinja(one.allocator(), in.messages, &config, null, in.extra_json, .null_literal) == null);
+        var all = testing.FailingAllocator.init(testing.allocator, .{});
+        try testing.expect(try renderInput(all.allocator(), in, in.messages, &config, null) == null);
+        try testing.expectEqual(case.again, all.allocations > one.allocations);
     }
 }

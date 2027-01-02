@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Tool calls without words keep the model's own chat format** on Qwen3 GGUFs, QwQ, Qwen3-VL, Phi-4 Mini, Granite 3.3 and Nemotron Nano v2, which got a generic one from the first such call on.
+- **Tool calls without words keep the model's own chat format** on Qwen3 GGUFs, QwQ, Qwen3-VL, Phi-4 Mini, Granite 3.3 and Nemotron Nano v2, which got a generic one from the first such call on. On Qwen3 GGUFs and QwQ a system note behind a tool result stays there instead of moving to the front.
 
 ## v27.1.1 — Bigger models. Faster answers.
 

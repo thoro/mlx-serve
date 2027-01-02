@@ -30,6 +30,12 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 /// everywhere the template branches on it. A template not known by its text gets it once null failed (`render.renderInput`).
 pub const EmptyContent = enum { null_literal, empty_string };
 
+/// Only a turn that carries calls and no words has no content: a template prints or concatenates an empty tool
+/// result, and null there renders as `None`.
+pub fn contentIsNull(msg: Message, empty_content: EmptyContent) bool {
+    return empty_content == .null_literal and msg.tool_calls != null and msg.content.len == 0 and !messageHasMedia(msg);
+}
+
 pub fn serializeMessagesJson(allocator: std.mem.Allocator, messages: []const Message) ![]const u8 {
     return serializeMessagesJsonOpts(allocator, messages, .null_literal);
 }
@@ -160,16 +166,11 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
         try appendJsonString(allocator, &buf, msg.role);
 
         try buf.appendSlice(allocator, ",\"content\":");
-        if (messageHasMedia(msg)) {
+        if (contentIsNull(msg, empty_content)) {
+            try buf.appendSlice(allocator, "null");
+        } else if (messageHasMedia(msg)) {
             if (image_placeholder) |atom| try appendImageAtomsText(allocator, &buf, msg, atom) else try appendMediaContentParts(allocator, &buf, msg, video_placeholder);
-        } else if (msg.content.len > 0) {
-            try appendJsonString(allocator, &buf, msg.content);
-        } else switch (empty_content) {
-            // Only a turn that carries calls has no content: a template prints or concatenates an
-            // empty tool result, and null there renders as `None`.
-            .null_literal => try buf.appendSlice(allocator, if (msg.tool_calls != null) "null" else "\"\""),
-            .empty_string => try buf.appendSlice(allocator, "\"\""),
-        }
+        } else try appendJsonString(allocator, &buf, msg.content);
 
         if (msg.tool_calls) |tcs| {
             try buf.appendSlice(allocator, ",\"tool_calls\":[");
